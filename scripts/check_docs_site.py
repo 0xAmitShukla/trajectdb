@@ -113,9 +113,13 @@ def check_page(path, *, links_only=False):
         if links_only:
             continue
         prose = re.sub(r"`[^`]*`|\]\([^)]+\)", "", line)
-        if SLOGANS.search(prose):
+        # The project README keeps the owner's own wording and headings; the style rules
+        # below apply to the documentation pages only. Its links, anchors, examples and
+        # same-VM benchmark rows are still checked.
+        if path != Path("README.md") and SLOGANS.search(prose):
             yield f"{where}: review promotional language"
-        if "benchmarks" not in path.parts and "releases" not in path.parts and HEADING.match(line):
+        if (path != Path("README.md") and "benchmarks" not in path.parts
+                and "releases" not in path.parts and HEADING.match(line)):
             yield f"{where}: move version history to release notes"
         for target in re.findall(r"\]\(([^) ]+)\)", line):
             if path == Path("README.md") and not urlsplit(target).scheme:

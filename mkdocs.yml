@@ -22,6 +22,7 @@ exclude_docs: |
   ZERO_SDK_QUICKSTART.md
   DEPLOY_ANY_CLOUD.md
   operations/sandbox-and-shadow-validation.md
+  benchmarks/grand-slam-scorecards.md
 
 theme:
   name: material
