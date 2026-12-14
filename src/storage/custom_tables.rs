@@ -4169,8 +4169,8 @@ fn extract_clickbench_url_domain_bytes(b: &[u8]) -> &[u8] {
 }
 
 /// Compiled `REGEXP_REPLACE(col, pattern, replacement)` evaluator compiled ONCE per segment/query
-/// using either the O(N) zero-alloc URL-domain fast path or TrajectDB's bounded linear-time
-/// `LinearRegex` engine (0 extra crates, 0 ReDoS!).
+/// using either the O(N) zero-alloc URL-domain fast path or TrajectDB's `LinearRegex` PikeVM
+/// engine (no backtracking, 0 extra crates).
 enum CompiledRegexpReplace {
     ClickBenchUrlDomain,
     Linear {
@@ -4195,9 +4195,10 @@ impl CompiledRegexpReplace {
     }
 
     /// Apply replacement to `b`, returning either a zero-copy slice of `b` or a slice of `scratch`.
-    /// Uses the shared linear-time RE2/PikeVM `LinearRegex::replace_into` evaluator (`TRA-67`),
-    /// giving exact leftmost-greedy/lazy capture groups and full `\0`-`\9`, `$0`-`$9`, `${N}`
-    /// expansion identical to the row evaluator.
+    /// Uses the shared PikeVM `LinearRegex::replace_into` evaluator (`TRA-67`) with
+    /// `replace_all = false`, so each value costs one `find_captures_from` pass (see its cost
+    /// note), giving exact leftmost-greedy/lazy capture groups and full `\0`-`\9`, `$0`-`$9`,
+    /// `${N}` expansion identical to the row evaluator.
     #[inline]
     fn apply_bytes<'a>(&self, b: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
         match self {
@@ -9736,6 +9737,20 @@ impl StagedCustomTableRefresh {
     }
 }
 
+/// Map a Raft step ordinal loaded from `manifest.json` or a table WAL frame (`TRA-405`).
+///
+/// Current builds number steps `statement * 1024 + action`, so every step they persist is at
+/// least 1025. A persisted step in `1..1024` was written by an older build that numbered each
+/// write call from 1; it cannot be compared with current ordinals, so it is read as `u32::MAX`
+/// and covers every write to this table in that entry.
+fn normalize_persisted_raft_step(raw_step: u32) -> u32 {
+    if raw_step > 0 && raw_step < 1024 {
+        u32::MAX
+    } else {
+        raw_step
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TableManifest {
     active_seg_ids: Vec<u64>,
@@ -9858,12 +9873,9 @@ impl TableManifest {
                         arr.get(1).and_then(JsonValue::as_u64),
                     )
                 {
-                    let raw_step = u32::try_from(step_u64).unwrap_or(u32::MAX);
-                    let step = if raw_step > 0 && raw_step < 1024 {
-                        u32::MAX
-                    } else {
-                        raw_step
-                    };
+                    let step = normalize_persisted_raft_step(
+                        u32::try_from(step_u64).unwrap_or(u32::MAX),
+                    );
                     applied_raft_steps.insert(sid, (idx, step));
                     applied_raft_indices
                         .entry(sid)
@@ -12479,6 +12491,27 @@ impl CustomTableStore {
             for col in &state.schema.columns {
                 if let Some(value) = row.get(&col.name) {
                     col.reject_undecodable_container_text(value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// TRA-238: reject caller rows whose value for a `Vector(N)` column is not exactly `N` finite
+    /// numbers (the insert check), before an `UPDATE` is proposed to Raft. A committed entry keeps
+    /// the permissive coercion when it is applied (`normalize_mutated_row`), so this leader-side
+    /// check is where such an update is refused on Multi-Raft shards. Values for columns of other
+    /// types are not judged. The name resolves like
+    /// [`Self::reject_undecodable_container_rows`]; an unknown table is left to the statement.
+    pub fn reject_invalid_vector_rows(&self, table: &str, rows: &[CustomRow]) -> Result<()> {
+        let Some(state) = self.tables.lookup(table, true)? else {
+            return Ok(());
+        };
+        for row in rows {
+            for col in &state.schema.columns {
+                if let Some(value) = row.get(&col.name) {
+                    // Only `Vector(N)` (also inside `Nullable`/`LowCardinality`) can fail here.
+                    col.prepare_insert_value(value)?;
                 }
             }
         }
@@ -24852,7 +24885,9 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Drop a column from `table` immediately on read without rewriting
@@ -24967,7 +25002,9 @@ impl CustomTableStore {
         state.rebuild_col_types();
         self.block_cache.invalidate_table(table);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Modify a column's type and/or default without rewriting historical
@@ -25031,7 +25068,9 @@ impl CustomTableStore {
         state.rebuild_col_types();
         self.block_cache.invalidate_table(table);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Rename a column while preserving its stable `col_id`, so all historical
@@ -25150,7 +25189,9 @@ impl CustomTableStore {
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         state.rebuild_col_types();
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Clear a column's historical values by recording `col_cleared_before_seq[col_id] = next_seq`.
@@ -25227,7 +25268,9 @@ impl CustomTableStore {
             write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())?;
             state.record_raft_step(shard_id, raft_index, step);
         }
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Crash-safe durable row updates across memtable + `.ctseg` segments
@@ -25635,12 +25678,15 @@ impl CustomTableStore {
         )?;
         if surviving.is_empty() {
             self.persist_entry(state, None)?;
+            drop(guard);
+            drop(lease);
+            self.checkpoint_catalog_after_delta()?;
         }
         Ok(deleted_count)
     }
 
-    /// Rename `old_name` to `new_name`, rejecting reserved names and existing
-    /// targets, renaming directory/WAL atomically, and updating `catalog.json`.
+    /// Refuse `op` on `table` while it is held unavailable because its catalog entry failed to
+    /// load (`TRA-40`), so the operation cannot touch the table's preserved on-disk files.
     pub(crate) fn ensure_not_unavailable(&self, table: &str, op: &str) -> Result<()> {
         if let Ok(unavail) = self.corrupt_unavailable_tables.read()
             && let Some((reason, _)) = unavail.get(&table.to_ascii_lowercase())
@@ -25675,6 +25721,15 @@ impl CustomTableStore {
         )))
     }
 
+    /// Rename `old_name` to `new_name`, rejecting unavailable and reserved names and existing
+    /// targets, then appending the renamed entry to the catalog log.
+    ///
+    /// Unencrypted tables move the table directory, WAL and snapshot to the new name first, then
+    /// write the manifest and append the catalog entry; an error in that commit moves the files
+    /// back. This is not crash-atomic: a crash after the moves and before the catalog append
+    /// leaves the catalog naming the old table while its files sit under the new name (`TRA-40`).
+    /// Encrypted tables stage a re-encoded copy under the new name, append the catalog entry,
+    /// and only then delete the old files.
     pub fn rename_table(
         &self,
         old_name: &str,
@@ -25906,7 +25961,9 @@ impl CustomTableStore {
         remove_file_if_exists(&self.snap_path(table))?;
         init_wal_file(&self.wal_path(table))?;
         self.block_cache.invalidate_table(table);
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Merge all `.ctseg` segments + memtable into a single deduplicated,
@@ -25916,8 +25973,12 @@ impl CustomTableStore {
     /// enforcing `TTL` row expiration, and re-sorting `.ctseg` segments by `ORDER BY`).
     pub fn compact_table(&self, table: &str) -> Result<CustomTableCompactionReport> {
         let lease = self.tables.lease(table, false)?;
-        lease.rewrite(table, |state| self.compact_snapshot(table, state),
-            || init_wal_file(&self.wal_path(table)))
+        let report = lease.rewrite(table, |state| self.compact_snapshot(table, state),
+            || init_wal_file(&self.wal_path(table)))?;
+        // A compaction to empty appends a catalog delta; checkpoint with no lease held.
+        drop(lease);
+        self.checkpoint_catalog_after_delta()?;
+        Ok(report)
     }
 
     fn compact_snapshot(&self, table: &str, state: &mut TableState) -> Result<CustomTableCompactionReport> {
@@ -27412,7 +27473,9 @@ impl CustomTableStore {
         state.schema.indexes.push(index);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Drop a skipping `INDEX` definition from `table`, persisting a catalog delta.
@@ -27463,7 +27526,9 @@ impl CustomTableStore {
         }
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Materialize a declared skipping `INDEX` on `table` (flushing buffered
@@ -27521,7 +27586,9 @@ impl CustomTableStore {
             }
         }
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Clear a declared skipping `INDEX` on `table` (validates ownership & existence).
@@ -27586,7 +27653,9 @@ impl CustomTableStore {
         state.schema.projections.push(projection);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Drop a `PROJECTION` definition from `table`, persisting a catalog delta.
@@ -27622,7 +27691,9 @@ impl CustomTableStore {
         state.schema.projections.remove(pos);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Materialize a declared `PROJECTION` on `table` (flushing memtable to disk).
@@ -27657,7 +27728,9 @@ impl CustomTableStore {
         }
         self.flush_state_locked(table, state, false)?;
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Clear a declared `PROJECTION` on `table` (validates ownership & existence).
@@ -27728,7 +27801,9 @@ impl CustomTableStore {
         state.schema.ttl = Some(trimmed.to_string());
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Remove `table`'s ClickHouse `TTL` policy (`ALTER TABLE <table> REMOVE TTL`)
@@ -27749,7 +27824,9 @@ impl CustomTableStore {
         state.schema.ttl = None;
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Update a ClickHouse table `SETTING` (`ALTER TABLE <table> MODIFY SETTING k = v`)
@@ -27786,7 +27863,9 @@ impl CustomTableStore {
             .insert(key_trimmed.to_string(), val_trimmed);
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     /// Update `table`'s ClickHouse `COMMENT '...'` and persist a catalog delta.
@@ -27811,7 +27890,9 @@ impl CustomTableStore {
         };
         state.schema.schema_version = state.schema.schema_version.saturating_add(1);
         self.persist_entry(state, None)?;
-        Ok(())
+        drop(guard);
+        drop(lease);
+        self.checkpoint_catalog_after_delta()
     }
 
     // =========================================================================
@@ -28234,12 +28315,15 @@ impl CustomTableStore {
         Ok(())
     }
 
-    /// Stream the custom-table store as bounded JSON chunks (`<= target_chunk_bytes` each) so
-    /// Multi-Raft Snapshot v2 never materializes all custom-table rows in leader RAM or exceeds
-    /// the wire chunk cap.
+    /// Stream the custom-table store as JSON chunks for Multi-Raft Snapshot v2, so the leader
+    /// never builds one string holding every custom-table row.
     ///
-    /// Chunk 0 carries `"reset": true` and all table schemas; subsequent chunks carry bounded
-    /// `applied_op_ids` dedup histories and bounded row batches for one table at a time.
+    /// Chunk 0 carries `"reset": true` and all table schemas in one chunk; subsequent chunks
+    /// carry `applied_op_ids` dedup histories and row batches for one table at a time. A batch
+    /// is closed before it would pass `target_chunk_bytes` (at least 64 KiB), but a single row
+    /// or dedup entry larger than that travels alone in a larger chunk, and the schema chunk
+    /// is not split. Each `.ctseg` segment is decoded whole before its rows are batched, and
+    /// the caller's `emit` runs while every table's snapshot is pinned (`TRA-64`).
     pub fn stream_snapshot_chunks<F>(
         &self,
         target_chunk_bytes: usize,
@@ -28911,6 +28995,25 @@ impl CustomTableStore {
         Ok(())
     }
 
+    /// [`Self::maybe_checkpoint_catalog`] after a statement whose catalog delta is already
+    /// durable (`TRA-286`). Outside replicated apply a checkpoint error is returned. During
+    /// replicated or Multi-Raft log apply it is only logged: the committed entry's result must
+    /// not depend on this local compaction step, and the pending deltas are checkpointed later.
+    fn checkpoint_catalog_after_delta(&self) -> Result<()> {
+        match self.maybe_checkpoint_catalog() {
+            Err(err)
+                if crate::engine::in_replicated_apply()
+                    || crate::cluster::multi_raft::current_raft_apply_entry().is_some() =>
+            {
+                eprintln!(
+                    "[trajectdb] WARN: custom table catalog checkpoint failed during replicated apply; the delta is durable and the checkpoint will be retried: {err}"
+                );
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
     fn persist_entry(&self, state: &TableState, previous: Option<&str>) -> Result<()> {
         let JsonValue::Object(mut item) = state.schema.to_json() else { unreachable!() };
         item.insert("flushed_through_seq".into(), JsonValue::Int(state.flushed_through_seq as i64));
@@ -28962,9 +29065,11 @@ impl CustomTableStore {
 /// `UPDATE ... SET embedding = [1,2,3]` on a `Vector(4)` column fails with
 /// InvalidArgument instead of storing three elements. Unchanged values keep
 /// the permissive coercion, so rows written before the check stay updatable
-/// through their other columns. A statement applied from a replicated log
-/// keeps the permissive coercion, so replaying an entry that an older version
-/// applied gives the same rows on every replica.
+/// through their other columns. A statement applied from a committed Multi-Raft
+/// entry keeps the permissive coercion, so replaying an entry that an older
+/// version applied gives the same rows on every replica. Migration statements
+/// (startup migrations directory and the admin migrations endpoint) are not log
+/// entries: they get the same checks as a direct UPDATE, as an INSERT does.
 fn normalize_mutated_row(
     row: &mut CustomRow,
     original: &CustomRow,
@@ -28978,9 +29083,11 @@ fn normalize_mutated_row(
     // (undecodable `Array`/`Tuple`/`Map` text, vector dimensions). Values the mutation left
     // unchanged keep the read-time coercion, so rows stored by older builds can still be
     // updated, and a committed Raft entry keeps the legacy coercion when applied so every
-    // replica and build applies it the same way.
-    let strict = !crate::engine::in_replicated_apply()
-        && crate::cluster::multi_raft::current_raft_apply_entry().is_none();
+    // replica and build applies it the same way. The gate matches the INSERT path
+    // (`coerce_custom_rows_for_schema`): every Multi-Raft apply runs inside
+    // `ScopedRaftApplyEntry`, while migration statements, which also run under
+    // `ReplicatedApplyGuard` but are not log entries, stay strict.
+    let strict = crate::cluster::multi_raft::current_raft_apply_entry().is_none();
     for col in &schema.columns {
         if let Some(existing) = row.get(&col.name) {
             let changed = original.get(&col.name) != Some(existing);
@@ -94076,11 +94183,13 @@ fn decode_wal_frame_rows(
     let raft_step = arr.first().and_then(|first| {
         let sid = first.get("raft_shard").and_then(|v| v.as_u64())? as u32;
         let ridx = first.get("raft_index").and_then(|v| v.as_u64())?;
+        // Map an older build's step like the manifest loader does, so rows still in the WAL
+        // after an upgrade are not re-applied by a later step number (`TRA-405`).
         let step = first
             .get("raft_step")
             .and_then(|v| v.as_u64())
             .and_then(|s| u32::try_from(s).ok())
-            .unwrap_or(u32::MAX);
+            .map_or(u32::MAX, normalize_persisted_raft_step);
         Some((sid, ridx, step))
     });
     let raft_op = arr.first().and_then(|first| {
@@ -104080,6 +104189,93 @@ mod tests {
         assert!((full_sum - seg_sum).abs() < 1e-9);
         assert!((full_sum - (50.0 + 120.0 + 150.0 + 250.0) * 1.5).abs() < 1e-9);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-405: an older build numbered every write call of a Raft entry from 1. A step it
+    /// persisted, here `(41, 2)`, must cover that entry when the upgraded build re-applies it,
+    /// whether the step is in `manifest.json` or only in the table WAL (rows not yet flushed).
+    #[test]
+    fn tra405_old_build_raft_steps_in_manifest_and_wal_skip_reapplied_writes() {
+        let dir = temp_test_dir("tra405_old_steps");
+        let schema = |name: &str| {
+            CustomTableSchema::new(
+                name,
+                vec![CustomColDef::new("id", CustomColType::UInt64)],
+                CustomTableEngine::MergeTree,
+                vec!["id".into()],
+            )
+        };
+        let row = |id: i64| CustomRow::from([("id".into(), JsonValue::Int(id))]);
+        {
+            let store = CustomTableStore::open(&dir).unwrap();
+            store.create_table(schema("old_manifest"), false).unwrap();
+            store.create_table(schema("old_wal"), false).unwrap();
+            store.insert_rows("old_manifest", vec![row(1)]).unwrap();
+            store.flush_table("old_manifest").unwrap();
+        }
+        let root = dir.join("custom_tables");
+
+        // The old build applied entry 41 to `old_manifest` as write call 2, then flushed.
+        let manifest_dir = root.join("old_manifest");
+        let mut manifest =
+            read_table_manifest(&manifest_path_in(&manifest_dir), "old_manifest", None).unwrap();
+        manifest.applied_raft_steps.insert(0, (41, 2));
+        manifest.applied_raft_indices.insert(0, 41);
+        write_table_manifest(&manifest_dir, "old_manifest", &manifest, None).unwrap();
+
+        // It also wrote entry 41 to `old_wal`; that row is still only in the table WAL.
+        let wal_path = root.join("old_wal.wal");
+        let legacy = StoredRow {
+            write_seq: 1_000_000,
+            data: Arc::new(row(1)),
+        };
+        append_wal_batch(
+            &wal_path,
+            "old_wal",
+            &schema("old_wal"),
+            &[legacy],
+            None,
+            Some((0, 41, 2)),
+            None,
+        )
+        .unwrap();
+        let (_, _, _, wal_steps, _) =
+            replay_wal_file(&wal_path, "old_wal", &schema("old_wal"), None).unwrap();
+        assert_eq!(
+            wal_steps.get(&0),
+            Some(&(41, u32::MAX)),
+            "an old-build WAL step must load like the manifest one"
+        );
+
+        let store = CustomTableStore::open(&dir).unwrap();
+        assert_eq!(store.count_rows_fast("old_manifest", false).unwrap(), Some(1));
+        assert_eq!(store.count_rows_fast("old_wal", false).unwrap(), Some(1));
+
+        // The upgraded build re-applies entry 41. Its write steps start at 1025, above the raw
+        // old step 2, so without the mapping both inserts would land a second time.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+            store.insert_rows("old_manifest", vec![row(1)]).unwrap();
+            store.insert_rows("old_wal", vec![row(1)]).unwrap();
+        });
+        assert_eq!(
+            store.count_rows_fast("old_manifest", false).unwrap(),
+            Some(1),
+            "re-applied entry 41 must not repeat the write recorded in manifest.json"
+        );
+        assert_eq!(
+            store.count_rows_fast("old_wal", false).unwrap(),
+            Some(1),
+            "re-applied entry 41 must not repeat the write still held in the WAL"
+        );
+
+        // The mapped step covers entry 41 only; the next entry still applies.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+            store.insert_rows("old_wal", vec![row(2)]).unwrap();
+        });
+        assert_eq!(store.count_rows_fast("old_wal", false).unwrap(), Some(2));
+
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2974,12 +2974,19 @@ impl StatelessS3Ingestor {
         output_spans: &[Span],
         required_base_version: Option<u64>,
     ) -> Result<Option<(u64, Option<StatelessManifestSegment>)>> {
+        // Compaction and DELETE/erasure rewrites count a failed segment upload or manifest CAS
+        // commit in `s3_errors_total`, as span flushes do in `flush_batch_inner` (`TRA-346`).
+        // A clean conflict abort (`Ok(None)`) is not an error and is not counted.
         let (new_seg_opt, uploaded_bytes, cas_started) =
             if output_spans.is_empty() {
                 (None, 0u64, None)
             } else {
-                let (seg_entry, _, up_bytes, started) =
-                    self.core.encode_and_upload_segment(output_spans)?;
+                let (seg_entry, _, up_bytes, started) = self
+                    .core
+                    .encode_and_upload_segment(output_spans)
+                    .inspect_err(|_| {
+                        self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+                    })?;
                 (Some(seg_entry), up_bytes, Some(started))
             };
         let cas_res = self.core.commit_manifest_change_cas(
@@ -2989,7 +2996,10 @@ impl StatelessS3Ingestor {
             required_base_version,
             cas_started,
         );
-        let Some((manifest_version, _)) = cas_res? else {
+        let Some((manifest_version, _)) = cas_res.inspect_err(|_| {
+            self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
+        })?
+        else {
             // Cleanly aborted due to concurrent compaction or concurrent flush while dropping
             // tombstones: confirmed NOT committed -> safe to delete newly uploaded orphan object!
             if let Some(ref orphan) = new_seg_opt {
@@ -3429,8 +3439,37 @@ impl Drop for CachedFileLease {
     }
 }
 
+/// Delete the segment cache files an earlier process left at the top level of `cache_dir`
+/// (`TRA-203`). A new cache starts with an empty index, so `retain_live` could never evict such a
+/// file and an erasure after a restart would leave its bytes on local disk. Only this cache's own
+/// regular files are removed: `seg_<id>_<digest>.tseg`, `seg_<id>_ephemeral_*.tseg`, and their
+/// `.stage.*` / `.tmp.*` staging files. Subdirectories (such as the ingestor's
+/// `.stateless_flush_scratch`) are left alone. An empty path is skipped and a missing directory
+/// is not created. A process still running on the same directory loses its cached files: it
+/// fetches them again on its next read, and a read opening one of them at that moment fails.
+fn sweep_leftover_cache_files(cache_dir: &Path) {
+    if cache_dir.as_os_str().is_empty() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let cache_file = name.starts_with("seg_")
+            && (name.ends_with(".tseg") || name.contains(".stage.") || name.contains(".tmp."));
+        if cache_file && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 impl ClockDiskCache {
     fn new(cache_dir: PathBuf, max_bytes: usize) -> Result<Self> {
+        sweep_leftover_cache_files(&cache_dir);
         Ok(Self {
             cache_dir,
             max_bytes,
@@ -4109,6 +4148,11 @@ impl ObjectStore for RamRangeCacheStore {
         self.invalidate_key(key);
         self.inner.invalidate_cached(key);
     }
+
+    fn retain_cached_objects(&self, live: &HashSet<String>) {
+        // RAM ranges start empty on every open; forward to the persistent layers underneath.
+        self.inner.retain_cached_objects(live);
+    }
 }
 
 fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
@@ -4229,6 +4273,11 @@ impl StatelessS3Reader {
     /// local disk (`local_cache_dir`) cache, and any NVMe or block cache wrapping the object
     /// store. Runs after a delete commits (the writer refreshes) and on every reader refresh that
     /// installs a new manifest version. The backing objects stay until grace-period orphan GC.
+    ///
+    /// The first install has no previous manifest, and an NVMe cache reloads its entries from
+    /// disk on open, so it also drops every persistent-cache entry whose object the installed
+    /// manifest does not reference, including ranges of other objects that share the NVMe cache;
+    /// those are fetched again on demand.
     fn evict_retired_segments(
         &self,
         prev: Option<&ResolvedManifestState>,
@@ -4250,6 +4299,10 @@ impl StatelessS3Reader {
             .iter()
             .flat_map(segment_keys)
             .collect();
+        if prev.is_none() {
+            // Segments retired while this process was down are in no previous manifest.
+            self.ram_store.retain_cached_objects(&live);
+        }
         let mut retired: HashSet<String> = prev
             .map(|p| {
                 p.manifest
@@ -5022,6 +5075,20 @@ impl Drop for PendingSyncLeader<'_> {
     }
 }
 
+/// The error a sync group follower receives when the shared commit fails (the leader gets the
+/// original). `ResourceExhausted`, `Timeout`, `Corruption` and `Codec` keep their class, so a
+/// corruption or codec failure answers OTLP/gRPC 13 to every caller in the group, as it does to
+/// the leader (`TRA-185`). Every other class becomes `Storage`.
+fn sync_follower_error(error: &DbError) -> DbError {
+    match error {
+        DbError::ResourceExhausted(e) => DbError::ResourceExhausted(e.clone()),
+        DbError::Timeout(e) => DbError::Timeout(e.clone()),
+        DbError::Corruption(e) => DbError::Corruption(e.clone()),
+        DbError::Codec(e) => DbError::Codec(e.clone()),
+        other => DbError::Storage(other.to_string()),
+    }
+}
+
 /// Production server-ready Stateless S3 Engine facade bundling [`StatelessS3Ingestor`],
 /// [`StatelessS3Reader`], and [`ObjectStore`] for `trajectdb serve --stateless-s3`.
 ///
@@ -5168,9 +5235,7 @@ impl StatelessS3ServerEngine {
                     own.spans_accepted = accepted;
                     Ok(own)
                 }
-                Err(DbError::ResourceExhausted(e)) => Err(DbError::ResourceExhausted(e.clone())),
-                Err(DbError::Timeout(e)) => Err(DbError::Timeout(e.clone())),
-                Err(error) => Err(DbError::Storage(error.to_string())),
+                Err(error) => Err(sync_follower_error(error)),
             };
             let _ = tx.send(reply);
         }
@@ -5806,6 +5871,31 @@ impl StatelessS3ServerEngine {
 mod tests {
     use super::*;
     use crate::storage::object_store::InMemoryObjectStore;
+
+    /// Sync group followers get the leader's class for corruption and codec failures, so
+    /// OTLP/gRPC answers 13 to the whole group (`TRA-185`). Other classes become `Storage`.
+    #[test]
+    fn tra185_sync_followers_keep_corruption_and_codec_classes() {
+        let cases = [
+            (DbError::Corruption("bad manifest".into()), "ERR_CORRUPTION"),
+            (DbError::Codec("bad block".into()), "ERR_CODEC"),
+            (DbError::ResourceExhausted("buffer full".into()), "ERR_RESOURCE_EXHAUSTED"),
+            (DbError::Timeout("commit".into()), "ERR_TIMEOUT"),
+            (DbError::Storage("PUT failed".into()), "ERR_STORAGE"),
+            (DbError::Io(std::io::ErrorKind::ConnectionReset.into()), "ERR_STORAGE"),
+            (DbError::Http("upstream unavailable".into()), "ERR_STORAGE"),
+            (DbError::LockPoisoned("writer".into()), "ERR_STORAGE"),
+            (DbError::NotFound("segment".into()), "ERR_STORAGE"),
+            (DbError::InvalidArgument("bad span".into()), "ERR_STORAGE"),
+        ];
+        for (err, code) in cases {
+            assert_eq!(sync_follower_error(&err).error_code(), code, "{err}");
+        }
+        assert_eq!(
+            sync_follower_error(&DbError::Corruption("bad manifest".into())).to_string(),
+            "Data corruption: bad manifest"
+        );
+    }
 
     fn make_span(ts: u64, model: &str) -> Span {
         Span {

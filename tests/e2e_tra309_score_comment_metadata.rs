@@ -381,3 +381,119 @@ fn tra309_replicated_commented_score_keeps_scope_and_key() -> Result<()> {
     assert_eq!(transferred.display_rationale(), "re-graded by reviewer");
     Ok(())
 }
+
+/// Control (a): two uncommented posts of one score under one project leave one row. A human
+/// score with a comment is listed by `GET /api/v1/annotations` with the comment text only, not
+/// the stored `\n__meta__:{...}` suffix that keeps its project and annotator.
+#[test]
+fn tra309_uncommented_control_and_annotations_list_plain_comment() -> Result<()> {
+    let dir = TempDir::new("control_a_annotations");
+    let db = TrajectDb::open(DbConfig::new(&dir.0))?;
+    post_scores(
+        &db,
+        r#"{"score_id":"s1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.2,"project_id":"acme"}"#,
+    );
+    post_scores(
+        &db,
+        r#"{"score_id":"s1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.9,"project_id":"acme"}"#,
+    );
+    assert_eq!(
+        db.query("SELECT value_num, project_id FROM scores WHERE score_id = 's1'")?
+            .rows,
+        vec![vec![JsonValue::Float(0.9), JsonValue::String("acme".into())]]
+    );
+
+    post_scores(
+        &db,
+        r#"{"score_id":"a1","trace_id":"5bf92f3577b34da6a3ce929d0e0e4736","name":"helpfulness","value":0.7,"project_id":"acme","annotator_id":"u7","comment":"looks right"}"#,
+    );
+    // The stored row keeps its scope, so its rationale carries the metadata suffix.
+    assert_eq!(
+        db.query("SELECT project_id, annotator_id FROM scores WHERE score_id = 'a1'")?
+            .rows,
+        vec![vec![
+            JsonValue::String("acme".into()),
+            JsonValue::String("u7".into()),
+        ]]
+    );
+    let resp = handle_request(
+        &db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: "/api/v1/annotations".into(),
+            query: "trace_id=5bf92f3577b34da6a3ce929d0e0e4736".into(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+    );
+    assert_eq!(
+        resp.status,
+        200,
+        "GET /api/v1/annotations failed: {}",
+        String::from_utf8_lossy(&resp.body)
+    );
+    let list = json::parse(&String::from_utf8_lossy(&resp.body))?;
+    let items = match &list {
+        JsonValue::Array(items) => items,
+        other => panic!("expected a JSON array, got {other:?}"),
+    };
+    let ann = items
+        .iter()
+        .find(|a| a.get("annotation_id").and_then(|v| v.as_str()) == Some("a1"))
+        .expect("annotation a1 must be listed");
+    assert_eq!(
+        ann.get("comment"),
+        Some(&JsonValue::String("looks right".into()))
+    );
+    Ok(())
+}
+
+/// Data written by earlier builds: a commented score lost its `project_id` and sits under an
+/// unscoped key. Writing the same score again with its project retires that row, both for a
+/// canonical span ID (the old key uses the span hex) and for a non-canonical one (the old key
+/// uses the raw span ID). The first post of each pair writes exactly such an unscoped row.
+#[test]
+fn tra309_scoped_regrade_retires_unscoped_legacy_rows() -> Result<()> {
+    let dir = TempDir::new("legacy_repair");
+    let cases = [("hex1", "00f067aa0ba902b7"), ("raw1", "obs-legacy-1")];
+    let check = |db: &TrajectDb, phase: &str| -> Result<()> {
+        for (sid, _) in cases {
+            let rows = db
+                .query(&format!(
+                    "SELECT value_num, project_id, comment FROM scores WHERE score_id = '{sid}'"
+                ))?
+                .rows;
+            assert_eq!(
+                rows,
+                vec![vec![
+                    JsonValue::Float(0.9),
+                    JsonValue::String("acme".into()),
+                    JsonValue::String("re-graded".into()),
+                ]],
+                "{phase}: {sid}"
+            );
+        }
+        Ok(())
+    };
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0))?;
+        for (sid, span) in cases {
+            post_scores(
+                &db,
+                &format!(
+                    r#"{{"score_id":"{sid}","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"{span}","name":"correctness","value":0.2,"version_ns":1,"comment":"first pass"}}"#
+                ),
+            );
+            post_scores(
+                &db,
+                &format!(
+                    r#"{{"score_id":"{sid}","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"{span}","name":"correctness","value":0.9,"version_ns":2,"project_id":"acme","comment":"re-graded"}}"#
+                ),
+            );
+        }
+        check(&db, "memtable")?;
+        db.flush()?;
+        check(&db, "after_flush")?;
+    }
+    check(&TrajectDb::open(DbConfig::new(&dir.0))?, "after_reopen")
+}

@@ -132,6 +132,8 @@ until curl --cacert deploy/local-secrets/ca.crt -fsS https://127.0.0.1:4318/read
 
 The [Helm chart](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/values.yaml) defaults `tls.enabled=true`, `auth.enabled=true`, `kms.enabled=true`, `objectStore.primary=true`, and `image.tag` to `v1.12.0` (`v<Chart.appVersion>`). It mounts pre-existing Kubernetes Secrets. The chart sets no image pull secret. For a registry or mirror that requires login, the example below attaches one to the service account.
 
+The shard and Raft volume claims request the storage class `fast-nvme` by default (`shards.storageClassName` and `raft.storageClassName` in `values.yaml`). On a cluster without a StorageClass of that name, such as a stock or kind cluster, the claims stay `Pending` and `helm --wait` times out. Run `kubectl get storageclass` and export `TDB_STORAGE_CLASS` with an existing class name. The command below passes it for both claims. A values file can instead set both keys to `""`, which omits `storageClassName` so the cluster's default class applies.
+
 Prepare a restricted directory outside the repository (`export TDB_SECRETS=/abs/path/to/secrets`) with:
 
 * `public/tls.crt`, `public/tls.key` for `trajectdb.trajectdb.svc.cluster.local` (and ingress DNS).
@@ -162,7 +164,9 @@ kubectl -n trajectdb patch serviceaccount trajectdb-sa \
 helm upgrade --install trajectdb ./deploy/helm/trajectdb -n trajectdb \
   --set serviceAccount.create=false --set serviceAccount.name=trajectdb-sa \
   --set image.tag=v1.12.0 --set-string objectStore.uri="s3://${TDB_BUCKET:?set bucket name}" \
-  --set-string objectStore.region="${AWS_REGION:?set region}" --wait
+  --set-string objectStore.region="${AWS_REGION:?set region}" \
+  --set-string shards.storageClassName="${TDB_STORAGE_CLASS:?set an existing StorageClass}" \
+  --set-string raft.storageClassName="${TDB_STORAGE_CLASS}" --wait
 ```
 
 ---

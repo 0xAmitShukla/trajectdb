@@ -1091,7 +1091,10 @@ def cmd_phase4_cutover(args: argparse.Namespace) -> int:
     }
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    plan_path = args.out_dir / f"phase4_cutover_{stage}.json"
+    # A preview gets its own file so it never replaces the EXECUTE record that the
+    # rollback guard above reads.
+    suffix = "json" if args.execute else "dry-run.json"
+    plan_path = args.out_dir / f"phase4_cutover_{stage}.{suffix}"
     plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
 
     if not args.execute:

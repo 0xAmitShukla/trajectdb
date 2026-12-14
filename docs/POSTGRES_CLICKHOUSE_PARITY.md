@@ -32,11 +32,12 @@ The sections below identify implementations in the repository. Availability depe
 | Automatic Write-Invalidated Query Result Cache | External | Yes | Available | `DbInner.query_cache` |
 | Dynamic attribute shredding | TOAST JSONB | Variant/JSON | Available | `src/storage/attr_store.rs` |
 | Mutable LSM Overlay for Late-Arriving Updates & Tombstones | MVCC Heap | ReplacingMergeTree | Available | `src/storage/eval_lsm.rs` |
-| Incremental `AggregatingMergeTree` Materialized Views (`CREATE MATERIALIZED VIEW ... TO ... [POPULATE]`, `O(batch)` `.wal`, `*Merge`, LWW retraction) | Yes | Yes | Available | `src/storage/materialized_views.rs`, `src/engine.rs` |
+| Incremental `AggregatingMergeTree` Materialized Views (`CREATE MATERIALIZED VIEW ... TO ... [POPULATE]`, delta `.wal` with periodic checkpoints, `*Merge`, LWW retraction) | Yes | Yes | Available | `src/storage/materialized_views.rs`, `src/engine.rs` |
 | ClickHouse In-Memory Dictionaries (`CREATE DICTIONARY`, `dictGet*`, `dictHas`, `RELOAD`, `LIFETIME`, tenant RLS, admin-only allowlisted `FILE`) | No | Yes | Available | `src/storage/dictionaries.rs`, `src/query/executor.rs` |
 | Generic `MergeTree` / `ReplacingMergeTree` / `ReplicatedReplacingMergeTree` User-Defined Tables (`AggregateFunction`, columnar storage and cluster DDL) | Yes | Yes | Available | `src/storage/custom_tables.rs`, `src/cluster/coordinator.rs` |
 | Full-Text BM25 Search & SQ8 HNSW Semantic Vector Search + Hybrid RRF | Extensions (`pgvector`) | Experimental | Available | `src/storage/{fulltext,vector}.rs` |
-| Min-Max Zonemaps, Bloom Filters & User Secondary Indexes (`CREATE INDEX`, `ANALYZE TABLE` -> `pg_stats`) | B-Tree/GIN/BRIN | Skipping Indexes | Available | `columnar_seg.rs`, `relations.rs` |
+| Min-Max Zonemaps, Bloom Filters & Table Statistics (`ANALYZE TABLE` -> `pg_stats`) | BRIN | Skipping Indexes | Available | `columnar_seg.rs`, `relations.rs` |
+| User Secondary Indexes (`CREATE INDEX ... USING HASH/BTREE`) | B-Tree/GIN/BRIN | Skipping Indexes | **Metadata only** | `CREATE INDEX` records [catalog metadata](sql/statements-ddl.md) for `SHOW INDEXES` and `DROP INDEX`. It builds no index and does not change the query plan (`src/engine.rs`). |
 | Deep End-to-End Bit-Rot Scrubber (CRC32C + full BLAKE3 re-hash) | Page checksums | Part checksums | Available | `src/storage/scrubber.rs` |
 
 ---

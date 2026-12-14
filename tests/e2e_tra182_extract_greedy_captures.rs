@@ -331,3 +331,332 @@ fn test_tra182_columnar_regexp_replace_end_anchor_stall_and_compile_budget() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Capture span `(start, end)` of group 1 in the differential oracle below.
+type Caps = (Option<usize>, Option<usize>);
+
+/// Quantifier on one generated atom: `?`, `*`, `+` and the lazy forms `??`, `*?`, `+?`.
+#[derive(Clone, Copy, Debug)]
+struct Quant {
+    min: usize,
+    max: Option<usize>,
+    lazy: bool,
+}
+
+/// AST of a generated pattern. The grammar is restricted so that a priority-ordered
+/// backtracking search gives exactly the RE2 / Perl leftmost-first answer: every quantified
+/// body is a non-nullable atom, and the capture-group body (so the whole pattern) is
+/// non-nullable. `^` appears only first and `$` only last.
+#[derive(Debug)]
+enum Node {
+    Lit(u8),
+    Class { set: &'static [u8], negated: bool },
+    Any,
+    Start,
+    End,
+    Cat(Vec<Node>),
+    Alt(Vec<Node>),
+    Group(Box<Node>),
+    Rep(Box<Node>, Quant),
+}
+
+fn push_unique(out: &mut Vec<(usize, Caps)>, item: (usize, Caps)) {
+    if !out.contains(&item) {
+        out.push(item);
+    }
+}
+
+/// Every way `node` can match `s` starting at byte `i`, as `(end, caps)` in match-priority
+/// order (greedy tries one more iteration first, lazy tries stopping first, alternation tries
+/// its branches left to right). A later duplicate `(end, caps)` pair is dropped: it has the same
+/// continuations as the earlier, higher-priority one, so the first overall success is unchanged.
+fn oracle_runs(node: &Node, s: &[u8], i: usize, caps: Caps) -> Vec<(usize, Caps)> {
+    match node {
+        Node::Lit(c) => {
+            if s.get(i) == Some(c) {
+                vec![(i + 1, caps)]
+            } else {
+                Vec::new()
+            }
+        }
+        Node::Class { set, negated } => match s.get(i) {
+            Some(b) if set.contains(b) != *negated => vec![(i + 1, caps)],
+            _ => Vec::new(),
+        },
+        Node::Any => match s.get(i) {
+            Some(b) if *b != b'\n' => vec![(i + 1, caps)],
+            _ => Vec::new(),
+        },
+        Node::Start => {
+            if i == 0 {
+                vec![(i, caps)]
+            } else {
+                Vec::new()
+            }
+        }
+        Node::End => {
+            if i == s.len() {
+                vec![(i, caps)]
+            } else {
+                Vec::new()
+            }
+        }
+        Node::Cat(items) => {
+            let mut cur = vec![(i, caps)];
+            for item in items {
+                let mut next = Vec::new();
+                for (pos, c) in cur {
+                    for r in oracle_runs(item, s, pos, c) {
+                        push_unique(&mut next, r);
+                    }
+                }
+                cur = next;
+            }
+            cur
+        }
+        Node::Alt(branches) => {
+            let mut out = Vec::new();
+            for b in branches {
+                for r in oracle_runs(b, s, i, caps) {
+                    push_unique(&mut out, r);
+                }
+            }
+            out
+        }
+        Node::Group(inner) => {
+            let mut out = Vec::new();
+            for (end, _) in oracle_runs(inner, s, i, caps) {
+                push_unique(&mut out, (end, (Some(i), Some(end))));
+            }
+            out
+        }
+        Node::Rep(inner, q) => oracle_rep_runs(inner, *q, 0, s, i, caps),
+    }
+}
+
+fn oracle_rep_runs(
+    inner: &Node,
+    q: Quant,
+    count: usize,
+    s: &[u8],
+    i: usize,
+    caps: Caps,
+) -> Vec<(usize, Caps)> {
+    let mut out = Vec::new();
+    let can_stop = count >= q.min;
+    if q.lazy && can_stop {
+        push_unique(&mut out, (i, caps));
+    }
+    if q.max.is_none_or(|m| count < m) {
+        for (end, c) in oracle_runs(inner, s, i, caps) {
+            // Quantified bodies are non-nullable by construction; never loop on an empty pass.
+            if end == i {
+                continue;
+            }
+            for r in oracle_rep_runs(inner, q, count + 1, s, end, c) {
+                push_unique(&mut out, r);
+            }
+        }
+    }
+    if !q.lazy && can_stop {
+        push_unique(&mut out, (i, caps));
+    }
+    out
+}
+
+/// Mirror of the executor's `extract` / `extractAll` loop over the oracle: the leftmost start
+/// wins, then the highest-priority path; group 1's text is returned (`""` if it did not
+/// participate); the next search starts at the end of a non-empty match.
+fn oracle_extract_all(pat: &Node, hay: &str) -> Vec<String> {
+    let s = hay.as_bytes();
+    let mut out = Vec::new();
+    let mut start_b = 0usize;
+    while start_b <= s.len() {
+        let found = (start_b..=s.len()).find_map(|st| {
+            oracle_runs(pat, s, st, (None, None))
+                .first()
+                .map(|&(end, caps)| (st, end, caps))
+        });
+        let Some((m_start, m_end, caps)) = found else {
+            break;
+        };
+        out.push(match caps {
+            (Some(a), Some(b)) => hay[a..b].to_string(),
+            _ => String::new(),
+        });
+        if m_end > m_start {
+            start_b = m_end;
+        } else if m_end < s.len() {
+            start_b = m_end + 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+struct XorShift(u64);
+
+impl XorShift {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// One non-nullable atom: a literal, a class, `.`, or a non-capturing alternation of short
+/// literals such as `(?:ab|a|b)`, rendered next to its AST.
+fn gen_atom(rng: &mut XorShift) -> (String, Node) {
+    match rng.below(7) {
+        0 => ("a".to_string(), Node::Lit(b'a')),
+        1 => ("b".to_string(), Node::Lit(b'b')),
+        2 => (
+            "[ab]".to_string(),
+            Node::Class {
+                set: b"ab",
+                negated: false,
+            },
+        ),
+        3 => (
+            "[^a]".to_string(),
+            Node::Class {
+                set: b"a",
+                negated: true,
+            },
+        ),
+        4 => (".".to_string(), Node::Any),
+        _ => {
+            let mut text = String::from("(?:");
+            let mut branches = Vec::new();
+            let n_branches = 2 + rng.below(2);
+            for k in 0..n_branches {
+                if k > 0 {
+                    text.push('|');
+                }
+                let mut lits = Vec::new();
+                for _ in 0..1 + rng.below(2) {
+                    let ch = if rng.below(2) == 0 { b'a' } else { b'b' };
+                    text.push(ch as char);
+                    lits.push(Node::Lit(ch));
+                }
+                branches.push(Node::Cat(lits));
+            }
+            text.push(')');
+            (text, Node::Alt(branches))
+        }
+    }
+}
+
+/// An atom with a random quantifier (none, greedy or lazy). Returns the rendered text, the AST,
+/// and whether the result can match the empty string.
+fn gen_quantified(rng: &mut XorShift) -> (String, Node, bool) {
+    let (text, atom) = gen_atom(rng);
+    let (suffix, min, max, lazy) = match rng.below(9) {
+        0 => ("?", 0, Some(1), false),
+        1 => ("*", 0, None, false),
+        2 => ("+", 1, None, false),
+        3 => ("??", 0, Some(1), true),
+        4 => ("*?", 0, None, true),
+        5 => ("+?", 1, None, true),
+        _ => return (text, atom, false),
+    };
+    (
+        format!("{text}{suffix}"),
+        Node::Rep(Box::new(atom), Quant { min, max, lazy }),
+        min == 0,
+    )
+}
+
+/// `[^] prefix (body) suffix [$]` with optional, repeated, alternated and lazy prefix parts.
+fn gen_pattern(rng: &mut XorShift) -> (String, Node) {
+    let mut text = String::new();
+    let mut items = Vec::new();
+    if rng.below(3) == 0 {
+        text.push('^');
+        items.push(Node::Start);
+    }
+    for _ in 0..1 + rng.below(3) {
+        let (t, n, _) = gen_quantified(rng);
+        text.push_str(&t);
+        items.push(n);
+    }
+    text.push('(');
+    let mut body = Vec::new();
+    let mut body_nullable = true;
+    for _ in 0..1 + rng.below(2) {
+        let (t, n, nullable) = gen_quantified(rng);
+        text.push_str(&t);
+        body.push(n);
+        body_nullable &= nullable;
+    }
+    if body_nullable {
+        let (t, n) = gen_atom(rng);
+        text.push_str(&t);
+        body.push(n);
+    }
+    text.push(')');
+    items.push(Node::Group(Box::new(Node::Cat(body))));
+    for _ in 0..rng.below(3) {
+        let (t, n, _) = gen_quantified(rng);
+        text.push_str(&t);
+        items.push(n);
+    }
+    if rng.below(4) == 0 {
+        text.push('$');
+        items.push(Node::End);
+    }
+    (text, Node::Cat(items))
+}
+
+/// Acceptance 2: differential test of `extract` / `extractAll` against an independent
+/// backtracking oracle (no extra crate) over generated patterns with optional, repeated,
+/// alternated and lazy parts before the capture group, on generated strings.
+#[test]
+fn test_tra182_extract_differential_against_backtracking_oracle() {
+    let dir = make_temp_dir("diff_oracle");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let mut rng = XorShift(0x2545_F491_4F6C_DD1D);
+    for _ in 0..120 {
+        let (pat, ast) = gen_pattern(&mut rng);
+        for _ in 0..6 {
+            let len = 1 + rng.below(8) as usize;
+            let hay: String = (0..len)
+                .map(|_| b"aabbc"[rng.below(5) as usize] as char)
+                .collect();
+            let expected = oracle_extract_all(&ast, &hay);
+
+            let q_all = format!("SELECT extractAll('{hay}', '{pat}')");
+            let got_all = db
+                .query(&q_all)
+                .unwrap_or_else(|e| panic!("{q_all} failed: {e}"));
+            let JsonValue::Array(ref arr) = got_all.rows[0][0] else {
+                panic!("expected Array for {q_all}, got {:?}", got_all.rows[0][0]);
+            };
+            let got_vec: Vec<String> = arr
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .unwrap_or_else(|| panic!("non-string element {v:?} for {q_all}"))
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(
+                got_vec, expected,
+                "TRA-182 differential mismatch on extractAll('{hay}', '{pat}')"
+            );
+
+            let q_one = format!("SELECT extract('{hay}', '{pat}')");
+            let got_one = db
+                .query(&q_one)
+                .unwrap_or_else(|e| panic!("{q_one} failed: {e}"));
+            assert_eq!(
+                got_one.rows[0][0],
+                JsonValue::String(expected.first().cloned().unwrap_or_default()),
+                "TRA-182 differential mismatch on extract('{hay}', '{pat}')"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

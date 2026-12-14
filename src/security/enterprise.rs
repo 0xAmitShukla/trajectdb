@@ -8,7 +8,9 @@
 //!   `AwsKmsProvider`, `GcpKmsProvider`, `KmsEnvelopeManager`)**:
 //!   Zero-new-crate envelope DEK generation, caching with TTL, and zero-downtime live key rotation.
 //! - **C. Hash-Chained SIEM Audit Log (`AuditLogger`, `AuditEvent`, `AuditVerifyReport`)**:
-//!   Mutex-serialized durable JSONL ledger chained with BLAKE3-256 hashes + CEF (Splunk/ArcSight/Datadog) export.
+//!   Mutex-serialized durable JSONL ledger chained with HMAC-SHA256 entry MACs and a MAC'd
+//!   (count, head) checkpoint + CEF (Splunk/ArcSight/Datadog) export. Legacy v1 ledgers used
+//!   unkeyed BLAKE3-256 hashes; `audit-upgrade` checks them with that formula.
 //! - **D. Tenant-Scoped Blob & Media ACL Registry (`MediaAclStore`)**:
 //!   Atomic persistent `media_hash -> HashSet<tenant_scope>` preserving 100% cross-tenant FastCDC/image
 //!   deduplication savings with strict fail-closed cross-tenant isolation.

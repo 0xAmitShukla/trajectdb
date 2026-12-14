@@ -20,7 +20,7 @@ A declared type, the custom-table value and its ClickHouse Native wire encoding 
 | **Wrappers** | `Nullable(T)`, `LowCardinality(T)` | Null-byte bitmap / Dictionary-encoded block | Delegates to `T` |
 | **Composite** | `Array(T)`, `Map(K, V)`, `Tuple(T1, T2, ...)` | Offsets + child column(s) | — |
 | **Semi-Structured** | `JSON`, `Object('json')`, `Dynamic`, `Variant(T1, ...)` | Serialized as `String` on ClickHouse Native TCP | — |
-| **Analytics & AI** | `AggregateFunction(...)`, `SimpleAggregateFunction(...)`, `Vector(dim)` | Binary/String state / `Array(Float32)` | HNSW / TV01 for `Vector` |
+| **Analytics & AI** | `AggregateFunction(...)`, `SimpleAggregateFunction(f, T)`, `Vector(dim)` | `String` holding the stored state / the value type `T` / `Array(Float32)` | HNSW / TV01 for `Vector` |
 
 ---
 
@@ -191,13 +191,15 @@ Ordered homogeneous list of elements of type `T` (including nested `Array(Array(
 
 Key-value associative map (typically `Map(String, String)`, `Map(String, Float64)`, or `Map(String, Int64)`). Supports `map['key']`, `mapKeys(m)`, `mapValues(m)`, and `mapContains(m, k)`. A missing key returns the declared value type’s default. String values default to the empty string, numbers to zero, booleans to false, nested maps and arrays to empty collections, and nullable values to `NULL`.
 
+The span attribute names are an exception. A subscript with a string literal key on a column named `attributes`, `attributes_extra`, `attrs_string`, `attrs_number` or `attrs_bool` is always parsed as a span-attribute lookup on the `attributes` column, whatever the table. On a custom table it returns `NULL` for a missing key whatever the declared value type, and on a column with one of the other four names it reads the table’s `attributes` column instead. Give custom `Map` columns other names.
+
 ### `Tuple(T1, T2, ...)`
 
 Fixed-arity positional (or named) heterogeneous record, e.g. `Tuple(String, Float64)` or `Tuple(name String, score Float64)`. Access elements via 1-based dot notation (`t.1`, `t.2`) or named field access.
 
 #### String values for `Array`, `Tuple` and `Map` columns
 
-A quoted string written to an `Array` or `Tuple` column must be JSON array text (`'[1,2]'`), and one written to a `Map` column must be JSON object text (`'{"a":1}'`). Such text is decoded and stored as the array or map. Any other string, such as `'abc'`, `'[1,2'` or `'[''a'',''b'']'`, is rejected with a type error instead of being stored as text; a SQL `INSERT ... VALUES` or `UPDATE` statement that hits it writes no rows. Nested and `Nullable(...)` containers follow the same rule. An `UPDATE` checks only the values it assigns, so rows stored by earlier versions can still be updated in their other columns.
+A quoted string written to an `Array` or `Tuple` column must be JSON array text (`'[1,2]'`), and one written to a `Map` column must be JSON object text (`'{"a":1}'`). Such text is decoded and stored as the array or map. Any other string, such as `'abc'`, `'[1,2'` or `'[''a'',''b'']'`, is rejected with a type error instead of being stored as text; a SQL `INSERT ... VALUES` or `UPDATE` statement that hits it writes no rows. Nested and `Nullable(...)` containers follow the same rule. An `UPDATE` checks only the values it assigns, so rows stored by earlier versions can still be updated in their other columns. Statements run as schema migrations (`trajectdb migrate`, `TrajectDb::apply_migrations_dir` and `POST /api/v1/admin/migrations/record`) follow the same rule for both `INSERT` and `UPDATE`, so the migration fails at that statement.
 
 On a Multi-Raft shard the leader runs the check before it proposes an entry, for direct row inserts (`InsertCustomRows`), ClickHouse `FORMAT JSONEachRow` inserts, and string literals in replicated `INSERT ... VALUES`, `UPDATE ... SET` and `ALTER TABLE ... UPDATE` statements. A committed entry is applied with the earlier coercion on every replica, so all replicas and versions apply it the same way. A string produced by an expression other than a literal (for example `concat(...)`) is therefore not checked on a Multi-Raft shard; use SQL array and `map(...)` literals there.
 
@@ -245,7 +247,7 @@ Used in `AggregatingMergeTree` and `SummingMergeTree` Materialized View target t
 Fixed-dimension dense IEEE-754 `f32` embedding vector (e.g. `Vector(384)`, `Vector(768)`, `Vector(1536)`, `Vector(3072)`):
 
 - Stored bit-exact using TrajectDB's lossless **`TV01`** tensor codec (`Shuffle + Delta/XOR + Bitpack/LZ4`) and indexed with **HNSW + SQ8 / 1-bit RaBitQ** (`.thnsw` v3).
-- A supplied non-null value must contain exactly `dim` finite numeric elements. A failed validation rejects the whole insert batch. On a single node, an `UPDATE` or `ALTER TABLE ... UPDATE` that assigns such a value fails and changes no rows. In a Multi-Raft cluster the check is skipped while a replicated entry is applied, so every replica applies a logged entry the same way.
+- A supplied non-null value must contain exactly `dim` finite numeric elements. A failed validation rejects the whole insert batch. On a single node, an `UPDATE` or `ALTER TABLE ... UPDATE` that assigns such a value fails and changes no rows. On a Multi-Raft shard the leader refuses such an update before logging it when the assigned value is a literal or an `[...]` array of literals, whether or not any row matches. The check is skipped while a replicated entry is applied, so every replica applies a logged entry the same way, and a value that a Multi-Raft update computes from any other expression, such as a column or a function call, is stored without it.
 - In ascending distance queries (`ORDER BY dist ASC` with no `NULLS` clause), undefined distances rank after every defined distance, with or without `LIMIT`. With `LIMIT`, span nearest-neighbor queries omit undefined distances instead. A zero vector has no cosine distance, but its L2 distance is defined.
 - For a four-element vector use `COSINE_DISTANCE(v, [0.12, -0.44, 0.89, 0.03])`, `L2_DISTANCE(v, [0.12, -0.44, 0.89, 0.03])`, and `INNER_PRODUCT(v, [0.12, -0.44, 0.89, 0.03])`.
 

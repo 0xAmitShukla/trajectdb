@@ -23,7 +23,7 @@ Post-soak Durability & Integrity Assertions:
   - Structured JSON soak report written to `--report-path`
 
 Usage:
-  # Fast 30s local CI chaos soak:
+  # Fast 30s local run (no CI workflow runs this harness):
   python3 deploy/chaos/chaos_soak_runner.py --duration-secs 30 --shards 3 --kill-interval-secs 10
 
   # Full 72-hour EKS/GKE cloud soak:
@@ -590,7 +590,7 @@ def main(argv: list[str] | None = None) -> int:
 
         print("=" * 84)
         print(
-            f"TrajectDB v0.7 JEPSEN-STYLE CHAOS & SOAK HARNESS | duration={duration_secs}s "
+            f"TrajectDB v0.7 MULTI-NODE WAL-RECOVERY CHAOS & SOAK HARNESS | duration={duration_secs}s "
             f"| shards={num_shards} | kill_interval={kill_interval}s"
         )
         print(f"Host: {platform.system()}/{platform.machine()} ({os.cpu_count()} CPUs) | WorkDir: {work_dir}")

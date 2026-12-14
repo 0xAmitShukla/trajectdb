@@ -1,9 +1,11 @@
 //! `TRA-18` E2E tests against the shipped `trajectdb` binary (`serve` + `coordinator`).
 //!
-//! Uses only shipped binary CLI flags and APIs present on the pre-fix baseline (passing `TRAJECTDB_STATE_DIR`
-//! via env var for standalone coordinator state persistence so the test compiles and runs on the pre-fix baseline
-//! and fails on the actual double-count / post-cutover abort / delete-resurrection bugs rather than
-//! exiting on an unknown CLI flag).
+//! The coordinator's rebalance state dir is passed through the `TRAJECTDB_STATE_DIR` env var, and
+//! the quiescence-timeout case sends `quiescence_timeout_ms` in the rebalance body. Both were
+//! added by the TRA-18 fix and do not exist on the pre-fix baseline 8391143878dd, so a run of
+//! this file against that baseline is not a like-for-like before/after comparison. The Raft
+//! control-plane cases run one Raft node and one coordinator, so they do not cover sibling
+//! coordinators.
 
 use std::collections::BTreeMap;
 use std::fs;

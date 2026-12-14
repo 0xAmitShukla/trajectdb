@@ -461,10 +461,16 @@ def verify_against_oracle(qid: str, task: str, rows: list[list[Any]], oracle_ent
                     )
                 idx = j
         return "EXACT_MATCH", f"groups={len(rows)}"
-    # top_k/recent oracles hold at most the first 5 rows (top_k: timestamp + service; recent:
-    # timestamps, services, last timestamp) and the unordered `LIMIT` recent queries (Q76-Q83) hold only
-    # a row count. Those checks cannot prove the full result, so they never report EXACT_MATCH:
-    #   TOP5_MATCH    = row count + every row-level value the oracle stores matched
+    # top_k/recent oracles hold at most the first 5 rows, and the unordered `LIMIT` recent queries
+    # (Q76-Q83) hold only a row count. What is compared:
+    #   top_k  : row count, then the timestamp (nanoseconds) and service of the first 5 rows, plus a
+    #            non-empty third column (Body). The oracle also stores each top-5 row's row_id and
+    #            BM25 score, but the queries select only (Timestamp, ServiceName, Body), so row_id
+    #            and BM25 are not compared. Rows after the fifth are not in the oracle.
+    #   recent : row count, then whichever the oracle stores of the first 5 timestamps (microsecond
+    #            precision), the first 5 services and the last timestamp. Middle rows are not compared.
+    # Those checks cannot prove the full result, so they never report EXACT_MATCH:
+    #   TOP5_MATCH    = row count + the compared top-5 (and last-row) values matched
     #   ROWCOUNT_ONLY = oracle stores no row-level values; only the row count matched
     # Any difference in what IS compared is still MISMATCH.
     if task == "top_k":
@@ -491,7 +497,8 @@ def verify_against_oracle(qid: str, task: str, rows: list[list[Any]], oracle_ent
                 )
         return (
             "TOP5_MATCH",
-            f"rows={len(rows)},top{len(top5)}=timestamp+service (later rows, row ids and BM25 not in oracle)",
+            f"rows={len(rows)},top{len(top5)}=timestamp+service (rows after {len(top5)} not in oracle; "
+            "oracle row_id/bm25 not compared, the query does not return them)",
         )
     if task == "recent":
         exp_rows = int(oracle_entry["rows"])

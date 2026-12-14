@@ -400,8 +400,23 @@ fn stateless_delete_rebases_over_an_append_after_planning() -> Result<()> {
     Ok(())
 }
 
+/// The `files` map of a published stateless `catalog_bundle.json`.
+fn bundle_files(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, JsonValue>> {
+    let bundle = trajectdb::codec::json::parse(std::str::from_utf8(bytes)?)?;
+    let files = bundle
+        .get("files")
+        .and_then(JsonValue::as_object)
+        .ok_or("catalog bundle has no files map")?;
+    Ok(files.clone())
+}
+
+/// With only rollup views, a span batch changes no bundle entry except the rollup snapshot.
+/// Stateless mode has no WAL, so a plain batch that updates a rollup view publishes the
+/// current rollup snapshot for a replacement node (`TRA-282`). LWW ingest publishes nothing
+/// until FLUSH, and an erasure publishes the erased state.
 #[test]
 fn stateless_rollup_only_ingest_does_not_publish_a_catalog_per_batch() -> Result<()> {
+    const ROLLUP_SNAPSHOT: &str = "streaming/incremental_mvs.timv";
     let dir = TestDir::new();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
     let db = TrajectDb::open_stateless_s3(
@@ -411,11 +426,20 @@ fn stateless_rollup_only_ingest_does_not_publish_a_catalog_per_batch() -> Result
     let bundle = stateless_state_key("rollup-only", "catalog_bundle.json")?;
     let before = store.get(&bundle)?;
     db.ingest_spans(vec![versioned("alice", 1, false)])?;
+    let after_plain = store.get(&bundle)?;
+    let mut old_files = bundle_files(&before)?;
+    let mut new_files = bundle_files(&after_plain)?;
+    let old_snapshot = old_files.remove(ROLLUP_SNAPSHOT).ok_or("no rollup snapshot before")?;
+    let new_snapshot = new_files.remove(ROLLUP_SNAPSHOT).ok_or("no rollup snapshot after")?;
+    assert_ne!(new_snapshot, old_snapshot, "the bundle must carry the current rollup snapshot");
+    assert_eq!(new_files, old_files, "only the rollup snapshot may change per batch");
     db.ingest_spans_lww(vec![versioned("bob", 1, false)])?;
     assert_eq!(db.query_rollup_view("usage_buckets", "", None, None)?.rows.len(), 2);
-    assert_eq!(store.get(&bundle)?, before);
+    assert_eq!(store.get(&bundle)?, after_plain);
     db.delete_user_data("alice")?;
-    assert_ne!(store.get(&bundle)?, before);
+    let erased = store.get(&bundle)?;
+    assert_ne!(erased, before);
+    assert_ne!(erased, after_plain);
     assert_eq!(db.query_rollup_view("usage_buckets", "", None, None)?.rows.len(), 1);
     Ok(())
 }
@@ -791,6 +815,34 @@ fn cached_segment_file(dir: &Path, segment_id: u64) -> Result<bool> {
     Ok(false)
 }
 
+/// Count the local segment cache files (`seg_*.tseg`) at the top level of `dir`.
+fn cached_segment_files(dir: &Path) -> Result<usize> {
+    let mut n = 0;
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.starts_with("seg_") && name.ends_with(".tseg") {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Count NVMe range files, which live at `<dir>/<h0..2>/<stem>.tcache`.
+fn tcache_files(dir: &Path) -> Result<usize> {
+    let mut n = 0;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            for sub in fs::read_dir(&path)? {
+                if sub?.file_name().to_string_lossy().ends_with(".tcache") {
+                    n += 1;
+                }
+            }
+        }
+    }
+    Ok(n)
+}
+
 #[test]
 fn stateless_erasure_entry_points_remove_rows_across_reopen_and_second_reader() -> Result<()> {
     for (n, operation) in [
@@ -980,8 +1032,117 @@ fn stateless_refresh_evicts_retired_segments_from_nvme_and_disk_caches() -> Resu
         nvme.object_generation(&k1) > gen1 && nvme.object_generation(&k2) > gen2,
         "retired segments must be invalidated in the NVMe cache wrapping the store"
     );
+    // The generation advances even when nothing is removed, so also check the entries and the
+    // range files. Only the two retired segments were read through the NVMe cache.
+    assert_eq!(nvme.entry_count(), 0, "no NVMe range of a retired segment may stay tracked");
+    assert_eq!(
+        tcache_files(&dir.0.join("nvme"))?,
+        0,
+        "no NVMe range file of a retired segment may stay on disk"
+    );
     // Eviction never deletes objects; grace-period orphan GC owns that.
     assert!(backing.exists(&k1)? && backing.exists(&k2)?);
     assert_eq!(engine.read_all_spans(None, None)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn stateless_reopen_sweeps_segment_files_cached_by_an_earlier_process() -> Result<()> {
+    let dir = TestDir::new();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "erasure-cache-restart";
+    let cache_dir = dir.0.join("writer");
+    let alice = TraceId::new_random();
+    let bob = TraceId::new_random();
+    let (alice_seg, bob_seg) = {
+        let writer = open_stateless_writer(&store, prefix, &cache_dir)?;
+        writer.ingest_spans(vec![erasure_span(alice, "alice", ALICE_EMAIL)])?;
+        writer.ingest_spans(vec![erasure_span(bob, "bob", "bob@example.org")])?;
+        let s3 = writer.stateless_s3().ok_or("expected stateless engine")?;
+        let (mut alice_seg, mut bob_seg) = (None, None);
+        for seg in s3.list_active_segments()? {
+            for sp in s3.read_spans(&seg, None)? {
+                match sp.user_id.as_str() {
+                    "alice" => alice_seg = Some(seg.segment_id),
+                    "bob" => bob_seg = Some(seg.segment_id),
+                    _ => {}
+                }
+            }
+        }
+        // Populate the local segment cache directory with both segments.
+        assert_eq!(s3.reader().scan_all()?.len(), 2);
+        (alice_seg.ok_or("alice segment")?, bob_seg.ok_or("bob segment")?)
+    };
+    assert_ne!(alice_seg, bob_seg, "fixture: alice and bob must land in separate segments");
+    // The first process is gone. Its cache files are still on disk and no index tracks them.
+    assert!(cached_segment_file(&cache_dir, alice_seg)?, "positive control: alice segment cached");
+    assert!(cached_segment_file(&cache_dir, bob_seg)?, "positive control: bob segment cached");
+
+    // Restart on the same cache directory and erase alice without reading through the segment
+    // cache, so no fetch can re-index the leftover file.
+    let reopened = open_stateless_writer(&store, prefix, &cache_dir)?;
+    let res = reopened.query("DELETE USER 'alice'")?;
+    assert_eq!(res.rows[0][1].as_i64(), Some(1));
+    assert_alice_erased(&reopened, &alice, &bob, "after restart")?;
+    assert!(
+        !cached_segment_file(&cache_dir, alice_seg)?,
+        "a segment cached before the restart must not keep alice's bytes in the cache dir"
+    );
+    let s3 = reopened.stateless_s3().ok_or("expected stateless engine")?;
+    assert_eq!(
+        cached_segment_files(&cache_dir)?,
+        s3.stats().disk_cache.entries,
+        "every segment file in the cache dir must be tracked, so a later erasure can evict it"
+    );
+    Ok(())
+}
+
+#[test]
+fn stateless_first_install_drops_nvme_ranges_of_segments_retired_while_down() -> Result<()> {
+    use trajectdb::storage::nvme_cache_ring::{CachingObjectStore, NvmeCacheConfig, NvmeDiskCache};
+
+    let dir = TestDir::new();
+    let backing: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let nvme_dir = dir.0.join("nvme");
+    let cfg = |name: &str| {
+        StatelessS3Config::new("evict-nvme-restart", dir.0.join(name)).with_manifest_poll_ttl_ms(0)
+    };
+    let (k1, k2) = {
+        let nvme = Arc::new(NvmeDiskCache::open(NvmeCacheConfig::new(&nvme_dir))?);
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(CachingObjectStore::new(Arc::clone(&backing), Arc::clone(&nvme)));
+        let pod = StatelessS3ServerEngine::new(store, cfg("pod"), None)?;
+        let r1 = pod.ingest_sync(vec![erasure_span(TraceId::new_random(), "alice", ALICE_EMAIL)])?;
+        let r2 = pod.ingest_sync(vec![erasure_span(TraceId::new_random(), "bob", "bob@example.org")])?;
+        for seg in pod.list_active_segments()? {
+            pod.read_spans(&seg, None)?;
+        }
+        assert!(nvme.entry_count() > 0, "positive control: the NVMe cache holds segment ranges");
+        (r1.segment_key.ok_or("segment key 1")?, r2.segment_key.ok_or("segment key 2")?)
+    };
+    // While the pod is down, another writer with no NVMe cache retires both segments.
+    let other = StatelessS3ServerEngine::new(Arc::clone(&backing), cfg("other"), None)?;
+    let compacted = other.compact_segments(2)?.ok_or("compaction must commit")?;
+    assert_eq!(compacted.retired_segment_ids.len(), 2);
+    let live_key = compacted.compacted_segment_key.ok_or("compacted segment key")?;
+
+    // The restarted pod reloads the retired segments' ranges from its NVMe directory.
+    let nvme = Arc::new(NvmeDiskCache::open(NvmeCacheConfig::new(&nvme_dir))?);
+    let reloaded = nvme.entry_count();
+    assert!(reloaded > 0, "positive control: NVMe entries survive the restart");
+    let caching = Arc::new(CachingObjectStore::new(Arc::clone(&backing), Arc::clone(&nvme)));
+    // Cache one range of the live segment; the first install must keep it.
+    let head = caching.get_range(&live_key, 0, 15)?;
+    assert_eq!(head.len(), 16);
+    assert_eq!(nvme.entry_count(), reloaded + 1);
+    let store: Arc<dyn ObjectStore> = caching;
+    let pod = StatelessS3ServerEngine::new(store, cfg("pod"), None)?;
+    // The first install has no previous manifest that lists the retired segments.
+    pod.refresh_manifest()?;
+    assert_eq!(nvme.entry_count(), 1, "only the live segment's range may stay in the NVMe cache");
+    assert_eq!(tcache_files(&nvme_dir)?, 1, "retired segments' range files must leave the NVMe dir");
+    // Eviction never deletes objects; grace-period orphan GC owns that.
+    assert!(backing.exists(&k1)? && backing.exists(&k2)?);
+    assert_eq!(pod.read_all_spans(None, None)?.len(), 2);
     Ok(())
 }

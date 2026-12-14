@@ -336,7 +336,17 @@ impl ExternalAccessPolicy {
     /// - `s3://<bucket>=file:///abs/dir` or `gs://<bucket>=file:///abs/dir` (local alias mount)
     /// - `s3://<bucket>[=http(s)://host[:port][?region=<r>]]` (real S3/MinIO object-store mount)
     /// - `gs://<bucket>[=http(s)://host[:port]]` (real GCS object-store mount)
+    ///
+    /// An HTTPS endpoint trusts the host CA bundle. Use [`Self::mount_cli_spec_with_ca`] to
+    /// trust a specific PEM root CA instead.
     pub fn mount_cli_spec(self, spec: &str) -> Result<Self> {
+        self.mount_cli_spec_with_ca(spec, None)
+    }
+
+    /// [`Self::mount_cli_spec`] with an optional PEM root CA file for an HTTPS endpoint.
+    /// `None` loads the host CA bundle, as `--object-store` does, and fails if none is found.
+    /// The CA is not read for `file://` aliases or plain `http://` endpoints.
+    pub fn mount_cli_spec_with_ca(self, spec: &str, ca_cert: Option<&Path>) -> Result<Self> {
         let invalid = || {
             DbError::InvalidArgument(
                 "--lake-mount expects s3://bucket[=file:///dir|http(s)://endpoint] or gs://bucket[=file:///dir|http(s)://endpoint]"
@@ -412,6 +422,15 @@ impl ExternalAccessPolicy {
                 } else {
                     (host_port.to_string(), if use_tls { 443 } else { 80 })
                 };
+                // `S3HttpObjectStore` refuses HTTPS without a client TLS config, so build it
+                // here the same way `--object-store` does.
+                let tls_config = if use_tls {
+                    Some(crate::crypto::tls::TlsClientConfig::from_pem_files(
+                        ca_cert, None, None,
+                    )?)
+                } else {
+                    None
+                };
                 let cfg = crate::storage::object_store::S3HttpConfig {
                     endpoint_host,
                     endpoint_port,
@@ -424,7 +443,7 @@ impl ExternalAccessPolicy {
                         .filter(|s| !s.trim().is_empty()),
                     timeout_secs: 60,
                     use_tls,
-                    tls_config: None,
+                    tls_config,
                 };
                 let store: Arc<dyn ObjectStore> =
                     Arc::new(crate::storage::object_store::S3HttpObjectStore::new(cfg));
@@ -437,6 +456,10 @@ impl ExternalAccessPolicy {
                         return Err(invalid());
                     }
                     cfg = cfg.with_endpoint(uri);
+                }
+                // Without a CA, `GcsHttpObjectStore` loads the host CA bundle for HTTPS.
+                if cfg.endpoint.starts_with("https://") {
+                    cfg = cfg.with_ca_cert_path(ca_cert)?;
                 }
                 let store: Arc<dyn ObjectStore> =
                     Arc::new(crate::storage::gcs_store::GcsHttpObjectStore::new(cfg)?);

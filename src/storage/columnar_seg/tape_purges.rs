@@ -159,6 +159,15 @@ impl TapePurges {
                 )));
             }
             if frame_end_opt.is_none_or(|end| end > raw.len()) {
+                // Without a key ring every frame body is exactly RECORD_LEN bytes (see
+                // write_tape_record), so a final frame that declares any other in-range length
+                // is damage, not a torn append. Fail closed even on a writable open.
+                if key_ring.is_none() && size != RECORD_LEN {
+                    return Err(DbError::Corruption(format!(
+                        "corrupted tape purge ledger frame length at byte {pos} (size={size}, plaintext records are {RECORD_LEN} bytes, file_len={})",
+                        raw.len()
+                    )));
+                }
                 // Valid frame length extending past EOF is a genuine crash-truncated tail.
                 if repair_tail {
                     break;

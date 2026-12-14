@@ -92,7 +92,7 @@ TRAJECTDB_STUDIO_HOME="$HOME/.trajectdb-studio-browse" \
 
 This guard helps prevent accidental editor writes. Database authorization is the security boundary. Use a [read-only database key](studio-troubleshooting.md#use-a-read-only-database-key) even with this flag.
 
-Read-only requests never create attestation keys. If the server has no attestation key yet, `SHOW ATTESTATION PUBLIC KEY`, `PROVE TRACE`, `PROVE ERASURE`, `VERIFY PROOF` and `VERIFY COMPLIANCE` return `403` until a writable request has created the key once.
+Read-only requests never create attestation keys. If the server has no attestation key yet, `SHOW ATTESTATION PUBLIC KEY`, `PROVE TRACE`, `PROVE ERASURE`, `VERIFY PROOF` and `VERIFY COMPLIANCE` return `403` until a writable request has created the key. Without a TDE master key, the server keeps a key it creates in memory only and does not write it to disk. After every restart these statements return `403` again until a writable request creates a new key. A plaintext key file already present under `kms/` is still loaded at startup when no master key is set. With a TDE master key, the key is stored encrypted under `kms/` and loaded at startup.
 
 ## Command reference
 

@@ -1,6 +1,6 @@
 # Schema Migrations & Online Evolution
 
-TrajectDB provides a built-in, checksum-verified SQL schema migration engine (`MigrationStore` + `trajectdb migrate`) alongside zero-rewrite online `ALTER TABLE` schema evolution for both custom disk-backed `.ctseg` tables and built-in telemetry tables (`spans`, `scores`). Existing ClickHouse `.sql` migration directories execute directly without rewriting DDL syntax.
+TrajectDB provides a built-in, checksum-verified SQL schema migration engine (`MigrationStore` + `trajectdb migrate`) alongside zero-rewrite online `ALTER TABLE` schema evolution for both custom disk-backed `.ctseg` tables and built-in telemetry tables (`spans`, `scores`). Existing ClickHouse `.sql` migration directories can be replayed, but some statements need rewrites first: `INSERT ... SELECT` and `DROP`, `DETACH` or `ATTACH PARTITION` are not supported, and `SAMPLE BY` and named `CONSTRAINT ... CHECK` or `CONSTRAINT ... UNIQUE` clauses are discarded. Review [Unsupported and ignored SQL](../reference/unsupported-sql.md) before replaying a directory.
 
 > For full DDL syntax and column modifiers, see [DDL Statements](../sql/statements-ddl.md). For CLI flags and global environment variables, see [CLI Reference](../interfaces/cli-reference.md).
 
@@ -121,7 +121,7 @@ curl -fsS "${TRAJECTDB_URL:?}/api/v1/admin/migrations" \
 
 ## 4. Inspecting `system.migrations`
 
-TrajectDB exposes all applied migrations through the `system.migrations` virtual system table (queryable over HTTP SQL, ClickHouse Native TCP `:9000`, PGwire `:5432`, and `trajectdb query` / `trajectdb shell`). See [System Tables](../reference/system-tables.md) for all 11 `system.*` tables.
+TrajectDB exposes all applied migrations through the `system.migrations` virtual system table (queryable over HTTP SQL, ClickHouse Native TCP `:9000`, PGwire `:5432`, and `trajectdb query` / `trajectdb shell`). See [System Tables](../reference/system-tables.md) for every `system.*` table.
 
 ### Schema of `system.migrations`
 
@@ -262,12 +262,12 @@ ALTER TABLE spans DROP COLUMN IF EXISTS eval_pipeline_version;
 
 ## 7. ClickHouse Migration Directory Compatibility
 
-TrajectDB is engineered to execute real-world production ClickHouse `.sql` migration directories **unchanged**, eliminating manual SQL translation during migration (see [ClickHouse Migration Guide](../MIGRATION_CLICKHOUSE.md)):
+TrajectDB accepts much of the DDL found in production ClickHouse `.sql` migration directories, but a directory does not always run as written. Before replaying one, rewrite `INSERT ... SELECT` backfills (use [JSONEachRow](../sql/statements-dml.md)) and `DROP`, `DETACH` or `ATTACH PARTITION` statements, which are not supported. `SAMPLE BY` and named `CONSTRAINT ... CHECK` or `CONSTRAINT ... UNIQUE` clauses parse but are discarded, so the constraints are neither stored nor enforced. In queries, double-quoted expressions are strings, so use bare names or backticks for columns. See [migration behavior](../sql/statements-ddl.md#migration-behavior), [Unsupported and ignored SQL](../reference/unsupported-sql.md) and the [ClickHouse Migration Guide](../MIGRATION_CLICKHOUSE.md). The following are accepted:
 
 - **`ON CLUSTER` Clauses:** Accepted cleanly on `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `CREATE MATERIALIZED VIEW`, `CREATE DICTIONARY`, and `CREATE DATABASE`.
 - **`Replicated*` Engines:** `ReplicatedMergeTree`, `ReplicatedReplacingMergeTree`, `ReplicatedAggregatingMergeTree`, `ReplicatedSummingMergeTree`, `ReplicatedCollapsingMergeTree`, and `ReplicatedVersionedCollapsingMergeTree` map seamlessly onto TrajectDB's native table engines (see [Table Engines](../reference/table-engines.md)).
 - **Built-In Table `IF NOT EXISTS` Idempotency:** If an existing ClickHouse migration contains `CREATE TABLE IF NOT EXISTS spans (...)` or `CREATE TABLE IF NOT EXISTS scores (...)`, TrajectDB succeeds idempotently **and automatically registers any extra non-core columns as typed `BuiltinColumnExtension`s** (while still rejecting bare `CREATE TABLE spans` without `IF NOT EXISTS` to prevent accidental shadowing).
-- **Full ClickHouse DDL Clauses:** Parses column `DEFAULT`, `MATERIALIZED`, `ALIAS`, `CODEC(...)`, `TTL`, `COMMENT`, inline `INDEX ... TYPE ... GRANULARITY`, inline `PROJECTION ... (SELECT ...)`, `CONSTRAINT`, `PARTITION BY`, `PRIMARY KEY`, `ORDER BY`, `SETTINGS`, `CREATE DICTIONARY ... CLICKHOUSE(...) LAYOUT(...) LIFETIME(...)`, and `CREATE MATERIALIZED VIEW ... TO <target>` with `*State` / `*IfState` combinators.
+- **ClickHouse DDL Clauses:** Parses column `DEFAULT`, `MATERIALIZED`, `ALIAS`, `CODEC(...)`, `TTL`, `COMMENT`, inline `INDEX ... TYPE ... GRANULARITY`, inline `PROJECTION ... (SELECT ...)`, `CONSTRAINT`, `PARTITION BY`, `PRIMARY KEY`, `ORDER BY`, `SETTINGS`, `CREATE DICTIONARY ... CLICKHOUSE(...) LAYOUT(...) LIFETIME(...)`, and `CREATE MATERIALIZED VIEW ... TO <target>` with `*State` / `*IfState` combinators. Parsing does not mean a clause takes effect: column `CODEC` and column `TTL` are metadata only on custom tables, and `CHECK` and `UNIQUE` constraints are discarded.
 - **Database-Qualified Names:** Use `db.table` in migrations to target that database explicitly. Custom table names must be unique across databases, even with `CREATE TABLE IF NOT EXISTS`. A `DROP TABLE IF EXISTS` or `TRUNCATE TABLE IF EXISTS` for a different database leaves the table untouched.
 
 Verify any migrated table's reconstructed runnable DDL at any time:
@@ -305,6 +305,8 @@ When `--url` points to a coordinator, the CLI compares the migration files with 
 - `migrate status --dir ./migrations --url <coordinator>` lists the versions missing from particular replicas. In JSON, `missing_on` and `drifted_on` map versions to shard and replica labels. Replica indices start at zero in configured endpoint order. `missing` lists applied versions whose files are absent from the migration directory.
 - `migrate plan` and `migrate validate` exit non-zero if histories disagree. Files that are pending everywhere are safe to plan.
 - `migrate up` stops before issuing DDL on a checksum mismatch or missing applied file. For a partially applied version with matching checksums, the coordinator broadcasts the migration again. Nodes that already recorded the same checksum skip it. A node that previously stopped between executing a statement and recording the migration may require manual repair. Use idempotent statements where possible.
+- Each node runs a migration's statements in order, in autocommit mode. When a statement fails, the node rolls back an open explicit transaction, tries to drop every table, view, materialized view and dictionary that this run created, and records nothing. Other statements that completed before the failure stay applied, including `INSERT`, `ALTER`, `UPDATE`, `DELETE` and `DROP`. Rerunning `up` executes the whole migration again on that node, so a backfill such as `INSERT INTO t SELECT ...` inserts its rows a second time. Keep backfills in a separate migration from DDL that can fail, or make them safe to repeat.
+- When any node fails, the coordinator compensates the others. A node that applied the migration and whose only changes were new tables, views, materialized views or dictionaries has those objects dropped and its record removed. A node whose run changed anything else keeps its record. A node that already recorded the version before the run is not rolled back.
 - Multi-Raft acknowledges quorum commits by shard. After a coordinator write, the CLI checks that every reported replica recorded the expected checksum before continuing. If a replica is unreachable or still behind, inspect its status and rerun `up` after it recovers.
 
 ---

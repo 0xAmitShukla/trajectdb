@@ -38,6 +38,11 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
+if __package__:
+    from .metric_badges import write_test_badge
+else:
+    from metric_badges import write_test_badge
+
 # ---------------------------------------------------------------------------
 # Future AGI r16 Official Brand Design Tokens (ZERO other greys or accents!)
 # ---------------------------------------------------------------------------
@@ -390,8 +395,11 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
             ("TrajectDB Cold GCS", 27.31, "12.67×", BLUE_2, "27.31 GB · 12.67×"),
         ],
         "storage_lead": "Measured footprint on 346.0 GB raw JSON (CH Cold pending active-parts re-run)",
-        "cold_size_ratio": 1.0,
-        "cold_ratio_detail": "27.31 GB TrajectDB Cold GCS (12.67×)",
+        # No ClickHouse cold measurement backs these defaults, so the callout states the
+        # TrajectDB cold compression ratio instead of a TrajectDB-vs-ClickHouse cold ratio.
+        "callout_value": "12.67×",
+        "callout_label": "Cold GCS compression",
+        "cold_ratio_detail": "27.31 GB on 345.98 GB raw JSON",
         "storage_secondary": [
             ("NVMe cache ring (stateless cold pod)", "20.1 ms Cold P50 · 0 local .tseg files"),
             ("RLVR Merkle forest & Edge WASM", "17.7× faster RLVR (0 reads) · 212 KiB gzip WASM"),
@@ -411,6 +419,8 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
         "parity_ok": 96,
         "parity_tot": 96,
         "cold_qps_ratio": 214.2,
+        # The default ClickHouse series is the hot active-parts footprint (46.04 GB at 200×).
+        "curve_ch_label": "ClickHouse Hot SSD",
         "scaling_curve": [
             {"label": "1×", "raw_gb": 10.95, "traject_gb": 0.46, "ch_gb": 1.46, "measured": True},
             {"label": "20×", "raw_gb": 173.7, "traject_gb": 7.60, "ch_gb": 23.13, "measured": True},
@@ -419,10 +429,11 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
             {"label": "100 TB", "raw_gb": 100_000.0, "traject_gb": 7_892.7, "ch_gb": 13_307.1, "measured": False},
             {"label": "1 PB", "raw_gb": 1_000_000.0, "traject_gb": 78_926.6, "ch_gb": 133_071.3, "measured": False},
         ],
+        # "CH GCS" stays empty: no measured ClickHouse cold footprint backs a cost.
         "tco_rows": [
-            ("10 TB", "$226", "$66", "$16", "14.3×"),
-            ("100 TB", "$2,264", "$660", "$158", "14.3×"),
-            ("1 PB", "$22,636", "$6,601", "$1,579", "14.3×"),
+            ("10 TB", "$226", "—", "$16", "14.3×"),
+            ("100 TB", "$2,264", "—", "$158", "14.3×"),
+            ("1 PB", "$22,636", "—", "$1,579", "14.3×"),
         ],
         "tco_note": "GCP us-central1 · SSD $0.17/GB · GCS $0.02/GB · Hot SSD active-parts baseline",
     }
@@ -497,11 +508,28 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
     tc_qps, tc_dp50 = _catd(tc_res)
     chh_qps, chh_dp50 = _catd(chh_res)
     chc_qps, chc_dp50 = _catd(chc_res)
-    cold_qps_ratio = (tc_qps / chc_qps) if (tc_qps > 0 and chc_qps > 0) else 214.2
+    # A cold QPS comparison needs a measured ClickHouse cold stress run.
+    cold_qps_ratio = (tc_qps / chc_qps) if (tc_qps > 0 and chc_qps > 0) else None
 
-    ch_cold_ratio = float(chc.get("compression_ratio") or 3.03)
-    tj_cold_ratio = float(tc.get("compression_ratio") or 12.67)
-    cold_size_ratio = (_gb(chc) / _gb(tc)) if (_gb(chc) > 0 and _gb(tc) > 0) else (tj_cold_ratio / max(0.1, ch_cold_ratio))
+    # Every ratio below comes from the report itself; none falls back to a constant.
+    tj_cold_ratio = float(tc.get("compression_ratio") or 0.0)
+    # Only a measured ClickHouse cold footprint backs a TrajectDB-vs-ClickHouse cold ratio.
+    # Without one, compare against the measured ClickHouse hot footprint instead.
+    cold_size_ratio = (_gb(chc) / _gb(tc)) if (_gb(chc) > 0 and _gb(tc) > 0) else None
+    if cold_size_ratio is not None:
+        curve_ch_label = "ClickHouse Cold GCS"
+        ch_curve_gb = _gb(chc)
+        ch_curve_ratio = float(chc.get("compression_ratio") or 0.0)
+    else:
+        curve_ch_label = "ClickHouse Hot SSD"
+        ch_curve_gb = _gb(chh)
+        ch_curve_ratio = float(chh.get("compression_ratio") or 0.0)
+    if _gb(tc) <= 0 or tj_cold_ratio <= 0 or ch_curve_gb <= 0 or ch_curve_ratio <= 0:
+        raise SystemExit(
+            f"{bench_json}: the report needs a measured TrajectDB cold footprint and a measured "
+            "ClickHouse cold or hot footprint (stored_gb and compression_ratio) to draw the comparison"
+        )
+    ch_vs_tj = ch_curve_gb / _gb(tc)
 
     scaling_curve = []
     for row in tco.get("linear_scaling_curve") or []:
@@ -509,15 +537,15 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
         is_meas = str(row.get("status", "")).lower().startswith("meas")
         raw_lbl = str(row.get("scale", "")).split("(")[0].strip()
         lbl_s = raw_lbl.replace(" Raw", "").replace("x", "×")
-        if is_meas and "200" in lbl_s and _gb(tc) > 0 and _gb(chc) > 0:
+        if is_meas and "200" in lbl_s:
             tgb = round(_gb(tc), 2)
-            cgb = round(_gb(chc), 2)
+            cgb = round(ch_curve_gb, 2)
         elif is_meas and row.get("traject_stored_gb"):
             tgb = float(row["traject_stored_gb"])
-            cgb = round(tgb * cold_size_ratio, 2)
+            cgb = round(tgb * ch_vs_tj, 2)
         else:
             tgb = round(rgb / max(0.1, tj_cold_ratio), 2)
-            cgb = round(rgb / max(0.1, ch_cold_ratio), 2)
+            cgb = round(rgb / max(0.1, ch_curve_ratio), 2)
         scaling_curve.append({
             "label": lbl_s,
             "raw_gb": rgb,
@@ -527,6 +555,7 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
         })
     if not scaling_curve:
         scaling_curve = default["scaling_curve"]
+        curve_ch_label = default["curve_ch_label"]
 
     tco_rows = []
     for row in tco.get("tco_projections") or []:
@@ -539,24 +568,40 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
         tj_gcs_cost = float((eng.get("traject_cold") or {}).get("storage_cost_usd_mo") or 0.0)
         savings = f"{ch_ssd_cost / tj_gcs_cost:.1f}×" if (ch_ssd_cost > 0 and tj_gcs_cost > 0) else "—"
         short_tier = tier.split("(")[0].replace(" Raw", "").strip()
-        tco_rows.append((short_tier, f"${ch_ssd_cost:,.0f}", f"${ch_gcs_cost:,.0f}", f"${tj_gcs_cost:,.0f}", savings))
+        # A report without a ClickHouse cold engine has no CH GCS cost; show none, not $0.
+        ch_gcs_s = f"${ch_gcs_cost:,.0f}" if ch_gcs_cost > 0 else "—"
+        tco_rows.append((short_tier, f"${ch_ssd_cost:,.0f}", ch_gcs_s, f"${tj_gcs_cost:,.0f}", savings))
     if not tco_rows:
         tco_rows = default["tco_rows"]
+
+    if cold_size_ratio is not None:
+        callout_value = f"{cold_size_ratio:.2f}×"
+        callout_label = "Smaller cold GCS footprint"
+        cold_ratio_detail = f"{_gb(tc):.2f} GB vs {_gb(chc):.2f} GB ClickHouse"
+        hero_cold_kpi = (callout_value, "Smaller cold GCS", f"{_gb(tc):.1f} GB vs {_gb(chc):.1f} GB ClickHouse")
+        tco_note = f"GCP us-central1 · SSD $0.17/GB · GCS $0.02/GB · {cold_size_ratio:.2f}× less"
+    else:
+        callout_value = f"{tj_cold_ratio:.2f}×"
+        callout_label = "Cold GCS compression"
+        cold_ratio_detail = f"{_gb(tc):.2f} GB on {raw_gb:,.2f} GB raw JSON"
+        hero_cold_kpi = (callout_value, "Cold GCS compression", cold_ratio_detail)
+        tco_note = "GCP us-central1 · SSD $0.17/GB · GCS $0.02/GB · no ClickHouse cold measurement"
 
     return {
         "mode": "bench_200x",
         "title": f"TrajectDB vs ClickHouse — {total_spans / 1e6:.2f}M spans, Hot SSD and Cold GCS",
         "subtitle": f"{total_spans:,} spans · {raw_gb:,.1f} GB raw JSON · {shards} shards · {parity_ok}/{parity_tot} exact parity",
         "hero_kpis": [
-            (f"{cold_size_ratio:.2f}×", "Smaller cold GCS", f"{_gb(tc):.1f} GB vs {_gb(chc):.1f} GB ClickHouse"),
+            hero_cold_kpi,
             (f"{tc_qps:,.0f} QPS", "Cold GCS 32-worker stress", "20.1 ms NVMe P50 · 0.00% errors"),
             ("5.55 GB/s", "Post-quantum TAE3 Suite 6", "FIPS 203 ML-KEM-768 · Pure Rust"),
             _rust_test_fn_kpi(),
         ],
         "storage_bars": storage_bars,
         "storage_lead": f"Measured 4-way footprint on {raw_gb:,.1f} GB raw JSON",
-        "cold_size_ratio": cold_size_ratio,
-        "cold_ratio_detail": f"{_gb(tc):.2f} GB vs {_gb(chc):.2f} GB ClickHouse",
+        "callout_value": callout_value,
+        "callout_label": callout_label,
+        "cold_ratio_detail": cold_ratio_detail,
         "storage_secondary": [
             ("NVMe cache ring (stateless cold pod)", "20.1 ms Cold P50 · 0 local .tseg files"),
             ("RLVR Merkle forest & Edge WASM", "17.7× faster RLVR (0 reads) · 212 KiB gzip WASM"),
@@ -571,9 +616,10 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
         "parity_ok": parity_ok,
         "parity_tot": parity_tot,
         "cold_qps_ratio": cold_qps_ratio,
+        "curve_ch_label": curve_ch_label,
         "scaling_curve": scaling_curve,
         "tco_rows": tco_rows,
-        "tco_note": f"GCP us-central1 · SSD $0.17/GB · GCS $0.02/GB · {cold_size_ratio:.2f}× less",
+        "tco_note": tco_note,
     }
 
 
@@ -1006,8 +1052,8 @@ def render_benchmark_comparison(out_path: Path, data: dict[str, Any]) -> int:
     # Highlight Callout (clean hairline ruled band, no neon box)
     hl_y0 = 472
     draw.line(((p1[0] + 18) * S, hl_y0 * S, (p1[2] - 18) * S, hl_y0 * S), fill=(*row_div, 255), width=max(1, S))
-    draw_text_xy(draw, 76, hl_y0 + 18, f"{data['cold_size_ratio']:.2f}×", fonts.get("display_light", 38), S, BLUE_2, anchor="lt", tracking_em=-0.04)
-    draw_text_xy(draw, 198, hl_y0 + 20, "Smaller cold GCS footprint", fonts.get("sans_med", 14), S, TEXT_PRIMARY, anchor="lt")
+    draw_text_xy(draw, 76, hl_y0 + 18, data["callout_value"], fonts.get("display_light", 38), S, BLUE_2, anchor="lt", tracking_em=-0.04)
+    draw_text_xy(draw, 198, hl_y0 + 20, data["callout_label"], fonts.get("sans_med", 14), S, TEXT_PRIMARY, anchor="lt")
     draw_text_xy(draw, 198, hl_y0 + 44, data["cold_ratio_detail"], fonts.get("mono_reg", 11.5), S, TEXT_MUTED, anchor="lt")
 
     # Secondary verified facts (hairline rows)
@@ -1121,11 +1167,14 @@ def render_benchmark_comparison(out_path: Path, data: dict[str, Any]) -> int:
         GOOD,
         anchor="lm",
     )
+    proof_line = "0.00% errors · 0 OOMs · 0 PII"
+    if data["cold_qps_ratio"] is not None:
+        proof_line += f" · {data['cold_qps_ratio']:.0f}× cold QPS vs ClickHouse"
     draw_text_xy(
         draw,
         578,
         758,
-        f"0.00% errors · 0 OOMs · 0 PII · {data['cold_qps_ratio']:.0f}× cold QPS vs ClickHouse",
+        proof_line,
         fonts.get("mono_reg", 10.5),
         S,
         TEXT_DIM,
@@ -1140,7 +1189,7 @@ def render_benchmark_comparison(out_path: Path, data: dict[str, Any]) -> int:
         title_left_color=TEXT_PRIMARY,
         title_right_color=TEXT_DIM,
     )
-    draw_text_xy(draw, 1106, y3 + 16, "Cold storage growth (solid measured, dashed linear)", fonts.get("sans_reg", 13), S, TEXT_SOFT, anchor="lt")
+    draw_text_xy(draw, 1106, y3 + 16, "Storage growth (solid measured, dashed linear)", fonts.get("sans_reg", 13), S, TEXT_SOFT, anchor="lt")
 
     # Log-scale plot box
     plot_box = (1106, y3 + 46, 1524, 480)
@@ -1211,7 +1260,7 @@ def render_benchmark_comparison(out_path: Path, data: dict[str, Any]) -> int:
     tj_end = curve[-1]["traject_gb"] if curve else 1.0
     sav_pct = max(0.0, (1.0 - tj_end / max(0.001, ch_end)) * 100.0)
     draw.rounded_rectangle((1162 * S, (y3 + 66) * S, 1174 * S, (y3 + 72) * S), radius=2 * S, fill=(*STEEL_MID, 255))
-    draw_text_xy(draw, 1180, y3 + 69, "ClickHouse Cold GCS", fonts.get("mono_reg", 10), S, TEXT_MUTED, anchor="lm")
+    draw_text_xy(draw, 1180, y3 + 69, data["curve_ch_label"], fonts.get("mono_reg", 10), S, TEXT_MUTED, anchor="lm")
     draw.rounded_rectangle((1162 * S, (y3 + 84) * S, 1174 * S, (y3 + 90) * S), radius=2 * S, fill=(*BLUE_2, 255))
     draw_text_xy(draw, 1180, y3 + 87, f"TrajectDB Cold GCS (-{sav_pct:.0f}%)", fonts.get("mono_reg", 10), S, BLUE_2, anchor="lm")
 
@@ -1741,8 +1790,9 @@ def _rust_test_fn_kpi() -> tuple[str, str, str]:
 
     The figure is a static source count (count_rust_test_fns: non-ignored
     #[test]/#[tokio::test] functions in src/ and tests/). It can be lower than
-    the tests.svg badge, which also counts ignored tests. It is not a pass
-    count from a CI run, so the label says
+    the tests.svg badge, which write_initial_metric_badges renders with
+    metric_badges.render_test_badge and which also counts ignored tests. It is
+    not a pass count from a CI run, so the label says
     "test functions" and never "verified" or "pass", and no literal is used.
     """
     repo_root = Path(__file__).resolve().parent.parent
@@ -1754,19 +1804,19 @@ def _rust_test_fn_kpi() -> tuple[str, str, str]:
 def write_initial_metric_badges(metrics_dir: Path) -> list[Path]:
     metrics_dir.mkdir(parents=True, exist_ok=True)
     repo_root = Path(__file__).resolve().parent.parent
-    test_count = count_rust_test_fns(repo_root)
-    tests_val = f"{test_count:,} test fns" if test_count > 0 else "unknown"
     specs = [
         ("downloads.svg", "downloads", "live via CI", "#8FB0FF", "#F4F6FA"),
         ("docker-pulls.svg", "ghcr / docker", "amd64 + arm64", "#8FB0FF", "#F4F6FA"),
         ("packages.svg", "private sdks", "py · npm · go", "#4F7BFF", "#F4F6FA"),
-        ("tests.svg", "rust tests", tests_val, "#34D399", "#F4F6FA"),
     ]
     written: list[Path] = []
     for fname, label, val, dot_hex, val_hex in specs:
         p = metrics_dir / fname
         p.write_text(make_r16_svg_badge(label, val, dot_hex, val_hex), encoding="utf-8")
         written.append(p)
+    # scripts/check_docs_site.py requires the committed tests.svg to equal
+    # metric_badges.render_test_badge(), so write it with that renderer.
+    written.append(write_test_badge(metrics_dir, repo_root))
     return written
 
 

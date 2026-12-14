@@ -304,7 +304,38 @@ fn should_skip_backup_rel(rel: &str) -> bool {
         // VACUUM's private index staging. A directory removed between read_dir
         // and is_dir() is listed as a file.
         || rel.starts_with("indexes/.vacuum-")
+        || is_atomic_write_staging(fname)
         || fname == ".DS_Store"
+}
+
+/// `<final>.tmp.<pid>.<seq>`: the private file an atomic writer fills and then
+/// renames onto `<final>` (`.tidx` and `.tdv` sidecars, the index watermark,
+/// custom-table `.ctidx`). Segment merges and background flushes write these
+/// outside every lock backup holds, so one listed by capture can be renamed
+/// away before it is pinned. It is never live: the published `<final>` is.
+fn is_atomic_write_staging(fname: &str) -> bool {
+    let mut parts = fname.rsplitn(3, '.');
+    let digits = |s: Option<&str>| {
+        s.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    };
+    digits(parts.next())
+        && digits(parts.next())
+        && parts
+            .next()
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|head| !head.is_empty())
+}
+
+/// Name the source path in an I/O error raised while capturing it, so a file that
+/// vanishes mid-capture can be identified. The `Io` variant and its kind are kept.
+fn with_capture_path(err: DbError, path: &Path) -> DbError {
+    match err {
+        DbError::Io(e) => DbError::Io(std::io::Error::new(
+            e.kind(),
+            format!("backup capture of '{}': {e}", path.display()),
+        )),
+        other => other,
+    }
 }
 
 /// Segment and evaluation SST files the published catalog references. A
@@ -1052,14 +1083,20 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
     let mut captured = Vec::with_capacity(sources.len());
     for (rel, source) in sources {
         let (source, len) = if online && (is_tape(&source) || tape_files.contains(rel.as_str())) {
-            let file = File::open(&source)?;
-            let len = file.metadata()?.len();
+            let file = File::open(&source).map_err(|e| with_capture_path(e.into(), &source))?;
+            let len = file
+                .metadata()
+                .map_err(|e| with_capture_path(e.into(), &source))?
+                .len();
             (CapturedSource::Tape(file), len)
         } else {
-            let len = source.metadata()?.len();
+            let len = source
+                .metadata()
+                .map_err(|e| with_capture_path(e.into(), &source))?
+                .len();
             let path = if let Some(pins) = &pins {
                 let pin = pins.0.join(captured.len().to_string());
-                pin_file(&source, &pin, len)?;
+                pin_file(&source, &pin, len).map_err(|e| with_capture_path(e, &source))?;
                 pin
             } else {
                 source
@@ -1585,8 +1622,8 @@ fn collect_files_recursive(
     if !cur.exists() {
         return Ok(());
     }
-    for entry in fs::read_dir(cur)? {
-        let entry = entry?;
+    for entry in fs::read_dir(cur).map_err(|e| with_capture_path(e.into(), cur))? {
+        let entry = entry.map_err(|e| with_capture_path(e.into(), cur))?;
         let p: PathBuf = entry.path();
         // The work directory can include a retired generation with erased
         // payloads or an incomplete replacement. Only chunks/ is published.
@@ -1950,6 +1987,85 @@ mod tests {
         capture_backup(&src, &unfiltered, false).unwrap().copy().unwrap();
         assert!(unfiltered.join("segments/seg_00000004.tseg").exists());
         assert!(should_skip_backup_rel("indexes/.vacuum-0123abcd"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // A merge build or background flush writes `<final>.tmp.<pid>.<seq>` (the `.tidx`
+    // and `.tdv` sidecar writers, the index watermark) outside every lock backup
+    // holds, then renames it onto `<final>`. LiveFiles does not recognize those names
+    // as segment-family files, so capture used to list one and fail with a bare
+    // NotFound once the rename won. A vanished live file still fails, by name.
+    #[test]
+    fn online_capture_skips_atomic_write_staging_and_names_a_vanished_live_file() {
+        let root = std::env::temp_dir().join(format!("tra424-stage-{}", SpanId::new_random().to_hex()));
+        let src = root.join("db");
+        let write = |rel: &str, bytes: &[u8]| {
+            let path = src.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        write("segments/MANIFEST", b"flushed_lsn=9\nnext_seg=3\nseg=seg_00000001.tseg\n");
+        let live = [
+            "indexes/watermark.lsn",
+            "segments/MANIFEST",
+            "segments/seg_00000001.tidx",
+            "segments/seg_00000001.tseg",
+            "segments/seg_00000001.tseg.tdv",
+        ];
+        let staging = [
+            "indexes/watermark.lsn.tmp.4242.9",
+            "segments/seg_00000001.tseg.tdv.tmp.4242.8",
+            "segments/seg_00000002.tidx.tmp.4242.7",
+        ];
+        for rel in live.iter().chain(&staging) {
+            if !rel.ends_with("MANIFEST") {
+                write(rel, rel.as_bytes());
+            }
+        }
+
+        // Every staging file is renamed away between listing and pinning.
+        VANISH_AFTER_LISTING.with_borrow_mut(|rels| {
+            rels.extend(staging.iter().map(|rel| rel.to_string()));
+        });
+        let backup = root.join("b1");
+        capture_backup(&src, &backup, true).unwrap().copy().unwrap();
+        let mut captured = Vec::new();
+        collect_files_recursive(&backup, &backup, None, &mut captured).unwrap();
+        captured.retain(|rel| rel != "BACKUP_MANIFEST.json");
+        captured.sort();
+        assert_eq!(captured, live);
+        verify_backup(&backup).unwrap();
+
+        // A live sidecar that vanishes fails the capture and the error names it.
+        VANISH_AFTER_LISTING.with_borrow_mut(|rels| rels.push("segments/seg_00000001.tidx".into()));
+        let failed = root.join("b2");
+        let err = capture_backup(&src, &failed, true)
+            .err()
+            .expect("a vanished live file must fail the capture");
+        assert!(
+            matches!(&err, DbError::Io(e) if e.kind() == std::io::ErrorKind::NotFound),
+            "{err}"
+        );
+        assert!(err.to_string().contains("seg_00000001.tidx"), "{err}");
+        assert!(!failed.join("BACKUP_MANIFEST.json").exists());
+
+        // Only the exact `<name>.tmp.<digits>.<digits>` staging shape is skipped.
+        for skipped in [
+            "segments/seg_00000002.tidx.tmp.4242.7",
+            "indexes/watermark.lsn.tmp.1.0",
+            "custom_tables/t/x.ctidx.tmp.77.3",
+        ] {
+            assert!(should_skip_backup_rel(skipped), "{skipped}");
+        }
+        for kept in [
+            "segments/seg_00000002.tidx",
+            "custom_tables/t/a.tmp.b",
+            "custom_tables/t/x.tmp.12",
+            "custom_tables/t/.tmp.1.2",
+            "custom_tables/t/x.tmp.1.2.wal",
+        ] {
+            assert!(!should_skip_backup_rel(kept), "{kept}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -539,7 +539,10 @@ struct WorkQueueState {
     closed: bool,
 }
 
-const DEFAULT_ADMISSION_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest time a newly accepted connection may wait in the admission queue for a worker before
+/// an overflow thread answers it with `503` + `Retry-After: 1` (standalone and coordinator
+/// listeners).
+pub(crate) const DEFAULT_ADMISSION_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct WorkQueue {
     inner: Mutex<WorkQueueState>,

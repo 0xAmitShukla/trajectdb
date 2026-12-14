@@ -1,7 +1,7 @@
 site_name: TrajectDB Documentation
 site_description: >-
-  Install and operate TrajectDB, ingest traces and evaluation data, query
-  tables, and check storage, protocol and SQL compatibility.
+  Built for LLM & AI Agent Trajectories, Flexible Like ClickHouse — One Pure-Rust
+  Database for Trajectories, Evals, Embeddings, Robotics & Arbitrary Disk-Backed Tables.
 site_url: https://future-agi.github.io/trajectdb/
 repo_url: https://github.com/future-agi/trajectdb
 repo_name: future-agi/trajectdb

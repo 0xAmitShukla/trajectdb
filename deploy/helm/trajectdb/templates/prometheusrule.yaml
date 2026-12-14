@@ -195,8 +195,8 @@ spec:
             severity: warning
             component: rebalancer
           annotations:
-            summary: "TrajectDB online shard split aborted in {{ $ns }}"
-            description: "One or more library-driven online shard splits aborted and rolled back in the last 15m; inspect rebalancer journal and shard health."
+            summary: "TrajectDB manual shard rebalance aborted in {{ $ns }}"
+            description: "One or more manual POST /api/v1/cluster/rebalance migrations failed before cutover or were aborted by an operator (POST /api/v1/cluster/rebalance/abort) in the last 15m; preserve the coordinator's active_migration.json and inspect shard health."
             runbook_url: "{{ $runbook }}/rebalancer-split-aborted"
 
     - name: trajectdb.pitr.and.jobs

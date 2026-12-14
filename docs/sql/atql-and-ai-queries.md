@@ -144,7 +144,7 @@ TrajectDB integrates **`.tidx` Unicode FST full-text search**, **BM25 inverted i
 - `-word` excludes spans containing all of the operand's tokens, so `-gpt-4o` excludes spans with both `gpt` and `4o`.
 - `word*` is a prefix: every word before the last must be present exactly and the last is prefix-matched against whole identifiers, so `gpt-4*` matches `gpt-4o`, `rate_lim*` matches `rate_limit` and `StripeCard*` matches `StripeCardError`.
 - `-word*` excludes spans that hold the exact words before the last and a word starting with the last, so `-time*` also excludes `timeout`.
-- An operand with nothing to match (a bare `-`, `*` or `-*`, or one made only of punctuation such as `-!!`) is rejected with an `Invalid argument` error instead of being ignored.
+- An operand with nothing to match (a bare `-`, `*` or `-*`, or one made only of punctuation such as `!!!` or `-!!`) is rejected with an `Invalid argument` error instead of being ignored.
 
 ### Examples
 

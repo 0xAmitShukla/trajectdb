@@ -334,8 +334,13 @@ fn check_multi_raft_replica_http_write_guard(req: &HttpRequest) -> Option<HttpRe
                     }
                 }
             }
+            // Classify the text the handler runs: it strips a trailing `FORMAT <fmt>` /
+            // `SETTINGS ...` first, which would otherwise make a write fail to parse here and
+            // pass the first-word fallback (`TRA-15`). The unstripped text is checked too.
+            let (handler_sql, _) = strip_trailing_clickhouse_format(&sql_text);
             !sql_text.trim().is_empty()
-                && !crate::query::executor::is_read_only_sql_allow_parse_err(&sql_text)
+                && (!crate::query::executor::is_read_only_sql_allow_parse_err(&sql_text)
+                    || !crate::query::executor::is_read_only_sql_allow_parse_err(&handler_sql))
         };
         if is_mutating {
             let qid = resolve_clickhouse_query_id(req);
@@ -1709,14 +1714,10 @@ fn handle_dynamic_routes(
         return match segs[4] {
             "tree" => match db.get_trace_tree(&tid) {
                 Ok(t) => {
-                    let mut jv = t.to_json();
-                    if let (JsonValue::Object(map), Some(root)) = (&mut jv, t.roots.first()) {
-                        map.insert(
-                            "trace_id".into(),
-                            JsonValue::String(root.span.display_trace_id().into_owned()),
-                        );
-                    }
-                    HttpResponse::json(200, jv.to_canonical_string())
+                    // TRA-384: written without a nested `JsonValue`, whose serializer and drop
+                    // recurse per level and would overflow this worker's stack on a deep chain.
+                    let display_tid = t.roots.first().map(|root| root.span.display_trace_id());
+                    HttpResponse::json(200, t.to_canonical_json(display_tid.as_deref()))
                 }
                 Err(e) => db_err_json_resp(&e),
             },
@@ -4611,20 +4612,45 @@ impl<'a> SqlWriteReceipt<'a> {
         }
     }
 
-    fn finish(mut self, response: HttpResponse) -> HttpResponse {
-        if (200..300).contains(&response.status)
-            && response.stream.is_none()
-            && let Some(key) = self.key.take()
-        {
-            self.db.finish_idempotency(
-                &key,
-                Some(CachedIdempResponse {
-                    status: response.status,
-                    content_type: response.content_type,
-                    body: response.body.clone(),
-                }),
-            );
+    fn finish(mut self, mut response: HttpResponse) -> HttpResponse {
+        if !(200..300).contains(&response.status) {
+            return response;
         }
+        // A replicated apply keeps its streamed reply and caches nothing, as before:
+        // what a committed log entry returns must not depend on this binary version.
+        if response.stream.is_some()
+            && (crate::engine::in_replicated_apply()
+                || crate::cluster::multi_raft::current_raft_apply_entry().is_some())
+        {
+            return response;
+        }
+        let Some(key) = self.key.take() else {
+            return response;
+        };
+        // A keyed write must be replayable, so buffer a streamed reply (ClickHouse
+        // `JSONEachRow` / `JSONStringsEachRow` output) before caching it. Requests
+        // without a reservation (no key, read-only SQL) keep streaming.
+        if let Some(stream) = response.stream.take() {
+            let mut body = Vec::new();
+            for chunk in stream {
+                match chunk {
+                    Ok(bytes) => body.extend_from_slice(&bytes),
+                    Err(e) => {
+                        self.db.finish_idempotency(&key, None);
+                        return query_error_response(&e);
+                    }
+                }
+            }
+            response.body = body;
+        }
+        self.db.finish_idempotency(
+            &key,
+            Some(CachedIdempResponse {
+                status: response.status,
+                content_type: response.content_type,
+                body: response.body.clone(),
+            }),
+        );
         response
     }
 }
@@ -9200,8 +9226,11 @@ fn handle_cdc_stream(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(100);
     let fmt = parse_query_param(&req.query, "format").unwrap_or_else(|| "sse".into());
-    let events = match db.poll_events_checked(channel.as_deref(), since_seq, limit) {
-        Ok(Ok(e)) => e,
+    // TRA-365: the head header is read under the same bus lock as the page. A second read
+    // after the poll could include an event published in between that is not in the page.
+    let polled = db.poll_events_checked_with_head(channel.as_deref(), since_seq, limit);
+    let (events, page_head_seq) = match polled {
+        Ok(Ok(page)) => page,
         Ok(Err(cursor_err)) => {
             use crate::streaming::StreamCursorError;
             let (code_str, gap_hdr, oldest_hdr, head_hdr, dropped_val) = match &cursor_err {
@@ -9257,7 +9286,7 @@ fn handle_cdc_stream(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
         }
         Err(e) => return HttpResponse::error_json(500, &e.to_string()),
     };
-    let head_seq_hdr = db.stream_head_seq().to_string();
+    let head_seq_hdr = page_head_seq.to_string();
     if fmt.eq_ignore_ascii_case("json") {
         let arr = JsonValue::Array(events.iter().map(|e| e.to_json()).collect());
         return HttpResponse::json(200, arr.to_canonical_string())
@@ -11774,6 +11803,36 @@ fn quote_migration_ident(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
 }
 
+/// Split a view, materialized view or dictionary name into its optional database and its object
+/// name. The parser keeps a qualified name as one joined `db.name` string. Binding splits it at the
+/// first dot and keeps only the object name in the catalog (`query::namespace::split_name`).
+///
+/// Inside Raft apply (`ApplyLocalHttpWrite`) the name stays whole, so a committed log entry
+/// classifies, quotes and rolls back exactly as binaries before this split did.
+fn split_migration_object_name(name: &str) -> (Option<&str>, &str) {
+    if crate::engine::in_replicated_apply() {
+        return (None, name);
+    }
+    match name.split_once('.') {
+        Some((database, object)) => (Some(database), object),
+        None => (None, name),
+    }
+}
+
+/// Quote a view, materialized view or dictionary name for a migration inverse `DROP`. `DROP`
+/// rejects a quoted identifier that contains a dot, so a qualified name quotes each part on its
+/// own, as the custom-table inverse does.
+fn quote_migration_object_name(name: &str) -> String {
+    match split_migration_object_name(name) {
+        (Some(database), object) => format!(
+            "{}.{}",
+            quote_migration_ident(database),
+            quote_migration_ident(object)
+        ),
+        (None, object) => quote_migration_ident(object),
+    }
+}
+
 fn migration_error_class(e: &crate::error::DbError) -> &'static str {
     use crate::error::DbError;
     match e {
@@ -11849,27 +11908,35 @@ fn classify_migration_stmt_before_exec(
                 (Some(format!("DROP TABLE IF EXISTS {qn}")), false)
             }
         }
+        // Views, materialized views and dictionaries are looked up by the object name that binding
+        // stores (`default.v` is stored as `v`), so a qualified CREATE over an existing object is
+        // never treated as new and dropped on rollback.
         Statement::CreateView {
             name, or_replace, ..
         } => {
+            let (_, object) = split_migration_object_name(name);
             let preexisted = db
                 .list_materialized_views()
                 .ok()
-                .is_some_and(|vs| vs.iter().any(|mv| mv.name.eq_ignore_ascii_case(name)));
+                .is_some_and(|vs| vs.iter().any(|mv| mv.name.eq_ignore_ascii_case(object)));
             if preexisted {
                 (None, *or_replace)
             } else {
                 (
-                    Some(format!("DROP VIEW IF EXISTS {}", quote_migration_ident(name))),
+                    Some(format!(
+                        "DROP VIEW IF EXISTS {}",
+                        quote_migration_object_name(name)
+                    )),
                     false,
                 )
             }
         }
         Statement::CreateMaterializedView { name, .. } => {
+            let (_, object) = split_migration_object_name(name);
             let preexisted = db
                 .list_materialized_views()
                 .ok()
-                .is_some_and(|vs| vs.iter().any(|mv| mv.name.eq_ignore_ascii_case(name)));
+                .is_some_and(|vs| vs.iter().any(|mv| mv.name.eq_ignore_ascii_case(object)));
             if preexisted {
                 // Legacy CREATE MATERIALIZED VIEW replaces an existing view, so the applied record
                 // must be kept.
@@ -11878,7 +11945,7 @@ fn classify_migration_stmt_before_exec(
                 (
                     Some(format!(
                         "DROP MATERIALIZED VIEW IF EXISTS {}",
-                        quote_migration_ident(name)
+                        quote_migration_object_name(name)
                     )),
                     false,
                 )
@@ -11887,14 +11954,15 @@ fn classify_migration_stmt_before_exec(
         Statement::CreateClickHouseMv {
             name, or_replace, ..
         } => {
-            let preexisted = db.mv_catalog().get_mv(name).ok().flatten().is_some();
+            let (_, object) = split_migration_object_name(name);
+            let preexisted = db.mv_catalog().get_mv(object).ok().flatten().is_some();
             if preexisted {
                 (None, *or_replace)
             } else {
                 (
                     Some(format!(
                         "DROP MATERIALIZED VIEW IF EXISTS {}",
-                        quote_migration_ident(name)
+                        quote_migration_object_name(name)
                     )),
                     false,
                 )
@@ -11903,9 +11971,10 @@ fn classify_migration_stmt_before_exec(
         Statement::CreateDictionary {
             name, or_replace, ..
         } => {
+            let (_, object) = split_migration_object_name(name);
             let preexisted = db
                 .dictionaries()
-                .get_dictionary(name)
+                .get_dictionary(object)
                 .ok()
                 .flatten()
                 .is_some();
@@ -11915,7 +11984,7 @@ fn classify_migration_stmt_before_exec(
                 (
                     Some(format!(
                         "DROP DICTIONARY IF EXISTS {}",
-                        quote_migration_ident(name)
+                        quote_migration_object_name(name)
                     )),
                     false,
                 )
@@ -20847,6 +20916,205 @@ mod edge_sync_tests {
     }
 
     #[test]
+    fn test_migration_inverse_quotes_each_part_of_db_qualified_view_mv_and_dictionary_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_qual_inv_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let post_json = |path: &str, body: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+        };
+        let view_exists = |name: &str| {
+            db.list_materialized_views()
+                .unwrap()
+                .iter()
+                .any(|mv| mv.name == name)
+        };
+
+        // 1. A qualified name is kept as one joined `db.name` string. The inverse quotes each part
+        //    on its own and parses back to that joined name; a single quoted `db.name` does not
+        //    parse as DROP at all.
+        for (sql, expected, joined) in [
+            (
+                "CREATE VIEW default.v_cls AS SELECT count() AS n FROM spans",
+                "DROP VIEW IF EXISTS `default`.`v_cls`",
+                "default.v_cls",
+            ),
+            (
+                "CREATE MATERIALIZED VIEW default.mv_cls AS SELECT count(*) AS n FROM spans",
+                "DROP MATERIALIZED VIEW IF EXISTS `default`.`mv_cls`",
+                "default.mv_cls",
+            ),
+            (
+                "CREATE MATERIALIZED VIEW default.chmv_cls ENGINE = AggregatingMergeTree() ORDER BY model AS SELECT model, countState() AS c FROM spans GROUP BY model",
+                "DROP MATERIALIZED VIEW IF EXISTS `default`.`chmv_cls`",
+                "default.chmv_cls",
+            ),
+            (
+                "CREATE DICTIONARY default.d_cls (id String, label String DEFAULT '') PRIMARY KEY id LAYOUT(HASHED())",
+                "DROP DICTIONARY IF EXISTS `default`.`d_cls`",
+                "default.d_cls",
+            ),
+        ] {
+            let stmt = crate::query::parser::parse_query(sql).unwrap();
+            let (inverse, irreversible) = classify_migration_stmt_before_exec(&db, &stmt);
+            assert!(!irreversible, "{sql}");
+            assert_eq!(inverse.as_deref(), Some(expected), "{sql}");
+            match crate::query::parser::parse_query(expected) {
+                Ok(crate::query::ast::Statement::DropMaterializedView { name, if_exists })
+                | Ok(crate::query::ast::Statement::DropDictionary { name, if_exists }) => {
+                    assert!(if_exists, "{expected}");
+                    assert_eq!(name, joined, "{expected}");
+                }
+                other => panic!("inverse must parse as a DROP: {expected}: {other:?}"),
+            }
+        }
+        assert!(crate::query::parser::parse_query("DROP VIEW IF EXISTS `default.v_cls`").is_err());
+
+        // 2. Record, then roll back through the endpoint: the qualified view and the legacy
+        //    materialized view are dropped and the record is removed.
+        let rec_resp = post_json(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"20261214_q3","name":"qualified_views","statements":["CREATE VIEW default.v_mig AS SELECT count() AS n FROM spans","CREATE MATERIALIZED VIEW default.mv_mig AS SELECT count(*) AS n FROM spans"]}"#,
+        );
+        assert_eq!(
+            rec_resp.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&rec_resp.body)
+        );
+        let rec_json = json::parse(std::str::from_utf8(&rec_resp.body).unwrap()).unwrap();
+        assert_eq!(
+            rec_json.get("has_irreversible").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        let inverses = rec_json
+            .get("created_inverses")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(
+            inverses,
+            &vec![
+                JsonValue::String("DROP MATERIALIZED VIEW IF EXISTS `default`.`mv_mig`".into()),
+                JsonValue::String("DROP VIEW IF EXISTS `default`.`v_mig`".into()),
+            ]
+        );
+        assert!(view_exists("v_mig"), "binding stores the view as v_mig");
+        assert!(view_exists("mv_mig"), "binding stores the view as mv_mig");
+
+        let rb_body = format!(
+            r#"{{"version":"20261214_q3","inverse_sqls":{}}}"#,
+            JsonValue::Array(inverses.to_vec()).to_canonical_string()
+        );
+        let rb_resp = post_json("/api/v1/admin/migrations/rollback", &rb_body);
+        assert_eq!(
+            rb_resp.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&rb_resp.body)
+        );
+        let rb_json = json::parse(std::str::from_utf8(&rb_resp.body).unwrap()).unwrap();
+        assert_eq!(rb_json.get("removed").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(rb_json.get("inverse_executed").and_then(|v| v.as_i64()), Some(2));
+        assert!(db.migrations().get_applied("20261214_q3").unwrap().is_none());
+        assert!(!view_exists("v_mig"));
+        assert!(!view_exists("mv_mig"));
+
+        // 3. A qualified CREATE over an existing view is not new: no inverse may drop it, and
+        //    OR REPLACE keeps the applied record.
+        db.query("CREATE VIEW keep_v AS SELECT count() AS n FROM spans")
+            .unwrap();
+        let ine_resp = post_json(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"20261214_q4","name":"qualified_ine","statements":["CREATE VIEW IF NOT EXISTS default.keep_v AS SELECT count() AS n FROM spans"]}"#,
+        );
+        assert_eq!(
+            ine_resp.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&ine_resp.body)
+        );
+        let ine_json = json::parse(std::str::from_utf8(&ine_resp.body).unwrap()).unwrap();
+        assert_eq!(
+            ine_json.get("has_irreversible").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        let ine_inverses = ine_json
+            .get("created_inverses")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert!(
+            ine_inverses.is_empty(),
+            "pre-existing view must never appear in created_inverses: {ine_inverses:?}"
+        );
+        let repl_resp = post_json(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"20261214_q5","name":"qualified_replace","statements":["CREATE OR REPLACE VIEW default.keep_v AS SELECT count() AS m FROM spans"]}"#,
+        );
+        assert_eq!(
+            repl_resp.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&repl_resp.body)
+        );
+        let repl_json = json::parse(std::str::from_utf8(&repl_resp.body).unwrap()).unwrap();
+        assert_eq!(
+            repl_json.get("has_irreversible").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let repl_inverses = repl_json
+            .get("created_inverses")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert!(
+            repl_inverses.is_empty(),
+            "replaced view must never appear in created_inverses: {repl_inverses:?}"
+        );
+        assert!(view_exists("keep_v"));
+
+        // 4. A mid-batch failure drops the qualified view created earlier in the same batch.
+        let fail_resp = post_json(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"20261214_q6","name":"qualified_partial_fail","statements":["CREATE VIEW default.v_mid AS SELECT count() AS n FROM spans","INSERT INTO nonexistent_tbl VALUES (1)"]}"#,
+        );
+        assert_ne!(fail_resp.status, 200);
+        let fail_json = json::parse(std::str::from_utf8(&fail_resp.body).unwrap()).unwrap();
+        let mid_created = fail_json
+            .get("created_inverses")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(
+            mid_created,
+            &vec![JsonValue::String("DROP VIEW IF EXISTS `default`.`v_mid`".into())]
+        );
+        let mid_rolled_back = fail_json
+            .get("rolled_back_inverses")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(
+            mid_rolled_back,
+            &vec![JsonValue::String("DROP VIEW IF EXISTS `default`.`v_mid`".into())],
+            "the qualified view's inverse must run in the automatic mid-batch rollback"
+        );
+        assert!(!view_exists("v_mid"));
+        assert!(view_exists("keep_v"));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_migration_record_marks_legacy_mv_replacement_irreversible() {
         let dir = std::env::temp_dir().join(format!(
             "trajectdb_mig_mv_replace_{}",
@@ -20883,6 +21151,77 @@ mod edge_sync_tests {
             .and_then(|v| v.as_array())
             .unwrap();
         assert!(inverses.is_empty(), "unexpected inverses: {inverses:?}");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_migration_record_marks_legacy_create_table_over_existing_irreversible() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_legacy_tbl_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let post_record = |body: &str| {
+            let resp = handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            );
+            assert_eq!(
+                resp.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&resp.body)
+            );
+            json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap()
+        };
+
+        // Control: a legacy CREATE TABLE (no ENGINE) of a brand-new table is reversible and
+        // reports its DROP inverse.
+        let new_json = post_record(
+            r#"{"version":"20261214_lt1","name":"legacy_new","statements":["CREATE TABLE legacy_new (id INT)"]}"#,
+        );
+        assert_eq!(
+            new_json.get("has_irreversible").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        let new_inverses = new_json
+            .get("created_inverses")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(
+            new_inverses,
+            &vec![JsonValue::String("DROP TABLE IF EXISTS `legacy_new`".into())]
+        );
+
+        // A legacy CREATE TABLE over an existing table replaces it, so it has no inverse and the
+        // migration is irreversible: the coordinator must keep its applied record.
+        db.query("CREATE TABLE legacy_keep (id INT, val INT)")
+            .unwrap();
+        db.query("INSERT INTO legacy_keep VALUES (1, 10)").unwrap();
+        let rec_json = post_record(
+            r#"{"version":"20261214_lt2","name":"legacy_replace","statements":["CREATE TABLE legacy_keep (id INT)"]}"#,
+        );
+        assert_eq!(
+            rec_json.get("has_irreversible").and_then(|v| v.as_bool()),
+            Some(true),
+            "legacy CREATE TABLE over an existing table must be irreversible: {}",
+            rec_json.to_canonical_string()
+        );
+        let inverses = rec_json
+            .get("created_inverses")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert!(inverses.is_empty(), "unexpected inverses: {inverses:?}");
+        assert!(db.migrations().get_applied("20261214_lt2").unwrap().is_some());
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

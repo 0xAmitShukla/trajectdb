@@ -78,6 +78,16 @@ Standalone `CREATE INDEX` with methods such as `HASH` or `BTREE` records [catalo
 
 The [in-memory span indexes](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) cap BM25 at 250,000 documents and automatic HNSW sketches at 25,000 nodes. Explicit vectors bypass the sketch cap. In-memory extraction limits text to [2 KiB per field and 4 KiB per span](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs).
 
+`WHERE MATCHES`, top-k `ORDER BY BM25_SCORE(...) ... LIMIT k` queries, the BM25 leg of `HYBRID SEARCH` (also `POST /api/v1/search/hybrid`) and the Rust `search_fulltext` call use the in-memory BM25 index only while it covers every live span in full. Otherwise they read the stored spans and evaluate the query against their untruncated text, and each query costs a full scan. The index stops covering every span when any of these happens, and stays that way until it is rebuilt:
+
+- A span arrives after the index holds 250,000 documents.
+- A span has text the index cuts, such as a text field over 2 KiB, more than one input message, or attributes beyond the per-span index limits.
+- The store reopens with a non-empty persisted `indexes/fulltext.tidx`. That file does not record whether its spans were indexed in full.
+
+Rebuilds happen, for example, on SQL `VACUUM` (unless writes keep arriving while it rebuilds) and when deleting spans, purging a trace or deleting a user's data removes rows. The rebuilt index covers every span again only if every live span fits these limits and no span segment has moved to cold object storage. A query also scans while last-write-wins read deduplication is active, or while the number of span documents in the index differs from the number of stored span rows. Top-k `ORDER BY BM25_SCORE(...) ... LIMIT k` queries scan as well while the index holds any document without an indexed span body. Such a document holds text from a media track chunk, or from a media asset, computer action or voice turn that names no span or names a span the index does not hold. The scan behind `HYBRID SEARCH` and `search_fulltext` fails with an error when it passes 30 seconds or its 256 MiB memory budget.
+
+A media asset, computer action or voice turn can name a span ID that has no stored span. The BM25 leg of `HYBRID SEARCH` and `search_fulltext` match its text under that span ID while the index covers every span. A scan does not, because it adds only records that name no span.
+
 [Text-only hybrid search](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) combines BM25 and HNSW ranks. Incomplete lexical coverage can trigger a full BM25 scan. The sketch leg still searches the resident graph. SQL vector ranking can scan live rows when filtering or index coverage prevents an index-only plan. [SQL fusion](https://github.com/future-agi/trajectdb/blob/main/src/storage/vector.rs) ranks every row that passes `WHERE` and row-level security, so `RRF(...)` returns the same rows and values whatever the query shape. Hybrid fusion ranks every filtered row within the query memory budget (`max_query_memory_bytes`) and fails with a budget error rather than return approximate scores.
 
 ## Not supported

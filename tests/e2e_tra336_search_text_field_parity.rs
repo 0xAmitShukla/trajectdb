@@ -195,7 +195,6 @@ fn test_tra336_search_text_field_parity_across_paths_rls_and_flush() {
 /// is not a searchable field on the row or streaming paths, so the `.tidx` exact-word shortcut
 /// (LIMIT lists and `count()` after FLUSH) must not match on its key or value words either.
 #[test]
-#[ignore = "TRA-336 open: on dev the pre-flush LIMIT path still matches the RLS scope attribute words (CI: '[pre_flush admin] LIMIT 50 mismatch for scope')"]
 fn test_tra336_rls_scope_attribute_is_not_searchable_on_any_path() {
     let tmp = TempDir::new("rls_scope");
     let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
@@ -203,7 +202,10 @@ fn test_tra336_rls_scope_attribute_is_not_searchable_on_any_path() {
     db.query("GRANT SELECT, WRITE ON spans TO tw336").unwrap();
     db.query("CREATE POLICY tw336_pol ON spans FOR tw336 USING (user_id = 'uwriter')")
         .unwrap();
-    let sp = make_base_span(31, "scoped", "plain body");
+    // SEARCH_TEXT is a substring search, so no searchable field may contain a negative needle.
+    // (An earlier version named this span "scoped", which matched 'scope' through `name`.)
+    let (name, output) = ("tenant_row", "plain body");
+    let sp = make_base_span(31, name, output);
     let sid = sp.span_id.to_hex();
     db.ingest_spans_as_role(vec![sp], Some("tw336")).unwrap();
 
@@ -215,6 +217,16 @@ fn test_tra336_rls_scope_attribute_is_not_searchable_on_any_path() {
         ("user_id", false),
         ("uwriter", true),
     ];
+    for &(needle, hit) in cases {
+        if !hit {
+            for planted in [name, output, "acme_prod"] {
+                assert!(
+                    !planted.contains(needle),
+                    "test setup: negative needle '{needle}' must not occur in a searchable field ('{planted}')"
+                );
+            }
+        }
+    }
     for phase in ["pre_flush", "post_flush"] {
         for role in [None, Some("tw336")] {
             for &(needle, hit) in cases {

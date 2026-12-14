@@ -1,11 +1,13 @@
 //! Incremental ClickHouse `AggregatingMergeTree` Materialized Views (`CREATE MATERIALIZED VIEW ... TO <target>`).
 //!
 //! Hardened for production scale & multi-tenancy:
-//! - **O(batch) Incremental WAL Persistence (P0 #13):** Appends compact CRC32C-verified
-//!   delta frames to `<data_dir>/mv_states/<mv_name>.wal` touching ONLY groups modified
-//!   by the current batch (never re-serializing all historical groups per batch!), and
-//!   checkpoints atomic `<mv_name>.bin` snapshots every `checkpoint_every` (default 64)
-//!   batches or on `flush()`.
+//! - **Incremental WAL Persistence (P0 #13):** Appends compact CRC32C-verified delta
+//!   frames to `<data_dir>/mv_states/<mv_name>.wal` touching only the groups modified by
+//!   the current batch, and checkpoints atomic `<mv_name>.bin` snapshots of every group
+//!   every `checkpoint_every` (default 64) batches, when 65,536 seen-span identities are
+//!   buffered, or on `flush()`. Each checkpoint writes the buffered identities as a new
+//!   immutable seen run; runs merge in powers of eight, so each identity is rewritten
+//!   `O(log N)` times, and a few checkpoints merge most of the history.
 //! - **Nested ClickHouse Expression Evaluation (`eval_mv_expr`, P0 #13):** Evaluates
 //!   `toInt64(...)`, `toFloat64(...)`, `toUInt64(...)`, `toString(...)`, `coalesce(...)`,
 //!   `ifNull(...)`, `if(cond, then, else)`, `toStartOfMinute`/`Hour`/`Day`,
@@ -3035,7 +3037,39 @@ struct LoadedMv {
     uncond_count_idx: Option<usize>,
     /// Exact O(1) running sum of the unconditional `COUNT` state across all groups (`TRA-288`).
     total_count_rows: u64,
+    /// Output name of this MV's `Column("project_id")` group key, if it has one (`TRA-288`).
+    project_key: Option<String>,
+    /// Exact count of live groups (unconditional `COUNT` state not 0) whose `project_key` value
+    /// is `""`. Derived from the groups at every change and never persisted, so the transparent
+    /// rewrite can refuse such an MV before copying any group (`TRA-288`).
+    empty_project_live_groups: u64,
     upgrade_snapshot: bool,
+}
+
+/// Whether `entry` is a live group (unconditional `COUNT` state not 0) whose `key` group value
+/// is `""`. Mirrors the `project_id` guard in `mv_rewrite`, which treats such a group as an
+/// absent/NULL `project_id` conflated with the empty string (`TRA-288`).
+fn is_live_empty_key_group(
+    entry: &MvGroupEntry,
+    cnt_idx: Option<usize>,
+    key: Option<&str>,
+) -> bool {
+    let (Some(ci), Some(key)) = (cnt_idx, key) else {
+        return false;
+    };
+    let live = entry
+        .states
+        .get(ci)
+        .is_none_or(|st| !matches!(st, AggregateState::Count(c) if c.finalize() == 0));
+    live && matches!(entry.group_keys.get(key), Some(JsonValue::String(s)) if s.is_empty())
+}
+
+fn adjust_live_group_count(counter: &mut u64, was: bool, now: bool) {
+    if now && !was {
+        *counter = counter.saturating_add(1);
+    } else if was && !now {
+        *counter = counter.saturating_sub(1);
+    }
 }
 
 impl LoadedMv {
@@ -3045,6 +3079,13 @@ impl LoadedMv {
                 && a.condition.is_none()
                 && matches!(a.expr.trim(), "" | "*" | "1")
         });
+        let project_key = def
+            .group_by_keys
+            .iter()
+            .find(|gk| {
+                matches!(gk, MvGroupKey::Column(c) if c.trim().eq_ignore_ascii_case("project_id"))
+            })
+            .map(|gk| gk.output_name().to_string());
         Self {
             generation: NEXT_MV_GENERATION.fetch_add(1, AtomicOrdering::Relaxed),
             def,
@@ -3062,6 +3103,8 @@ impl LoadedMv {
             legacy_span_checkpoint: false,
             uncond_count_idx,
             total_count_rows: 0,
+            project_key,
+            empty_project_live_groups: 0,
             upgrade_snapshot: false,
         }
     }
@@ -3094,7 +3137,17 @@ impl LoadedMv {
             .or_insert(raft_index);
     }
 
+    /// Recompute both O(1) group summaries from the groups: `total_count_rows` and
+    /// `empty_project_live_groups` (`TRA-288`).
     fn recompute_total_count_rows(&mut self) {
+        let cnt_idx_opt = self.uncond_count_idx;
+        let project_key = self.project_key.as_deref();
+        let empty_live = self
+            .groups
+            .values()
+            .filter(|entry| is_live_empty_key_group(entry, cnt_idx_opt, project_key))
+            .count();
+        self.empty_project_live_groups = empty_live as u64;
         let Some(cnt_idx) = self.uncond_count_idx else {
             self.total_count_rows = 0;
             return;
@@ -3119,7 +3172,9 @@ impl LoadedMv {
         self.has_retraction = true;
         let mut should_remove = false;
         let cnt_idx = self.unconditional_count_agg_idx();
+        let project_key = self.project_key.as_deref();
         if let Some(entry) = self.groups.get_mut(&prev.group_key) {
+            let was_empty_live = is_live_empty_key_group(entry, cnt_idx, project_key);
             for (idx, (state, contrib)) in entry
                 .states
                 .iter_mut()
@@ -3147,6 +3202,13 @@ impl LoadedMv {
             {
                 should_remove = true;
             }
+            // A group whose COUNT reached 0 is not live (and is removed below).
+            let now_empty_live = is_live_empty_key_group(entry, cnt_idx, project_key);
+            adjust_live_group_count(
+                &mut self.empty_project_live_groups,
+                was_empty_live,
+                now_empty_live,
+            );
             touched_groups.insert(prev.group_key.clone());
         }
         if should_remove {
@@ -3420,6 +3482,7 @@ impl LoadedMv {
         if let Some(undo) = undo {
             undo.entry(canon_key.clone()).or_insert_with(|| self.groups.get(&canon_key).cloned());
         }
+        let project_key = self.project_key.as_deref();
         let entry = self.groups.entry(canon_key.clone()).or_insert_with(|| MvGroupEntry {
             group_keys,
             states: self
@@ -3429,6 +3492,7 @@ impl LoadedMv {
                 .map(|a| a.func.initial_state())
                 .collect(),
         });
+        let was_empty_live = is_live_empty_key_group(entry, self.uncond_count_idx, project_key);
 
         let mut contribs = Vec::with_capacity(self.def.aggregates.len());
         for (idx, (spec, state)) in self
@@ -3450,6 +3514,12 @@ impl LoadedMv {
             }
             contribs.push(c);
         }
+        let now_empty_live = is_live_empty_key_group(entry, self.uncond_count_idx, project_key);
+        adjust_live_group_count(
+            &mut self.empty_project_live_groups,
+            was_empty_live,
+            now_empty_live,
+        );
         Some((canon_key, contribs))
     }
 
@@ -3605,6 +3675,7 @@ impl LoadedMv {
 
     fn apply_wal_groups_json(&mut self, parsed: &JsonValue) -> Result<()> {
         let cnt_idx = self.uncond_count_idx;
+        let project_key = self.project_key.clone();
         if let Some(arr) = parsed.get("groups").and_then(|x| x.as_array()) {
             for item in arr {
                 let (key, entry) = MvGroupEntry::from_json(item, self.def.aggregates.len())?;
@@ -3614,9 +3685,18 @@ impl LoadedMv {
                         _ => None,
                     })
                     .unwrap_or(0);
-                let old_cnt = self
-                    .groups
-                    .insert(key, entry)
+                let now_empty_live =
+                    is_live_empty_key_group(&entry, cnt_idx, project_key.as_deref());
+                let prev = self.groups.insert(key, entry);
+                let was_empty_live = prev
+                    .as_ref()
+                    .is_some_and(|p| is_live_empty_key_group(p, cnt_idx, project_key.as_deref()));
+                adjust_live_group_count(
+                    &mut self.empty_project_live_groups,
+                    was_empty_live,
+                    now_empty_live,
+                );
+                let old_cnt = prev
                     .and_then(|prev| {
                         cnt_idx.and_then(|ci| match prev.states.get(ci) {
                             Some(AggregateState::Count(cs)) => Some(cs.finalize()),
@@ -3632,9 +3712,14 @@ impl LoadedMv {
         }
         if let Some(arr) = parsed.get("removed_groups").and_then(|x| x.as_array()) {
             for item in arr {
-                if let Some(k) = item.as_str()
-                    && let Some(prev) = self.groups.remove(k)
-                    && let Some(ci) = cnt_idx
+                let Some(prev) = item.as_str().and_then(|k| self.groups.remove(k)) else {
+                    continue;
+                };
+                if is_live_empty_key_group(&prev, cnt_idx, project_key.as_deref()) {
+                    self.empty_project_live_groups =
+                        self.empty_project_live_groups.saturating_sub(1);
+                }
+                if let Some(ci) = cnt_idx
                     && let Some(AggregateState::Count(cs)) = prev.states.get(ci)
                 {
                     self.total_count_rows = self.total_count_rows.saturating_sub(cs.finalize());
@@ -4557,6 +4642,31 @@ impl MaterializedViewCatalog {
         is_admin: bool,
         requires_no_retraction: bool,
     ) -> Result<Option<(MvRewriteCandidate, Vec<MvRow>)>> {
+        self.query_span_rewrite_candidate_and_rows_gated(
+            mv_name,
+            expected_live_span_count,
+            caller_tenant,
+            is_admin,
+            requires_no_retraction,
+            false,
+        )
+    }
+
+    /// Same as [`Self::query_span_rewrite_candidate_and_rows_checked`], but when
+    /// `query_refs_project_key` is set (the query groups or filters on this MV's
+    /// `Column("project_id")` key) an MV with a live group whose `project_id` is `""` is also
+    /// rejected under the same lock BEFORE any group is copied, whenever that group would survive
+    /// the caller's tenant filter below. The transparent rewrite refuses such an MV anyway, since
+    /// `""` conflates an absent/NULL `project_id` with the empty string (`TRA-288`).
+    pub fn query_span_rewrite_candidate_and_rows_gated(
+        &self,
+        mv_name: &str,
+        expected_live_span_count: u64,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+        requires_no_retraction: bool,
+        query_refs_project_key: bool,
+    ) -> Result<Option<(MvRewriteCandidate, Vec<MvRow>)>> {
         if !self.has_spans_mvs() {
             return Ok(None);
         }
@@ -4589,6 +4699,24 @@ impl MaterializedViewCatalog {
             return Ok(None);
         }
         if requires_no_retraction && mv.has_retraction {
+            return Ok(None);
+        }
+        // An empty-`project_id` group survives the tenant filter below when no filter runs
+        // (admin or no caller tenant), or when the MV is tenant-scoped (the check above already
+        // matched the scope to the caller) and has no `tenant_id`/`org_id` group key, so the
+        // filter falls through to that scope. Other callers keep the exact check on the copied
+        // rows in `mv_rewrite`.
+        if query_refs_project_key
+            && mv.empty_project_live_groups > 0
+            && (is_admin
+                || caller_tenant.is_none()
+                || (mv.def.tenant_scope.is_some()
+                    && !mv
+                        .def
+                        .group_by_keys
+                        .iter()
+                        .any(|gk| matches!(gk.output_name(), "tenant_id" | "org_id"))))
+        {
             return Ok(None);
         }
         let mut rows = mv.query_rows();
@@ -5221,8 +5349,9 @@ impl MaterializedViewCatalog {
         Ok(matched)
     }
 
-    /// O(batch) real-time incremental update of all `scores`-sourced MVs with
-    /// idempotent LWW dedup/retraction and O(batch) `.wal` delta persistence (`TRA-310`).
+    /// Real-time incremental update of all `scores`-sourced MVs with idempotent LWW
+    /// dedup/retraction (`TRA-310`). WAL deltas carry touched groups; periodic checkpoints
+    /// serialize all groups and spill pending identities into immutable runs, as for spans.
     pub fn on_scores_ingested(&self, scores: &[EvalScore]) -> Result<usize> {
         if scores.is_empty() || !self.has_scores_mvs() {
             return Ok(0);
@@ -6830,6 +6959,23 @@ pub fn parse_interval_secs(raw: &str) -> Option<u64> {
     }
 }
 
+/// `true` when `eval_mv_expr` reads `name` as a lookup of the column or span attribute named
+/// exactly `name`, not as a literal, a function call or `+`/`-`/`*`/`/` arithmetic. CREATE
+/// MATERIALIZED VIEW refuses other names in group keys and aggregate arguments (TRA-276).
+pub fn mv_expr_is_column_lookup(name: &str) -> bool {
+    !name.is_empty()
+        && strip_outer_parens(name) == name
+        && !name.starts_with('\'')
+        && !name.contains('`')
+        && !["null", "true", "false"]
+            .iter()
+            .any(|kw| name.eq_ignore_ascii_case(kw))
+        && name.parse::<i64>().is_err()
+        && !name.parse::<f64>().is_ok_and(f64::is_finite)
+        && split_func_call(name).is_none()
+        && split_top_level_arith(name).is_none()
+}
+
 fn strip_outer_parens(mut s: &str) -> &str {
     loop {
         let trimmed = s.trim();
@@ -7793,6 +7939,10 @@ mod tests {
                 !loaded.coverage_valid,
                 "TRA-53: legacy MV with >=200,000 inline seen entries MUST invalidate coverage_valid!"
             );
+            assert!(
+                loaded.state_corrupt,
+                "TRA-53: legacy MV with >=200,000 inline seen entries MUST refuse direct reads"
+            );
         }
 
         // 2. Missing or corrupt plaintext `.seen.*.sst` MUST quarantine & invalidate on open
@@ -7824,6 +7974,11 @@ mod tests {
         assert!(
             !cat2.is_span_coverage_valid(),
             "quarantined MV must have span_coverage_valid = false"
+        );
+        assert!(
+            cat2.query_mv_rows("mv_up")
+                .is_err_and(|e| e.to_string().contains("corrupted or incomplete state")),
+            "MV quarantined on open must refuse direct reads"
         );
 
         // 3. Corrupt plaintext SST block during ingest MUST quarantine & invalidate coverage
@@ -7883,8 +8038,120 @@ mod tests {
                 !cat_re.is_span_coverage_valid(),
                 "corrupt plaintext SST quarantine during ingest must invalidate coverage_valid"
             );
+            assert!(
+                cat_re
+                    .query_mv_rows("mv_up2")
+                    .is_err_and(|e| e.to_string().contains("corrupted or incomplete state")),
+                "MV quarantined during ingest must refuse direct reads"
+            );
         }
         let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Inline `seen` records as pre-SST builds wrote them, keyed `k{first}..k{first + n - 1}`.
+    fn legacy_seen_obj(first: u32, n: u32) -> BTreeMap<String, JsonValue> {
+        (first..first + n)
+            .map(|i| {
+                let mut rec = BTreeMap::new();
+                rec.insert("g".into(), JsonValue::String("p".into()));
+                rec.insert("v".into(), JsonValue::Int(1));
+                rec.insert("d".into(), JsonValue::Bool(false));
+                rec.insert("n".into(), JsonValue::Array(Vec::new()));
+                (format!("k{i}"), JsonValue::Object(rec))
+            })
+            .collect()
+    }
+
+    /// A pre-SST v3 `.bin` checkpoint (no `seen_sst_seq`) whose inline `seen` map holds `n_seen`.
+    fn legacy_seen_state_bin(mv: &str, wal_seq: u64, n_seen: u32) -> Vec<u8> {
+        let mut root = BTreeMap::new();
+        root.insert("mv".into(), JsonValue::String(mv.into()));
+        root.insert("checkpoint_wal_seq".into(), JsonValue::Int(wal_seq as i64));
+        root.insert("coverage_valid".into(), JsonValue::Bool(true));
+        root.insert("groups".into(), JsonValue::Array(Vec::new()));
+        root.insert("seen".into(), JsonValue::Object(legacy_seen_obj(0, n_seen)));
+        let payload = JsonValue::Object(root).to_canonical_string().into_bytes();
+        let mut bin = Vec::with_capacity(28 + payload.len());
+        bin.extend_from_slice(MV_STATE_MAGIC);
+        bin.extend_from_slice(&MV_STATE_VERSION_V3.to_le_bytes());
+        bin.extend_from_slice(&wal_seq.to_le_bytes());
+        bin.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bin.extend_from_slice(&crc32c(&payload).to_le_bytes());
+        bin.extend_from_slice(&payload);
+        bin
+    }
+
+    /// TRA-53: a pre-SST MV could pass the old 200,000-key cap in its WAL tail rather than in
+    /// its `.bin` checkpoint. Opening the catalog replays the tail, so the MV must come up
+    /// invalid and refuse direct reads, and stay refused after the next open. The same
+    /// checkpoint with an empty WAL stays readable.
+    #[test]
+    fn test_tra53_legacy_wal_tail_reaching_200k_refuses_direct_reads_on_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tra53_legacy_wal_tail_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            cat.create_mv(
+                MaterializedViewDef::new(
+                    "mv_tail",
+                    MvSourceTable::Spans,
+                    None,
+                    vec![MvGroupKey::Column("project_id".into())],
+                    None,
+                    vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "1")],
+                ),
+                false,
+            )
+            .unwrap();
+            cat.flush().unwrap();
+        }
+        let states = dir.join("mv_states");
+        let bin_path = states.join("mv_tail.bin");
+        let wal_path = states.join("mv_tail.wal");
+        let refused = |cat: &MaterializedViewCatalog| {
+            cat.query_mv_rows("mv_tail")
+                .is_err_and(|e| e.to_string().contains("corrupted or incomplete state"))
+        };
+
+        // Control: a legacy checkpoint below the cap with an empty WAL stays readable.
+        fs::write(&bin_path, legacy_seen_state_bin("mv_tail", 1, 150_000)).unwrap();
+        init_mv_wal_file(&wal_path).unwrap();
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            assert!(cat.is_span_coverage_valid());
+            assert!(
+                cat.query_mv_rows("mv_tail").is_ok(),
+                "a legacy MV below the 200k cap must stay readable"
+            );
+        }
+
+        // The same checkpoint plus one legacy JSON WAL frame that brings the inline seen map to
+        // 200,000 keys. Like every pre-SST frame, it carries coverage_valid = true.
+        fs::write(&bin_path, legacy_seen_state_bin("mv_tail", 1, 150_000)).unwrap();
+        init_mv_wal_file(&wal_path).unwrap();
+        let mut frame = BTreeMap::new();
+        frame.insert("groups".into(), JsonValue::Array(Vec::new()));
+        frame.insert("coverage_valid".into(), JsonValue::Bool(true));
+        frame.insert("seen".into(), JsonValue::Object(legacy_seen_obj(150_000, 50_000)));
+        let payload = JsonValue::Object(frame).to_canonical_string().into_bytes();
+        append_mv_wal_frame_opts(&wal_path, 1, &payload, true).unwrap();
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+        assert!(
+            !cat.is_span_coverage_valid(),
+            "TRA-53: a legacy WAL tail reaching 200,000 seen keys must invalidate coverage"
+        );
+        assert!(
+            refused(&cat),
+            "TRA-53: a legacy WAL tail reaching 200,000 seen keys must refuse direct reads"
+        );
+        drop(cat);
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+        assert!(refused(&cat), "the refusal must survive the next open");
+        drop(cat);
         let _ = fs::remove_dir_all(&dir);
     }
 }

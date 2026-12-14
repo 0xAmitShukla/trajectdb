@@ -199,13 +199,57 @@ async function inspectTrace() {
   const tid = document.getElementById('traceIdInput').value.trim();
   if (!tid) return;
   const enc = encodeURIComponent(tid);
-  const [tr, ca] = await Promise.all([
-    fetch(`/api/v1/traces/${enc}/tree`).then(r => r.json()),
-    fetch(`/api/v1/traces/${enc}/cache`).then(r => r.json()),
-  ]);
-  document.getElementById('traceView').innerHTML =
-    `<h3>Execution Tree &amp; Critical Path</h3><pre>${escapeHtml(JSON.stringify(tr, null, 2))}</pre>` +
-    `<h3>Merkle-DAG Prompt-Cache Reuse &amp; Invalidation Analysis</h3><pre>${escapeHtml(JSON.stringify(ca, null, 2))}</pre>`;
+  const view = document.getElementById('traceView');
+  try {
+    const [tr, ca] = await Promise.all([
+      fetch(`/api/v1/traces/${enc}/tree`).then(r => r.json()),
+      fetch(`/api/v1/traces/${enc}/cache`).then(r => r.json()),
+    ]);
+    view.innerHTML =
+      `<h3>Execution Tree &amp; Critical Path</h3><pre>${escapeHtml(traceTreeText(tr))}</pre>` +
+      `<h3>Merkle-DAG Prompt-Cache Reuse &amp; Invalidation Analysis</h3><pre>${escapeHtml(JSON.stringify(ca, null, 2))}</pre>`;
+  } catch (e) {
+    view.innerHTML = `<span class="err">Trace view failed: ${escapeHtml(e && e.message ? e.message : e)}</span>`;
+  }
+}
+
+// JSON.stringify recurses once per nesting level and pretty-printing indents every level, so a
+// long parent chain throws RangeError or builds a huge string. Shallow trees keep the full JSON.
+// Deeper trees list one span per line, walked with an explicit stack, with indentation capped.
+const TRACE_TREE_JSON_MAX_DEPTH = 64;
+const TRACE_TREE_INDENT_CAP = 32;
+
+function traceTreeText(tr) {
+  if (!tr || typeof tr !== 'object' || !Array.isArray(tr.roots)) return JSON.stringify(tr, null, 2);
+  if (Number(tr.max_depth) <= TRACE_TREE_JSON_MAX_DEPTH) {
+    try {
+      return JSON.stringify(tr, null, 2);
+    } catch (_) {
+      // Fall through to the flat listing.
+    }
+  }
+  const summary = {};
+  for (const k of Object.keys(tr)) {
+    if (k !== 'roots') summary[k] = tr[k];
+  }
+  const lines = [JSON.stringify(summary, null, 2), `spans (one per line, depth-first; * = critical path; indentation stops at depth ${TRACE_TREE_INDENT_CAP}):`];
+  const stack = [];
+  for (let i = tr.roots.length - 1; i >= 0; i--) stack.push(tr.roots[i]);
+  while (stack.length) {
+    const n = stack.pop();
+    if (!n || typeof n !== 'object') continue;
+    const depth = Number(n.depth) || 0;
+    let span;
+    try {
+      span = JSON.stringify(n.span);
+    } catch (_) {
+      span = '(span too deeply nested to show)';
+    }
+    lines.push(`${'  '.repeat(Math.min(depth, TRACE_TREE_INDENT_CAP))}${n.on_critical_path ? '*' : ' '}[depth ${depth}] ${span}`);
+    const children = Array.isArray(n.children) ? n.children : [];
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+  }
+  return lines.join('\n');
 }
 
 async function createReplay() {

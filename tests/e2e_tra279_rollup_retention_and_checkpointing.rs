@@ -211,6 +211,93 @@ fn tra279_checkpoint_cadence_unrelated_tenant_and_crash_wal_replay() {
     }
 }
 
+/// Crash safety: an auto-flush writes its segment before it saves rollups. When that save
+/// fails, the flush must keep the WAL, and the next open must feed the retained spans back
+/// into the rollup, including the ones already written to segments.
+#[test]
+fn tra279_failed_rollup_save_on_auto_flush_keeps_wal_for_replay() {
+    let dir = TempDirGuard::new("tdb_tra279_autoflush");
+    let timv_path = dir.0.join("streaming").join("incremental_mvs.timv");
+    let base_ns = 1_760_000_040_000_000_000u64;
+    let config = || {
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.span_memtable_flush_rows = 8;
+        cfg
+    };
+    let saved = {
+        let db = TrajectDb::open(config()).expect("open db");
+        db.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
+            .expect("create per_min");
+        let saved = fs::read(&timv_path).expect("timv exists");
+        // A directory at the snapshot path makes every rollup save fail.
+        fs::remove_file(&timv_path).expect("remove timv");
+        fs::create_dir_all(timv_path.join("blocker")).expect("block timv");
+        for i in 0..40u64 {
+            db.ingest_spans(vec![make_span(i, None, "gpt-x", base_ns + 1_000, 2.0)])
+                .expect("ingest");
+        }
+        assert!(
+            db.stats().expect("stats").columnar_segments > 0,
+            "the 8-row threshold must have run an auto-flush"
+        );
+        saved
+        // Dropped without FLUSH, as after kill -9.
+    };
+    fs::remove_dir_all(&timv_path).expect("unblock timv");
+    fs::write(&timv_path, saved).expect("restore timv");
+
+    let db = TrajectDb::open(config()).expect("reopen");
+    assert_eq!(
+        db.query("SELECT count() FROM spans").expect("count").rows[0][0].as_u64(),
+        Some(40)
+    );
+    let res = db
+        .query_rollup_view("per_min", "", None, None)
+        .expect("query per_min after reopen");
+    let cnt_col = res.columns.iter().position(|c| c == "count").expect("count col");
+    let sum_col = res
+        .columns
+        .iter()
+        .position(|c| c == "sum_cost_usd")
+        .expect("sum_cost_usd col");
+    let total_cnt: u64 = res.rows.iter().filter_map(|r| r[cnt_col].as_u64()).sum();
+    let total_sum: f64 = res.rows.iter().filter_map(|r| r[sum_col].as_f64()).sum();
+    assert_eq!(total_cnt, 40, "replay must restore flushed spans the rollup save lost");
+    assert!((total_sum - 80.0).abs() < 1e-6, "expected sum 80.0, got {total_sum}");
+}
+
+/// In a full view, a span that would open a new group in a bucket older than every retained
+/// bucket is dropped: it is not counted, evicts nothing and does not mark the view
+/// incomplete, so reads of the retained buckets keep working (documented behaviour).
+#[test]
+fn tra279_late_key_older_than_every_retained_bucket_is_dropped_uncounted() {
+    let dir = TempDirGuard::new("tdb_tra279_late_older");
+    let base_ns = 1_760_000_040_000_000_000u64;
+    let min_ns = 60_000_000_000u64;
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+    db.query("CREATE ROLLUP VIEW late_v BUCKET 60s GROUP BY model METRICS COUNT MAX_GROUPS 2")
+        .expect("create late_v");
+    db.ingest_spans(vec![
+        make_span(1, None, "m1", base_ns + min_ns + 1_000, 1.0),
+        make_span(2, None, "m2", base_ns + 2 * min_ns + 1_000, 1.0),
+    ])
+    .expect("fill 2 buckets");
+    db.ingest_spans(vec![make_span(3, None, "m0", base_ns + 1_000, 1.0)])
+        .expect("late key older than every bucket");
+    let qr = db
+        .query_rollup_view("late_v", "", None, None)
+        .expect("reads stay complete after the dropped late key");
+    let buckets: Vec<JsonValue> = qr.rows.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(
+        buckets,
+        [
+            JsonValue::Int((base_ns + min_ns) as i64),
+            JsonValue::Int((base_ns + 2 * min_ns) as i64),
+        ],
+        "both retained buckets stay and the late minute is not added"
+    );
+}
+
 #[test]
 fn tra279_late_key_on_oldest_bucket_does_not_poison_and_retained_window_reads() {
     let dir = TempDirGuard::new("tdb_tra279_blocker6");

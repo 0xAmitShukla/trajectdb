@@ -116,6 +116,8 @@ async def main():
 asyncio.run(main())
 ```
 
+asyncpg sends `Describe('S')` and then `Execute` without `Describe('P')`, so it decodes rows with the statement description. For `SELECT *` over a `JOIN`, `Describe('S')` lists only the columns of the first `FROM` table. When the join returns a different number of columns, `Execute` fails with SQLSTATE `0A000` (`prepared result column count changed`) instead of sending rows of a different width. List the columns explicitly in these queries. A client that sends `Describe('P')`, or uses the Simple Query protocol, receives the executed columns. `DESCRIBE <table>` is described with its executed shape: `name` and `type` text columns, plus `encryption` when the table has an encrypted column.
+
 ### Connecting BI & SQL Tools (Grafana, Apache Superset, DBeaver)
 
 #### Grafana PostgreSQL Datasource
@@ -288,10 +290,10 @@ The [database error mapper](https://github.com/future-agi/trajectdb/blob/main/sr
 | `5` | `NOT_FOUND` | Requested object is absent. |
 | `7` | `PERMISSION_DENIED` | Valid API key, but role lacks write privilege for OTLP export, lacks table permission, or Flight ticket signature/role mismatch. |
 | `8` | `RESOURCE_EXHAUSTED` | Request, result or resource limit. Reduce the batch or query. |
-| `10` | `ABORTED` | Expired or evicted snapshot or aborted transaction. Replan from a fresh snapshot. |
+| `10` | `ABORTED` | Expired or evicted snapshot or aborted transaction. Replan from a fresh snapshot. On OTLP `Export`, a conflict error. |
 | `12` | `UNIMPLEMENTED` | Unknown gRPC service or method path. |
-| `13` | `INTERNAL` | Arrow IPC encoding or internal execution failure. On OTLP `Export`, corruption, codec, query-execution and not-found errors. |
-| `14` | `UNAVAILABLE` | Node is draining for graceful shutdown, fail-closed RBAC role store is unavailable, or OTLP `Export` hit a storage, I/O, upstream HTTP, lock or backpressure (`ResourceExhausted`) failure. Retry with backoff. |
+| `13` | `INTERNAL` | Arrow IPC encoding or internal execution failure. On OTLP `Export`, corruption, codec, query-execution and not-found errors, except in the commit cases listed under `14`. |
+| `14` | `UNAVAILABLE` | Node is draining for graceful shutdown, fail-closed RBAC role store is unavailable, or OTLP `Export` hit a storage, I/O, upstream HTTP, lock or backpressure (`ResourceExhausted`) failure. Retry with backoff. `Export` also returns `14` in these cases, whatever the underlying error: a node that latched itself read-only after an internal failure (the error text ends `restart required`), until it restarts; without `--stateless-s3`, any failure of the local WAL group commit; with `--stateless-s3-durability async`, a flush failure that the retry buffer cannot hold; with `--stateless-s3-durability sync` (the default), a failure of a group commit shared by concurrent requests, for every request except the one that started the group, unless the error is a corruption, codec or timeout error. |
 | `16` | `UNAUTHENTICATED` | Missing or invalid `authorization` / `x-api-key` gRPC metadata header. |
 
 ---

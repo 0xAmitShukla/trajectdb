@@ -1468,7 +1468,9 @@ fn test_04_helm_chart_grafana_zero_phantom_metrics_and_cutover_tools() {
         "GKE overlay must NOT use legacy S3 HMAC secrets"
     );
 
-    // Live `helm lint --strict` + `helm template` checks when `helm` CLI is available!
+    // Live `helm lint --strict` + `helm template` checks when `helm` CLI is available! The Rust
+    // CI job does not install helm; the Helm CI job, which does, runs the same replicasPerShard
+    // reader-mount render checks in deploy/helm/test_helm_security_and_upgrade.py.
     if Command::new("helm").arg("version").output().is_ok_and(|o| o.status.success()) {
         for rps in [2, 3] {
             let values = format!(
@@ -2110,6 +2112,23 @@ with tempfile.TemporaryDirectory() as td:
         env=env, capture_output=True, text=True,
     )
     assert r_override.returncode == 0, f"expected override to allow rollback: {r_override.stdout}\n{r_override.stderr}"
+
+    # A later preview of trajectdb-only writes its own file and leaves the EXECUTE record armed.
+    r_preview = subprocess.run(
+        [sys.executable, sys.argv[1], "phase4-cutover", "--stage", "trajectdb-only", "--out-dir", str(out_exec), "--coord-http-url", ""],
+        env=env, capture_output=True, text=True,
+    )
+    assert r_preview.returncode == 0, f"expected trajectdb-only preview to succeed: {r_preview.stdout}\n{r_preview.stderr}"
+    preview = json.loads((out_exec / "phase4_cutover_trajectdb-only.dry-run.json").read_text(encoding="utf-8"))
+    assert preview["mode"] == "DRY_RUN", preview
+    record = json.loads((out_exec / "phase4_cutover_trajectdb-only.json").read_text(encoding="utf-8"))
+    assert record["mode"] == "EXECUTE", record
+    r_still_blocked = subprocess.run(
+        [sys.executable, sys.argv[1], "phase4-cutover", "--stage", "rollback", "--out-dir", str(out_exec), "--execute"],
+        env=env, capture_output=True, text=True,
+    )
+    assert r_still_blocked.returncode != 0, f"a preview must not disarm the rollback guard: {r_still_blocked.stdout}\n{r_still_blocked.stderr}"
+    assert "missed writes" in r_still_blocked.stderr, r_still_blocked.stderr
 
     out_dry = td_path / "dry_out"
     out_dry.mkdir()

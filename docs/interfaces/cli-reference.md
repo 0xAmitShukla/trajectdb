@@ -45,7 +45,7 @@ Follow the [quickstart](../getting-started/quickstart.md) for a loopback server.
 
 ## Reader {#reader}
 
-A reader needs an object store and the physical writer prefixes (`--object-store-prefixes` or `TRAJECTDB_OBJECT_STORE_PREFIXES` as a comma-separated list in shard order, or `--object-store-prefix` for a single shard).
+A reader needs an object store and the writer prefixes to mount: `--object-store-prefixes` or `TRAJECTDB_OBJECT_STORE_PREFIXES` (the flag wins), or `--object-store-prefix` for a single shard. A plain comma-separated list `P0,P1,...` numbers shards by list position. For Multi-Raft shards, give each prefix its logical shard ID as `ID=PREFIX,...` and repeat the ID for every replica prefix; if any entry starts with a numeric `ID=`, every entry must use that form and no prefix may repeat. For `X-TrajectDB-Target-Shard: ID` the reader serves the replica whose published Raft checkpoint names that shard, highest applied index first, and returns 404 if it does not mount the ID or no replica has published a checkpoint for it. In either form, a prefix that a Multi-Raft writer has tagged serves only its own group ID. With `multiRaft.enabled`, the Helm chart renders the `ID=PREFIX` form, grouping each `multiRaft.replicasPerShard` consecutive pods under one ID.
 
 See the [reader flag table](../reference/configuration.md#reader). Set `--nvme-cache-dir` to a writable local cache and `--nvme-cache-mb 16384` for a 16 GiB budget. An explicit block cache budget is divided across mounted shards. `--manifest-poll-ms` controls polling frequency. Cold reads can lag until a writer flushes and the reader refreshes.
 
@@ -74,7 +74,7 @@ The public key verifies the evidence signature. Neither `--fetch-attestation-key
 
 The v1.12.0 release tag predates [pg-mirror](../guides/postgresql-cdc.md). Check `trajectdb pg-mirror --help` on your build for `--heartbeat-interval-secs`, `--max-slot-lag-hard-abort-mb` and `--allow-rebootstrap-on-missing-checkpoint`. Logical heartbeat emission, hard lag abort and missing-checkpoint rebootstrap are off by default.
 
-PostgreSQL 15–17 is the tested source range. The defaults are `pgoutput` v1 and one snapshot worker. Protocols 2–4 and parallel initial snapshots are optional. Keyless `REPLICA IDENTITY FULL` tables are unsupported. `DROP COLUMN` retires the column name in the checkpoint and older destination data can still contain it.
+PostgreSQL 15–17 is the targeted source range. The defaults are `pgoutput` v1 and one snapshot worker. Protocols 2–4 and parallel initial snapshots are optional. Keyless `REPLICA IDENTITY FULL` tables are unsupported. `DROP COLUMN` drops the destination column and records the name as retired in the checkpoint. Adding that name back drops and re-adds the destination column empty.
 
 To [rebuild the mirror](../guides/postgresql-cdc.md#rebuild-with-a-replacement-slot) while preserving the original slot as a fallback, stop the existing consumer and start `pg-mirror` with an unused `--slot NEW_SLOT`, a fresh `--checkpoint` path and a clean destination (new `--data`, `--target-prefix` or `--target-database`), then drop the old slot in PostgreSQL only after verification. When `--slot` exists without a checkpoint, `pg-mirror` fails closed by default; `--allow-rebootstrap-on-missing-checkpoint` (`TRAJECTDB_PG_ALLOW_REBOOTSTRAP_ON_MISSING_CHECKPOINT`) explicitly truncates mirrored destination tables, drops and recreates the existing slot, and runs a fresh snapshot.
 

@@ -56,7 +56,8 @@ use crate::server::http::{run_keepalive_mux, KeepAliveMux};
 use crate::server::http::{
     decompress_http_request_body_owned, read_http_request_from_reader_raw, update_socket_deadline,
     wake_blocking_listener, write_http_response, HttpRequest, HttpResponse, KeepAliveConn,
-    WorkItem, WorkQueue, HEADER_DEADLINE_SECS, MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+    WorkItem, WorkQueue, DEFAULT_ADMISSION_QUEUE_TIMEOUT, HEADER_DEADLINE_SECS,
+    MAX_DECOMPRESSED_HTTP_BODY_BYTES,
 };
 
 const MAX_KEEPALIVE_REQUESTS: usize = 1000;
@@ -69,6 +70,11 @@ const CIRCUIT_BREAKER_FAIL_THRESHOLD: u32 = 2;
 
 type ScoreWritePolicyResult = std::result::Result<Option<(String, Option<String>)>, (u16, String)>;
 type ShardHttpOutcome = (u32, Result<(u16, Vec<u8>)>);
+
+/// Callback for [`CoordinatorConfig::oidc_settings_apply`]. `None` means the request was
+/// `{"reset_to_startup":true}`; an error makes the coordinator answer 500.
+pub type CoordinatorOidcApply =
+    Arc<dyn Fn(Option<crate::security::OidcConfig>) -> Result<()> + Send + Sync>;
 
 /// Role-level write & tenant-scope policy enforced by the Coordinator BEFORE routing writes
 /// (including direct Multi-Raft quorum proposals that bypass shard HTTP RBAC!).
@@ -611,6 +617,9 @@ pub struct CoordinatorConfig {
     /// Optional type-erased Prometheus metrics callback for an attached autonomous
     /// [`ShardSplitController`] (`Rebalancer::prometheus_metrics()`).
     pub rebalancer_metrics: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    /// Applies `POST /api/v1/security/oidc` to the coordinator's own OIDC verifier (used by
+    /// its ClickHouse Native TCP and PGwire listeners) after every shard accepted it (TRA-341).
+    pub oidc_settings_apply: Option<CoordinatorOidcApply>,
     /// Enable the process-local coordinator query cache (`CoordQueryCache`).
     /// Defaults to `false` (`TRA-39`) because in-process write-epoch invalidation cannot observe
     /// writes routed through sibling coordinators; opt in only for single-coordinator setups
@@ -660,6 +669,7 @@ impl CoordinatorConfig {
             readers_headless_dns: None,
             broadcast_dimension_tables: HashSet::new(),
             rebalancer_metrics: None,
+            oidc_settings_apply: None,
             enable_query_cache: false,
             coordinator_replicas: 1,
             allowed_origins: Vec::new(),
@@ -1134,6 +1144,7 @@ pub struct CoordinatorState {
     pub reader_fallback_queries: AtomicU64,
     broadcast_dimension_tables: HashSet<String>,
     rebalancer_metrics: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    oidc_settings_apply: Option<CoordinatorOidcApply>,
     splits_committed: AtomicU64,
     splits_aborted: AtomicU64,
     dual_writes_total: AtomicU64,
@@ -2805,7 +2816,12 @@ pub fn spawn_coordinator_with_config(
                     let ring_sids: HashSet<u32> =
                         initial_ring.all_shards().iter().map(|s| s.shard_id).collect();
                     for (sid, reps) in persisted_mr {
-                        if ring_sids.contains(&sid) && !reps.is_empty() {
+                        // Replicas configured by --multi-raft-shards win: a persisted entry only
+                        // stands in for a shard that a rebalance added (`TRA-66`).
+                        if ring_sids.contains(&sid)
+                            && !reps.is_empty()
+                            && router.tracker().candidate_replicas(sid).is_empty()
+                        {
                             router.register_shard(sid, reps);
                         }
                     }
@@ -2902,6 +2918,7 @@ pub fn spawn_coordinator_with_config(
         reader_fallback_queries: AtomicU64::new(0),
         broadcast_dimension_tables: cfg.broadcast_dimension_tables,
         rebalancer_metrics: cfg.rebalancer_metrics,
+        oidc_settings_apply: cfg.oidc_settings_apply,
         splits_committed: AtomicU64::new(0),
         splits_aborted: AtomicU64::new(0),
         dual_writes_total: AtomicU64::new(0),
@@ -2923,6 +2940,40 @@ pub fn spawn_coordinator_with_config(
         let _ = thread::Builder::new()
             .name("trajectdb-coord-abort-cleanup".into())
             .spawn(move || {
+                // In Raft mode the on-disk phase can predate a committed `RegisterShard`: a crash
+                // between `RegisterShard` and the cutover persist, or a persist failure the
+                // cutover rolled past, leaves PREPARING/BACKFILLING/VERIFYING on disk while the
+                // catalog already lists the target and siblings route writes to it. The startup
+                // catalog sync above then moves this migration to Pruning when `rebalance.pruning`
+                // is still active. Clean up only when the catalog was read and does not list the
+                // target; an unreadable catalog keeps the target (`TRA-18`). Right after a
+                // restart the catalog may not be readable yet (no quorum lease, or the topology
+                // endpoint still starting), so retry for a bounded time before deciding.
+                if has_raft_control_plane(&st_clean) {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    let catalog = loop {
+                        match fetch_raft_catalog_shard_ids(&st_clean) {
+                            Some(sids) => break Some(sids),
+                            None if Instant::now() >= deadline => break None,
+                            None => thread::sleep(Duration::from_millis(500)),
+                        }
+                    };
+                    match catalog {
+                        Some(sids) if sids.contains(&abort_sid) => {
+                            eprintln!(
+                                "[trajectdb-coord] warning: restart found a pre-cutover rebalance to shard {abort_sid} on disk, but the Raft catalog lists that shard; the cutover is committed, so the target shard is kept and not wiped"
+                            );
+                            return;
+                        }
+                        None => {
+                            eprintln!(
+                                "[trajectdb-coord] warning: restart found a pre-cutover rebalance to shard {abort_sid} on disk, but the Raft catalog could not be read; the target shard is kept and not wiped"
+                            );
+                            return;
+                        }
+                        Some(_) => {}
+                    }
+                }
                 clear_raft_dual_write_metadata(&st_clean, abort_sid);
                 let hdrs = st_clean
                     .roll_forward_hdrs
@@ -3011,46 +3062,53 @@ pub fn spawn_coordinator_with_config(
         worker_joins.push(j);
     }
 
-    // TLS-aware 503 overflow pool (sends real HTTP 503 + Retry-After instead of raw TCP RST!)
+    // TLS-aware 503 overflow pool (sends real HTTP 503 + Retry-After instead of raw TCP RST!),
+    // both when the admission queue is full AND when a newly accepted connection has waited
+    // longer than the admission deadline while every worker is busy (same rule as `http.rs`).
     let (ov_tx, ov_rx) = mpsc::sync_channel::<TcpStream>(64);
     let ov_rx = Arc::new(Mutex::new(ov_rx));
     let mut overflow_joins = Vec::with_capacity(4);
     for i in 0..4 {
         let rx_o = ov_rx.clone();
         let tls_o = cfg.server_tls.clone();
+        let wq_o = work_queue.clone();
         let j = thread::Builder::new()
             .name(format!("trajectdb-coord-503-{i}"))
-            .spawn(move || loop {
-                let stream = {
-                    let Ok(lock) = rx_o.lock() else {
-                        break;
-                    };
-                    lock.recv()
-                };
-                match stream {
-                    Ok(s) => {
-                        let tls_c = tls_o.clone();
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-                            let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
-                            let mut transport = match tls_c {
-                                Some(tcfg) => match tcfg
-                                    .accept_with_deadline(s, Instant::now() + Duration::from_secs(3))
-                                {
-                                    Ok(ts) => ts,
-                                    Err(_) => return,
-                                },
-                                None => MaybeTlsStream::Plain(s),
-                            };
-                            let resp = HttpResponse::error_json(
-                                503,
-                                "coordinator overloaded: admission queue full",
-                            )
+            .spawn(move || {
+                let send_503 = |s: TcpStream, message: &str| {
+                    let tls_c = tls_o.clone();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                        let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+                        let mut transport = match tls_c {
+                            Some(tcfg) => match tcfg
+                                .accept_with_deadline(s, Instant::now() + Duration::from_secs(3))
+                            {
+                                Ok(ts) => ts,
+                                Err(_) => return,
+                            },
+                            None => MaybeTlsStream::Plain(s),
+                        };
+                        let resp = HttpResponse::error_json(503, message)
                             .with_header("Retry-After", "1");
-                            let _ = write_http_response(&mut transport, resp, false, None);
-                        }));
+                        let _ = write_http_response(&mut transport, resp, false, None);
+                    }));
+                };
+                loop {
+                    let recv_res = {
+                        let Ok(lock) = rx_o.lock() else {
+                            break;
+                        };
+                        lock.recv_timeout(Duration::from_millis(100))
+                    };
+                    match recv_res {
+                        Ok(s) => send_503(s, "coordinator overloaded: admission queue full"),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    Err(_) => break,
+                    for expired in wq_o.drain_expired_new(DEFAULT_ADMISSION_QUEUE_TIMEOUT) {
+                        send_503(expired, "coordinator overloaded: admission queue timeout");
+                    }
                 }
             })?;
         overflow_joins.push(j);
@@ -3186,7 +3244,9 @@ pub fn spawn_coordinator_with_config(
 
     // Background Raft Control-Plane Topology Lease Watcher:
     // - Embedded `control_plane`: 50ms local lease check -> instant failover, zero hot-path stall
-    // - External `raft_http_endpoints` (`--raft-endpoints`): 1s HTTP/HTTPS `/topology` poll for stateless HPA coordinators!
+    // - External `raft_http_endpoints` (`--raft-endpoints`): HTTP/HTTPS `/topology` poll every 250 ms
+    //   (every 5th 50 ms tick) for stateless HPA coordinators. One sync pass queries the Raft
+    //   endpoints in turn, so a slow endpoint delays that pass.
     let raft_sync_join = if state.control_plane.is_some() || !state.raft_http_endpoints.is_empty() {
         let st_r = state.clone();
         let sd_r = shutdown.clone();
@@ -3711,6 +3771,19 @@ fn handle_coord_conn_non_unix(
     }
 }
 
+/// `true` when the request carries a credential in any place a shard reads one
+/// (`crate::server::routes::extract_supplied_api_key`): `X-Api-Key`, `X-ClickHouse-Key`,
+/// `Authorization: Bearer|Basic`, `X-ClickHouse-User`, or the `password` / `user` query
+/// parameters (`TRA-100`).
+fn coord_request_carries_credential(req: &HttpRequest) -> bool {
+    CoordinatorState::extract_coord_auth_token(req).is_some()
+        || req
+            .headers
+            .get("x-clickhouse-user")
+            .is_some_and(|u| !u.trim().is_empty())
+        || parse_query_param(&req.query, "user").is_some_and(|u| !u.is_empty())
+}
+
 fn serve_single_coord_request(
     conn: &mut KeepAliveConn,
     state: &CoordinatorState,
@@ -3782,7 +3855,28 @@ fn serve_single_coord_request(
         .is_ok()
             && keep_alive;
     }
-    if is_probe {
+    // `TRA-100`: a coordinator configured with OIDC cannot verify a JWT itself (the shards do),
+    // and the API-key gate above runs only when API keys are configured. A request that carries
+    // no credential at all can never pass a shard's check, so refuse it here, before its body is
+    // decoded. Anonymous public UI GETs are still forwarded, but they never read a body, so their
+    // body is dropped undecoded like a probe's.
+    let anonymous_oidc =
+        !is_probe && state.oidc_enabled && !coord_request_carries_credential(&req);
+    let anonymous_public_ui =
+        anonymous_oidc && crate::server::routes::is_public_probe_or_ui_request(&req);
+    if anonymous_oidc && !anonymous_public_ui {
+        let mut resp = HttpResponse::error_json(401, "unauthorized: credentials required");
+        resp.encode_otlp_error(&req);
+        return write_http_response(
+            conn.reader.get_mut(),
+            resp,
+            keep_alive,
+            cors_origin.as_deref(),
+        )
+        .is_ok()
+            && keep_alive;
+    }
+    if is_probe || anonymous_public_ui {
         // Probes skip auth and never read the body: drop it undecoded so an anonymous
         // caller cannot make the coordinator inflate it (`TRA-100`).
         crate::server::http::discard_unread_req_body(&mut req);
@@ -4014,7 +4108,13 @@ fn eval_const_insert_expr(expr: &crate::query::ast::Expr) -> Option<JsonValue> {
                 "generateuuidv4()",
             ))
         }
-        Expr::Function { name, args } if name.eq_ignore_ascii_case("NOW") && args.is_empty() => {
+        // `now()` and `now('<timezone>')` name the same instant; a timezone argument that is not a
+        // string literal stays non-constant.
+        Expr::Function { name, args }
+            if name.eq_ignore_ascii_case("NOW")
+                && (args.is_empty()
+                    || (args.len() == 1 && matches!(args[0], Expr::Literal(Literal::Str(_))))) =>
+        {
             Some(crate::storage::custom_tables::eval_default_expr("now()"))
         }
         Expr::Function { name, args } if name.eq_ignore_ascii_case("NOW64") => {
@@ -4068,6 +4168,69 @@ fn eval_const_insert_expr(expr: &crate::query::ast::Expr) -> Option<JsonValue> {
             ))
         }
         _ => None,
+    }
+}
+
+/// `(column, DEFAULT expression)` pairs of the broadcast dimension table `target`, read from
+/// `SHOW CREATE TABLE` (`DESCRIBE TABLE` lists only `name,type` for custom tables), so the
+/// coordinator can fill omitted DEFAULT columns once before the per-shard fan-out (TRA-290).
+///
+/// Fails closed with `(status, message)` so the caller refuses the insert instead of letting each
+/// shard fill its own values: when `SHOW CREATE TABLE` fails or returns no statement, or when the
+/// statement declares a `DEFAULT` but does not parse. A statement that parses as something other
+/// than a custom table (a dictionary, a view) declares no per-row DEFAULT and gives an empty list.
+fn broadcast_insert_default_columns(
+    state: &CoordinatorState,
+    target: &str,
+    fwd_hdrs: &[(String, String)],
+) -> std::result::Result<Vec<(String, crate::query::ast::Expr)>, (u16, String)> {
+    let show_sql = format!("SHOW CREATE TABLE {target}");
+    let show_res =
+        execute_scatter_gather_sql(state, &show_sql, None, fwd_hdrs).map_err(|(code, msg)| {
+            (
+                code,
+                format!(
+                    "cannot read the DEFAULT columns of broadcast table '{target}' to fill them \
+                     once for every shard: {msg}"
+                ),
+            )
+        })?;
+    let show_rows = MergedQueryResult::take_positional_rows(&show_res.columns, show_res.rows);
+    let Some(ddl) = show_rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|v| v.as_str())
+    else {
+        return Err((
+            502,
+            format!(
+                "SHOW CREATE TABLE {target} returned no statement; cannot fill the DEFAULT \
+                 columns of broadcast table '{target}' once for every shard"
+            ),
+        ));
+    };
+    match crate::query::parser::parse_query_with_dialect(
+        ddl,
+        crate::query::lexer::SqlDialect::ClickHouse,
+    ) {
+        Ok(crate::query::ast::Statement::CreateCustomTable { columns, .. }) => {
+            let mut out = Vec::new();
+            for col in columns {
+                if let Some(expr) = col.default_expr {
+                    out.push((col.name, expr));
+                }
+            }
+            Ok(out)
+        }
+        Ok(_) => Ok(Vec::new()),
+        Err(e) if ddl.to_ascii_uppercase().contains(" DEFAULT ") => Err((
+            500,
+            format!(
+                "cannot parse the DEFAULT columns of broadcast table '{target}' to fill them \
+                 once for every shard: {e}"
+            ),
+        )),
+        Err(_) => Ok(Vec::new()),
     }
 }
 
@@ -4498,6 +4661,27 @@ fn map_multiraft_propose_err_to_http(sid: u32, err: DbError) -> (u16, Vec<u8>) {
     }
 }
 
+/// Error mapping for the direct Multi-Raft DDL proposal (`propose_ddl_quorum`). The shard
+/// leader refuses unparseable SQL with `parse_query` before proposing, but the propose RPC
+/// carries that refusal as HTTP 400 with the bare message, so it arrives here as
+/// `InvalidArgument` without its `Query parse error: ` tag (TRA-229). When the coordinator's own
+/// `parse_query` of the same SQL fails with exactly that message, return the tagged parse error
+/// in the `{"error": ...}` shard body that SQL front ends decode (PGwire 42601). Every other
+/// error, including a different message from a shard on another version, keeps the bare mapping.
+fn map_direct_ddl_propose_err_to_http(sid: u32, sql: &str, err: DbError) -> (u16, Vec<u8>) {
+    if let DbError::InvalidArgument(msg) = &err
+        && let Err(parse_err) = crate::query::parser::parse_query(sql)
+        && matches!(&parse_err, DbError::QueryParse(local) if local == msg)
+    {
+        let body = format!(
+            r#"{{"error":{}}}"#,
+            JsonValue::String(parse_err.to_string()).to_canonical_string()
+        );
+        return (400, body.into_bytes());
+    }
+    map_multiraft_propose_err_to_http(sid, err)
+}
+
 fn sql_dialect_from_headers(fwd_hdrs: &[(String, String)]) -> crate::query::lexer::SqlDialect {
     if fwd_hdrs.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
@@ -4631,7 +4815,10 @@ fn try_route_sql_insert(
                     .trim_matches(|c| c == '`' || c == '"')
                     .to_ascii_lowercase();
                 let rewritten_sql =
-                    crate::cluster::multi_raft::rewrite_volatile_sql_calls(sql_text);
+                    crate::cluster::multi_raft::rewrite_volatile_sql_calls_with_dialect(
+                        sql_text,
+                        sql_dialect,
+                    );
                 let mut q_obj = BTreeMap::new();
                 q_obj.insert("query".into(), JsonValue::String(rewritten_sql));
                 let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
@@ -4940,8 +5127,13 @@ fn try_route_broadcast_dim_dml(
     } else {
         None
     };
+    // Materialize `now()` / `now64(...)` / `generateUUIDv4()` once here, before the fan-out, so
+    // every shard of the broadcast table stores the same value instead of each shard leader
+    // picking its own (TRA-290).
+    let materialized_sql =
+        crate::cluster::multi_raft::rewrite_volatile_sql_calls_with_dialect(sql_text, sql_dialect);
     let mut q_obj = BTreeMap::new();
-    q_obj.insert("query".into(), JsonValue::String(sql_text.to_string()));
+    q_obj.insert("query".into(), JsonValue::String(materialized_sql));
     let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
     Some(fanout_broadcast_dim_sql_dml(state, &shards, &q_body, fwd_hdrs))
 }
@@ -5404,22 +5596,19 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("POST", "/api/v1/admin/scrub")
         | ("POST", "/api/v1/admin/vacuum")
         | ("POST", "/api/v1/admin/retention")
-        | ("POST", "/api/v1/security/kms/rotate")
-        | ("POST", "/api/v1/security/oidc") => broadcast_write_all_shards(state, req, &fwd_hdrs),
+        | ("POST", "/api/v1/security/kms/rotate") => broadcast_write_all_shards(state, req, &fwd_hdrs),
+        ("POST", "/api/v1/security/oidc") => broadcast_oidc_settings(state, req, &fwd_hdrs),
         ("POST", "/api/v1/datasets/promote") => {
-            // Route dataset promotion by the target dataset name (defaulting to "golden" to match
-            // shard handler semantics) so `GET /api/v1/datasets/<name>` always finds promoted versions.
+            // Route dataset promotion by the target dataset name so `GET /api/v1/datasets/<name>`
+            // always finds promoted versions. The key is derived exactly as the shard handler
+            // (`handle_promote_dataset`) picks the dataset: the string `name` field as sent, else
+            // "golden". It reads no other field (`dataset_name` is ignored there), so routing by
+            // any other field would send the promotion to a shard other than the one that
+            // stores the dataset it writes (`TRA-334`).
             let target_name = std::str::from_utf8(&req.body)
                 .ok()
                 .and_then(|s| json::parse(s).ok())
-                .and_then(|v| {
-                    v.get("name")
-                        .or_else(|| v.get("dataset_name"))
-                        .and_then(|x| x.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                })
+                .and_then(|v| v.get("name").and_then(|x| x.as_str()).map(str::to_string))
                 .unwrap_or_else(|| "golden".to_string());
             forward_to_key_shard(
                 state,
@@ -5797,6 +5986,21 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                     return forward_read_to_first_shard(state, req, &fwd_hdrs);
                 }
                 return broadcast_write_all_shards(state, req, &fwd_hdrs);
+            }
+            // `/api/v1/internal/*` (shard export/import/prune_traces for live rebalancing, and the
+            // distributed shuffle) is node-to-node plumbing that the coordinator itself calls on
+            // shards. It is documented in the route index, so refuse it with a clear reason
+            // instead of the generic "route not found", and never forward or broadcast it
+            // (`prune_traces` and `import` mutate shard data) (`TRA-334`).
+            if segs.len() >= 3 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "internal" {
+                return HttpResponse::error_json(
+                    404,
+                    &format!(
+                        "{} {} is a shard-internal route: the coordinator does not serve or \
+                         forward it. Send it to a shard node's own listener",
+                        req.method, req.path
+                    ),
+                );
             }
             HttpResponse::error_json(
                 404,
@@ -7217,6 +7421,67 @@ fn broadcast_write_all_shards(
     }
 }
 
+/// Parse a `POST /api/v1/security/oidc` body with the same rules as the shard handler
+/// (`handle_configure_oidc` in `server/routes.rs`): `{"reset_to_startup":true}` alone is a
+/// reset (`None`); any other body must be a complete OIDC configuration.
+fn parse_oidc_settings_body(
+    body: &[u8],
+) -> std::result::Result<Option<crate::security::OidcConfig>, &'static str> {
+    let val = std::str::from_utf8(body)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+        .ok_or("invalid OIDC settings JSON")?;
+    if val.get("reset_to_startup").is_none() {
+        return crate::security::OidcConfig::from_json(&val)
+            .map(Some)
+            .map_err(|_| "invalid OIDC settings");
+    }
+    if val.as_object().is_some_and(|fields| fields.len() == 1)
+        && val.get("reset_to_startup").and_then(JsonValue::as_bool) == Some(true)
+    {
+        Ok(None)
+    } else {
+        Err("reset_to_startup must be true and supplied alone")
+    }
+}
+
+/// Broadcast `POST /api/v1/security/oidc` to every shard, then apply the same settings to
+/// the coordinator's own verifier (TRA-341). A body the coordinator cannot parse is still
+/// forwarded, so shards authenticate the caller and return their own error. The
+/// coordinator's settings change only after every shard answered 2xx.
+fn broadcast_oidc_settings(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    let Some(apply) = state.oidc_settings_apply.as_ref() else {
+        return broadcast_write_all_shards(state, req, fwd_hdrs);
+    };
+    let parsed = parse_oidc_settings_body(&req.body);
+    let resp = broadcast_write_all_shards(state, req, fwd_hdrs);
+    if !(200..300).contains(&resp.status) {
+        return resp;
+    }
+    let Ok(cfg) = parsed else {
+        return HttpResponse::error_json(
+            502,
+            "shards accepted OIDC settings that the coordinator could not parse; the coordinator kept its previous OIDC settings",
+        );
+    };
+    match apply(cfg) {
+        Ok(()) => resp,
+        Err(e) => {
+            eprintln!(
+                "[trajectdb-coord] shards accepted OIDC settings but the coordinator could not apply them: {e}"
+            );
+            HttpResponse::error_json(
+                500,
+                "shards saved the OIDC settings but the coordinator could not save or apply its copy; the coordinator kept its previous OIDC settings",
+            )
+        }
+    }
+}
+
 fn route_media_track_chunk_or_slice(
     state: &CoordinatorState,
     track_id: &str,
@@ -8599,11 +8864,11 @@ fn is_single_shard_metadata_sql(
             let tableless = select_is_tableless_in_scope(sel, &HashSet::new(), 0);
             // A tableless or node-local `system.*` source that the check above rejects (a
             // `system.*` table or subquery, ARRAY JOIN, LIMIT BY, a search predicate) is still
-            // answered by one node when every subquery reads only node-local metadata. A
-            // subquery over a sharded table sends it to the multi-shard path, which refuses it.
-            let node_local_source =
-                select_is_tableless_source(sel) || select_is_system_table_source(sel);
-            tableless || (node_local_source && select_subqueries_read_only_metadata(sel))
+            // answered by one node when it reads only node-local metadata: every subquery and
+            // JOIN reads only `system.*` tables or no table, and a `system.*` source has no CTE
+            // or set operation. A subquery or JOIN over a sharded table
+            // (`system.tables t JOIN spans s`) sends it to the multi-shard path, which refuses it.
+            tableless || select_reads_only_node_metadata(sel)
         }
         _ => false,
     }
@@ -8786,6 +9051,42 @@ fn subquery_reads_only_node_metadata(sub: &crate::query::ast::SelectStmt) -> boo
         && select_subqueries_read_only_metadata(sub)
 }
 
+/// A top-level SELECT that reads only node-local metadata: the tableless `__dual__` row, or a
+/// `system.*` table with no CTEs or set operations whose JOINs, if any, are node-local
+/// ([`join_reads_only_node_metadata`]), with only [`subquery_reads_only_node_metadata`]
+/// subqueries inside. A `system.*` source joined to a sharded table, or with a CTE or set
+/// operation, is not single-shard metadata (TRA-210).
+fn select_reads_only_node_metadata(sel: &crate::query::ast::SelectStmt) -> bool {
+    (select_is_tableless_source(sel)
+        || (select_is_system_table_source(sel)
+            && sel.joins.iter().all(join_reads_only_node_metadata)
+            && sel.ctes.is_empty()
+            && sel.set_ops.is_empty()))
+        && select_subqueries_read_only_metadata(sel)
+}
+
+/// A JOIN of a top-level `system.*` SELECT that reads only node-local metadata: its table is
+/// another `system.*` table (as in `system.one a JOIN system.one b USING (dummy)`) or a derived
+/// table that satisfies [`subquery_reads_only_node_metadata`], and every subquery in its ON
+/// clause does too. `system.tables t JOIN spans s ON ...` reads a sharded table, so it is not
+/// single-shard metadata (TRA-210).
+fn join_reads_only_node_metadata(j: &crate::query::ast::JoinClause) -> bool {
+    use crate::query::ast::TableRef;
+    let table_ok = match &j.table {
+        TableRef::Subquery(inner) => subquery_reads_only_node_metadata(inner),
+        TableRef::MaterializedView(n) => {
+            j.table_raw_name
+                .as_deref()
+                .is_some_and(|raw| raw.eq_ignore_ascii_case(n))
+                && n.to_ascii_lowercase().starts_with("system.")
+        }
+        _ => false,
+    };
+    table_ok
+        && j.time_travel.is_none()
+        && j.on.as_ref().is_none_or(expr_subqueries_read_only_metadata)
+}
+
 /// Every subquery nested in `sel` (projections, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT BY and
 /// ARRAY JOIN) reads only node-local metadata. A tableless or `system.*` SELECT that reads a
 /// sharded table through a subquery (`SELECT (SELECT count() FROM spans)`) is not single-shard
@@ -8906,7 +9207,15 @@ fn sharded_data_show_name(stmt: &crate::query::ast::Statement) -> Option<&'stati
     }
 }
 
-const NODE_METADATA_SHARDED_SUBQUERY_MSG: &str = "distributed scatter-gather rejects a tableless or system-table SELECT whose subquery reads a sharded table: each shard would answer from its own rows only; put the sharded table in the outer FROM";
+/// Error for a [`sharded_data_show_name`] statement that a multi-shard coordinator cannot pin
+/// to one shard. The live scatter path and `validate_coordinator_multi_shard_sql` both use it.
+fn sharded_data_show_refusal(show: &str) -> String {
+    format!(
+        "{show} reads trace data that is split across shards, so a multi-shard coordinator cannot answer it (SHOW TREE needs a routable trace id); run it on the shard that owns the data"
+    )
+}
+
+const NODE_METADATA_SHARDED_SUBQUERY_MSG: &str = "distributed scatter-gather rejects a tableless or system-table SELECT whose subquery or JOIN reads a sharded table, and a system-table SELECT with a CTE or set operation: each shard would answer from its own rows only; put the sharded table in the outer FROM";
 
 /// Opaque credential owned by one authenticated principal and its clones, not by the actor.
 /// Only the issuing handler can forward it. API keys have no bearer expiry.
@@ -8987,11 +9296,8 @@ impl CoordinatorClickHouseHandler {
         if cancelled.load(Ordering::Acquire) {
             return Err(DbError::QueryExec("Query was cancelled".into()));
         }
-        let (synthetic_req, mut fwd_hdrs) = self.build_req_and_headers(principal)?;
-        if !database.eq_ignore_ascii_case("default") {
-            let db = crate::engine::validate_database_name(database)?;
-            fwd_hdrs.push(("x-clickhouse-database".into(), db));
-        }
+        let (synthetic_req, fwd_hdrs) =
+            self.build_req_and_headers_in_database(principal, database)?;
         if is_cluster_broadcast_ddl(sql) {
             match broadcast_cluster_ddl(&self.state, &synthetic_req, sql, &fwd_hdrs) {
                 Ok((applied, total)) => {
@@ -9141,6 +9447,81 @@ impl CoordinatorClickHouseHandler {
         };
         Ok((req, fwd_hdrs))
     }
+
+    /// [`Self::build_req_and_headers`] plus `x-clickhouse-database` when the session database
+    /// is not `default`, so shards resolve unqualified tables in that database.
+    fn build_req_and_headers_in_database(
+        &self,
+        principal: &crate::engine::AuthenticatedPrincipal,
+        database: &str,
+    ) -> Result<(HttpRequest, Vec<(String, String)>)> {
+        let (req, mut fwd_hdrs) = self.build_req_and_headers(principal)?;
+        if !database.eq_ignore_ascii_case("default") {
+            let db = crate::engine::validate_database_name(database)?;
+            fwd_hdrs.push(("x-clickhouse-database".into(), db));
+        }
+        Ok((req, fwd_hdrs))
+    }
+
+    /// Declared column types for a Native TCP result, read from a shard with
+    /// `DESCRIBE TABLE` sent with `fwd_hdrs`. Falls back to name and sample inference when
+    /// the SQL names no single custom table or the shard returns no schema.
+    fn column_types_hint_with_headers(
+        &self,
+        res: &crate::query::executor::QueryResult,
+        sql_hint: Option<&str>,
+        fwd_hdrs: &[(String, String)],
+    ) -> Vec<String> {
+        let (table_hint, _) =
+            crate::query::executor::extract_sql_column_type_hints_pub(sql_hint);
+        let Some(tbl) = table_hint else {
+            return res.clickhouse_column_types(sql_hint);
+        };
+        if crate::server::clickhouse_tcp::default_insert_schema_for_table(&tbl, &[]).is_some() {
+            return res.clickhouse_column_types(sql_hint);
+        }
+        // Validate every identifier segment strictly (never interpolate untrusted
+        // SQL into admin DESCRIBE) and preserve optional database qualifier.
+        let parts: Vec<&str> = tbl
+            .split('.')
+            .map(|p| p.trim().trim_matches(|c| c == '`' || c == '"'))
+            .collect();
+        if parts.is_empty()
+            || parts.len() > 2
+            || parts.iter().any(|p| {
+                p.is_empty()
+                    || !p
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+        {
+            return res.clickhouse_column_types(sql_hint);
+        }
+        let describe_target = parts
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(".");
+        let describe_sql = format!("DESCRIBE TABLE {describe_target}");
+        if let Ok(merged) = execute_scatter_gather_sql(&self.state, &describe_sql, None, fwd_hdrs) {
+            let mut schema_cols: Vec<(String, String)> = Vec::new();
+            for row in MergedQueryResult::take_positional_rows(&merged.columns, merged.rows) {
+                if let (Some(JsonValue::String(name)), Some(JsonValue::String(ty_str))) =
+                    (row.first(), row.get(1))
+                {
+                    schema_cols.push((name.clone(), ty_str.clone()));
+                }
+            }
+            if !schema_cols.is_empty() {
+                return res.clickhouse_column_types_with_table_schema(
+                    sql_hint,
+                    &tbl,
+                    &schema_cols,
+                );
+            }
+        }
+        res.clickhouse_column_types(sql_hint)
+    }
 }
 
 impl crate::server::clickhouse_tcp::ClickHouseTcpHandler for CoordinatorClickHouseHandler {
@@ -9279,55 +9660,24 @@ impl crate::server::clickhouse_tcp::ClickHouseTcpHandler for CoordinatorClickHou
         res: &crate::query::executor::QueryResult,
         sql_hint: Option<&str>,
     ) -> Vec<String> {
-        let (table_hint, _) =
-            crate::query::executor::extract_sql_column_type_hints_pub(sql_hint);
-        let Some(tbl) = table_hint else {
-            return res.clickhouse_column_types(sql_hint);
-        };
-        if crate::server::clickhouse_tcp::default_insert_schema_for_table(&tbl, &[]).is_some() {
-            return res.clickhouse_column_types(sql_hint);
+        self.column_types_hint_with_headers(res, sql_hint, &[])
+    }
+
+    fn column_types_hint_in_database(
+        &self,
+        res: &crate::query::executor::QueryResult,
+        sql_hint: Option<&str>,
+        principal: &crate::engine::AuthenticatedPrincipal,
+        database: &str,
+    ) -> Vec<String> {
+        // The shard DESCRIBE carries the caller's forwarded key or bearer token and the
+        // session database, exactly like the query (`execute_in_database`). Key-protected
+        // shards would otherwise refuse it, and a non-default session would describe the
+        // wrong table.
+        match self.build_req_and_headers_in_database(principal, database) {
+            Ok((_, fwd_hdrs)) => self.column_types_hint_with_headers(res, sql_hint, &fwd_hdrs),
+            Err(_) => res.clickhouse_column_types(sql_hint),
         }
-        // Validate every identifier segment strictly (never interpolate untrusted
-        // SQL into admin DESCRIBE) and preserve optional database qualifier.
-        let parts: Vec<&str> = tbl
-            .split('.')
-            .map(|p| p.trim().trim_matches(|c| c == '`' || c == '"'))
-            .collect();
-        if parts.is_empty()
-            || parts.len() > 2
-            || parts.iter().any(|p| {
-                p.is_empty()
-                    || !p
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            })
-        {
-            return res.clickhouse_column_types(sql_hint);
-        }
-        let describe_target = parts
-            .iter()
-            .map(|p| format!("`{p}`"))
-            .collect::<Vec<_>>()
-            .join(".");
-        let describe_sql = format!("DESCRIBE TABLE {describe_target}");
-        if let Ok(merged) = execute_scatter_gather_sql(&self.state, &describe_sql, None, &[]) {
-            let mut schema_cols: Vec<(String, String)> = Vec::new();
-            for row in MergedQueryResult::take_positional_rows(&merged.columns, merged.rows) {
-                if let (Some(JsonValue::String(name)), Some(JsonValue::String(ty_str))) =
-                    (row.first(), row.get(1))
-                {
-                    schema_cols.push((name.clone(), ty_str.clone()));
-                }
-            }
-            if !schema_cols.is_empty() {
-                return res.clickhouse_column_types_with_table_schema(
-                    sql_hint,
-                    &tbl,
-                    &schema_cols,
-                );
-            }
-        }
-        res.clickhouse_column_types(sql_hint)
     }
 
     fn execute_query_in_database(
@@ -9849,12 +10199,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
         // A routable `SHOW TREE` was already pinned to one shard above; anything left here
         // would be answered from partial data or concatenated per-shard aggregates.
         if let Some(show) = sharded_show {
-            return Err((
-                400,
-                format!(
-                    "{show} reads trace data that is split across shards, so a multi-shard coordinator cannot answer it (SHOW TREE needs a routable trace id); run it on the shard that owns the data"
-                ),
-            ));
+            return Err((400, sharded_data_show_refusal(show)));
         }
         // Multi-shard `UNION` / `UNION ALL` / `INTERSECT` / `EXCEPT` (`Statement::SetOp`):
         // split top-level branches, execute each through full Coordinator scatter-gather, and combine!
@@ -9877,9 +10222,10 @@ fn execute_scatter_gather_sql_depth_cancellable(
             );
         }
         if let Some(ref mut sel) = parsed_select {
-            // A tableless or `system.*` SELECT reaches here only when one of its subqueries
-            // reads a sharded table. Every shard would answer it from its own rows, so neither
-            // shard 0 alone nor the concatenation is the cluster answer (TRA-210).
+            // A tableless or `system.*` SELECT reaches here only when one of its subqueries or
+            // JOINs reads a sharded table, or a `system.*` SELECT has a CTE or set operation.
+            // Every shard would answer it from its own rows, so neither shard 0 alone nor the
+            // concatenation is the cluster answer (TRA-210).
             if select_is_tableless_source(sel) || select_is_system_table_source(sel) {
                 return Err((400, NODE_METADATA_SHARDED_SUBQUERY_MSG.into()));
             }
@@ -10389,6 +10735,9 @@ fn execute_scatter_gather_sql_depth_cancellable(
                             last_reader_err = Some((503, format!(
                                 "reader has no published Raft checkpoint for shard {shard_id}"
                             )));
+                            // A discarded reply must not keep its bytes in the shared fan-in
+                            // budget, or the next reader or the writer fallback can hit 413.
+                            release_fanin(&fanin_bytes, rb);
                             continue;
                         }
                         if let Some(served_raw) = served
@@ -10400,6 +10749,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                                     "reader pod misrouted target shard {shard_id} (served '{served_raw}')"
                                 ),
                             ));
+                            release_fanin(&fanin_bytes, rb);
                             continue;
                         }
                         state.health.record_success(rep);
@@ -10419,6 +10769,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                                 String::from_utf8_lossy(&rb)
                             ),
                         ));
+                        release_fanin(&fanin_bytes, rb);
                     }
                     Ok((503, _resp_hdrs, rb)) => {
                         state.health.record_failure(rep, true);
@@ -10429,6 +10780,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                                 String::from_utf8_lossy(&rb)
                             ),
                         ));
+                        release_fanin(&fanin_bytes, rb);
                     }
                     Ok((c, _resp_hdrs, rb)) => {
                         // Auth/application error (e.g. 401/403): propagate immediately!
@@ -11336,16 +11688,17 @@ fn broadcast_cluster_ddl(
              OPTIMIZE TABLE without FINAL for cluster-wide compaction.",
         ));
     }
-    // Every Multi-Raft replica runs this SQL itself at apply. The shard leader materializes the
-    // volatile calls `rewrite_volatile_sql_calls` covers; refuse any volatile function that would
-    // still remain before any shard is asked, so one shard's refusal cannot leave other shards
-    // applied (TRA-290).
+    // Every Multi-Raft replica runs this SQL itself at apply. Materialize the volatile calls
+    // `rewrite_volatile_sql_calls_with_dialect` covers (e.g. `UPDATE ... SET col = now()`) once
+    // here, before the per-shard fan-out, so every shard receives the same value instead of each
+    // shard leader picking its own (TRA-290). Refuse any volatile function that would still
+    // remain before any shard is asked, so one shard's refusal cannot leave other shards applied.
+    let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
+    let materialized_sql =
+        crate::cluster::multi_raft::rewrite_volatile_sql_calls_with_dialect(sql, sql_dialect);
+    let sql = materialized_sql.as_str();
     if state.multi_raft_router.is_some()
-        && crate::query::parser::parse_query_with_dialect(
-            &crate::cluster::multi_raft::rewrite_volatile_sql_calls(sql),
-            sql_dialect_from_headers(fwd_hdrs),
-        )
-        .is_ok_and(|stmt| {
+        && crate::query::parser::parse_query_with_dialect(sql, sql_dialect).is_ok_and(|stmt| {
             crate::query::executor::replicated_write_evaluates_volatile_function(&stmt)
         })
     {
@@ -11431,7 +11784,7 @@ fn broadcast_cluster_ddl(
                                 Duration::from_secs(30),
                             ) {
                                 Ok(_) => Ok((200u16, Vec::new())),
-                                Err(e) => Ok(map_multiraft_propose_err_to_http(sid, e)),
+                                Err(e) => Ok(map_direct_ddl_propose_err_to_http(sid, sql, e)),
                             };
                             return (sid, res);
                         }
@@ -12047,38 +12400,40 @@ fn route_clickhouse_jsoneachrow_insert(
                 // Discover DEFAULT column expressions via `SHOW CREATE TABLE` (since `DESCRIBE
                 // TABLE` returns only `name,type` on custom tables) and evaluate them ONCE on the
                 // coordinator so every shard receives identical deterministic UUIDs and timestamps.
-                let mut ast_default_cols: Vec<(String, crate::query::ast::Expr)> = Vec::new();
-                let show_sql = format!("SHOW CREATE TABLE {target_preserved}");
-                if let Ok(show_res) = execute_scatter_gather_sql(state, &show_sql, None, fwd_hdrs) {
-                    let show_rows = MergedQueryResult::take_positional_rows(
-                        &show_res.columns,
-                        show_res.rows,
-                    );
-                    if let Some(ddl_str) = show_rows
-                        .first()
-                        .and_then(|r| r.first())
-                        .and_then(|v| v.as_str())
-                        && let Ok(crate::query::ast::Statement::CreateCustomTable {
-                            columns, ..
-                        }) = crate::query::parser::parse_query_with_dialect(
-                            ddl_str,
-                            crate::query::lexer::SqlDialect::ClickHouse,
-                        )
-                    {
-                        for col in columns {
-                            if let Some(expr) = col.default_expr {
-                                ast_default_cols.push((col.name, expr));
-                            }
-                        }
+                // Fail closed (TRA-290): when the DEFAULTs cannot be read, refuse the insert
+                // instead of letting each shard fill its own values.
+                let ast_default_cols = match broadcast_insert_default_columns(
+                    state,
+                    target_preserved,
+                    fwd_hdrs,
+                ) {
+                    Ok(cols) => cols,
+                    Err((code, msg)) => {
+                        return HttpResponse::bytes(
+                            code,
+                            "text/plain; charset=utf-8",
+                            format!("Code: 1002. DB::Exception: {msg}\n").into_bytes(),
+                        );
                     }
-                }
+                };
                 if !ast_default_cols.is_empty() {
                     for row in &mut rows_json {
                         if let JsonValue::Object(map) = row {
                             for (cname, expr) in &ast_default_cols {
-                                if !map.contains_key(cname)
-                                    && let Some(val) = eval_const_insert_expr(expr)
-                                {
+                                if map.contains_key(cname) {
+                                    continue;
+                                }
+                                if crate::query::executor::expr_is_dynamic_default(expr) {
+                                    // Stored as expression text and filled per row by
+                                    // `eval_default_expr` on each shard: run that same evaluator
+                                    // once here, so no dynamic DEFAULT is left to the shards.
+                                    map.insert(
+                                        cname.clone(),
+                                        crate::storage::custom_tables::eval_default_expr(
+                                            &crate::query::executor::expr_to_sql(expr),
+                                        ),
+                                    );
+                                } else if let Some(val) = eval_const_insert_expr(expr) {
                                     map.insert(cname.clone(), val);
                                 }
                             }
@@ -13708,6 +14063,13 @@ fn parse_migration_record_payload(
         })?;
         use crate::query::ast::Statement;
         let quote_ident = |id: &str| format!("`{}`", id.replace('`', "``"));
+        // Views, materialized views and dictionaries keep a qualified name as one joined
+        // `db.name` string. `DROP` rejects a quoted identifier that contains a dot, so quote
+        // each part on its own.
+        let quote_object = |id: &str| match id.split_once('.') {
+            Some((db_name, object)) => format!("{}.{}", quote_ident(db_name), quote_ident(object)),
+            None => quote_ident(id),
+        };
         match parsed {
             Statement::CreateTable { name, .. } => {
                 fallback_inverse_sqls.push(format!("DROP TABLE IF EXISTS {}", quote_ident(&name)));
@@ -13741,13 +14103,13 @@ fn parse_migration_record_payload(
                     has_irreversible = true;
                 } else if !if_not_exists {
                     fallback_inverse_sqls
-                        .push(format!("DROP VIEW IF EXISTS {}", quote_ident(&name)));
+                        .push(format!("DROP VIEW IF EXISTS {}", quote_object(&name)));
                 }
             }
             Statement::CreateMaterializedView { name, .. } => {
                 fallback_inverse_sqls.push(format!(
                     "DROP MATERIALIZED VIEW IF EXISTS {}",
-                    quote_ident(&name)
+                    quote_object(&name)
                 ));
             }
             Statement::CreateClickHouseMv {
@@ -13761,7 +14123,7 @@ fn parse_migration_record_payload(
                 } else if !if_not_exists {
                     fallback_inverse_sqls.push(format!(
                         "DROP MATERIALIZED VIEW IF EXISTS {}",
-                        quote_ident(&name)
+                        quote_object(&name)
                     ));
                 }
             }
@@ -13776,7 +14138,7 @@ fn parse_migration_record_payload(
                 } else if !if_not_exists {
                     fallback_inverse_sqls.push(format!(
                         "DROP DICTIONARY IF EXISTS {}",
-                        quote_ident(&name)
+                        quote_object(&name)
                     ));
                 }
             }
@@ -14006,23 +14368,75 @@ fn fetch_shard_existing_tables(
     Some(names)
 }
 
-/// Extract rollback inverses for a FAILING shard whose earlier autocommit CREATE statements may
-/// have landed before a later statement failed. Returns `None` if the shard already rolled back
-/// its own created inverses (`rolled_back_inverses: true`) or if there is nothing safe to undo.
+/// Whether a shard's applied-migration history already holds `version`. `None` when the
+/// history could not be read.
+fn fetch_shard_migration_recorded(
+    state: &CoordinatorState,
+    eps: &[String],
+    fwd_hdrs: &[(String, String)],
+    version: &str,
+) -> Option<bool> {
+    let (200..=299, body) = send_with_safe_failover(
+        state,
+        eps,
+        "GET",
+        "/api/v1/admin/migrations",
+        &[],
+        fwd_hdrs,
+        true,
+        4 * 1024 * 1024,
+    )
+    .ok()?
+    else {
+        return None;
+    };
+    migration_history_has_version(&body, version)
+}
+
+/// Whether a `GET /api/v1/admin/migrations` body lists `version`. `None` for an unreadable body.
+fn migration_history_has_version(body: &[u8], version: &str) -> Option<bool> {
+    let v = json::parse(&String::from_utf8_lossy(body)).ok()?;
+    let list = v.get("migrations")?.as_array()?;
+    Some(
+        list.iter()
+            .any(|r| r.get("version").and_then(|x| x.as_str()) == Some(version)),
+    )
+}
+
+/// Rollback inverses for a FAILING shard (`status` is its non-2xx reply status).
+///
+/// A shard that fails partway through a batch drops the objects it created and reports them in
+/// `created_inverses`, with the ones it dropped in `rolled_back_inverses` (TRA-418). Only the
+/// inverses it could not run are returned, so drops are not sent twice. A bare
+/// `rolled_back_inverses: true` also means nothing is left.
+///
+/// A 4xx reply without `created_inverses` means the shard refused the request before running any
+/// statement (checksum drift 409, parse or validation 400, authorization), so there is nothing to
+/// undo. Other replies, such as a failed record write after every statement ran or an unknown
+/// outcome, fall back to the static CREATE candidates missing from the pre-run table snapshot.
+/// `pre_existing_tables` is `None` when no snapshot was taken, including for a shard that
+/// already recorded this version before the run, so that shard's record is never removed.
 fn extract_failing_shard_rollback_plan(
+    status: u16,
     err_bytes: &[u8],
     create_candidates: &[(String, String)],
     pre_existing_tables: Option<&HashSet<String>>,
     static_has_irreversible: bool,
 ) -> Option<Vec<String>> {
     if let Ok(v) = json::parse(&String::from_utf8_lossy(err_bytes)) {
-        if v.get("rolled_back_inverses").and_then(|b| b.as_bool()) == Some(true) {
+        let rolled_back = v.get("rolled_back_inverses");
+        if rolled_back.and_then(|b| b.as_bool()) == Some(true) {
             return None;
         }
+        let already_run: HashSet<&str> = rolled_back
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().filter_map(|item| item.as_str()).map(str::trim).collect())
+            .unwrap_or_default();
         if let Some(arr) = v.get("created_inverses").and_then(|x| x.as_array()) {
             let inverses: Vec<String> = arr
                 .iter()
                 .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .filter(|s| !already_run.contains(s))
                 .map(str::to_string)
                 .collect();
             return if inverses.is_empty() {
@@ -14031,6 +14445,9 @@ fn extract_failing_shard_rollback_plan(
                 Some(inverses)
             };
         }
+    }
+    if (400..500).contains(&status) {
+        return None;
     }
     if static_has_irreversible || create_candidates.is_empty() {
         return None;
@@ -14080,16 +14497,24 @@ fn broadcast_admin_all_replicas(
         }
         // Snapshot pre-existing tables per shard before executing reversible CREATE migrations so
         // a shard that fails partway through can safely drop ONLY tables newly created in this run.
+        // A shard that already records this version runs nothing (it answers `already_applied`
+        // or a checksum-drift 409), and a shard whose history cannot be read is unknown. Neither
+        // gets a snapshot, so the fallback never sends them a rollback that would remove a
+        // migration record they held before this run (TRA-418).
         let mut pre_existing_by_shard: HashMap<u32, HashSet<String>> = HashMap::new();
         if !has_irreversible && !create_candidates.is_empty() {
             for (sid, _, eps) in &shards {
-                if let Some(tbls) = fetch_shard_existing_tables(state, eps, fwd_hdrs) {
+                let recorded = fetch_shard_migration_recorded(state, eps, fwd_hdrs, &mig_version);
+                if recorded == Some(false)
+                    && let Some(tbls) = fetch_shard_existing_tables(state, eps, fwd_hdrs)
+                {
                     pre_existing_by_shard.insert(*sid, tbls);
                 }
             }
         }
-        // Preflight all shards before mutating any shard so unreachable shards or checksum drift
-        // fail cleanly before partial commit.
+        // Preflight all shards before mutating any shard so an unreachable shard fails the request
+        // before any partial commit. It checks only that each shard answers the history read;
+        // checksum drift is reported by each shard (409) when it receives the migration.
         if shards.len() > 1 {
             for (sid, _, eps) in &shards {
                 if router.tracker().candidate_replicas(*sid).is_empty() {
@@ -14189,6 +14614,7 @@ fn broadcast_admin_all_replicas(
                         first_err_status = code;
                     }
                     if let Some(inverses) = extract_failing_shard_rollback_plan(
+                        code,
                         &b,
                         &create_candidates,
                         pre_existing_by_shard.get(&sid),
@@ -14257,11 +14683,17 @@ fn broadcast_admin_all_replicas(
     if endpoints.is_empty() {
         return HttpResponse::error_json(503, "no shards registered");
     }
+    // Same per-endpoint snapshot rule as the Multi-Raft branch above: no snapshot (so no
+    // fallback rollback) for an endpoint that already records this version or whose history
+    // cannot be read.
     let mut pre_existing_by_ep: HashMap<String, HashSet<String>> = HashMap::new();
     if !has_irreversible && !create_candidates.is_empty() {
         for (_, ep) in &endpoints {
             let single = vec![ep.clone()];
-            if let Some(tbls) = fetch_shard_existing_tables(state, &single, fwd_hdrs) {
+            let recorded = fetch_shard_migration_recorded(state, &single, fwd_hdrs, &mig_version);
+            if recorded == Some(false)
+                && let Some(tbls) = fetch_shard_existing_tables(state, &single, fwd_hdrs)
+            {
                 pre_existing_by_ep.insert(ep.clone(), tbls);
             }
         }
@@ -14343,8 +14775,9 @@ fn broadcast_admin_all_replicas(
                     newly_applied_eps.push((ep, inverses));
                 }
             }
-            Ok((_, err_b)) => {
+            Ok((code, err_b)) => {
                 if let Some(inverses) = extract_failing_shard_rollback_plan(
+                    code,
                     &err_b,
                     &create_candidates,
                     pre_existing_by_ep.get(&ep),
@@ -14461,14 +14894,18 @@ fn send_with_safe_failover_budgeted(
             shared_fanin,
             is_read_idempotent || has_idemp_key,
         ) {
-            Ok((503, ref rbody)) if is_read_idempotent && ep_idx + 1 < ordered.len() => {
+            Ok((503, rbody)) if is_read_idempotent && ep_idx + 1 < ordered.len() => {
                 // Draining shard/reader returned HTTP 503 during rolling restart: immediately eject
                 // it and transparently fail over to the next healthy replica with ZERO dropped reads!
                 state.health.record_failure(ep, true);
                 last_err = DbError::Http(format!(
                     "endpoint {ep} draining (HTTP 503): {}",
-                    String::from_utf8_lossy(rbody)
+                    String::from_utf8_lossy(&rbody)
                 ));
+                // The discarded 503 body must not keep its share of the fan-in budget.
+                if let Some((counter, _)) = shared_fanin {
+                    release_fanin(counter, rbody);
+                }
             }
             Ok(resp) => {
                 state.health.record_success(ep);
@@ -14789,6 +15226,24 @@ fn reserve_fanin(shared: Option<(&AtomicU64, u64)>, add: usize) -> std::result::
         }
     }
     Ok(())
+}
+
+/// Give back the fan-in bytes [`reserve_fanin`] charged for a reply the caller discards (for
+/// example a reader reply rejected before the next reader or the writer fallback). A successful
+/// read charges exactly `body.len()`. The body is dropped first, so the counter never undercounts
+/// memory that is still held.
+fn release_fanin(counter: &AtomicU64, body: Vec<u8>) {
+    let n = body.len() as u64;
+    drop(body);
+    let mut cur = counter.load(Ordering::Relaxed);
+    while let Err(actual) = counter.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(n),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = actual;
+    }
 }
 
 fn write_all_resilient(
@@ -19689,6 +20144,11 @@ pub fn validate_coordinator_multi_shard_sql(
     if let Some(shard_key) = extract_pinned_trace_id_from_stmt(&stmt) {
         return Ok(CoordinatorQueryPlanKind::SingleShardPinned { shard_key });
     }
+    // Same refusal as the live multi-shard path for SHOWs over sharded trace data that could
+    // not be pinned above, so they never fall through to the generic non-SELECT error.
+    if let Some(show) = sharded_data_show_name(&stmt) {
+        return Err(sharded_data_show_refusal(show));
+    }
     match stmt {
         crate::query::ast::Statement::HybridSearch { limit, .. } => {
             Ok(CoordinatorQueryPlanKind::HybridSearchScatter { limit })
@@ -23210,7 +23670,8 @@ fn eval_having_val_guarded(
             JsonValue::Bool(!found)
         }
         Expr::UnaryNeg(x) => match eval_having_val_guarded(x, acc, plan, active_specs, depth + 1) {
-            JsonValue::Int(i) => JsonValue::Int(-i),
+            // Int64 negation wraps (`-i64::MIN == i64::MIN`), as on a single node (`TRA-164`).
+            JsonValue::Int(i) => JsonValue::Int(i.wrapping_neg()),
             JsonValue::Float(f) => JsonValue::Float(-f),
             _ => JsonValue::Null,
         },
@@ -24893,7 +25354,8 @@ fn eval_derived_group_expr(
             JsonValue::Bool(!found)
         }
         Expr::UnaryNeg(x) => match eval_derived_group_expr(x, group, ctx, active_projs, depth + 1) {
-            JsonValue::Int(i) => JsonValue::Int(-i),
+            // Int64 negation wraps (`-i64::MIN == i64::MIN`), as on a single node (`TRA-164`).
+            JsonValue::Int(i) => JsonValue::Int(i.wrapping_neg()),
             JsonValue::Float(f) => JsonValue::Float(-f),
             _ => JsonValue::Null,
         },
@@ -25897,12 +26359,18 @@ fn propose_catalog_command_via_raft(
 }
 
 /// Fetch the set of shard IDs already registered in the Raft catalog (embedded or external HTTP).
-fn fetch_raft_catalog_shard_ids(state: &CoordinatorState) -> HashSet<u32> {
+///
+/// Returns `None` when the catalog could not be read: the embedded node has no fresh quorum
+/// lease (the same quorum-checked read `GET /topology` and the catalog sync use), or no external
+/// endpoint answered `GET /topology` with a parseable shard map. Callers must treat `None` as
+/// "unknown" and fail closed: an unreadable catalog never counts as "target not registered", so
+/// it can never lead to aborting a cutover and wiping its target shard (`TRA-18`).
+fn fetch_raft_catalog_shard_ids(state: &CoordinatorState) -> Option<HashSet<u32>> {
     if let Some(ref cp) = state.control_plane {
         return cp
-            .catalog()
-            .map(|c| c.shards.keys().copied().collect())
-            .unwrap_or_default();
+            .catalog_quorum_checked()
+            .ok()
+            .map(|c| c.shards.keys().copied().collect());
     }
     let raft_tls = state
         .raft_client_tls
@@ -25927,13 +26395,15 @@ fn fetch_raft_catalog_shard_ids(state: &CoordinatorState) -> HashSet<u32> {
         ) && let Ok(val) = json::parse(&String::from_utf8_lossy(&body))
             && let Some(shards_obj) = val.get("shards").and_then(|v| v.as_object())
         {
-            return shards_obj
-                .keys()
-                .filter_map(|k| k.parse::<u32>().ok())
-                .collect();
+            return Some(
+                shards_obj
+                    .keys()
+                    .filter_map(|k| k.parse::<u32>().ok())
+                    .collect(),
+            );
         }
     }
-    HashSet::new()
+    None
 }
 
 fn handle_cluster_rebalance(
@@ -26385,6 +26855,28 @@ fn handle_cluster_rebalance(
         HttpResponse::error_json(status_code, &reason)
     };
 
+    // TRA-66: persist the new shard's Multi-Raft replicas now, after this request owns the
+    // migration slot and before any data moves or any cutover, so a restart after the ring swap
+    // always finds them. With a Multi-Raft router a failed write aborts the rebalance (no Raft
+    // cutover can have committed: Multi-Raft with a Raft control plane is refused above). An
+    // entry left by a later abort is harmless: startup only restores shards that are in the
+    // recovered ring and have no replicas from --multi-raft-shards.
+    if let (Some(dir), Some(mr_reps)) = (&state.state_dir, &mr_reps_for_persist)
+        && let Err(e) = persist_multi_raft_replicas_entry(dir, new_shard_id, mr_reps)
+    {
+        if state.multi_raft_router.is_some() {
+            return abort_migration(
+                format!(
+                    "failed persisting multi_raft_replicas for shard {new_shard_id} before cutover: {e}"
+                ),
+                500,
+            );
+        }
+        eprintln!(
+            "[trajectdb-coord] warning: failed persisting multi_raft_replicas for shard {new_shard_id}: {e}"
+        );
+    }
+
     // Broadcast dual-write activation through Raft control-plane metadata BEFORE backfill so
     // sibling coordinators ALSO dual-write migrating traces instead of losing in-flight writes!
     if has_raft_control_plane(state) {
@@ -26538,7 +27030,14 @@ fn handle_cluster_rebalance(
     let committed_cat_epoch = if has_raft_control_plane(state) {
         // Ensure all existing `source_shards` are registered in the Raft catalog BEFORE registering
         // `new_shard_id`, so Raft topology sync on restart NEVER drops pre-existing CLI `--shards`!
-        let existing_shards = fetch_raft_catalog_shard_ids(state);
+        // Nothing of this cutover is committed yet, so an unreadable catalog still takes the
+        // pre-cutover abort; it must not be read as "no shard registered" (`TRA-18`).
+        let Some(existing_shards) = fetch_raft_catalog_shard_ids(state) else {
+            return abort_migration(
+                "Raft control-plane catalog could not be read before cutover".into(),
+                503,
+            );
+        };
         for (src_sid, src_eps) in &source_shards {
             if !existing_shards.contains(src_sid) {
                 let seed_cmd = ClusterCatalogCommand::RegisterShard {
@@ -26556,8 +27055,9 @@ fn handle_cluster_rebalance(
             }
         }
         // Always publish `rebalance.pruning` metadata BEFORE `RegisterShard` (including when
-        // `prune_source: false`, where `initial_pending_sources` is empty) so sibling coordinators
-        // observe source-shard exclusions atomically with the new shard and never double-count.
+        // `prune_source: false`, where `initial_pending_sources` is empty) so a sibling
+        // coordinator's catalog sync sees the source-shard exclusions in the same catalog
+        // snapshot that first lists the new shard, and sends the exclusion header from then on.
         if !source_shards.is_empty() {
             let pr_meta = build_raft_pruning_metadata_json(
                 true,
@@ -26589,40 +27089,59 @@ fn handle_cluster_rebalance(
         let (mut final_epoch, peer_cnt) =
             match propose_catalog_command_via_raft(state, &cmd, Duration::from_secs(10)) {
                 Ok(v) => v,
-                Err(e) if fetch_raft_catalog_shard_ids(state).contains(&new_shard_id) => {
-                    // The proposal reported an error (e.g. a timeout) but the entry committed:
-                    // the catalog already lists the new shard, so siblings may route to it. This
-                    // is a committed cutover and must roll forward, never abort and wipe.
-                    eprintln!(
-                        "[trajectdb-coord] warning: RegisterShard({new_shard_id}) reported '{e}' but the Raft catalog already lists the shard; treating the cutover as committed and rolling forward"
-                    );
-                    (0, 1)
-                }
-                Err(e) => {
-                    if !source_shards.is_empty() {
-                        let clear_pr = build_raft_pruning_metadata_json(
-                            false,
-                            &mig_id,
-                            new_shard_id,
-                            &norm_eps,
-                            &[],
-                            &[],
-                            prune_source,
+                Err(e) => match fetch_raft_catalog_shard_ids(state) {
+                    Some(sids) if sids.contains(&new_shard_id) => {
+                        // The proposal reported an error (e.g. a timeout) but the entry
+                        // committed: the catalog already lists the new shard, so siblings may
+                        // route to it. This is a committed cutover and must roll forward, never
+                        // abort and wipe.
+                        eprintln!(
+                            "[trajectdb-coord] warning: RegisterShard({new_shard_id}) reported '{e}' but the Raft catalog already lists the shard; treating the cutover as committed and rolling forward"
                         );
-                        let _ = propose_catalog_command_via_raft(
-                            state,
-                            &ClusterCatalogCommand::SetMetadata {
-                                key: "rebalance.pruning".into(),
-                                value: clear_pr,
-                            },
-                            Duration::from_secs(5),
+                        (0, 1)
+                    }
+                    None => {
+                        // The outcome is unknown: the entry may have committed, so neither abort
+                        // (which wipes the target) nor clear `rebalance.pruning`. The migration
+                        // stays in VERIFYING. If the entry committed, the catalog sync moves it
+                        // to Pruning and the roll-forward worker finishes it; otherwise the abort
+                        // endpoint aborts it once the catalog is readable again (`TRA-18`).
+                        eprintln!(
+                            "[trajectdb-coord] warning: RegisterShard({new_shard_id}) reported '{e}' and the Raft catalog could not be read; keeping target shard {new_shard_id} and leaving the migration in VERIFYING"
+                        );
+                        return HttpResponse::error_json(
+                            503,
+                            &format!(
+                                "Raft control-plane RegisterShard({new_shard_id}) reported '{e}' and the catalog could not be read to confirm whether it committed; the target shard is kept and the migration stays in VERIFYING (the catalog sync rolls it forward if it committed; otherwise retry POST /api/v1/cluster/rebalance/abort once the catalog is readable)"
+                            ),
                         );
                     }
-                    return abort_migration(
-                        format!("Raft control-plane RegisterShard failed: {e}"),
-                        503,
-                    );
-                }
+                    Some(_) => {
+                        if !source_shards.is_empty() {
+                            let clear_pr = build_raft_pruning_metadata_json(
+                                false,
+                                &mig_id,
+                                new_shard_id,
+                                &norm_eps,
+                                &[],
+                                &[],
+                                prune_source,
+                            );
+                            let _ = propose_catalog_command_via_raft(
+                                state,
+                                &ClusterCatalogCommand::SetMetadata {
+                                    key: "rebalance.pruning".into(),
+                                    value: clear_pr,
+                                },
+                                Duration::from_secs(5),
+                            );
+                        }
+                        return abort_migration(
+                            format!("Raft control-plane RegisterShard failed: {e}"),
+                            503,
+                        );
+                    }
+                },
             };
         let mut dw_clear = BTreeMap::new();
         dw_clear.insert("active".into(), JsonValue::Bool(false));
@@ -26757,9 +27276,11 @@ fn handle_cluster_rebalance(
                             500,
                         );
                     }
-                    // Raft: the catalog is the durable cutover record (for `prune_source: true` a
-                    // restart re-derives Pruning from `rebalance.pruning`), so swap and roll
-                    // forward.
+                    // Raft: the catalog is the durable cutover record, so swap and roll forward.
+                    // The disk keeps the earlier pre-cutover phase. On restart that phase is
+                    // marked Aborted, the startup catalog sync moves the migration back to
+                    // Pruning while `rebalance.pruning` is active, and the restart cleanup keeps
+                    // the target because the catalog lists it.
                     eprintln!(
                         "[trajectdb-coord] warning: failed persisting cutover snapshot for {} after the Raft cutover committed; rolling forward from the Raft catalog: {e}",
                         next_mig.migration_id
@@ -26782,16 +27303,7 @@ fn handle_cluster_rebalance(
         state.cache_epoch.fetch_add(1, Ordering::AcqRel);
         CutoverSwap::Done
     };
-    // Persist before acting on the swap outcome, so a cutover that committed in Raft but returns
-    // an error below still re-registers the new shard's replicas after a restart (`TRA-66`).
-    if (matches!(swap_outcome, CutoverSwap::Done) || raft_cutover_committed)
-        && let (Some(dir), Some(mr_reps)) = (&state.state_dir, &mr_reps_for_persist)
-        && let Err(e) = persist_multi_raft_replicas_entry(dir, new_shard_id, mr_reps)
-    {
-        eprintln!(
-            "[trajectdb-coord] warning: failed persisting multi_raft_replicas for shard {new_shard_id}: {e}"
-        );
-    }
+    // The new shard's Multi-Raft replicas were persisted before backfill (`TRA-66`).
     match swap_outcome {
         CutoverSwap::Done => {}
         CutoverSwap::NotVerifying if raft_cutover_committed => {
@@ -28139,15 +28651,33 @@ fn handle_cluster_rebalance_abort(
     // In Raft mode, a target shard that the catalog already lists is a committed cutover:
     // siblings route to it, so wiping it here would lose their writes (`TRA-18`). Read the
     // catalog before taking the locks, since it can be a network call.
-    let raft_registered_target: Option<u32> = if has_raft_control_plane(state) {
-        state
-            .active_migration
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(|m| m.new_shard_id))
-            .filter(|sid| fetch_raft_catalog_shard_ids(state).contains(sid))
-    } else {
-        None
+    // Only a pre-cutover migration can be aborted (and wiped), so only that case needs the
+    // catalog. If the catalog cannot be read, refuse: the cutover may already be committed.
+    let pre_cutover_target: Option<u32> = state.active_migration.read().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|m| {
+                matches!(
+                    m.phase,
+                    RebalancePhase::Preparing
+                        | RebalancePhase::Backfilling
+                        | RebalancePhase::Verifying
+                )
+            })
+            .map(|m| m.new_shard_id)
+    });
+    let raft_registered_target: Option<u32> = match pre_cutover_target {
+        Some(sid) if has_raft_control_plane(state) => match fetch_raft_catalog_shard_ids(state) {
+            Some(sids) => sids.contains(&sid).then_some(sid),
+            None => {
+                return HttpResponse::error_json(
+                    503,
+                    &format!(
+                        "cannot abort the migration to shard {sid}: the Raft catalog could not be read to confirm that its cutover is not committed; retry once the catalog is readable"
+                    ),
+                );
+            }
+        },
+        _ => None,
     };
     let target_to_clean: Option<(u32, Vec<String>, JsonValue)> = {
         let Ok(mut ep_w) = state.route_epoch.write() else {
@@ -28698,6 +29228,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tra15_failing_shard_rollback_plan_skips_inverses_the_shard_ran() {
+        let drop_a = "DROP TABLE IF EXISTS `a`";
+        let drop_b = "DROP TABLE IF EXISTS `b`";
+        // The shard ran every inverse it created: nothing is left for the coordinator.
+        let body = format!(
+            r#"{{"error":"x","created_inverses":["{drop_b}","{drop_a}"],"rolled_back_inverses":["{drop_b}","{drop_a}"]}}"#
+        );
+        assert_eq!(extract_failing_shard_rollback_plan(500, body.as_bytes(), &[], None, false), None);
+        // One inverse failed on the shard: only that one is returned.
+        let body = format!(
+            r#"{{"error":"x","created_inverses":["{drop_b}","{drop_a}"],"rolled_back_inverses":["{drop_b}"]}}"#
+        );
+        assert_eq!(
+            extract_failing_shard_rollback_plan(500, body.as_bytes(), &[], None, false),
+            Some(vec![drop_a.to_string()])
+        );
+        // None ran: all are returned, in the shard's order.
+        let body = format!(
+            r#"{{"error":"x","created_inverses":["{drop_b}","{drop_a}"],"rolled_back_inverses":[]}}"#
+        );
+        assert_eq!(
+            extract_failing_shard_rollback_plan(500, body.as_bytes(), &[], None, false),
+            Some(vec![drop_b.to_string(), drop_a.to_string()])
+        );
+        // The boolean form from older shards still means all of them ran.
+        let body = format!(
+            r#"{{"error":"x","created_inverses":["{drop_a}"],"rolled_back_inverses":true}}"#
+        );
+        assert_eq!(extract_failing_shard_rollback_plan(500, body.as_bytes(), &[], None, false), None);
+    }
+
+    #[test]
     fn direct_multiraft_sql_accepts_only_default_context() {
         let database = |name: &str| ("X-ClickHouse-Database".into(), name.to_string());
         assert!(direct_multiraft_sql_context(&[]));
@@ -28708,6 +29270,52 @@ mod tests {
             database("default"),
             ("x-trajectdb-sql-dialect".into(), "clickhouse".into()),
         ]));
+    }
+
+    #[test]
+    fn tra229_direct_multiraft_ddl_parse_refusal_keeps_parse_sqlstate() {
+        use crate::server::pgwire::pg_sqlstate;
+        let sql = "CREATE TABLE !!!";
+        let Err(DbError::QueryParse(leader_msg)) = crate::query::parser::parse_query(sql) else {
+            panic!("`{sql}` must fail to parse");
+        };
+        // How broadcast DDL reports one failed shard to the SQL front ends.
+        let envelope = |status: u16, body: Vec<u8>| -> DbError {
+            let shard_err = format!("HTTP {status}: {}", String::from_utf8(body).unwrap());
+            let resp = build_multi_shard_insert_error_response(status, &[], &[(0, shard_err)]);
+            DbError::InvalidArgument(String::from_utf8(resp.body).unwrap())
+        };
+
+        // The leader's parse refusal as the propose RPC returns it: HTTP 400, bare message.
+        let (status, body) =
+            map_direct_ddl_propose_err_to_http(0, sql, DbError::InvalidArgument(leader_msg.clone()));
+        assert_eq!(status, 400);
+        let tagged = format!(
+            r#"{{"error":{}}}"#,
+            JsonValue::String(format!("Query parse error: {leader_msg}")).to_canonical_string()
+        );
+        assert_eq!(String::from_utf8(body.clone()).unwrap(), tagged);
+        assert_eq!(pg_sqlstate(&envelope(status, body), false), "42601");
+
+        // The bare mapping this replaces could not be decoded and gave 42000.
+        let (status, bare) =
+            map_multiraft_propose_err_to_http(0, DbError::InvalidArgument(leader_msg.clone()));
+        assert_eq!(pg_sqlstate(&envelope(status, bare), false), "42000");
+
+        // A different message, or SQL that the coordinator parses, keeps the bare mapping.
+        let parsed_sql = "CREATE TABLE tra229_ok (id Int64) ENGINE = MergeTree ORDER BY id";
+        for (sql, msg) in [(sql, "some other refusal"), (parsed_sql, leader_msg.as_str())] {
+            assert_eq!(
+                map_direct_ddl_propose_err_to_http(0, sql, DbError::InvalidArgument(msg.into())),
+                (400, msg.as_bytes().to_vec()),
+                "{sql} / {msg}"
+            );
+        }
+        // Other variants keep their status and body.
+        assert_eq!(
+            map_direct_ddl_propose_err_to_http(0, sql, DbError::NotFound(leader_msg.clone())),
+            (404, leader_msg.into_bytes())
+        );
     }
 
     #[test]
@@ -30520,6 +31128,250 @@ mod tests {
         ));
     }
 
+    /// Minimal HTTP stand-in for the `TRA-18` tests: answers every request with `200` and `body`
+    /// and records each raw request (head and body) so a test can see what the coordinator sent.
+    fn spawn_recording_json_http(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = seen.clone();
+        let _ = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                let body_len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if let Ok(mut g) = seen_t.lock() {
+                    g.push(String::from_utf8_lossy(&buf).into_owned());
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (addr, seen)
+    }
+
+    /// TRA-18: in Raft mode the operator abort reads the catalog before it may wipe a pre-cutover
+    /// target. It answers 409 when the catalog lists the target (a committed cutover) and 503 when
+    /// the catalog cannot be read, and leaves the migration unchanged in both cases.
+    #[test]
+    fn test_tra18_abort_reads_raft_catalog_and_fails_closed() {
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let set_verifying = |st: &CoordinatorState, target: u32| {
+            let mut m =
+                ActiveMigration::new(target, vec!["http://127.0.0.1:12".to_string()], ring.clone());
+            m.phase = RebalancePhase::Verifying;
+            *st.active_migration.write().unwrap() = Some(m);
+        };
+        let phase_of = |st: &CoordinatorState| {
+            st.active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|m| m.phase.clone())
+        };
+
+        // 1. Unreadable catalog: nothing listens on the Raft topology endpoint.
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://127.0.0.1:{dead_port}")];
+        cfg.shard_connect_timeout_ms = 200;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+        assert!(
+            fetch_raft_catalog_shard_ids(st).is_none(),
+            "an unreachable catalog must read as unknown, not as an empty shard set"
+        );
+        set_verifying(st, 3);
+        let refused = handle_cluster_rebalance_abort(st, &[]);
+        assert_eq!(refused.status, 503, "abort must refuse while the catalog is unreadable");
+        assert_eq!(
+            phase_of(st),
+            Some(RebalancePhase::Verifying),
+            "a refused abort must not change the migration"
+        );
+        drop(coord);
+
+        // 2. The catalog lists the target: the cutover is committed, so abort refuses with 409.
+        let (raft_addr, _) = spawn_recording_json_http(
+            r#"{"epoch":1,"shards":{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"],"3":["http://127.0.0.1:12"]},"metadata":{}}"#
+                .to_string(),
+        );
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://{raft_addr}")];
+        cfg.shard_connect_timeout_ms = 200;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+        assert_eq!(fetch_raft_catalog_shard_ids(st), Some(HashSet::from([0, 1, 3])));
+        set_verifying(st, 3);
+        let refused = handle_cluster_rebalance_abort(st, &[]);
+        assert_eq!(refused.status, 409, "abort must refuse a target the catalog lists");
+        assert_eq!(phase_of(st), Some(RebalancePhase::Verifying));
+
+        // Positive control: a readable catalog that does not list the target lets abort proceed.
+        set_verifying(st, 4);
+        let aborted = handle_cluster_rebalance_abort(st, &[]);
+        assert_eq!(aborted.status, 200);
+        assert!(matches!(phase_of(st), Some(RebalancePhase::Aborted(_))));
+        drop(coord);
+    }
+
+    /// TRA-18: a restart that finds a pre-cutover migration on disk wipes the partial target copy
+    /// only when the Raft catalog was read and does not list the target. A catalog that lists the
+    /// target (the cutover committed before the local state was saved) or that cannot be read
+    /// keeps it.
+    #[test]
+    fn test_tra18_restart_wipes_pre_cutover_target_only_when_catalog_omits_it() {
+        let base = std::env::temp_dir().join(format!(
+            "trajectdb_tra18_restart_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        // Each case restarts a coordinator over its own state dir, which holds a VERIFYING
+        // migration to shard 3 whose endpoint is a recording stand-in for the target shard.
+        let restart = |case: &str, target: &str, raft_endpoint: String| {
+            let dir = base.join(case);
+            let target_ep = format!("http://{target}");
+            let mut t_ring = ring.clone();
+            t_ring.add_shard(3, vec![target_ep.clone()]);
+            let mut m = ActiveMigration::new(3, vec![target_ep], t_ring);
+            m.phase = RebalancePhase::Verifying;
+            m.dual_write_active = true;
+            persist_active_migration_atomic(&dir, Some(&m)).unwrap();
+            let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+            cfg.state_dir = Some(dir);
+            cfg.raft_http_endpoints = vec![raft_endpoint];
+            cfg.shard_connect_timeout_ms = 200;
+            spawn_coordinator_with_config(ring.clone(), cfg).unwrap()
+        };
+        let wiped = |seen: &Arc<Mutex<Vec<String>>>| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("DELETE FROM spans"))
+        };
+        let topology = |target: Option<&str>| {
+            let extra = target
+                .map(|t| format!(r#","3":["http://{t}"]"#))
+                .unwrap_or_default();
+            format!(
+                r#"{{"epoch":1,"shards":{{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"]{extra}}},"metadata":{{}}}}"#
+            )
+        };
+
+        // A. The catalog lists shard 3: the target is kept.
+        let (target_a, seen_a) = spawn_recording_json_http(r#"{"ok":true}"#.to_string());
+        let (raft_a, _) = spawn_recording_json_http(topology(Some(target_a.as_str())));
+        let coord_a = restart("listed", target_a.as_str(), format!("http://{raft_a}"));
+
+        // B. The catalog cannot be read: the target is kept.
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let (target_b, seen_b) = spawn_recording_json_http(r#"{"ok":true}"#.to_string());
+        let coord_b = restart(
+            "unreadable",
+            target_b.as_str(),
+            format!("http://127.0.0.1:{dead_port}"),
+        );
+
+        // C. Positive control: the catalog was read and omits shard 3, so the partial copy is
+        // wiped. This also shows the cleanup thread had time to run in cases A and B.
+        let (target_c, seen_c) = spawn_recording_json_http(r#"{"ok":true}"#.to_string());
+        let (raft_c, _) = spawn_recording_json_http(topology(None));
+        let coord_c = restart("omitted", target_c.as_str(), format!("http://{raft_c}"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !wiped(&seen_c) {
+            assert!(
+                Instant::now() < deadline,
+                "a restart must still wipe a pre-cutover target that the catalog does not list"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        thread::sleep(Duration::from_millis(1500));
+        assert!(
+            !wiped(&seen_a),
+            "a restart must not wipe a target that the Raft catalog lists"
+        );
+        assert!(
+            !wiped(&seen_b),
+            "a restart must not wipe the target while the Raft catalog cannot be read"
+        );
+
+        drop(coord_a);
+        drop(coord_b);
+        drop(coord_c);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_coordinator_migration_fallback_quotes_each_part_of_qualified_view_mv_and_dictionary_names() {
+        // A qualified view, materialized view or dictionary name is one joined `db.name` string.
+        // The fallback inverse must quote each part on its own: DROP rejects a single quoted
+        // identifier that contains a dot.
+        let (_, _, inverses, irreversible) = parse_migration_record_payload(
+            br#"{"version":"vq","statements":["CREATE VIEW default.v1 AS SELECT count() AS n FROM spans","CREATE MATERIALIZED VIEW default.mv_legacy AS SELECT count(*) AS n FROM spans","CREATE MATERIALIZED VIEW default.mv_ch ENGINE = AggregatingMergeTree() ORDER BY model AS SELECT model, countState() AS c FROM spans GROUP BY model","CREATE DICTIONARY default.d1 (id String, label String DEFAULT '') PRIMARY KEY id LAYOUT(HASHED())"]}"#,
+        )
+        .unwrap();
+        assert!(!irreversible);
+        assert_eq!(
+            inverses,
+            vec![
+                "DROP DICTIONARY IF EXISTS `default`.`d1`".to_string(),
+                "DROP MATERIALIZED VIEW IF EXISTS `default`.`mv_ch`".to_string(),
+                "DROP MATERIALIZED VIEW IF EXISTS `default`.`mv_legacy`".to_string(),
+                "DROP VIEW IF EXISTS `default`.`v1`".to_string(),
+            ]
+        );
+        for (inverse, joined) in inverses.iter().zip([
+            "default.d1",
+            "default.mv_ch",
+            "default.mv_legacy",
+            "default.v1",
+        ]) {
+            match crate::query::parser::parse_query(inverse) {
+                Ok(crate::query::ast::Statement::DropMaterializedView { name, if_exists })
+                | Ok(crate::query::ast::Statement::DropDictionary { name, if_exists }) => {
+                    assert!(if_exists, "{inverse}");
+                    assert_eq!(name, joined, "{inverse}");
+                }
+                other => panic!("fallback inverse must parse as a DROP: {inverse}: {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn test_coordinator_migration_compensation_preserves_preexisting_table_and_irreversible_record() {
         // 1. Static parser must never synthesize DROP TABLE for `CREATE TABLE IF NOT EXISTS`
@@ -30660,12 +31512,193 @@ mod tests {
         let ev_res2 = db0.query("SELECT count() FROM events").unwrap();
         assert_eq!(ev_res2.rows[0][0].as_i64(), Some(2));
 
+        // Case C (TRA-418): checksum drift on one shard. Shard 0 already records the version with
+        // one CREATE; the edited migration adds a second CREATE. Shard 0 refuses with 409 and runs
+        // nothing, so the coordinator must not send it a rollback that would delete its record.
+        // Shard 1 applies the edited version and is compensated as before.
+        let (st_pre, body_pre) = post(
+            &srv0.addr,
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"20261214_drift","name":"drift","statements":["CREATE TABLE drift_a (id Int64) ENGINE=MergeTree ORDER BY id"]}"#,
+        );
+        assert!(
+            (200..300).contains(&st_pre),
+            "direct apply on shard 0 must succeed: {st_pre} {body_pre}"
+        );
+        let drift_checksum = db0
+            .migrations()
+            .get_applied("20261214_drift")
+            .unwrap()
+            .expect("shard 0 records the original version")
+            .checksum;
+        let drifted_body = r#"{"version":"20261214_drift","name":"drift","statements":["CREATE TABLE drift_a (id Int64) ENGINE=MergeTree ORDER BY id","CREATE TABLE drift_b (id Int64) ENGINE=MergeTree ORDER BY id"]}"#;
+        let (st_c, body_c) = post(&coord.addr, "/api/v1/admin/migrations/record", drifted_body);
+        assert!(
+            !(200..300).contains(&st_c),
+            "a drifted shard must fail the migration: {st_c} {body_c}"
+        );
+        // Shard 0 answers the edited version with a checksum-drift 409 and runs nothing.
+        let (st_d, body_d) = post(&srv0.addr, "/api/v1/admin/migrations/record", drifted_body);
+        assert_eq!(st_d, 409, "{body_d}");
+        let kept = db0
+            .migrations()
+            .get_applied("20261214_drift")
+            .unwrap()
+            .expect("the drifted shard's existing migration record must survive");
+        assert_eq!(kept.checksum, drift_checksum);
+        assert!(
+            db0.query("SELECT count() FROM drift_a").is_ok(),
+            "the drifted shard ran nothing, so its table stays"
+        );
+        assert!(
+            db1.migrations()
+                .get_applied("20261214_drift")
+                .unwrap()
+                .is_none(),
+            "the shard that applied the edited version is rolled back"
+        );
+        assert!(db1.query("SELECT count() FROM drift_a").is_err());
+        assert!(db1.query("SELECT count() FROM drift_b").is_err());
+
+        // Cases D and E: the applying shard's own plan and the coordinator's static fallback
+        // disagree, so only a coordinator that uses the shard plan passes. Each case fails on a
+        // table that exists only on shard 1.
+        db1.query("CREATE TABLE conflict_c (id Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db1.query("CREATE TABLE conflict_d (id Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+
+        // Case D: `CREATE TABLE IF NOT EXISTS ine_new` is new on shard 0. The static fallback
+        // never drops an IF NOT EXISTS target, but shard 0 reports it in `created_inverses`,
+        // so the rollback must drop it.
+        let mig_c = r#"{"version":"20261214_safe_plan","name":"safe_plan","statements":["CREATE TABLE IF NOT EXISTS ine_new (id Int64) ENGINE=MergeTree ORDER BY id","CREATE TABLE conflict_c (id Int64) ENGINE=MergeTree ORDER BY id"]}"#;
+        let (_, _, fallback_c, irrev_c) = parse_migration_record_payload(mig_c.as_bytes()).unwrap();
+        assert!(!irrev_c);
+        assert!(
+            !fallback_c.iter().any(|s| s.contains("ine_new")),
+            "precondition: the static fallback must not drop ine_new: {fallback_c:?}"
+        );
+        let (st_c, body_c) = post(&coord.addr, "/api/v1/admin/migrations/record", mig_c);
+        assert!(
+            !(200..300).contains(&st_c),
+            "partial migration failure must not return 2xx: {st_c} {body_c}"
+        );
+        assert!(
+            db0.query("SELECT count() FROM ine_new").is_err(),
+            "shard 0's created_inverses must drive the rollback and drop ine_new"
+        );
+        assert!(
+            db0.query("SELECT count() FROM conflict_c").is_err(),
+            "conflict_c created on shard 0 must be rolled back"
+        );
+        assert!(
+            db0.migrations()
+                .get_applied("20261214_safe_plan")
+                .unwrap()
+                .is_none(),
+            "a fully reversible rollback must remove shard 0's record"
+        );
+
+        // Case E: a legacy CREATE MATERIALIZED VIEW over a view that already exists on shard 0
+        // replaces it. Shard 0 reports has_irreversible, so it must get no rollback: the view and
+        // the applied record stay. The static fallback would send DROP MATERIALIZED VIEW and
+        // remove the record.
+        db0.query("CREATE MATERIALIZED VIEW mv_keep AS SELECT count(*) AS n FROM spans")
+            .unwrap();
+        let mig_d = r#"{"version":"20261214_safe_mv","name":"safe_mv","statements":["CREATE MATERIALIZED VIEW mv_keep AS SELECT count(*) AS m FROM spans","CREATE TABLE conflict_d (id Int64) ENGINE=MergeTree ORDER BY id"]}"#;
+        let (_, _, fallback_d, irrev_d) = parse_migration_record_payload(mig_d.as_bytes()).unwrap();
+        assert!(!irrev_d);
+        assert!(
+            fallback_d.iter().any(|s| s.contains("mv_keep")),
+            "precondition: the static fallback drops mv_keep: {fallback_d:?}"
+        );
+        let (st_d, body_d) = post(&coord.addr, "/api/v1/admin/migrations/record", mig_d);
+        assert!(
+            !(200..300).contains(&st_d),
+            "partial migration failure must not return 2xx: {st_d} {body_d}"
+        );
+        assert!(
+            db0.list_materialized_views()
+                .unwrap()
+                .iter()
+                .any(|mv| mv.name.eq_ignore_ascii_case("mv_keep")),
+            "the replaced view on shard 0 must not be dropped by compensation"
+        );
+        assert!(
+            db0.migrations()
+                .get_applied("20261214_safe_mv")
+                .unwrap()
+                .is_some(),
+            "an irreversible migration must keep shard 0's applied record"
+        );
+
         drop(coord);
         drop(srv0);
         drop(srv1);
         drop(db0);
         drop(db1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tra418_failing_shard_rollback_plan_rules() {
+        let candidates = [
+            ("t2".to_string(), "DROP TABLE IF EXISTS `t2`".to_string()),
+            ("t1".to_string(), "DROP TABLE IF EXISTS `t1`".to_string()),
+        ];
+        let pre: HashSet<String> = ["t1".to_string()].into_iter().collect();
+        let plan = |status: u16, body: &[u8], snapshot: Option<&HashSet<String>>, irrev: bool| {
+            extract_failing_shard_rollback_plan(status, body, &candidates, snapshot, irrev)
+        };
+        let drop_sql = |t: &str| format!("DROP TABLE IF EXISTS `{t}`");
+
+        // Statement failure after the shard dropped everything it created: nothing is resent.
+        let all_done = br#"{"error":"x","created_inverses":["DROP TABLE IF EXISTS `b`","DROP TABLE IF EXISTS `a`"],"rolled_back_inverses":["DROP TABLE IF EXISTS `b`","DROP TABLE IF EXISTS `a`"]}"#;
+        assert_eq!(plan(400, all_done, Some(&pre), false), None);
+        // One local drop failed: only that inverse is sent.
+        let one_left = br#"{"error":"x","created_inverses":["DROP TABLE IF EXISTS `b`","DROP TABLE IF EXISTS `a`"],"rolled_back_inverses":["DROP TABLE IF EXISTS `b`"]}"#;
+        assert_eq!(plan(500, one_left, Some(&pre), false), Some(vec![drop_sql("a")]));
+        // No `rolled_back_inverses`: every created inverse is sent, in the reported order.
+        let none_done = br#"{"error":"x","created_inverses":["DROP TABLE IF EXISTS `b`","DROP TABLE IF EXISTS `a`"]}"#;
+        assert_eq!(
+            plan(400, none_done, None, false),
+            Some(vec![drop_sql("b"), drop_sql("a")])
+        );
+        // A bare `true` still means nothing is left.
+        let bool_done = br#"{"error":"x","created_inverses":["DROP TABLE IF EXISTS `b`"],"rolled_back_inverses":true}"#;
+        assert_eq!(plan(400, bool_done, Some(&pre), false), None);
+        // Nothing was created before the failing statement.
+        let nothing = br#"{"error":"x","created_inverses":[],"rolled_back_inverses":[]}"#;
+        assert_eq!(plan(400, nothing, Some(&pre), false), None);
+
+        // Refused before any statement ran (checksum drift 409, parse or validation 400): never
+        // compensated, even with a snapshot that lacks a candidate table.
+        let drift = br#"{"error":"migration 'v' checksum drift: expected aa, got bb"}"#;
+        assert_eq!(plan(409, drift, Some(&pre), false), None);
+        assert_eq!(plan(400, drift, Some(&pre), false), None);
+
+        // A 5xx without `created_inverses` (for example a failed record write after every
+        // statement ran) falls back to the candidates missing from the snapshot ...
+        let record_failed = br#"{"error":"disk full"}"#;
+        assert_eq!(
+            plan(500, record_failed, Some(&pre), false),
+            Some(vec![drop_sql("t2")])
+        );
+        assert_eq!(
+            plan(503, b"upstream unavailable", Some(&pre), false),
+            Some(vec![drop_sql("t2")])
+        );
+        // ... but not without a snapshot (version already recorded, or history unreadable),
+        assert_eq!(plan(500, record_failed, None, false), None);
+        // and never for an irreversible migration.
+        assert_eq!(plan(500, record_failed, Some(&pre), true), None);
+
+        // The history check that decides whether a shard gets a snapshot.
+        let hist = br#"{"count":1,"migrations":[{"version":"v7","checksum":"aa"}]}"#;
+        assert_eq!(migration_history_has_version(hist, "v7"), Some(true));
+        assert_eq!(migration_history_has_version(hist, "v8"), Some(false));
+        assert_eq!(migration_history_has_version(b"not json", "v7"), None);
+        assert_eq!(migration_history_has_version(br#"{"count":0}"#, "v7"), None);
     }
 
     #[test]

@@ -398,9 +398,10 @@ fn test_tra81_upper_pruning_kept_on_upper_fold_safe_segments() {
 }
 
 #[test]
-#[ignore = "TRA-81 open: on dev UPPER(col) LIKE '%STRASSE%' misses the flushed 'Straße' row (CI: count 1, expected 2)"]
 fn test_tra81_upper_pruning_scans_only_case_expanding_segments() {
     // Six segments: one ASCII segment with "strasse", one segment with ß/ﬁ, four ASCII misses.
+    // The ß/ﬁ text sits only in `output_text`, which ingest moves to Merkle storage before the
+    // segment is built; the flag must still see it, because the `.tidx` indexes that text.
     let dir = temp_dir("prune_flagged");
     let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
     let mut id = 0u64;

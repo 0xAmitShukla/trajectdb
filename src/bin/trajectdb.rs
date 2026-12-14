@@ -391,6 +391,8 @@ fn parse_cors_allow_origins(parsed: &ParsedArgs) -> Result<Vec<String>> {
 
 /// Only the process that reads the data may grant access. Do not inherit
 /// cold-store credentials or settings as authorization to query external data.
+/// The S3 and GCS CA files are the one shared input: they only choose which HTTPS
+/// endpoints a mount trusts and grant no access.
 fn lake_policy(parsed: &ParsedArgs) -> Result<ExternalAccessPolicy> {
     fn settings(flags: Vec<String>, var: &str) -> Vec<String> {
         if !flags.is_empty() {
@@ -411,6 +413,8 @@ fn lake_policy(parsed: &ParsedArgs) -> Result<ExternalAccessPolicy> {
         }
         policy = policy.allow_local_root(fs::canonicalize(root)?);
     }
+    let s3_ca = parsed.val_or_env("--s3-ca-cert", "TRAJECTDB_S3_CA_CERT");
+    let gcs_ca = parsed.val_or_env("--gcs-ca-cert", "TRAJECTDB_GCS_CA_CERT");
     for mount in settings(parsed.vals("--lake-mount"), "TRAJECTDB_LAKE_MOUNTS") {
         // `mount_cli_spec` keeps only host and port from an S3 (s3://, s3a://, s3n://) mount's
         // http(s) endpoint, so a path there is refused instead of silently dropped; only gs://
@@ -436,7 +440,12 @@ fn lake_policy(parsed: &ParsedArgs) -> Result<ExternalAccessPolicy> {
                 }
             }
         }
-        policy = policy.mount_cli_spec(&mount)?;
+        let ca = if mount.trim_start().to_ascii_lowercase().starts_with("gs://") {
+            gcs_ca.as_deref()
+        } else {
+            s3_ca.as_deref()
+        };
+        policy = policy.mount_cli_spec_with_ca(&mount, ca.map(Path::new))?;
     }
     Ok(policy)
 }
@@ -823,6 +832,15 @@ fn load_wan_hmac_secret(parsed: &ParsedArgs) -> Result<Option<String>> {
     if parsed.val("--wan-hmac-secret-file").is_some() && parsed.val("--wan-hmac-secret").is_some() {
         return Err(DbError::InvalidArgument(
             "specify only one of --wan-hmac-secret-file or --wan-hmac-secret".into(),
+        ));
+    }
+    // The secret file is read first below, so an environment secret file would
+    // otherwise silently replace an explicit --wan-hmac-secret flag.
+    if parsed.val("--wan-hmac-secret").is_some()
+        && env::var("TRAJECTDB_WAN_HMAC_SECRET_FILE").is_ok_and(|s| !s.trim().is_empty())
+    {
+        return Err(DbError::InvalidArgument(
+            "specify only one of --wan-hmac-secret or TRAJECTDB_WAN_HMAC_SECRET_FILE; unset the environment variable to use the flag".into(),
         ));
     }
     if let Some(path) =
@@ -1371,7 +1389,7 @@ fn print_serve_usage() {
            --clickhouse-tcp-port PORT           ClickHouse Native TCP protocol port, 0=disabled (env: TRAJECTDB_CLICKHOUSE_TCP_PORT)\n\
            --workers N                          HTTP/gRPC worker pool size (env: TRAJECTDB_WORKERS)\n\
            --wal-fsync-every N                  WAL fsync cadence: 1=always (default), 0=buffered, N=every N (env: TRAJECTDB_WAL_FSYNC_EVERY)\n\
-           --stateless-s3                       Enable zero-local-WAL stateless S3-direct micro-segment mode (env: TRAJECTDB_STATELESS_S3)\n\
+           --stateless-s3                       Write spans to object-store micro-segments; the WAL and evaluation store use a fresh per-process scratch directory, so memories, sensor frames, plans and voice turns are lost on restart (env: TRAJECTDB_STATELESS_S3)\n\
            --stateless-s3-durability sync|async Stateless S3 durability mode (default: sync, env: TRAJECTDB_STATELESS_DURABILITY)\n\
            --stateless-s3-max-cas-retries N     CAS attempt limit (default: 32, env: TRAJECTDB_STATELESS_MAX_CAS_RETRIES)\n\
            --stateless-s3-snapshot-every N      Full manifest snapshot cadence (default: 64, env: TRAJECTDB_STATELESS_SNAPSHOT_EVERY)\n\
@@ -1388,7 +1406,6 @@ fn print_serve_usage() {
            --auto-tenant-compaction             Enable online background tenant-partitioned compaction & 0xB4 SCOL upgrade (env: TRAJECTDB_AUTO_TENANT_COMPACTION)\n\
            --allow-private-stream-brokers       Allow Kafka/NATS stream sources on RFC1918/loopback brokers at runtime (non-persisted; link-local/cloud metadata endpoints remain permanently blocked; env: TRAJECTDB_ALLOW_PRIVATE_STREAM_BROKERS)\n\
            --object-store-prefix PREFIX         Object store prefix (env: TRAJECTDB_OBJECT_STORE_PREFIX)\n\
-           --object-store-prefixes P0,P1,...    Comma-separated per-shard prefixes to mount concurrently (env: TRAJECTDB_OBJECT_STORE_PREFIXES)\n\
            --multi-raft-shard-id U32            Multi-Raft data shard ID hosted on this node (env: TRAJECTDB_MULTI_RAFT_SHARD_ID)\n\
            --multi-raft-node-id U64             Multi-Raft replica node ID >= 1 (env: TRAJECTDB_MULTI_RAFT_NODE_ID)\n\
            --multi-raft-bind HOST:PORT          Multi-Raft multiplexed TCP/mTLS bind address (env: TRAJECTDB_MULTI_RAFT_BIND)\n\
@@ -1408,14 +1425,14 @@ fn print_serve_usage() {
            --oidc-jwks-uri URL                  Live OIDC JWKS URI with TTL & unknown-kid auto-refresh (env: TRAJECTDB_OIDC_JWKS_URI)\n\
            --region-id REGION                   Local geographic cloud/datacenter region ID (env: TRAJECTDB_REGION_ID)\n\
            --wan-bind HOST:PORT                 Cross-region WAN replication TWAN01 TCP/mTLS bind (requires --region-id; non-loopback requires HMAC or dedicated WAN mTLS via --wan-tls-client-ca; env: TRAJECTDB_WAN_BIND)\n\
-           --wan-peers SPEC                     Comma-separated WAN peers: REGION=HOST:PORT,... (env: TRAJECTDB_WAN_PEERS)\n\
+           --wan-peers SPEC                     Comma-separated WAN peers: REGION=HOST:PORT,... (requires --wan-bind and --region-id; env: TRAJECTDB_WAN_PEERS)\n\
            --wan-hmac-secret-file PATH          File containing shared HMAC-SHA256 secret for TWAN01 frames (preferred over --wan-hmac-secret; env: TRAJECTDB_WAN_HMAC_SECRET_FILE)\n\
            --wan-hmac-secret SECRET             Shared HMAC-SHA256 secret for TWAN01 frames (env: TRAJECTDB_WAN_HMAC_SECRET; prefer --wan-hmac-secret-file or env to avoid argv exposure)\n\
-           --wan-tls-client-ca PEM              Dedicated client CA PEM for WAN peer mTLS (separate from HTTP --tls-client-ca; binds peer cert SAN to source_region; env: TRAJECTDB_WAN_TLS_CLIENT_CA)\n\
-           --wan-tls-cert PEM                   Optional dedicated TLS certificate PEM for WAN replication (defaults to --tls-cert; env: TRAJECTDB_WAN_TLS_CERT)\n\
+           --wan-tls-client-ca PEM              Dedicated client CA PEM for WAN peer mTLS (separate from HTTP --tls-client-ca). Each inbound frame's source_region must match a SAN on the peer client cert: DNS <region> or wan.<region>, or the --wan-allowed-peers entry (env: TRAJECTDB_WAN_TLS_CLIENT_CA)\n\
+           --wan-tls-cert PEM                   Optional dedicated TLS certificate PEM for WAN replication (defaults to --tls-cert). When --wan-tls-client-ca or --tls-client-ca is set, outbound WAN connections present it as the client cert, so it must carry the SAN peers expect for this region (env: TRAJECTDB_WAN_TLS_CERT)\n\
            --wan-tls-key PEM                    Optional dedicated TLS private key PEM for WAN replication (defaults to --tls-key; env: TRAJECTDB_WAN_TLS_KEY)\n\
-           --wan-allowed-peers SPEC             Comma-separated REGION=SAN allowlist binding each WAN source_region to an exact client cert SAN (env: TRAJECTDB_WAN_ALLOWED_PEERS)\n\
-           --wan-tls-server-name NAME           Optional TLS SNI for outbound WAN mTLS connections (env: TRAJECTDB_WAN_TLS_SERVER_NAME)\n\
+           --wan-allowed-peers SPEC             Comma-separated REGION=SAN allowlist binding each WAN source_region to an exact client cert SAN. Replaces the default <region>/wan.<region> rule; frames from regions not listed are refused (use with --wan-tls-client-ca; env: TRAJECTDB_WAN_ALLOWED_PEERS)\n\
+           --wan-tls-server-name NAME           Optional TLS SNI for outbound WAN mTLS connections (default: localhost; env: TRAJECTDB_WAN_TLS_SERVER_NAME)\n\
            --wan-poll-ms N                      Background WAN replicator poll interval in ms (default: 100, env: TRAJECTDB_WAN_POLL_MS)\n\
            --copy-allowed-dir DIR               Server root for backup/tape/PITR (default: <data_dir>/backups) and COPY/Iceberg (default: <data_dir>/exports). Overrides TRAJECTDB_COPY_ALLOWED_DIR on this start.\n\
            --cors-allow-origin ORIGIN           Explicit CORS allowlist origin(s) (repeatable or comma-separated, '*' forbidden; env: TRAJECTDB_CORS_ALLOW_ORIGINS)\n\
@@ -2046,6 +2063,17 @@ impl ClickHouseTcpHandler for OidcAwareClickHouseHandler {
 
     fn column_types_hint(&self, res: &QueryResult, sql_hint: Option<&str>) -> Vec<String> {
         self.inner.column_types_hint(res, sql_hint)
+    }
+
+    fn column_types_hint_in_database(
+        &self,
+        res: &QueryResult,
+        sql_hint: Option<&str>,
+        principal: &AuthenticatedPrincipal,
+        database: &str,
+    ) -> Vec<String> {
+        self.inner
+            .column_types_hint_in_database(res, sql_hint, principal, database)
     }
 
     fn describe_insert_target(
@@ -3268,6 +3296,13 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--wan-bind / --wan-peers require --region-id (or TRAJECTDB_REGION_ID)".into(),
         ));
     }
+    // The WAN mesh, and with it every peer sender, starts only under `--wan-bind`. Refuse peers
+    // without it instead of accepting them and replicating nothing (`TRA-85`).
+    if !wan_peer_specs.is_empty() && wan_bind.is_none() {
+        return Err(DbError::InvalidArgument(
+            "--wan-peers requires --wan-bind (or TRAJECTDB_WAN_BIND); without it no WAN replication starts and the peers would be ignored".into(),
+        ));
+    }
 
     let wal_fsync_every: u64 =
         match parsed.val_or_env("--wal-fsync-every", "TRAJECTDB_WAL_FSYNC_EVERY") {
@@ -3870,12 +3905,23 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     }
     let _ = audit_recovery_handle.join();
     eprintln!("[trajectdb] flushing memtable, Merkle-DAG, Eval LSM, WAL fsync & S3 sync...");
-    db.flush()?;
-    if let Err(e) = db.audit_logger().flush_checkpoint() {
-        eprintln!("[trajectdb] warning: audit shutdown checkpoint failed: {e}");
-    }
+    flush_then_checkpoint_audit(|| db.flush(), db.audit_logger())?;
     eprintln!("[trajectdb] shutdown complete.");
     Ok(())
+}
+
+/// Run the shutdown storage flush, then anchor buffered audit records. The audit checkpoint runs
+/// even when the flush fails, so a flush error cannot leave the buffered read tail outside the
+/// checkpoint. The flush result is returned after the checkpoint attempt.
+fn flush_then_checkpoint_audit(
+    flush: impl FnOnce() -> Result<()>,
+    audit: &trajectdb::security::AuditLogger,
+) -> Result<()> {
+    let flushed = flush();
+    if let Err(e) = audit.flush_checkpoint() {
+        eprintln!("[trajectdb] warning: audit shutdown checkpoint failed: {e}");
+    }
+    flushed
 }
 
 fn cmd_reader(args: &[String]) -> Result<()> {
@@ -4592,9 +4638,9 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
         .or_else(|| parsed.val_or_env("--raft-dir", "TRAJECTDB_RAFT_DIR"))
         .map(PathBuf::from);
     let oidc_cfg = if let Some(dir) = &explicit_state_dir {
-        TrajectDb::coordinator_oidc_settings(dir, startup_oidc, coordinator_ring.as_ref())?
+        TrajectDb::coordinator_oidc_settings(dir, startup_oidc.clone(), coordinator_ring.as_ref())?
     } else {
-        startup_oidc
+        startup_oidc.clone()
     };
     let oidc_verifier: Option<Arc<OidcVerifier>> = oidc_cfg.map(|oc| {
         let has_uri = oc
@@ -4808,6 +4854,29 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
     cfg.control_plane = raft_node.clone();
     cfg.raft_http_endpoints = raft_endpoints;
     cfg.oidc_enabled = oidc_verifier.is_some();
+    // TRA-341: a POST through this coordinator also updates the verifier used by its own
+    // ClickHouse TCP and PGwire listeners, saved under the explicit state directory that
+    // `coordinator_oidc_settings` reads at the next start.
+    if let Some(verifier) = &oidc_verifier {
+        let verifier = Arc::clone(verifier);
+        let directory = explicit_state_dir.clone();
+        let ring = coordinator_ring.clone();
+        let startup = startup_oidc;
+        cfg.oidc_settings_apply = Some(Arc::new(move |next: Option<OidcConfig>| {
+            if directory.is_none() {
+                eprintln!(
+                    "[trajectdb-coord] warning: OIDC settings applied in memory only; pass --state-dir / TRAJECTDB_STATE_DIR (or --raft-dir) to keep them across a restart"
+                );
+            }
+            TrajectDb::apply_coordinator_oidc_settings(
+                directory.as_deref(),
+                &verifier,
+                startup.as_ref(),
+                next,
+                ring.as_ref(),
+            )
+        }));
+    }
     cfg.state_dir_is_temp_fallback = explicit_state_dir.is_none()
         && cfg.control_plane.is_none()
         && cfg.raft_http_endpoints.is_empty();
@@ -9855,8 +9924,10 @@ fn cmd_embedded_session(args: &[String]) -> Result<()> {
                         }
                     },
                     "CLOSE" => {
-                        let _ = write_res(seq, "OK");
+                        // Release the lock before replying so a reopen right after
+                        // `close()` returns never sees "already locked".
                         drop(bundle);
+                        let _ = write_res(seq, "OK");
                         std::process::exit(0);
                     }
                     other => {
@@ -11473,6 +11544,54 @@ mod tests {
             .expect_err("unexpected unsigned top-level field must be rejected");
         assert!(format!("{err_extra}").contains("forged_claim"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-72: `serve` shutdown must anchor buffered read outcomes even when the storage flush
+    /// fails, and must still report that flush error.
+    #[test]
+    fn tra72_shutdown_audit_checkpoint_runs_when_storage_flush_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_cli_shutdown_ckpt_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let path = dir.join("audit").join("siem_audit.jsonl");
+        let anchor = dir.join(".siem_audit_anchor.json");
+        let anchored_entries = || {
+            let raw = fs::read_to_string(&anchor).unwrap();
+            json::parse(raw.trim())
+                .unwrap()
+                .get("total_entries")
+                .and_then(|v| v.as_i64())
+                .unwrap()
+        };
+        let logger = trajectdb::security::AuditLogger::open(&path, true).unwrap();
+        for i in 0..3 {
+            logger
+                .log_event_buffered("tester", "analyst", "acme", "sql.query", format!("SELECT {i}"), "allow")
+                .unwrap();
+        }
+        assert_eq!(
+            anchored_entries(),
+            0,
+            "buffered read outcomes must not move the checkpoint on their own"
+        );
+
+        let result = flush_then_checkpoint_audit(
+            || Err(DbError::Storage("injected shutdown flush failure".into())),
+            &logger,
+        );
+        assert!(
+            matches!(result, Err(DbError::Storage(ref m)) if m.contains("injected shutdown flush failure")),
+            "the flush error must still be returned, got {result:?}"
+        );
+        assert_eq!(
+            anchored_entries(),
+            3,
+            "the shutdown checkpoint must cover the buffered records even when the flush fails"
+        );
+
+        drop(logger);
         let _ = fs::remove_dir_all(&dir);
     }
 

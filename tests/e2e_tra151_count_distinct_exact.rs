@@ -1,13 +1,71 @@
 //! Regression test for TRA-151:
 //! `COUNT(DISTINCT x)` on `spans` must return the exact distinct count on the vectorized
 //! fast path (matching `SELECT DISTINCT` row path and `uniqExact(x)`) even above the 512-item
-//! HLL sparse limit, while `uniq(x)` continues using HLL++.
+//! HLL sparse limit, while `uniq(x)` continues using HLL++. It must also stay exact when a
+//! matching spans MV with a `uniq` state exists, and across shards through the coordinator.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+use trajectdb::cluster::sharding::ConsistentHashRing;
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind};
+use trajectdb::query::executor::{execute_statement_with_ctx, QueryResult};
+use trajectdb::query::parser::parse_query;
+use trajectdb::server::http::spawn_server;
+
+/// Run `sql` with the database's default query context and return the rows plus how many times
+/// the vectorized span aggregation path answered it.
+fn run_counted(db: &TrajectDb, sql: &str) -> (Vec<Vec<JsonValue>>, u64) {
+    let qctx = db.default_query_ctx(None);
+    let res = execute_statement_with_ctx(db, parse_query(sql).unwrap(), None, "", &qctx)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    (res.rows, qctx.exec_stats.vectorized_span_aggs())
+}
+
+/// POST `sql` to the coordinator and return column `col` (position `col_idx`) of every row.
+fn coord_column(addr: &str, sql: &str, col_idx: usize, col: &str) -> Vec<JsonValue> {
+    let mut s = TcpStream::connect(addr).expect("connect coordinator");
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let body = format!(
+        r#"{{"query":"{}"}}"#,
+        sql.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let req = format!(
+        "POST /api/v1/query HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    s.flush().unwrap();
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, resp) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    assert_eq!(code, 200, "{sql}: coordinator answered {head}: {resp}");
+    let parsed = trajectdb::codec::json::parse(resp).unwrap();
+    let rows = parsed
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .unwrap_or_else(|| panic!("{sql}: no rows in {resp}"));
+    rows.iter()
+        .map(|r| match r {
+            JsonValue::Array(a) => a[col_idx].clone(),
+            JsonValue::Object(m) => m[col].clone(),
+            other => panic!("{sql}: unexpected row {other:?}"),
+        })
+        .collect()
+}
 
 struct TempDir(PathBuf);
 impl TempDir {
@@ -119,7 +177,36 @@ fn test_tra151_count_distinct_exact_100k_vectorized_matches_row_path() {
         "uniq() HLL estimate should be within ~3% of {K}, got {hll_val}"
     );
 
+    // 4b. Path proof: each plain query above is answered by the vectorized span aggregation and
+    // its SELECT DISTINCT twin is not, so the equalities above compare the two paths.
+    for (fast_sql, row_sql) in [
+        (
+            "SELECT count(DISTINCT session_id) AS c FROM spans",
+            "SELECT DISTINCT count(DISTINCT session_id) AS c FROM spans",
+        ),
+        (
+            "SELECT name, count(DISTINCT session_id) AS c FROM spans GROUP BY name ORDER BY name ASC",
+            "SELECT DISTINCT name, count(DISTINCT session_id) AS c FROM spans GROUP BY name ORDER BY name ASC",
+        ),
+        (
+            "SELECT count(DISTINCT session_id) AS c FROM spans WHERE name = 'a'",
+            "SELECT DISTINCT count(DISTINCT session_id) AS c FROM spans WHERE name = 'a'",
+        ),
+    ] {
+        let (fast_rows, fast_vec) = run_counted(&db, fast_sql);
+        let (row_rows, row_vec) = run_counted(&db, row_sql);
+        assert!(
+            fast_vec >= 1,
+            "{fast_sql} must be answered by the vectorized span aggregation"
+        );
+        assert_eq!(row_vec, 0, "{row_sql} must not use the vectorized span aggregation");
+        assert_eq!(fast_rows, row_rows, "{fast_sql} must match its SELECT DISTINCT twin");
+    }
+
     // 5. Transparent MV rewrite must NOT silently downgrade COUNT(DISTINCT) to an MV HLL state!
+    // This legacy `CREATE MATERIALIZED VIEW <name> AS SELECT` form is a snapshot MV, which the
+    // transparent rewrite never reads; the rewrite itself is exercised by
+    // `test_tra151_count_distinct_not_answered_from_mv_uniq_state` below.
     db.query("CREATE MATERIALIZED VIEW mv_sess_uniq AS SELECT name, uniq(session_id) AS u FROM spans GROUP BY name")
         .unwrap();
     let after_mv = db
@@ -133,4 +220,153 @@ fn test_tra151_count_distinct_exact_100k_vectorized_matches_row_path() {
         ],
         "COUNT(DISTINCT) with a matching uniq() MV present must remain exact {K}"
     );
+}
+
+fn llm_span(trace_id: TraceId, id_num: u64, name: &str, session_id: String) -> Span {
+    let ts = 1_760_000_000_000_000_000u64 + id_num * 10;
+    Span {
+        trace_id,
+        span_id: SpanId(id_num.to_be_bytes()),
+        name: name.into(),
+        kind: SpanKind::Llm,
+        session_id,
+        start_ns: ts,
+        end_ns: ts + 1_000,
+        ..Span::default()
+    }
+}
+
+/// Transparent MV rewrite never answers `COUNT(DISTINCT)` from an MV `uniq` state. The MV is an
+/// incremental spans MV (`*State` aggregates, unconditional count) created before ingest, so it
+/// covers every span and a grouped `uniq()` query is answered from it. Each group has 20,000
+/// distinct values, above the 4,096 at which the MV `uniq` state becomes an approximate HLL.
+#[test]
+fn test_tra151_count_distinct_not_answered_from_mv_uniq_state() {
+    let dir = TempDir::new("mv");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    cfg.auto_cost_estimation = false;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query(
+        "CREATE MATERIALIZED VIEW mv_sess_uniq ENGINE = AggregatingMergeTree() ORDER BY name \
+         AS SELECT name, countState() AS n, uniqState(session_id) AS u FROM spans GROUP BY name",
+    )
+    .unwrap();
+
+    const K: usize = 20_000;
+    let tid = TraceId::from_hex("0102030405060708090a0b0c0d0e0f11").unwrap();
+    let mut batch = Vec::with_capacity(K * 2);
+    for i in 0..K {
+        for (ni, name) in ["a", "b"].into_iter().enumerate() {
+            batch.push(llm_span(tid, (i * 2 + ni) as u64 + 1, name, format!("s{i:06}")));
+        }
+    }
+    db.ingest_spans(batch).unwrap();
+
+    let mv_used = |r: &QueryResult| {
+        r.extra_json
+            .as_ref()
+            .and_then(|v| v.get("mv_rewrite"))
+            .cloned()
+    };
+
+    // Positive control: the MV is a live rewrite candidate for this data.
+    let uniq = db
+        .query("SELECT name, uniq(session_id) AS u FROM spans GROUP BY name ORDER BY name ASC")
+        .unwrap();
+    assert_eq!(
+        mv_used(&uniq),
+        Some(JsonValue::String("mv_sess_uniq".into())),
+        "grouped uniq() must be answered from the MV: {:?}",
+        uniq.extra_json
+    );
+    assert_eq!(uniq.rows.len(), 2);
+
+    let k = K as i64;
+    for (sql, want) in [
+        (
+            "SELECT name, count(DISTINCT session_id) AS c FROM spans GROUP BY name ORDER BY name ASC",
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(k)],
+                vec![JsonValue::String("b".into()), JsonValue::Int(k)],
+            ],
+        ),
+        (
+            "SELECT count(DISTINCT session_id) AS c FROM spans",
+            vec![vec![JsonValue::Int(k)]],
+        ),
+    ] {
+        let res = db.query(sql).unwrap();
+        assert_eq!(
+            mv_used(&res),
+            None,
+            "{sql} must not be answered from the MV uniq state"
+        );
+        assert_eq!(res.rows, want, "{sql} must be exact");
+    }
+}
+
+/// Multi-shard `COUNT(DISTINCT)` merges exact distinct sets, not HLL sketches. Each shard holds
+/// 6,000 distinct session_ids (an HLL sketch is exact only up to 512), and 2,000 of them are on
+/// both shards, so only an exact union returns 10,000 (summing the shards would return 12,000).
+#[test]
+fn test_tra151_count_distinct_exact_across_two_shards() {
+    const PER_SHARD: usize = 6_000;
+    const OVERLAP: usize = 2_000;
+    const UNION: i64 = (2 * PER_SHARD - OVERLAP) as i64;
+
+    let dir = TempDir::new("dist");
+    let mut ring = ConsistentHashRing::new(64);
+    let mut _dbs = Vec::new();
+    let mut _srvs = Vec::new();
+    for sid in 0..2u32 {
+        let mut cfg = DbConfig::new(dir.0.join(format!("shard_{sid}")));
+        cfg.node_id = format!("tra151-shard-{sid}");
+        cfg.enable_query_cache = false;
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        let tid = TraceId::new_random();
+        let first = sid as usize * (PER_SHARD - OVERLAP);
+        let mut batch = Vec::with_capacity(PER_SHARD * 2);
+        for i in first..first + PER_SHARD {
+            for (ni, name) in ["a", "b"].into_iter().enumerate() {
+                let id_num = u64::from(sid) * 1_000_000 + (i * 2 + ni) as u64 + 1;
+                batch.push(llm_span(tid, id_num, name, format!("s{i:06}")));
+            }
+        }
+        db.ingest_spans(batch).unwrap();
+        db.flush().unwrap();
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).unwrap();
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        _dbs.push(db);
+        _srvs.push(srv);
+    }
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let addr = coord.addr.to_string();
+
+    for sql in [
+        "SELECT count(DISTINCT session_id) AS c FROM spans",
+        "SELECT uniqExact(session_id) AS c FROM spans",
+        "SELECT count(DISTINCT session_id) AS c FROM spans WHERE name = 'a'",
+    ] {
+        let got: Vec<Option<i64>> = coord_column(&addr, sql, 0, "c")
+            .iter()
+            .map(JsonValue::as_i64)
+            .collect();
+        assert_eq!(got, vec![Some(UNION)], "{sql} must be the exact union across shards");
+    }
+    let grouped =
+        "SELECT name, count(DISTINCT session_id) AS c FROM spans GROUP BY name ORDER BY name ASC";
+    assert_eq!(
+        coord_column(&addr, grouped, 0, "name"),
+        vec![JsonValue::String("a".into()), JsonValue::String("b".into())],
+        "{grouped}"
+    );
+    let got: Vec<Option<i64>> = coord_column(&addr, grouped, 1, "c")
+        .iter()
+        .map(JsonValue::as_i64)
+        .collect();
+    assert_eq!(got, vec![Some(UNION), Some(UNION)], "{grouped} must be exact per group");
+    coord.stop();
 }

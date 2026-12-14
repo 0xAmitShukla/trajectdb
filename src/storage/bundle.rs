@@ -91,14 +91,26 @@ impl LockedBundle {
             use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
             const O_NOFOLLOW: i32 = 0x0100;
+            // Linux arm, aarch64 and powerpc define O_NOFOLLOW as 0o100000. On
+            // powerpc 0o400000 is O_DIRECT, so it must not take the generic value.
             #[cfg(all(
                 target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "arm")
+                any(
+                    target_arch = "aarch64",
+                    target_arch = "arm",
+                    target_arch = "powerpc",
+                    target_arch = "powerpc64"
+                )
             ))]
             const O_NOFOLLOW: i32 = 0o100000;
             #[cfg(all(
                 target_os = "linux",
-                not(any(target_arch = "aarch64", target_arch = "arm"))
+                not(any(
+                    target_arch = "aarch64",
+                    target_arch = "arm",
+                    target_arch = "powerpc",
+                    target_arch = "powerpc64"
+                ))
             ))]
             const O_NOFOLLOW: i32 = 0o400000;
             #[cfg(not(any(

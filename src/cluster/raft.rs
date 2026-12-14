@@ -55,6 +55,15 @@ fn validate_raft_term_jump(current_term: u64, incoming_term: u64, field: &str) -
     Ok(())
 }
 
+/// Check a term that reaches a node outside the `RaftNode::handle_*` RPC handlers (Multi-Raft
+/// chunked and streamed `InstallSnapshot`, pre-vote / vote / append / snapshot responses, and a
+/// leader-side `EpochFence` proposal) against the same bounds those handlers apply: at most
+/// `MAX_RAFT_TERM`, and at most `MAX_RAFT_TERM_JUMP` above `current_term` (`TRA-65`).
+/// Returns `InvalidArgument` (HTTP 400 on the Raft routes) and never mutates state.
+pub fn validate_peer_raft_term_jump(current_term: u64, incoming_term: u64, field: &str) -> Result<()> {
+    validate_raft_term_jump(current_term, incoming_term, field)
+}
+
 #[inline]
 fn raft_log_aad(node_id: u64, shard_id: u32, term: u64, index: u64) -> [u8; 37] {
     let mut aad = [0u8; 37];

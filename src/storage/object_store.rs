@@ -638,6 +638,13 @@ pub trait ObjectStore: Send + Sync {
     /// entries and forward to their inner store; stores with no cache do nothing (`TRA-203`:
     /// retired stateless segments must leave local caches once a refreshed manifest drops them).
     fn invalidate_cached(&self, _key: &str) {}
+    /// Drop the bytes of every object whose key is not in `live` from any local cache layer that
+    /// keeps entries across restarts (the NVMe range cache), WITHOUT touching backing objects.
+    /// Caching wrappers forward to their inner store; stores with no such cache do nothing
+    /// (`TRA-203`: a stateless reader calls this on its first manifest install, which has no
+    /// previous manifest to diff against, so segments retired while the process was down
+    /// cannot stay in a reloaded NVMe cache).
+    fn retain_cached_objects(&self, _live: &std::collections::HashSet<String>) {}
 }
 
 /// Atomic local-filesystem object store (temp write + sync + atomic rename).

@@ -376,6 +376,17 @@ fn wal_dir_has_span_delete(dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// A refused open must name the tape purge ledger, so an unrelated open failure cannot pass.
+fn assert_ledger_refused(open: Result<TrajectDb>, what: &str) {
+    match open {
+        Ok(_) => panic!("{what}: the open must fail"),
+        Err(e) => assert!(
+            e.to_string().contains("tape purge ledger"),
+            "{what}: the error must name the tape purge ledger, got: {e}"
+        ),
+    }
+}
+
 #[test]
 fn existing_ledger_backfills_archived_sql_span_deletes_once() -> Result<()> {
     for kind in ["sql", "sql_trace"] {
@@ -539,20 +550,22 @@ fn torn_tail_ledger_recovers_span_delete_and_user_purge_while_rejecting_mid_file
     let last_idx = bit_flipped.len() - 1;
     bit_flipped[last_idx] ^= 0x55;
     fs::write(&ledger2, &bit_flipped)?;
-    assert!(
-        f2.open().is_err(),
-        "full-length final frame CRC corruption must fail closed"
-    );
+    assert_ledger_refused(f2.open(), "full-length final frame CRC corruption must fail closed");
+    assert_eq!(fs::read(&ledger2)?, bit_flipped, "a refused open must not modify the ledger");
     // 2b. True crash-truncated partial tail must be refused on read-only open, then recovered on
     //     writable open (even when the WAL record was already archived into wal_archive).
     let torn_tail = &bytes2[..bytes2.len() - 5];
     fs::write(&ledger2, torn_tail)?;
     let ro_cfg = DbConfig::new(f2.root.join("data")).with_read_only(true);
-    assert!(
-        TrajectDb::open(ro_cfg).is_err(),
-        "read-only open must refuse torn tape_purges.ledger without mutating disk"
+    assert_ledger_refused(
+        TrajectDb::open(ro_cfg),
+        "read-only open must refuse torn tape_purges.ledger without mutating disk",
     );
     assert_eq!(fs::read(&ledger2)?, torn_tail);
+    // Precondition: the flush above checkpointed the delete into wal_archive/, so only the
+    // archive backfill, not active-WAL replay, can rebuild the cut frame.
+    assert!(!wal_dir_has_span_delete(&f2.root.join("data/wal"))?, "2b: delete still in active WAL");
+    assert!(wal_dir_has_span_delete(&f2.root.join("data/wal_archive"))?, "2b: delete not archived");
     let db2 = f2.open()?;
     db2.restore_from_tape(&tape2)?;
     check_live(&db2, &[f2.spans[1].clone(), f2.spans[3].clone()])?;
@@ -582,30 +595,32 @@ fn torn_tail_ledger_recovers_span_delete_and_user_purge_while_rejecting_mid_file
     let mut mid_crc = after_trace_sql.clone();
     mid_crc[8 + 12] ^= 0xff;
     fs::write(&ledger_path, &mid_crc)?;
-    assert!(f.open().is_err(), "mid-file CRC corruption must fail closed");
+    assert_ledger_refused(f.open(), "mid-file CRC corruption must fail closed");
 
     let mut mid_len = after_trace_sql.clone();
     mid_len[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     fs::write(&ledger_path, &mid_len)?;
-    assert!(f.open().is_err(), "mid-file length corruption before valid frame must fail closed");
+    assert_ledger_refused(f.open(), "mid-file length corruption before valid frame must fail closed");
 
     fs::write(&ledger_path, b"BADMAGIC")?;
-    assert!(f.open().is_err(), "invalid header magic must fail closed");
+    assert_ledger_refused(f.open(), "invalid header magic must fail closed");
 
     fs::write(&ledger_path, b"TPUR")?;
-    assert!(f.open().is_err(), "truncated header magic must fail closed");
+    assert_ledger_refused(f.open(), "truncated header magic must fail closed");
 
     Ok(())
 }
 
 // A full-length final frame with a bad CRC or a corrupt length is media damage, not a
-// torn append. Once a flush has moved the purge record into wal_archive, the open must
-// fail and leave the ledger byte-for-byte unchanged, or a later tape restore would bring
-// the erased rows back. An all-zero or truncated tail is repaired instead and backfilled
-// from the archive.
+// torn append. So is a plaintext final frame whose length was raised to another in-range
+// value: every plaintext record has the same length, and a cut would drop the erasure once
+// wal_archive pruned its record. Once a flush has moved the purge record into wal_archive,
+// the open must fail and leave the ledger byte-for-byte unchanged, or a later tape restore
+// would bring the erased rows back. An all-zero or truncated tail is repaired instead and
+// backfilled from the archive.
 #[test]
 fn damaged_final_frame_with_archived_wal_record_fails_closed() -> Result<()> {
-    for damage in ["crc", "length"] {
+    for damage in ["crc", "length", "length_in_range"] {
         let f = Fixture::new()?;
         let db = f.seed()?;
         let tape = f.root.join("archived_wal.ttape");
@@ -628,8 +643,12 @@ fn damaged_final_frame_with_archived_wal_record_fails_closed() -> Result<()> {
         let mut damaged = intact.clone();
         if damage == "crc" {
             damaged[intact.len() - 1] ^= 0x55;
-        } else {
+        } else if damage == "length" {
             damaged[last..last + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        } else {
+            // Still within the 64 KiB frame limit, so the old rule cut it as a crash tail.
+            let body = u32::from_le_bytes(damaged[last..last + 4].try_into().unwrap());
+            damaged[last..last + 4].copy_from_slice(&(body + 256).to_le_bytes());
         }
         fs::write(&ledger, &damaged)?;
         let err = f

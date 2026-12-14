@@ -1192,6 +1192,93 @@ fn cold_reader_routes_logical_groups_not_pod_ordinals() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// TRA-196: a reader reply the coordinator discards (here one whose `X-TrajectDB-Served-Shard`
+/// names another shard) must give its bytes back to the shared fan-in budget before the writer
+/// fallback. The two discarded replies together fill the 1 MiB cap but for 8 bytes, so if their
+/// bytes stayed reserved the writer replies would push the query over the cap and it would fail
+/// with 413 instead of falling back.
+#[test]
+fn discarded_reader_replies_release_fanin_bytes_before_writer_fallback() {
+    // The coordinator's minimum fan-in cap, which is also the per-reply cap.
+    const FANIN_CAP: usize = 1024 * 1024;
+    const DISCARDED_REPLY_BYTES: usize = (FANIN_CAP - 8) / 2;
+
+    let dir = unique_temp_dir("fanin_release");
+    let db0 = TrajectDb::open(DbConfig::new(dir.join("s0"))).unwrap();
+    let db1 = TrajectDb::open(DbConfig::new(dir.join("s1"))).unwrap();
+    let mut expected = Vec::new();
+    for (idx, db) in [&db0, &db1].into_iter().enumerate() {
+        let (tid, sid) = (TraceId::new_random(), SpanId::new_random());
+        expected.push((tid.to_hex(), sid.to_hex()));
+        db.ingest_spans(vec![make_span(tid, sid, "gpt-4o", idx as u64)]).unwrap();
+    }
+    expected.sort();
+    let srv0 = spawn_server_with_config(db0.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let srv1 = spawn_server_with_config(db1.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, vec![format!("http://{}", srv0.addr)]);
+    ring.add_shard(1, vec![format!("http://{}", srv1.addr)]);
+
+    let reader_queries = Arc::new(AtomicUsize::new(0));
+    let reader_queries_c = reader_queries.clone();
+    let mock_reader = MockHttpServer::spawn(move |_method, path, _hdrs, _body| {
+        if path == "/readyz" {
+            return (200, vec![], r#"{"ready":true}"#.into());
+        }
+        reader_queries_c.fetch_add(1, Ordering::Relaxed);
+        (
+            200,
+            vec![("X-TrajectDB-Served-Shard".into(), "9".into())],
+            "x".repeat(DISCARDED_REPLY_BYTES),
+        )
+    });
+
+    let mut cfg = CoordinatorConfig::new("127.0.0.1:0")
+        .with_read_routing_policy(ReadRoutingPolicy::PreferReaders)
+        .with_reader_pool(vec![format!("http://{}", mock_reader.addr)]);
+    cfg.max_fanin_bytes = FANIN_CAP;
+    let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+    let (code, body) = http_req(
+        &coord.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        r#"{"query":"SELECT trace_id, span_id FROM spans"}"#,
+    );
+    assert_eq!(
+        code, 200,
+        "discarded reader replies must not count against the fan-in cap: {body}"
+    );
+    let result = json::parse(&body).unwrap();
+    let mut pairs: Vec<_> = result
+        .get("rows")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.get("trace_id").unwrap().as_str().unwrap().to_owned(),
+                row.get("span_id").unwrap().as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    pairs.sort();
+    assert_eq!(pairs, expected);
+    assert!(
+        reader_queries.load(Ordering::Relaxed) >= 2,
+        "each shard must try the reader before falling back"
+    );
+    assert_eq!(coord.state().reader_routed_queries.load(Ordering::Relaxed), 0);
+    assert_eq!(coord.state().reader_fallback_queries.load(Ordering::Relaxed), 2);
+
+    coord.stop();
+    mock_reader.stop();
+    srv0.stop();
+    srv1.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn rt2_p0_2_p0_6_p1_15_reader_target_shard_trace_header_and_policy_guards() {
     let dir = unique_temp_dir("coord_readers_p0");

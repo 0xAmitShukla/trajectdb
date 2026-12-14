@@ -143,8 +143,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--kms-key-id` | value | `TRAJECTDB_KMS_KEY_ID` | trajectdb-master |
 | `--kms-local-secret` | value | `TRAJECTDB_KMS_LOCAL_SECRET` | Unset |
 | `--kms-provider` | value | `TRAJECTDB_KMS_PROVIDER` | Unset |
-| `--lake-local-root` | repeatable | — | Unset |
-| `--lake-mount` | repeatable | — | Unset |
+| `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
+| `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--max-query-memory-mb` | value | `TRAJECTDB_MAX_QUERY_MEMORY_MB` | 256 MiB |
 | `--max-query-ms` | value | `TRAJECTDB_MAX_QUERY_MS` | 30,000 ms |
 | `--multi-raft-allowed-peers` | value | `TRAJECTDB_RAFT_ALLOWED_PEERS` | Unset |
@@ -255,8 +255,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--kms-key-id` | value | `TRAJECTDB_KMS_KEY_ID` | trajectdb-master |
 | `--kms-local-secret` | value | `TRAJECTDB_KMS_LOCAL_SECRET` | Unset |
 | `--kms-provider` | value | `TRAJECTDB_KMS_PROVIDER` | Unset |
-| `--lake-local-root` | repeatable | — | Unset |
-| `--lake-mount` | repeatable | — | Unset |
+| `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
+| `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--manifest-poll-ms` | value | `TRAJECTDB_MANIFEST_POLL_MS` | 500 ms |
 | `--max-query-memory-mb` | value | `TRAJECTDB_MAX_QUERY_MEMORY_MB` | 256 MiB |
 | `--max-query-ms` | value | `TRAJECTDB_MAX_QUERY_MS` | 30,000 ms |
@@ -562,8 +562,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--dir` | value | — | Unset |
 | `--help` | switch | — | Off |
 | `--json` | switch | — | Off |
-| `--lake-local-root` | repeatable | — | Unset |
-| `--lake-mount` | repeatable | — | Unset |
+| `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
+| `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--timeout-secs` | value | — | 120 s |
 | `--url` | value | `TRAJECTDB_URL` | Unset |
 | `-h` | switch | — | Off |
@@ -678,8 +678,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--data` | value | `TRAJECTDB_DATA_DIR` | Unset |
 | `--data-dir` | value | `TRAJECTDB_DATA_DIR` | Unset |
 | `--help` | switch | — | Off |
-| `--lake-local-root` | repeatable | — | Unset |
-| `--lake-mount` | repeatable | — | Unset |
+| `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
+| `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--timeout-secs` | value | — | 60 s |
 | `--url` | value | `TRAJECTDB_URL` | Unset |
 | `-h` | switch | — | Off |
@@ -698,8 +698,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--file` | value | — | Unset |
 | `--format` | value | — | table (also json, tsv, csv) |
 | `--help` | switch | — | Off |
-| `--lake-local-root` | repeatable | — | Unset |
-| `--lake-mount` | repeatable | — | Unset |
+| `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
+| `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--timeout-secs` | value | — | 60 s |
 | `--url` | value | `TRAJECTDB_URL` | Unset |
 | `-f` | value | — | Unset |
@@ -777,8 +777,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--bind` | value | `TRAJECTDB_BIND` | 127.0.0.1:4318 |
 | `--cors-allowed-origins` | value | `TRAJECTDB_CORS_ALLOWED_ORIGINS` | Unset |
 | `--data` | value | `TRAJECTDB_DATA_DIR` | ./trajectdb_quickstart |
-| `--lake-local-root` | repeatable | — | Unset |
-| `--lake-mount` | repeatable | — | Unset |
+| `--lake-local-root` | repeatable | `TRAJECTDB_LAKE_LOCAL_ROOTS` | Unset |
+| `--lake-mount` | repeatable | `TRAJECTDB_LAKE_MOUNTS` | Unset |
 | `--no-seed` | switch | `TRAJECTDB_NO_SEED` | Off |
 | `--pg-bind` | value | `TRAJECTDB_PG_BIND` | 127.0.0.1:5432 |
 
@@ -911,6 +911,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 - `TRAJECTDB_STS_HOST`
 - `TRAJECTDB_SYNC_INTERVAL_SECS`
 - `TRAJECTDB_URL`
+- `TRAJECTDB_WAN_HMAC_SECRET_FILE`
 - `VAULT_ADDR`
 - `VAULT_NAMESPACE`
 - `VAULT_TOKEN`

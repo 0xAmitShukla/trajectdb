@@ -509,25 +509,33 @@ impl WriteAheadLog {
         Ok(())
     }
 
-    /// Returns `true` when archiving the current active WAL segment would push `wal_archive`
-    /// past its configured segment or byte retention cap (triggering oldest-segment pruning).
+    /// Returns `true` when the next [`Self::checkpoint_and_prune`] could push `wal_archive` past
+    /// its configured segment or byte retention cap (triggering oldest-segment pruning).
     pub(crate) fn archive_would_prune(&self) -> bool {
+        self.archive_would_prune_with_caps(wal_archive_max_segments(), wal_archive_max_bytes())
+    }
+
+    /// The checkpoint rotates first and then archives every older `wal/` segment whose records
+    /// it covers, so count every current `wal/` segment (not only the active one) on top of the
+    /// archive. A segment the checkpoint keeps or discards is still counted: this can report a
+    /// prune that does not happen, but never misses one (`TRA-60`).
+    fn archive_would_prune_with_caps(&self, max_segments: usize, max_bytes: u64) -> bool {
         let Some(archive_dir) = self.dir.parent().map(|p| p.join("wal_archive")) else {
             return false;
         };
-        let mut total_segs = 1usize; // include the segment about to be archived
-        let mut total_bytes = fs::metadata(wal_segment_path(&self.dir, self.segment_id))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        if let Ok(segs) = list_wal_segments(&archive_dir) {
+        let mut total_segs = 0usize;
+        let mut total_bytes = 0u64;
+        for dir in [self.dir.as_path(), archive_dir.as_path()] {
+            let Ok(segs) = list_wal_segments(dir) else {
+                continue;
+            };
             total_segs += segs.len();
             for (_, p) in segs {
                 total_bytes = total_bytes
                     .saturating_add(fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
             }
         }
-        total_segs > 1
-            && (total_segs > wal_archive_max_segments() || total_bytes > wal_archive_max_bytes())
+        total_segs > 1 && (total_segs > max_segments || total_bytes > max_bytes)
     }
 
     /// Record a flush marker and prune older WAL segments whose data records are strictly <= `flushed_lsn`.
@@ -1492,6 +1500,35 @@ mod tests {
             drop(wal);
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn tra60_archive_would_prune_counts_every_wal_segment_the_checkpoint_archives() {
+        let root = std::env::temp_dir().join(format!(
+            "tra60-would-prune-{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let dir = root.join("wal");
+        let (mut wal, _, _) = WriteAheadLog::open(&dir, 65536, SyncMode::Always).unwrap();
+        let large = vec![7u8; 65536];
+        assert_eq!(wal.append(WalRecordType::Span, &large).unwrap(), 1);
+        assert_eq!(wal.append(WalRecordType::Span, b"second").unwrap(), 2);
+        // The second append rotated: two `wal/` segments and no archive yet. The next
+        // checkpoint archives both, so a one-segment cap must report a prune. Counting only
+        // the active segment reported none here.
+        assert_eq!(list_wal_segments(&dir).unwrap().len(), 2);
+        assert!(wal.archive_would_prune_with_caps(1, u64::MAX));
+        assert!(!wal.archive_would_prune_with_caps(2, u64::MAX));
+
+        assert_eq!(wal.checkpoint_and_prune(2).unwrap(), 2);
+        assert_eq!(list_wal_segments(&root.join("wal_archive")).unwrap().len(), 2);
+        assert_eq!(list_wal_segments(&dir).unwrap().len(), 1);
+        // Archived segments count as well, by number and by bytes.
+        assert!(wal.archive_would_prune_with_caps(2, u64::MAX));
+        assert!(!wal.archive_would_prune_with_caps(3, u64::MAX));
+        assert!(wal.archive_would_prune_with_caps(usize::MAX, 1));
+        drop(wal);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -27,7 +27,7 @@ Configure these in **GitHub Repository → Settings → Secrets and variables �
 | `DOCKERHUB_USERNAME` | Secret | `metrics-badges.yml` | Optional | Docker Hub login used to read the pull count |
 | `DOCKERHUB_TOKEN` | Secret | `metrics-badges.yml` | Optional | Docker Hub token used with `DOCKERHUB_USERNAME`, which lets the badge read a private repository's pull count |
 
-If `PRIVATE_PYPI_URL` or `PRIVATE_PYPI_TOKEN` is unset, `publish-private.yml` skips the upload. The wheel and sdist remain available as workflow artifacts and, for tag pushes, as GitHub Release assets.
+If `PRIVATE_PYPI_URL` or `PRIVATE_PYPI_TOKEN` is unset, `publish-private.yml` skips the upload. The wheel and sdist remain available as workflow artifacts for 30 days. For tag pushes they are also attached to the GitHub Release if it exists in time (see below).
 
 ---
 
@@ -48,8 +48,10 @@ git push origin vX.Y.Z
 A tag push:
 
 1. `release.yml` builds and pushes multi-arch `linux/amd64,linux/arm64` OCI images with an SBOM and SLSA provenance to `ghcr.io/<org>/trajectdb:<tag>` and `:latest`.
-2. `publish-private.yml` builds the wheel and sdist, keeps them as workflow artifacts, attaches them to the GitHub Release for the tag and uploads them to `PRIVATE_PYPI_URL` when it and `PRIVATE_PYPI_TOKEN` are set.
+2. `publish-private.yml` builds the wheel and sdist and keeps them as workflow artifacts. It then checks every 20 seconds, for up to 15 minutes, for the GitHub Release of the tag and attaches both files once the Release exists. It uploads them to `PRIVATE_PYPI_URL` when it and `PRIVATE_PYPI_TOKEN` are set.
 3. `publish-private.yml` compiles `sdk/typescript/dist/` and publishes `@future-agi/trajectdb` to `https://npm.pkg.github.com` with `access: restricted`.
+
+`release.yml` creates the GitHub Release in its last job, after the binary, WebAssembly and container jobs. If that Release does not exist when the 15-minute wait ends, the attach step logs a message and succeeds without attaching anything. Check the Release for the wheel and sdist. If they are missing, download the `trajectdb-python-sdk-<version>` artifact from the `publish-private.yml` run and attach the files with `gh release upload <tag> <files> --clobber`.
 
 ---
 

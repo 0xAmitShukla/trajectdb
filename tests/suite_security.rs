@@ -33,6 +33,12 @@ mod e2e_tra368_matches_negation_prefix_tokenizer;
 mod e2e_tra375_audit_logs_tail_scan;
 #[path = "e2e_tra376_reader_replica_metrics.rs"]
 mod e2e_tra376_reader_replica_metrics;
+#[path = "e2e_tra379_builtin_insert_tenant_scope.rs"]
+mod e2e_tra379_builtin_insert_tenant_scope;
+#[path = "e2e_tra380_prove_trace_after_mutation.rs"]
+mod e2e_tra380_prove_trace_after_mutation;
+#[path = "e2e_tra386_reader_refresh_roles_rls.rs"]
+mod e2e_tra386_reader_refresh_roles_rls;
 #[path = "e2e_tra50_grpc_preauth_exhaustion.rs"]
 mod e2e_tra50_grpc_preauth_exhaustion;
 #[path = "e2e_tra72_siem_audit_anchoring.rs"]

@@ -189,7 +189,16 @@ impl LinearRegex {
 
     /// Find the leftmost-first match starting at or after byte offset `start_byte` in `text`,
     /// returning capture byte spans `(start, end)` for group 0 (full match) and groups
-    /// `1..=num_captures()` using a linear-time RE2/PikeVM simulation (`TRA-182`).
+    /// `1..=num_captures()` using a PikeVM simulation (`TRA-182`).
+    ///
+    /// Cost of one call: it first collects every character position of `text[start_byte..]`,
+    /// then makes one pass over at most those positions. At each position every NFA state is
+    /// visited at most once, and a capture-slot vector (`2 * (num_captures() + 1)` entries) is
+    /// cloned at each `Split`, so one call is `O(len * states * slots)` with no backtracking.
+    /// Callers that loop over successive matches (`extractAll`, `countMatches`, and
+    /// [`Self::replace_into`] with `replace_all`) call this once per match, and each call
+    /// re-collects the rest of `text`, so a full loop is `O(matches * len)` times the per-call
+    /// factor above, not linear in `len`.
     ///
     /// Preserves exact RE2/ClickHouse semantics:
     /// - Leftmost match start wins; ties broken by greedy (`*`, `+`, `?`, `{m,n}`) vs lazy

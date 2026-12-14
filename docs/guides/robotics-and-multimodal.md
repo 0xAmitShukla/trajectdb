@@ -73,6 +73,8 @@ Track slices (`GET /api/v1/media/tracks/<track_id>/slice`) preserve quiet PCM16 
 
 Use flat dotted names such as `botx.site` for dynamic scalar attributes. [Per-segment path and bucket limits](../architecture/storage.md#layout) determine which keys receive a dedicated subcolumn. Avoid the [reserved version and deletion names](../getting-started/concepts.md#reserved-names).
 
+**Video GOP store.** `POST /api/v1/robotics/video/ingest` and `TrajectDb::ingest_video_track` keep each track's complete raw video stream in process memory and also write it to a `.vgop` file under `<data>/video_gop/`. Slices are cut from that in-memory copy. Opening a database reads every `.vgop` file there in full back into memory; the tenant and process caps below are checked only at ingest, not while loading. Ingest fails with HTTP 413 (`DbError::PayloadTooLarge` in Rust) when it would take a tenant above 64 tracks or 128 MiB of raw video, or the whole process above 512 MiB of raw video across all tenants. A single track's raw stream may not exceed 64 MiB; over HTTP, a request body or decoded stream over 32 MiB is rejected first with HTTP 413. Slice output is limited to 32 MiB. No route deletes a track.
+
 ## Not supported
 
 A trace rollup cannot identify the device for each individual step. Episode export returns JSON. It does not package the original camera recordings or create a complete training directory.

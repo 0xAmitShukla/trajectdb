@@ -1984,8 +1984,11 @@ fn matches_sql_keyword_at(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
         .all(|(a, b)| a.to_ascii_uppercase() == *b)
 }
 
-/// Inject a `trace_id NOT IN (...)` predicate into a single-table `SELECT ... FROM spans|traces|eval_scores`
-/// query so scatter-gather reads against unpruned source shards NEVER double-count migrated traces.
+/// Inject a `trace_id NOT IN (...)` predicate into a single-table `SELECT ... FROM spans|traces`
+/// query (no joins) so a scatter-gather read of an unpruned source shard skips migrated traces.
+/// Returns `None` for any other statement shape (other tables, joins, non-`SELECT`) or when no
+/// trace id passes the format check; the caller then sends the query unchanged, so that query can
+/// still count a migrated trace on both the source and the new shard.
 fn inject_exclude_trace_ids_sql(sql: &str, tids: &[String]) -> Option<String> {
     if tids.is_empty() {
         return None;
@@ -2907,7 +2910,8 @@ impl Drop for EpochWriteGuard<'_> {
 /// Manages:
 /// - Hot-shard skew evaluation & cooldown via [`SkewDetector`]
 /// - Linearizable epoch-fenced live write routing & synchronous dual-writes
-/// - Linearizable epoch-fenced scatter-gather & trace read routing (zero double-counts!)
+/// - Epoch-fenced scatter-gather & trace read routing that excludes unpruned migrated traces on
+///   source shards where the query shape allows it (see `route_scatter_query`)
 /// - Chunked, rate-limited, BLAKE3-checksummed resumable backfill
 /// - Fail-closed order-independent BLAKE3 verification before atomic cutover
 /// - Post-cutover idempotent source pruning
@@ -3316,10 +3320,13 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
             .get_trace_spans(owner.shard_id, &owner.endpoints, trace_id)
     }
 
-    /// Epoch-fenced linearizable scatter-gather SQL query across all shards in the active ring.
+    /// Epoch-fenced scatter-gather SQL query across all shards in the active ring.
     ///
-    /// Automatically excludes/deduplicates migrating keys from any unpruned source shard if a
-    /// committed split's post-cutover prune is still pending or failed.
+    /// While a committed split's post-cutover prune is pending or failed, each unpruned source
+    /// shard gets the query with a `trace_id NOT IN (...)` filter for its migrated traces when
+    /// `inject_exclude_trace_ids_sql` can rewrite it (single-table `spans`/`traces` SELECT), and
+    /// result rows that project a `trace_id` column are filtered the same way. Any other query is
+    /// sent to that shard unchanged.
     pub fn route_scatter_query(&self, sql: &str) -> Result<Vec<(u32, QueryResult)>> {
         let (shards, unpruned_by_source) = {
             let _ep = self
@@ -3371,10 +3378,12 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
         Ok(results)
     }
 
-    /// Epoch-fenced linearizable exact cluster `SELECT COUNT(*) FROM spans` across all active shards.
+    /// Epoch-fenced cluster `SELECT COUNT(*) FROM spans` across all active shards.
     ///
-    /// Excludes any unpruned migrating traces still residing on source shards after cutover so
-    /// scatter counts NEVER double-count even if post-cutover pruning is pending or failed.
+    /// Goes through `route_scatter_query`, which adds a `trace_id NOT IN (...)` filter
+    /// for the unpruned migrated traces still on each source shard, so a trace that was copied to
+    /// the new shard and not yet pruned from its source is counted once while post-cutover
+    /// pruning is pending or has failed.
     pub fn route_scatter_count_spans(&self) -> Result<u64> {
         let per_shard = self.route_scatter_query("SELECT COUNT(*) AS cnt FROM spans")?;
         let mut total = 0u64;
@@ -3994,8 +4003,9 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
 
         // Phase 4: COMMITTED — Hold `route_epoch.write()` ONLY for final brief quiescence,
         // durable `Committed` journal persist, and O(1) atomic ring flip! Post-cutover source
-        // pruning executes OUTSIDE `route_epoch.write()` while unpruned-source read exclusion
-        // guarantees linearizable zero-double-count reads.
+        // pruning executes OUTSIDE `route_epoch.write()`; until it finishes, `route_scatter_query`
+        // excludes the unpruned migrated traces on source shards for the query shapes
+        // `inject_exclude_trace_ids_sql` can rewrite.
         type VerifyOutcome = std::result::Result<
             (PartitionDigest, PartitionDigest),
             (String, Option<PartitionDigest>, Option<PartitionDigest>),
@@ -4149,7 +4159,9 @@ impl<T: ShardSplitTransport> ShardSplitController<T> {
                 // If prune fails, `rec` remains durably `Committed` with `prune_completed = false`:
                 // `in_flight_record()` blocks any new split until `resume_in_flight()` finishes
                 // pruning, and `route_scatter_query` / `route_scatter_count_spans` exclude
-                // unpruned migrated traces on source shards so reads never double-count!
+                // unpruned migrated traces on source shards for single-table `spans`/`traces`
+                // SELECTs (other query shapes are sent unchanged; see
+                // `inject_exclude_trace_ids_sql`).
                 if self.config.prune_source {
                     match self.execute_source_prune_with_retries(&rec) {
                         Ok(pruned) => {

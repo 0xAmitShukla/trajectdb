@@ -107,6 +107,102 @@ fn otlp_identity_rollups_and_erasure() -> trajectdb::Result<()> {
     Ok(())
 }
 
+/// Ingest one OTLP span that carries `id` under each alias key, encoded as `wire`, and in a
+/// free-text `note` attribute, where card redaction still applies.
+fn ingest_numeric_id(
+    db: &TrajectDb,
+    wire: &str,
+    id: &str,
+    aliases: &[&str],
+) -> trajectdb::Result<TraceId> {
+    let tid = TraceId::new_random();
+    let mut attributes: Vec<String> = aliases
+        .iter()
+        .map(|key| format!(r#"{{"key":"{key}","value":{{"{wire}":"{id}"}}}}"#))
+        .collect();
+    attributes.push(format!(r#"{{"key":"note","value":{{"stringValue":"card {id}"}}}}"#));
+    let body = format!(
+        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+            "traceId":"{}","spanId":"{}","name":"chat",
+            "startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000",
+            "attributes":[{}]
+        }}]}}]}}]}}"#,
+        tid.to_hex(),
+        SpanId::new_random().to_hex(),
+        attributes.join(",")
+    );
+    assert_eq!(db.ingest_otlp_json(&body)?, 1);
+    Ok(tid)
+}
+
+/// TRA-421: with span PII redaction on, card detection must not collapse a Luhn-valid numeric
+/// user ID in `user_id` or in the OTLP alias attributes, so `DELETE USER` still finds that user
+/// and only that user.
+#[test]
+fn pii_redaction_keeps_luhn_valid_numeric_user_ids_erasable() -> trajectdb::Result<()> {
+    use trajectdb::engine::DbConfig;
+
+    // Both IDs pass the Luhn check, so card redaction rewrites them in free text.
+    const USER_A: &str = "1765555200000000002";
+    const USER_B: &str = "4111111111111111";
+    const A_ALIASES: &[&str] = &["user.id", "fi.session.id", "call.id"];
+    const B_ALIASES: &[&str] = &["enduser.id"];
+    for flush in [false, true] {
+        for wire in ["stringValue", "intValue"] {
+            let ctx = format!("{wire} flush={flush}");
+            let dir = std::env::temp_dir()
+                .join(format!("otlp_luhn_ids_{}", SpanId::new_random().to_hex()));
+            let mut cfg = DbConfig::new(&dir);
+            cfg.enable_pii_redaction = true;
+            let db = TrajectDb::open(cfg)?;
+            let trace_a = ingest_numeric_id(&db, wire, USER_A, A_ALIASES)?;
+            let trace_b = ingest_numeric_id(&db, wire, USER_B, B_ALIASES)?;
+            if flush {
+                db.flush()?;
+            }
+            for (tid, id, aliases) in [(trace_a, USER_A, A_ALIASES), (trace_b, USER_B, B_ALIASES)] {
+                let spans = db.get_trace_spans(&tid)?;
+                assert_eq!(spans.len(), 1, "{ctx}");
+                let span = &spans[0];
+                // Positive control: redaction is on and these digits are card-shaped.
+                assert_eq!(
+                    span.attributes.get("note").and_then(JsonValue::as_str),
+                    Some("card [REDACTED_CARD]"),
+                    "{ctx}"
+                );
+                assert_eq!(span.user_id, id, "{ctx}");
+                let expected = if wire == "intValue" {
+                    JsonValue::Int(id.parse().expect("numeric ID"))
+                } else {
+                    JsonValue::String(id.to_string())
+                };
+                for &alias in aliases {
+                    assert_eq!(span.attributes.get(alias), Some(&expected), "{alias} {ctx}");
+                }
+            }
+            let spans_a = db.get_trace_spans(&trace_a)?;
+            assert_eq!(spans_a[0].session_id, USER_A, "{ctx}");
+            assert_eq!(spans_a[0].conversation_id, USER_A, "{ctx}");
+
+            // A collapsed ID would make this one erasure match every such user.
+            let collapsed = db.query("DELETE USER '[REDACTED_CARD]'")?;
+            assert_eq!(collapsed.rows[0][1], JsonValue::Int(0), "{ctx}");
+            let erased = db.query(&format!("DELETE USER '{USER_A}'"))?;
+            assert_eq!(erased.rows[0][1], JsonValue::Int(1), "{ctx}");
+            let left = db.query("SELECT user_id FROM spans")?;
+            assert_eq!(left.rows.len(), 1, "{ctx}");
+            assert_eq!(left.rows[0][0].as_str(), Some(USER_B), "{ctx}");
+            let erased = db.query(&format!("DELETE USER '{USER_B}'"))?;
+            assert_eq!(erased.rows[0][1], JsonValue::Int(1), "{ctx}");
+            let count = db.query("SELECT count(*) FROM spans")?;
+            assert_eq!(count.rows[0][0], JsonValue::Int(0), "{ctx}");
+            drop(db);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn stateless_span_ingest_erases_integer_ids_and_local_memory() -> trajectdb::Result<()> {
     use std::sync::Arc;
@@ -1075,6 +1171,24 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
             .to_canonical_string();
         assert!(prompt.contains("[REDACTED_EMAIL]"));
         assert!(!prompt.contains("alice.smith@example.com"));
+        // OTLP JSON and protobuf plant `gen_ai.input.messages`; the decoded prompt must carry
+        // the markers, not only lack the raw values (gRPC plants no messages).
+        for (path, tid) in [("otlp_json", tid_oj), ("otlp_proto", tid_op)] {
+            let trace = get_trace_json(&handle.addr, &tid.to_hex());
+            let span = trace
+                .get("spans")
+                .and_then(JsonValue::as_array)
+                .and_then(|spans| spans.first())
+                .unwrap_or_else(|| panic!("{mode}: {path} trace has no span: {trace}"));
+            let prompt = span
+                .get("input_messages")
+                .unwrap_or_else(|| panic!("{mode}: {path} span has no prompt: {span}"))
+                .to_canonical_string();
+            assert!(
+                prompt.contains("[REDACTED_EMAIL]") && prompt.contains("[REDACTED_SSN]"),
+                "{mode}: {path} prompt lacks redaction markers: {prompt}"
+            );
+        }
 
         // (a) SELECT returns NEITHER planted string
         assert!(!sel_json.contains("alice.smith@example.com"), "{mode}: SELECT leaked email: {sel_json}");
@@ -1095,6 +1209,15 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
         }
         assert!(db.search_fulltext("alice.smith", 50).unwrap().is_empty());
         assert!(db.search_fulltext("123-45-6789", 50).unwrap().is_empty());
+        if !stateless_s3 {
+            // In-run control: the local index holds the redacted text, so the empty PII
+            // searches above are not vacuous. Stateless mode builds no local index and
+            // `search_fulltext` reads only local segments and memtables there.
+            assert!(
+                !db.search_fulltext("REDACTED_EMAIL", 50).unwrap().is_empty(),
+                "{mode}: fulltext search must find the redaction marker"
+            );
+        }
 
         // (c) Byte grep of local data dir and S3 prefix finds NEITHER planted string
         if stateless_s3 {

@@ -201,6 +201,8 @@ For spans with an empty `user_id`, the command now checks retained integer user 
 
 **Traceloop associations.** New OTLP spans can take `user_id` from `traceloop.association.properties.user_id` when standard aliases supply no ID. Existing spans keep their stored columns. If only this association identified the user, earlier `DELETE USER` runs missed those spans. The integer recovery rule above covers standard aliases only. Review the retained association attributes and arrange a separate purge for affected historical rows. See [OTLP mapping](../OTLP_COMPATIBILITY.md#attribute-mapping-table).
 
+**Release note — numeric user IDs under span PII redaction:** With `--pii-redact`, earlier builds applied card-number detection to `user_id`, so a numeric user ID of 13 to 19 digits that passes the Luhn check was stored as `[REDACTED_CARD]`. `user_id` and its OTLP aliases now keep such IDs (see [span PII redaction](../operations/production-deployment.md#span-redaction)). Spans stored earlier keep `[REDACTED_CARD]`. `DELETE USER '<id>'` does not match them, and `DELETE USER '[REDACTED_CARD]'` matches the collapsed spans of every affected user. The integer recovery rule above does not reach them, because their `user_id` is not empty. Redaction leaves OTLP integer attributes unchanged, so an ID sent as an integer is still in its attribute. Review those attributes and arrange a separate purge for affected historical rows. During a rolling upgrade, a node that still runs an earlier build keeps collapsing these IDs; see the [compatibility matrix](../operations/production-deployment.md#compatibility-matrix).
+
 **Release note — tenant scope:** OTLP integer aliases such as `project.id`, `fi.project.id`, `org.id` and `workspace.id` now populate missing canonical keys as decimal strings. This can change the tenant part of the Last-Writer-Wins key. A new upsert may therefore coexist with a pre-upgrade span with the same trace and span IDs. For writers subject to row-level security, a promoted value that conflicts with the enforced tenant is rejected rather than filled in from the policy.
 
 ### Examples
@@ -258,7 +260,7 @@ SELECT run_id, status, score FROM dml_runs FINAL WHERE project_id = 'acme_prod';
 See the [server receipt cache](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) for scope, lifetime and capacity. Send a unique `Idempotency-Key` of 1–256 bytes for each logical write. Reuse it only when retrying the same request. A standalone server checks keys for write statements on `POST /api/v1/query` and ClickHouse `POST /`, including `INSERT … FORMAT JSONEachRow` and `FORMAT Native`. Read-only SQL bypasses the write cache. Supported ingest routes include `POST /v1/traces`, `/api/v1/spans/batch`, `/api/v1/scores`, `/api/v1/annotations`, `/api/v1/memories` and media uploads. MCP also uses the cache.
 
 - The server reserves the key in the scope of the role and endpoint. Concurrent retries within the 60 s pending window receive `409 Conflict` and `Retry-After: 1` while the reservation exists.
-- A completed, non-streaming 2xx response can be replayed with its original status, content type and body plus `X-Idempotency-Replayed: true`. Failed requests release the reservation.
+- A completed, non-streaming 2xx response can be replayed with its original status, content type and body plus `X-Idempotency-Replayed: true`. When the server reserves a key for a SQL write on ClickHouse `POST /`, it buffers `JSONEachRow` and `JSONStringsEachRow` output instead of streaming it, so that reply can be replayed too. Failed requests release the reservation.
 - Each process holds up to 16,384 entries. The completed receipt TTL is 600 s. Eviction, a restart, a different replica, or expiration of a pending reservation can allow a write to execute again. A custom-table reset invalidates earlier insert receipts.
 - For durable retry safety, use stable record IDs and reconcile the destination before replaying ambiguous writes. A plain `MergeTree` accepts duplicate rows.
 
@@ -310,7 +312,7 @@ SELECT weight FROM eval_rubrics;"
 
 Whenever rows are committed to `spans`, `scores`, or a custom `.ctseg` table (via SQL `INSERT`, HTTP `FORMAT JSONEachRow`, Native TCP `:9000`, `/api/v1/spans/batch`, or OTLP `/v1/traces`), every attached incremental `AggregatingMergeTree` Materialized View is updated synchronously inside the ingest pipeline:
 
-- Only groups touched by the incoming batch are written to `<data_dir>/mv_states/<mv_name>.wal` ($O(\text{batch})$ I/O, never rewriting unaffected historical groups).
+- Most batches append only the groups they touch to `<data_dir>/mv_states/<mv_name>.wal`. Every 64th batch that updates a view, and any batch that leaves 65,536 span identities buffered, instead runs a checkpoint inside that ingest: it rewrites all of the view's groups to `<mv_name>.bin` and writes the buffered span identities as a new seen-span run, merging older runs as described in [Materialized View WAL Checkpointing & Catch-Up](../operations/maintenance-and-compaction.md#6-materialized-view-wal-checkpointing-catch-up).
 - Duplicate span retries are suppressed via per-MV LWW key/version tracking; higher-version updates and tombstones retract previous reversible contributions (`count`, `sum`, `avg`).
 
 ---

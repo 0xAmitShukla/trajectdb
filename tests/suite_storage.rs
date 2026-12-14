@@ -57,6 +57,10 @@ mod e2e_tra275_lww_tombstone_mv_retraction;
 mod e2e_tra279_rollup_retention_and_checkpointing;
 #[path = "e2e_tra282_rollup_and_alerts_lww.rs"]
 mod e2e_tra282_rollup_and_alerts_lww;
+// Asserts the lock is free as soon as CLOSE replies; Unix releases flock on close.
+#[cfg(unix)]
+#[path = "e2e_tra293_embedded_session.rs"]
+mod e2e_tra293_embedded_session;
 #[path = "e2e_tra310_score_mv_lww.rs"]
 mod e2e_tra310_score_mv_lww;
 #[path = "e2e_tra329_grpo_checkpoint_isolation.rs"]
@@ -79,6 +83,8 @@ mod e2e_tra374_compactor_daemon_health;
 mod e2e_tra374_compactor_stall_and_prefix_faults;
 #[path = "e2e_tra372_s3_endpoint_region_guard.rs"]
 mod e2e_tra372_s3_endpoint_region_guard;
+#[path = "e2e_tra381_custom_table_compact_continues.rs"]
+mod e2e_tra381_custom_table_compact_continues;
 #[path = "e2e_tra37_columnar_ingest_crash.rs"]
 mod e2e_tra37_columnar_ingest_crash;
 #[path = "e2e_tra38_compactor_tombstone_no_resurrection.rs"]
@@ -154,6 +160,8 @@ mod frontier_v3_holistic_e2e;
 mod manifest_wal_recovery;
 #[path = "multimodal_tiering_enterprise.rs"]
 mod multimodal_tiering_enterprise;
+#[path = "tra136_shadow_diff_cutoff_engine.rs"]
+mod tra136_shadow_diff_cutoff_engine;
 #[path = "tra281.rs"]
 mod tra281;
 #[path = "tra317_sync_multimodal_track_clock.rs"]

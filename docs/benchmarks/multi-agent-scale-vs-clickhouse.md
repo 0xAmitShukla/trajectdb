@@ -37,13 +37,13 @@ Measured in [gcp_1m_hot_n2d_standard_32.json](https://github.com/future-agi/traj
 | Warm mean | 3.5 ms | 17.0 ms |
 | Stored size and ratio to raw (`stored_gb`, `compression_ratio`) | 3.315 GB (0.83x) | 0.117 GB (23.65x) |
 | Storage source (`storage_sources`) | `bulk-convert` report `compressed_bytes` | `system.parts` active parts `bytes_on_disk` |
-| Ingest time (`ingest_elapsed_secs`) | 153.648 s, offline `bulk-convert` | 12.212 s, `spans_hot` INSERT and `OPTIMIZE ... FINAL` |
+| Load time (`ingest_elapsed_secs`) | 153.648 s, offline `bulk-convert` | 12.212 s, `spans_hot` INSERT and `OPTIMIZE ... FINAL` |
 | Peak RSS (`peak_rss_mib`) | Not captured (0.0, no nodes sampled) | 4,786.11 MiB |
 | Concurrency stress (`cat_d_stress`) | Not run | Not run |
 
 The checker in `bench_200x_vs_clickhouse.py` requires exact counts and token sums. It compares floating-point sums, averages and sketch quantiles within relative or absolute tolerances, so a pass is not bit-for-bit equality. The pairwise comparison of the two engines recorded no mismatches (`pairwise_parity`).
 
-The two ingest times measure different work, so no ratio is given. The TrajectDB time is the whole offline conversion, which also converts the scores when they are supplied. The ClickHouse time covers the `spans_hot` load and its `OPTIMIZE` only. The `scores_hot` load is not timed.
+The two load times measure different work, so no ratio is given. The TrajectDB time is the whole offline conversion, which also converts the scores when they are supplied. It runs offline through in-process shard writers with a buffered WAL, not through an ingest endpoint, so it does not measure ingest. The ClickHouse time covers the `spans_hot` load and its `OPTIMIZE` only. The `scores_hot` load is not timed.
 
 The report also contains cost projections (`tco_projections`). They extrapolate the measured sizes linearly and are not measurements, so this page does not cite them.
 
@@ -56,7 +56,7 @@ Earlier revisions of this page reported a larger multi-agent run of about ten mi
 1. Generate the dataset and ground truth with `gen_200x_dataset.py`, using the `dataset_meta` values above.
 2. Load ClickHouse from the same files with `clickhouse_200x_setup.py`.
 3. Convert the same files with `trajectdb bulk-convert`, keep its JSON report and start TrajectDB on the converted data.
-4. Run `bench_200x_vs_clickhouse.py`. Pass `--traject-bulk-report` and `--ch-load-stats` so the report records stored sizes and ingest times for both engines.
+4. Run `bench_200x_vs_clickhouse.py`. Pass `--traject-bulk-report` and `--ch-load-stats` so the report records stored sizes and load times for both engines.
 5. Commit the JSON report under `benchmarks/prod_200x_suite/` and link it from this page.
 
 Each script lists its options with `--help`. The harness clears caches only for the object-store (`*_cold`) targets, and drops the OS page cache only when `--drop-os-caches` is set.

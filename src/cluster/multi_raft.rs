@@ -384,6 +384,18 @@ impl Drop for ScopedRaftApplyEntry {
     }
 }
 
+/// Run `f` on this thread as if Raft log entry `(shard_id, raft_index)` were being applied, so
+/// storage-level tests outside this module can drive the per-entry step cursors.
+#[cfg(test)]
+pub(crate) fn with_raft_apply_entry_for_test<R>(
+    shard_id: u32,
+    raft_index: u64,
+    f: impl FnOnce() -> R,
+) -> R {
+    let _scope = ScopedRaftApplyEntry::enter(shard_id, raft_index);
+    f()
+}
+
 // ── Core Types & Fencing Tokens ───────────────────────────────────────────────────────────────────
 
 /// Monotonic fencing token issued by a shard's Raft leader: `(term, leader_id, commit_index)`.
@@ -1011,10 +1023,20 @@ impl ReplicatedPrincipal {
 pub const MULTI_RAFT_PROTOCOL_VERSION: u32 = 2;
 
 /// Baseline `MultiRaftCmd` ops understood by legacy replicas that advertise no capabilities.
-/// Note: `apply_local_http_write` is intentionally gated (not in `LEGACY_MULTI_RAFT_OPS`) so
-/// older replicas without strict node-local error classification cannot silently skip committed
-/// writes during a rolling upgrade, while quorum checks still permit writes when a minority
-/// replica is temporarily unreachable.
+///
+/// `apply_local_http_write` is intentionally not listed. The leader gate
+/// (`ShardRaftGroup::check_all_peers_support_op_locked`) and the router gate
+/// (`ShardLeaderTracker::check_op_support`) therefore refuse it while any replica with recorded
+/// capabilities omits it, which includes a reachable legacy replica.
+///
+/// The gate does not cover every replica. A replica with no recorded capabilities does not block
+/// the write once a quorum, counting the leader, has confirmed support, so a down minority replica
+/// does not stop writes. The leader keeps capabilities in memory only, records them only from
+/// successful PreVote, RequestVote and AppendEntries replies, and does not use them to filter
+/// replication. A replica that was down or not yet heard from when the write was gated still
+/// receives the committed entry when it rejoins and applies it under its own build's rules, so an
+/// older build can skip or diverge on it. `docs/operations/upgrades.md` therefore requires such a
+/// replica to be upgraded before it rejoins.
 pub const LEGACY_MULTI_RAFT_OPS: &[&str] = &[
     "ingest_span_batch",
     "ingest_score_batch",
@@ -3738,6 +3760,13 @@ impl ShardRaftGroup {
                 .runtime
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            // Same single-RPC jump bound `RaftNode::handle_install_snapshot` applies, checked
+            // before `observe_higher_term` or any other state change on this path (`TRA-65`).
+            crate::cluster::raft::validate_peer_raft_term_jump(
+                rt.node.current_term,
+                req.term,
+                "InstallSnapshot.term",
+            )?;
             let floor = self.fencing_guard.highest_term(self.shard_id);
             let eff = rt.node.current_term.max(floor);
             let ok = req.term >= eff;
@@ -3866,6 +3895,13 @@ impl ShardRaftGroup {
                 .runtime
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            // Reject an out-of-window term BEFORE `install_snapshot_into_db` rewrites local state;
+            // `RaftNode::handle_install_snapshot_with_repair` would only refuse it afterwards (`TRA-65`).
+            crate::cluster::raft::validate_peer_raft_term_jump(
+                rt.node.current_term,
+                req.term,
+                "InstallSnapshot.term",
+            )?;
             let local_floor = self.fencing_guard.highest_term(self.shard_id);
             if req.term < rt.node.current_term || req.term < local_floor {
                 return Ok(InstallSnapshotResp {
@@ -3964,6 +4000,13 @@ impl ShardRaftGroup {
                 .runtime
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            // Same single-RPC jump bound `RaftNode::handle_install_snapshot` applies, checked
+            // before `observe_higher_term` or any other state change on this path (`TRA-65`).
+            crate::cluster::raft::validate_peer_raft_term_jump(
+                rt.node.current_term,
+                req.term,
+                "InstallSnapshot.term",
+            )?;
             let floor = self.fencing_guard.highest_term(self.shard_id);
             let eff = rt.node.current_term.max(floor);
             if req.term < eff {
@@ -4670,7 +4713,9 @@ impl ShardRaftGroup {
                         }
                     }
                     let _reset = FlagReset(bg_flag);
-                    let _ = compact_snapshot_io(
+                    // A refusal (for example while a custom table is unavailable, `TRA-40`) or an
+                    // I/O error leaves the log uncompacted: log it instead of discarding it.
+                    if let Err(e) = compact_snapshot_io(
                         shard_id,
                         node_id,
                         &persist_dir,
@@ -4681,7 +4726,10 @@ impl ShardRaftGroup {
                         &shutdown,
                         election_timeout_ms,
                         key_ring.as_ref(),
-                    );
+                    ) && !shutdown.load(Ordering::Acquire)
+                    {
+                        log_bg_snapshot_compaction_error(shard_id, node_id, &e);
+                    }
                 });
             if spawn_res.is_err() {
                 self.bg_snapshot_running.store(false, Ordering::Release);
@@ -6079,6 +6127,28 @@ impl ShardRaftGroup {
         }
         if let MultiRaftCmd::EpochFence { new_term } = cmd {
             self.validate_fencing_term(new_term, None)?;
+            // A committed `EpochFence` raises the term on every replica when it applies
+            // (`fence_bump` -> `observe_higher_term`), so bound `new_term` here, before the log,
+            // by the same `MAX_RAFT_TERM` and single-RPC `MAX_RAFT_TERM_JUMP` window that peer
+            // RPCs get (`TRA-65`). Fences that are already committed apply unchanged.
+            let raft_term = self
+                .runtime
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .node
+                .current_term;
+            let base_term = raft_term
+                .max(self.fencing_guard.highest_term(self.shard_id))
+                .max(
+                    self.external_fencing_guard
+                        .as_ref()
+                        .map_or(0, |g| g.highest_term(self.shard_id)),
+                );
+            crate::cluster::raft::validate_peer_raft_term_jump(
+                base_term,
+                new_term,
+                "EpochFence.new_term",
+            )?;
         }
         // Fast-check leadership BEFORE authenticating `ApplyLocalHttpWrite` so followers return
         // `NotLeader` immediately; the mixed-version op gate runs immediately after auth below.
@@ -6128,6 +6198,15 @@ impl ShardRaftGroup {
                         crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
                     ));
                 }
+                // Same for an `INSERT` that leaves a dynamic-DEFAULT column to each replica.
+                let omitted = insert_omitted_dynamic_default_columns(&self.db, &stmt);
+                if !omitted.is_empty() {
+                    return Err(DbError::InvalidArgument(format!(
+                        "{}: {}",
+                        crate::query::executor::REPLICATED_OMITTED_DYNAMIC_DEFAULT_MSG,
+                        omitted.join(", ")
+                    )));
+                }
                 self.pre_check_leader_sql_objects(
                     &stmt,
                     caller_role.as_deref(),
@@ -6137,6 +6216,9 @@ impl ShardRaftGroup {
                 )?;
                 // TRA-308: refuse undecodable Array/Tuple/Map string literals before proposing.
                 crate::query::executor::pre_check_container_text(&self.db, &stmt)?;
+                // TRA-276: refuse an incremental view body the view cannot compute per row here;
+                // apply skips that check so committed entries keep applying the same way.
+                crate::query::executor::pre_check_incremental_mv_create(&stmt)?;
                 // Materialize volatile functions (`now()`, `now64(...)`, `generateUUIDv4()`)
                 // once on the leader before proposing so all replicas apply identical values
                 // (e.g. `ALTER TABLE ... UPDATE col = now()`).
@@ -6355,6 +6437,22 @@ impl ShardRaftGroup {
                         crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
                     ));
                 }
+                // An `INSERT ... VALUES` replayed as SQL (the coordinator's fallback for values
+                // it cannot fold, e.g. `now() - INTERVAL 1 HOUR` or `concat(...)`) leaves each
+                // replica to fill omitted dynamic-DEFAULT columns with its own clock and random
+                // generator (TRA-290). Refuse it here, before the log; committed entries from
+                // older leaders still apply unchanged.
+                if method.eq_ignore_ascii_case("POST") && path == "/api/v1/query" {
+                    let omitted =
+                        replicated_query_body_omitted_dynamic_defaults(&self.db, &auth_req);
+                    if !omitted.is_empty() {
+                        return Err(DbError::InvalidArgument(format!(
+                            "{}: {}",
+                            crate::query::executor::REPLICATED_OMITTED_DYNAMIC_DEFAULT_MSG,
+                            omitted.join(", ")
+                        )));
+                    }
+                }
                 *auth_token = None;
                 *query = clean_q_parts.join("&");
                 headers.retain(|k, _| {
@@ -6368,23 +6466,26 @@ impl ShardRaftGroup {
                     )
                 });
                 *principal = Some(ReplicatedPrincipal::from_principal(&verified));
-                if method.eq_ignore_ascii_case("POST")
-                    && path == "/"
-                    && let Some(new_body) =
-                        materialize_ch_jsoneachrow_body(&self.db, query, &auth_req.body)
-                {
+                let ch_jsoneachrow_body = if method.eq_ignore_ascii_case("POST") && path == "/" {
+                    materialize_ch_jsoneachrow_body(&self.db, query, &auth_req.body)?
+                } else {
+                    None
+                };
+                if let Some(new_body) = ch_jsoneachrow_body {
                     *body_b64 = crate::codec::base64::base64_encode(&new_body);
                 } else if method.eq_ignore_ascii_case("POST")
                     && path == "/api/v1/query"
                     && let Ok(raw_str) = std::str::from_utf8(&auth_req.body)
                 {
                     // Materialize volatile SQL calls (`now()`, `now64(...)`, `generateUUIDv4()`)
-                    // in INSERT/UPDATE/ALTER-UPDATE payloads once on the leader before proposing.
+                    // in INSERT/UPDATE/ALTER-UPDATE payloads once on the leader before proposing,
+                    // skipping quoted text as the replica's dialect lexes it.
+                    let dialect = replicated_request_sql_dialect(&auth_req);
                     if let Ok(JsonValue::Object(mut obj)) = json::parse(raw_str) {
                         let mut changed = false;
                         for key in ["query", "sql"] {
                             if let Some(JsonValue::String(s)) = obj.get(key) {
-                                let rw = rewrite_volatile_sql_calls(s);
+                                let rw = rewrite_volatile_sql_calls_with_dialect(s, dialect);
                                 if rw != *s {
                                     obj.insert(key.into(), JsonValue::String(rw));
                                     changed = true;
@@ -6397,7 +6498,7 @@ impl ShardRaftGroup {
                             );
                         }
                     } else {
-                        let rw = rewrite_volatile_sql_calls(raw_str);
+                        let rw = rewrite_volatile_sql_calls_with_dialect(raw_str, dialect);
                         if rw != raw_str {
                             *body_b64 = crate::codec::base64::base64_encode(rw.as_bytes());
                         }
@@ -6934,6 +7035,18 @@ impl ShardRaftGroup {
             let Ok(mut rt) = self.runtime.lock() else {
                 return false;
             };
+            if crate::cluster::raft::validate_peer_raft_term_jump(
+                rt.node.current_term,
+                resp.term,
+                "PreVoteResp.term",
+            )
+            .is_err()
+            {
+                // A term past the single-RPC jump bound that `handle_vote_response` applies
+                // (`TRA-65`): ignore this response entirely. The term is not adopted or recorded,
+                // and the pre-vote round stays open so the other peers can still grant it.
+                return false;
+            }
             if resp.term > rt.node.current_term {
                 let _ = rt.node.observe_higher_term(resp.term);
                 rt.cancel_pre_vote();
@@ -6976,10 +7089,16 @@ impl ShardRaftGroup {
     }
 
     fn on_vote_response(&self, peer_id: u64, resp: &RequestVoteResp) -> bool {
-        let (won_election, won_term) = {
+        let (won_election, won_term, resp_term_in_window) = {
             let Ok(mut rt) = self.runtime.lock() else {
                 return false;
             };
+            let resp_term_in_window = crate::cluster::raft::validate_peer_raft_term_jump(
+                rt.node.current_term,
+                resp.term,
+                "RequestVoteResp.term",
+            )
+            .is_ok();
             let prev_role = rt.node.role;
             let won = rt
                 .node
@@ -6987,12 +7106,12 @@ impl ShardRaftGroup {
                 .unwrap_or(false);
             if won && prev_role != RaftRole::Leader {
                 rt.on_became_leader();
-                (true, rt.node.current_term)
+                (true, rt.node.current_term, resp_term_in_window)
             } else {
                 if rt.node.role == RaftRole::Follower && prev_role != RaftRole::Follower {
                     rt.cancel_pre_vote();
                 }
-                (false, rt.node.current_term)
+                (false, rt.node.current_term, resp_term_in_window)
             }
         };
         if won_election {
@@ -7000,7 +7119,10 @@ impl ShardRaftGroup {
             self.commit_cv.notify_all();
             true
         } else {
-            if resp.term > 0 {
+            // Record the peer's term in the fencing guard only if `handle_vote_response` could
+            // accept it: the guard's highest term is fed to `observe_higher_term` on the next
+            // propose, so an out-of-window term would bypass the jump bound (`TRA-65`).
+            if resp.term > 0 && resp_term_in_window {
                 let _ = self
                     .fencing_guard
                     .observe_leader(self.shard_id, resp.term, 0, 0);
@@ -7017,10 +7139,16 @@ impl ShardRaftGroup {
         sent_at: Instant,
         resp: &AppendEntriesResp,
     ) -> (bool, bool) {
-        let (commit_advanced, role_changed, needs_burst, leader_term) = {
+        let (commit_advanced, role_changed, needs_burst, leader_term, resp_term_in_window) = {
             let Ok(mut rt) = self.runtime.lock() else {
                 return (false, false);
             };
+            let resp_term_in_window = crate::cluster::raft::validate_peer_raft_term_jump(
+                rt.node.current_term,
+                resp.term,
+                "AppendEntriesResp.term",
+            )
+            .is_ok();
             let prev_commit = rt.node.commit_index;
             let prev_role = rt.node.role;
             if rt.node.role == RaftRole::Leader
@@ -7042,10 +7170,18 @@ impl ShardRaftGroup {
                 && (!resp.success
                     || rt.node.next_index.get(&peer_id).copied().unwrap_or(1)
                         <= rt.node.last_log_index());
-            (commit_adv, role_chg, still_behind, rt.node.current_term)
+            (
+                commit_adv,
+                role_chg,
+                still_behind,
+                rt.node.current_term,
+                resp_term_in_window,
+            )
         };
 
-        if resp.term > req_term {
+        // Only a term `handle_append_response` could accept reaches the fencing guard, whose
+        // highest term feeds `observe_higher_term` on the next propose (`TRA-65`).
+        if resp.term > req_term && resp_term_in_window {
             let _ = self
                 .fencing_guard
                 .observe_leader(self.shard_id, resp.term, 0, 0);
@@ -7068,10 +7204,16 @@ impl ShardRaftGroup {
         sent_at: Instant,
         resp: &InstallSnapshotResp,
     ) -> (bool, bool) {
-        let (commit_advanced, role_changed, has_tail) = {
+        let (commit_advanced, role_changed, has_tail, resp_term_in_window) = {
             let Ok(mut rt) = self.runtime.lock() else {
                 return (false, false);
             };
+            let resp_term_in_window = crate::cluster::raft::validate_peer_raft_term_jump(
+                rt.node.current_term,
+                resp.term,
+                "InstallSnapshotResp.term",
+            )
+            .is_ok();
             let prev_commit = rt.node.commit_index;
             let prev_role = rt.node.role;
             if rt.node.role == RaftRole::Leader
@@ -7095,9 +7237,11 @@ impl ShardRaftGroup {
                 && resp.success
                 && rt.node.next_index.get(&peer_id).copied().unwrap_or(1)
                     <= rt.node.last_log_index();
-            (commit_adv, role_chg, tail)
+            (commit_adv, role_chg, tail, resp_term_in_window)
         };
-        if resp.term > req_term {
+        // Only a term `handle_install_snapshot_response` could accept reaches the fencing guard,
+        // whose highest term feeds `observe_higher_term` on the next propose (`TRA-65`).
+        if resp.term > req_term && resp_term_in_window {
             let _ = self
                 .fencing_guard
                 .observe_leader(self.shard_id, resp.term, 0, 0);
@@ -8077,6 +8221,15 @@ impl MultiRaftTransport {
                     Ok(c) => c,
                     Err(e) => return HttpResponse::error_json(400, &e.to_string()),
                 };
+                // `MultiRaftCmd::from_json` also decodes committed log entries, so it is left as
+                // is. A proposed `epoch_fence` must carry `new_term` as a JSON integer in
+                // 0..=MAX_RAFT_TERM, the strict form the other Raft term fields use (`TRA-65`).
+                if matches!(cmd, MultiRaftCmd::EpochFence { .. })
+                    && let Err(e) =
+                        parse_required_strict_raft_term(cmd_val, "new_term", "epoch_fence")
+                {
+                    return HttpResponse::error_json(400, &e.to_string());
+                }
                 let expected_fencing_term = match v.get("expected_fencing_term") {
                     None | Some(JsonValue::Null) => None,
                     Some(val) => match parse_strict_raft_term(
@@ -10186,15 +10339,26 @@ fn propose_attempt_cap(round_idx: u32) -> Duration {
         .min(Duration::from_millis(2_500))
 }
 
-/// `true` when a replayed `POST /api/v1/query` body is SQL that every replica would evaluate
-/// with its own clock or random generator (TRA-290), after the leader materializes the calls
-/// `rewrite_volatile_sql_calls` covers. Reads the body the way `handle_query` does: a JSON
-/// `query`/`sql` field, otherwise the raw text. SQL that does not parse here is left to the
-/// replica handler, which rejects it the same way on every replica.
-fn replicated_query_body_evaluates_volatile_function(req: &HttpRequest) -> bool {
-    let Ok(text) = std::str::from_utf8(&req.body) else {
-        return false;
-    };
+/// SQL dialect a replica's `handle_query` uses for a replayed request: ClickHouse when the
+/// (lowercased) `x-trajectdb-sql-dialect` header says `clickhouse`, otherwise Standard.
+fn replicated_request_sql_dialect(req: &HttpRequest) -> crate::query::lexer::SqlDialect {
+    if req
+        .headers
+        .get("x-trajectdb-sql-dialect")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("clickhouse"))
+    {
+        crate::query::lexer::SqlDialect::ClickHouse
+    } else {
+        crate::query::lexer::SqlDialect::Standard
+    }
+}
+
+/// SQL text and dialect of a replayed `POST /api/v1/query` body, read the way `handle_query`
+/// reads it: a JSON `query`/`sql` field, otherwise the raw text. `None` when there is no SQL.
+fn replicated_query_body_sql(
+    req: &HttpRequest,
+) -> Option<(String, crate::query::lexer::SqlDialect)> {
+    let text = std::str::from_utf8(&req.body).ok()?;
     let sql = match json::parse(text) {
         Ok(v) => v
             .get("query")
@@ -10205,21 +10369,107 @@ fn replicated_query_body_evaluates_volatile_function(req: &HttpRequest) -> bool 
         Err(_) => text.trim().to_string(),
     };
     if sql.trim().is_empty() {
-        return false;
+        return None;
     }
-    let dialect = if req
-        .headers
-        .get("x-trajectdb-sql-dialect")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("clickhouse"))
-    {
-        crate::query::lexer::SqlDialect::ClickHouse
-    } else {
-        crate::query::lexer::SqlDialect::Standard
+    Some((sql, replicated_request_sql_dialect(req)))
+}
+
+/// `true` when a replayed `POST /api/v1/query` body is SQL that every replica would evaluate
+/// with its own clock or random generator (TRA-290), after the leader materializes the calls
+/// `rewrite_volatile_sql_calls` covers. Reads the body the way `handle_query` does: a JSON
+/// `query`/`sql` field, otherwise the raw text. SQL that does not parse here is left to the
+/// replica handler, which rejects it the same way on every replica.
+fn replicated_query_body_evaluates_volatile_function(req: &HttpRequest) -> bool {
+    let Some((sql, dialect)) = replicated_query_body_sql(req) else {
+        return false;
     };
-    crate::query::parser::parse_query_with_dialect(&rewrite_volatile_sql_calls(&sql), dialect)
-        .is_ok_and(|stmt| {
-            crate::query::executor::replicated_write_evaluates_volatile_function(&stmt)
-        })
+    crate::query::parser::parse_query_with_dialect(
+        &rewrite_volatile_sql_calls_with_dialect(&sql, dialect),
+        dialect,
+    )
+    .is_ok_and(|stmt| crate::query::executor::replicated_write_evaluates_volatile_function(&stmt))
+}
+
+/// Columns a replicated SQL `INSERT ... VALUES` into a custom table leaves out although their
+/// DEFAULT is a stored expression (`generateUUIDv4()`, `now()`, `now64(...)`,
+/// `toUnixTimestamp64*(...)`), in schema order (TRA-290). Every replica that runs the statement
+/// fills such a column itself, with its own clock and random generator, so one committed entry
+/// would store a different value on each replica. A column counts as supplied when the column
+/// list names it exactly (apply matches names exactly), or, with no column list, when every
+/// VALUES row reaches its position. Columns whose DEFAULT is a constant are never listed; another
+/// statement, or a table that is not a custom table, gives an empty list.
+fn insert_omitted_dynamic_default_columns(
+    db: &TrajectDb,
+    stmt: &crate::query::ast::Statement,
+) -> Vec<String> {
+    let crate::query::ast::Statement::InsertInto {
+        table,
+        columns,
+        values,
+        ..
+    } = stmt
+    else {
+        return Vec::new();
+    };
+    if values.is_empty() {
+        return Vec::new();
+    }
+    let Some(actual) = db.custom_tables().sql_table_name(table) else {
+        return Vec::new();
+    };
+    let Ok(schema) = db.custom_tables().describe_table(&actual) else {
+        return Vec::new();
+    };
+    let mut omitted = Vec::new();
+    for (pos, col) in schema.columns.iter().enumerate() {
+        if col
+            .default_expr
+            .as_deref()
+            .is_none_or(|e| e.trim().is_empty())
+        {
+            continue;
+        }
+        let supplied = if columns.is_empty() {
+            values.iter().all(|row| row.len() > pos)
+        } else {
+            columns.contains(&col.name)
+        };
+        if !supplied {
+            omitted.push(col.name.clone());
+        }
+    }
+    omitted
+}
+
+/// [`insert_omitted_dynamic_default_columns`] for a replayed `POST /api/v1/query` body, parsed
+/// with the request's dialect; a body that does not parse as one statement is checked statement
+/// by statement. SQL that does not parse here is left to the replica handler.
+fn replicated_query_body_omitted_dynamic_defaults(
+    db: &TrajectDb,
+    req: &HttpRequest,
+) -> Vec<String> {
+    let Some((sql, dialect)) = replicated_query_body_sql(req) else {
+        return Vec::new();
+    };
+    let stmts: Vec<crate::query::ast::Statement> =
+        match crate::query::parser::parse_query_with_dialect(&sql, dialect) {
+            Ok(stmt) => vec![stmt],
+            Err(_) => crate::storage::migrations::split_sql_statements(&sql)
+                .iter()
+                .filter_map(|piece| {
+                    crate::query::parser::parse_query_with_dialect(piece, dialect).ok()
+                })
+                .collect(),
+        };
+    let mut omitted: Vec<String> = Vec::new();
+    for stmt in &stmts {
+        for col in insert_omitted_dynamic_default_columns(db, stmt) {
+            if !omitted.contains(&col) {
+                omitted.push(col);
+            }
+        }
+    }
+    omitted
 }
 
 fn decode_query_param_val(s: &str) -> String {
@@ -10300,30 +10550,82 @@ fn count_sql_promotes_for_dataset(sql_text: &str, target_name: &str) -> usize {
     count
 }
 
-fn find_matching_close_paren(s: &str, open_pos: usize) -> Option<usize> {
+/// End (exclusive) of the quoted literal or quoted identifier that starts at byte `i` of `s`,
+/// and whether it is closed, scanned the way `tokenize_query_with_dialect` scans it (TRA-290):
+/// - `E'...'` at a token start, in either dialect: backslash escapes and `''`;
+/// - `'...'`: `''` always, plus backslash escapes under [`SqlDialect::ClickHouse`]
+///   (`scan_clickhouse_quoted_literal`), so `'it\'s now()'` stays one literal there;
+/// - `"..."` and `` `...` ``: doubled quotes.
+///
+/// `None` when `i` does not start one of these.
+///
+/// [`SqlDialect::ClickHouse`]: crate::query::lexer::SqlDialect::ClickHouse
+fn sql_quoted_span_end(
+    s: &str,
+    i: usize,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Option<(usize, bool)> {
+    let bytes = s.as_bytes();
+    let b = *bytes.get(i)?;
+    let at_token_start = i == 0 || {
+        let p = bytes[i - 1];
+        !(p.is_ascii_alphanumeric() || p == b'_' || p == b'$')
+    };
+    if matches!(b, b'E' | b'e') && bytes.get(i + 1) == Some(&b'\'') && at_token_start {
+        let mut j = i + 2;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                j += 1;
+                j += s[j..].chars().next().map_or(1, char::len_utf8);
+            } else if bytes[j] == b'\'' {
+                if bytes.get(j + 1) == Some(&b'\'') {
+                    j += 2;
+                } else {
+                    return Some((j + 1, true));
+                }
+            } else {
+                j += s[j..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        return Some((bytes.len(), false));
+    }
+    if !matches!(b, b'\'' | b'"' | b'`') {
+        return None;
+    }
+    if b == b'\'' && dialect == crate::query::lexer::SqlDialect::ClickHouse {
+        return Some(crate::query::lexer::scan_clickhouse_quoted_literal(s, i, b));
+    }
+    let mut j = i + 1;
+    while j < bytes.len() {
+        if bytes[j] == b {
+            if bytes.get(j + 1) == Some(&b) {
+                j += 2;
+            } else {
+                return Some((j + 1, true));
+            }
+        } else {
+            j += 1;
+        }
+    }
+    Some((bytes.len(), false))
+}
+
+fn find_matching_close_paren(
+    s: &str,
+    open_pos: usize,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut depth = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
     let mut i = open_pos;
     while i < bytes.len() {
+        if let Some((end, _)) = sql_quoted_span_end(s, i, dialect) {
+            i = end;
+            continue;
+        }
         match bytes[i] {
-            b'\'' if !in_double => {
-                if in_single && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = !in_single;
-            }
-            b'"' if !in_single => {
-                if in_double && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    i += 2;
-                    continue;
-                }
-                in_double = !in_double;
-            }
-            b'(' if !in_single && !in_double => depth += 1,
-            b')' if !in_single && !in_double => {
+            b'(' => depth += 1,
+            b')' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     return Some(i);
@@ -10336,31 +10638,66 @@ fn find_matching_close_paren(s: &str, open_pos: usize) -> Option<usize> {
     None
 }
 
-fn is_single_quoted_literal(s: &str) -> bool {
+fn is_single_quoted_literal(s: &str, dialect: crate::query::lexer::SqlDialect) -> bool {
     let t = s.trim();
-    if t.len() < 2 || !t.starts_with('\'') || !t.ends_with('\'') {
-        return false;
-    }
-    let bytes = t.as_bytes();
-    let mut i = 1usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'\'' {
-            if i + 2 < bytes.len() && bytes[i + 1] == b'\'' {
-                i += 2;
-                continue;
-            }
-            return false;
+    t.starts_with('\'') && sql_quoted_span_end(t, 0, dialect) == Some((t.len(), true))
+}
+
+/// Byte offset just past the first `UPDATE` keyword of `sql` that is outside quoted text and
+/// comments (scanned as in [`sql_quoted_span_end`]), or `None`.
+fn find_update_keyword_end(sql: &str, dialect: crate::query::lexer::SqlDialect) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some((end, _)) = sql_quoted_span_end(sql, i, dialect) {
+            i = end;
+            continue;
         }
-        i += 1;
+        match bytes[i] {
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if sql[start..i].eq_ignore_ascii_case("update")
+                    && (start == 0 || bytes[start - 1] != b'.')
+                {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
     }
-    true
+    None
+}
+
+/// [`rewrite_volatile_sql_calls_with_dialect`] for Standard-dialect SQL (the `ExecuteDdl` path).
+pub(crate) fn rewrite_volatile_sql_calls(sql: &str) -> String {
+    rewrite_volatile_sql_calls_with_dialect(sql, crate::query::lexer::SqlDialect::Standard)
 }
 
 /// Materialize volatile SQL calls (`generateUUIDv4()`, `now()`, `now('TZ')`, `now64(...)`)
 /// inside `INSERT`, `UPDATE`, and `ALTER TABLE ... UPDATE` statements once on the leader or
 /// coordinator before Raft replication so every replica stores identical deterministic values.
 /// Leaves `CREATE TABLE` / `ALTER TABLE ADD|MODIFY COLUMN` schema `DEFAULT` definitions intact.
-pub(crate) fn rewrite_volatile_sql_calls(sql: &str) -> String {
+/// Quoted literals and identifiers are skipped as `dialect` lexes them, so a call spelled inside
+/// a string (`'it\'s now()'` under ClickHouse, `E'...'` in either dialect) is never rewritten.
+pub(crate) fn rewrite_volatile_sql_calls_with_dialect(
+    sql: &str,
+    dialect: crate::query::lexer::SqlDialect,
+) -> String {
     let trimmed = sql.trim_start();
     let lead = trimmed
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -10372,11 +10709,10 @@ pub(crate) fn rewrite_volatile_sql_calls(sql: &str) -> String {
         0usize
     } else if lead.eq_ignore_ascii_case("alter") {
         // Only rewrite the mutation body after `UPDATE` in `ALTER TABLE ... UPDATE ...`.
-        let low = sql.to_ascii_lowercase();
-        let Some(pos) = low.find(" update ") else {
+        let Some(pos) = find_update_keyword_end(sql, dialect) else {
             return sql.to_string();
         };
-        pos + " update ".len()
+        pos
     } else {
         return sql.to_string();
     };
@@ -10387,51 +10723,12 @@ pub(crate) fn rewrite_volatile_sql_calls(sql: &str) -> String {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
+        if let Some((end, _)) = sql_quoted_span_end(s, i, dialect) {
+            out.push_str(&s[i..end]);
+            i = end;
+            continue;
+        }
         match bytes[i] {
-            b'\'' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\'' {
-                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push_str(&s[start..i]);
-            }
-            b'"' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push_str(&s[start..i]);
-            }
-            b'`' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'`' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push_str(&s[start..i]);
-            }
             b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
                 let start = i;
                 i += 2;
@@ -10465,7 +10762,7 @@ pub(crate) fn rewrite_volatile_sql_calls(sql: &str) -> String {
                 if !prev_is_dot
                     && ws < bytes.len()
                     && bytes[ws] == b'('
-                    && let Some(close_pos) = find_matching_close_paren(s, ws)
+                    && let Some(close_pos) = find_matching_close_paren(s, ws, dialect)
                 {
                     let inner = s[ws + 1..close_pos].trim();
                     let low_ident = ident.to_ascii_lowercase();
@@ -10485,7 +10782,9 @@ pub(crate) fn rewrite_volatile_sql_calls(sql: &str) -> String {
                         i = close_pos + 1;
                         continue;
                     }
-                    if low_ident == "now" && (inner.is_empty() || is_single_quoted_literal(inner)) {
+                    if low_ident == "now"
+                        && (inner.is_empty() || is_single_quoted_literal(inner, dialect))
+                    {
                         out.push_str(&(now_unix_nanos() as i64).to_string());
                         i = close_pos + 1;
                         continue;
@@ -10494,7 +10793,7 @@ pub(crate) fn rewrite_volatile_sql_calls(sql: &str) -> String {
                         let mut parts = inner.splitn(2, ',');
                         let p0 = parts.next().map(str::trim).unwrap_or("");
                         let p1 = parts.next().map(str::trim);
-                        let valid_tz = p1.is_none_or(is_single_quoted_literal);
+                        let valid_tz = p1.is_none_or(|tz| is_single_quoted_literal(tz, dialect));
                         let prec_opt = if p0.is_empty() {
                             Some(9u32)
                         } else {
@@ -10522,18 +10821,24 @@ pub(crate) fn rewrite_volatile_sql_calls(sql: &str) -> String {
     out
 }
 
+/// Body of a replayed ClickHouse `INSERT INTO <custom table> FORMAT JSONEachRow` with every
+/// omitted dynamic-DEFAULT column filled once (TRA-290); `Ok(None)` when the request is not such
+/// an insert or nothing was omitted. A failure to fill is returned, so the leader refuses the
+/// write instead of proposing the sparse body that each replica would fill differently.
 fn materialize_ch_jsoneachrow_body(
     db: &TrajectDb,
     query: &str,
     body: &[u8],
-) -> Option<Vec<u8>> {
-    let (header_opt, table_name, mut rows) = parse_ch_jsoneachrow_insert(db, query, body)?;
+) -> Result<Option<Vec<u8>>> {
+    let Some((header_opt, table_name, mut rows)) = parse_ch_jsoneachrow_insert(db, query, body)
+    else {
+        return Ok(None);
+    };
     let changed = db
         .custom_tables()
-        .materialize_row_defaults(&table_name, &mut rows)
-        .ok()?;
+        .materialize_row_defaults(&table_name, &mut rows)?;
     if !changed {
-        return None;
+        return Ok(None);
     }
     let mut out = String::new();
     if let Some(h) = header_opt {
@@ -10544,7 +10849,7 @@ fn materialize_ch_jsoneachrow_body(
         out.push_str(&JsonValue::Object(r).to_canonical_string());
         out.push('\n');
     }
-    Some(out.into_bytes())
+    Ok(Some(out.into_bytes()))
 }
 
 /// Parse a replicated ClickHouse HTTP `INSERT INTO <custom table> FORMAT JSONEachRow` write into
@@ -10700,7 +11005,12 @@ fn pre_check_http_write_container_text(
         return Ok(());
     };
     match crate::query::parser::parse_query(&sql) {
-        Ok(stmt) => crate::query::executor::pre_check_container_text(db, &stmt),
+        Ok(stmt) => {
+            crate::query::executor::pre_check_container_text(db, &stmt)?;
+            // TRA-276: an incremental view body sent over HTTP gets the same leader-side check
+            // as `ExecuteDdl`; apply skips it so committed entries keep applying the same way.
+            crate::query::executor::pre_check_incremental_mv_create(&stmt)
+        }
         Err(_) => Ok(()),
     }
 }
@@ -11069,6 +11379,33 @@ fn decrypt_snapshot_chunk_from_disk(
     }
 }
 
+/// Log a failed background snapshot compaction. A refusal (for example while a custom table is
+/// unavailable, `TRA-40`) or an I/O error leaves the Raft log uncompacted, so it keeps growing.
+/// The background compaction is retried after every apply batch over the threshold, so each
+/// `(shard, node)` logs a given message at most once a minute.
+fn log_bg_snapshot_compaction_error(shard_id: u32, node_id: u64, err: &DbError) {
+    static LAST_LOGGED: Mutex<BTreeMap<(u32, u64), (String, Instant)>> =
+        Mutex::new(BTreeMap::new());
+    let msg = err.to_string();
+    let emit = match LAST_LOGGED.lock() {
+        Ok(mut last) => {
+            let fresh = last.get(&(shard_id, node_id)).is_none_or(|(prev, at)| {
+                *prev != msg || at.elapsed() >= Duration::from_secs(60)
+            });
+            if fresh {
+                last.insert((shard_id, node_id), (msg.clone(), Instant::now()));
+            }
+            fresh
+        }
+        Err(_) => true,
+    };
+    if emit {
+        eprintln!(
+            "[trajectdb][multi-raft][shard={shard_id}][node={node_id}] background snapshot compaction failed; the Raft log is not compacted and keeps growing until it succeeds: {msg}"
+        );
+    }
+}
+
 /// Export all `EvalScore` records in `db` whose `trace_id` belongs to `owned_traces`
 /// so per-shard Multi-Raft snapshots replicate ONLY this shard's scores!
 #[allow(clippy::too_many_arguments)]
@@ -11180,10 +11517,14 @@ fn compact_snapshot_io(
                 .write(true)
                 .open(&path)?;
             f.write_all(&disk_bytes)?;
-            // No per-chunk fsync here (`TRA-64`): custom-table chunks are emitted while the
-            // custom-table map read lock is held, so a sync per chunk lengthened the stall of
-            // table writers for the whole export (the lock itself is still held across encode
-            // and write). This fd now closes unsynced, so a write-back error surfaces only
+            // No per-chunk fsync here (`TRA-64`). Custom-table chunks are emitted while the
+            // export holds pinned snapshots of every table from `Registry::read`, which releases
+            // its locks before returning. Pins never block appends, edits or rewrites. A DDL
+            // that replaces or drops a table waits for that table's pins while it holds the DDL
+            // latch, and a whole-store `Registry::write` (remote refresh, key-ring change, key
+            // purge) waits for every pin while it holds the maintenance write gate, which blocks
+            // table lookups, leases and DDL until the export ends. A sync per chunk lengthened
+            // that wait. This fd now closes unsynced, so a write-back error surfaces only
             // through `promote_snapshot_stream_dir`, which reopens and fsyncs every chunk file
             // and the staging directory before the rename and strictly before `compact_log`; a
             // failure there aborts the snapshot, and a crash before it leaves only this
@@ -11982,6 +12323,99 @@ mod tests {
         Ok(())
     }
 
+    /// TRA-207: the same node-local blocker through the follower apply loop. A committed DELETE
+    /// USER that this replica cannot run halts the shard with `applied_index` unchanged, and the
+    /// same committed entry applies once the operator attaches the cold store.
+    #[test]
+    fn follower_erasure_blocker_halts_shard_until_cold_store_is_attached() -> Result<()> {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        let dir = temp_dir("gdpr_detached_cold_follower");
+        let cold: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let old_ns = 1_700_000_000_000_000_000u64;
+        {
+            let mut cfg = DbConfig::new(dir.join("db"));
+            cfg.cold_store = Some(cold.clone());
+            let db = TrajectDb::open(cfg)?;
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                user_id: "u-cold".into(),
+                name: "call".into(),
+                start_ns: old_ns,
+                end_ns: old_ns + 1000,
+                ..Span::default()
+            })?;
+            db.flush()?;
+            db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                policy_id: "tra207_cold_follower".into(),
+                warm_after_secs: Some(60),
+                cold_after_secs: Some(3600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                created_ns: old_ns,
+            })?;
+            let moved = db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
+            assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+        }
+        // Reopen without the cold store: the cold segment is now detached on this node only.
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_string());
+        let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            peers,
+            dir.join("follower_raft"),
+            db.clone(),
+        ))?;
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::DeleteByFilter {
+                    fencing_term: 1,
+                    trace_id: None,
+                    user_id: Some("u-cold".into()),
+                }
+                .to_bytes(),
+            }],
+            leader_commit: 1,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae)?;
+        assert!(resp.success && should_apply);
+        for attempt in 0..2 {
+            let err = follower
+                .apply_committed()
+                .expect_err("a node-local erasure blocker must halt follower apply");
+            assert!(matches!(err, DbError::Storage(_)), "attempt {attempt}: {err:?}");
+            assert_eq!(
+                follower.last_applied_index(),
+                0,
+                "attempt {attempt}: applied_index must not move past the erasure"
+            );
+            assert!(db.is_multi_raft_apply_halted(), "attempt {attempt}: the shard must report halted");
+        }
+        let count = || -> Result<Option<i64>> {
+            Ok(db.query("SELECT COUNT(*) FROM spans")?.rows[0][0].as_i64())
+        };
+        db.attach_cold_object_store(cold.clone())?;
+        assert_eq!(count()?, Some(1), "the halted erasure must not have run");
+        follower.apply_committed()?;
+        assert_eq!(follower.last_applied_index(), 1);
+        assert!(!db.is_multi_raft_apply_halted());
+        assert_eq!(count()?, Some(0), "the user's cold span must be erased after the store is attached");
+        drop(follower);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     #[test]
     fn snapshot_install_preserves_zero_and_historical_span_costs() -> Result<()> {
         for streamed in [false, true] {
@@ -12453,6 +12887,258 @@ mod tests {
         drop(release_tx);
     }
 
+    /// `TRA-179` keep-alive mock Raft peer for the transport pool tests. It counts accepted TCP
+    /// connections (one per dial, so one per mTLS handshake when `tls` is set) and answers every
+    /// request with an AppendEntries success that leaves the connection open: a `Content-Length`
+    /// body, no `Connection: close` and nothing after the body. With `close_first_after =
+    /// Some(n)` it closes the first connection after `n` responses. Each handler sends its
+    /// connection number on `closed` once its side of that connection is closed.
+    struct Tra179KeepAlivePeer {
+        addr: String,
+        accepted: Arc<AtomicUsize>,
+        closed: std::sync::mpsc::Receiver<usize>,
+        stop: Arc<AtomicBool>,
+        acceptor: thread::JoinHandle<()>,
+    }
+
+    impl Tra179KeepAlivePeer {
+        fn spawn(tls: Option<TlsServerConfig>, close_first_after: Option<usize>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (closed_tx, closed) = std::sync::mpsc::channel::<usize>();
+            let (accepted_bg, stop_bg) = (Arc::clone(&accepted), Arc::clone(&stop));
+            let acceptor = thread::spawn(move || {
+                let mut handlers = Vec::new();
+                for incoming in listener.incoming() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(tcp) = incoming else { break };
+                    let conn_no = accepted_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                    let close_after = if conn_no == 1 { close_first_after } else { None };
+                    let tls = tls.clone();
+                    let closed_tx = closed_tx.clone();
+                    handlers.push(thread::spawn(move || {
+                        let deadline = Instant::now() + Duration::from_secs(20);
+                        let stream = match tls {
+                            Some(srv) => match srv.accept_with_deadline(tcp, deadline) {
+                                Ok(s) => s,
+                                Err(_) => return,
+                            },
+                            None => MaybeTlsStream::Plain(tcp),
+                        };
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                        tra179_serve_keepalive(stream, close_after);
+                        let _ = closed_tx.send(conn_no);
+                    }));
+                }
+                for h in handlers {
+                    let _ = h.join();
+                }
+            });
+            Self {
+                addr,
+                accepted,
+                closed,
+                stop,
+                acceptor,
+            }
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::Acquire)
+        }
+
+        /// Stop accepting and join every handler. Drop the client transport first, so the
+        /// handlers see their pooled connections close.
+        fn finish(self) {
+            self.stop.store(true, Ordering::Release);
+            // Wake the blocking accept so it sees `stop`.
+            let _ = TcpStream::connect(&self.addr);
+            let _ = self.acceptor.join();
+        }
+    }
+
+    /// Serve keep-alive HTTP/1.1 requests on one connection until the client closes it, a read
+    /// fails, or `close_after` responses have been sent. Returning drops (closes) the stream.
+    fn tra179_serve_keepalive(stream: MaybeTlsStream, close_after: Option<usize>) {
+        use std::io::BufRead;
+        const REPLY: &str = r#"{"term":1,"success":true,"match_index":0}"#;
+        let mut reader = BufReader::new(stream);
+        let mut served = 0usize;
+        loop {
+            let mut request_line = String::new();
+            if !matches!(reader.read_line(&mut request_line), Ok(n) if n > 0) {
+                return;
+            }
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                if !matches!(reader.read_line(&mut header), Ok(n) if n > 0) {
+                    return;
+                }
+                let header = header.trim_end();
+                if header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            if reader.read_exact(&mut body).is_err() {
+                return;
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{REPLY}",
+                REPLY.len()
+            );
+            let out = reader.get_mut();
+            if out
+                .write_all(response.as_bytes())
+                .and_then(|()| out.flush())
+                .is_err()
+            {
+                return;
+            }
+            served += 1;
+            if close_after == Some(served) {
+                return;
+            }
+        }
+    }
+
+    fn tra179_heartbeat() -> AppendEntriesReq {
+        AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: Vec::new(),
+            leader_commit: 0,
+        }
+    }
+
+    fn tra179_pooled_streams(transport: &MultiRaftTransport, addr: &str) -> usize {
+        transport
+            .idle_pool
+            .lock()
+            .unwrap()
+            .get(addr)
+            .map_or(0, Vec::len)
+    }
+
+    /// `TRA-179`: heartbeats to a peer reuse one pooled mTLS connection instead of dialing (and
+    /// handshaking) per RPC. Two peers, interleaved: each sees exactly one connection.
+    #[test]
+    fn tra179_raft_keepalive_pool_reuses_one_mtls_connection_per_peer() {
+        const HEARTBEATS_PER_PEER: usize = 16;
+        let (srv, cli) = tra179_mtls_pair();
+        let peers = [
+            Tra179KeepAlivePeer::spawn(Some(srv.clone()), None),
+            Tra179KeepAlivePeer::spawn(Some(srv), None),
+        ];
+        let transport = MultiRaftTransport::new(Some(cli), "localhost")
+            .with_timeouts(Duration::from_millis(500), Duration::from_secs(8));
+
+        for round in 0..HEARTBEATS_PER_PEER {
+            for peer in &peers {
+                let resp = transport
+                    .send_append_entries(&peer.addr, 0, &tra179_heartbeat())
+                    .unwrap_or_else(|e| panic!("heartbeat {round} to {} failed: {e}", peer.addr));
+                assert!(resp.success, "heartbeat {round} to {} not acknowledged", peer.addr);
+            }
+        }
+        assert_eq!(
+            transport.append_entries_rpcs_sent(),
+            (2 * HEARTBEATS_PER_PEER) as u64
+        );
+        for peer in &peers {
+            assert_eq!(
+                peer.accepted(),
+                1,
+                "{HEARTBEATS_PER_PEER} sequential heartbeats to {} must share one mTLS connection",
+                peer.addr
+            );
+            assert_eq!(
+                tra179_pooled_streams(&transport, &peer.addr),
+                1,
+                "the connection to {} must be back in the idle pool",
+                peer.addr
+            );
+        }
+
+        drop(transport);
+        for peer in peers {
+            peer.finish();
+        }
+    }
+
+    /// `TRA-179`: when the peer closes a pooled connection (here without a `Connection: close`
+    /// header), the next RPC finds it dead, redials once and succeeds; the new connection is
+    /// then pooled and reused. Runs over plain TCP and over mTLS.
+    #[test]
+    fn tra179_raft_keepalive_pool_redials_after_peer_closes_pooled_stream() {
+        let (srv, cli) = tra179_mtls_pair();
+        for use_tls in [false, true] {
+            let peer = Tra179KeepAlivePeer::spawn(use_tls.then(|| srv.clone()), Some(1));
+            let base = if use_tls {
+                MultiRaftTransport::new(Some(cli.clone()), "localhost")
+            } else {
+                MultiRaftTransport::plain()
+            };
+            let transport = base.with_timeouts(Duration::from_millis(500), Duration::from_secs(8));
+
+            let first = transport
+                .send_append_entries(&peer.addr, 0, &tra179_heartbeat())
+                .unwrap_or_else(|e| panic!("tls={use_tls}: first heartbeat failed: {e}"));
+            assert!(first.success);
+            assert_eq!(peer.accepted(), 1);
+            // The stream is pooled, so the next RPC takes the pooled-stream path first.
+            assert_eq!(
+                tra179_pooled_streams(&transport, &peer.addr),
+                1,
+                "tls={use_tls}: the first connection must go back to the idle pool"
+            );
+
+            // Wait until the peer has closed that pooled connection.
+            assert_eq!(
+                peer.closed.recv_timeout(Duration::from_secs(20)),
+                Ok(1),
+                "tls={use_tls}: the peer must close the first connection after one response"
+            );
+
+            let second = transport
+                .send_append_entries(&peer.addr, 0, &tra179_heartbeat())
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "tls={use_tls}: the heartbeat after the peer closed the pooled stream must succeed on a fresh dial: {e}"
+                    )
+                });
+            assert!(second.success);
+            assert_eq!(
+                peer.accepted(),
+                2,
+                "tls={use_tls}: the dead pooled stream must be replaced by exactly one new dial"
+            );
+            assert_eq!(tra179_pooled_streams(&transport, &peer.addr), 1);
+
+            // The fresh connection is pooled and reused in turn.
+            let third = transport
+                .send_append_entries(&peer.addr, 0, &tra179_heartbeat())
+                .unwrap_or_else(|e| panic!("tls={use_tls}: third heartbeat failed: {e}"));
+            assert!(third.success);
+            assert_eq!(peer.accepted(), 2, "tls={use_tls}: the new connection must be reused");
+
+            drop(transport);
+            peer.finish();
+        }
+    }
+
     #[test]
     fn test_pre_vote_and_leader_lease_prevent_disruptive_lagging_follower_election() {
         let dir = temp_dir("prevote_lease");
@@ -12626,6 +13312,335 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// TRA-65: every Raft RPC encoder refuses a term the matching decoder refuses, and
+    /// `MAX_RAFT_TERM` itself round-trips unchanged through each encoder/decoder pair.
+    #[test]
+    fn test_tra65_encoders_reject_what_decoders_reject_and_round_trip_max_term() {
+        for bad in [MAX_RAFT_TERM + 1, 1u64 << 63, u64::MAX] {
+            let rv = RequestVoteReq {
+                term: bad,
+                candidate_id: 1,
+                last_log_index: 0,
+                last_log_term: 0,
+            };
+            assert!(encode_request_vote_req_json(&rv).is_err(), "RequestVoteReq term={bad}");
+            assert!(encode_pre_vote_req_json(&rv).is_err(), "PreVoteReq term={bad}");
+            assert!(
+                encode_request_vote_resp_json(&RequestVoteResp {
+                    term: bad,
+                    vote_granted: false,
+                })
+                .is_err(),
+                "RequestVoteResp term={bad}"
+            );
+            let ae = AppendEntriesReq {
+                term: bad,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: Vec::new(),
+                leader_commit: 0,
+            };
+            assert!(try_encode_append_entries_req_json(&ae).is_err(), "AppendEntriesReq term={bad}");
+            assert!(
+                encode_append_entries_resp_json(&AppendEntriesResp {
+                    term: bad,
+                    success: true,
+                    match_index: 0,
+                })
+                .is_err(),
+                "AppendEntriesResp term={bad}"
+            );
+            let is = InstallSnapshotReq {
+                term: bad,
+                leader_id: 1,
+                last_included_index: 0,
+                last_included_term: 0,
+                data: Vec::new(),
+            };
+            assert!(
+                encode_install_snapshot_chunk_req_json(&is, 0, 0, true, &[]).is_err(),
+                "InstallSnapshotReq term={bad}"
+            );
+            assert!(
+                encode_install_snapshot_resp_json(&InstallSnapshotResp {
+                    term: bad,
+                    success: true,
+                })
+                .is_err(),
+                "InstallSnapshotResp term={bad}"
+            );
+        }
+
+        let rv = RequestVoteReq {
+            term: MAX_RAFT_TERM,
+            candidate_id: 1,
+            last_log_index: 0,
+            last_log_term: MAX_RAFT_TERM,
+        };
+        let rv_back =
+            decode_request_vote_req_json(&encode_request_vote_req_json(&rv).unwrap()).unwrap();
+        assert_eq!(rv_back.term, MAX_RAFT_TERM);
+        assert_eq!(rv_back.last_log_term, MAX_RAFT_TERM);
+        let pv_back =
+            decode_request_vote_req_json(&encode_pre_vote_req_json(&rv).unwrap()).unwrap();
+        assert_eq!(pv_back.term, MAX_RAFT_TERM);
+        let rv_resp = decode_request_vote_resp_json(
+            &encode_request_vote_resp_json(&RequestVoteResp {
+                term: MAX_RAFT_TERM,
+                vote_granted: true,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rv_resp.term, MAX_RAFT_TERM);
+        assert!(rv_resp.vote_granted);
+        let ae = AppendEntriesReq {
+            term: MAX_RAFT_TERM,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: Vec::new(),
+            leader_commit: 0,
+        };
+        let ae_back =
+            decode_append_entries_req_json(&try_encode_append_entries_req_json(&ae).unwrap())
+                .unwrap();
+        assert_eq!(ae_back.term, MAX_RAFT_TERM);
+        let ae_resp = decode_append_entries_resp_json(
+            &encode_append_entries_resp_json(&AppendEntriesResp {
+                term: MAX_RAFT_TERM,
+                success: true,
+                match_index: 7,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ae_resp.term, MAX_RAFT_TERM);
+        assert_eq!(ae_resp.match_index, 7);
+        let is = InstallSnapshotReq {
+            term: MAX_RAFT_TERM,
+            leader_id: 1,
+            last_included_index: 0,
+            last_included_term: 0,
+            data: Vec::new(),
+        };
+        let (is_back, _, _, _) = decode_install_snapshot_chunk_req_json(
+            &encode_install_snapshot_chunk_req_json(&is, 0, 0, true, &[]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(is_back.term, MAX_RAFT_TERM);
+        let is_resp = decode_install_snapshot_resp_json(
+            &encode_install_snapshot_resp_json(&InstallSnapshotResp {
+                term: MAX_RAFT_TERM,
+                success: true,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(is_resp.term, MAX_RAFT_TERM);
+    }
+
+    /// TRA-65: terms that reach a node outside the `RaftNode::handle_*` handlers (chunked and
+    /// streamed `InstallSnapshot`, pre-vote / vote / append / snapshot responses, and a proposed
+    /// `EpochFence`) get the same single-RPC `MAX_RAFT_TERM_JUMP` window, and a term past it is
+    /// refused without moving the node's term, the fencing guard or the log.
+    #[test]
+    fn test_tra65_peer_terms_outside_raft_node_handlers_respect_jump_window() {
+        use crate::cluster::raft::MAX_RAFT_TERM_JUMP;
+        let dir = temp_dir("tra65_peer_term_window");
+        let open_group = |name: &str, peers: HashMap<u64, String>| {
+            let db = Arc::new(
+                TrajectDb::open(DbConfig::new(dir.join(format!("db_{name}")))).unwrap(),
+            );
+            ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                peers,
+                dir.join(format!("raft_{name}")),
+                db,
+            ))
+            .unwrap()
+        };
+        let two_peers = || {
+            let mut p = HashMap::new();
+            p.insert(2u64, "127.0.0.1:1".to_string());
+            p.insert(3u64, "127.0.0.1:1".to_string());
+            p
+        };
+
+        // 1. Chunked (offset 0, done:false) and streamed InstallSnapshot chunks.
+        let g = open_group("chunk", two_peers());
+        let start = g.runtime.lock().unwrap().node.current_term;
+        let fence_start = g.fencing_guard.highest_term(0);
+        let stream_chunk = format!(
+            r#"{{"format":"{SNAPSHOT_STREAM_CHUNK_TAG}","shard_id":0,"chunk_seq":0,"total_chunks":1}}"#
+        )
+        .into_bytes();
+        for bad in [start + MAX_RAFT_TERM_JUMP + 1, MAX_RAFT_TERM] {
+            for data in [Vec::new(), stream_chunk.clone()] {
+                let req = InstallSnapshotReq {
+                    term: bad,
+                    leader_id: 2,
+                    last_included_index: 1,
+                    last_included_term: 1,
+                    data,
+                };
+                let res = g.handle_install_snapshot_chunk(&req, 0, 1, false);
+                assert!(
+                    matches!(res, Err(DbError::InvalidArgument(_))),
+                    "InstallSnapshot chunk at term={bad} must be refused: {res:?}"
+                );
+                assert_eq!(g.runtime.lock().unwrap().node.current_term, start);
+                assert_eq!(g.fencing_guard.highest_term(0), fence_start);
+            }
+        }
+        let edge = start + MAX_RAFT_TERM_JUMP;
+        let edge_resp = g
+            .handle_install_snapshot_chunk(
+                &InstallSnapshotReq {
+                    term: edge,
+                    leader_id: 2,
+                    last_included_index: 1,
+                    last_included_term: 1,
+                    data: Vec::new(),
+                },
+                0,
+                1,
+                false,
+            )
+            .expect("a chunk at the window edge is accepted");
+        assert!(edge_resp.success);
+        assert_eq!(g.runtime.lock().unwrap().node.current_term, edge);
+        drop(g);
+
+        // 2. Pre-vote, vote, append and snapshot responses.
+        let g = open_group("resp", two_peers());
+        let round = {
+            let mut rt = g.runtime.lock().unwrap();
+            rt.start_pre_vote(g.election_timeout_ms, 0);
+            rt.pre_vote_round
+        };
+        let start = g.runtime.lock().unwrap().node.current_term;
+        let fence_start = g.fencing_guard.highest_term(0);
+        assert!(!g.on_pre_vote_response(
+            2,
+            round,
+            &RequestVoteResp {
+                term: start + MAX_RAFT_TERM_JUMP + 1,
+                vote_granted: true,
+            },
+        ));
+        {
+            let rt = g.runtime.lock().unwrap();
+            assert_eq!(
+                rt.node.current_term, start,
+                "a pre-vote response past the window must not move the term"
+            );
+            assert!(rt.pre_vote_active, "the pre-vote round must stay open");
+            assert_eq!(
+                rt.pre_votes_granted.len(),
+                1,
+                "an ignored pre-vote response must not count as a grant"
+            );
+        }
+        assert_eq!(g.fencing_guard.highest_term(0), fence_start);
+        // The round is still open: one in-window grant reaches quorum (2 of 3) and starts the
+        // real election.
+        assert!(g.on_pre_vote_response(
+            2,
+            round,
+            &RequestVoteResp {
+                term: start,
+                vote_granted: true,
+            },
+        ));
+        let cand_term = g.runtime.lock().unwrap().node.current_term;
+        assert_eq!(cand_term, start + 1);
+        let fence_cand = g.fencing_guard.highest_term(0);
+        let too_far = cand_term + MAX_RAFT_TERM_JUMP + 1;
+        assert!(!g.on_vote_response(
+            3,
+            &RequestVoteResp {
+                term: too_far,
+                vote_granted: true,
+            },
+        ));
+        let _ = g.on_append_response(
+            2,
+            cand_term,
+            Instant::now(),
+            &AppendEntriesResp {
+                term: too_far,
+                success: false,
+                match_index: 0,
+            },
+        );
+        let _ = g.on_install_snapshot_response(
+            2,
+            cand_term,
+            0,
+            Instant::now(),
+            &InstallSnapshotResp {
+                term: too_far,
+                success: false,
+            },
+        );
+        assert_eq!(g.runtime.lock().unwrap().node.current_term, cand_term);
+        assert_eq!(
+            g.fencing_guard.highest_term(0),
+            fence_cand,
+            "a response term past the window must not reach the fencing guard"
+        );
+        // Positive control: a response at the window edge is adopted and recorded.
+        let edge = cand_term + MAX_RAFT_TERM_JUMP;
+        assert!(!g.on_vote_response(
+            3,
+            &RequestVoteResp {
+                term: edge,
+                vote_granted: false,
+            },
+        ));
+        assert_eq!(g.runtime.lock().unwrap().node.current_term, edge);
+        assert_eq!(g.fencing_guard.highest_term(0), edge);
+        drop(g);
+
+        // 3. A proposed `EpochFence` is bounded on the leader before it enters the log.
+        let g = open_group("fence", HashMap::new());
+        let _ = g.trigger_election().unwrap();
+        let (raft_term, last_idx_before) = {
+            let rt = g.runtime.lock().unwrap();
+            assert_eq!(rt.node.role, RaftRole::Leader);
+            (rt.node.current_term, rt.node.last_log_index())
+        };
+        let base = raft_term.max(g.fencing_guard.highest_term(0));
+        for bad in [base + MAX_RAFT_TERM_JUMP + 1, MAX_RAFT_TERM] {
+            let res = g.propose_cmd_local(MultiRaftCmd::EpochFence { new_term: bad }, None);
+            assert!(
+                matches!(res, Err(DbError::InvalidArgument(_))),
+                "EpochFence new_term={bad} must be refused before propose: {res:?}"
+            );
+        }
+        assert_eq!(
+            g.runtime.lock().unwrap().node.last_log_index(),
+            last_idx_before,
+            "a refused EpochFence must not reach the log"
+        );
+        let accepted = g.propose_cmd_local(
+            MultiRaftCmd::EpochFence {
+                new_term: base + MAX_RAFT_TERM_JUMP,
+            },
+            None,
+        );
+        assert!(
+            matches!(accepted, Ok(Ok(_))),
+            "an EpochFence at the window edge is proposed: {accepted:?}"
+        );
+        drop(g);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_tra325_unknown_committed_op_halts_apply_without_advancing_index() {
         let dir = temp_dir("tra325_unknown_op_halt");
@@ -12738,7 +13753,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mixed_version_gate_allows_apply_local_http_write_and_blocks_unsupported_ops() {
+    fn test_mixed_version_gate_blocks_apply_local_http_write_and_unsupported_ops() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
@@ -13334,6 +14349,162 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The command the leader appended at `idx`, decoded from its Raft log.
+    fn proposed_cmd_at(group: &ShardRaftGroup, idx: u64) -> MultiRaftCmd {
+        let rt = group.runtime.lock().unwrap();
+        let entry = rt
+            .node
+            .log
+            .iter()
+            .find(|e| e.index == idx)
+            .expect("proposed entry in the leader log");
+        MultiRaftCmd::from_bytes(&entry.command).expect("decode proposed entry")
+    }
+
+    /// TRA-290: a replicated SQL `INSERT ... VALUES` that leaves a dynamic-DEFAULT column to each
+    /// replica (the coordinator's raw-SQL fallback for values it cannot fold) is refused on the
+    /// leader before the log, on the replayed-HTTP path and on `ExecuteDdl` alike. The same insert
+    /// with those columns supplied is appended. A replayed ClickHouse JSONEachRow body has its
+    /// omitted dynamic-DEFAULT columns filled once on the leader before it is appended.
+    #[test]
+    fn tra290_leader_fills_or_refuses_omitted_dynamic_defaults() {
+        let token = "tra290-defaults-token";
+        let (dir, db, leader) = elected_leader_with_admin_key("tra290_omitted_defaults", token);
+        db.query(
+            "CREATE TABLE audit_dd (event_id UUID DEFAULT generateUUIDv4(), created_at DateTime64(6, 'UTC') DEFAULT now64(6, 'UTC'), label String) ENGINE = MergeTree() ORDER BY event_id",
+        )
+        .unwrap();
+
+        // Replayed SQL that omits event_id / created_at: refused, naming both columns.
+        for body in [
+            r#"{"query":"INSERT INTO audit_dd (label) VALUES (concat('a', 'b'))"}"#,
+            r#"{"query":"INSERT INTO audit_dd (created_at, label) VALUES (now() - 1, 'x')"}"#,
+        ] {
+            let err = leader
+                .propose_cmd_local(admin_http_post(token, "/api/v1/query", body), None)
+                .unwrap_err();
+            assert!(
+                matches!(err, DbError::InvalidArgument(ref m) if m.contains("event_id")),
+                "`{body}` must be refused before the log: {err:?}"
+            );
+        }
+        let err = leader
+            .propose_cmd_local(
+                admin_http_post(
+                    token,
+                    "/api/v1/query",
+                    r#"{"query":"INSERT INTO audit_dd (label) VALUES (concat('a', 'b'))"}"#,
+                ),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::InvalidArgument(ref m)
+                if m.contains("event_id") && m.contains("created_at")),
+            "both omitted columns must be named: {err:?}"
+        );
+        let err = leader
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "INSERT INTO audit_dd (label) VALUES ('x')".into(),
+                    None,
+                ),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::InvalidArgument(ref m) if m.contains("event_id")),
+            "an ExecuteDdl INSERT omitting dynamic DEFAULTs must be refused: {err:?}"
+        );
+
+        // Every dynamic-DEFAULT column supplied: appended, with the volatile calls materialized.
+        let (idx, _, _) = leader
+            .propose_cmd_local(
+                admin_http_post(
+                    token,
+                    "/api/v1/query",
+                    r#"{"query":"INSERT INTO audit_dd (event_id, created_at, label) VALUES (generateUUIDv4(), now64(6, 'UTC'), concat('a', 'b'))"}"#,
+                ),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let MultiRaftCmd::ApplyLocalHttpWrite { body_b64, .. } = proposed_cmd_at(&leader, idx)
+        else {
+            panic!("expected ApplyLocalHttpWrite");
+        };
+        let body = String::from_utf8(crate::codec::base64::base64_decode(&body_b64).unwrap())
+            .unwrap();
+        assert!(
+            !body.contains("generateUUIDv4") && !body.contains("now64"),
+            "volatile calls must be materialized before the log: {body}"
+        );
+
+        // Replayed ClickHouse JSONEachRow insert: omitted DEFAULT columns are filled on the leader.
+        let mut headers = BTreeMap::new();
+        headers.insert("authorization".to_string(), format!("Bearer {token}"));
+        let (idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: "query=INSERT%20INTO%20audit_dd%20FORMAT%20JSONEachRow".into(),
+                    body_b64: crate::codec::base64::base64_encode(br#"{"label":"ch"}"#),
+                    headers,
+                    auth_token: Some(token.to_string()),
+                    principal: None,
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let MultiRaftCmd::ApplyLocalHttpWrite { body_b64, .. } = proposed_cmd_at(&leader, idx)
+        else {
+            panic!("expected ApplyLocalHttpWrite");
+        };
+        let body = String::from_utf8(crate::codec::base64::base64_decode(&body_b64).unwrap())
+            .unwrap();
+        assert!(
+            body.contains("\"event_id\"") && body.contains("\"created_at\""),
+            "omitted DEFAULT columns must be filled before the log: {body}"
+        );
+        drop(leader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-290: the volatile-call rewriter skips quoted text exactly as the replica's lexer reads
+    /// it, so a call spelled inside a string literal is never replaced by a value.
+    #[test]
+    fn tra290_rewriter_skips_dialect_quoted_literals() {
+        use crate::query::lexer::SqlDialect;
+        // ClickHouse: `\'` does not end the literal, so `now()` is inside it.
+        let ch = r"INSERT INTO t (s, ts) VALUES ('it\'s now()', now())";
+        let rw = rewrite_volatile_sql_calls_with_dialect(ch, SqlDialect::ClickHouse);
+        assert!(rw.contains(r"'it\'s now()'"), "literal must stay untouched: {rw}");
+        assert!(!rw.contains(", now())"), "the real call must be materialized: {rw}");
+        assert!(
+            crate::query::parser::parse_query_with_dialect(&rw, SqlDialect::ClickHouse).is_ok(),
+            "rewritten SQL must still parse: {rw}"
+        );
+        // `E'...'` strings take backslash escapes in either dialect.
+        let e_str = r"INSERT INTO t (s) VALUES (E'a\'now()')";
+        assert_eq!(
+            rewrite_volatile_sql_calls_with_dialect(e_str, SqlDialect::Standard),
+            e_str
+        );
+        // Standard: backslash is ordinary, so the literal ends at the second quote.
+        let std_sql = r"INSERT INTO t (s, ts) VALUES ('C:\', now())";
+        let rw = rewrite_volatile_sql_calls(std_sql);
+        assert!(rw.starts_with(r"INSERT INTO t (s, ts) VALUES ('C:\', "), "{rw}");
+        assert!(!rw.contains("now()"), "the real call must be materialized: {rw}");
+        // `ALTER ... UPDATE`: an `update` inside a string is not the mutation keyword.
+        let alt = "ALTER TABLE t UPDATE s = 'x update y', ts = now() WHERE k = 1";
+        let rw = rewrite_volatile_sql_calls(alt);
+        assert!(rw.contains("'x update y'") && !rw.contains("now()"), "{rw}");
+    }
+
     #[test]
     fn test_replay_step_ordinal_deterministic_across_truncate_create_insert_rerun() {
         let dir = temp_dir("replay_step_ordinal_deterministic");
@@ -13407,6 +14578,67 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// TRA-405: a SELECT must take its statement slot during Raft apply even when the same text
+    /// is in the query cache. A cache hit on the first apply would give the INSERT after it a
+    /// lower step than the cold re-run after a crash gives it, so the re-run would insert again.
+    #[test]
+    fn test_tra405_cached_select_keeps_statement_slot_across_crash_rerun() {
+        let dir = temp_dir("tra405_cached_select_rerun");
+        let stmts = [
+            "SELECT count() FROM sel_src",
+            "INSERT INTO sel_dst (id) VALUES (1)",
+        ];
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+            db.query("CREATE TABLE sel_src (id Int64) ENGINE=MergeTree ORDER BY id")
+                .unwrap();
+            db.query("CREATE TABLE sel_dst (id Int64) ENGINE=MergeTree ORDER BY id")
+                .unwrap();
+            // Warm the query cache with the entry's first statement, through the same call
+            // path (and so the same cache key) the apply uses, and check it is served from it.
+            db.query_as_role_replicated_apply(stmts[0], None).unwrap();
+            let hits = db.stats().unwrap().query_cache_hits;
+            db.query_as_role_replicated_apply(stmts[0], None).unwrap();
+            assert_eq!(
+                db.stats().unwrap().query_cache_hits,
+                hits + 1,
+                "precondition: outside Raft apply the SELECT is served from the query cache"
+            );
+            {
+                let _scope = ScopedRaftApplyEntry::enter(0, 61);
+                for stmt in &stmts {
+                    db.query_as_role_replicated_apply(stmt, None).unwrap();
+                }
+            }
+            assert_eq!(
+                db.stats().unwrap().query_cache_hits,
+                hits + 1,
+                "the SELECT inside the apply entry must not be served from the query cache"
+            );
+            assert_eq!(
+                db.custom_tables().count_rows_fast("sel_dst", false).unwrap(),
+                Some(1)
+            );
+        }
+        // The node crashes before entry 61 counts as applied. After the restart the cache is
+        // cold and the whole entry runs again.
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        {
+            let _scope = ScopedRaftApplyEntry::enter(0, 61);
+            for stmt in &stmts {
+                db.query_as_role_replicated_apply(stmt, None).unwrap();
+            }
+        }
+        assert_eq!(
+            db.custom_tables().count_rows_fast("sel_dst", false).unwrap(),
+            Some(1),
+            "the re-run must skip the INSERT applied before the crash"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_tra308_committed_entry_keeps_legacy_container_coercion_while_ingress_rejects() {
         let dir = temp_dir("tra308_container_apply");
@@ -13445,6 +14677,25 @@ mod tests {
             db.custom_tables().count_rows_fast("t308", false).unwrap(),
             Some(1),
             "the committed entry must apply exactly as before TRA-308"
+        );
+
+        // A committed UPDATE entry also applies with the legacy coercion. The UPDATE check is
+        // gated on the Raft apply entry, as the insert path is, so only statements that are not
+        // log entries (direct statements and migrations) are refused.
+        {
+            let _scope = ScopedRaftApplyEntry::enter(0, 10);
+            db.query_as_role_replicated_apply(
+                "ALTER TABLE t308 UPDATE vals = 'def' WHERE id = 2",
+                None,
+            )
+            .unwrap();
+        }
+        let rows = db.query("SELECT vals FROM t308 WHERE id = 2").unwrap().rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0][0],
+            JsonValue::String("def".into()),
+            "the committed UPDATE entry must apply exactly as before TRA-308: {rows:?}"
         );
 
         // That legacy row can still be updated in another column (unchanged values are not
@@ -13527,6 +14778,90 @@ mod tests {
             db.custom_tables()
                 .reject_undecodable_container_rows("T308", std::slice::from_ref(&rows_bad)),
             "case-insensitive table name",
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-238: an `UPDATE` replicated through Multi-Raft is applied with the permissive coercion
+    /// on every replica, so the leader refuses a literal wrong-length vector before proposing it.
+    #[test]
+    fn test_tra238_leader_refuses_wrong_length_vector_update_before_propose() {
+        let dir = temp_dir("tra238_vector_update_propose");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        db.query(
+            "CREATE TABLE t238 (id Int64, embedding Vector(4), note String) \
+             ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO t238 VALUES (1, [0.1, -0.2, 0.3, 0.4], 'a')")
+            .unwrap();
+        let stmt = |sql: &str| crate::query::parser::parse_query(sql).unwrap();
+        let expect_refused = |res: Result<()>, what: &str, why: &str| match res {
+            Ok(()) => panic!("{what} must be rejected before it is proposed"),
+            Err(e) => assert!(e.to_string().contains(why), "{what}: unexpected error: {e}"),
+        };
+        let expect_dimension_error =
+            |res: Result<()>, what: &str| expect_refused(res, what, "dimension mismatch");
+        for sql in [
+            "UPDATE t238 SET embedding = [1, 2, 3] WHERE id = 1",
+            "ALTER TABLE t238 UPDATE embedding = [1, -2, 3] WHERE id = 1",
+            "UPDATE t238 SET embedding = '[1, 2, 3]' WHERE id = 1",
+            // Judged from the statement alone, whether or not a row matches.
+            "UPDATE t238 SET embedding = [1, 2, 3, 4, 5] WHERE id = 99",
+        ] {
+            expect_dimension_error(
+                crate::query::executor::pre_check_container_text(&db, &stmt(sql)),
+                sql,
+            );
+        }
+        let sql = "UPDATE t238 SET embedding = [1, 2, 3, 'bad'] WHERE id = 1";
+        expect_refused(
+            crate::query::executor::pre_check_container_text(&db, &stmt(sql)),
+            sql,
+            "finite and numeric",
+        );
+        expect_dimension_error(
+            pre_check_http_write_container_text(
+                &db,
+                "POST",
+                "/api/v1/query",
+                "",
+                br#"{"query":"UPDATE t238 SET embedding = [1, 2, 3] WHERE id = 1"}"#,
+            ),
+            "proposed HTTP SQL update",
+        );
+        for sql in [
+            "UPDATE t238 SET embedding = [1, -2, 3.5, 4] WHERE id = 1",
+            "ALTER TABLE t238 UPDATE embedding = [0.5, 0.5, 0.5, 0.5] WHERE id = 1",
+            "UPDATE t238 SET note = 'b' WHERE id = 1",
+            // Not a literal, so it is left to the apply path.
+            "UPDATE t238 SET embedding = embedding WHERE id = 1",
+        ] {
+            crate::query::executor::pre_check_container_text(&db, &stmt(sql))
+                .unwrap_or_else(|e| panic!("{sql} must pass the proposal check: {e}"));
+        }
+
+        // A committed entry (for example one proposed by an older build) still applies with the
+        // permissive coercion, so the apply outcome does not depend on the build.
+        {
+            let _scope = ScopedRaftApplyEntry::enter(0, 11);
+            db.query_as_role_replicated_apply(
+                "UPDATE t238 SET embedding = [1, 2, 3] WHERE id = 1",
+                None,
+            )
+            .unwrap();
+        }
+        let rows = db
+            .query("SELECT embedding FROM t238 WHERE id = 1")
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0][0].as_array().map(<[JsonValue]>::len),
+            Some(3),
+            "the committed entry must apply exactly as before: {rows:?}"
         );
 
         drop(db);
@@ -14522,6 +15857,195 @@ mod tests {
         assert_eq!(dup_status, Some(409), "strict duplicate must return HTTP 409 at apply time");
         let v2_after = db.get_dataset("golden", Some(2)).unwrap().unwrap();
         assert_eq!(v2_after.items[0].item_id, "d2", "v2 must remain immutable");
+
+        drop(group);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-312: the leader's pending-entry scan counts only `PROMOTE ... TO DATASET` statements
+    /// for the dataset being written, and ignores a `;` or `PROMOTE` text inside a string literal.
+    #[test]
+    fn tra312_count_sql_promotes_for_dataset_counts_only_target_promotes() {
+        for (sql, expected) in [
+            ("PROMOTE TO DATASET 'golden'", 1),
+            ("PROMOTE DATASET golden FROM TRACES WHERE model = 'm1'", 1),
+            ("PROMOTE TO DATASET 'golden'; PROMOTE TO DATASET golden;", 2),
+            ("PROMOTE TO DATASET 'other'; PROMOTE TO DATASET 'golden_v2'", 0),
+            ("SELECT 'PROMOTE TO DATASET golden; x'", 0),
+            (
+                "CREATE TABLE t (id Int64) ENGINE = MergeTree ORDER BY id; PROMOTE TO DATASET 'golden'",
+                1,
+            ),
+            ("SELECT 1", 0),
+            ("", 0),
+        ] {
+            assert_eq!(
+                count_sql_promotes_for_dataset(sql, "golden"),
+                expected,
+                "`{sql}`"
+            );
+        }
+    }
+
+    /// TRA-312: on a 3-node shard leader, SQL `PROMOTE TO DATASET` entries that are still
+    /// unapplied (a replicated `ExecuteDdl`, a migration record, `POST /api/v1/query` and
+    /// `POST /?query=`) each reserve the next dataset version before a no-version
+    /// `POST /api/v1/datasets` is allocated. The POST lands at vN+2 behind a pending promote
+    /// instead of reusing vN+1, and an explicit version a pending promote will write is refused
+    /// with `Conflict` before it enters the log.
+    #[test]
+    fn tra312_pending_sql_promotes_reserve_versions_before_dataset_post() {
+        use crate::codec::base64::{base64_decode, base64_encode};
+        let admin_token = "tra312-sql-promote-admin";
+        let (dir, db, group) = elected_leader_with_admin_key("tra312_sql_promote", admin_token);
+        let commit_through = |idx: u64, term: u64| {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.node
+                .handle_append_response(
+                    2,
+                    &AppendEntriesResp {
+                        term,
+                        success: true,
+                        match_index: idx,
+                    },
+                )
+                .unwrap();
+            assert!(rt.node.commit_index >= idx);
+        };
+        let applied_status = |idx: u64| {
+            let rt = group.runtime.lock().unwrap();
+            rt.applied_http_responses.get(&idx).map(|(st, _)| *st)
+        };
+        // Append an entry to the leader log as another proposer would, without applying it.
+        let append_pending = |cmd: MultiRaftCmd| {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.node.propose(cmd.to_bytes()).unwrap()
+        };
+        let pending_http = |path: &str, query: &str, body: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            body_b64: base64_encode(body.as_bytes()),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: None,
+        };
+        let logged_dataset_body = |idx: u64| -> JsonValue {
+            let cmd = {
+                let rt = group.runtime.lock().unwrap();
+                let entry = rt
+                    .node
+                    .log
+                    .iter()
+                    .find(|e| e.index == idx)
+                    .expect("dataset POST entry in the leader log");
+                MultiRaftCmd::from_bytes(&entry.command).unwrap()
+            };
+            let MultiRaftCmd::ApplyLocalHttpWrite { body_b64, .. } = cmd else {
+                panic!("dataset POST must be logged as ApplyLocalHttpWrite");
+            };
+            let raw = base64_decode(&body_b64).unwrap();
+            json::parse(std::str::from_utf8(&raw).unwrap()).unwrap()
+        };
+        let post_golden = |body: &str| {
+            group.propose_cmd_local(
+                admin_http_post(admin_token, "/api/v1/datasets", body),
+                None,
+            )
+        };
+
+        // golden v1 = [a], written through the log.
+        let (seed_idx, term, _) = post_golden(r#"{"name":"golden","items":[{"item_id":"a"}]}"#)
+            .unwrap()
+            .unwrap();
+        commit_through(seed_idx, term);
+        group.apply_committed().unwrap();
+        assert_eq!(applied_status(seed_idx), Some(201));
+
+        // 1. A replicated SQL promote of golden is pending when the no-version POST arrives.
+        //    The promote will write v2 at apply, so the POST must be logged as v3 (parent 2).
+        let promote_idx = append_pending(MultiRaftCmd::execute_ddl(
+            term,
+            "PROMOTE TO DATASET 'golden'".into(),
+            None,
+        ));
+        let (post_idx, post_term, _) =
+            post_golden(r#"{"name":"golden","items":[{"item_id":"d"}]}"#)
+                .unwrap()
+                .unwrap();
+        assert_eq!(post_idx, promote_idx + 1);
+        assert_eq!(
+            group.last_applied_index(),
+            seed_idx,
+            "the promote must still be unapplied when the leader allocates the POST version"
+        );
+        let logged = logged_dataset_body(post_idx);
+        assert_eq!(logged.get("version").and_then(JsonValue::as_u64), Some(3));
+        assert_eq!(logged.get("parent_version").and_then(JsonValue::as_u64), Some(2));
+        assert_eq!(
+            logged.get("_tdb_raft_strict_version").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        commit_through(post_idx, post_term);
+        group.apply_committed().unwrap();
+        assert_eq!(
+            applied_status(post_idx),
+            Some(201),
+            "the POST must land at v3, not conflict with the promoted v2"
+        );
+        let v1 = db.get_dataset("golden", Some(1)).unwrap().expect("golden v1");
+        let v1_ids: Vec<&str> = v1.items.iter().map(|i| i.item_id.as_str()).collect();
+        assert_eq!(v1_ids, ["a"], "v1 must be unchanged");
+        let v2 = db
+            .get_dataset("golden", Some(2))
+            .unwrap()
+            .expect("the SQL promote must write golden v2");
+        assert_eq!(v2.parent_version, Some(1));
+        assert!(
+            v2.items.iter().all(|i| i.item_id != "d"),
+            "the promoted v2 must not be replaced by the POST"
+        );
+        let v3 = db
+            .get_dataset("golden", Some(3))
+            .unwrap()
+            .expect("the POST must land at golden v3");
+        assert_eq!(v3.parent_version, Some(2));
+        let v3_ids: Vec<&str> = v3.items.iter().map(|i| i.item_id.as_str()).collect();
+        assert_eq!(v3_ids, ["d"]);
+
+        // 2. Golden is at v3. Four pending entries each promote golden once: two migration
+        //    records (`statements` and `sql`), a `POST /api/v1/query` and a `POST /?query=`.
+        //    Promotes of other datasets do not count. They reserve v4..=v7.
+        append_pending(pending_http(
+            "/api/v1/admin/migrations/record",
+            "",
+            r#"{"statements":["PROMOTE TO DATASET 'golden'","PROMOTE TO DATASET 'other'"]}"#,
+        ));
+        append_pending(pending_http(
+            "/api/v1/admin/migrations/record",
+            "",
+            r#"{"sql":"PROMOTE TO DATASET golden FROM TRACES WHERE model = 'none'"}"#,
+        ));
+        append_pending(pending_http(
+            "/api/v1/query",
+            "",
+            r#"{"query":"PROMOTE TO DATASET 'golden'"}"#,
+        ));
+        append_pending(pending_http("/", "query=PROMOTE+TO+DATASET+golden", ""));
+        let err = post_golden(r#"{"name":"golden","version":5,"items":[{"item_id":"z"}]}"#)
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::Conflict(_)),
+            "an explicit version a pending promote will write must be refused, got {err:?}"
+        );
+        let (late_idx, _, _) = post_golden(r#"{"name":"golden","items":[{"item_id":"e"}]}"#)
+            .unwrap()
+            .unwrap();
+        let logged = logged_dataset_body(late_idx);
+        assert_eq!(logged.get("version").and_then(JsonValue::as_u64), Some(8));
+        assert_eq!(logged.get("parent_version").and_then(JsonValue::as_u64), Some(7));
 
         drop(group);
         drop(db);

@@ -22,7 +22,7 @@ These identifiers describe the logical payload. Encryption or a container format
 | `.ttape` | TTAP | [Cold archive](https://github.com/future-agi/trajectdb/blob/main/src/storage/tiering.rs) | Preserve the tape and erasure ledger |
 | `.pgcd` | PGCD01 | [PostgreSQL checkpoint](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs) | No |
 | `.tdb` | TDB1 | [Embedded archive](https://github.com/future-agi/trajectdb/blob/main/src/storage/bundle.rs) | No |
-| `.trbl` | TRBL01 | [Rebalance journal](https://github.com/future-agi/trajectdb/blob/main/src/cluster/rebalancer.rs) | No |
+| `.trbl` | TRBL01 | Journal format of the library `ShardSplitController` in the [rebalancer module](https://github.com/future-agi/trajectdb/blob/main/src/cluster/rebalancer.rs). The server never writes it; the coordinator keeps manual rebalance state in `active_migration.json` (see [scale-out](../operations/scale-out.md#rebalance)) | No |
 | NVMe cache | TNC2 | [Local object cache](https://github.com/future-agi/trajectdb/blob/main/src/storage/nvme_cache_ring.rs) | Only discard a dedicated cache after shutdown and remote verification |
 
 ## Markers {#markers}

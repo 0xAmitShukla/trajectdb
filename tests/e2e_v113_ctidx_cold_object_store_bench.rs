@@ -661,7 +661,10 @@ fn norm_group_part(v: &JsonValue) -> String {
 enum OracleCheck {
     /// Full answer compared: the count/join value, or the group_by key -> count map (and order).
     Exact,
-    /// Row count plus every row-level value the oracle stores (top-5 rows and/or last timestamp).
+    /// Row count plus the compared top-5 values: timestamp and service of the first 5 rows
+    /// (top_k), or whichever of the first 5 timestamps, first 5 services and the last timestamp
+    /// the oracle stores (recent). The oracle's top-5 `row_id` and BM25 values are not compared:
+    /// the queries do not select them.
     Top5,
     /// The oracle stores only a row count (unordered `LIMIT` queries, Q76-Q83); rows not verified.
     RowCountOnly,
@@ -833,7 +836,9 @@ fn verify_row_against_oracle(
                             ));
                         }
                     }
-                    // Rows 6..N, row ids and BM25 scores are not in the oracle: never "exact".
+                    // Rows after the fifth are not in the oracle, and the oracle's top-5 row_id and
+                    // BM25 values are not compared because the query returns only (Timestamp,
+                    // ServiceName, Body): never "exact".
                     OracleCheck::Top5
                 }
                 _ => OracleCheck::RowCountOnly,
@@ -1233,7 +1238,8 @@ fn bench_1m_92_queries_cold_object_store_io() {
     assert_eq!(n_exact + n_top5 + n_rowcount_only, records.len());
     println!(
         "Oracle checks (92 queries, all passed): EXACT_MATCH={n_exact} (full answer), \
-         TOP5_MATCH={n_top5} (row count + top-5 rows only), ROWCOUNT_ONLY={n_rowcount_only} (row count only)"
+         TOP5_MATCH={n_top5} (row count + the stored top-5 timestamps/services and last timestamp), \
+         ROWCOUNT_ONLY={n_rowcount_only} (row count only)"
     );
 
     // Hard architectural sanity checks on the real 1M dataset!

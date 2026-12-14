@@ -220,5 +220,5 @@ rows = {r["model"]: r for r in res["rows"]}
 assert len(rows) == 2, f"unexpected grouped rows: {res}"
 assert rows["gpt-5"]["cnt"] == 150 and abs(rows["gpt-5"]["avg_cost"] - 0.03) < 1e-6
 assert rows["claude-4-sonnet"]["cnt"] == 150 and abs(rows["claude-4-sonnet"]["avg_cost"] - 0.01) < 1e-6
-print(f"SOAK & CHAOS VALIDATION PASSED: {tot}/{expected} spans survived SIGKILL; exact distributed AVG verified!")
+print(f"SIGKILL RECOVERY SMOKE TEST PASSED: {tot}/{expected} spans survived one SIGKILL; exact distributed AVG verified!")
 PY

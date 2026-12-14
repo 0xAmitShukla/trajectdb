@@ -9,9 +9,34 @@ use trajectdb::model::span::Span;
 use trajectdb::server::http::HttpRequest;
 use trajectdb::server::routes::handle_request;
 use trajectdb::storage::eval_lsm::{
-    reset_score_rows_decoded_or_cloned, score_rows_decoded_or_cloned_total,
+    reset_score_entries_buffered_on_this_thread, reset_score_rows_decoded_or_cloned,
+    score_entries_buffered_on_this_thread, score_rows_decoded_or_cloned_total,
 };
 use trajectdb::{DbConfig, TrajectDb};
+
+/// `score_rows_decoded_or_cloned_total()` is process-global; the tests in this file reset and read
+/// it, so they must not interleave when run as threads of one test binary. The per-thread
+/// `score_entries_buffered_on_this_thread()` needs no lock.
+static SCORE_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn make_score(score_id: String, tid: TraceId, name: &str, exp: &str, val: f64, at: u64) -> EvalScore {
+    EvalScore {
+        score_id,
+        trace_id: tid,
+        span_id: None,
+        name: name.into(),
+        value_num: Some(val),
+        value_bool: None,
+        value_cat: None,
+        source: ScoreSource::LlmJudge,
+        evaluator_version: "v1".into(),
+        rationale: String::new(),
+        experiment_id: exp.into(),
+        dataset_item_id: String::new(),
+        created_ns: at,
+        version_ns: at,
+    }
+}
 
 struct TempDir(PathBuf);
 
@@ -48,6 +73,9 @@ fn make_span(tid: TraceId, sid: u64, exp: &str) -> Span {
 
 #[test]
 fn tra311_list_annotations_and_diff_do_not_scan_all_scores() -> Result<()> {
+    let _serial = SCORE_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = TempDir::new("ann_diff_bounded");
     let db = TrajectDb::open(DbConfig::new(&dir.0))?;
 
@@ -179,13 +207,20 @@ fn tra311_list_annotations_and_diff_do_not_scan_all_scores() -> Result<()> {
             version_ns: base_ns + 1_000_100 + i as u64,
         });
     }
+    // Upper bound on the score keys the two experiment-scoped reads may buffer: the 20
+    // experiment-tagged scores of exp_a and exp_b, with slack. It is independent of the 10,000
+    // unrelated scores, which the full-store LWW merge would have buffered.
+    let exp_scores_ab: u64 = 20;
+    let max_buffered = 2 * exp_scores_ab;
     db.ingest_spans(exp_spans)?;
     db.put_scores(exp_scores)?;
     db.flush()?;
 
     reset_score_rows_decoded_or_cloned();
+    reset_score_entries_buffered_on_this_thread();
     let rep = db.diff_experiments("exp_a", "exp_b", "correctness")?;
     let decoded_diff = score_rows_decoded_or_cloned_total();
+    let buffered_diff = score_entries_buffered_on_this_thread();
     assert_eq!(rep.exp_a.trace_count, 10);
     assert_eq!(rep.exp_b.trace_count, 10);
     assert_eq!(rep.paired_items, 10);
@@ -194,6 +229,51 @@ fn tra311_list_annotations_and_diff_do_not_scan_all_scores() -> Result<()> {
     assert!(
         decoded_diff <= 25,
         "diff_experiments decoded/cloned {decoded_diff} score rows, expected <= 25"
+    );
+    assert!(
+        buffered_diff <= max_buffered,
+        "diff_experiments buffered {buffered_diff} score keys, expected <= {max_buffered}"
+    );
+
+    // Check 3 with an unflushed memtable: 1,000 more unrelated scores stay in the memtable, so
+    // the store has overlapping score sources and the reads take the candidate-key path. The
+    // buffered keys must still be bounded by the a/b experiment scores, not by the store.
+    let unflushed: Vec<EvalScore> = (1..=1_000u128)
+        .map(|t| {
+            make_score(
+                format!("auto_mem_{t}"),
+                TraceId((5_000 + t).to_be_bytes()),
+                "correctness",
+                "",
+                0.7,
+                base_ns + 2_000_000 + t as u64,
+            )
+        })
+        .collect();
+    db.put_scores(unflushed)?;
+
+    reset_score_rows_decoded_or_cloned();
+    reset_score_entries_buffered_on_this_thread();
+    let rep_mem = db.diff_experiments("exp_a", "exp_b", "correctness")?;
+    let decoded_mem = score_rows_decoded_or_cloned_total();
+    let buffered_mem = score_entries_buffered_on_this_thread();
+    assert_eq!(rep_mem.exp_a.trace_count, 10);
+    assert_eq!(rep_mem.exp_b.trace_count, 10);
+    assert_eq!(rep_mem.paired_items, 10);
+    assert!((rep_mem.exp_a.mean_score - 0.9).abs() < 1e-9);
+    assert!((rep_mem.exp_b.mean_score - 0.5).abs() < 1e-9);
+    assert!(
+        decoded_mem <= 25,
+        "diff_experiments with an unflushed memtable decoded/cloned {decoded_mem} score rows, expected <= 25"
+    );
+    assert!(
+        buffered_mem > 0,
+        "scores in the memtable must make diff_experiments take the overlapping-source disk path"
+    );
+    assert!(
+        buffered_mem <= max_buffered,
+        "diff_experiments with an unflushed memtable buffered {buffered_mem} score keys over 11,000 \
+         unrelated scores, expected <= {max_buffered}"
     );
 
     // Positive control: RLS isolation on list_annotations.
@@ -211,6 +291,9 @@ fn tra311_list_annotations_and_diff_do_not_scan_all_scores() -> Result<()> {
 
 #[test]
 fn tra311_pareto_skips_unrelated_spans_under_1mib_budget_and_enforces_budget_on_huge_exp() -> Result<()> {
+    let _serial = SCORE_COUNTER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = TempDir::new("pareto_1mib");
     let mut cfg = DbConfig::new(&dir.0);
     cfg.max_query_memory_bytes = 1024 * 1024; // 1 MiB (~2,048 spans max)
@@ -281,6 +364,39 @@ fn tra311_pareto_skips_unrelated_spans_under_1mib_budget_and_enforces_budget_on_
         .and_then(JsonValue::as_array)
         .expect("experiments array");
     assert_eq!(arr.len(), 1);
+
+    // Pareto with an unflushed memtable: 1,000 unrelated scores with no experiment stay in the
+    // memtable, so the experiment-tagged score read takes the overlapping-source candidate-key
+    // path. It must buffer only the 10 experiment-tagged score keys, never the unrelated scores.
+    let unflushed: Vec<EvalScore> = (1..=1_000u64)
+        .map(|i| {
+            make_score(
+                format!("pa_auto_mem_{i}"),
+                TraceId(u128::from(i).to_be_bytes()),
+                "correctness",
+                "",
+                0.4,
+                base_ns + 1_000 + i,
+            )
+        })
+        .collect();
+    db.put_scores(unflushed)?;
+    reset_score_entries_buffered_on_this_thread();
+    let (summaries_mem, frontier_mem) = db.pareto_experiments("correctness")?;
+    let buffered_pareto = score_entries_buffered_on_this_thread();
+    assert_eq!(summaries_mem.len(), 1);
+    assert_eq!(summaries_mem[0].experiment_id, "a");
+    assert!((summaries_mem[0].mean_score - 0.95).abs() < 1e-9);
+    assert_eq!(frontier_mem, vec!["a".to_string()]);
+    assert!(
+        buffered_pareto > 0,
+        "scores in the memtable must make pareto_experiments take the overlapping-source disk path"
+    );
+    assert!(
+        buffered_pareto <= 10,
+        "pareto_experiments buffered {buffered_pareto} score keys over 1,000 unflushed unrelated \
+         scores, expected <= 10 (the experiment-tagged scores only)"
+    );
 
     // Check 5 positive control: an experiment whose OWN 3,000 spans exceed 1 MiB still errors.
     let huge_exp: Vec<Span> = (1..=3_000u64)

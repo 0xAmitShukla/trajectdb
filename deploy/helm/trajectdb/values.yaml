@@ -281,7 +281,9 @@ monitoring:
       # cycle for this many seconds since its worker started or last succeeded.
       compactorStallSecs: 900
 
-# Scheduled backup + BLAKE3 verification CronJob (`templates/backup-verify-cronjob.yaml`).
+# Verify-only backup drill CronJob (`templates/backup-verify-cronjob.yaml`). Each run takes an online
+# backup of each shard, checks it with `trajectdb verify-backup` (BLAKE3), then DELETES it. It keeps
+# no backup and is not a backup schedule; see docs/operations/backup-restore-pitr.md for retained backups.
 # Opt-in: requires `sharedBackupClaimName` (a ReadWriteMany PVC mounted at `/scratch` on BOTH
 # shard pods and the backup-verify CronJob so backups work with `readOnlyRootFilesystem: true`).
 # Requires auth.enabled. Enabling this sets each shard's --copy-allowed-dir to /scratch/<pod-name>.

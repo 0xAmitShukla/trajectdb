@@ -70,7 +70,7 @@ For tables owned by PostgreSQL, check `trajectdb pg-mirror --help` on the instal
 | Spill disabled | `--tx-spill-threshold-mb 0` imposes `--max-tx-buffer-ops 250000` and `--max-tx-buffer-mb 64` MiB | Same operation and approximate byte caps |
 | Logical heartbeat and hard abort | `--heartbeat-interval-secs` and `--max-slot-lag-hard-abort-mb` off | `heartbeat_interval` and `max_slot_lag_hard_abort_bytes` unset |
 
-A keyless table with `REPLICA IDENTITY FULL` is rejected. A rename, a reused column name or a reintroduced table can require a fresh bootstrap. A missing prepared transaction buffer stops replication. Preserve the checkpoint and follow the [recovery steps](guides/postgresql-cdc.md).
+A keyless table with `REPLICA IDENTITY FULL` is rejected. A `RENAME COLUMN` on a non-key column is applied to the destination in place. Renaming a key column, a possible rename that cannot be verified against PostgreSQL `pg_attribute`, or a rename while an open transaction has spilled rows for that table to disk (or has spilled so many rows that their tables are no longer tracked) stops replication with an explicit error naming the table. A column name reused after a drop is dropped and added again on the destination, without its earlier values, when the mirror detects the reuse. A reintroduced table can require a fresh bootstrap. A missing prepared transaction buffer stops replication. Preserve the checkpoint and follow the [recovery steps](guides/postgresql-cdc.md).
 
 ## Limits
 

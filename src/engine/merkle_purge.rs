@@ -620,6 +620,9 @@ impl TrajectDb {
         let (plan, mut roots, memtable_spans, eval_snap, segments) = {
             let _publish = self.s3_publish_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+            // TRA-19: VACUUM's writability check ran before this lock; every latch setter runs
+            // under it, so re-check before `prepare_repack` syncs through the store's handles.
+            self.ensure_writable()?;
             if !db.merkle.purge_pending() {
                 return Ok("not_needed");
             }
@@ -660,6 +663,13 @@ impl TrajectDb {
         for attempt in 0..=10 {
             let publish = self.s3_publish_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
+            // TRA-19: the read-only latch can be set while the repack is built off-lock (failed
+            // tape restore, failed TDE transition). Never swap `chunks/` for a latched store.
+            if let Err(e) = self.ensure_writable() {
+                // Preserve the latch error even if cleanup must wait for recovery.
+                let _ = plan.discard();
+                return Err(e);
+            }
             if self.reclaim_blocker(&db).is_some() || !db.merkle.repack_current(&plan)? {
                 plan.discard()?;
                 return Ok("deferred_changed");

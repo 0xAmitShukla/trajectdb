@@ -12306,6 +12306,7 @@ mod tests {
             (DbError::QueryParse("syntax".into()), 3),
             (DbError::PermissionDenied("write denied".into()), 7),
             (DbError::PayloadTooLarge("oversized".into()), 8),
+            (DbError::Conflict("write conflict".into()), 10),
             (DbError::Corruption("bad checksum".into()), 13),
             (DbError::Codec("encoding failed".into()), 13),
             (DbError::QueryExec("role lookup failed".into()), 13),

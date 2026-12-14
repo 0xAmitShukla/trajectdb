@@ -12,7 +12,11 @@
 //!    identical flags, the new shard keeps its Multi-Raft replicas and accepts writes.
 //! 6. `TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR` (set by the Helm chart without Raft): rebalance is
 //!    refused while the journal would land in the temp-dir fallback, and allowed with
-//!    `--state-dir`.
+//!    `--state-dir`, whose journal keeps shard 3 and `COUNT(*)` across a restart.
+//! 7. Standalone `--multi-raft-shards`: when the new shard's Multi-Raft replicas cannot be
+//!    persisted, rebalance aborts before cutover (no new shard, no prune, also after a restart).
+//! 8. External Raft with `prune_source: false`: the sources keep their copies, and both
+//!    coordinators count every span once, before and after a restart.
 //!
 //! Uses only CLI flags present on the pre-fix baseline so it compiles and proves failure there
 //! and passes after the TRA-66 fix.
@@ -733,7 +737,40 @@ fn test_tra66_6_require_state_dir_env_refuses_temp_fallback_rebalance() {
     assert!(topology_has_shard(&coord2_addr, 3));
     assert_eq!(query_span_count(&coord2_addr), 40);
 
+    // 3. Restart with the same flags: the journal in the explicit --state-dir (not the temp-dir
+    //    fallback) restores the cut-over ring, so shard 3 and every span are still there.
     drop(_coord2);
+    std::thread::sleep(Duration::from_millis(150));
+    let _coord3 = ChildGuard(
+        Command::new(bin)
+            .env("TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR", "true")
+            .env_remove("TRAJECTDB_STATE_DIR")
+            .args([
+                "coordinator",
+                "--bind",
+                &coord2_addr,
+                "--shards",
+                &initial_shards_arg,
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("respawn coordinator with --state-dir"),
+    );
+    wait_ready(&coord2_addr, "/health", Duration::from_secs(15));
+    assert!(
+        topology_has_shard(&coord2_addr, 3),
+        "TRA-66 violation: coordinator restarted with the same --state-dir lost shard 3"
+    );
+    assert_eq!(
+        query_span_count(&coord2_addr),
+        40,
+        "TRA-66 violation: coordinator restarted with the same --state-dir lost spans"
+    );
+
+    drop(_coord3);
     drop(shard_guards);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -891,5 +928,324 @@ fn test_tra66_5_standalone_multi_raft_shards_restart_keeps_new_shard_replicas() 
     drop(_coord2);
     drop(_s1);
     drop(_s0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// TRA-66: a standalone `--multi-raft-shards` coordinator persists the new shard's Multi-Raft
+/// replicas before any data moves. When that write fails, the rebalance must abort before the
+/// cutover. Before the fix the file was written only after the ring swap and a failure was only
+/// logged, so this request returned 200 COMMITTED, and a crash or failed write in that window
+/// restarted the coordinator with shard 1 in its ring but no candidate replicas.
+#[test]
+fn test_tra66_7_multi_raft_replicas_persist_failure_aborts_before_cutover() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("mr_persist_fail");
+    let state_dir = dir.join("coord_state");
+    let tok = "tra66-mr-persist-fail-tok";
+
+    let spawn_mr_shard = |name: &str, shard_id: u32, node_id: u64, http: &str, raft: &str| {
+        ChildGuard(
+            Command::new(bin)
+                .args([
+                    "serve",
+                    "--data",
+                    dir.join(name).to_str().unwrap(),
+                    "--node-id",
+                    name,
+                    "--bind",
+                    http,
+                    "--multi-raft-shard-id",
+                    &shard_id.to_string(),
+                    "--multi-raft-node-id",
+                    &node_id.to_string(),
+                    "--multi-raft-bind",
+                    raft,
+                    "--multi-raft-peers",
+                    &format!("{node_id}={raft}"),
+                    "--multi-raft-heartbeat-ms",
+                    "50",
+                    "--multi-raft-election-timeout-ms",
+                    "150",
+                    "--raft-peer-token",
+                    tok,
+                    "--workers",
+                    "4",
+                    "--drain-secs",
+                    "0",
+                    "--scrub-interval-secs",
+                    "0",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn multi-raft shard"),
+        )
+    };
+
+    let s0_http = format!("127.0.0.1:{}", free_port());
+    let s0_raft = format!("127.0.0.1:{}", free_port());
+    let s1_http = format!("127.0.0.1:{}", free_port());
+    let s1_raft = format!("127.0.0.1:{}", free_port());
+    let _s0 = spawn_mr_shard("mr_s0", 0, 1, &s0_http, &s0_raft);
+    let _s1 = spawn_mr_shard("mr_s1", 1, 2, &s1_http, &s1_raft);
+    wait_ready(&s0_http, "/health", Duration::from_secs(15));
+    wait_ready(&s1_http, "/health", Duration::from_secs(15));
+
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let mr_spec = format!("0=1@http://{s0_http}|{s0_raft}");
+    let spawn_coord = || {
+        let g = ChildGuard(
+            Command::new(bin)
+                .env_remove("TRAJECTDB_STATE_DIR")
+                .args([
+                    "coordinator",
+                    "--bind",
+                    &coord_addr,
+                    "--multi-raft-shards",
+                    &mr_spec,
+                    "--raft-peer-token",
+                    tok,
+                    "--state-dir",
+                    state_dir.to_str().unwrap(),
+                    "--workers",
+                    "8",
+                    "--drain-secs",
+                    "0",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn multi-raft coordinator"),
+        );
+        wait_ready(&coord_addr, "/readyz", Duration::from_secs(15));
+        g
+    };
+
+    let coord = spawn_coord();
+    ingest_spans_range(&coord_addr, 1, 30, "tra66_mr_persist_fail");
+    assert_eq!(query_span_count(&coord_addr), 30);
+
+    // The replicas file is written through `multi_raft_replicas.json.tmp`. A directory at that
+    // path makes the write fail for any user, while the rebalance journal still persists.
+    let blocker = state_dir.join("multi_raft_replicas.json.tmp");
+    fs::create_dir_all(&blocker).expect("create blocker directory");
+
+    let rebal_body = format!(
+        r#"{{"shard_id":1,"endpoints":["http://{s1_http}"],"multi_raft_replicas":["2@http://{s1_http}|{s1_raft}"]}}"#
+    );
+    let (st, body) = http_request(&coord_addr, "POST", "/api/v1/cluster/rebalance", &rebal_body);
+    assert_eq!(
+        st, 500,
+        "TRA-66 violation: a rebalance whose Multi-Raft replicas cannot be persisted must abort before cutover (got {st}: {body})"
+    );
+    assert!(
+        body.contains("multi_raft_replicas"),
+        "abort reason must name multi_raft_replicas, got: {body}"
+    );
+    assert!(
+        !topology_has_shard(&coord_addr, 1),
+        "aborted rebalance must not add shard 1 to the ring"
+    );
+    assert_eq!(query_span_count(&coord_addr), 30, "aborted rebalance must not prune");
+    let (st_status, status) =
+        http_request(&coord_addr, "GET", "/api/v1/cluster/rebalance/status", "");
+    assert_eq!(st_status, 200, "rebalance status failed: {status}");
+    assert!(
+        status.contains("ABORTED"),
+        "expected an ABORTED rebalance, got: {status}"
+    );
+    assert!(
+        !state_dir.join("multi_raft_replicas.json").exists(),
+        "the blocked replicas write must not leave a replicas file"
+    );
+
+    // Restart with the same flags: the aborted rebalance must not come back.
+    drop(coord);
+    std::thread::sleep(Duration::from_millis(150));
+    let _coord2 = spawn_coord();
+    assert!(
+        !topology_has_shard(&coord_addr, 1),
+        "restarted coordinator must not recover shard 1 from an aborted rebalance"
+    );
+    assert_eq!(query_span_count(&coord_addr), 30);
+
+    drop(_coord2);
+    drop(_s1);
+    drop(_s0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Local `count()` of spans on one shard, read directly (no coordinator exclusions).
+fn shard_local_span_count(addr: &str) -> u64 {
+    let (st, body) = http_request(
+        addr,
+        "POST",
+        "/api/v1/query",
+        r#"{"query":"SELECT count() AS c FROM spans"}"#,
+    );
+    assert_eq!(st, 200, "count query on shard {addr} failed: {body}");
+    let v = json::parse(&body).unwrap_or_else(|e| panic!("invalid JSON ({e}): {body}"));
+    let first = v
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .and_then(|a| a.first())
+        .unwrap_or_else(|| panic!("missing rows in {body}"));
+    let cell = match first {
+        json::JsonValue::Array(a) => a.first(),
+        json::JsonValue::Object(m) => m.values().next(),
+        _ => None,
+    };
+    cell.and_then(|c| c.as_u64().or_else(|| c.as_f64().map(|f| f as u64)))
+        .unwrap_or_else(|| panic!("missing count in {body}"))
+}
+
+/// TRA-66 acceptance 1 with `prune_source: false`: under an external Raft StatefulSet
+/// (`--raft-endpoints`) the sources keep their migrated copies, so every coordinator must apply
+/// the retained source exclusions it reads from the Raft catalog. Both coordinators must count
+/// each span exactly once after the rebalance, and again after both restart with identical flags.
+#[test]
+fn test_tra66_8_external_raft_prune_source_false_counts_once_on_siblings_and_after_restart() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("ext_raft_keep_sources");
+
+    let raft_rpc_addr = format!("127.0.0.1:{}", free_port());
+    let raft_http_addr = format!("127.0.0.1:{}", free_port());
+    let _raft = ChildGuard(
+        Command::new(bin)
+            .args([
+                "raft",
+                "--id",
+                "1",
+                "--bind",
+                &raft_rpc_addr,
+                "--health-bind",
+                &raft_http_addr,
+                "--data",
+                dir.join("raft1").to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn raft"),
+    );
+    wait_ready(&raft_http_addr, "/readyz", Duration::from_secs(15));
+
+    let mut shard_guards = Vec::new();
+    let mut shard_addrs = Vec::new();
+    for s in 0..4 {
+        let addr = format!("127.0.0.1:{}", free_port());
+        shard_guards.push(ChildGuard(
+            Command::new(bin)
+                .args([
+                    "serve",
+                    "--bind",
+                    &addr,
+                    "--data",
+                    dir.join(format!("shard_{s}")).to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn shard"),
+        ));
+        wait_ready(&addr, "/health", Duration::from_secs(15));
+        shard_addrs.push(addr);
+    }
+
+    let initial_shards_arg = format!(
+        "http://{},http://{},http://{}",
+        shard_addrs[0], shard_addrs[1], shard_addrs[2]
+    );
+    let raft_ep_url = format!("http://{raft_http_addr}");
+    let coord_a_addr = format!("127.0.0.1:{}", free_port());
+    let coord_b_addr = format!("127.0.0.1:{}", free_port());
+    let spawn_coord = |bind: &str| {
+        let g = ChildGuard(
+            Command::new(bin)
+                .args([
+                    "coordinator",
+                    "--bind",
+                    bind,
+                    "--shards",
+                    &initial_shards_arg,
+                    "--raft-endpoints",
+                    &raft_ep_url,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn coordinator"),
+        );
+        wait_ready(bind, "/health", Duration::from_secs(15));
+        g
+    };
+
+    let coord_a = spawn_coord(&coord_a_addr);
+    let coord_b = spawn_coord(&coord_b_addr);
+    ingest_n_spans(&coord_a_addr, 50, "tra66_keep_sources");
+    assert_eq!(query_span_count(&coord_a_addr), 50);
+    assert_eq!(query_span_count(&coord_b_addr), 50);
+
+    let rebal_body = format!(
+        r#"{{"shard_id":3,"endpoints":["http://{}"],"prune_source":false}}"#,
+        shard_addrs[3]
+    );
+    let (st, body) = http_request(
+        &coord_a_addr,
+        "POST",
+        "/api/v1/cluster/rebalance",
+        &rebal_body,
+    );
+    assert_eq!(
+        st, 200,
+        "rebalance with prune_source:false in --raft-endpoints mode failed with HTTP {st}: {body}"
+    );
+    assert!(
+        body.to_ascii_lowercase().contains("\"committed\""),
+        "expected committed rebalance response, got: {body}"
+    );
+
+    // prune_source:false: the three sources still hold all 50 spans, and shard 3 holds copies.
+    let source_rows: u64 = shard_addrs[..3]
+        .iter()
+        .map(|a| shard_local_span_count(a.as_str()))
+        .sum();
+    assert_eq!(source_rows, 50, "prune_source:false must not prune the sources");
+    assert!(
+        shard_local_span_count(&shard_addrs[3]) > 0,
+        "shard 3 must hold the migrated copies"
+    );
+
+    let assert_counted_once = |stage: &str| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !topology_has_shard(&coord_a_addr, 3) || !topology_has_shard(&coord_b_addr, 3) {
+            assert!(
+                Instant::now() < deadline,
+                "{stage}: coordinators did not converge to include shard 3"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for addr in [&coord_a_addr, &coord_b_addr] {
+            let c = query_span_count(addr);
+            assert_eq!(
+                c, 50,
+                "TRA-66 violation ({stage}): coordinator {addr} counted {c} spans, expected 50 (retained source copies double-counted or lost)"
+            );
+        }
+    };
+    assert_counted_once("after rebalance");
+
+    // Restart BOTH coordinators with identical flags (simulating `kubectl rollout restart`).
+    drop(coord_a);
+    drop(coord_b);
+    std::thread::sleep(Duration::from_millis(150));
+    let _coord_a2 = spawn_coord(&coord_a_addr);
+    let _coord_b2 = spawn_coord(&coord_b_addr);
+    assert_counted_once("after restart");
+
+    drop(_coord_a2);
+    drop(_coord_b2);
+    drop(shard_guards);
+    drop(_raft);
     let _ = fs::remove_dir_all(&dir);
 }

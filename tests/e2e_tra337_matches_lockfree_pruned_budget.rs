@@ -4,7 +4,7 @@
 //! filters, enforce `max_query_memory_bytes` and `max_query_ms`, and preserve exactness
 //! with and without LWW dedup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use trajectdb::multimodal::{MediaAsset, MediaModality};
 use trajectdb::query::executor::{
     exact_matches_spans_decoded, reset_exact_matches_spans_decoded,
     set_exact_linked_text_test_pause_ms, set_exact_matches_test_pause_ms,
+    set_exact_matches_test_pause_skips_check,
 };
 
 /// The decoded-span counter and both pause hooks are process-global; tests in this file must not
@@ -362,4 +363,260 @@ fn test_tra337_linked_text_read_off_lock_on_matches_bm25_and_engine_search() {
         let hits = db.search_fulltext("commonhit", 5).unwrap();
         assert_eq!(hits.len(), 5);
     });
+}
+
+/// Acceptance check 5, second control: a MATCHES query that runs past `max_query_ms` fails with
+/// the deadline error, and the error comes from the exact scan's own `qctx.check()`. The test
+/// pause sleeps past the deadline WITHOUT checking it, so if the scan did not check, it would
+/// decode every segment before a later phase noticed the deadline.
+#[test]
+fn test_tra337_matches_deadline_is_caught_by_the_exact_scan_itself() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tmp = TempDir::new("deadline_scan");
+    {
+        let mut cfg = DbConfig::new(&tmp.0);
+        cfg.auto_sketch_embeddings = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        for p in 1..=4u32 {
+            let proj = format!("p{p}");
+            let batch: Vec<Span> = (0..200u64)
+                .map(|i| make_project_span(&proj, (p as u64) * 1000 + i, "commonhit deadline row"))
+                .collect();
+            db.ingest_spans(batch).unwrap();
+            db.flush().unwrap();
+        }
+    }
+
+    // Reopen: the saved `fulltext.tidx` has documents, so MATCHES takes the exact fallback.
+    let mut cfg = DbConfig::new(&tmp.0);
+    cfg.auto_sketch_embeddings = false;
+    cfg.enable_query_cache = false;
+    cfg.max_query_ms = Some(300);
+    let db = TrajectDb::open(cfg).unwrap();
+
+    set_exact_matches_test_pause_skips_check(true);
+    set_exact_matches_test_pause_ms(900);
+    reset_exact_matches_spans_decoded();
+    let res = db.query("SELECT trace_id FROM spans WHERE MATCHES 'commonhit' LIMIT 20");
+    let decoded = exact_matches_spans_decoded();
+    set_exact_matches_test_pause_ms(0);
+    set_exact_matches_test_pause_skips_check(false);
+
+    let err = res.expect_err("MATCHES past max_query_ms must fail with the deadline error");
+    assert!(
+        err.to_string().contains("max_query_ms"),
+        "expected the max_query_ms deadline error, got: {err}"
+    );
+    // Each segment holds 200 spans, so decoding even one of them would add 200. The counter is
+    // process-global, so allow for a few spans decoded by unrelated tests in the same binary.
+    assert!(
+        decoded < 200,
+        "the exact scan must stop at its first check after the deadline, before decoding a \
+         segment (decoded {decoded})"
+    );
+}
+
+/// One span as the brute-force oracle sees it: everything `MATCHES` searches that the test put
+/// there (input messages, output and linked media text), plus the filter columns.
+struct BruteDoc {
+    span_hex: String,
+    project: String,
+    start_ns: u64,
+    text: String,
+    live: bool,
+}
+
+impl BruteDoc {
+    fn of(sp: &Span, project: &str, text: String) -> Self {
+        Self {
+            span_hex: sp.span_id.to_hex(),
+            project: project.to_string(),
+            start_ns: sp.start_ns,
+            text,
+            live: true,
+        }
+    }
+}
+
+fn brute_force(
+    docs: &[BruteDoc],
+    term: &str,
+    project: Option<&str>,
+    min_start: Option<u64>,
+) -> BTreeSet<String> {
+    docs.iter()
+        .filter(|d| d.live)
+        .filter(|d| project.is_none_or(|p| d.project == p))
+        .filter(|d| min_start.is_none_or(|t| d.start_ns >= t))
+        .filter(|d| {
+            d.text
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|tok| tok.eq_ignore_ascii_case(term))
+        })
+        .map(|d| d.span_hex.clone())
+        .collect()
+}
+
+/// `WHERE MATCHES` row sets, alone and with project and project+time filters, must equal the
+/// brute-force oracle for every term.
+fn assert_matches_equal_brute_force(db: &TrajectDb, docs: &[BruteDoc], terms: &[&str], stage: &str) {
+    let window_start = 1_750_000_000_000_000_000 + 2_030 * 1_000;
+    let filters: [(&str, Option<&str>, Option<u64>); 3] = [
+        ("", None, None),
+        ("project_id = 'p2' AND ", Some("p2"), None),
+        (
+            "project_id = 'p2' AND start_ns >= 1750000000002030000 AND ",
+            Some("p2"),
+            Some(window_start),
+        ),
+    ];
+    for term in terms {
+        for (sql_filter, project, min_start) in &filters {
+            let sql = format!("SELECT span_id FROM spans WHERE {sql_filter}MATCHES '{term}'");
+            let got: BTreeSet<String> = db
+                .query(&sql)
+                .unwrap_or_else(|e| panic!("[{stage}] {sql}: {e}"))
+                .rows
+                .iter()
+                .map(|r| {
+                    r[0].as_str()
+                        .unwrap_or_else(|| panic!("[{stage}] non-string span_id {:?}", r[0]))
+                        .to_string()
+                })
+                .collect();
+            let want = brute_force(docs, term, *project, *min_start);
+            assert_eq!(got, want, "[{stage}] {sql} differs from the brute-force scan");
+        }
+    }
+}
+
+fn lww_span(tid: TraceId, sid: SpanId, version: i64, output: &str, deleted: bool) -> Span {
+    let mut sp = make_project_span("p2", 2_600, output);
+    sp.trace_id = tid;
+    sp.span_id = sid;
+    sp.attributes
+        .insert("_version".into(), JsonValue::Int(version));
+    if deleted {
+        sp.attributes.insert("is_deleted".into(), JsonValue::Int(1));
+    }
+    sp
+}
+
+/// Acceptance checks 4 and 5 (first control): the `WHERE MATCHES` row set equals a brute-force
+/// scan on a complete index (fresh store, the index path: no span is decoded by the exact
+/// fallback), on an incomplete index (terms only after 2 KiB of output, only in a non-last input
+/// message, only in linked media text), after LWW updates and an LWW delete, and after reopen.
+#[test]
+fn test_tra337_matches_rows_equal_brute_force_on_complete_incomplete_and_lww_stores() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tmp = TempDir::new("brute_force");
+    let open = || {
+        let mut cfg = DbConfig::new(&tmp.0);
+        cfg.auto_sketch_embeddings = false;
+        cfg.enable_query_cache = false;
+        TrajectDb::open(cfg).unwrap()
+    };
+    let mut docs: Vec<BruteDoc> = Vec::new();
+    let db = open();
+
+    // Complete index: short single-message spans in 4 projects, never reopened, no LWW.
+    for p in 1..=4u32 {
+        let proj = format!("p{p}");
+        let mut batch = Vec::with_capacity(60);
+        for i in 0..60u64 {
+            let mut out = String::from("plainrow");
+            if i % 3 == 0 {
+                out.push_str(" alphaterm");
+            }
+            if i % 4 == 0 {
+                out.push_str(" betaterm");
+            }
+            let mut sp = make_project_span(&proj, (p as u64) * 1000 + i, &out);
+            let question = format!("question number {i}");
+            sp.input_messages = vec![ChatMessage::new("user", &question)];
+            docs.push(BruteDoc::of(&sp, &proj, format!("{question} {out}")));
+            batch.push(sp);
+        }
+        db.ingest_spans(batch).unwrap();
+    }
+    let base_terms = ["alphaterm", "betaterm", "plainrow"];
+    reset_exact_matches_spans_decoded();
+    assert_matches_equal_brute_force(&db, &docs, &base_terms, "complete index");
+    // The exact fallback would decode all 240 memtable spans on its first query. The counter is
+    // process-global, so allow for a few spans decoded by unrelated tests in the same binary.
+    let index_path_decoded = exact_matches_spans_decoded();
+    assert!(
+        index_path_decoded < 240,
+        "a fresh store of short single-message spans must answer MATCHES from the index \
+         (decoded {index_path_decoded})"
+    );
+
+    // Incomplete index: a term only after 2 KiB of output, a term only in a non-last input
+    // message, and a term only in linked media text.
+    let long_out = format!("{}tailzebra", "pad ".repeat(700));
+    let tail = make_project_span("p2", 2_500, &long_out);
+    docs.push(BruteDoc::of(&tail, "p2", long_out.clone()));
+    let mut multi = make_project_span("p2", 2_501, "final answer");
+    multi.input_messages = vec![
+        ChatMessage::new("user", "firstmsgzebra opening"),
+        ChatMessage::new("assistant", "final reply"),
+    ];
+    docs.push(BruteDoc::of(
+        &multi,
+        "p2",
+        "firstmsgzebra opening final reply final answer".into(),
+    ));
+    let anchor = make_project_span("p2", 2_502, "media anchor");
+    docs.push(BruteDoc::of(&anchor, "p2", "media anchor mediazebra".into()));
+    let (anchor_tid, anchor_sid) = (anchor.trace_id, anchor.span_id);
+    db.ingest_spans(vec![tail, multi, anchor]).unwrap();
+    db.put_media_blob(
+        b"brute",
+        media_asset("m_brute_337", anchor_tid, Some(anchor_sid), "mediazebra"),
+    )
+    .unwrap();
+    db.flush().unwrap();
+    let special_terms = ["alphaterm", "tailzebra", "firstmsgzebra", "mediazebra"];
+    reset_exact_matches_spans_decoded();
+    assert_matches_equal_brute_force(&db, &docs, &special_terms, "incomplete index");
+    assert!(
+        exact_matches_spans_decoded() > 0,
+        "the truncated and multi-message spans must send MATCHES to the exact fallback"
+    );
+
+    // LWW: version 1, then version 2 of the same span; only the newest live version matches.
+    let (lww_tid, lww_sid) = (TraceId::new_random(), SpanId::new_random());
+    let v1 = lww_span(lww_tid, lww_sid, 1, "lwwoldzebra", false);
+    docs.push(BruteDoc::of(&v1, "p2", "lwwoldzebra".into()));
+    db.ingest_spans_lww(vec![v1]).unwrap();
+    db.flush().unwrap();
+    db.ingest_spans_lww(vec![lww_span(lww_tid, lww_sid, 2, "lwwnewzebra", false)])
+        .unwrap();
+    docs.last_mut().unwrap().text = "lwwnewzebra".into();
+    let lww_terms = ["lwwoldzebra", "lwwnewzebra", "alphaterm", "tailzebra"];
+    assert_matches_equal_brute_force(&db, &docs, &lww_terms, "LWW update");
+
+    // An LWW delete hides the span, and the tombstone's own text never matches.
+    db.ingest_spans_lww(vec![lww_span(lww_tid, lww_sid, 3, "lwwdeadzebra", true)])
+        .unwrap();
+    docs.last_mut().unwrap().live = false;
+    let dead_terms = ["lwwnewzebra", "lwwdeadzebra", "mediazebra"];
+    assert_matches_equal_brute_force(&db, &docs, &dead_terms, "LWW delete");
+    db.flush().unwrap();
+    drop(db);
+
+    // Reopen: the saved index has documents, so every query takes the exact fallback.
+    let db = open();
+    let all_terms = [
+        "alphaterm",
+        "betaterm",
+        "plainrow",
+        "tailzebra",
+        "firstmsgzebra",
+        "mediazebra",
+        "lwwoldzebra",
+        "lwwnewzebra",
+        "lwwdeadzebra",
+    ];
+    assert_matches_equal_brute_force(&db, &docs, &all_terms, "after reopen");
 }

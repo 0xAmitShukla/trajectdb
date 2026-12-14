@@ -230,6 +230,10 @@ impl<'a> Snapshot<'a> {
             // Confirmation may read a shredded-attribute directory. Do not do
             // even that I/O for a segment excluded by the trace Bloom filter.
             if matches!(scope, Scope::Traces(_)) {
+                // TRA-80: a legacy trace Bloom is trusted only after its file CRC.
+                for seg in &local {
+                    seg.verify_legacy_crc_before_prune()?;
+                }
                 local.retain(|seg| scope.segment(seg, policies));
             }
             lww = confirm_lww_active(&local, &mem);
@@ -393,6 +397,9 @@ impl<'a> Snapshot<'a> {
             for seg in &self.local {
                 self.qctx.check()?;
                 if !skip(seg.zonemap.segment_id) {
+                    // TRA-80: the trace and tenant Bloom prunes in `segment` trust a legacy
+                    // segment only after its whole-file CRC.
+                    seg.verify_legacy_crc_before_prune()?;
                     segment(seg.as_ref(), seg.zonemap.segment_id)?;
                 }
             }

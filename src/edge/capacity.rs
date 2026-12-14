@@ -289,7 +289,7 @@ mod tests {
         source
             .remember("mem-2", "alice", "Alice works on robotics", None, 1_100, 0.9)
             .unwrap();
-        source.add_memory_edge("mem-1", "paired_with", "mem-2");
+        source.add_memory_edge("mem-1", "paired_with", "mem-2").unwrap();
         source
     }
 

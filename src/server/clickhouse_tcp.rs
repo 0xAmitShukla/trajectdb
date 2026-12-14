@@ -273,6 +273,19 @@ pub trait ClickHouseTcpHandler: Send + Sync + 'static {
         res.clickhouse_column_types(sql_hint)
     }
 
+    /// Session-aware variant of [`Self::column_types_hint`] used by Native TCP connections. A
+    /// backend that reads declared types remotely (the coordinator's `DESCRIBE TABLE` on a
+    /// shard) does so with the caller's credentials and session database, as for the query.
+    fn column_types_hint_in_database(
+        &self,
+        res: &QueryResult,
+        sql_hint: Option<&str>,
+        _principal: &AuthenticatedPrincipal,
+        _database: &str,
+    ) -> Vec<String> {
+        self.column_types_hint(res, sql_hint)
+    }
+
     /// Resolve sample column `(name, ChType)` metadata for streaming `INSERT INTO <table> [(cols)] VALUES`.
     fn describe_insert_target(
         &self,
@@ -2397,7 +2410,7 @@ fn handle_query_packet<RW: Read + Write>(
         crate::server::http::record_query_duration(start.elapsed());
         stream_query_result(
             io,
-            session.rev,
+            session,
             parsed.compression,
             handler,
             Some(&sql),
@@ -2432,7 +2445,7 @@ fn handle_query_packet<RW: Read + Write>(
 
     stream_query_result(
         io,
-        session.rev,
+        session,
         parsed.compression,
         handler,
         Some(&sql),
@@ -2512,13 +2525,14 @@ fn extract_use_database_target(sql: &str) -> Option<String> {
 
 fn stream_query_result<W: Write>(
     writer: &mut W,
-    rev: u64,
+    session: &SessionState,
     compression: bool,
     handler: &dyn ClickHouseTcpHandler,
     sql_hint: Option<&str>,
     res: &QueryResult,
     start: Instant,
 ) -> io::Result<()> {
+    let rev = session.rev;
     // Handle text-only outputs (e.g. EXPLAIN) cleanly as a single String column.
     let (columns, rows_owned, is_text_only): (Vec<String>, Vec<Vec<JsonValue>>, bool) =
         if res.columns.is_empty() && res.text_output.is_some() {
@@ -2534,8 +2548,9 @@ fn stream_query_result<W: Write>(
             (res.columns.clone(), res.rows.clone(), false)
         };
 
+    // Declared types are read with the same principal and session database as the query.
     let hinted_types = if !is_text_only {
-        handler.column_types_hint(res, sql_hint)
+        handler.column_types_hint_in_database(res, sql_hint, &session.principal, &session.database)
     } else {
         Vec::new()
     };

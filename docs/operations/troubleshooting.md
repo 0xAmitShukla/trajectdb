@@ -171,6 +171,8 @@ Endpoints that serialize typed `DbError` responses return structured JSON `{"err
 
 This refusal means replay could skip acknowledged changes because a local write sequence overlaps a flushed watermark. It can follow loss of a shard data directory on older versions. A legacy tail can even start below the watermark and finish above it. Files without a clear checkpoint history may be ambiguous.
 
+In `--object-store-primary` mode, when the WAL still holds records between its last checkpoint marker and the local flushed watermark (for example after a publish whose WAL checkpoint was interrupted), startup accepts them only if every span among them is present, by trace and span ID, in a mounted segment whose LSN range overlaps that interval, or is erased by a later record in the same WAL: a rebalance prune or GDPR purge of its trace, a GDPR purge of its user, or a span `DELETE` that matches it. If no span in that range is left once erased spans are set aside, startup refuses.
+
 1. Stop writes to the affected shard. Preserve the entire local data directory, including active and archived WAL, the segment manifest and the current remote manifest generation, before attempting recovery. Do not wipe the PVC, edit watermarks, or truncate the WAL.
 2. Compare the reported record type, LSN and checkpoint with the segment ranges and the last verified backup. Use an isolated copy for any recovery. Include erasure and rebalance events in the comparison.
 3. Reconcile the uncertain interval against the upstream write receipts or a healthy replica, then restore to a separate directory and verify row identities, deletions and counts before switching traffic. Keep the original WAL for investigation. There is no force-open override.
@@ -251,7 +253,7 @@ This refusal means replay could skip acknowledged changes because a local write 
 4. For `403` on media/blob fetches, verify the caller's tenant scope matches `media_acl.json` ownership recorded on ingest.
 
 **Immediate Mitigation:**
-- Update OIDC `write_roles` / `admin_roles` or JWKS live without restart via `POST /api/v1/security/oidc` (see [Enterprise Security](enterprise-security.md)).
+- Update OIDC `write_roles` / `admin_roles` or JWKS via `POST /api/v1/security/oidc`. A storage node applies it at once and saves it, and the saved settings stay ahead of the `--oidc-*` flags after a restart until you POST `{"reset_to_startup":true}`. Stateless readers pick it up only when restarted. A coordinator forwards it to every shard and keeps its own copy only when it was started with OIDC settings, and on disk only with `--state-dir` or `--raft-dir`; send it to every coordinator replica (see [persistence and precedence](enterprise-security.md#live-oidc-configuration)).
 - For ClickHouse Native TCP connections, remember TrajectDB performs **live per-query re-auth**, so revoking or updating an API key or role takes effect on the very next query without dropping connections.
 
 ---
