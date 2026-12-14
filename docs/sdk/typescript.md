@@ -1,0 +1,1 @@
+--8<-- "sdk/typescript/README.md"

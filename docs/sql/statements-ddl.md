@@ -1,0 +1,490 @@
+# DDL Statements (Databases, Tables, Views & Dictionaries)
+
+The same `CREATE TABLE` keyword can create two different storage types. Review the [table kind](#two-table-kinds) and [unsupported clauses](../reference/unsupported-sql.md) before replaying migrations. Run the examples in order against a disposable local database.
+
+!!! danger "CLEAR COLUMN affects the entire table"
+    The parser discards `IN PARTITION` on `CLEAR COLUMN`. Every existing row can lose its value, including rows outside the named partition. To change only selected custom-table rows, use [UPDATE with a predicate](statements-dml.md).
+
+---
+
+## Databases (`CREATE DATABASE`, `DROP DATABASE`, `USE`, `SHOW DATABASES`)
+
+Custom tables belong to a logical database. Built-in and legacy relational tables, views, and dictionaries use `default`. The `system` database is reserved for virtual introspection tables.
+
+### Example
+
+<!-- test -->
+```sql
+CREATE DATABASE IF NOT EXISTS analytics COMMENT 'Production eval and rollup tables';
+SHOW DATABASES;
+USE analytics;
+
+CREATE TABLE IF NOT EXISTS analytics.daily_rollups (
+    day Date,
+    project_id LowCardinality(String),
+    total_cost Float64
+) ENGINE = SummingMergeTree(total_cost)
+ORDER BY (project_id, day);
+
+USE default;
+```
+
+!!! note "Qualified Table Resolution"
+    Use `db.table` to select a database explicitly (e.g., `default.spans`, `analytics.daily_rollups`). Unqualified names use the request or session database, otherwise `default`. ClickHouse Native TCP retains `USE` on the connection; independent `db.query` calls do not retain it. The `system.*` prefix identifies [System Tables](../reference/system-tables.md).
+
+    **Compatibility change:** `?database=`, `X-ClickHouse-Database`, the Native TCP Hello database and `USE` now affect unqualified reads, writes and DDL. There is no fallback to `default`. In a non-default database, qualify built-ins (`default.spans`, `default.scores`, `default.traces`, `default.query_log`), legacy tables, views, materialized views and dictionaries. This includes `INSERT INTO default.spans FORMAT JSONEachRow` and Native inserts. Use `CREATE VIEW default.v ...` (likewise for materialized views and dictionaries) or switch to `default` first. Stored SQL view bodies resolve unqualified names in `default`, not the reader's database.
+
+    Custom table names must be unique across databases. If `analytics.daily_rollups` exists, `CREATE TABLE IF NOT EXISTS staging.daily_rollups ...` returns a name conflict. References to `staging.daily_rollups` report table not found; `DROP TABLE IF EXISTS` and `TRUNCATE TABLE IF EXISTS` succeed without changing the analytics table.
+
+---
+
+## `CREATE TABLE`
+
+### Two table kinds
+
+For ordinary user names in the default context, plain SQL types and no ClickHouse features select a **legacy relational table**. Inline `PRIMARY KEY` and `NOT NULL` alone do not change that choice. A qualified database, an active non-default database, `IF NOT EXISTS`, a ClickHouse-specific type such as `String` or `Int64`, or a column feature such as `DEFAULT` or `CODEC` selects a **custom columnar table**. So do inline indexes or projections and table clauses such as `ENGINE`, `ORDER BY`, `PRIMARY KEY` after the column list, `PARTITION BY`, `SAMPLE BY`, `TTL`, `SETTINGS` or `COMMENT`.
+
+| Capability | Legacy relational | Custom `.ctseg` |
+| --- | --- | --- |
+| Example form | Plain `INT` and `TEXT` | Add `ENGINE = MergeTree()` to make the choice explicit |
+| Session `BEGIN`, savepoints and rollback | Yes, in a transaction-capable session | Writes inside a transaction are rejected |
+| `COPY FROM` | Supported | Use HTTP `JSONEachRow` or Native inserts |
+| Ownership | No custom-table `owner_role` | Owner and tenant checks for scoped callers |
+| Keys | Relational primary key | Sorting and merge keys, no uniqueness constraint |
+
+<!-- test -->
+```sql
+CREATE TABLE relational_sample (id INT PRIMARY KEY, label TEXT);
+CREATE TABLE custom_sample (id Int64, label String) ENGINE = MergeTree() ORDER BY id;
+SHOW CREATE TABLE custom_sample;
+```
+
+Built-in telemetry names have separate rules. In particular, creating a physical `traces` table uses custom storage even with plain relational syntax and can replace the derived rollup in name resolution. See [the type and clause tests in the parser](https://github.com/future-agi/trajectdb/blob/main/src/query/parser.rs) and [the table creation dispatch](https://github.com/future-agi/trajectdb/blob/main/src/query/executor.rs).
+
+### Migration behavior
+
+| Status | Syntax and effect |
+| --- | --- |
+| Supported | `ENGINE` and `ORDER BY` select storage and merge behavior. Recognized time partitions and table TTL delete rules take effect at compaction. |
+| Metadata | Column `CODEC`, column `TTL` and projection definitions. See the [clause table](../reference/table-engines.md) for index exceptions. |
+| Ignored | `SAMPLE BY` and named `CONSTRAINT ... CHECK` or `CONSTRAINT ... UNIQUE` are discarded. The constraints are neither stored nor enforced. Validate data before insertion. |
+| Unsupported | `INSERT ... SELECT` and `DROP`, `DETACH` or `ATTACH PARTITION` require rewrites. Use [JSONEachRow](statements-dml.md) for backfills. |
+
+Double-quoted expressions are strings. Use bare names or backticks for columns in migrated queries. See [SQL differences](../reference/sql-differences.md).
+
+### Supported Table Engines
+
+| Engine | Parameters | Deduplication / Merge Behavior |
+| :--- | :--- | :--- |
+| **`MergeTree()`** *(default)* | None | Append-only sorted columnar segments with zone maps. |
+| **`ReplacingMergeTree([ver [, is_deleted]])`** | Optional `version_col`, optional `is_deleted_col` | Last-Writer-Wins (LWW) deduplication by `ORDER BY` key on `SELECT ... FINAL` and `OPTIMIZE TABLE ... FINAL`. Rows with `is_deleted != 0` act as tombstones. |
+| **`AggregatingMergeTree()`** | None | Target engine for incremental Materialized Views storing `AggregateFunction(...)` states. |
+| **`SummingMergeTree([cols...])`** | Optional columns to sum | Collapses rows sharing the same `ORDER BY` key by summing numeric measure columns. |
+| **`CollapsingMergeTree(sign)`** | `sign_col` (`Int8`: `1` or `-1`) | Cancels pairs of state/cancel rows with matching sort keys and opposite signs. |
+| **`VersionedCollapsingMergeTree(sign, version)`** | `sign_col`, `version_col` | Order-independent collapsing with explicit monotonic version column. |
+| **`Replicated*MergeTree(zk_path, replica [, ...])`** | First 2 args accepted for ClickHouse DDL parity | Selects the underlying engine. Configure replication separately. |
+
+See [Table Engines](../reference/table-engines.md) and [Data Types](../reference/data-types.md) for the supported forms (`Int8..128`, `UInt8..128`, `Float32/64`, `Decimal`, `String`, `FixedString`, `UUID`, `Date`, `Date32`, `DateTime`, `DateTime64(p [, tz])`, `IPv4/6`, `Enum8/16`, `LowCardinality`, `Nullable`, `Array`, `Map`, `Tuple`, `JSON` / `Object('json')`, `Dynamic`, `Variant`, `AggregateFunction`, `SimpleAggregateFunction`, `Vector`).
+
+### Column Modifiers
+
+| Modifier | Purpose |
+| :--- | :--- |
+| `DEFAULT <expr>` | Evaluated when an inserted row omits the column (supports literals and dynamic expressions like `now64(6)` or `generateUUIDv4()`). |
+| `MATERIALIZED <expr>` | Computed on insert from other columns and stored physically on disk; omitted from `SELECT *` unless requested explicitly. |
+| `ALIAS <expr>` | Virtual computed expression evaluated at query time; occupies zero disk space. |
+| `EPHEMERAL [<expr>]` | Write-only input column accepted during ClickHouse DDL migrations and omitted from storage. |
+| `CODEC(...)` | Compression codec metadata preserved in schema catalog and `SHOW CREATE TABLE` (e.g., `CODEC(Delta, ZSTD(1))`, `CODEC(Gorilla, LZ4)`). |
+| `TTL <expr>` | Column-level expiration metadata preserved in schema catalog. |
+| `COMMENT '...'` | Column description exposed in `DESCRIBE`, `system.columns`, and `SHOW CREATE TABLE`. |
+
+### Table Settings
+
+| Setting | Default | Description |
+| :--- | :--- | :--- |
+| `allow_extra_columns` | `1` (`true`) | Undeclared JSON keys, including misspellings, are preserved in `__extra` for later promotion. Set `allow_extra_columns = 0` to keep only declared keys. The row loader can discard extra keys silently. Validate upstream to reject typos. |
+| `index_granularity` | Metadata | Preserved for ClickHouse migration parity in `system.tables` and `SHOW CREATE TABLE`. |
+
+### Built-In Table `IF NOT EXISTS` Compatibility
+
+An unguarded `CREATE TABLE spans` conflicts with a reserved name. `CREATE TABLE IF NOT EXISTS` on `spans` or `scores` can register additional non-core columns as built-in schema extensions. Inspect the result with `DESCRIBE` and check [protected column names](../reference/built-in-tables.md) before a [schema migration](../operations/schema-migrations.md).
+
+### Examples
+
+<!-- test -->
+```sql
+-- 1. ReplacingMergeTree with JSON/Dynamic columns, inline skip index, TTL & extra-column preservation
+CREATE TABLE IF NOT EXISTS customer_eval_runs (
+    run_id UUID DEFAULT generateUUIDv4(),
+    project_id LowCardinality(String),
+    trace_id String,
+    created_at DateTime64(6, 'UTC') DEFAULT now64(6) CODEC(Delta, LZ4),
+    status Enum8('pending' = 1, 'passed' = 2, 'failed' = 3) DEFAULT 'pending',
+    score Float64 DEFAULT 0.0 COMMENT 'Normalized rubric score [0, 1]',
+    payload JSON,
+    extra_meta Dynamic,
+    _version UInt64 DEFAULT 1,
+    is_deleted UInt8 DEFAULT 0,
+    INDEX idx_trace trace_id TYPE bloom_filter(0.01) GRANULARITY 4
+)
+ENGINE = ReplacingMergeTree(_version, is_deleted)
+PARTITION BY toYYYYMM(created_at)
+PRIMARY KEY (project_id, run_id)
+ORDER BY (project_id, run_id)
+TTL created_at + INTERVAL 90 DAY
+SETTINGS allow_extra_columns = 1, index_granularity = 8192
+COMMENT 'Customer evaluation run ledger';
+
+-- 2. AggregatingMergeTree target table for incremental rollups
+CREATE TABLE IF NOT EXISTS mv_target_hourly (
+    project_id LowCardinality(String),
+    hr DateTime64(9),
+    model LowCardinality(String),
+    cnt AggregateFunction(count),
+    spend AggregateFunction(sum, Float64),
+    p95 AggregateFunction(quantileTDigest(0.95), Float64)
+)
+ENGINE = AggregatingMergeTree()
+ORDER BY (project_id, hr, model);
+```
+
+---
+
+## `ALTER TABLE`
+
+`ALTER TABLE` evolves schemas on custom `.ctseg` tables **and** built-in `spans`/`scores` tables without rewriting historical segments. Multiple comma-separated actions may be combined in a single statement.
+
+!!! danger "No partition boundary on CLEAR COLUMN"
+    Omit the optional partition clause. Even with that clause the cutoff applies to **all existing rows**.
+
+### Supported Actions
+
+| Action | Targets | Behavior |
+| :--- | :--- | :--- |
+| `ADD COLUMN [IF NOT EXISTS] <col> <type> [DEFAULT\|MATERIALIZED\|ALIAS <expr>] [CODEC(...)] [COMMENT '...'] [FIRST \| AFTER <col>]` | Custom tables, `spans`, `scores` | Zero-rewrite metadata update. Historical rows return `DEFAULT` (or promote matching preserved `__extra` JSON keys on tables with `allow_extra_columns = 1`). |
+| `DROP COLUMN [IF EXISTS] <col>` | Custom tables, `spans`, `scores` | Immediately hides column on read; physical `.ctseg` bytes reclaimed on `OPTIMIZE TABLE` / compaction. |
+| `MODIFY COLUMN [IF EXISTS] <col> <type> [DEFAULT <expr>] [CODEC(...)] [COMMENT '...']` | Custom tables, `spans`, `scores` | Updates type/default/codec/comment; coerces historical values to the new type on read. |
+| `RENAME COLUMN [IF EXISTS] <old> TO <new>` | Custom tables, `spans`, `scores` | Preserves internal `col_id` (custom tables) or `attr_key` (`spans`/`scores`) so historical rows map seamlessly with zero rewrite. |
+| `CLEAR COLUMN [IF EXISTS] <col>` | Custom tables, `spans`, `scores` | Advances a monotonic cutoff watermark (`col_cleared_before_seq` / `cleared_before_ns`) so prior rows return default/`NULL` while future writes retain values. |
+| `ADD INDEX [IF NOT EXISTS] <name> <expr> TYPE <type> [GRANULARITY <n>]` | Custom tables | Registers skip-index definition in the table schema catalog. |
+| `DROP INDEX [IF EXISTS] <name>` | Custom tables | Removes skip-index definition from the schema catalog. |
+| `MATERIALIZE INDEX [IF EXISTS] <name>` | Custom tables | Eligible text indexes build local sidecars. A partition argument is ignored. |
+| `CLEAR INDEX [IF EXISTS] <name>` | Custom tables | Clears materialized skip-index metadata. |
+| `ADD PROJECTION [IF NOT EXISTS] <name> (SELECT ...)` | Custom tables | Registers a projection definition in the schema catalog. |
+| `DROP PROJECTION [IF EXISTS] <name>` | Custom tables | Removes a projection definition. |
+| `MATERIALIZE PROJECTION [IF EXISTS] <name>` | Custom tables | Validates the projection and flushes data, without generating a projected copy. |
+| `CLEAR PROJECTION [IF EXISTS] <name>` | Custom tables | Clears a projection. |
+| `MODIFY TTL <expr>` / `REMOVE TTL` / `MATERIALIZE TTL` | Custom tables | Modify or remove the delete rule. `MATERIALIZE TTL` is parsed as an empty settings change. Use explicit compaction to apply retention. |
+| `MODIFY SETTING[S] k = v [, ...]` | Custom tables | Updates table settings (e.g., `allow_extra_columns = 1`). |
+| `MODIFY COMMENT '<text>'` | Custom tables | Updates table description comment. |
+| `UPDATE <col> = <expr> [, ...] WHERE <pred>` | Custom tables | Crash-safe conditional row mutation (see [DML Statements](statements-dml.md)). |
+| `DELETE WHERE <pred>` | Custom tables, `spans` | Crash-safe conditional deletion (see [DML Statements](statements-dml.md)). |
+
+!!! warning "Admin Privileges on Built-In Tables"
+    Altering built-in `spans` or `scores` (`ADD`/`DROP`/`MODIFY`/`RENAME`/`CLEAR COLUMN`) requires an admin/superuser role. Custom-table DDL enforces `owner_role` and `tenant_scope` ownership checks (`check_owner_access`).
+
+### Examples
+
+<!-- test -->
+```sql
+-- Multi-action online evolution on a custom table (zero segment rewrite)
+ALTER TABLE customer_eval_runs
+    ADD COLUMN IF NOT EXISTS region LowCardinality(String) DEFAULT 'us-east' AFTER project_id,
+    ADD COLUMN IF NOT EXISTS reviewer String DEFAULT 'auto' FIRST,
+    MODIFY COLUMN score Float64 DEFAULT 1.0 COMMENT 'Calibrated score',
+    RENAME COLUMN region TO aws_region,
+    ADD INDEX IF NOT EXISTS idx_status status TYPE set(10) GRANULARITY 4,
+    MODIFY TTL created_at + INTERVAL 180 DAY,
+    MODIFY SETTING allow_extra_columns = 1;
+
+-- Online column extension on built-in `spans` (immediately queryable via HTTP, TCP :9000, PGwire)
+ALTER TABLE spans
+    ADD COLUMN IF NOT EXISTS prompt_version LowCardinality(String) DEFAULT 'v1',
+    ADD COLUMN IF NOT EXISTS judge_weight Float64 DEFAULT 1.0;
+
+ALTER TABLE spans RENAME COLUMN prompt_version TO prompt_rev;
+ALTER TABLE spans CLEAR COLUMN judge_weight;
+ALTER TABLE spans DROP COLUMN IF EXISTS judge_weight;
+```
+
+---
+
+## `RENAME TABLE`, `TRUNCATE TABLE`, `DROP TABLE`
+
+- **`RENAME TABLE`**: Renames the catalog entry and on-disk directory within one database. Cross-database moves, collisions and reserved built-in names are rejected.
+- **`TRUNCATE TABLE`**: Clears memtable and removes all `.ctseg`/`.snap`/`.wal` files while preserving the table schema and settings.
+- **`DROP TABLE`**: Removes schema metadata and deletes all on-disk files. Enforces `owner_role` / `tenant_scope` RBAC.
+
+<!-- test -->
+```sql
+RENAME TABLE custom_sample TO eval_runs_v2;
+TRUNCATE TABLE IF EXISTS eval_runs_v2;
+DROP TABLE IF EXISTS eval_runs_v2;
+```
+
+---
+
+## Materialized Views (`CREATE`, `REFRESH`, `DROP`)
+
+Use `CREATE MATERIALIZED VIEW name TO target POPULATE AS SELECT` with state aggregates for an incremental view. See the [aggregate reference](functions-aggregate.md) for exact and approximate states. A snapshot view omits `TO` and state combinators. Use `REFRESH MATERIALIZED VIEW name` to recompute that snapshot.
+
+### Key Behaviors
+
+- **`TO <target_table>`**: Writes incremental partial aggregate states into an existing `AggregatingMergeTree` or `SummingMergeTree` target table.
+- **`POPULATE`**: Backfills existing historical rows from the source table (`spans`, `scores`, or a custom table) immediately upon view creation.
+- **LWW Retraction**: Incremental MVs track ingested spans by LWW key and version across restarts. Higher-version updates and tombstones retract reversible contributions (`count`, `sum`, `avg`). They do not recompute non-invertible states or rollup views. Explicit span erasure statements rebuild both types of view from surviving spans.
+- **Checkpointing**. The engine periodically checkpoints MV deltas. Use `FLUSH` before moving data between processes. A rollup view has its own [streaming syntax](#streaming-rollup-views).
+
+**Release note — DateTime strings in custom-table views:** Earlier builds put custom-table rows whose `Date`, `DateTime` or `DateTime64` value was stored as a string, such as `'2026-12-12 10:05:00'`, into one `1970-01-01 00:00:00` group in views grouped by `toStartOfMinute`, `toStartOfHour`, `toStartOfDay` or `toStartOfInterval`. Existing views keep those groups after upgrading. Drop each affected view with `DROP VIEW` and recreate it with `POPULATE`. The backfill covers only rows still stored in the source table.
+
+### Example
+
+<!-- test -->
+```sql
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv_hourly_spend
+TO mv_target_hourly
+POPULATE AS
+SELECT
+    project_id,
+    toStartOfInterval(start_ns, INTERVAL 1 HOUR) AS hr,
+    model,
+    countState() AS cnt,
+    sumState(coalesce(cost_usd, 0.0)) AS spend,
+    quantileTDigestState(0.95)(duration_ms) AS p95
+FROM spans
+WHERE status != 'CANCELLED'
+GROUP BY project_id, hr, model;
+
+-- Query the target table using *Merge combinators
+SELECT
+    hr,
+    model,
+    countMerge(cnt) AS span_count,
+    ROUND(sumMerge(spend), 4) AS total_usd,
+    ROUND(quantileTDigestMerge(0.95)(p95), 1) AS p95_ms
+FROM mv_target_hourly
+GROUP BY hr, model
+ORDER BY hr DESC
+LIMIT 24;
+
+DROP VIEW IF EXISTS mv_hourly_spend;
+```
+
+---
+
+## Dictionaries (`CREATE`, `RELOAD`, `DROP`, `SHOW`)
+
+Dictionaries support lookups with `dictGet*` and `dictHas`. Declare a primary key, source and layout. Use `LIFETIME` for refresh intervals, `RELOAD DICTIONARY` to reload a named dictionary or `SYSTEM RELOAD DICTIONARIES` for all dictionaries.
+
+| Source Type | Behavior & Security |
+| :--- | :--- |
+| `CLICKHOUSE(TABLE '<t>')` | Loads rows from a custom table in TrajectDB and auto-refreshes when `LIFETIME` expires. |
+| `FILE(PATH '<p>' FORMAT 'JSONEachRow')` | **Admin-only.** Path is strictly validated against canonicalized `allowed_file_dirs`, non-regular files (devices/FIFOs) are rejected, and file reads are capped at **32 MiB** outside store locks. |
+| `INLINE()` (default if omitted) | Populated directly via `INSERT INTO <dict>`, `INSERT INTO <dict> FORMAT JSONEachRow`, or `POST /api/v1/dictionaries/<name>/rows`. |
+
+### Example
+
+<!-- test -->
+```sql
+CREATE TABLE model_registry (model String, tier String, input_per_1m Float64, output_per_1m Float64) ENGINE = MergeTree() ORDER BY model;
+INSERT INTO model_registry VALUES ('sample', 'standard', 1.0, 2.0);
+CREATE OR REPLACE DICTIONARY model_pricing (
+    model String,
+    tier String DEFAULT 'standard',
+    input_per_1m Float64 DEFAULT 0.0,
+    output_per_1m Float64 DEFAULT 0.0
+)
+PRIMARY KEY model
+SOURCE(CLICKHOUSE(TABLE 'model_registry'))
+LIFETIME(MIN 60 MAX 300)
+LAYOUT(HASHED())
+COMMENT 'Model tier and token pricing lookup';
+
+SELECT
+    model,
+    dictGetStringOrDefault('model_pricing', 'tier', model, 'unlisted') AS tier,
+    COUNT(*) AS calls
+FROM spans
+WHERE dictHas('model_pricing', model) = 1
+GROUP BY model, tier;
+
+RELOAD DICTIONARY model_pricing;
+SHOW DICTIONARIES;
+DROP DICTIONARY IF EXISTS model_pricing;
+```
+
+---
+
+## External tables
+
+External scans require a readable Parquet file or Iceberg catalog. Register an external table with `CREATE EXTERNAL TABLE` or use the `parquet` or `iceberg` table function with an authorized path. Use `SHOW EXTERNAL TABLES` to inspect registrations before joining against local tables. {#local-parquet}
+
+Paths and buckets are authorized per process. Start the binary with `--lake-local-root DIR` for local files, and with `--lake-mount s3://BUCKET` or `--lake-mount gs://BUCKET` for a cloud bucket. Add `=https://HOST[:PORT]` for an S3- or GCS-compatible endpoint, or `=file:///DIR` to serve a bucket from a local directory. See [local Parquet and Iceberg queries](../interfaces/http-rest-api.md#local-parquet-and-iceberg-queries) for credentials and environment variables.
+
+## Streaming rollup views
+
+`CREATE ROLLUP VIEW [IF NOT EXISTS] name` requires a positive `BUCKET` duration and a nonempty `METRICS` list. Duration suffixes include `ns`, `us`, `ms`, `s`, `m`, `h` and `d`. Optional clauses include `GROUP BY` with comma-separated fields, `WHERE` filters, `TENANT` and `MAX_GROUPS`. Example metrics include `COUNT`, `SUM(field)`, `MIN(field)`, `MAX(field)`, `AVG(field)` and `HLL(field)`. Distinct counts here use a sketch.
+
+<!-- test -->
+```sql
+CREATE ROLLUP VIEW IF NOT EXISTS minute_model_stats
+  BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd);
+SELECT * FROM rollup('minute_model_stats');
+SHOW ROLLUP VIEWS;
+DROP ROLLUP VIEW IF EXISTS minute_model_stats;
+```
+
+## Geo-residency policies
+
+Specify the tenant directly, followed by `REGION` and the home region. The optional `ALLOWED` string contains comma-separated region names. Set `MODE STRICT` or `MODE ACTIVE_ACTIVE` explicitly.
+
+<!-- test -->
+```sql
+SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT;
+SHOW GEO RESIDENCY POLICIES;
+DROP GEO RESIDENCY POLICY IF EXISTS 'eu_bank';
+```
+
+## Rollout forests
+
+`ROLLOUT_FOREST` accepts `prompt_group` and `project_id` filters, numeric `gamma` and `gae_lambda`, a `method` name and a nonnegative `hydrate_top_k`. The returned columns describe nodes and their rewards. Each trace's reward is attached at its final context head, and earlier heads that are its ancestors become interior nodes. When a trace's heads do not nest, for example parallel sub-agents logged under one trace, the reward is attached at each leaf head. `POST /api/v1/rl/rollout-forest` and the Arrow Flight `rl_rollout_forest:` command return the same rows. See [ATQL](atql-and-ai-queries.md) for trajectory comparisons.
+
+<!-- test -->
+```sql
+SELECT * FROM ROLLOUT_FOREST(
+  prompt_group='prompt_root', project_id='rl-prod', method='grpo',
+  gamma=0.99, gae_lambda=0.95, hydrate_top_k=4
+);
+```
+
+## Secondary Indexes, RBAC, Policies & Triggers
+
+`CREATE INDEX ... USING HASH` records catalog metadata only (it does not build an external hash index file; physical pruning uses built-in `.tidx` / `.ctidx` sidecars). A policy uses `CREATE POLICY name ON table FOR role USING (column = 'value')`. The name after `FOR` is a role. A trigger uses `CREATE TRIGGER name ON table WHEN field = 'value' NOTIFY channel`. Both accept a single equality with a string or identifier value. Arbitrary PostgreSQL predicates and trigger bodies are unsupported.
+
+<!-- test -->
+```sql
+CREATE INDEX idx_env ON spans (environment) USING HASH;
+SHOW INDEXES;
+DROP INDEX idx_env;
+CREATE ROLE acme_reader;
+GRANT SELECT ON spans TO acme_reader;
+CREATE POLICY acme_spans_rls ON spans FOR acme_reader USING (project_id = 'acme_prod');
+SHOW POLICIES;
+DROP POLICY acme_spans_rls;
+REVOKE SELECT ON spans FROM acme_reader;
+DROP ROLE acme_reader;
+CREATE TRIGGER err_alert ON spans WHEN status = 'ERROR' NOTIFY error_alerts;
+SHOW TRIGGERS;
+DROP TRIGGER err_alert;
+```
+
+### Random API keys
+
+The local example below creates a throwaway database and uses a random key without including it in the command line. The engine's SQL query log and HTTP audit formatter redact `CREATE ROLE` API-key literals. Client histories, proxies and files can retain SQL text, so avoid embedding production keys in scripts. The scratch directory is removed on exit.
+
+<!-- test -->
+```bash
+python3 - <<'PYTHON'
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
+
+with tempfile.TemporaryDirectory() as tmp:
+    statement = Path(tmp) / "role.sql"
+    statement.write_text("CREATE ROLE demo_reader API_KEY '" + secrets.token_hex(32) + "';")
+    subprocess.run(["trajectdb", "query", "--data-dir", tmp + "/db", "-f", str(statement)], check=True)
+PYTHON
+```
+
+### Role lifecycle and upgrades
+
+**Table grants and upgrades**
+
+  - Empty `allowed_tables` means NO tables granted (fail-closed HTTP 403 / SQL permission denied).
+    Only explicit table grants or explicit `"*"` (`GRANT SELECT ON *` / `ALL`) allow table access.
+  - Roles created via SQL `CREATE ROLE` start with empty `allowed_tables`; roles bootstrapped from
+    `--api-keys-file` / `TRAJECTDB_API_KEYS` and OIDC tenant-scoped roles start with `"*"`.
+  - Narrowing wildcard `"*"` roles: `GRANT SELECT ON <table>` does NOT narrow a role that already
+    holds `"*"`, and `REVOKE SELECT ON <table>` does NOT remove `"*"` (it still returns `REVOKE 1`).
+    To narrow a `"*"` role, run `REVOKE SELECT ON * FROM <role>` first, then explicit `GRANT`s.
+  - `REVOKE INSERT` / `REVOKE WRITE` (also `UPDATE` / `DELETE`) `ON <table>` removes write access
+    to `<table>` only: SELECT on `<table>` and writes to other tables are kept (a role with
+    role-wide write records `<table>` as a write exception). `REVOKE INSERT ON *` /
+    `REVOKE WRITE ON *` clears the role-wide `can_write` flag and every per-table write grant;
+    read grants are unchanged.
+  - Pre-v2 upgrade: persisted roles store `"table_acl_v": 3`. Pre-upgrade roles persisted without
+    `"table_acl_v"` and with an empty `allowed_tables` set are migrated on decode to explicit `"*"`
+    with a `[SECURITY WARNING]` logged once per role per process (on initial boot decode); WAL-replayed
+    and CLI-reconciled roles are rewritten as v3, while older SST-only SQL roles retain pre-v2 bytes on
+    disk until modified (compaction copies role records unchanged). Operators can run
+    `REVOKE SELECT ON * FROM <role>` followed by explicit `GRANT SELECT ON <table> TO <role>` to
+    restrict them.
+  - Downgrade hazard: downgrading a data directory containing v2 empty-`allowed_tables` roles to a
+    pre-v2 binary will interpret empty `allowed_tables` as wildcard all-tables access.
+
+**Role origin and `cli_auth_latched`**
+
+  - Roles created via SQL `CREATE ROLE ... API_KEY` are tagged `origin: "sql"` and are
+    preserved across restarts even when `--api-keys-file` is emptied or removed.
+  - Roles bootstrapped from `--api-keys-file` / `TRAJECTDB_API_KEYS` are tagged
+    `origin: "cli"` and are automatically revoked on every boot (writable `serve` and
+    in-memory on read-only `reader`, including newly mounted remote `eval_lsm` SSTs) when
+    removed from the CLI key source.
+  - On writable local data directories, enabling CLI auth writes `<data_dir>/cli_auth_latched`
+    so emptying or removing `--api-keys-file` keeps authentication fail-closed (`401`) across
+    all subsequent opens (including `quickstart` on that directory). To intentionally reset a
+    latched directory back to open local-dev mode, stop the server, ensure no keyed roles remain,
+    and delete `<data_dir>/cli_auth_latched`. Note: `--stateless-s3` and read-only `reader` use
+    an ephemeral temp `storage_root` (and `reader` never writes the latch), so those modes rely
+    on CLI flags, OIDC, or persisted roles for fail-closed auth.
+  - Pre-upgrade roles persisted without `"origin"` metadata (`legacy`) are adopted as `cli`
+    if listed in `--api-keys-file`, revoked if unlisted when the CLI key list is non-empty, and
+    when the CLI key list is empty, a `legacy` keyed role is revoked if it is a superuser or its
+    name (case-insensitive) is `admin`, `superuser`, `root`, `user_N`, `analyst`, `reader`,
+    `readonly`, `viewer` or `auditor`, or starts with `ro_` or `read_`, or ends with `_readonly`,
+    including SQL-created `legacy` roles with those names. Other `legacy` keyed roles are
+    preserved with a `[SECURITY WARNING]`.
+
+---
+
+## Schema Introspection (`SHOW` & `DESCRIBE`)
+
+| Statement | Output |
+| :--- | :--- |
+| `SHOW DATABASES [LIKE '<pat>'];` | Lists all logical databases (`default`, `system`, and user-created databases). |
+| `SHOW TABLES [FROM \| IN <db>] [LIKE '<pat>'];` | Lists built-in tables, user-defined `.ctseg` custom tables, and materialized views visible to the active role. |
+| `SHOW VIEWS;` | Lists materialized views (both incremental ClickHouse MVs and snapshot MVs). |
+| `SHOW DICTIONARIES;` | Lists dictionaries with layout, source, row count, and lifetime. |
+| `SHOW CREATE [TABLE] <name>;` | Shows reconstructed `CREATE TABLE ...` DDL reconstructing columns, types, defaults, codecs, comments, indexes, projections, engine, `ORDER BY`, `PARTITION BY`, `TTL`, and `SETTINGS`. |
+| `SHOW CREATE [MATERIALIZED] VIEW <name>;` | Returns runnable `CREATE MATERIALIZED VIEW ...` DDL. |
+| `SHOW CREATE DICTIONARY <name>;` | Returns runnable `CREATE DICTIONARY ...` DDL. |
+| `DESCRIBE [TABLE] <name>;` (alias `DESC`) | Lists column name, ClickHouse type, nullability, default, codec, and comment — including online `BuiltinColumnExtension` columns on `spans` and `scores`. |
+| `SHOW PROCESSES;` (alias `SHOW PROCESSLIST;`) | Lists currently executing queries (`query_id`, user, elapsed time, SQL). |
+| `SHOW QUERIES [LIMIT N];` | Lists recent completed queries from the query log (default `LIMIT 25`, max `256`). |
+
+<!-- test -->
+```sql
+SHOW DATABASES;
+SHOW TABLES;
+DESCRIBE spans;
+SHOW CREATE TABLE customer_eval_runs;
+```
+
+---
+
+## Limits
+
+Administrative access is required to alter built-in extensions. Use `SHOW CREATE TABLE` to inspect retained clauses and `DESCRIBE` to inspect exposed columns.
+
+## Not supported
+
+`CLEAR COLUMN` cannot target a single partition. See [migration behavior](#migration-behavior) for discarded constraints and table clauses.
+
+## See Also
+
+- [Data Types Reference](../reference/data-types.md)
+- [Table Engines Reference](../reference/table-engines.md)
+- [System Tables Reference](../reference/system-tables.md)
+- [Schema Migrations Guide](../operations/schema-migrations.md)
+- [DML Statements (INSERT, UPDATE, DELETE)](statements-dml.md)

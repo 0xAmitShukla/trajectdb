@@ -1,0 +1,134 @@
+[package]
+name = "trajectdb"
+version = "1.12.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Frontier-lab production Rust database for AI agent telemetry, Merkle-DAG trajectories, RLVR/evals, voice/multimodal streams, mTLS Raft control plane, and S3-primary stateless compute."
+license = "Apache-2.0"
+autotests = false
+
+[lib]
+name = "trajectdb"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "trajectdb"
+path = "src/bin/trajectdb.rs"
+required-features = ["full"]
+
+[[bin]]
+name = "trajectdb-edge"
+path = "src/bin/trajectdb_edge.rs"
+
+# Consolidated integration test harnesses (414 test files -> 9 linked binaries).
+# Run `python3 scripts/check_test_suites.py` to verify every tests/*.rs file is registered.
+[[test]]
+name = "suite_edge"
+path = "tests/suite_edge.rs"
+
+[[test]]
+name = "suite_storage"
+path = "tests/suite_storage.rs"
+
+[[test]]
+name = "suite_query"
+path = "tests/suite_query.rs"
+
+[[test]]
+name = "suite_cluster"
+path = "tests/suite_cluster.rs"
+
+[[test]]
+name = "suite_security"
+path = "tests/suite_security.rs"
+
+[[test]]
+name = "suite_platform"
+path = "tests/suite_platform.rs"
+
+# Process-isolated standalone test binaries (custom #[global_allocator] or process-wide CWD mutation).
+[[test]]
+name = "linked_span_rls_scale"
+path = "tests/linked_span_rls_scale.rs"
+
+[[test]]
+name = "e2e_tra237_vector_budget"
+path = "tests/e2e_tra237_vector_budget.rs"
+
+[[test]]
+name = "e2e_tra337_matches_budget_alloc"
+path = "tests/e2e_tra337_matches_budget_alloc.rs"
+
+[[test]]
+name = "e2e_tra42_edge_checkpoint_dir_fsync"
+path = "tests/e2e_tra42_edge_checkpoint_dir_fsync.rs"
+
+[[test]]
+name = "e2e_tra96_ch_tcp_memory_bound"
+path = "tests/e2e_tra96_ch_tcp_memory_bound.rs"
+
+[features]
+default = ["full"]
+full = [
+    "dep:aes-gcm",
+    "dep:hkdf",
+    "dep:sha2",
+    "dep:getrandom",
+    "dep:rustls",
+    "dep:arrow-array",
+    "dep:arrow-schema",
+    "dep:arrow-ipc",
+    "dep:bytes",
+    "dep:zstd",
+    "dep:parquet",
+    "dep:flate2",
+]
+edge = []
+
+# Production frontier-lab foundations (v0.2):
+# Core storage engine, WAL, Merkle-DAG, columnar shredded store, BM25, HNSW, SQL/ATQL parser/executor,
+# RLVR engine, and Raft consensus are built from scratch in Rust. External crates provide
+# AES-256-GCM + HKDF-SHA256 (default TAE2 envelope), the rustls + ring TLS 1.3/mTLS stack,
+# Zstandard compression, and Apache Arrow IPC + Zstd Parquet v2 interoperability.
+# In-tree implementations (src/crypto/, src/security/), not taken from external crates, are also on
+# production paths: ML-KEM-768, X25519, RSA (OIDC RS256 verification), XChaCha20-Poly1305, BLAKE3,
+# ML-DSA-65, Ed25519 and ECDSA P-256/P-384. The preferred TLS 1.3 key-exchange group,
+# X25519MLKEM768, is built on the in-tree ML-KEM-768 and X25519.
+[dependencies]
+aes-gcm = { version = "0.10", optional = true }
+hkdf = { version = "0.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+getrandom = { version = "0.2", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+arrow-array = { version = "60", optional = true }
+arrow-schema = { version = "60", optional = true }
+arrow-ipc = { version = "60", optional = true }
+bytes = { version = "1", optional = true }
+zstd = { version = "0.14", optional = true }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "snap", "flate2-zlib-rs"], optional = true }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
+
+[dev-dependencies]
+rcgen = "0.13"
+
+[profile.test]
+opt-level = 1
+debug = 0
+
+[profile.test.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false
+
+[profile.edge]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

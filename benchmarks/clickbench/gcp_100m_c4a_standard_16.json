@@ -1,0 +1,2155 @@
+{
+  "benchmark": "ClickBench Official 43-Query Benchmark (100M rows x 105 columns)",
+  "dataset": {
+    "source": "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_{0..99}.parquet",
+    "files": 100,
+    "parquet_bytes": 14737666736,
+    "rows": 99997497,
+    "columns": 105
+  },
+  "environment": {
+    "cloud_instance_type": "c4a-standard-16",
+    "cpu": "16 vCPU ARM64 Neoverse-V2 (Google Axion)",
+    "ram_gib": 64,
+    "disk": "250 GB hyperdisk-balanced",
+    "os": "Ubuntu 24.04.1 LTS (Linux aarch64)",
+    "rust_toolchain": "rustc 1.100.1 (release --locked)",
+    "reference_engine": "DuckDB 2.0.1 (identical VM)"
+  },
+  "protocol": {
+    "load_cache_drop": "sync && echo 3 > /proc/sys/vm/drop_caches before each engine load",
+    "query_cache_drop": "sync && echo 3 > /proc/sys/vm/drop_caches + internal block/connection cache cleared before Try 0 of EVERY query",
+    "tries_per_query": 3,
+    "cold_definition": "Try 0 (first run after OS + engine cache drop)",
+    "hot_definition": "min(Try 1, Try 2) (consecutive warm runs)",
+    "trajectdb_query_cache": false,
+    "trajectdb_query_cache_hits": 0,
+    "trajectdb_block_cache_mib": 16384,
+    "trajectdb_compression_profile": "balanced",
+    "trajectdb_load_workers": 8
+  },
+  "summary": {
+    "trajectdb_v4": {
+      "load_secs": 52.604,
+      "load_rows_per_sec": 1900960.7,
+      "load_peak_rss_kib": 22817348,
+      "disk_bytes": 10772366964,
+      "ctseg_bytes": 10772257325,
+      "pgm_bytes": 103592,
+      "segments": 100,
+      "open_ms": 8.59,
+      "query_peak_rss_kib": 17489312,
+      "sweep_wall_secs": 54.96,
+      "queries_passed": 43,
+      "queries_total": 43,
+      "cold_sum_ms": 43427.75,
+      "cold_geomean_ms": 394.07,
+      "hot_min_sum_ms": 4205.75,
+      "hot_min_geomean_ms": 32.14,
+      "cold_wins_vs_duckdb": 36,
+      "hot_wins_vs_duckdb": 34
+    },
+    "trajectdb_v3_baseline": {
+      "load_secs": 38.113,
+      "load_rows_per_sec": 2623732.3,
+      "load_peak_rss_kib": 23566808,
+      "disk_bytes": 10736844211,
+      "ctseg_bytes": 10736734572,
+      "pgm_bytes": 103592,
+      "segments": 100,
+      "open_ms": 6.87,
+      "query_peak_rss_kib": 16591068,
+      "sweep_wall_secs": 66.02,
+      "queries_passed": 43,
+      "queries_total": 43,
+      "cold_sum_ms": 45720.91,
+      "cold_geomean_ms": 387.99,
+      "hot_min_sum_ms": 7771.33,
+      "hot_min_geomean_ms": 39.99,
+      "cold_wins_vs_duckdb": 35,
+      "hot_wins_vs_duckdb": 29
+    },
+    "trajectdb_v2_baseline": {
+      "load_secs": 51.47,
+      "load_rows_per_sec": 1942981.7,
+      "load_peak_rss_kib": 22719420,
+      "disk_bytes": 10736844211,
+      "ctseg_bytes": 10736734572,
+      "pgm_bytes": 103592,
+      "segments": 100,
+      "open_ms": 8.71,
+      "query_peak_rss_kib": 22019560,
+      "sweep_wall_secs": 98.59,
+      "queries_passed": 43,
+      "queries_total": 43,
+      "cold_sum_ms": 50960.82,
+      "cold_geomean_ms": 414.01,
+      "hot_min_sum_ms": 22376.27,
+      "hot_min_geomean_ms": 97.32,
+      "cold_wins_vs_duckdb": 32,
+      "hot_wins_vs_duckdb": 8
+    },
+    "trajectdb_v1_baseline": {
+      "load_secs": 51.9,
+      "disk_bytes": 10736844211,
+      "query_peak_rss_kib": 24549128,
+      "sweep_wall_secs": 206.35,
+      "cold_sum_ms": 82253.02,
+      "cold_geomean_ms": 633.93,
+      "hot_min_sum_ms": 60384.98,
+      "hot_min_geomean_ms": 219.47
+    },
+    "duckdb_2_0_1_same_vm": {
+      "load_secs": 67.91,
+      "load_rows_per_sec": 1472522.0,
+      "load_peak_rss_kib": 25324888,
+      "disk_bytes": 19386085376,
+      "query_peak_rss_kib": 9665932,
+      "sweep_wall_secs": 97.12,
+      "queries_passed": 43,
+      "queries_total": 43,
+      "cold_sum_ms": 67950.48,
+      "cold_geomean_ms": 589.06,
+      "hot_min_sum_ms": 9626.86,
+      "hot_min_geomean_ms": 49.82
+    },
+    "parity": {
+      "verified": false,
+      "passed": 0,
+      "total": 43,
+      "unverified": 43,
+      "note": "V4 sweep recorded latency without running a DuckDB comparator in the same run; re-run examples/clickbench_100m.rs with --verify-duckdb-parquet to record verified per-query verdicts.",
+      "breakdown": {
+        "EXACT": 0,
+        "TIE_BREAK_MATCH": 0,
+        "UNORDERED_LIMIT_MATCH": 0,
+        "MISMATCH": 0,
+        "ERROR": 0,
+        "UNVERIFIED": 43
+      }
+    }
+  },
+  "queries": [
+    {
+      "index": 0,
+      "id": "Q00",
+      "sql": "SELECT COUNT(*) FROM hits;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          19.172,
+          0.055,
+          0.031
+        ],
+        "cold_ms": 19.172,
+        "hot_min_ms": 0.031,
+        "row_count": 1,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 51.198,
+        "hot_min_ms": 0.032
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 24.278,
+        "hot_min_ms": 0.032
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 19.477,
+        "hot_min_ms": 0.031
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          59.555,
+          1.018,
+          0.664
+        ],
+        "cold_ms": 59.555,
+        "hot_min_ms": 0.664,
+        "row_count": 1
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 3.106,
+        "hot_min": 21.419
+      },
+      "speedup_v3_to_v4": {
+        "cold": 2.67,
+        "hot_min": 1.032
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 1,
+      "id": "Q01",
+      "sql": "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          47.235,
+          1.686,
+          1.601
+        ],
+        "cold_ms": 47.235,
+        "hot_min_ms": 1.601,
+        "row_count": 1,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 43.695,
+        "hot_min_ms": 1.632
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 35.875,
+        "hot_min_ms": 1.612
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 44.628,
+        "hot_min_ms": 2.768
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          186.761,
+          4.008,
+          4.023
+        ],
+        "cold_ms": 186.761,
+        "hot_min_ms": 4.008,
+        "row_count": 1
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 3.954,
+        "hot_min": 2.503
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.925,
+        "hot_min": 1.019
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 2,
+      "id": "Q02",
+      "sql": "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          164.113,
+          9.198,
+          9.094
+        ],
+        "cold_ms": 164.113,
+        "hot_min_ms": 9.094,
+        "row_count": 1,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 165.651,
+        "hot_min_ms": 13.942
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 166.379,
+        "hot_min_ms": 14.055
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 165.623,
+        "hot_min_ms": 24.078
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          406.073,
+          14.637,
+          14.447
+        ],
+        "cold_ms": 406.073,
+        "hot_min_ms": 14.447,
+        "row_count": 1
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 2.474,
+        "hot_min": 1.589
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.009,
+        "hot_min": 1.533
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 3,
+      "id": "Q03",
+      "sql": "SELECT AVG(UserID) FROM hits;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          457.052,
+          15.964,
+          16.077
+        ],
+        "cold_ms": 457.052,
+        "hot_min_ms": 15.964,
+        "row_count": 1,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 457.182,
+        "hot_min_ms": 16.608
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 456.677,
+        "hot_min_ms": 16.435
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 455.383,
+        "hot_min_ms": 28.583
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          520.833,
+          22.866,
+          22.7
+        ],
+        "cold_ms": 520.833,
+        "hot_min_ms": 22.7,
+        "row_count": 1
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.14,
+        "hot_min": 1.422
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.0,
+        "hot_min": 1.04
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 4,
+      "id": "Q04",
+      "sql": "SELECT COUNT(DISTINCT UserID) FROM hits;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          492.931,
+          63.313,
+          63.937
+        ],
+        "cold_ms": 492.931,
+        "hot_min_ms": 63.313,
+        "row_count": 1,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 488.048,
+        "hot_min_ms": 61.56
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 472.688,
+        "hot_min_ms": 140.709
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 2321.285,
+        "hot_min_ms": 2148.342
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          578.416,
+          120.475,
+          118.577
+        ],
+        "cold_ms": 578.416,
+        "hot_min_ms": 118.577,
+        "row_count": 1
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.173,
+        "hot_min": 1.873
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.99,
+        "hot_min": 0.972
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 5,
+      "id": "Q05",
+      "sql": "SELECT COUNT(DISTINCT SearchPhrase) FROM hits;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          472.727,
+          55.249,
+          54.883
+        ],
+        "cold_ms": 472.727,
+        "hot_min_ms": 54.883,
+        "row_count": 1,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 592.92,
+        "hot_min_ms": 191.957
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 482.297,
+        "hot_min_ms": 244.859
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 2526.745,
+        "hot_min_ms": 2843.36
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          909.437,
+          109.697,
+          108.115
+        ],
+        "cold_ms": 909.437,
+        "hot_min_ms": 108.115,
+        "row_count": 1
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.924,
+        "hot_min": 1.97
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.254,
+        "hot_min": 3.498
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 6,
+      "id": "Q06",
+      "sql": "SELECT MIN(EventDate), MAX(EventDate) FROM hits;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          9.46,
+          0.76,
+          0.725
+        ],
+        "cold_ms": 9.46,
+        "hot_min_ms": 0.725,
+        "row_count": 1,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 7.393,
+        "hot_min_ms": 0.71
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 7.025,
+        "hot_min_ms": 0.742
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 55.063,
+        "hot_min_ms": 1.215
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          43.563,
+          1.549,
+          1.319
+        ],
+        "cold_ms": 43.563,
+        "hot_min_ms": 1.319,
+        "row_count": 1
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 4.605,
+        "hot_min": 1.819
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.782,
+        "hot_min": 0.979
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 7,
+      "id": "Q07",
+      "sql": "SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          16.724,
+          3.705,
+          3.706
+        ],
+        "cold_ms": 16.724,
+        "hot_min_ms": 3.705,
+        "row_count": 18,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 11.777,
+        "hot_min_ms": 3.676
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 15.125,
+        "hot_min_ms": 9.587
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 18.102,
+        "hot_min_ms": 9.602
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          150.719,
+          4.069,
+          3.758
+        ],
+        "cold_ms": 150.719,
+        "hot_min_ms": 3.758,
+        "row_count": 18
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 9.012,
+        "hot_min": 1.014
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.704,
+        "hot_min": 0.992
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 8,
+      "id": "Q08",
+      "sql": "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          669.848,
+          98.735,
+          99.471
+        ],
+        "cold_ms": 669.848,
+        "hot_min_ms": 98.735,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 663.459,
+        "hot_min_ms": 90.795
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 644.61,
+        "hot_min_ms": 208.99
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 2933.585,
+        "hot_min_ms": 2739.62
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          888.821,
+          169.913,
+          158.66
+        ],
+        "cold_ms": 888.821,
+        "hot_min_ms": 158.66,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.327,
+        "hot_min": 1.607
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.99,
+        "hot_min": 0.92
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 9,
+      "id": "Q09",
+      "sql": "SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          886.945,
+          148.421,
+          148.757
+        ],
+        "cold_ms": 886.945,
+        "hot_min_ms": 148.421,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 883.311,
+        "hot_min_ms": 144.33
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 858.586,
+        "hot_min_ms": 247.586
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 3955.145,
+        "hot_min_ms": 3665.071
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          1290.179,
+          241.072,
+          234.391
+        ],
+        "cold_ms": 1290.179,
+        "hot_min_ms": 234.391,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.455,
+        "hot_min": 1.579
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.996,
+        "hot_min": 0.972
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 10,
+      "id": "Q10",
+      "sql": "SELECT MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhoneModel ORDER BY u DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          476.118,
+          38.766,
+          38.656
+        ],
+        "cold_ms": 476.118,
+        "hot_min_ms": 38.656,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 473.916,
+        "hot_min_ms": 38.116
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 470.648,
+        "hot_min_ms": 41.716
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 482.097,
+        "hot_min_ms": 199.037
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          738.446,
+          40.827,
+          40.328
+        ],
+        "cold_ms": 738.446,
+        "hot_min_ms": 40.328,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.551,
+        "hot_min": 1.043
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.995,
+        "hot_min": 0.986
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 11,
+      "id": "Q11",
+      "sql": "SELECT MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhone, MobilePhoneModel ORDER BY u DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          493.713,
+          43.815,
+          43.835
+        ],
+        "cold_ms": 493.713,
+        "hot_min_ms": 43.815,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 489.676,
+        "hot_min_ms": 43.28
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 503.731,
+        "hot_min_ms": 145.02
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 506.751,
+        "hot_min_ms": 239.664
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          889.054,
+          45.901,
+          44.676
+        ],
+        "cold_ms": 889.054,
+        "hot_min_ms": 44.676,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.801,
+        "hot_min": 1.02
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.992,
+        "hot_min": 0.988
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 12,
+      "id": "Q12",
+      "sql": "SELECT SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          493.005,
+          97.397,
+          98.335
+        ],
+        "cold_ms": 493.005,
+        "hot_min_ms": 97.397,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 497.806,
+        "hot_min_ms": 100.631
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 536.891,
+        "hot_min_ms": 293.56
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 595.059,
+        "hot_min_ms": 483.306
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          911.272,
+          144.68,
+          134.361
+        ],
+        "cold_ms": 911.272,
+        "hot_min_ms": 134.361,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.848,
+        "hot_min": 1.38
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.01,
+        "hot_min": 1.033
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 13,
+      "id": "Q13",
+      "sql": "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          1077.529,
+          225.896,
+          229.74
+        ],
+        "cold_ms": 1077.529,
+        "hot_min_ms": 225.896,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 1063.149,
+        "hot_min_ms": 211.582
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 1267.086,
+        "hot_min_ms": 577.769
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 7300.057,
+        "hot_min_ms": 6711.645
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          1516.093,
+          242.617,
+          241.491
+        ],
+        "cold_ms": 1516.093,
+        "hot_min_ms": 241.491,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.407,
+        "hot_min": 1.069
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.987,
+        "hot_min": 0.937
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 14,
+      "id": "Q14",
+      "sql": "SELECT SearchEngineID, SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, SearchPhrase ORDER BY c DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          539.626,
+          139.206,
+          140.547
+        ],
+        "cold_ms": 539.626,
+        "hot_min_ms": 139.206,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 537.329,
+        "hot_min_ms": 152.17
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 653.499,
+        "hot_min_ms": 506.278
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 928.862,
+        "hot_min_ms": 836.832
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          1121.991,
+          148.844,
+          159.255
+        ],
+        "cold_ms": 1121.991,
+        "hot_min_ms": 148.844,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 2.079,
+        "hot_min": 1.069
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.996,
+        "hot_min": 1.093
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 15,
+      "id": "Q15",
+      "sql": "SELECT UserID, COUNT(*) FROM hits GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          495.673,
+          72.187,
+          74.519
+        ],
+        "cold_ms": 495.673,
+        "hot_min_ms": 72.187,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 496.413,
+        "hot_min_ms": 71.456
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 491.62,
+        "hot_min_ms": 199.036
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 486.291,
+        "hot_min_ms": 317.662
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          574.494,
+          148.624,
+          147.711
+        ],
+        "cold_ms": 574.494,
+        "hot_min_ms": 147.711,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.159,
+        "hot_min": 2.046
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.001,
+        "hot_min": 0.99
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 16,
+      "id": "Q16",
+      "sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          1008.761,
+          165.029,
+          163.144
+        ],
+        "cold_ms": 1008.761,
+        "hot_min_ms": 163.144,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 1192.476,
+        "hot_min_ms": 699.47
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 2155.487,
+        "hot_min_ms": 1771.31
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 4069.012,
+        "hot_min_ms": 3624.512
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          1504.162,
+          319.545,
+          319.522
+        ],
+        "cold_ms": 1504.162,
+        "hot_min_ms": 319.522,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.491,
+        "hot_min": 1.959
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.182,
+        "hot_min": 4.287
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 17,
+      "id": "Q17",
+      "sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          479.951,
+          42.175,
+          41.351
+        ],
+        "cold_ms": 479.951,
+        "hot_min_ms": 41.351,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 442.861,
+        "hot_min_ms": 30.553
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 454.804,
+        "hot_min_ms": 31.098
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 454.945,
+        "hot_min_ms": 51.903
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          1429.21,
+          241.563,
+          241.218
+        ],
+        "cold_ms": 1429.21,
+        "hot_min_ms": 241.218,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 2.978,
+        "hot_min": 5.833
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.923,
+        "hot_min": 0.739
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 18,
+      "id": "Q18",
+      "sql": "SELECT UserID, extract(minute FROM EventTime) AS m, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, m, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          2213.366,
+          258.967,
+          255.529
+        ],
+        "cold_ms": 2213.366,
+        "hot_min_ms": 255.529,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 2511.572,
+        "hot_min_ms": 1055.158
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 4002.644,
+        "hot_min_ms": 3273.102
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 7073.303,
+        "hot_min_ms": 6348.933
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          2641.405,
+          606.656,
+          640.525
+        ],
+        "cold_ms": 2641.405,
+        "hot_min_ms": 606.656,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.193,
+        "hot_min": 2.374
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.135,
+        "hot_min": 4.129
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 19,
+      "id": "Q19",
+      "sql": "SELECT UserID FROM hits WHERE UserID = 435090932899640449;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          433.514,
+          5.83,
+          5.694
+        ],
+        "cold_ms": 433.514,
+        "hot_min_ms": 5.694,
+        "row_count": 4,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 431.163,
+        "hot_min_ms": 5.593
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 433.897,
+        "hot_min_ms": 5.644
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 1112.053,
+        "hot_min_ms": 71.112
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          351.935,
+          3.896,
+          3.684
+        ],
+        "cold_ms": 351.935,
+        "hot_min_ms": 3.684,
+        "row_count": 4
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 0.812,
+        "hot_min": 0.647
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.995,
+        "hot_min": 0.982
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 20,
+      "id": "Q20",
+      "sql": "SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%';",
+      "trajectdb_v4": {
+        "runs_ms": [
+          2818.041,
+          70.997,
+          70.426
+        ],
+        "cold_ms": 2818.041,
+        "hot_min_ms": 70.426,
+        "row_count": 1,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 2789.763,
+        "hot_min_ms": 70.019
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 2726.138,
+        "hot_min_ms": 572.667
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 2597.884,
+        "hot_min_ms": 924.982
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          5622.783,
+          288.337,
+          286.671
+        ],
+        "cold_ms": 5622.783,
+        "hot_min_ms": 286.671,
+        "row_count": 1
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.995,
+        "hot_min": 4.071
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.99,
+        "hot_min": 0.994
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 21,
+      "id": "Q21",
+      "sql": "SELECT SearchPhrase, MIN(URL), COUNT(*) AS c FROM hits WHERE URL LIKE '%google%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          3144.405,
+          91.509,
+          94.074
+        ],
+        "cold_ms": 3144.405,
+        "hot_min_ms": 91.509,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 3134.413,
+        "hot_min_ms": 93.824
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 3100.568,
+        "hot_min_ms": 525.165
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 3031.568,
+        "hot_min_ms": 862.231
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          6254.162,
+          308.764,
+          296.471
+        ],
+        "cold_ms": 6254.162,
+        "hot_min_ms": 296.471,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.989,
+        "hot_min": 3.24
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.997,
+        "hot_min": 1.025
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 22,
+      "id": "Q22",
+      "sql": "SELECT SearchPhrase, MIN(URL), MIN(Title), COUNT(*) AS c, COUNT(DISTINCT UserID) FROM hits WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          5513.328,
+          248.111,
+          248.257
+        ],
+        "cold_ms": 5513.328,
+        "hot_min_ms": 248.111,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 5420.964,
+        "hot_min_ms": 157.747
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 5494.257,
+        "hot_min_ms": 1037.756
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 5446.064,
+        "hot_min_ms": 1721.731
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          6567.51,
+          376.781,
+          293.809
+        ],
+        "cold_ms": 6567.51,
+        "hot_min_ms": 293.809,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.191,
+        "hot_min": 1.184
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.983,
+        "hot_min": 0.636
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 23,
+      "id": "Q23",
+      "sql": "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          1257.78,
+          54.835,
+          31.925
+        ],
+        "cold_ms": 1257.78,
+        "hot_min_ms": 31.925,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 1250.073,
+        "hot_min_ms": 38.039
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 1631.821,
+        "hot_min_ms": 214.841
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 1868.479,
+        "hot_min_ms": 215.352
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          539.005,
+          29.707,
+          30.448
+        ],
+        "cold_ms": 539.005,
+        "hot_min_ms": 29.707,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 0.429,
+        "hot_min": 0.931
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.994,
+        "hot_min": 1.192
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 24,
+      "id": "Q24",
+      "sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          362.32,
+          16.979,
+          15.437
+        ],
+        "cold_ms": 362.32,
+        "hot_min_ms": 15.437,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 369.51,
+        "hot_min_ms": 20.588
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 425.284,
+        "hot_min_ms": 52.423
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 472.325,
+        "hot_min_ms": 87.56
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          196.796,
+          9.968,
+          9.2
+        ],
+        "cold_ms": 196.796,
+        "hot_min_ms": 9.2,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 0.543,
+        "hot_min": 0.596
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.02,
+        "hot_min": 1.334
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 25,
+      "id": "Q25",
+      "sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY SearchPhrase LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          477.961,
+          15.731,
+          18.781
+        ],
+        "cold_ms": 477.961,
+        "hot_min_ms": 15.731,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 582.592,
+        "hot_min_ms": 107.052
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 491.095,
+        "hot_min_ms": 207.146
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 1491.946,
+        "hot_min_ms": 806.842
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          883.496,
+          47.946,
+          47.14
+        ],
+        "cold_ms": 883.496,
+        "hot_min_ms": 47.14,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.848,
+        "hot_min": 2.997
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.219,
+        "hot_min": 6.805
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 26,
+      "id": "Q26",
+      "sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime, SearchPhrase LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          356.579,
+          18.036,
+          15.691
+        ],
+        "cold_ms": 356.579,
+        "hot_min_ms": 15.691,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 363.83,
+        "hot_min_ms": 21.015
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 424.665,
+        "hot_min_ms": 56.667
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 469.174,
+        "hot_min_ms": 96.214
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          195.646,
+          10.406,
+          11.77
+        ],
+        "cold_ms": 195.646,
+        "hot_min_ms": 10.406,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 0.549,
+        "hot_min": 0.663
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.02,
+        "hot_min": 1.339
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 27,
+      "id": "Q27",
+      "sql": "SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          2729.101,
+          67.947,
+          67.687
+        ],
+        "cold_ms": 2729.101,
+        "hot_min_ms": 67.687,
+        "row_count": 25,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 2743.975,
+        "hot_min_ms": 103.623
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 2729.499,
+        "hot_min_ms": 581.415
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 2670.954,
+        "hot_min_ms": 1697.85
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          5707.822,
+          194.658,
+          193.27
+        ],
+        "cold_ms": 5707.822,
+        "hot_min_ms": 193.27,
+        "row_count": 25
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 2.091,
+        "hot_min": 2.855
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.005,
+        "hot_min": 1.531
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 28,
+      "id": "Q28",
+      "sql": "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          2623.385,
+          323.26,
+          334.157
+        ],
+        "cold_ms": 2623.385,
+        "hot_min_ms": 323.26,
+        "row_count": 25,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 4499.148,
+        "hot_min_ms": 2373.03
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 4564.151,
+        "hot_min_ms": 2915.764
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 7939.91,
+        "hot_min_ms": 7530.749
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          4496.366,
+          3313.366,
+          3337.564
+        ],
+        "cold_ms": 4496.366,
+        "hot_min_ms": 3313.366,
+        "row_count": 25
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.714,
+        "hot_min": 10.25
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.715,
+        "hot_min": 7.341
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 29,
+      "id": "Q29",
+      "sql": "SELECT SUM(ResolutionWidth), SUM(ResolutionWidth + 1), SUM(ResolutionWidth + 2), SUM(ResolutionWidth + 3), SUM(ResolutionWidth + 4), SUM(ResolutionWidth + 5), SUM(ResolutionWidth + 6), SUM(ResolutionWidth + 7), SUM(ResolutionWidth + 8), SUM(ResolutionWidth + 9), SUM(ResolutionWidth + 10), SUM(ResolutionWidth + 11), SUM(ResolutionWidth + 12), SUM(ResolutionWidth + 13), SUM(ResolutionWidth + 14), SUM(ResolutionWidth + 15), SUM(ResolutionWidth + 16), SUM(ResolutionWidth + 17), SUM(ResolutionWidth + 18), SUM(ResolutionWidth + 19), SUM(ResolutionWidth + 20), SUM(ResolutionWidth + 21), SUM(ResolutionWidth + 22), SUM(ResolutionWidth + 23), SUM(ResolutionWidth + 24), SUM(ResolutionWidth + 25), SUM(ResolutionWidth + 26), SUM(ResolutionWidth + 27), SUM(ResolutionWidth + 28), SUM(ResolutionWidth + 29), SUM(ResolutionWidth + 30), SUM(ResolutionWidth + 31), SUM(ResolutionWidth + 32), SUM(ResolutionWidth + 33), SUM(ResolutionWidth + 34), SUM(ResolutionWidth + 35), SUM(ResolutionWidth + 36), SUM(ResolutionWidth + 37), SUM(ResolutionWidth + 38), SUM(ResolutionWidth + 39), SUM(ResolutionWidth + 40), SUM(ResolutionWidth + 41), SUM(ResolutionWidth + 42), SUM(ResolutionWidth + 43), SUM(ResolutionWidth + 44), SUM(ResolutionWidth + 45), SUM(ResolutionWidth + 46), SUM(ResolutionWidth + 47), SUM(ResolutionWidth + 48), SUM(ResolutionWidth + 49), SUM(ResolutionWidth + 50), SUM(ResolutionWidth + 51), SUM(ResolutionWidth + 52), SUM(ResolutionWidth + 53), SUM(ResolutionWidth + 54), SUM(ResolutionWidth + 55), SUM(ResolutionWidth + 56), SUM(ResolutionWidth + 57), SUM(ResolutionWidth + 58), SUM(ResolutionWidth + 59), SUM(ResolutionWidth + 60), SUM(ResolutionWidth + 61), SUM(ResolutionWidth + 62), SUM(ResolutionWidth + 63), SUM(ResolutionWidth + 64), SUM(ResolutionWidth + 65), SUM(ResolutionWidth + 66), SUM(ResolutionWidth + 67), SUM(ResolutionWidth + 68), SUM(ResolutionWidth + 69), SUM(ResolutionWidth + 70), SUM(ResolutionWidth + 71), SUM(ResolutionWidth + 72), SUM(ResolutionWidth + 73), SUM(ResolutionWidth + 74), SUM(ResolutionWidth + 75), SUM(ResolutionWidth + 76), SUM(ResolutionWidth + 77), SUM(ResolutionWidth + 78), SUM(ResolutionWidth + 79), SUM(ResolutionWidth + 80), SUM(ResolutionWidth + 81), SUM(ResolutionWidth + 82), SUM(ResolutionWidth + 83), SUM(ResolutionWidth + 84), SUM(ResolutionWidth + 85), SUM(ResolutionWidth + 86), SUM(ResolutionWidth + 87), SUM(ResolutionWidth + 88), SUM(ResolutionWidth + 89) FROM hits;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          160.93,
+          8.16,
+          8.052
+        ],
+        "cold_ms": 160.93,
+        "hot_min_ms": 8.052,
+        "row_count": 1,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 170.052,
+        "hot_min_ms": 9.764
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 160.152,
+        "hot_min_ms": 9.762
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 161.973,
+        "hot_min_ms": 16.265
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          260.163,
+          20.613,
+          20.102
+        ],
+        "cold_ms": 260.163,
+        "hot_min_ms": 20.102,
+        "row_count": 1
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.617,
+        "hot_min": 2.497
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.057,
+        "hot_min": 1.213
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 30,
+      "id": "Q30",
+      "sql": "SELECT SearchEngineID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, ClientIP ORDER BY c DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          1017.619,
+          83.486,
+          85.017
+        ],
+        "cold_ms": 1017.619,
+        "hot_min_ms": 83.486,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 1027.629,
+        "hot_min_ms": 86.563
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 1129.116,
+        "hot_min_ms": 363.081
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 1192.589,
+        "hot_min_ms": 887.454
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          1910.815,
+          140.636,
+          139.74
+        ],
+        "cold_ms": 1910.815,
+        "hot_min_ms": 139.74,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.878,
+        "hot_min": 1.674
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.01,
+        "hot_min": 1.037
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 31,
+      "id": "Q31",
+      "sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits WHERE SearchPhrase <> '' GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          2520.94,
+          102.114,
+          102.222
+        ],
+        "cold_ms": 2520.94,
+        "hot_min_ms": 102.114,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 2522.253,
+        "hot_min_ms": 103.983
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 2656.144,
+        "hot_min_ms": 556.304
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 2801.184,
+        "hot_min_ms": 1225.177
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          3353.521,
+          173.378,
+          170.377
+        ],
+        "cold_ms": 3353.521,
+        "hot_min_ms": 170.377,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.33,
+        "hot_min": 1.668
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.001,
+        "hot_min": 1.018
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 32,
+      "id": "Q32",
+      "sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          2381.567,
+          424.639,
+          432.735
+        ],
+        "cold_ms": 2381.567,
+        "hot_min_ms": 424.639,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 2378.068,
+        "hot_min_ms": 438.702
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 4597.127,
+        "hot_min_ms": 4002.319
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 9271.647,
+        "hot_min_ms": 8706.328
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          2814.536,
+          680.562,
+          709.358
+        ],
+        "cold_ms": 2814.536,
+        "hot_min_ms": 680.562,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.182,
+        "hot_min": 1.603
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.999,
+        "hot_min": 1.033
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 33,
+      "id": "Q33",
+      "sql": "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          3208.214,
+          552.878,
+          545.43
+        ],
+        "cold_ms": 3208.214,
+        "hot_min_ms": 545.43,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 3176.677,
+        "hot_min_ms": 537.763
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 3006.965,
+        "hot_min_ms": 1550.593
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 3240.144,
+        "hot_min_ms": 2375.008
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          5799.515,
+          624.267,
+          670.676
+        ],
+        "cold_ms": 5799.515,
+        "hot_min_ms": 624.267,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.808,
+        "hot_min": 1.145
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.99,
+        "hot_min": 0.986
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 34,
+      "id": "Q34",
+      "sql": "SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          3161.797,
+          549.605,
+          540.682
+        ],
+        "cold_ms": 3161.797,
+        "hot_min_ms": 540.682,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 3152.922,
+        "hot_min_ms": 529.466
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 2985.038,
+        "hot_min_ms": 1612.24
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 3152.187,
+        "hot_min_ms": 2377.576
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          5801.221,
+          714.137,
+          749.494
+        ],
+        "cold_ms": 5801.221,
+        "hot_min_ms": 714.137,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.835,
+        "hot_min": 1.321
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.997,
+        "hot_min": 0.979
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 35,
+      "id": "Q35",
+      "sql": "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 ORDER BY c DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          307.476,
+          55.753,
+          57.592
+        ],
+        "cold_ms": 307.476,
+        "hot_min_ms": 55.753,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 301.27,
+        "hot_min_ms": 55.851
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 292.652,
+        "hot_min_ms": 138.867
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 315.223,
+        "hot_min_ms": 216.887
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          420.743,
+          141.608,
+          136.871
+        ],
+        "cold_ms": 420.743,
+        "hot_min_ms": 136.871,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.368,
+        "hot_min": 2.455
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.98,
+        "hot_min": 1.002
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 36,
+      "id": "Q36",
+      "sql": "SELECT URL, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND URL <> '' GROUP BY URL ORDER BY PageViews DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          35.037,
+          12.919,
+          8.136
+        ],
+        "cold_ms": 35.037,
+        "hot_min_ms": 8.136,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 26.539,
+        "hot_min_ms": 7.06
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 47.94,
+        "hot_min_ms": 36.226
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 106.91,
+        "hot_min_ms": 35.463
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          63.772,
+          14.88,
+          15.605
+        ],
+        "cold_ms": 63.772,
+        "hot_min_ms": 14.88,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.82,
+        "hot_min": 1.829
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.757,
+        "hot_min": 0.868
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 37,
+      "id": "Q37",
+      "sql": "SELECT Title, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND Title <> '' GROUP BY Title ORDER BY PageViews DESC LIMIT 10;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          31.5,
+          6.593,
+          19.387
+        ],
+        "cold_ms": 31.5,
+        "hot_min_ms": 6.593,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 15.123,
+        "hot_min_ms": 5.439
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 24.027,
+        "hot_min_ms": 15.062
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 45.448,
+        "hot_min_ms": 32.684
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          41.254,
+          5.111,
+          4.72
+        ],
+        "cold_ms": 41.254,
+        "hot_min_ms": 4.72,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.31,
+        "hot_min": 0.716
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.48,
+        "hot_min": 0.825
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 38,
+      "id": "Q38",
+      "sql": "SELECT URL, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          56.503,
+          22.779,
+          7.275
+        ],
+        "cold_ms": 56.503,
+        "hot_min_ms": 7.275,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 36.037,
+        "hot_min_ms": 7.254
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 62.89,
+        "hot_min_ms": 20.572
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 66.603,
+        "hot_min_ms": 42.876
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          57.014,
+          7.937,
+          7.589
+        ],
+        "cold_ms": 57.014,
+        "hot_min_ms": 7.589,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.009,
+        "hot_min": 1.043
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.638,
+        "hot_min": 0.997
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 39,
+      "id": "Q39",
+      "sql": "SELECT TraficSourceID, SearchEngineID, AdvEngineID, CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src, URL AS Dst, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          70.272,
+          37.585,
+          65.988
+        ],
+        "cold_ms": 70.272,
+        "hot_min_ms": 37.585,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 61.0,
+        "hot_min_ms": 30.764
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 141.927,
+        "hot_min_ms": 106.878
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 251.303,
+        "hot_min_ms": 103.56
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          112.848,
+          31.304,
+          28.839
+        ],
+        "cold_ms": 112.848,
+        "hot_min_ms": 28.839,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 1.606,
+        "hot_min": 0.767
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.868,
+        "hot_min": 0.819
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 40,
+      "id": "Q40",
+      "sql": "SELECT URLHash, EventDate, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, EventDate ORDER BY PageViews DESC LIMIT 10 OFFSET 100;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          113.291,
+          10.607,
+          10.418
+        ],
+        "cold_ms": 113.291,
+        "hot_min_ms": 10.418,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 59.404,
+        "hot_min_ms": 23.77
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 57.973,
+        "hot_min_ms": 24.318
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 57.766,
+        "hot_min_ms": 19.786
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          43.885,
+          3.332,
+          3.127
+        ],
+        "cold_ms": 43.885,
+        "hot_min_ms": 3.127,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 0.387,
+        "hot_min": 0.3
+      },
+      "speedup_v3_to_v4": {
+        "cold": 0.524,
+        "hot_min": 2.282
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 41,
+      "id": "Q41",
+      "sql": "SELECT WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight ORDER BY PageViews DESC LIMIT 10 OFFSET 10000;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          76.476,
+          11.663,
+          11.796
+        ],
+        "cold_ms": 76.476,
+        "hot_min_ms": 11.663,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 80.357,
+        "hot_min_ms": 11.904
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 37.248,
+        "hot_min_ms": 9.273
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 39.561,
+        "hot_min_ms": 17.327
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          42.836,
+          3.481,
+          3.001
+        ],
+        "cold_ms": 42.836,
+        "hot_min_ms": 3.001,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 0.56,
+        "hot_min": 0.257
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.051,
+        "hot_min": 1.021
+      },
+      "parity": "UNVERIFIED"
+    },
+    {
+      "index": 42,
+      "id": "Q42",
+      "sql": "SELECT DATE_TRUNC('minute', EventTime) AS M, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-14' AND EventDate <= '2013-07-15' AND IsRefresh = 0 AND DontCountHits = 0 GROUP BY DATE_TRUNC('minute', EventTime) ORDER BY DATE_TRUNC('minute', EventTime) LIMIT 10 OFFSET 1000;",
+      "trajectdb_v4": {
+        "runs_ms": [
+          55.766,
+          4.92,
+          4.801
+        ],
+        "cold_ms": 55.766,
+        "hot_min_ms": 4.801,
+        "row_count": 10,
+        "status": "OK"
+      },
+      "trajectdb_v3_baseline": {
+        "cold_ms": 58.316,
+        "hot_min_ms": 4.856
+      },
+      "trajectdb_v2_baseline": {
+        "cold_ms": 40.3,
+        "hot_min_ms": 37.791
+      },
+      "trajectdb_v1_baseline": {
+        "cold_ms": 58.715,
+        "hot_min_ms": 37.806
+      },
+      "duckdb_2_0_1_same_vm": {
+        "runs_ms": [
+          52.355,
+          3.875,
+          3.481
+        ],
+        "cold_ms": 52.355,
+        "hot_min_ms": 3.481,
+        "row_count": 10
+      },
+      "speedup_v4_vs_duckdb": {
+        "cold": 0.939,
+        "hot_min": 0.725
+      },
+      "speedup_v3_to_v4": {
+        "cold": 1.046,
+        "hot_min": 1.011
+      },
+      "parity": "UNVERIFIED"
+    }
+  ]
+}

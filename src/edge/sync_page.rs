@@ -1,0 +1,422 @@
+//! Receiver-relative sync. A page is a prefix of a deterministic dependency
+//! order: chunks, recipes, parent-first nodes, spans, memories, edges.
+use super::*;
+
+// Leave room for the JSON envelope and worst-case LZ4 overhead in a 32 MiB
+// WAL frame. Track raw chunk bytes separately from serialized wire bytes.
+const PAGE_BYTES: usize = MAX_EDGE_WAL_FRAME_BYTES * 3 / 4;
+
+struct Page {
+    delta: EdgeSyncDelta,
+    skip: usize,
+    consumed: usize,
+    wire: usize,
+    raw: usize,
+}
+
+impl Page {
+    fn new(seq: u64, cursor: usize) -> Self {
+        Self {
+            delta: EdgeSyncDelta {
+                sync_seq: seq,
+                ..Default::default()
+            },
+            skip: cursor,
+            consumed: 0,
+            wire: 512,
+            raw: 0,
+        }
+    }
+
+    // The caller stops at the first item that won't fit, before considering
+    // anything that might depend on it. The cursor never counts receiver rows.
+    #[inline(never)]
+    fn accepts(&mut self, wire: usize, raw: usize) -> bool {
+        if self.consumed < self.skip {
+            self.consumed += 1;
+            return false;
+        }
+        if self.wire.saturating_add(wire) > PAGE_BYTES
+            || self.raw.saturating_add(raw) > MAX_EDGE_SNAPSHOT_BYTES
+            || self.consumed - self.skip >= MAX_SYNC_DELTA_ITEMS
+        {
+            self.delta.has_more = true;
+            if self.consumed != self.skip {
+                self.delta.next_cursor = Some(self.consumed);
+            }
+            return false;
+        }
+        self.wire += wire;
+        self.raw += raw;
+        self.consumed += 1;
+        true
+    }
+}
+
+// JSON escapes can turn a control byte into six bytes. Count common printable
+// strings exactly so large text identifiers aren't charged a sixfold penalty.
+#[inline(never)]
+fn escaped(s: &str) -> usize {
+    let mut total = 0usize;
+    for &b in s.as_bytes() {
+        total += match b {
+            0..=31 => 6,
+            b'"' | b'\\' => 2,
+            _ => 1,
+        };
+    }
+    total
+}
+
+#[inline(never)]
+pub(super) fn edge_hash(from: &str, relation: &str, to: &str) -> [u8; 32] {
+    let mut h = Blake3Hasher::new();
+    h.update(b"TEDG-EDGE\0");
+    for field in [from, relation, to] {
+        hash_len_str(&mut h, field);
+    }
+    h.finalize()
+}
+
+#[inline(never)]
+fn refill_hash_set(set: &mut HashSet<[u8; 32]>, hashes: &[String]) {
+    set.clear();
+    for s in hashes {
+        if let Ok(h) = parse_hash32(s) {
+            set.insert(h);
+        }
+    }
+}
+
+// Keyed by 256-bit BLAKE3 ID digest to share existing HashMap<[u8; 32], usize>
+// code across the span and memory inventories without extra WASM table types.
+#[inline(never)]
+fn refill_positions(map: &mut HashMap<[u8; 32], usize>, ids: &[String], hash_len: usize) {
+    map.clear();
+    let n = ids.len().min(hash_len);
+    for (i, id) in ids[..n].iter().enumerate() {
+        map.entry(blake3::hash(id.as_bytes())).or_insert(i);
+    }
+}
+
+#[inline(never)]
+fn key_requested(keys: Option<&HashSet<[u8; 32]>>, prefix: &[u8], id: &str) -> bool {
+    let Some(set) = keys else {
+        return true;
+    };
+    let mut h = Blake3Hasher::new();
+    h.update(prefix);
+    h.update(id.as_bytes());
+    set.contains(&h.finalize())
+}
+
+#[inline(never)]
+fn record_opt_blobs(set: &mut HashSet<[u8; 32]>, blobs: &[Option<[u8; 32]>]) {
+    for &bh in blobs.iter().flatten() {
+        set.insert(bh);
+    }
+}
+
+impl TrajectEdgeDb {
+    #[inline(never)]
+    pub(super) fn memory_edge_hash(&self, e: &InternalMemoryEdge) -> [u8; 32] {
+        edge_hash(&e.from_id, self.strings.resolve(e.relation_id), &e.to_id)
+    }
+
+    /// First page for pre-manifest callers. Counts cannot identify which spans
+    /// are present and are ignored. If `has_more`, apply this page and continue
+    /// with [`Self::build_sync_delta_page`] and its `next_cursor`.
+    #[must_use = "Check has_more and continue with build_sync_delta_page using next_cursor"]
+    pub fn build_sync_delta(
+        &self,
+        known: &HashSet<String>,
+        _since_span_count: usize,
+    ) -> EdgeSyncDelta {
+        self.build_sync_delta_page(known, 0)
+    }
+
+    /// Page through the chunk-only compatibility format. Keep the sender and
+    /// original chunk set fixed until `has_more` is false. New callers should use
+    /// [`Self::build_sync_page`] with the receiver's complete manifest.
+    pub fn build_sync_delta_page(&self, known: &HashSet<String>, cursor: usize) -> EdgeSyncDelta {
+        let mut chunk_hashes = Vec::with_capacity(known.len());
+        for h in known {
+            chunk_hashes.push(h.clone());
+        }
+        let remote = EdgeSyncManifest {
+            chunk_hashes,
+            ..Default::default()
+        };
+        self.build_sync_page(&remote, cursor)
+    }
+
+    /// Use the same receiver manifest and unchanged sender for each page.
+    /// Apply a page before passing its next_cursor. Restart from a fresh
+    /// manifest if either peer changes independently during the exchange.
+    pub fn build_sync_page(&self, remote: &EdgeSyncManifest, cursor: usize) -> EdgeSyncDelta {
+        self.sync_page_inner(remote, None, &[], cursor)
+    }
+
+    /// First page for the keys returned by Prolly reconciliation.
+    pub fn build_sync_delta_for_keys(&self, keys: &[String]) -> EdgeSyncDelta {
+        self.build_sync_page_for_keys(keys, 0)
+    }
+
+    #[inline(never)]
+    pub fn build_sync_page_for_keys(&self, keys: &[String], cursor: usize) -> EdgeSyncDelta {
+        let mut key_set = HashSet::with_capacity(keys.len());
+        let mut extra_nodes = Vec::new();
+        for k in keys {
+            key_set.insert(blake3::hash(k.as_bytes()));
+            if let Some(hex) = k.strip_prefix("node:")
+                && let Ok(h) = parse_hash32(hex)
+            {
+                extra_nodes.push(h);
+            }
+        }
+        self.sync_page_inner(
+            &EdgeSyncManifest::default(),
+            Some(&key_set),
+            &extra_nodes,
+            cursor,
+        )
+    }
+
+    #[inline(never)]
+    fn sync_page_inner(
+        &self,
+        remote: &EdgeSyncManifest,
+        keys: Option<&HashSet<[u8; 32]>>,
+        extra_nodes: &[[u8; 32]],
+        cursor: usize,
+    ) -> EdgeSyncDelta {
+        let mut page = Page::new(self.next_seq, cursor);
+        let mut known_set = HashSet::new();
+        let mut pos_map = HashMap::new();
+        let mut required_nodes = HashSet::new();
+        let mut referenced = HashSet::new();
+
+        refill_positions(&mut pos_map, &remote.span_ids, remote.span_hashes.len());
+        let mut spans = Vec::new();
+        for span in &self.spans {
+            // Apply and Prolly use the first local occurrence. Record it in
+            // known_set before the known-hash test so retries skip later copies.
+            let sid_hash = blake3::hash(span.span_id.as_bytes());
+            if !known_set.insert(sid_hash)
+                || !key_requested(keys, b"span:", &span.span_id)
+                || pos_map.get(&sid_hash).is_some_and(|&i| {
+                    parse_hash32(&remote.span_hashes[i]).ok()
+                        == Some(self.canonical_span_hash(span))
+                })
+            {
+                continue;
+            }
+            if let Some(head) = span.prompt_head_hash {
+                self.collect_ancestors(head, &mut required_nodes);
+            }
+            record_opt_blobs(
+                &mut referenced,
+                &[
+                    span.tool_args_blob,
+                    span.tool_result_blob,
+                    span.error_blob,
+                    span.output_blob,
+                    span.attrs_blob,
+                ],
+            );
+            spans.push(span);
+        }
+
+        for &hash in extra_nodes {
+            self.collect_ancestors(hash, &mut required_nodes);
+        }
+        known_set.clear();
+        for s in &remote.merkle_heads {
+            if let Ok(head) = parse_hash32(s) {
+                self.collect_ancestors(head, &mut known_set);
+            }
+        }
+        let mut nodes = Vec::new();
+        for h in &required_nodes {
+            if !known_set.contains(h)
+                && let Some(n) = self.merkle_nodes.get(h)
+            {
+                referenced.insert(n.content_blob);
+                nodes.push((*h, n));
+            }
+        }
+        drop(required_nodes);
+        sort_sync_merkle_nodes(&mut nodes);
+
+        refill_positions(&mut pos_map, &remote.memory_ids, remote.memory_hashes.len());
+        let mut memories: Vec<&str> = Vec::new();
+        for (id, mem) in &self.memories {
+            if key_requested(keys, b"mem:", id)
+                && !pos_map
+                    .get(&blake3::hash(id.as_bytes()))
+                    .is_some_and(|&i| {
+                        parse_hash32(&remote.memory_hashes[i]).ok()
+                            == Some(self.canonical_memory_hash(mem, &[]))
+                    })
+            {
+                referenced.insert(mem.content_blob);
+                memories.push(id.as_str());
+            }
+        }
+        drop(pos_map);
+        heapsort_ord(&mut memories);
+
+        refill_hash_set(&mut known_set, &remote.chunk_hashes);
+        let mut chunk_keys: Vec<&[u8; 32]> = Vec::new();
+        let mut shipped = HashSet::new();
+        for hash in self.chunks.chunks.keys() {
+            if !known_set.contains(hash)
+                && (keys.is_none() || key_requested(keys, b"chunk:", &hex_encode(hash)))
+            {
+                chunk_keys.push(hash);
+                shipped.insert(*hash);
+            }
+        }
+        heapsort_ord(&mut chunk_keys);
+
+        refill_hash_set(&mut known_set, &remote.blob_hashes);
+        let mut blobs: Vec<&[u8; 32]> = Vec::new();
+        for (hash, b) in &self.chunks.blobs {
+            if known_set.contains(hash) {
+                continue;
+            }
+            let mut any_shipped = false;
+            let mut all_shipped = true;
+            for ch in &b.chunk_hashes {
+                if shipped.contains(ch) {
+                    any_shipped = true;
+                } else {
+                    all_shipped = false;
+                }
+            }
+            // Single-chunk recipes for an already-known chunk are synthesized by apply.
+            if (referenced.contains(hash) && b.chunk_hashes.len() != 1)
+                || (keys.is_none() && b.chunk_hashes.len() != 1)
+                || (any_shipped && (keys.is_none() || all_shipped))
+            {
+                blobs.push(hash);
+            }
+        }
+        drop(shipped);
+        drop(referenced);
+        heapsort_ord(&mut blobs);
+        refill_hash_set(&mut known_set, &remote.edge_hashes);
+
+        'emit: {
+            for &hash in &chunk_keys {
+                let chunk = &self.chunks.chunks[hash];
+                if page.accepts(
+                    160 + 4 * chunk.compressed.len().div_ceil(3),
+                    chunk.raw_len as usize,
+                ) {
+                    page.delta.chunks.push(EdgeSyncChunk {
+                        hash: hex_encode(hash),
+                        raw_len: chunk.raw_len,
+                        lz4_bytes: chunk.compressed.clone(),
+                    });
+                } else if page.delta.has_more {
+                    break 'emit;
+                }
+            }
+            for &hash in &blobs {
+                let blob = &self.chunks.blobs[hash];
+                let cost = if blob.chunk_hashes.len() > MAX_SYNC_DELTA_ITEMS {
+                    usize::MAX
+                } else {
+                    192 + 67 * blob.chunk_hashes.len()
+                };
+                if page.accepts(cost, 0) {
+                    let mut chunk_hashes = Vec::with_capacity(blob.chunk_hashes.len());
+                    for h in &blob.chunk_hashes {
+                        chunk_hashes.push(hex_encode(h));
+                    }
+                    page.delta.blobs.push(EdgeSyncBlob {
+                        hash: hex_encode(hash),
+                        raw_len: blob.raw_len,
+                        chunk_hashes,
+                    });
+                } else if page.delta.has_more {
+                    break 'emit;
+                }
+            }
+            for (hash, node) in nodes {
+                if page.accepts(448 + escaped(self.strings.resolve(node.role_id)), 0) {
+                    page.delta.merkle_nodes.push(self.node_to_sync(hash, node));
+                } else if page.delta.has_more {
+                    break 'emit;
+                }
+            }
+            for s in spans {
+                // Includes six optional 64-hex references and two full f64 displays.
+                let mut wire =
+                    1800 + escaped(&s.span_id) + s.parent_span_id.as_deref().map_or(0, escaped);
+                for sid in [s.trace_id_str, s.name_id, s.kind_id, s.status_id] {
+                    wire += escaped(self.strings.resolve(sid));
+                }
+                if let Some(sid) = s.model_id {
+                    wire += escaped(self.strings.resolve(sid));
+                }
+                if let Some(sid) = s.tool_name_id {
+                    wire += escaped(self.strings.resolve(sid));
+                }
+                if page.accepts(wire, 0) {
+                    page.delta.spans.push(self.span_to_sync(s));
+                } else if page.delta.has_more {
+                    break 'emit;
+                }
+            }
+            for id in memories {
+                let mem = &self.memories[id];
+                let dim = mem
+                    .vec_hash
+                    .and_then(|h| self.vector_pool.get(&h))
+                    .map_or(0, |v| v.dim as usize);
+                let wire =
+                    512 + escaped(id) + escaped(self.strings.resolve(mem.user_id_str)) + 72 * dim;
+                if page.accepts(wire, 0) {
+                    page.delta.memories.push(self.memory_to_sync(mem));
+                } else if page.delta.has_more {
+                    break 'emit;
+                }
+            }
+            for edge in &self.memory_edges {
+                if (!key_requested(keys, b"mem:", &edge.from_id)
+                    && !key_requested(keys, b"mem:", &edge.to_id))
+                    || known_set.contains(&self.memory_edge_hash(edge))
+                {
+                    continue;
+                }
+                let relation = self.strings.resolve(edge.relation_id);
+                if page.accepts(
+                    80 + escaped(&edge.from_id) + escaped(relation) + escaped(&edge.to_id),
+                    0,
+                ) {
+                    page.delta.memory_edges.push(EdgeMemoryEdge {
+                        from_id: edge.from_id.clone(),
+                        relation: relation.into(),
+                        to_id: edge.to_id.clone(),
+                    });
+                } else if page.delta.has_more {
+                    break 'emit;
+                }
+            }
+        }
+        page.delta
+    }
+
+    #[inline(never)]
+    fn collect_ancestors(&self, head: [u8; 32], out: &mut HashSet<[u8; 32]>) {
+        let mut current = Some(head);
+        while let Some(h) = current {
+            if !out.insert(h) {
+                break;
+            }
+            current = self.merkle_nodes.get(&h).and_then(|n| n.parent);
+        }
+    }
+}

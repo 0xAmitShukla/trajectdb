@@ -1,0 +1,3093 @@
+{
+  "binary": "target/release/trajectdb",
+  "parquet": "benchmarks/searchbench/data/otel_logs_10m/part_000.parquet",
+  "row_count": 10000000,
+  "storage_backend": "local_disk",
+  "stored_bytes": 502585881,
+  "stored_mib": 479.3,
+  "layout": {
+    "num_segments": 404,
+    "active_seg_ids": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      130,
+      131,
+      132,
+      133,
+      134,
+      135,
+      136,
+      137,
+      138,
+      139,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      148,
+      149,
+      150,
+      151,
+      152,
+      153,
+      154,
+      155,
+      156,
+      157,
+      158,
+      159,
+      160,
+      161,
+      162,
+      163,
+      164,
+      165,
+      166,
+      167,
+      168,
+      169,
+      170,
+      171,
+      172,
+      173,
+      174,
+      175,
+      176,
+      177,
+      178,
+      179,
+      180,
+      181,
+      182,
+      183,
+      184,
+      185,
+      186,
+      187,
+      188,
+      189,
+      190,
+      191,
+      192,
+      193,
+      194,
+      195,
+      196,
+      197,
+      198,
+      199,
+      200,
+      201,
+      202,
+      203,
+      204,
+      205,
+      206,
+      207,
+      208,
+      209,
+      210,
+      211,
+      212,
+      213,
+      214,
+      215,
+      216,
+      217,
+      218,
+      219,
+      220,
+      221,
+      222,
+      223,
+      224,
+      225,
+      226,
+      227,
+      228,
+      229,
+      230,
+      231,
+      232,
+      233,
+      234,
+      235,
+      236,
+      237,
+      238,
+      239,
+      240,
+      241,
+      242,
+      243,
+      244,
+      245,
+      246,
+      247,
+      248,
+      249,
+      250,
+      251,
+      252,
+      253,
+      254,
+      255,
+      256,
+      257,
+      258,
+      259,
+      260,
+      261,
+      262,
+      263,
+      264,
+      265,
+      266,
+      267,
+      268,
+      269,
+      270,
+      271,
+      272,
+      273,
+      274,
+      275,
+      276,
+      277,
+      278,
+      279,
+      280,
+      281,
+      282,
+      283,
+      284,
+      285,
+      286,
+      287,
+      288,
+      289,
+      290,
+      291,
+      292,
+      293,
+      294,
+      295,
+      296,
+      297,
+      298,
+      299,
+      300,
+      301,
+      302,
+      303,
+      304,
+      305,
+      306,
+      307,
+      308,
+      309,
+      310,
+      311,
+      312,
+      313,
+      314,
+      315,
+      316,
+      317,
+      318,
+      319,
+      320,
+      321,
+      322,
+      323,
+      324,
+      325,
+      326,
+      327,
+      328,
+      329,
+      330,
+      331,
+      332,
+      333,
+      334,
+      335,
+      336,
+      337,
+      338,
+      339,
+      340,
+      341,
+      342,
+      343,
+      344,
+      345,
+      346,
+      347,
+      348,
+      349,
+      350,
+      351,
+      352,
+      353,
+      354,
+      355,
+      356,
+      357,
+      358,
+      359,
+      360,
+      361,
+      362,
+      363,
+      364,
+      365,
+      366,
+      367,
+      368,
+      369,
+      370,
+      371,
+      372,
+      373,
+      374,
+      375,
+      376,
+      377,
+      378,
+      379,
+      380,
+      381,
+      382,
+      383,
+      384,
+      385,
+      386,
+      387,
+      388,
+      389,
+      390,
+      391,
+      392,
+      393,
+      394,
+      395,
+      396,
+      397,
+      398,
+      399,
+      400,
+      401,
+      402,
+      403,
+      404
+    ],
+    "ctseg_files": 404,
+    "ctidx_files": 404,
+    "ctseg_bytes": 276362832,
+    "ctidx_bytes": 201334557,
+    "ctseg_mib": 263.56,
+    "ctidx_mib": 192.01
+  },
+  "benchmark_config": {
+    "cold_restart_mode": "round",
+    "query_cache_disabled": true,
+    "query_cache_hits_observed": 0,
+    "os_page_cache_dropped": false,
+    "tries": 3,
+    "rounds": 1
+  },
+  "geomean_ms": {
+    "all_92_cold": 10.73,
+    "all_92_hot": 9.52
+  },
+  "ddl": {
+    "exact_ddl_with_text_index_status": 200,
+    "exact_ddl_with_text_index_resp": "CREATE TABLE otel_logs\t15\n"
+  },
+  "ingest": {
+    "rows_ingested": 10000000,
+    "ingest_and_optimize_secs": 234.564,
+    "optimize_secs": 0.0,
+    "optimize_skipped": true,
+    "rows_per_sec": 42632.3
+  },
+  "summary": {
+    "EXACT_MATCH": 0,
+    "MISMATCH": 0,
+    "PARSE_ERROR": 0,
+    "EXEC_ERROR": 0,
+    "TIMEOUT": 0,
+    "OK": 0,
+    "NO_ORACLE": 92
+  },
+  "results": {
+    "Q01": {
+      "id": "Q01",
+      "task": "count",
+      "filter": "term",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1050294
+      ],
+      "timings_ms": [
+        11.74,
+        7.23,
+        6.71
+      ],
+      "cold_ms": 11.74,
+      "hot_ms": 6.71
+    },
+    "Q02": {
+      "id": "Q02",
+      "task": "count",
+      "filter": "term",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        17504
+      ],
+      "timings_ms": [
+        6.39,
+        7.6,
+        6.21
+      ],
+      "cold_ms": 6.39,
+      "hot_ms": 6.21
+    },
+    "Q03": {
+      "id": "Q03",
+      "task": "count",
+      "filter": "and",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        826852
+      ],
+      "timings_ms": [
+        11.42,
+        8.9,
+        9.88
+      ],
+      "cold_ms": 11.42,
+      "hot_ms": 8.9
+    },
+    "Q04": {
+      "id": "Q04",
+      "task": "count",
+      "filter": "and",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        480411
+      ],
+      "timings_ms": [
+        11.43,
+        10.49,
+        10.93
+      ],
+      "cold_ms": 11.43,
+      "hot_ms": 10.49
+    },
+    "Q05": {
+      "id": "Q05",
+      "task": "count",
+      "filter": "and",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        10890
+      ],
+      "timings_ms": [
+        10.8,
+        10.54,
+        10.82
+      ],
+      "cold_ms": 10.8,
+      "hot_ms": 10.54
+    },
+    "Q06": {
+      "id": "Q06",
+      "task": "count",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1541429
+      ],
+      "timings_ms": [
+        8.77,
+        8.61,
+        7.95
+      ],
+      "cold_ms": 8.77,
+      "hot_ms": 7.95
+    },
+    "Q07": {
+      "id": "Q07",
+      "task": "count",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        743956
+      ],
+      "timings_ms": [
+        8.36,
+        7.02,
+        8.29
+      ],
+      "cold_ms": 8.36,
+      "hot_ms": 7.02
+    },
+    "Q08": {
+      "id": "Q08",
+      "task": "count",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        126337
+      ],
+      "timings_ms": [
+        7.69,
+        9.03,
+        7.89
+      ],
+      "cold_ms": 7.69,
+      "hot_ms": 7.89
+    },
+    "Q09": {
+      "id": "Q09",
+      "task": "count",
+      "filter": "or,minmatch",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        979117
+      ],
+      "timings_ms": [
+        21.18,
+        21.01,
+        20.68
+      ],
+      "cold_ms": 21.18,
+      "hot_ms": 20.68
+    },
+    "Q10": {
+      "id": "Q10",
+      "task": "count",
+      "filter": "phrase",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        359777
+      ],
+      "timings_ms": [
+        14.02,
+        12.67,
+        12.29
+      ],
+      "cold_ms": 14.02,
+      "hot_ms": 12.29
+    },
+    "Q11": {
+      "id": "Q11",
+      "task": "count",
+      "filter": "phrase",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        359777
+      ],
+      "timings_ms": [
+        22.64,
+        21.78,
+        22.59
+      ],
+      "cold_ms": 22.64,
+      "hot_ms": 21.78
+    },
+    "Q12": {
+      "id": "Q12",
+      "task": "count",
+      "filter": "phrase",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        10890
+      ],
+      "timings_ms": [
+        16.9,
+        16.26,
+        15.87
+      ],
+      "cold_ms": 16.9,
+      "hot_ms": 15.87
+    },
+    "Q13": {
+      "id": "Q13",
+      "task": "count",
+      "filter": "phrase,proximity",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        826844
+      ],
+      "timings_ms": [
+        14.47,
+        14.78,
+        15.42
+      ],
+      "cold_ms": 14.47,
+      "hot_ms": 14.78
+    },
+    "Q14": {
+      "id": "Q14",
+      "task": "count",
+      "filter": "phrase,or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        930421
+      ],
+      "timings_ms": [
+        24.26,
+        24.2,
+        24.52
+      ],
+      "cold_ms": 24.26,
+      "hot_ms": 24.2
+    },
+    "Q15": {
+      "id": "Q15",
+      "task": "count",
+      "filter": "phrase,and",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        68630
+      ],
+      "timings_ms": [
+        22.27,
+        21.23,
+        21.86
+      ],
+      "cold_ms": 22.27,
+      "hot_ms": 21.23
+    },
+    "Q16": {
+      "id": "Q16",
+      "task": "count",
+      "filter": "regexp",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        639274
+      ],
+      "timings_ms": [
+        5.21,
+        3.97,
+        3.19
+      ],
+      "cold_ms": 5.21,
+      "hot_ms": 3.19
+    },
+    "Q17": {
+      "id": "Q17",
+      "task": "count",
+      "filter": "regexp",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        894577
+      ],
+      "timings_ms": [
+        6.18,
+        5.36,
+        4.42
+      ],
+      "cold_ms": 6.18,
+      "hot_ms": 4.42
+    },
+    "Q18": {
+      "id": "Q18",
+      "task": "count",
+      "filter": "regexp",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        276881
+      ],
+      "timings_ms": [
+        3.81,
+        4.8,
+        4.39
+      ],
+      "cold_ms": 3.81,
+      "hot_ms": 4.39
+    },
+    "Q19": {
+      "id": "Q19",
+      "task": "count",
+      "filter": "regexp",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        539170
+      ],
+      "timings_ms": [
+        9.06,
+        8.88,
+        8.53
+      ],
+      "cold_ms": 9.06,
+      "hot_ms": 8.53
+    },
+    "Q20": {
+      "id": "Q20",
+      "task": "count",
+      "filter": "prefix",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        276881
+      ],
+      "timings_ms": [
+        4.36,
+        3.81,
+        3.41
+      ],
+      "cold_ms": 4.36,
+      "hot_ms": 3.41
+    },
+    "Q21": {
+      "id": "Q21",
+      "task": "count",
+      "filter": "prefix",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        639274
+      ],
+      "timings_ms": [
+        2.86,
+        3.98,
+        3.21
+      ],
+      "cold_ms": 2.86,
+      "hot_ms": 3.21
+    },
+    "Q22": {
+      "id": "Q22",
+      "task": "count",
+      "filter": "fuzzy",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        276256
+      ],
+      "timings_ms": [
+        9.93,
+        10.9,
+        10.75
+      ],
+      "cold_ms": 9.93,
+      "hot_ms": 10.75
+    },
+    "Q23": {
+      "id": "Q23",
+      "task": "count",
+      "filter": "fuzzy",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        276256
+      ],
+      "timings_ms": [
+        17.2,
+        15.76,
+        15.81
+      ],
+      "cold_ms": 17.2,
+      "hot_ms": 15.76
+    },
+    "Q24": {
+      "id": "Q24",
+      "task": "count",
+      "filter": "fuzzy,prefix",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        276256
+      ],
+      "timings_ms": [
+        6.47,
+        6.18,
+        6.48
+      ],
+      "cold_ms": 6.47,
+      "hot_ms": 6.18
+    },
+    "Q25": {
+      "id": "Q25",
+      "task": "count",
+      "filter": "like",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        276881
+      ],
+      "timings_ms": [
+        4.42,
+        3.93,
+        4.7
+      ],
+      "cold_ms": 4.42,
+      "hot_ms": 3.93
+    },
+    "Q26": {
+      "id": "Q26",
+      "task": "count",
+      "filter": "like",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1181664
+      ],
+      "timings_ms": [
+        7.57,
+        6.4,
+        6.92
+      ],
+      "cold_ms": 7.57,
+      "hot_ms": 6.4
+    },
+    "Q27": {
+      "id": "Q27",
+      "task": "count",
+      "filter": "like",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        276532
+      ],
+      "timings_ms": [
+        4.7,
+        4.46,
+        5.01
+      ],
+      "cold_ms": 4.7,
+      "hot_ms": 4.46
+    },
+    "Q28": {
+      "id": "Q28",
+      "task": "count",
+      "filter": "and,negation",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        569883
+      ],
+      "timings_ms": [
+        7.51,
+        8.75,
+        7.79
+      ],
+      "cold_ms": 7.51,
+      "hot_ms": 7.79
+    },
+    "Q29": {
+      "id": "Q29",
+      "task": "count",
+      "filter": "or,negation",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1061011
+      ],
+      "timings_ms": [
+        10.15,
+        9.02,
+        10.35
+      ],
+      "cold_ms": 10.15,
+      "hot_ms": 9.02
+    },
+    "Q30": {
+      "id": "Q30",
+      "task": "count",
+      "filter": "term,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1050294
+      ],
+      "timings_ms": [
+        11.5,
+        10.4,
+        10.6
+      ],
+      "cold_ms": 11.5,
+      "hot_ms": 10.4
+    },
+    "Q31": {
+      "id": "Q31",
+      "task": "count",
+      "filter": "and,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1457655
+      ],
+      "timings_ms": [
+        15.99,
+        7.7,
+        7.82
+      ],
+      "cold_ms": 15.99,
+      "hot_ms": 7.7
+    },
+    "Q32": {
+      "id": "Q32",
+      "task": "count",
+      "filter": "or,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        126337
+      ],
+      "timings_ms": [
+        11.75,
+        12.15,
+        12.14
+      ],
+      "cold_ms": 11.75,
+      "hot_ms": 12.14
+    },
+    "Q33": {
+      "id": "Q33",
+      "task": "top_k",
+      "filter": "term",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "payment",
+        "Charge request received."
+      ],
+      "timings_ms": [
+        25.77,
+        22.31,
+        21.94
+      ],
+      "cold_ms": 25.77,
+      "hot_ms": 21.94
+    },
+    "Q34": {
+      "id": "Q34",
+      "task": "top_k",
+      "filter": "term",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.765851413",
+        "frontend",
+        "  details: 'Connection dropped',"
+      ],
+      "timings_ms": [
+        25.15,
+        20.41,
+        18.71
+      ],
+      "cold_ms": 25.15,
+      "hot_ms": 18.71
+    },
+    "Q35": {
+      "id": "Q35",
+      "task": "top_k",
+      "filter": "term",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.009708812",
+        "checkout",
+        "{\"message\":\"payment went through (transaction_id: e4035664-88cd-429c-aa7d-502d824a108a)\",\"severity\":\"info\",\"timestamp\":\"2025-09-24T00:00:00.009494302Z\"}"
+      ],
+      "timings_ms": [
+        18.65,
+        17.16,
+        16.42
+      ],
+      "cold_ms": 18.65,
+      "hot_ms": 16.42
+    },
+    "Q36": {
+      "id": "Q36",
+      "task": "top_k",
+      "filter": "and",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "Failed to place order"
+      ],
+      "timings_ms": [
+        22.89,
+        25.01,
+        24.3
+      ],
+      "cold_ms": 22.89,
+      "hot_ms": 24.3
+    },
+    "Q37": {
+      "id": "Q37",
+      "task": "top_k",
+      "filter": "and",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000369555",
+        "frontend",
+        "  details: 'failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.',"
+      ],
+      "timings_ms": [
+        25.9,
+        24.81,
+        25.83
+      ],
+      "cold_ms": 25.9,
+      "hot_ms": 24.81
+    },
+    "Q38": {
+      "id": "Q38",
+      "task": "top_k",
+      "filter": "and",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.003411406",
+        "checkout",
+        "{\"message\":\"failed to send order confirmation to \\\"laurenblankenship@example.com\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-21T00:00:00.003161656Z\"}"
+      ],
+      "timings_ms": [
+        26.73,
+        21.97,
+        20.18
+      ],
+      "cold_ms": 26.73,
+      "hot_ms": 20.18
+    },
+    "Q39": {
+      "id": "Q39",
+      "task": "top_k",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000291425",
+        "frontend",
+        "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = connection error: desc = \"transport: Error while dialing: dial tcp 34.118.233.87:8080: connect: connection refused\""
+      ],
+      "timings_ms": [
+        30.04,
+        27.59,
+        26.87
+      ],
+      "cold_ms": 30.04,
+      "hot_ms": 26.87
+    },
+    "Q40": {
+      "id": "Q40",
+      "task": "top_k",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000617961",
+        "currency",
+        "Convert conversion successful"
+      ],
+      "timings_ms": [
+        22.4,
+        21.9,
+        21.94
+      ],
+      "cold_ms": 22.4,
+      "hot_ms": 21.9
+    },
+    "Q41": {
+      "id": "Q41",
+      "task": "top_k",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.003411406",
+        "checkout",
+        "{\"message\":\"failed to send order confirmation to \\\"laurenblankenship@example.com\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-21T00:00:00.003161656Z\"}"
+      ],
+      "timings_ms": [
+        20.27,
+        20.8,
+        20.22
+      ],
+      "cold_ms": 20.27,
+      "hot_ms": 20.22
+    },
+    "Q42": {
+      "id": "Q42",
+      "task": "top_k",
+      "filter": "or,minmatch",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000337935",
+        "frontend",
+        "Error: 13 INTERNAL: failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item."
+      ],
+      "timings_ms": [
+        37.69,
+        37.98,
+        37.22
+      ],
+      "cold_ms": 37.69,
+      "hot_ms": 37.22
+    },
+    "Q43": {
+      "id": "Q43",
+      "task": "top_k",
+      "filter": "phrase",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "Failed to place order"
+      ],
+      "timings_ms": [
+        31.72,
+        24.16,
+        22.63
+      ],
+      "cold_ms": 31.72,
+      "hot_ms": 22.63
+    },
+    "Q44": {
+      "id": "Q44",
+      "task": "top_k",
+      "filter": "phrase",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "Failed to place order"
+      ],
+      "timings_ms": [
+        31.71,
+        32.82,
+        32.92
+      ],
+      "cold_ms": 31.71,
+      "hot_ms": 32.82
+    },
+    "Q45": {
+      "id": "Q45",
+      "task": "top_k",
+      "filter": "phrase",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.003411406",
+        "checkout",
+        "{\"message\":\"failed to send order confirmation to \\\"laurenblankenship@example.com\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-21T00:00:00.003161656Z\"}"
+      ],
+      "timings_ms": [
+        26.24,
+        24.37,
+        27.25
+      ],
+      "cold_ms": 26.24,
+      "hot_ms": 24.37
+    },
+    "Q46": {
+      "id": "Q46",
+      "task": "top_k",
+      "filter": "regexp",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.863463162",
+        "cart",
+        "       ---> Microsoft.AspNetCore.Connections.ConnectionAbortedException: The HTTP/2 connection faulted."
+      ],
+      "timings_ms": [
+        42.69,
+        23.98,
+        21.71
+      ],
+      "cold_ms": 42.69,
+      "hot_ms": 21.71
+    },
+    "Q47": {
+      "id": "Q47",
+      "task": "top_k",
+      "filter": "prefix",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "payment",
+        "Charge request received."
+      ],
+      "timings_ms": [
+        19.78,
+        19.1,
+        20.81
+      ],
+      "cold_ms": 19.78,
+      "hot_ms": 19.1
+    },
+    "Q48": {
+      "id": "Q48",
+      "task": "top_k",
+      "filter": "fuzzy",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.863463162",
+        "cart",
+        "       ---> Microsoft.AspNetCore.Connections.ConnectionAbortedException: The HTTP/2 connection faulted."
+      ],
+      "timings_ms": [
+        25.88,
+        26.42,
+        25.36
+      ],
+      "cold_ms": 25.88,
+      "hot_ms": 25.36
+    },
+    "Q49": {
+      "id": "Q49",
+      "task": "top_k",
+      "filter": "fuzzy",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.863463162",
+        "cart",
+        "       ---> Microsoft.AspNetCore.Connections.ConnectionAbortedException: The HTTP/2 connection faulted."
+      ],
+      "timings_ms": [
+        32.57,
+        31.87,
+        33.09
+      ],
+      "cold_ms": 32.57,
+      "hot_ms": 31.87
+    },
+    "Q50": {
+      "id": "Q50",
+      "task": "top_k",
+      "filter": "like",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.863463162",
+        "cart",
+        "       ---> Microsoft.AspNetCore.Connections.ConnectionAbortedException: The HTTP/2 connection faulted."
+      ],
+      "timings_ms": [
+        20.88,
+        20.43,
+        19.95
+      ],
+      "cold_ms": 20.88,
+      "hot_ms": 19.95
+    },
+    "Q51": {
+      "id": "Q51",
+      "task": "top_k",
+      "filter": "phrase,or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "Failed to place order"
+      ],
+      "timings_ms": [
+        37.38,
+        37.52,
+        36.72
+      ],
+      "cold_ms": 37.38,
+      "hot_ms": 36.72
+    },
+    "Q52": {
+      "id": "Q52",
+      "task": "top_k",
+      "filter": "and,negation",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:13.377777833",
+        "frontend",
+        "Error: 13 INTERNAL: shipping quote failure: failed to get shipping quote: rpc error: code = Unknown desc = Request error: error sending request for url (http://quote:8080/getquote): error trying to connect: tcp connect error: Connection timed out (os error 110)"
+      ],
+      "timings_ms": [
+        51.12,
+        28.47,
+        25.99
+      ],
+      "cold_ms": 51.12,
+      "hot_ms": 25.99
+    },
+    "Q53": {
+      "id": "Q53",
+      "task": "top_k",
+      "filter": "and,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "payment",
+        "Charge request received."
+      ],
+      "timings_ms": [
+        16.69,
+        16.66,
+        16.79
+      ],
+      "cold_ms": 16.69,
+      "hot_ms": 16.66
+    },
+    "Q54": {
+      "id": "Q54",
+      "task": "group_by",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 5,
+      "sample_row": [
+        "error",
+        1377855
+      ],
+      "group_rows": [
+        [
+          "error",
+          1377855
+        ],
+        [
+          "info",
+          152495
+        ],
+        [
+          "warn",
+          10983
+        ],
+        [
+          "trace",
+          83
+        ],
+        [
+          "information",
+          13
+        ]
+      ],
+      "timings_ms": [
+        14.82,
+        12.1,
+        10.82
+      ],
+      "cold_ms": 14.82,
+      "hot_ms": 10.82
+    },
+    "Q55": {
+      "id": "Q55",
+      "task": "group_by",
+      "filter": "term",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 2,
+      "sample_row": [
+        "error",
+        480418
+      ],
+      "group_rows": [
+        [
+          "error",
+          480418
+        ],
+        [
+          "info",
+          158856
+        ]
+      ],
+      "timings_ms": [
+        8.99,
+        9.21,
+        8.8
+      ],
+      "cold_ms": 8.99,
+      "hot_ms": 8.8
+    },
+    "Q56": {
+      "id": "Q56",
+      "task": "group_by",
+      "filter": "and",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 3,
+      "sample_row": [
+        "info",
+        152355
+      ],
+      "group_rows": [
+        [
+          "info",
+          152355
+        ],
+        [
+          "error",
+          663708
+        ],
+        [
+          "warn",
+          10789
+        ]
+      ],
+      "timings_ms": [
+        11.34,
+        9.77,
+        11.64
+      ],
+      "cold_ms": 11.34,
+      "hot_ms": 9.77
+    },
+    "Q57": {
+      "id": "Q57",
+      "task": "group_by",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 4,
+      "sample_row": [
+        "",
+        1000948
+      ],
+      "group_rows": [
+        [
+          "",
+          1000948
+        ],
+        [
+          "node-logger",
+          540455
+        ],
+        [
+          "Grpc.AspNetCore.Server.ServerCallHandler",
+          13
+        ],
+        [
+          "opentelemetry.exporter.otlp.proto.grpc.exporter",
+          13
+        ]
+      ],
+      "timings_ms": [
+        20.28,
+        12.41,
+        12.45
+      ],
+      "cold_ms": 20.28,
+      "hot_ms": 12.41
+    },
+    "Q58": {
+      "id": "Q58",
+      "task": "group_by",
+      "filter": "regexp",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 2,
+      "sample_row": [
+        "",
+        428834
+      ],
+      "group_rows": [
+        [
+          "",
+          428834
+        ],
+        [
+          "node-logger",
+          210440
+        ]
+      ],
+      "timings_ms": [
+        6.98,
+        7.76,
+        7.71
+      ],
+      "cold_ms": 6.98,
+      "hot_ms": 7.71
+    },
+    "Q59": {
+      "id": "Q59",
+      "task": "group_by",
+      "filter": "fuzzy",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 2,
+      "sample_row": [
+        "",
+        198985
+      ],
+      "group_rows": [
+        [
+          "",
+          198985
+        ],
+        [
+          "node-logger",
+          77271
+        ]
+      ],
+      "timings_ms": [
+        13.92,
+        13.42,
+        13.18
+      ],
+      "cold_ms": 13.92,
+      "hot_ms": 13.18
+    },
+    "Q60": {
+      "id": "Q60",
+      "task": "group_by",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 4,
+      "sample_row": [
+        "opentelemetry.exporter.otlp.proto.grpc.exporter",
+        13
+      ],
+      "group_rows": [
+        [
+          "opentelemetry.exporter.otlp.proto.grpc.exporter",
+          13
+        ],
+        [
+          "Grpc.AspNetCore.Server.ServerCallHandler",
+          13
+        ],
+        [
+          "",
+          1000948
+        ],
+        [
+          "node-logger",
+          540455
+        ]
+      ],
+      "timings_ms": [
+        11.94,
+        12.89,
+        12.94
+      ],
+      "cold_ms": 11.94,
+      "hot_ms": 12.89
+    },
+    "Q61": {
+      "id": "Q61",
+      "task": "group_by",
+      "filter": "term",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1758585600000000000,
+        1050294
+      ],
+      "group_rows": [
+        [
+          1758585600000000000,
+          1050294
+        ]
+      ],
+      "timings_ms": [
+        6.9,
+        7.58,
+        6.49
+      ],
+      "cold_ms": 6.9,
+      "hot_ms": 6.49
+    },
+    "Q62": {
+      "id": "Q62",
+      "task": "group_by",
+      "filter": "and",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1758585600000000000,
+        826852
+      ],
+      "group_rows": [
+        [
+          1758585600000000000,
+          826852
+        ]
+      ],
+      "timings_ms": [
+        10.07,
+        9.24,
+        9.98
+      ],
+      "cold_ms": 10.07,
+      "hot_ms": 9.24
+    },
+    "Q63": {
+      "id": "Q63",
+      "task": "group_by",
+      "filter": "phrase",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1758585600000000000,
+        359777
+      ],
+      "group_rows": [
+        [
+          1758585600000000000,
+          359777
+        ]
+      ],
+      "timings_ms": [
+        20.89,
+        21.12,
+        21.0
+      ],
+      "cold_ms": 20.89,
+      "hot_ms": 21.0
+    },
+    "Q64": {
+      "id": "Q64",
+      "task": "group_by",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1758585600000000000,
+        1700285
+      ],
+      "group_rows": [
+        [
+          1758585600000000000,
+          1700285
+        ]
+      ],
+      "timings_ms": [
+        9.44,
+        10.0,
+        9.6
+      ],
+      "cold_ms": 9.44,
+      "hot_ms": 9.6
+    },
+    "Q65": {
+      "id": "Q65",
+      "task": "group_by",
+      "filter": "term",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1758585600000000000,
+        1050294
+      ],
+      "group_rows": [
+        [
+          1758585600000000000,
+          1050294
+        ]
+      ],
+      "timings_ms": [
+        8.16,
+        6.32,
+        7.35
+      ],
+      "cold_ms": 8.16,
+      "hot_ms": 6.32
+    },
+    "Q66": {
+      "id": "Q66",
+      "task": "group_by",
+      "filter": "and",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 2,
+      "sample_row": [
+        "error",
+        1305300
+      ],
+      "group_rows": [
+        [
+          "error",
+          1305300
+        ],
+        [
+          "info",
+          152355
+        ]
+      ],
+      "timings_ms": [
+        8.74,
+        9.05,
+        8.45
+      ],
+      "cold_ms": 8.74,
+      "hot_ms": 8.45
+    },
+    "Q67": {
+      "id": "Q67",
+      "task": "group_by",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 7,
+      "sample_row": [
+        "error",
+        "",
+        837400
+      ],
+      "group_rows": [
+        [
+          "error",
+          "",
+          837400
+        ],
+        [
+          "error",
+          "node-logger",
+          540455
+        ],
+        [
+          "info",
+          "",
+          152495
+        ],
+        [
+          "warn",
+          "",
+          10970
+        ],
+        [
+          "trace",
+          "",
+          83
+        ],
+        [
+          "warn",
+          "opentelemetry.exporter.otlp.proto.grpc.exporter",
+          13
+        ],
+        [
+          "information",
+          "Grpc.AspNetCore.Server.ServerCallHandler",
+          13
+        ]
+      ],
+      "timings_ms": [
+        14.78,
+        14.99,
+        15.2
+      ],
+      "cold_ms": 14.78,
+      "hot_ms": 14.99
+    },
+    "Q68": {
+      "id": "Q68",
+      "task": "recent",
+      "filter": "and,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:16.784273988",
+        "checkout",
+        "warn",
+        "{\"message\":\"failed to send order confirmation to \\\"michaelflores@example.net\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-24T00:00:16.783643907Z\"}"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:16.784273988",
+          "checkout",
+          "warn",
+          "{\"message\":\"failed to send order confirmation to \\\"michaelflores@example.net\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-24T00:00:16.783643907Z\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.783562427",
+          "checkout",
+          "warn",
+          "{\"message\":\"failed to send order confirmation to \\\"chelsea95@example.net\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-24T00:00:16.783455798Z\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.782189149",
+          "checkout",
+          "warn",
+          "{\"message\":\"failed to send order confirmation to \\\"elong@example.com\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-19T00:00:16.782065629Z\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.781904262",
+          "checkout",
+          "warn",
+          "{\"message\":\"failed to send order confirmation to \\\"amber56@example.net\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-28T00:00:16.781660191Z\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.781466729",
+          "checkout",
+          "warn",
+          "{\"message\":\"failed to send order confirmation to \\\"murphysean@example.org\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-26T00:00:16.78133578Z\"}"
+        ]
+      ],
+      "timings_ms": [
+        6.34,
+        4.25,
+        3.7
+      ],
+      "cold_ms": 6.34,
+      "hot_ms": 3.7
+    },
+    "Q69": {
+      "id": "Q69",
+      "task": "recent",
+      "filter": "or,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:16.784296560",
+        "frontend",
+        "error",
+        "{\"error\":{\"code\":13,\"details\":\"failed to prepare order: failed to convert price of \\\"1YMWWN1N4O\\\" to USD\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"83f5ee4e4f31e94e\",\"trace_flags\":\"01\",\"trace_id\":\"fadf812ddbb39505c2df1c143c8e7c3e\"}"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:16.784296560",
+          "frontend",
+          "error",
+          "{\"error\":{\"code\":13,\"details\":\"failed to prepare order: failed to convert price of \\\"1YMWWN1N4O\\\" to USD\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"83f5ee4e4f31e94e\",\"trace_flags\":\"01\",\"trace_id\":\"fadf812ddbb39505c2df1c143c8e7c3e\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784292554",
+          "frontend",
+          "error",
+          "{\"error\":{\"code\":13,\"details\":\"failed to prepare order: failed to convert price of \\\"2ZYFJ3GM2N\\\" to USD\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"49e99b6c25052950\",\"trace_flags\":\"01\",\"trace_id\":\"1854e7aaed13286f0510538fee81af45\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784282964",
+          "frontend",
+          "error",
+          "  details: 'failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.',"
+        ],
+        [
+          "2025-09-23 00:00:16.784279368",
+          "frontend",
+          "error",
+          "  details: 'failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.',"
+        ],
+        [
+          "2025-09-23 00:00:16.784273988",
+          "checkout",
+          "warn",
+          "{\"message\":\"failed to send order confirmation to \\\"michaelflores@example.net\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-24T00:00:16.783643907Z\"}"
+        ]
+      ],
+      "timings_ms": [
+        3.58,
+        3.15,
+        3.27
+      ],
+      "cold_ms": 3.58,
+      "hot_ms": 3.15
+    },
+    "Q70": {
+      "id": "Q70",
+      "task": "recent",
+      "filter": "term,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:16.784296560",
+        "frontend",
+        "error",
+        "{\"error\":{\"code\":13,\"details\":\"failed to prepare order: failed to convert price of \\\"1YMWWN1N4O\\\" to USD\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"83f5ee4e4f31e94e\",\"trace_flags\":\"01\",\"trace_id\":\"fadf812ddbb39505c2df1c143c8e7c3e\"}"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:16.784296560",
+          "frontend",
+          "error",
+          "{\"error\":{\"code\":13,\"details\":\"failed to prepare order: failed to convert price of \\\"1YMWWN1N4O\\\" to USD\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"83f5ee4e4f31e94e\",\"trace_flags\":\"01\",\"trace_id\":\"fadf812ddbb39505c2df1c143c8e7c3e\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784292554",
+          "frontend",
+          "error",
+          "{\"error\":{\"code\":13,\"details\":\"failed to prepare order: failed to convert price of \\\"2ZYFJ3GM2N\\\" to USD\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"49e99b6c25052950\",\"trace_flags\":\"01\",\"trace_id\":\"1854e7aaed13286f0510538fee81af45\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784282964",
+          "frontend",
+          "error",
+          "  details: 'failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.',"
+        ],
+        [
+          "2025-09-23 00:00:16.784279368",
+          "frontend",
+          "error",
+          "  details: 'failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.',"
+        ],
+        [
+          "2025-09-23 00:00:16.784263593",
+          "payment",
+          "error",
+          "{\"level\":\"error\",\"span_id\":\"6d0983bbeba3afe8\",\"trace_flags\":\"01\",\"trace_id\":\"7d1361d02440dc2806da9ae5c2037333\"}"
+        ]
+      ],
+      "timings_ms": [
+        10.08,
+        9.55,
+        9.45
+      ],
+      "cold_ms": 10.08,
+      "hot_ms": 9.45
+    },
+    "Q71": {
+      "id": "Q71",
+      "task": "recent",
+      "filter": "phrase,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:16.784296560",
+        "frontend",
+        "error",
+        "{\"error\":{\"code\":13,\"details\":\"failed to prepare order: failed to convert price of \\\"1YMWWN1N4O\\\" to USD\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"83f5ee4e4f31e94e\",\"trace_flags\":\"01\",\"trace_id\":\"fadf812ddbb39505c2df1c143c8e7c3e\"}"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:16.784296560",
+          "frontend",
+          "error",
+          "{\"error\":{\"code\":13,\"details\":\"failed to prepare order: failed to convert price of \\\"1YMWWN1N4O\\\" to USD\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"83f5ee4e4f31e94e\",\"trace_flags\":\"01\",\"trace_id\":\"fadf812ddbb39505c2df1c143c8e7c3e\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784292554",
+          "frontend",
+          "error",
+          "{\"error\":{\"code\":13,\"details\":\"failed to prepare order: failed to convert price of \\\"2ZYFJ3GM2N\\\" to USD\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"49e99b6c25052950\",\"trace_flags\":\"01\",\"trace_id\":\"1854e7aaed13286f0510538fee81af45\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784059415",
+          "frontend",
+          "error",
+          "{\"error\":{\"code\":13,\"details\":\"failed to prepare order: failed to convert price of \\\"9SIQT8TOJO\\\" to USD\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"dd1e1740bb5167f0\",\"trace_flags\":\"01\",\"trace_id\":\"08e1065710afcba9328cfc10c0f78d35\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784009610",
+          "frontend",
+          "error",
+          "{\"error\":{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"e871e0315eb463c7\",\"trace_flags\":\"01\",\"trace_id\":\"00a503daf4daa2cac9f9d3c4a9a0d9e5\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784000000",
+          "frontend",
+          "error",
+          "Failed to place order"
+        ]
+      ],
+      "timings_ms": [
+        11.95,
+        12.23,
+        12.02
+      ],
+      "cold_ms": 11.95,
+      "hot_ms": 12.02
+    },
+    "Q72": {
+      "id": "Q72",
+      "task": "recent",
+      "filter": "and,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:16.784254290",
+        "payment",
+        "info",
+        "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\"},\"creditCard\":{\"creditCardCvv\":849,\"creditCardExpirationMonth\":9,\"creditCardExpirationYear\":2032,\"creditCardNumber\":\"4801-7520-9703-5009\"}},\"span_id\":\"b958d9689d094670\",\"trace_flags\":\"01\",\"trace_id\":\"a4477c49dc275ef0c356dbd74b884c6c\"}"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:16.784254290",
+          "payment",
+          "info",
+          "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\"},\"creditCard\":{\"creditCardCvv\":849,\"creditCardExpirationMonth\":9,\"creditCardExpirationYear\":2032,\"creditCardNumber\":\"4801-7520-9703-5009\"}},\"span_id\":\"b958d9689d094670\",\"trace_flags\":\"01\",\"trace_id\":\"a4477c49dc275ef0c356dbd74b884c6c\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784214932",
+          "payment",
+          "info",
+          "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\"},\"creditCard\":{\"creditCardCvv\":449,\"creditCardExpirationMonth\":11,\"creditCardExpirationYear\":2037,\"creditCardNumber\":\"4949-8414-1858-1891\"}},\"span_id\":\"eda33f3f3120d349\",\"trace_flags\":\"01\",\"trace_id\":\"2d831d29a00c29f1b3ad74db72eac177\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784111701",
+          "payment",
+          "info",
+          "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"nanos\":149999999,\"units\":{\"high\":0,\"low\":117,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":421,\"creditCardExpirationMonth\":7,\"creditCardExpirationYear\":2036,\"creditCardNumber\":\"4320-0876-8886-8522\"}},\"span_id\":\"f476162bd095220e\",\"trace_flags\":\"01\",\"trace_id\":\"47bc9079ae74d1f35ebc1617e81a4b4a\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784000000",
+          "payment",
+          "info",
+          "Charge request received."
+        ],
+        [
+          "2025-09-23 00:00:16.784000000",
+          "payment",
+          "info",
+          "Charge request received."
+        ]
+      ],
+      "timings_ms": [
+        3.42,
+        2.87,
+        2.72
+      ],
+      "cold_ms": 3.42,
+      "hot_ms": 2.72
+    },
+    "Q73": {
+      "id": "Q73",
+      "task": "recent",
+      "filter": "window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:16.784308047",
+        "cart",
+        "info",
+        "info: cart.cartstore.ValkeyCartStore[0]"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:16.784308047",
+          "cart",
+          "info",
+          "info: cart.cartstore.ValkeyCartStore[0]"
+        ],
+        [
+          "2025-09-23 00:00:16.784302100",
+          "cart",
+          "information",
+          "AddItemAsync called with userId={userId}, productId={productId}, quantity={quantity}"
+        ],
+        [
+          "2025-09-23 00:00:16.784301872",
+          "cart",
+          "info",
+          "      AddItemAsync called with userId=9fc4fda8-94eb-11f0-a593-1e18b38d367b, productId=66VCHSJNUP, quantity=2"
+        ],
+        [
+          "2025-09-23 00:00:16.784294900",
+          "cart",
+          "information",
+          "AddItemAsync called with userId={userId}, productId={productId}, quantity={quantity}"
+        ],
+        [
+          "2025-09-23 00:00:16.784292200",
+          "cart",
+          "information",
+          "GetCartAsync called with userId={userId}"
+        ]
+      ],
+      "timings_ms": [
+        3.97,
+        3.76,
+        4.56
+      ],
+      "cold_ms": 3.97,
+      "hot_ms": 3.76
+    },
+    "Q74": {
+      "id": "Q74",
+      "task": "recent",
+      "filter": "regexp,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:16.784282964",
+        "frontend",
+        "error",
+        "  details: 'failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.',"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:16.784282964",
+          "frontend",
+          "error",
+          "  details: 'failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.',"
+        ],
+        [
+          "2025-09-23 00:00:16.784279368",
+          "frontend",
+          "error",
+          "  details: 'failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.',"
+        ],
+        [
+          "2025-09-23 00:00:16.784254290",
+          "payment",
+          "info",
+          "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\"},\"creditCard\":{\"creditCardCvv\":849,\"creditCardExpirationMonth\":9,\"creditCardExpirationYear\":2032,\"creditCardNumber\":\"4801-7520-9703-5009\"}},\"span_id\":\"b958d9689d094670\",\"trace_flags\":\"01\",\"trace_id\":\"a4477c49dc275ef0c356dbd74b884c6c\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784253948",
+          "frontend",
+          "error",
+          " \u2a2f Error: 13 INTERNAL: failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item."
+        ],
+        [
+          "2025-09-23 00:00:16.784248974",
+          "frontend",
+          "error",
+          "  details: 'failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.',"
+        ]
+      ],
+      "timings_ms": [
+        7.91,
+        7.9,
+        7.13
+      ],
+      "cold_ms": 7.91,
+      "hot_ms": 7.13
+    },
+    "Q75": {
+      "id": "Q75",
+      "task": "recent",
+      "filter": "or,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:16.784291894",
+        "",
+        "info",
+        "{\"t\":{\"$date\":\"2025-09-21T00:00:16.784+00:00\"},\"s\":\"I\",  \"c\":\"NETWORK\",  \"id\":22944,   \"ctx\":\"conn76722\",\"msg\":\"Connection ended\",\"attr\":{\"remote\":\"10.116.10.1:54968\",\"uuid\":\"85772d3b-7704-48c4-9ef8-b9088a6abd25\",\"connectionId\":76722,\"connectionCount\":11}}"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:16.784291894",
+          "",
+          "info",
+          "{\"t\":{\"$date\":\"2025-09-21T00:00:16.784+00:00\"},\"s\":\"I\",  \"c\":\"NETWORK\",  \"id\":22944,   \"ctx\":\"conn76722\",\"msg\":\"Connection ended\",\"attr\":{\"remote\":\"10.116.10.1:54968\",\"uuid\":\"85772d3b-7704-48c4-9ef8-b9088a6abd25\",\"connectionId\":76722,\"connectionCount\":11}}"
+        ],
+        [
+          "2025-09-23 00:00:16.784261163",
+          "frontend",
+          "error",
+          "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.16:53466->34.118.228.146:8080: read: connection reset by peer',"
+        ],
+        [
+          "2025-09-23 00:00:16.784258781",
+          "currency",
+          "info",
+          "Convert conversion successful"
+        ],
+        [
+          "2025-09-23 00:00:16.784254290",
+          "payment",
+          "info",
+          "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\"},\"creditCard\":{\"creditCardCvv\":849,\"creditCardExpirationMonth\":9,\"creditCardExpirationYear\":2032,\"creditCardNumber\":\"4801-7520-9703-5009\"}},\"span_id\":\"b958d9689d094670\",\"trace_flags\":\"01\",\"trace_id\":\"a4477c49dc275ef0c356dbd74b884c6c\"}"
+        ],
+        [
+          "2025-09-23 00:00:16.784214932",
+          "payment",
+          "info",
+          "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\"},\"creditCard\":{\"creditCardCvv\":449,\"creditCardExpirationMonth\":11,\"creditCardExpirationYear\":2037,\"creditCardNumber\":\"4949-8414-1858-1891\"}},\"span_id\":\"eda33f3f3120d349\",\"trace_flags\":\"01\",\"trace_id\":\"2d831d29a00c29f1b3ad74db72eac177\"}"
+        ]
+      ],
+      "timings_ms": [
+        9.27,
+        9.12,
+        10.26
+      ],
+      "cold_ms": 9.27,
+      "hot_ms": 9.12
+    },
+    "Q76": {
+      "id": "Q76",
+      "task": "recent",
+      "filter": "and,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.003411406",
+        "checkout",
+        "warn",
+        "{\"message\":\"failed to send order confirmation to \\\"laurenblankenship@example.com\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-21T00:00:00.003161656Z\"}"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:00.003411406",
+          "checkout",
+          "warn",
+          "{\"message\":\"failed to send order confirmation to \\\"laurenblankenship@example.com\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-21T00:00:00.003161656Z\"}"
+        ],
+        [
+          "2025-09-23 00:00:00.003811932",
+          "checkout",
+          "warn",
+          "{\"message\":\"failed to send order confirmation to \\\"connie29@example.net\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-22T00:00:00.003684712Z\"}"
+        ],
+        [
+          "2025-09-23 00:00:00.004591707",
+          "checkout",
+          "warn",
+          "{\"message\":\"failed to send order confirmation to \\\"jason21@example.com\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-22T00:00:00.004391422Z\"}"
+        ],
+        [
+          "2025-09-23 00:00:00.004828686",
+          "checkout",
+          "warn",
+          "{\"message\":\"failed to send order confirmation to \\\"aliciajohnson@example.net\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-20T00:00:00.004630096Z\"}"
+        ],
+        [
+          "2025-09-23 00:00:00.006988581",
+          "checkout",
+          "warn",
+          "{\"message\":\"failed to send order confirmation to \\\"haynesjustin@example.org\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-19T00:00:00.006793959Z\"}"
+        ]
+      ],
+      "timings_ms": [
+        1.87,
+        1.05,
+        1.07
+      ],
+      "cold_ms": 1.87,
+      "hot_ms": 1.05
+    },
+    "Q77": {
+      "id": "Q77",
+      "task": "recent",
+      "filter": "or,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000018696",
+        "frontend",
+        "error",
+        "{\"error\":{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"8c51503e7892a920\",\"trace_flags\":\"01\",\"trace_id\":\"8ee25a428c683e8374dd6ae8afdb66b6\"}"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:00.000018696",
+          "frontend",
+          "error",
+          "{\"error\":{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"8c51503e7892a920\",\"trace_flags\":\"01\",\"trace_id\":\"8ee25a428c683e8374dd6ae8afdb66b6\"}"
+        ],
+        [
+          "2025-09-23 00:00:00.000163889",
+          "frontend",
+          "error",
+          " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.68.0.13:33594->34.118.236.251:8080: read: connection reset by peer"
+        ],
+        [
+          "2025-09-23 00:00:00.000197836",
+          "frontend",
+          "error",
+          "{\"error\":{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"c2c8b4315557b85e\",\"trace_flags\":\"01\",\"trace_id\":\"723fc518ae721363e12a5835b567d29d\"}"
+        ],
+        [
+          "2025-09-23 00:00:00.000204709",
+          "payment",
+          "error",
+          "{\"level\":\"error\",\"span_id\":\"00bbc2e11427be95\",\"trace_flags\":\"01\",\"trace_id\":\"a90db1869369d3795038dddba5416107\"}"
+        ],
+        [
+          "2025-09-23 00:00:00.000248079",
+          "frontend",
+          "error",
+          "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.68.0.13:33594->34.118.236.251:8080: read: connection reset by peer',"
+        ]
+      ],
+      "timings_ms": [
+        0.71,
+        0.68,
+        0.64
+      ],
+      "cold_ms": 0.71,
+      "hot_ms": 0.64
+    },
+    "Q78": {
+      "id": "Q78",
+      "task": "recent",
+      "filter": "term,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "error",
+        "{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          "{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.16:53466->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          " \u2a2f {\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          "{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          " \u2a2f {\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+        ]
+      ],
+      "timings_ms": [
+        0.77,
+        0.51,
+        0.51
+      ],
+      "cold_ms": 0.77,
+      "hot_ms": 0.51
+    },
+    "Q79": {
+      "id": "Q79",
+      "task": "recent",
+      "filter": "phrase,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "error",
+        "Failed to place order"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          "Failed to place order"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          "Failed to place order"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          "Failed to place order"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          "Failed to place order"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          "Failed to place order"
+        ]
+      ],
+      "timings_ms": [
+        0.71,
+        0.62,
+        0.65
+      ],
+      "cold_ms": 0.71,
+      "hot_ms": 0.62
+    },
+    "Q80": {
+      "id": "Q80",
+      "task": "recent",
+      "filter": "and,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "payment",
+        "info",
+        "Charge request received."
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:00.000000000",
+          "payment",
+          "info",
+          "Charge request received."
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "payment",
+          "info",
+          "Charge request received."
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "payment",
+          "info",
+          "Charge request received."
+        ],
+        [
+          "2025-09-23 00:00:00.000570285",
+          "payment",
+          "info",
+          "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"nanos\":799999999,\"units\":{\"high\":0,\"low\":7290,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":648,\"creditCardExpirationMonth\":12,\"creditCardExpirationYear\":2035,\"creditCardNumber\":\"5400-7822-7574-8596\"}},\"span_id\":\"e1f05af508f10069\",\"trace_flags\":\"01\",\"trace_id\":\"c095c6789844dec8b162ef94b0b2cfaa\"}"
+        ],
+        [
+          "2025-09-23 00:00:00.000814151",
+          "payment",
+          "info",
+          "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\"},\"creditCard\":{\"creditCardCvv\":276,\"creditCardExpirationMonth\":5,\"creditCardExpirationYear\":2038,\"creditCardNumber\":\"4879-8759-9959-8084\"}},\"span_id\":\"4d111a5dc130fe9d\",\"trace_flags\":\"01\",\"trace_id\":\"a2b7ae42f57961d93c3359a0ee7ab67a\"}"
+        ]
+      ],
+      "timings_ms": [
+        0.63,
+        0.63,
+        0.55
+      ],
+      "cold_ms": 0.63,
+      "hot_ms": 0.55
+    },
+    "Q81": {
+      "id": "Q81",
+      "task": "recent",
+      "filter": "window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000003900",
+        "cart",
+        "information",
+        "GetCartAsync called with userId={userId}"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:00.000003900",
+          "cart",
+          "information",
+          "GetCartAsync called with userId={userId}"
+        ],
+        [
+          "2025-09-23 00:00:00.000020474",
+          "cart",
+          "info",
+          "      GetCartAsync called with userId="
+        ],
+        [
+          "2025-09-23 00:00:00.000022065",
+          "cart",
+          "info",
+          "info: cart.cartstore.ValkeyCartStore[0]"
+        ],
+        [
+          "2025-09-23 00:00:00.000029445",
+          "cart",
+          "info",
+          "      GetCartAsync called with userId="
+        ],
+        [
+          "2025-09-23 00:00:00.000038206",
+          "cart",
+          "info",
+          "      GetCartAsync called with userId=e8a32c26-9b34-11f0-a593-1e18b38d367b"
+        ]
+      ],
+      "timings_ms": [
+        0.57,
+        0.55,
+        0.52
+      ],
+      "cold_ms": 0.57,
+      "hot_ms": 0.52
+    },
+    "Q82": {
+      "id": "Q82",
+      "task": "recent",
+      "filter": "regexp,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "error",
+        "{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          "{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          " \u2a2f {\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          "{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          " \u2a2f {\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          " \u2a2f {\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+        ]
+      ],
+      "timings_ms": [
+        0.57,
+        0.54,
+        0.55
+      ],
+      "cold_ms": 0.57,
+      "hot_ms": 0.54
+    },
+    "Q83": {
+      "id": "Q83",
+      "task": "recent",
+      "filter": "or,window",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "error",
+        "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.16:53466->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+      ],
+      "top5_rows": [
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.16:53466->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "frontend",
+          "error",
+          " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = connection error: desc = \\\"transport: Error while dialing: dial tcp 34.118.233.87:8080: connect: connection refused\\\"\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "payment",
+          "info",
+          "Charge request received."
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "payment",
+          "info",
+          "Charge request received."
+        ],
+        [
+          "2025-09-23 00:00:00.000000000",
+          "payment",
+          "info",
+          "Charge request received."
+        ]
+      ],
+      "timings_ms": [
+        0.55,
+        0.52,
+        0.51
+      ],
+      "cold_ms": 0.55,
+      "hot_ms": 0.51
+    },
+    "Q84": {
+      "id": "Q84",
+      "task": "join",
+      "filter": "term",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        57185
+      ],
+      "timings_ms": [
+        32.17,
+        20.37,
+        20.94
+      ],
+      "cold_ms": 32.17,
+      "hot_ms": 20.37
+    },
+    "Q85": {
+      "id": "Q85",
+      "task": "join",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        57185
+      ],
+      "timings_ms": [
+        22.99,
+        23.12,
+        22.65
+      ],
+      "cold_ms": 22.99,
+      "hot_ms": 22.65
+    },
+    "Q86": {
+      "id": "Q86",
+      "task": "join",
+      "filter": "phrase",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        57185
+      ],
+      "timings_ms": [
+        30.46,
+        31.19,
+        30.84
+      ],
+      "cold_ms": 30.46,
+      "hot_ms": 30.84
+    },
+    "Q87": {
+      "id": "Q87",
+      "task": "join",
+      "filter": "regexp",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        83640
+      ],
+      "timings_ms": [
+        32.58,
+        31.12,
+        30.71
+      ],
+      "cold_ms": 32.58,
+      "hot_ms": 30.71
+    },
+    "Q88": {
+      "id": "Q88",
+      "task": "join",
+      "filter": "and",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        66551
+      ],
+      "timings_ms": [
+        48.31,
+        49.33,
+        49.75
+      ],
+      "cold_ms": 48.31,
+      "hot_ms": 49.33
+    },
+    "Q89": {
+      "id": "Q89",
+      "task": "join",
+      "filter": "or",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        110770
+      ],
+      "timings_ms": [
+        30.14,
+        30.53,
+        30.75
+      ],
+      "cold_ms": 30.14,
+      "hot_ms": 30.53
+    },
+    "Q90": {
+      "id": "Q90",
+      "task": "join",
+      "filter": "and",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        72133
+      ],
+      "timings_ms": [
+        29.97,
+        29.94,
+        28.21
+      ],
+      "cold_ms": 29.97,
+      "hot_ms": 28.21
+    },
+    "Q91": {
+      "id": "Q91",
+      "task": "join",
+      "filter": "term",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        57185
+      ],
+      "timings_ms": [
+        21.52,
+        21.51,
+        21.13
+      ],
+      "cold_ms": 21.52,
+      "hot_ms": 21.13
+    },
+    "Q92": {
+      "id": "Q92",
+      "task": "join",
+      "filter": "prefix",
+      "status": "NO_ORACLE",
+      "detail": "",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        83640
+      ],
+      "timings_ms": [
+        31.19,
+        31.63,
+        32.04
+      ],
+      "cold_ms": 31.19,
+      "hot_ms": 31.63
+    }
+  }
+}

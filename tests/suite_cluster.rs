@@ -1,0 +1,91 @@
+//! Consolidated integration test harness: cluster, Raft, coordinator, DST, and CDC suites.
+
+mod cluster_http_common;
+
+#[path = "distributed_cluster.rs"]
+mod distributed_cluster;
+#[path = "dst_fault_injection.rs"]
+mod dst_fault_injection;
+#[path = "e2e_cdc_live_tra250.rs"]
+mod e2e_cdc_live_tra250;
+#[path = "e2e_cdc_live_tra251.rs"]
+mod e2e_cdc_live_tra251;
+#[path = "e2e_cdc_live_tra252.rs"]
+mod e2e_cdc_live_tra252;
+#[path = "e2e_cdc_live_tra253.rs"]
+mod e2e_cdc_live_tra253;
+#[path = "e2e_cdc_live_tra254.rs"]
+mod e2e_cdc_live_tra254;
+#[path = "e2e_cdc_live_tra373.rs"]
+mod e2e_cdc_live_tra373;
+#[path = "e2e_cdc_live_tra92.rs"]
+mod e2e_cdc_live_tra92;
+#[path = "e2e_cdc_live_tra94.rs"]
+mod e2e_cdc_live_tra94;
+#[path = "e2e_tra100_multiraft_auth_before_decompression.rs"]
+mod e2e_tra100_multiraft_auth_before_decompression;
+#[path = "e2e_tra14_multiraft_peer_auth.rs"]
+mod e2e_tra14_multiraft_peer_auth;
+#[path = "e2e_tra155_multiraft_wiring_and_transfer.rs"]
+mod e2e_tra155_multiraft_wiring_and_transfer;
+#[path = "e2e_tra15_multiraft_replication.rs"]
+mod e2e_tra15_multiraft_replication;
+#[path = "e2e_tra202_coord_single_shard_offset.rs"]
+mod e2e_tra202_coord_single_shard_offset;
+#[path = "e2e_tra210_coord_multiline_from.rs"]
+mod e2e_tra210_coord_multiline_from;
+#[path = "e2e_tra247_cdc_idempotency_reset.rs"]
+mod e2e_tra247_cdc_idempotency_reset;
+#[path = "e2e_tra248_cdc_readd_table.rs"]
+mod e2e_tra248_cdc_readd_table;
+#[path = "e2e_tra25_coord_cache_counter.rs"]
+mod e2e_tra25_coord_cache_counter;
+#[path = "e2e_tra333_coord_consistent_row_shape.rs"]
+mod e2e_tra333_coord_consistent_row_shape;
+#[path = "e2e_tra334_coord_route_parity.rs"]
+mod e2e_tra334_coord_route_parity;
+#[path = "e2e_tra352_coordinator_arrow_schema_merge.rs"]
+mod e2e_tra352_coordinator_arrow_schema_merge;
+#[path = "e2e_tra357_pass_pow_k_and_leaderboard.rs"]
+mod e2e_tra357_pass_pow_k_and_leaderboard;
+#[path = "e2e_tra396_raft_replay_granularity.rs"]
+mod e2e_tra396_raft_replay_granularity;
+#[path = "e2e_tra39_coord_query_cache_stale.rs"]
+mod e2e_tra39_coord_query_cache_stale;
+#[path = "e2e_tra62_multiraft_apply_divergence.rs"]
+mod e2e_tra62_multiraft_apply_divergence;
+#[path = "e2e_tra65_raft_term_overflow.rs"]
+mod e2e_tra65_raft_term_overflow;
+#[path = "e2e_tra67_columnar_regexp_replace.rs"]
+mod e2e_tra67_columnar_regexp_replace;
+#[path = "e2e_tra85_wan_replication_binary.rs"]
+mod e2e_tra85_wan_replication_binary;
+#[path = "e2e_v07_distributed_shuffle_and_hotspots.rs"]
+mod e2e_v07_distributed_shuffle_and_hotspots;
+#[path = "e2e_v07_multi_raft_failover.rs"]
+mod e2e_v07_multi_raft_failover;
+#[path = "e2e_v08_multiraft_cli_and_migration.rs"]
+mod e2e_v08_multiraft_cli_and_migration;
+#[path = "e2e_v104_40migrations_and_sharding.rs"]
+mod e2e_v104_40migrations_and_sharding;
+#[path = "e2e_v104_coordinator_dremel_full.rs"]
+mod e2e_v104_coordinator_dremel_full;
+#[path = "e2e_v111_dist_shuffle_spill.rs"]
+mod e2e_v111_dist_shuffle_spill;
+#[path = "e2e_v111_geo_wan_replication.rs"]
+mod e2e_v111_geo_wan_replication;
+#[path = "e2e_v111_redteam_fix_shuffle_split_helm.rs"]
+mod e2e_v111_redteam_fix_shuffle_split_helm;
+#[path = "e2e_v111_shard_split_rebalance.rs"]
+mod e2e_v111_shard_split_rebalance;
+#[cfg(feature = "full")]
+#[path = "e2e_v111_sql_engine_coordinator_integration.rs"]
+mod e2e_v111_sql_engine_coordinator_integration;
+#[path = "e2e_v120_pg_cdc_alien_hardening.rs"]
+mod e2e_v120_pg_cdc_alien_hardening;
+#[path = "e2e_v180_redteam_cluster_wal.rs"]
+mod e2e_v180_redteam_cluster_wal;
+#[path = "e2e_v181_lww_dedup_marker_and_replication.rs"]
+mod e2e_v181_lww_dedup_marker_and_replication;
+#[path = "enterprise_protocols_cdc_rls.rs"]
+mod enterprise_protocols_cdc_rls;

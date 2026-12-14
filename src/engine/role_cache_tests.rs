@@ -1,0 +1,391 @@
+//! Synthetic, already verified claims exercise the metadata resolver without
+//! relying on an identity service, credentials, network timing or token parsing.
+use super::*;
+use std::cell::Cell;
+use std::sync::Barrier;
+use std::thread;
+
+thread_local! {
+    pub(super) static BUILDS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static POLICY_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+fn reset_counts() {
+    BUILDS.set(0);
+    POLICY_VISITS.set(0);
+}
+struct Directory(PathBuf);
+impl Directory {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("tra369-{}", SpanId::new_random().to_hex())))
+    }
+    fn open(&self) -> TrajectDb {
+        let mut config = DbConfig::new(&self.0);
+        config.wal_sync_mode = SyncMode::Buffered;
+        TrajectDb::open(config).unwrap()
+    }
+}
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn claims(tenant: usize) -> VerifiedJwtClaims {
+    VerifiedJwtClaims {
+        sub: "test".into(),
+        alg: "synthetic".into(),
+        kid: None,
+        iss: "fixture".into(),
+        aud: vec![],
+        exp: 0,
+        nbf: None,
+        iat: None,
+        role: "viewer".into(),
+        roles: vec![],
+        tenant_id: Some(format!("org-{tenant}")),
+        tenant_rls_column: "project_id".into(),
+        is_admin: false,
+        can_write: false,
+        raw_claims: BTreeMap::new(),
+    }
+}
+fn resolve(db: &TrajectDb, i: usize) -> String {
+    db.resolve_oidc_principal(&claims(i))
+        .unwrap()
+        .resolved_role
+        .unwrap()
+}
+fn role(i: usize) -> RoleDef {
+    RoleDef {
+        role_name: format!("viewer-{i}"),
+        is_superuser: false,
+        can_write: false,
+        can_admin: false,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: None,
+        created_ns: 1,
+    }
+}
+fn policy(i: usize) -> RlsPolicy {
+    RlsPolicy {
+        policy_name: format!("policy-{i}"),
+        role_name: format!("Viewer-{i}"),
+        table_name: "*".into(),
+        filter_column: "project_id".into(),
+        filter_value: format!("org-{i}"),
+        created_ns: 2,
+    }
+}
+
+#[test]
+fn indexed_build_visits_each_policy_once() {
+    let roles: Vec<GrantedRole> = (0..2000).map(|i| GrantedRole::from(role(i))).collect();
+    let policies: Vec<_> = (0..2000).map(policy).collect();
+    reset_counts();
+    let cache = AuthLookupCache::build(&[], &roles, &policies, true, false);
+    assert_eq!(
+        cache.roles_by_name["viewer-100"].tenant_scopes,
+        ["rls:project_id=org-100"]
+    );
+    assert_eq!(POLICY_VISITS.get(), policies.len());
+}
+
+#[test]
+fn onboarding_growth_and_rebuild_count() {
+    let dir = Directory::new();
+    let db = dir.open();
+    let n = std::env::var("TRA369_TEST_BLOCK")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(5000);
+    reset_counts();
+    let run = |offset| {
+        let start = Instant::now();
+        for i in 0..n {
+            resolve(&db, offset + i);
+        }
+        start.elapsed()
+    };
+    let first = run(0);
+    let second = run(n);
+    eprintln!(
+        "two blocks of {n}: {first:?} / {second:?}; ratio {:.2}; builds {}",
+        second.as_secs_f64() / first.as_secs_f64(),
+        BUILDS.get()
+    );
+    assert_eq!(db.list_roles().unwrap().len(), 2 * n);
+    assert_eq!(BUILDS.get(), 0);
+    // On shared debug builders timing is diagnostic. Always enforce the
+    // structural invariant above. Optimized runs also enforce the growth bound.
+    if !cfg!(debug_assertions) {
+        assert!(second <= first * 2);
+    }
+}
+
+#[test]
+fn concurrent_first_use_publishes_one_pair() {
+    let dir = Directory::new();
+    let db = dir.open();
+    let gate = Barrier::new(17);
+    let before = db.wal_last_lsn();
+    thread::scope(|scope| {
+        let lock = db.inner.write().unwrap();
+        let mut callers = Vec::new();
+        for _ in 0..16 {
+            callers.push(scope.spawn(|| {
+                gate.wait();
+                resolve(&db, 17)
+            }));
+        }
+        gate.wait();
+        // Queue all misses behind the writer lock.
+        thread::sleep(std::time::Duration::from_millis(75));
+        drop(lock);
+        let expected = callers.pop().unwrap().join().unwrap();
+        for caller in callers {
+            assert_eq!(caller.join().unwrap(), expected);
+        }
+    });
+    let records = db.wal_entries_since(before, 128).unwrap();
+    let count = |kind| records.iter().filter(|e| e.record_type == kind).count();
+    let pairs = (
+        count(WalRecordType::RolePut),
+        count(WalRecordType::PolicyPut),
+    );
+    eprintln!("role and policy WAL records: {pairs:?}");
+    assert_eq!(pairs, (1, 1));
+}
+
+#[test]
+fn replay_builds_once_including_removals_and_ignores_duplicate_lsns() {
+    let dir = Directory::new();
+    let db = dir.open();
+    let n = std::env::var("TRA369_TEST_REPLAY")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(2000);
+    let mut entries = Vec::new();
+    for i in 0..n {
+        entries.push(WalEntry {
+            lsn: 2 * i as u64 + 1,
+            record_type: WalRecordType::RolePut,
+            payload: GrantedRole::from(role(i)).encode_bin_with_origin(RoleOrigin::OidcScoped),
+        });
+        entries.push(WalEntry {
+            lsn: 2 * i as u64 + 2,
+            record_type: WalRecordType::PolicyPut,
+            payload: policy(i).encode_bin(),
+        });
+    }
+    reset_counts();
+    let start = Instant::now();
+    assert_eq!(
+        db.apply_replicated_wal_entries(entries.clone()).unwrap(),
+        2 * n
+    );
+    eprintln!(
+        "{n} role/policy pairs in {:?}; builds {}",
+        start.elapsed(),
+        BUILDS.get()
+    );
+    assert_eq!(db.apply_replicated_wal_entries(entries).unwrap(), 0);
+    assert_eq!(BUILDS.get(), 1);
+    let reader = db.lookup_cached_role_by_name("VIEWER-1").unwrap().unwrap();
+    assert_eq!(reader.tenant_scopes, ["rls:project_id=org-1"]);
+    let drop_record = |lsn, record_type, name: &str| {
+        let mut payload = 3u64.to_le_bytes().to_vec();
+        payload.extend_from_slice(name.as_bytes());
+        WalEntry {
+            lsn,
+            record_type,
+            payload,
+        }
+    };
+    let last = 2 * n as u64;
+    let changes = vec![
+        drop_record(last + 1, WalRecordType::RoleDrop, "viewer-0"),
+        drop_record(last + 2, WalRecordType::PolicyDrop, "policy-1"),
+    ];
+    reset_counts();
+    assert_eq!(db.apply_replicated_wal_entries(changes).unwrap(), 2);
+    assert_eq!(BUILDS.get(), 1);
+    assert!(!db.role_exists("viewer-0"));
+    assert_eq!(
+        db.lookup_cached_role_by_name("viewer-1")
+            .unwrap()
+            .unwrap()
+            .tenant_scopes,
+        ["role:viewer-1"]
+    );
+}
+
+#[test]
+fn writer_reopen_scope_transition_and_row_visibility() {
+    let dir = Directory::new();
+    let db = dir.open();
+    db.create_role(role(1)).unwrap();
+    let existing = || db.lookup_cached_role_by_name("viewer-1").unwrap().unwrap();
+    assert!(existing().unscoped_single_tenant);
+    let a = resolve(&db, 101);
+    assert_eq!(existing().tenant_scopes, ["role:viewer-1"]);
+    assert!(!existing().unscoped_single_tenant);
+    let b = resolve(&db, 102);
+    let before = db.wal_last_lsn();
+    assert_eq!(a, resolve(&db, 101));
+    assert_eq!(db.wal_last_lsn(), before);
+    db.query(
+        "CREATE TABLE project_events (project_id String, id Int64) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO project_events VALUES ('org-101',1),('org-102',2)")
+        .unwrap();
+    for (role, id) in [(&a, 1), (&b, 2)] {
+        let result = db
+            .query_as_role("SELECT id FROM project_events", Some(role))
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![JsonValue::Int(id)]]);
+    }
+    let mut admin = claims(0);
+    admin.tenant_id = None;
+    admin.is_admin = true;
+    let principal = db.resolve_oidc_principal(&admin).unwrap();
+    assert!(principal.is_admin && principal.resolved_role.is_none());
+    db.flush().unwrap();
+    drop(db);
+    let reopened = dir.open();
+    let before = reopened.wal_last_lsn();
+    assert!(reopened.role_exists(&a));
+    assert_eq!(a, resolve(&reopened, 101));
+    assert_eq!(reopened.wal_last_lsn(), before);
+}
+
+#[test]
+fn reader_keeps_ephemeral_pairs_out_of_durable_state() {
+    let dir = Directory::new();
+    let writer = dir.open();
+    let stored = resolve(&writer, 42);
+    writer.flush().unwrap();
+    drop(writer);
+    let reader = TrajectDb::open(DbConfig::new(&dir.0).with_read_only(true)).unwrap();
+    let before = reader.wal_last_lsn();
+    assert_eq!(stored, resolve(&reader, 42));
+    let mut request = claims(43);
+    request.can_write = true;
+    let principal = reader.resolve_oidc_principal(&request).unwrap();
+    assert!(!principal.can_write);
+    let transient = principal.resolved_role.unwrap();
+    assert!(reader.role_exists(&transient));
+    assert_eq!(transient, resolve(&reader, 43));
+    assert_eq!(before, reader.wal_last_lsn());
+    drop(reader);
+    let writer = dir.open();
+    assert!(writer.role_exists(&stored));
+    assert!(!writer.role_exists(&transient));
+}
+
+#[test]
+fn invalidated_cache_recovers_every_role_and_policy() {
+    let dir = Directory::new();
+    let db = dir.open();
+    let existing = resolve(&db, 11);
+    *db.auth_cache.write().unwrap() = AuthLookupCache::invalidated();
+    let added = resolve(&db, 12);
+    for (name, id) in [(existing, 11), (added, 12)] {
+        let info = db.lookup_cached_role_by_name(&name).unwrap().unwrap();
+        assert_eq!(info.tenant_scopes, [format!("rls:project_id=org-{id}")]);
+        assert_eq!(info.rls_policies.len(), 1);
+    }
+}
+
+#[test]
+fn query_latency_during_onboarding() {
+    let dir = Directory::new();
+    let db = dir.open();
+    let small = std::env::var_os("TRA369_TEST_BLOCK").is_some();
+    let thresholds = if small { [20, 100] } else { [1000, 10000] };
+    let count = if small { 20 } else { 200 };
+    let mut next = 0;
+    let mut total_builds = 0;
+    for threshold in thresholds {
+        while next < threshold {
+            resolve(&db, next);
+            next += 1;
+        }
+        let gate = Barrier::new(2);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        reset_counts();
+        let mut samples = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                db.query("SELECT 1").unwrap();
+                gate.wait();
+                let mut elapsed = Vec::new();
+                loop {
+                    let start = Instant::now();
+                    db.query("SELECT 1").unwrap();
+                    elapsed.push(start.elapsed().as_micros());
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                elapsed
+            });
+            gate.wait();
+            for _ in 0..count {
+                resolve(&db, next);
+                next += 1;
+            }
+            done.store(true, Ordering::Release);
+            worker.join().unwrap()
+        });
+        samples.sort();
+        eprintln!(
+            "at {threshold}, {count} new tenants: {} queries; p95={}us max={}us; builds={}",
+            samples.len(),
+            samples[samples.len() * 95 / 100],
+            samples.last().unwrap(),
+            BUILDS.get()
+        );
+        total_builds += BUILDS.get();
+    }
+    assert_eq!(total_builds, 0);
+}
+
+#[test]
+fn pitr_replays_pairs_and_reopens_with_the_same_scopes() {
+    let source = Directory::new();
+    let target = Directory::new();
+    let db = source.open();
+    let names: Vec<_> = (1..=8).map(|id| resolve(&db, id)).collect();
+    let lsn = db.wal_last_lsn();
+    db.inner.write().unwrap().wal.sync().unwrap();
+    reset_counts();
+    let replayed = TrajectDb::restore_pitr(&source.0, &target.0, lsn).unwrap();
+    assert_eq!(replayed, 16);
+    // Opening the empty staging database builds the initial cache too.
+    assert_eq!(BUILDS.get(), 2);
+    let restored = target.open();
+    let before = restored.wal_last_lsn();
+    for (offset, name) in names.iter().enumerate() {
+        assert_eq!(&resolve(&restored, offset + 1), name);
+    }
+    assert_eq!(restored.wal_last_lsn(), before);
+}
+
+#[test]
+fn policies_loaded_before_the_role_join_the_new_scope() {
+    let reference = Directory::new();
+    let name = resolve(&reference.open(), 77);
+    let dir = Directory::new();
+    let db = dir.open();
+    let mut prior = policy(77);
+    prior.role_name = name.to_ascii_uppercase();
+    prior.filter_column = "Region".into();
+    prior.filter_value = "west".into();
+    db.create_policy(prior).unwrap();
+    reset_counts();
+    assert_eq!(resolve(&db, 77), name);
+    let info = db.lookup_cached_role_by_name(&name).unwrap().unwrap();
+    assert_eq!(info.tenant_scopes, ["rls:project_id=org-77&region=west"]);
+    assert_eq!(info.rls_policies.len(), 2);
+    assert_eq!(BUILDS.get(), 0);
+}

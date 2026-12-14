@@ -1,0 +1,182 @@
+package trajectdb
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TRA-212: /api/v1/query sends positional array rows when a column label repeats.
+func TestQueryResponseDecodesObjectAndPositionalRows(t *testing.T) {
+	var distinct QueryResponse
+	if err := json.Unmarshal([]byte(`{"columns":["x","y"],"rows":[{"x":100,"y":200},{"x":300,"y":400}],"row_count":2,"elapsed_ms":1.5}`), &distinct); err != nil {
+		t.Fatalf("decode object rows: %v", err)
+	}
+	if distinct.HasDuplicateColumns() || len(distinct.Rows) != 2 || distinct.Rows[1]["y"] != float64(400) || distinct.RowCount != 2 {
+		t.Fatalf("object rows decoded wrongly: %+v", distinct)
+	}
+	if want := [][]any{{float64(100), float64(200)}, {float64(300), float64(400)}}; !reflect.DeepEqual(distinct.Values, want) {
+		t.Fatalf("object rows Values = %v, want %v", distinct.Values, want)
+	}
+
+	var dup QueryResponse
+	if err := json.Unmarshal([]byte(`{"columns":["id","id","label"],"rows":[[1,100,"match10"],[2,100,"match10"]],"row_count":2,"elapsed_ms":0.4}`), &dup); err != nil {
+		t.Fatalf("decode positional rows with a repeated label: %v", err)
+	}
+	if !dup.HasDuplicateColumns() || dup.Rows != nil || dup.RowCount != 2 {
+		t.Fatalf("repeated labels must leave Rows nil: %+v", dup)
+	}
+	if want := [][]any{{float64(1), float64(100), "match10"}, {float64(2), float64(100), "match10"}}; !reflect.DeepEqual(dup.Values, want) {
+		t.Fatalf("positional Values = %v, want %v", dup.Values, want)
+	}
+
+	var positional QueryResponse
+	if err := json.Unmarshal([]byte(`{"columns":["n"],"rows":[[7]],"row_count":1}`), &positional); err != nil {
+		t.Fatalf("decode positional rows with distinct labels: %v", err)
+	}
+	if len(positional.Rows) != 1 || positional.Rows[0]["n"] != float64(7) || !reflect.DeepEqual(positional.Values, [][]any{{float64(7)}}) {
+		t.Fatalf("positional rows with distinct labels: %+v", positional)
+	}
+
+	var lossy QueryResponse
+	if err := json.Unmarshal([]byte(`{"columns":["dup","dup"],"rows":[{"dup":200}],"row_count":1}`), &lossy); err == nil {
+		t.Fatalf("object rows under a repeated label must fail loudly, got %+v", lossy)
+	}
+
+	var short QueryResponse
+	if err := json.Unmarshal([]byte(`{"columns":["a","b"],"rows":[[1]],"row_count":1}`), &short); err == nil {
+		t.Fatalf("a positional row with the wrong arity must fail, got %+v", short)
+	}
+}
+
+func getFreePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen free port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func TestGoSDKEndToEnd(t *testing.T) {
+	binPath, err := filepath.Abs(filepath.Join("..", "..", "target", "release", "trajectdb"))
+	if err != nil {
+		t.Fatalf("resolve binary: %v", err)
+	}
+	if _, err := os.Stat(binPath); err != nil {
+		t.Fatalf("release binary missing at %s: %v", binPath, err)
+	}
+
+	tmpDir := t.TempDir()
+	port := getFreePort(t)
+	cmd := exec.Command(binPath, "serve", "--data", tmpDir, "--bind", fmt.Sprintf("127.0.0.1:%d", port))
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start trajectdb: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Signal(os.Interrupt)
+		_, _ = cmd.Process.Wait()
+	}()
+
+	cli, err := NewClient(ClientConfig{
+		BaseURL:    fmt.Sprintf("http://127.0.0.1:%d", port),
+		MaxRetries: 2,
+		Timeout:    10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer cli.Close()
+
+	ctx := context.Background()
+	ready := false
+	for range 60 {
+		if _, err := cli.doRaw(ctx, "GET", "/health", nil); err == nil {
+			ready = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("trajectdb did not become ready on port %d", port)
+	}
+
+	tid := NewTraceID()
+	nowNs := time.Now().UnixNano()
+	if _, err := cli.IngestSpan(ctx, map[string]any{
+		"trace_id":      tid,
+		"span_id":       NewSpanID(),
+		"name":          "go_robotics_step",
+		"kind":          "AGENT",
+		"model":         "gpt-5",
+		"user_id":       "go_user_1",
+		"start_ns":      nowNs,
+		"end_ns":        nowNs + 25_000_000,
+		"input_tokens":  300,
+		"output_tokens": 90,
+		"cost_usd":      0.012,
+		"attributes":    map[string]any{"sdk.lang": "go", "botx.torque_nm": 14.2},
+	}); err != nil {
+		t.Fatalf("IngestSpan: %v", err)
+	}
+
+	if err := cli.Flush(ctx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	qr, err := cli.Query(ctx, "SELECT model, COUNT(*) AS cnt FROM spans WHERE model = 'gpt-5' GROUP BY model")
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(qr.Rows) != 1 || qr.Rows[0]["model"] != "gpt-5" {
+		t.Fatalf("unexpected query result: %+v", qr)
+	}
+
+	// TRA-212: repeated labels round-trip through the server as positional rows.
+	for _, stmt := range []string{
+		"CREATE TABLE p01 (id Int64, x Int64, y Int64) ENGINE = MergeTree ORDER BY id",
+		"INSERT INTO p01 VALUES (1,100,200),(2,300,400)",
+	} {
+		if _, err := cli.Query(ctx, stmt); err != nil {
+			t.Fatalf("Query(%q): %v", stmt, err)
+		}
+	}
+	dup, err := cli.Query(ctx, "SELECT x AS dup, y AS dup FROM p01 ORDER BY id")
+	if err != nil {
+		t.Fatalf("Query with repeated labels: %v", err)
+	}
+	if want := [][]any{{float64(100), float64(200)}, {float64(300), float64(400)}}; !reflect.DeepEqual(dup.Columns, []string{"dup", "dup"}) || dup.Rows != nil || !reflect.DeepEqual(dup.Values, want) {
+		t.Fatalf("repeated-label query: columns=%v rows=%v values=%v, want values %v", dup.Columns, dup.Rows, dup.Values, want)
+	}
+
+	arrowBytes, err := cli.QueryArrowIPC(ctx, "SELECT trace_id, model FROM spans")
+	if err != nil || len(arrowBytes) < 64 {
+		t.Fatalf("QueryArrowIPC failed (len=%d): %v", len(arrowBytes), err)
+	}
+
+	pqBytes, err := cli.ExportParquet(ctx, "SELECT trace_id, model FROM spans", "")
+	if err != nil || !bytes.HasPrefix(pqBytes, []byte("PAR1")) || !bytes.HasSuffix(pqBytes, []byte("PAR1")) {
+		t.Fatalf("ExportParquet invalid PAR1 envelope (len=%d): %v", len(pqBytes), err)
+	}
+
+	mcpResp, err := cli.MCPCall(ctx, "trajectdb_store_memory", map[string]any{
+		"user_id":    "go_user_1",
+		"agent_name": "botx",
+		"tier":       "PROCEDURAL",
+		"content":    "Calibrate wrist torque sensor before picking fragile objects",
+	})
+	if err != nil || !strings.Contains(fmt.Sprintf("%v", mcpResp), "Calibrate wrist torque") {
+		t.Fatalf("MCPCall failed: %+v, err=%v", mcpResp, err)
+	}
+}

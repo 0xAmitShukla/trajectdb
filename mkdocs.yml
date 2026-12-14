@@ -1,0 +1,249 @@
+site_name: TrajectDB Documentation
+site_description: >-
+  Install and operate TrajectDB, ingest traces and evaluation data, query
+  tables, and check storage, protocol and SQL compatibility.
+site_url: https://future-agi.github.io/trajectdb/
+repo_url: https://github.com/future-agi/trajectdb
+repo_name: future-agi/trajectdb
+edit_uri: edit/main/docs/
+docs_dir: docs
+strict: true
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+  links:
+    not_found: warn
+    anchors: warn
+    unrecognized_links: warn
+exclude_docs: |
+  overrides/
+  ops/
+  ZERO_SDK_QUICKSTART.md
+  DEPLOY_ANY_CLOUD.md
+  operations/sandbox-and-shadow-validation.md
+
+theme:
+  name: material
+  custom_dir: docs/overrides
+  language: en
+  font: false
+  palette:
+    - scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - search.suggest
+    - search.highlight
+    - search.share
+    - content.code.copy
+    - content.code.annotate
+    - content.action.edit
+    - toc.follow
+
+plugins:
+  - search
+
+  - redirects:
+      redirect_maps:
+        ZERO_SDK_QUICKSTART.md: getting-started/connect.md
+        DEPLOY_ANY_CLOUD.md: operations/production-deployment.md
+        operations/sandbox-and-shadow-validation.md: operations/clickhouse-verification.md
+        ops/production-cutover-runbook.md: operations/production-cutover-runbook.md
+        MEMORY_AND_STORAGE.md: architecture/storage.md
+        SEARCH_AND_INDEXING.md: guides/vector-and-hybrid-search.md
+        MODALITIES_VOICE_ROBOTICS.md: guides/robotics-and-multimodal.md
+        benchmarks/grand-slam-scorecards.md: benchmarks/results-summary.md
+  - mike:
+      version_selector: false
+
+extra:
+  version_tag: Development
+  release_url: https://github.com/future-agi/trajectdb/releases
+
+extra_css:
+  - stylesheets/extra.css
+
+markdown_extensions:
+  - abbr
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.snippets:
+      check_paths: true
+      base_path: ["."]
+  - pymdownx.betterem
+  - pymdownx.caret
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+  - pymdownx.mark
+  - pymdownx.smartsymbols
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.tilde
+
+nav:
+  - Home: README.md
+  - Get started:
+      - Install: getting-started/installation.md
+      - Quickstart: getting-started/quickstart.md
+      - Authentication and TLS: getting-started/authentication.md
+      - Release artifacts and SDKs: getting-started/access.md
+      - Connect a client: getting-started/connect.md
+      - Embedded mode: getting-started/embedded.md
+      - Studio:
+          - Overview: guides/trajectdb-studio.md
+          - Security, limits and troubleshooting: guides/studio-troubleshooting.md
+      - Browser playground: playground.md
+      - First-run troubleshooting: getting-started/troubleshooting.md
+  - Concepts:
+      - Data model and identity: getting-started/concepts.md
+      - Storage and compression:
+          - Storage: architecture/storage.md
+          - Compression: architecture/lossless-compression.md
+      - Durability contract: architecture/durability.md
+      - Consistency and isolation: architecture/consistency.md
+      - Deployment modes: architecture/deployment-modes.md
+      - Glossary: reference/glossary.md
+  - How-to:
+      - Ingest: getting-started/sdks-and-ingestion.md
+      - OTel Collector recipes: guides/otel-recipes.md
+      - Query: guides/vector-and-hybrid-search.md
+      - Schema migrations: operations/schema-migrations.md
+      - Migrate from ClickHouse:
+          - Overview: MIGRATION_CLICKHOUSE.md
+          - Source schema and mapping: operations/clickhouse-source-schema.md
+          - Cutover and rollback: operations/production-cutover-runbook.md
+          - Verification beyond counts: operations/clickhouse-verification.md
+          - Tuning after migration: operations/clickhouse-tuning.md
+      - Mirror PostgreSQL: guides/postgresql-cdc.md
+      - Robotics, voice and multimodal: guides/robotics-and-multimodal.md
+      - Schema design: guides/best-practices.md
+  - Operations:
+      - Production checklist: operations/checklist.md
+      - Deploy:
+          - Overview: operations/production-deployment.md
+          - Bare metal (systemd): operations/systemd.md
+      - Kubernetes prerequisites: operations/kubernetes.md
+      - Shard scale-out: operations/scale-out.md
+      - Security model: operations/security-model.md
+      - Security how-to: operations/enterprise-security.md
+      - Key management: operations/key-management.md
+      - Backup and restore: operations/backup-restore-pitr.md
+      - Maintenance and compaction: operations/maintenance-and-compaction.md
+      - Monitoring and alerts:
+          - Overview: operations/monitoring-and-alerts.md
+          - Alert runbooks:
+              - Raft quorum degraded: operations/alerts/raft-quorum-degraded.md
+              - Component not ready: operations/alerts/component-not-ready.md
+              - WAL or flush errors: operations/alerts/wal-flush-errors.md
+              - Object store errors: operations/alerts/object-store-errors.md
+              - Compactor errors: operations/alerts/compactor-errors.md
+              - Corrupt objects: operations/alerts/bit-rot-recovery.md
+              - Shard skew: operations/alerts/shard-skew-rebalance.md
+              - Cache hit ratio: operations/alerts/cache-hit-ratio.md
+              - Query governor rejections: operations/alerts/query-governor-rejections.md
+              - Shard endpoint ejected: operations/alerts/shard-endpoint-ejected.md
+              - Rebalance aborted: operations/alerts/rebalancer-split-aborted.md
+              - Backup verification failed: operations/alerts/backup-verify-failed.md
+              - Mirror not ready: operations/alerts/pg-mirror-not-ready.md
+              - Mirror WAL lag: operations/alerts/pg-mirror-wal-lag.md
+      - Logging: operations/logging.md
+      - Upgrades and rollback: operations/upgrades.md
+      - Capacity planning: operations/capacity.md
+      - Failure model and recovery: architecture/failure-model.md
+      - Troubleshooting: operations/troubleshooting.md
+  - Reference:
+      - CLI: interfaces/cli-reference.md
+      - Configuration: reference/configuration.md
+      - HTTP API: interfaces/http-rest-api.md
+      - ClickHouse native protocol: interfaces/clickhouse-native-tcp.md
+      - PGwire, Flight SQL, gRPC: interfaces/pgwire-and-flight-sql.md
+      - OTLP mapping: OTLP_COMPATIBILITY.md
+      - MCP: reference/mcp.md
+      - SQL:
+          - Overview: guides/sql-reference.md
+          - SELECT: sql/statements-select.md
+          - Data definition: sql/statements-ddl.md
+          - Data manipulation: sql/statements-dml.md
+          - Maintenance: sql/statements-maintenance.md
+          - Scalar functions: sql/functions-scalar.md
+          - Aggregate and window functions: sql/functions-aggregate.md
+          - ATQL and AI queries: sql/atql-and-ai-queries.md
+          - ATQL topics: ATQL_REFERENCE.md
+          - Function index: sql/function-index.md
+      - SQL differences from ClickHouse and PostgreSQL: reference/sql-differences.md
+      - Unsupported and ignored SQL: reference/unsupported-sql.md
+      - Data types and coercion: reference/data-types.md
+      - Table engines and table kinds: reference/table-engines.md
+      - Built-in tables: reference/built-in-tables.md
+      - System tables: reference/system-tables.md
+      - Error codes: reference/error-codes.md
+      - Limits: reference/limits.md
+      - Compatibility:
+          - Matrix: reference/compatibility.md
+          - PostgreSQL and ClickHouse: POSTGRES_CLICKHOUSE_PARITY.md
+      - Data directory layout: reference/data-directory.md
+      - Cheat sheet: guides/developer-cheatsheet.md
+  - SDKs:
+      - Python: sdk/python.md
+      - TypeScript: sdk/typescript.md
+      - Go: sdk/go.md
+      - Edge: sdk/edge.md
+  - Benchmarks:
+      - Methodology: benchmarks/methodology.md
+      - Results summary: benchmarks/results-summary.md
+      - SearchBench: benchmarks/searchbench.md
+      - ClickBench: benchmarks/clickbench.md
+      - TPC-H: benchmarks/tpch.md
+      - JSONBench: benchmarks/jsonbench.md
+      - VectorDBBench: benchmarks/ann.md
+      - Multi-agent workload: benchmarks/multi-agent-scale-vs-clickhouse.md
+      - Public datasets: benchmarks/real-world-benchmarks.md
+  - Architecture (contributors):
+      - Overview: ARCHITECTURE.md
+      - Engine internals: architecture/engine-internals.md
+      - Research lineage: architecture/research-lineage-1920-2026.md
+  - Release notes:
+      - Changelog: releases/index.md
+      - Versioning and support policy: releases/versioning.md
+  - Project:
+      - Security policy: project/security.md
+      - Contributing:
+          - Guide: project/contributing.md
+          - Doc tests: project/doc-tests.md
+          - Maintainers: operations/private-publishing.md
+      - FAQ: project/faq.md

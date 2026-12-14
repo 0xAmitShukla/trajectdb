@@ -1,0 +1,480 @@
+#[path = "linked_span_rls/fixtures.rs"]
+mod fixtures;
+
+use std::sync::Arc;
+
+use fixtures::{CountingStore, Dir, autocomplete, roles, score, span};
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::error::Result;
+use trajectdb::model::eval::{DatasetSnapshot, Experiment};
+use trajectdb::model::ids::TraceId;
+use trajectdb::model::rl::RlSignal;
+use trajectdb::multimodal::stream::MediaTrack;
+use trajectdb::multimodal::voice::{VoiceSession, VoiceTurn};
+use trajectdb::multimodal::{ComputerAction, MediaAsset};
+use trajectdb::robotics::{PlanGraph, SensorFrame};
+use trajectdb::server::http::HttpRequest;
+use trajectdb::server::routes::handle_request;
+use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+use trajectdb::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
+use trajectdb::{DbConfig, TrajectDb};
+
+#[test]
+fn linked_visibility_and_catalog_pruning() -> Result<()> {
+    for (remote, versioned) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        let a = TraceId([0xab; 16]);
+        let g = TraceId([2; 16]);
+        let m = TraceId([3; 16]);
+        let populate = |db: &TrajectDb| -> Result<()> {
+            let mut first = span(a, 1, "acme");
+            if versioned {
+                first.attributes.insert("_version".into(), JsonValue::Int(1));
+            }
+            db.ingest_spans(vec![first, span(m, 2, "acme")])?;
+            db.flush()?;
+            db.ingest_spans(vec![span(g, 1, "globex"), span(m, 3, "globex")])?;
+            db.flush()
+        };
+        // The replay-plan writer loads local spans. Create the checkpoints before
+        // switching to committed remote segments for the stateless read cases.
+        populate(&db)?;
+        for trace_id in [a, g, m] {
+            db.create_replay_plan(&trace_id, 0)?;
+        }
+        if remote {
+            let cfg = StatelessS3Config::new("linked", dir.0.join("cache"));
+            db.attach_stateless_s3(Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()), cfg, None,
+            )?));
+            populate(&db)?;
+        }
+        let scores = vec![
+            score(a, None, "a_trace"), score(a, Some(1), "a_span"),
+            score(g, None, "g_trace"), score(g, Some(1), "g_span"),
+            score(m, None, "m_trace"), score(m, Some(2), "m_acme"), score(m, Some(3), "m_globex"),
+        ];
+        for s in &scores {
+            let sid = s.span_id.map(|id| id.to_hex()).unwrap_or_default();
+            let row = json::parse(&format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","asset_id":"{name}","action_id":"{name}","turn_id":"{name}"}}"#,
+                tid = s.trace_id.to_hex(), name = s.name,
+            ))?;
+            db.put_media_blob(s.name.as_bytes(), MediaAsset::from_json(&row)?)?;
+            db.put_computer_action(ComputerAction::from_json(&row)?)?;
+            db.put_voice_turn(VoiceTurn::from_json(&row)?)?;
+        }
+        db.put_scores(scores)?;
+        for trace_id in [a, g, m] {
+            db.put_rl_signal(RlSignal {
+                trace_id,
+                signal_id: trace_id.to_hex(),
+                ..RlSignal::default()
+            })?;
+            let row = json::parse(&format!(r#"{{"trace_id":"{}"}}"#, trace_id.to_hex()))?;
+            db.put_sensor_frame(SensorFrame::from_json(&row)?)?;
+            db.put_plan(PlanGraph::from_json(&row)?)?;
+            db.put_voice_session(VoiceSession::from_json(&row)?)?;
+            db.create_media_track(MediaTrack::from_json(&row)?)?;
+        }
+        let data = json::parse(&format!(
+            r#"{{"name":"sample","items":[{{"source_trace_id":"{}"}},{{"source_trace_id":"{}"}},{{"source_trace_id":"{}"}}]}}"#,
+            a.to_hex(), g.to_hex(), m.to_hex(),
+        ))?;
+        db.put_dataset(DatasetSnapshot::from_json(&data)?)?;
+        for tenant in ["acme", "globex"] {
+            let data = json::parse(&format!(r#"{{"name":"{tenant}"}}"#))?;
+            db.put_experiment(Experiment::from_json(&data)?)?;
+        }
+        roles(&db)?;
+        let reader = |sql: &str| db.query_as_role(sql, Some("tenant_reader"));
+        for sql in [
+            "SELECT name FROM scores ORDER BY name",
+            "SELECT asset_id FROM media_assets ORDER BY asset_id",
+            "SELECT action_id FROM computer_actions ORDER BY action_id",
+            "SELECT turn_id FROM voice_turns ORDER BY turn_id",
+        ] {
+            assert_eq!(db.query_as_role(sql, Some("owner_su"))?.rows.len(), 7, "{sql}");
+            assert_eq!(reader(sql)?.rows, ["a_span", "a_trace", "m_acme"].map(|s| {
+                vec![JsonValue::String(s.into())]
+            }), "{sql}");
+        }
+        let point = format!("SELECT name FROM scores WHERE trace_id = '{}'", a.to_hex());
+        assert_eq!(reader(&point)?.rows.len(), 2);
+        for sql in [
+            "SELECT trace_id FROM rl_signals",
+            "SELECT trace_id FROM checkpoints",
+            "SELECT trace_id FROM sensor_frames",
+            "SELECT trace_id FROM plans",
+            "SELECT trace_id FROM voice_sessions",
+            "SELECT trace_id FROM media_tracks",
+            "SELECT source_trace_id FROM dataset('sample')",
+        ] {
+            assert_eq!(db.query_as_role(sql, Some("owner_su"))?.rows.len(), 3, "{sql}");
+            assert_eq!(reader(sql)?.rows, vec![vec![JsonValue::String(a.to_hex())]], "{sql}");
+        }
+        assert_eq!(
+            reader("SELECT experiment_id FROM experiments")?.rows,
+            vec![vec![JsonValue::String("acme".into())]]
+        );
+        let cat = reader("SELECT attr_key FROM attribute_catalog")?;
+        if !remote && !versioned {
+            // A trace spans both projects, but only the tenant's segment
+            // is needed for a non-versioned catalog.
+            assert_eq!(cat.segments_scanned, 1);
+            assert_eq!(cat.segments_pruned, 1);
+        }
+        let own = autocomplete(&db, "ll");
+        assert_eq!(own.status, 200);
+        assert!(String::from_utf8_lossy(&own.body).contains("llm.model_name"));
+        let other = autocomplete(&db, "globex");
+        assert_eq!(other.status, 200);
+        assert!(!String::from_utf8_lossy(&other.body).contains("globex_internal_key"));
+        let partial = autocomplete(&db, "&table=scores&column=unfinished_col");
+        assert_eq!(partial.status, 200);
+        let body = json::parse(&String::from_utf8_lossy(&partial.body))?;
+        for key in ["tables", "columns", "attributes"] {
+            assert!(body.get(key).and_then(JsonValue::as_array).is_some_and(|v| !v.is_empty()), "{key}");
+        }
+        assert_eq!(body.get("values"), Some(&JsonValue::Array(Vec::new())));
+        if let Some(engine) = db.stateless_s3() {
+            // The winning versions carry neither the requested experiment nor
+            // the old attribute. They still have to supersede the earlier rows.
+            let mut removed = span(a, 1, "acme");
+            removed.attributes.insert("is_deleted".into(), JsonValue::Bool(true));
+            let mut moved = span(m, 2, "acme");
+            for sp in [&mut removed, &mut moved] {
+                sp.experiment_id = "new_run".into();
+                sp.attributes.remove("llm.model_name");
+                sp.attributes.insert("_version".into(), JsonValue::Int(2));
+            }
+            engine.ingest_sync(vec![removed, moved])?;
+            assert!(reader(&point)?.rows.is_empty());
+            assert!(reader("SELECT experiment_id FROM experiments")?.rows.is_empty());
+            let result = reader("SELECT attr_key FROM attribute_catalog WHERE attr_key = 'llm.model_name'")?;
+            assert!(result.rows.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn link_prefilter_matches_sql_id_semantics() -> Result<()> {
+    let dir = Dir::default();
+    let db = TrajectDb::open(DbConfig::new(&dir.0))?;
+    let id = TraceId([0xab; 16]);
+    let mut raw = span(id, 2, "acme");
+    raw.set_raw_ids(Some("run-A"), Some("step-A"), None);
+    let mut raw_score = score(id, None, "raw");
+    raw_score.set_raw_ids(Some("run-A"), Some("step-A"));
+    db.ingest_spans(vec![span(id, 1, "acme"), raw])?;
+    db.put_score(raw_score)?;
+    db.put_rl_signal(RlSignal { trace_id: id, signal_id: "signal".into(), ..RlSignal::default() })?;
+    roles(&db)?;
+    for (sql, expected) in [
+        ("SELECT trace_id FROM rl_signals WHERE trace_id = 'ABABABABABABABABABABABABABABABAB'", 1),
+        ("SELECT trace_id FROM rl_signals WHERE 'abababab-abab-abab-abab-abababababab' = trace_id", 1),
+        ("SELECT trace_id FROM rl_signals WHERE trace_id = 'run-A'", 0),
+        ("SELECT signal_id AS span_id FROM rl_signals WHERE span_id = 'signal'", 1),
+        ("SELECT name FROM scores WHERE trace_id = 'run-A' AND span_id = 'step-A'", 1),
+        ("SELECT name FROM scores WHERE span_id = 'step-a'", 0),
+    ] {
+        let control = db.query_as_role(sql, Some("owner_su"))?.rows;
+        assert_eq!(control.len(), expected, "{sql}");
+        assert_eq!(db.query_as_role(sql, Some("tenant_reader"))?.rows, control, "{sql}");
+        assert_eq!(db.query_as_role_clickhouse_dialect(sql, Some("tenant_reader"))?.rows, control, "{sql}");
+    }
+    Ok(())
+}
+
+#[test]
+fn single_scope_catalog_fits_a_compact_key_budget() -> Result<()> {
+    for (remote, versioned) in [(false, false), (false, true), (true, false)] {
+        let dir = Dir::default();
+        let mut cfg = DbConfig::new(dir.0.join("db"));
+        // Full keys alone would exceed either budget. All sources here are
+        // complete, so resolving versions shouldn't need a second trace set.
+        cfg.max_query_memory_bytes = if remote || versioned { 150 * 1024 } else { 80 * 1024 };
+        let mut db = TrajectDb::open(cfg)?;
+        if remote {
+            let cfg = StatelessS3Config::new("compact", dir.0.join("cache"));
+            db.attach_stateless_s3(Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()), cfg, None,
+            )?));
+        }
+        let mut batch: Vec<_> = (1..=1024u128)
+            .map(|n| span(TraceId(n.to_be_bytes()), 1, "acme"))
+            .collect();
+        if versioned {
+            batch[0].attributes.insert("_version".into(), JsonValue::Int(1));
+        }
+        db.ingest_spans(batch)?;
+        db.flush()?;
+        roles(&db)?;
+        let cat = db.query_as_role(
+            "SELECT non_null_rows FROM attribute_catalog WHERE attr_key = 'llm.model_name'",
+            Some("tenant_reader"),
+        )?;
+        assert_eq!(cat.rows, vec![vec![JsonValue::Int(1024)]]);
+        let response = autocomplete(&db, "ll");
+        assert_eq!(response.status, 200);
+        assert!(String::from_utf8_lossy(&response.body).contains("llm.model_name"));
+    }
+    Ok(())
+}
+
+#[test]
+fn broad_catalog_checks_updates_outside_the_policy_segment() -> Result<()> {
+    // More IDs than the legacy row-group range filter supports. A different
+    // project field can change without changing the span's LWW tenant scope.
+    for remote in [false, true] {
+        let dir = Dir::default();
+        let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+        if remote {
+            let cfg = StatelessS3Config::new("catalog", dir.0.join("cache"));
+            db.attach_stateless_s3(Arc::new(StatelessS3ServerEngine::new(
+                Arc::new(InMemoryObjectStore::new()), cfg, None,
+            )?));
+        }
+        let batch: Vec<_> = (1..=4097u128)
+            .map(|n| span(TraceId(n.to_be_bytes()), 1, "acme"))
+            .collect();
+        let mut updated = batch[0].clone();
+        updated.attributes.remove("project_id");
+        updated.attributes.insert("tenant_id".into(), JsonValue::String("acme".into()));
+        updated.attributes.insert("org_id".into(), JsonValue::String("other".into()));
+        updated.attributes.insert("_version".into(), JsonValue::Int(2));
+        db.ingest_spans(batch)?;
+        db.flush()?;
+        db.ingest_spans(vec![updated])?;
+        db.flush()?;
+        db.ingest_spans(vec![span(TraceId([0xff; 16]), 1, "globex")])?;
+        db.flush()?;
+        roles(&db)?;
+        let cat = db.query_as_role(
+            "SELECT non_null_rows FROM attribute_catalog WHERE attr_key = 'llm.model_name'",
+            Some("tenant_reader"),
+        )?;
+        assert_eq!(cat.rows, vec![vec![JsonValue::Int(4096)]]);
+        assert_eq!(cat.segments_scanned, 2);
+        assert_eq!(cat.segments_pruned, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_candidate_winners_consume_the_query_budget() -> Result<()> {
+    let dir = Dir::default();
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.max_query_memory_bytes = 8192;
+    let db = TrajectDb::open(cfg)?;
+    let small = TraceId([1; 16]);
+    let large = TraceId([2; 16]);
+    let mut batch: Vec<_> = (1..=128).map(|id| span(large, id, "acme")).collect();
+    batch[0].attributes.insert("_version".into(), JsonValue::Int(1));
+    batch.push(span(small, 1, "acme"));
+    db.ingest_spans(batch)?;
+    db.put_scores(vec![score(small, None, "small"), score(large, None, "large")])?;
+    for trace_id in [small, large] {
+        db.put_rl_signal(RlSignal {
+            trace_id,
+            signal_id: trace_id.to_hex(),
+            ..RlSignal::default()
+        })?;
+    }
+    roles(&db)?;
+    let lookup = |id: TraceId| db.query_as_role(
+        &format!("SELECT name FROM scores WHERE trace_id = '{}'", id.to_hex()),
+        Some("tenant_reader"),
+    );
+    assert_eq!(lookup(small)?.rows.len(), 1);
+    let sql = format!("SELECT trace_id FROM rl_signals WHERE trace_id = '{}'", small.to_hex());
+    assert_eq!(db.query_as_role(&sql, Some("tenant_reader"))?.rows.len(), 1);
+    assert!(lookup(TraceId([3; 16]))?.rows.is_empty());
+    let err = lookup(large).expect_err("LWW key map must be budgeted");
+    assert!(err.to_string().contains("max_query_memory_bytes"));
+    let response = autocomplete(&db, "ll");
+    assert_eq!(response.status, 429);
+    assert!(String::from_utf8_lossy(&response.body).contains("max_query_memory_bytes"));
+
+    let rpc = handle_request(&db, &HttpRequest {
+        method: "POST".into(),
+        path: "/mcp".into(),
+        query: String::new(),
+        headers: [("x-api-key".into(), "test_reader".into())].into(),
+        body: br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"trajectdb_autocomplete","arguments":{"prefix":"ll"}}}"#.to_vec(),
+    });
+    assert_eq!(rpc.status, 200);
+    let body = json::parse(&String::from_utf8_lossy(&rpc.body))?;
+    let result = body.get("result").expect("MCP tool result");
+    assert_eq!(result.get("isError"), Some(&JsonValue::Bool(true)));
+    assert!(result.get("content").and_then(JsonValue::as_array)
+        .and_then(|items| items.first()).and_then(|item| item.get("text"))
+        .and_then(JsonValue::as_str).is_some_and(|s| s.contains("max_query_memory_bytes")));
+    Ok(())
+}
+
+#[test]
+fn broad_reads_charge_distinct_links_even_without_versions() -> Result<()> {
+    let dir = Dir::default();
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.max_query_memory_bytes = 8192;
+    let db = TrajectDb::open(cfg)?;
+    let ids: Vec<_> = (1..=100).map(|b| TraceId([b; 16])).collect();
+    db.ingest_spans(ids.iter().map(|&id| {
+        span(id, 1, if id == ids[0] { "acme" } else { "globex" })
+    }).collect())?;
+    db.put_scores(ids.iter().map(|&id| score(id, None, &id.to_hex())).collect())?;
+    roles(&db)?;
+    let sql = "SELECT name FROM scores";
+    assert_eq!(db.query_as_role(sql, Some("owner_su"))?.rows.len(), ids.len());
+    let err = db.query_as_role(sql, Some("tenant_reader")).expect_err("links exceed budget");
+    assert!(err.to_string().contains("max_query_memory_bytes"));
+    let err = db.query_as_role("SELECT name FROM scores LIMIT 1", Some("tenant_reader"))
+        .expect_err("LIMIT applies after checking all candidate links");
+    assert!(err.to_string().contains("max_query_memory_bytes"));
+    let sql = format!("SELECT name FROM scores WHERE trace_id = '{}'", ids[0].to_hex());
+    assert_eq!(db.query_as_role(&sql, Some("tenant_reader"))?.rows.len(), 1);
+
+    // Only one span contributes to the catalog, but the optional values query
+    // exceeds the link budget. Keep the successful catalog and omit values.
+    let values = "SELECT DISTINCT name AS v FROM scores LIMIT 250";
+    let err = db.query_as_role(values, Some("tenant_reader")).expect_err("values exceed budget");
+    assert!(err.to_string().contains("max_query_memory_bytes"));
+    let response = autocomplete(&db, "&table=scores&column=name");
+    assert_eq!(response.status, 200);
+    let body = String::from_utf8_lossy(&response.body);
+    assert!(body.contains("llm.model_name"));
+    assert_eq!(json::parse(&body)?.get("values"), Some(&JsonValue::Array(Vec::new())));
+    Ok(())
+}
+
+#[test]
+fn stateless_lookup_does_not_open_unrelated_objects() -> Result<()> {
+    let dir = Dir::default();
+    let mut db = TrajectDb::open(DbConfig::new(dir.0.join("db")))?;
+    let store = Arc::new(CountingStore::default());
+    let cfg = StatelessS3Config::new("linked", dir.0.join("cache"));
+    let engine = Arc::new(StatelessS3ServerEngine::new(store.clone(), cfg, None)?);
+    engine.ingest_sync(vec![span(TraceId([1; 16]), 1, "globex")])?;
+    let other = engine.list_active_segments()?.remove(0);
+    let target = (2..=255).map(|b| TraceId([b; 16]))
+        .find(|id| !other.may_contain_trace(id)).expect("negative Bloom probe");
+    engine.ingest_sync(vec![span(target, 1, "acme")])?;
+    let expected = engine.list_active_segments()?.into_iter()
+        .find(|s| s.may_contain_trace(&target)).expect("target in manifest");
+    db.attach_stateless_s3(engine);
+    db.put_score(score(target, None, "target"))?;
+    roles(&db)?;
+    // The unrelated manifest entry remains live. A full pull now fails deterministically.
+    store.delete(&other.object_key)?;
+    let sql = format!("SELECT name FROM scores WHERE trace_id = '{}'", target.to_hex());
+    assert_eq!(db.query_as_role(&sql, Some("owner_su"))?.rows.len(), 1);
+    store.attach_cold_reader(&mut db, &dir)?;
+    store.take_reads();
+    assert_eq!(db.query_as_role(&sql, Some("tenant_reader"))?.rows.len(), 1);
+    let reads = store.take_reads();
+    assert_eq!(reads.len(), 1, "expected one cold segment, got {reads:?}");
+    assert!(
+        reads.get(&expected.object_key).is_some_and(|&n| n > 0),
+        "expected a read of {}, got {reads:?}", expected.object_key
+    );
+    let miss = "SELECT name FROM scores WHERE trace_id = '01010101010101010101010101010101'";
+    assert!(db.query_as_role(miss, Some("tenant_reader"))?.rows.is_empty());
+    for table in [
+        "checkpoints", "rl_signals", "sensor_frames", "plans", "media_assets",
+        "computer_actions", "voice_sessions", "voice_turns", "media_tracks", "experiments",
+    ] {
+        let result = db.query_as_role(&format!("SELECT * FROM {table}"), Some("tenant_reader"))?;
+        assert!(result.rows.is_empty(), "{table}");
+        assert_eq!(result.segments_scanned, 0, "{table}");
+    }
+    assert!(store.take_reads().is_empty());
+    Ok(())
+}
+
+#[test]
+fn null_literal_policy_never_matches_missing_or_null_project() -> Result<()> {
+    let dir = Dir::default();
+    let db = TrajectDb::open(DbConfig::new(&dir.0))?;
+    let missing_tid = TraceId([0x11; 16]);
+    let null_tid = TraceId([0x22; 16]);
+    let literal_upper_tid = TraceId([0x33; 16]);
+    let literal_lower_tid = TraceId([0x44; 16]);
+
+    let mut sp_missing = span(missing_tid, 1, "acme");
+    sp_missing.attributes.remove("project_id");
+    sp_missing.attributes.insert("missing_only_key".into(), JsonValue::Bool(true));
+    sp_missing.experiment_id = "exp_missing".into();
+
+    let mut sp_null = span(null_tid, 1, "acme");
+    sp_null.attributes.insert("project_id".into(), JsonValue::Null);
+    sp_null.attributes.insert("null_only_key".into(), JsonValue::Bool(true));
+    sp_null.experiment_id = "exp_null".into();
+
+    let mut sp_upper = span(literal_upper_tid, 1, "NULL");
+    sp_upper.attributes.insert("upper_only_key".into(), JsonValue::Bool(true));
+    sp_upper.experiment_id = "exp_upper".into();
+
+    let mut sp_lower = span(literal_lower_tid, 1, "null");
+    sp_lower.attributes.insert("lower_only_key".into(), JsonValue::Bool(true));
+    sp_lower.experiment_id = "exp_lower".into();
+
+    db.ingest_spans(vec![sp_missing, sp_null, sp_upper, sp_lower])?;
+    db.put_scores(vec![
+        score(missing_tid, None, "missing_sc"),
+        score(null_tid, None, "null_sc"),
+        score(literal_upper_tid, None, "upper_sc"),
+        score(literal_lower_tid, None, "lower_sc"),
+    ])?;
+    let ds = json::parse(&format!(
+        r#"{{"name":"null_ds","items":[{{"source_trace_id":"{}"}},{{"source_trace_id":"{}"}},{{"source_trace_id":"{}"}},{{"source_trace_id":"{}"}}]}}"#,
+        missing_tid.to_hex(),
+        null_tid.to_hex(),
+        literal_upper_tid.to_hex(),
+        literal_lower_tid.to_hex(),
+    ))?;
+    db.put_dataset(DatasetSnapshot::from_json(&ds)?)?;
+    for exp in ["exp_missing", "exp_null", "exp_upper", "exp_lower"] {
+        let data = json::parse(&format!(r#"{{"name":"{exp}"}}"#))?;
+        db.put_experiment(Experiment::from_json(&data)?)?;
+    }
+
+    db.query("CREATE ROLE owner_su SUPERUSER API_KEY 'su_key'")?;
+    for sql in [
+        "CREATE ROLE null_upper_reader API_KEY 'null_upper_key'",
+        "GRANT SELECT ON * TO null_upper_reader",
+        "CREATE POLICY p_null_upper ON spans FOR null_upper_reader USING (project_id = 'NULL')",
+        "CREATE ROLE null_lower_reader API_KEY 'null_lower_key'",
+        "GRANT SELECT ON * TO null_lower_reader",
+        "CREATE POLICY p_null_lower ON spans FOR null_lower_reader USING (project_id = 'null')",
+    ] {
+        db.query_as_role(sql, Some("owner_su"))?;
+    }
+
+    for pass in ["memtable", "flushed"] {
+        // Under fail-closed NULL RLS semantics (`TRA-226`), a policy value of 'NULL' or 'null'
+        // denies all rows (missing, JSON null, and literal strings) identically across spans and
+        // every trace-linked table, while superuser positive control sees all 4 rows.
+        for role in ["null_upper_reader", "null_lower_reader"] {
+            let rows = db.query_as_role("SELECT name FROM scores ORDER BY name", Some(role))?.rows;
+            assert!(rows.is_empty(), "{pass} {role} scores leaked: {rows:?}");
+
+            let ds_rows = db.query_as_role("SELECT source_trace_id FROM dataset('null_ds')", Some(role))?.rows;
+            assert!(ds_rows.is_empty(), "{pass} {role} dataset leaked: {ds_rows:?}");
+
+            let exp_rows = db.query_as_role("SELECT experiment_id FROM experiments", Some(role))?.rows;
+            assert!(exp_rows.is_empty(), "{pass} {role} experiments leaked: {exp_rows:?}");
+
+            let cat_rows = db.query_as_role("SELECT attr_key FROM attribute_catalog", Some(role))?.rows;
+            assert!(cat_rows.is_empty(), "{pass} {role} attribute_catalog leaked: {cat_rows:?}");
+        }
+        let su_scores = db.query_as_role("SELECT count() FROM scores", Some("owner_su"))?.rows;
+        assert_eq!(su_scores, vec![vec![JsonValue::Int(4)]], "{pass} owner_su positive control");
+        if pass == "memtable" {
+            db.flush()?;
+        }
+    }
+    Ok(())
+}

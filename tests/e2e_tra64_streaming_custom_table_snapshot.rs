@@ -1,0 +1,631 @@
+//! TRA-64 Regression Test: Streaming Snapshots v2 MUST split custom-table rows across bounded
+//! chunks (`<= 4 MiB` wire / `<= 2 MiB` raw budget) instead of putting all custom-table rows
+//! into a single chunk, and followers must catch up cleanly from the streamed chunks.
+//!
+//! Uses only APIs present on the pre-fix baseline so it compiles and proves failure there
+//! and passes after the TRA-64 fix.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use trajectdb::cluster::multi_raft::{
+    MultiRaftClusterNode, MultiRaftCmd, MultiRaftNodeConfig, ShardGroupStatus,
+};
+use trajectdb::cluster::raft::RaftRole;
+use trajectdb::codec::json::JsonValue;
+use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::model::eval::EvalScore;
+use trajectdb::model::ids::{SpanId, TraceId};
+use trajectdb::model::span::{Span, SpanKind};
+
+fn make_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_tra64_{}_{}_{}",
+        tag,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn peer_map_for(nodes: &[Arc<MultiRaftClusterNode>], self_id: u64) -> HashMap<u64, String> {
+    nodes
+        .iter()
+        .filter(|n| n.node_id() != self_id)
+        .map(|n| (n.node_id(), n.addr().to_string()))
+        .collect()
+}
+
+fn wait_for_shard_leader(
+    nodes: &[Arc<MultiRaftClusterNode>],
+    shard_id: u32,
+    timeout: Duration,
+) -> (usize, ShardGroupStatus) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut best: Option<(usize, ShardGroupStatus)> = None;
+        for (i, n) in nodes.iter().enumerate() {
+            if let Ok(st) = n.shard_status(shard_id)
+                && st.role == RaftRole::Leader
+            {
+                let replace = best
+                    .as_ref()
+                    .map(|(_, b)| st.current_term > b.current_term)
+                    .unwrap_or(true);
+                if replace {
+                    best = Some((i, st));
+                }
+            }
+        }
+        if let Some(found) = best {
+            return found;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for shard {shard_id} leader election"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn query_single_u64(db: &TrajectDb, sql: &str) -> u64 {
+    let res = db.query(sql).unwrap_or_else(|e| panic!("SQL failed ({sql}): {e}"));
+    let row = res.rows.first().expect("expected row");
+    match row.first().expect("first col") {
+        JsonValue::Int(n) => *n as u64,
+        JsonValue::Float(n) => *n as u64,
+        other => panic!("unexpected count value: {other:?}"),
+    }
+}
+
+/// Generate a pseudo-random (incompressible) ASCII hex payload of `len` bytes so Zstd cannot
+/// collapse a monolithic 10 MiB custom-table chunk down below 4 MiB.
+fn incompressible_hex(seed: u64, len: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push(HEX[(x & 0x0F) as usize] as char);
+    }
+    out
+}
+
+#[test]
+fn test_tra64_custom_table_snapshot_streams_in_bounded_chunks_and_catches_up_wiped_follower() {
+    let dir = make_temp_dir("stream_ct");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(
+                dir.join(format!("db_n{}_s0", node.node_id())),
+            ))
+            .expect("open db"),
+        );
+        node.add_shard(0, peers, db.clone(), None)
+            .expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let leader_node_id = nodes[leader_idx].node_id();
+    let follower_idx = (0..3).find(|&i| i != leader_idx).unwrap();
+    let follower_node_id = nodes[follower_idx].node_id();
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
+
+    // Create MergeTree custom table via Raft DDL
+    let (ddl_idx, ddl_term, _) = leader_group
+        .propose_cmd_local(
+            MultiRaftCmd::execute_ddl(
+                0,
+                "CREATE TABLE t_big (id UInt64, payload String) ENGINE = MergeTree ORDER BY id"
+                    .to_string(),
+                None,
+            ),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    leader_group
+        .wait_for_commit(ddl_idx, ddl_term, 1, Duration::from_secs(5))
+        .unwrap();
+
+    // Insert a few spans + scores as positive control alongside ~10 MiB of incompressible custom-table rows
+    let tid = TraceId::new_random();
+    let sp = Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        name: "tra64_span".into(),
+        kind: SpanKind::Llm,
+        ..Span::default()
+    };
+    let (sp_idx, sp_term, _) = leader_group
+        .propose_cmd_local(MultiRaftCmd::from_spans(0, &[sp]), None)
+        .unwrap()
+        .unwrap();
+    leader_group
+        .wait_for_commit(sp_idx, sp_term, 1, Duration::from_secs(5))
+        .unwrap();
+
+    let sc_json = trajectdb::codec::json::parse(&format!(
+        r#"{{"score_id":"tra64-sc-1","trace_id":"{}","name":"acc","value_num":0.99}}"#,
+        tid.to_hex()
+    ))
+    .unwrap();
+    let sc = EvalScore::from_json(&sc_json).unwrap();
+    let (sc_idx, sc_term, _) = leader_group
+        .propose_cmd_local(MultiRaftCmd::from_scores(0, &[sc]), None)
+        .unwrap()
+        .unwrap();
+    leader_group
+        .wait_for_commit(sc_idx, sc_term, 1, Duration::from_secs(5))
+        .unwrap();
+
+    // Stop follower before bulk insert + compaction so it MUST catch up via InstallSnapshot!
+    let follower_addr = nodes[follower_idx].addr().to_string();
+    nodes[follower_idx].stop();
+
+    // Insert 10 batches × 100 rows × 10 KiB incompressible hex = ~10 MiB custom-table data
+    let total_rows = 1_000usize;
+    let batch_size = 100usize;
+    for b in 0..(total_rows / batch_size) {
+        let mut arr = String::with_capacity(batch_size * 10_500);
+        arr.push('[');
+        for j in 0..batch_size {
+            if j > 0 {
+                arr.push(',');
+            }
+            let id = b * batch_size + j + 1;
+            let payload = incompressible_hex(id as u64, 10_240);
+            arr.push_str(&format!("{{\"id\":{id},\"payload\":\"{payload}\"}}"));
+        }
+        arr.push(']');
+        let (idx, term, _) = leader_group
+            .propose_cmd_local(
+                MultiRaftCmd::insert_custom_rows(0, "t_big".to_string(), arr, None),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        leader_group
+            .wait_for_commit(idx, term, batch_size, Duration::from_secs(10))
+            .unwrap();
+    }
+    assert_eq!(
+        query_single_u64(&dbs[leader_idx], "SELECT count() FROM t_big"),
+        total_rows as u64
+    );
+
+    // Compact snapshot on leader and inspect the generated SnapshotStream v2 chunk files!
+    let snap_idx = leader_group
+        .force_compact_snapshot()
+        .expect("force_compact_snapshot");
+    let snap_root = dir
+        .join(format!("node_{leader_node_id}"))
+        .join("multi_raft")
+        .join("shard_0")
+        .join("snapshot_stream_v2");
+    let mut chunk_files: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&snap_root).expect("read snapshot_stream_v2 dir") {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            for f in fs::read_dir(&p).unwrap() {
+                let fp = f.unwrap().path();
+                if fp
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with("chunk_") && s.ends_with(".bin"))
+                {
+                    chunk_files.push(fp);
+                }
+            }
+        }
+    }
+    chunk_files.sort();
+    let max_chunk_bytes = chunk_files
+        .iter()
+        .map(|p| fs::metadata(p).unwrap().len() as usize)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        chunk_files.len() >= 5,
+        "TRA-64 violation: 10 MiB custom table was not split into multiple bounded snapshot chunks (chunk_count={}, max_chunk_bytes={})",
+        chunk_files.len(),
+        max_chunk_bytes
+    );
+    assert!(
+        max_chunk_bytes <= 4 * 1024 * 1024,
+        "TRA-64 violation: snapshot chunk size {} bytes exceeds 4 MiB wire cap (chunk_count={})",
+        max_chunk_bytes,
+        chunk_files.len()
+    );
+
+    // Wipe follower's data dir & DB dir completely and restart it on the same address so it MUST
+    // catch up from the leader via Streaming InstallSnapshot v2!
+    let wiped_node_dir = dir.join(format!("node_{follower_node_id}"));
+    let wiped_db_dir = dir.join(format!("db_n{follower_node_id}_s0"));
+    drop(dbs.remove(follower_idx));
+    let _ = fs::remove_dir_all(&wiped_node_dir);
+    let _ = fs::remove_dir_all(&wiped_db_dir);
+
+    let mut f_cfg = MultiRaftNodeConfig::new(follower_node_id, &follower_addr, &wiped_node_dir);
+    f_cfg.heartbeat_ms = 35;
+    f_cfg.election_timeout_ms = 260;
+    let restarted_follower = MultiRaftClusterNode::spawn(f_cfg).expect("respawn follower");
+    let f_db = Arc::new(TrajectDb::open(DbConfig::new(&wiped_db_dir)).expect("reopen follower db"));
+    let f_peers: HashMap<u64, String> = nodes
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != follower_idx)
+        .map(|(_, n)| (n.node_id(), n.addr().to_string()))
+        .collect();
+    restarted_follower
+        .add_shard(0, f_peers, f_db.clone(), None)
+        .expect("re-attach shard 0");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let st = restarted_follower.shard_status(0).unwrap();
+        if st.last_applied >= snap_idx {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "wiped follower did not catch up to snap_idx={snap_idx} (last_applied={})",
+            st.last_applied
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert_eq!(
+        query_single_u64(&f_db, "SELECT count() FROM t_big"),
+        total_rows as u64,
+        "wiped follower custom-table row count must match leader after streaming snapshot"
+    );
+    assert_eq!(
+        query_single_u64(&f_db, "SELECT count() FROM spans"),
+        1,
+        "wiped follower span count must match leader"
+    );
+    assert_eq!(
+        query_single_u64(&f_db, "SELECT count() FROM scores"),
+        1,
+        "wiped follower score count must match leader"
+    );
+
+    restarted_follower.stop();
+    for (i, n) in nodes.iter().enumerate() {
+        if i != follower_idx {
+            n.stop();
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_tra64_keyed_tables_snapshot_streams_in_bounded_chunks_and_replicates_all_scores_and_memories()
+{
+    let dir = make_temp_dir("stream_keyed");
+    let mut nodes = Vec::new();
+    for node_id in 1..=3u64 {
+        let mut cfg =
+            MultiRaftNodeConfig::new(node_id, "127.0.0.1:0", dir.join(format!("node_{node_id}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn node"));
+    }
+
+    let mut dbs = Vec::new();
+    for node in &nodes {
+        let peers = peer_map_for(&nodes, node.node_id());
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(
+                dir.join(format!("db_n{}_s0", node.node_id())),
+            ))
+            .expect("open db"),
+        );
+        node.add_shard(0, peers, db.clone(), None)
+            .expect("add shard 0");
+        dbs.push(db);
+    }
+
+    let (leader_idx, _) = wait_for_shard_leader(&nodes, 0, Duration::from_secs(6));
+    let leader_node_id = nodes[leader_idx].node_id();
+    let follower_idx = (0..3).find(|&i| i != leader_idx).unwrap();
+    let follower_node_id = nodes[follower_idx].node_id();
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader group");
+
+    // Stop follower before bulk keyed-table load + compaction so it MUST catch up via InstallSnapshot v2!
+    let follower_addr = nodes[follower_idx].addr().to_string();
+    nodes[follower_idx].stop();
+
+    // Populate >3 MiB of incompressible keyed-table data across BOTH `memories` and `scores`:
+    // - 200 memories × 16 KiB incompressible hex (~3.2 MiB raw, ~4.3 MiB base64 JSON)
+    // - 120 scores × 8 KiB incompressible rationale (~1.0 MiB raw, ~1.3 MiB base64 JSON)
+    let mem_count = 200usize;
+    let score_count = 120usize;
+    let mut expected_memories: HashMap<String, String> = HashMap::with_capacity(mem_count);
+    for i in 0..mem_count {
+        let mid = format!("tra64-mem-{i:04}");
+        let content = format!("memtag_{i:04}_{}", incompressible_hex((i as u64) + 1000, 16_384));
+        let mem_json = trajectdb::codec::json::parse(&format!(
+            r#"{{"memory_id":"{mid}","user_id":"tra64_user","content":"{content}","recorded_ns":{}}}"#,
+            (i as u64) + 1
+        ))
+        .unwrap();
+        let rec = trajectdb::memory::MemoryRecord::from_json(&mem_json).unwrap();
+        dbs[leader_idx].put_memory(rec).expect("put_memory");
+        expected_memories.insert(mid, content);
+    }
+
+    let tid = TraceId::new_random();
+    let sp = Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        name: "tra64_keyed_span".into(),
+        kind: SpanKind::Llm,
+        ..Span::default()
+    };
+    let (sp_idx, sp_term, _) = leader_group
+        .propose_cmd_local(MultiRaftCmd::from_spans(0, &[sp]), None)
+        .unwrap()
+        .unwrap();
+    leader_group
+        .wait_for_commit(sp_idx, sp_term, 1, Duration::from_secs(5))
+        .unwrap();
+
+    let mut expected_scores: HashMap<String, String> = HashMap::with_capacity(score_count);
+    let mut score_batch = Vec::with_capacity(30);
+    for i in 0..score_count {
+        let sid = format!("tra64-score-{i:04}");
+        let rationale = format!(
+            "scrat_{i:04}_{}",
+            incompressible_hex((i as u64) + 50_000, 8_192)
+        );
+        let sc_json = trajectdb::codec::json::parse(&format!(
+            r#"{{"score_id":"{sid}","trace_id":"{}","name":"quality","value_num":0.875,"rationale":"{rationale}"}}"#,
+            tid.to_hex()
+        ))
+        .unwrap();
+        let sc = EvalScore::from_json(&sc_json).unwrap();
+        expected_scores.insert(sid, rationale);
+        score_batch.push(sc);
+        if score_batch.len() == 30 || i + 1 == score_count {
+            let n = score_batch.len();
+            let (idx, term, _) = leader_group
+                .propose_cmd_local(MultiRaftCmd::from_scores(0, &score_batch), None)
+                .unwrap()
+                .unwrap();
+            leader_group
+                .wait_for_commit(idx, term, n, Duration::from_secs(10))
+                .unwrap();
+            score_batch.clear();
+        }
+    }
+
+    // Verify `stream_keyed_tables_chunks` splits >3 MiB of keyed data into multiple ~1 MiB chunks directly.
+    let mut direct_chunk_sizes = Vec::new();
+    let direct_count = dbs[leader_idx]
+        .stream_keyed_tables_chunks(1024 * 1024, |chunk_json| {
+            direct_chunk_sizes.push(chunk_json.len());
+            Ok(())
+        })
+        .expect("stream_keyed_tables_chunks");
+    assert!(
+        direct_count >= 4,
+        "expected >= 4 bounded ~1 MiB keyed-table chunks, got {direct_count} (sizes={direct_chunk_sizes:?})"
+    );
+    for (idx, &sz) in direct_chunk_sizes.iter().enumerate() {
+        assert!(
+            sz <= 2 * 1024 * 1024,
+            "keyed-table chunk {idx} exceeded bounded chunk target: {sz} bytes"
+        );
+    }
+
+    // Compact snapshot on leader and inspect the generated SnapshotStream v2 chunk files!
+    let snap_idx = leader_group
+        .force_compact_snapshot()
+        .expect("force_compact_snapshot");
+    let snap_root = dir
+        .join(format!("node_{leader_node_id}"))
+        .join("multi_raft")
+        .join("shard_0")
+        .join("snapshot_stream_v2");
+    let mut chunk_files: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&snap_root).expect("read snapshot_stream_v2 dir") {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            for f in fs::read_dir(&p).unwrap() {
+                let fp = f.unwrap().path();
+                if fp
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with("chunk_") && s.ends_with(".bin"))
+                {
+                    chunk_files.push(fp);
+                }
+            }
+        }
+    }
+    chunk_files.sort();
+    let max_chunk_bytes = chunk_files
+        .iter()
+        .map(|p| fs::metadata(p).unwrap().len() as usize)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        chunk_files.len() >= 5,
+        "TRA-64 violation: >3 MiB keyed-table snapshot was not split into multiple bounded chunks (chunk_count={}, max_chunk_bytes={})",
+        chunk_files.len(),
+        max_chunk_bytes
+    );
+    assert!(
+        max_chunk_bytes <= 4 * 1024 * 1024,
+        "TRA-64 violation: keyed-table snapshot chunk size {} bytes exceeds 4 MiB wire cap",
+        max_chunk_bytes
+    );
+
+    // Wipe follower completely and restart it so it MUST catch up via Streaming InstallSnapshot v2!
+    let wiped_node_dir = dir.join(format!("node_{follower_node_id}"));
+    let wiped_db_dir = dir.join(format!("db_n{follower_node_id}_s0"));
+    drop(dbs.remove(follower_idx));
+    let _ = fs::remove_dir_all(&wiped_node_dir);
+    let _ = fs::remove_dir_all(&wiped_db_dir);
+
+    let mut f_cfg = MultiRaftNodeConfig::new(follower_node_id, &follower_addr, &wiped_node_dir);
+    f_cfg.heartbeat_ms = 35;
+    f_cfg.election_timeout_ms = 260;
+    let restarted_follower = MultiRaftClusterNode::spawn(f_cfg).expect("respawn follower");
+    let f_db = Arc::new(TrajectDb::open(DbConfig::new(&wiped_db_dir)).expect("reopen follower db"));
+    let f_peers: HashMap<u64, String> = nodes
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != follower_idx)
+        .map(|(_, n)| (n.node_id(), n.addr().to_string()))
+        .collect();
+    restarted_follower
+        .add_shard(0, f_peers, f_db.clone(), None)
+        .expect("re-attach shard 0");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let st = restarted_follower.shard_status(0).unwrap();
+        if st.last_applied >= snap_idx {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "wiped follower did not catch up to snap_idx={snap_idx} (last_applied={})",
+            st.last_applied
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Verify EVERY SINGLE score row matches on follower!
+    let follower_scores = f_db
+        .export_scores_for_trace(&tid)
+        .expect("export_scores_for_trace on follower");
+    assert_eq!(
+        follower_scores.len(),
+        expected_scores.len(),
+        "wiped follower score count must match leader"
+    );
+    for sc in &follower_scores {
+        let exp = expected_scores
+            .get(&sc.score_id)
+            .unwrap_or_else(|| panic!("unexpected score_id on follower: {}", sc.score_id));
+        assert_eq!(
+            &sc.rationale, exp,
+            "score rationale mismatch on follower for {}",
+            sc.score_id
+        );
+    }
+
+    // Verify EVERY SINGLE memory row matches on follower!
+    let mem_res = f_db
+        .query("SELECT memory_id, content FROM memories")
+        .expect("query memories on follower");
+    assert_eq!(
+        mem_res.rows.len(),
+        expected_memories.len(),
+        "wiped follower memory row count must match leader"
+    );
+    for row in &mem_res.rows {
+        let mid = row[0].as_str().expect("memory_id string");
+        let content = row[1].as_str().expect("content string");
+        let exp = expected_memories
+            .get(mid)
+            .unwrap_or_else(|| panic!("unexpected memory_id on follower: {mid}"));
+        assert_eq!(content, exp, "memory content mismatch on follower for {mid}");
+    }
+
+    restarted_follower.stop();
+    for (i, n) in nodes.iter().enumerate() {
+        if i != follower_idx {
+            n.stop();
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// TRA-64: the keyed-table snapshot export must not hold the engine lock while the caller handles
+/// a chunk (on the leader, while the chunk file is written). Before the fix the whole export ran
+/// under `inner.read()`, so a writer that needs `inner.write()` (here `put_memory`) stalled until
+/// the export finished. The writer runs on its own thread and is awaited with a timeout, so a
+/// regression fails instead of hanging.
+#[test]
+fn test_tra64_keyed_export_releases_engine_lock_while_emitting_chunks() {
+    let dir = make_temp_dir("keyed_lock");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).expect("open db"));
+    // ~640 KiB of incompressible memories (40 x 16 KiB, more after base64) against the 64 KiB
+    // chunk floor, so most chunks are emitted in the middle of the `memories` namespace rather
+    // than only after the last namespace scan.
+    for i in 0..40u64 {
+        let content = format!("lock_probe_{i}_{}", incompressible_hex(i + 7_000, 16_384));
+        let mem_json = trajectdb::codec::json::parse(&format!(
+            r#"{{"memory_id":"tra64-lock-mem-{i:03}","user_id":"tra64_user","content":"{content}","recorded_ns":{}}}"#,
+            i + 1
+        ))
+        .unwrap();
+        db.put_memory(trajectdb::memory::MemoryRecord::from_json(&mem_json).unwrap())
+            .expect("put_memory");
+    }
+
+    let mut emitted = 0usize;
+    let mut writer_handles = Vec::new();
+    let mut writer_done_in_time: Vec<Option<bool>> = Vec::new();
+    db.stream_keyed_tables_chunks(64 * 1024, |_chunk_json| {
+        emitted += 1;
+        let n = emitted as u64;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let db_w = db.clone();
+        writer_handles.push(std::thread::spawn(move || {
+            let mem_json = trajectdb::codec::json::parse(&format!(
+                r#"{{"memory_id":"tra64-lock-writer-{n}","user_id":"tra64_user","content":"written_during_export","recorded_ns":{}}}"#,
+                1_000 + n
+            ))
+            .unwrap();
+            let res = db_w.put_memory(trajectdb::memory::MemoryRecord::from_json(&mem_json).unwrap());
+            let _ = tx.send(res.is_ok());
+        }));
+        writer_done_in_time.push(rx.recv_timeout(Duration::from_secs(10)).ok());
+        Ok(())
+    })
+    .expect("stream_keyed_tables_chunks");
+    for h in writer_handles {
+        h.join().expect("writer thread panicked");
+    }
+
+    assert!(
+        emitted >= 4,
+        "expected several keyed-table chunks emitted mid-namespace, got {emitted}"
+    );
+    for (i, done) in writer_done_in_time.iter().enumerate() {
+        assert_eq!(
+            *done,
+            Some(true),
+            "TRA-64 violation: a writer needing the engine write lock did not finish while keyed chunk {i} was being handled"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

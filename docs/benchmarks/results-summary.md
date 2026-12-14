@@ -1,0 +1,65 @@
+# Benchmark results
+
+## Verified same-VM runs (`GCP n2d-standard-32`) {#verified-same-vm}
+
+All runs below executed on the same Linux virtual machine (`GCP n2d-standard-32`, 32 vCPUs AMD EPYC 7B13, 125 GiB RAM, Local SSD) with the TrajectDB SQL result cache disabled or bypassed. Result-cache hit counts are recorded for TrajectDB only (ClickBench and TPC-H `query_cache_hits: 0`, Multi-Agent `total_cache_hits_delta: 0`, cluster `coord_query_cache_hits_delta: 0`); the soak artifact records `query_cache: false` with no hit count, and no artifact records a comparator hit count. The **ClickBench** artifact records Linux OS page-cache drops (`drop_os_caches: true`) before cold trials; the **TPC-H** artifact does not record whether OS caches were dropped; the **Multi-Agent 1M Hot SSD** run executed hot targets without OS cache drops (`caches_dropped: []` on both engines), so its first latency figure is a **1st run (warm OS cache)** rather than a cold-cache trial. Every figure links to its committed JSON artifact.
+
+| Suite and artifact | Scale and comparator | Cache policy | Result check | TrajectDB latency | Comparator latency | Storage and load/ingest (TrajectDB vs comparator) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **[ClickBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/clickbench/gcp_100m_n2d_standard_32.json)** | 99,997,497 rows (43 queries) vs same-VM DuckDB 2.0.1 | TrajectDB result cache off (`0` TrajectDB hits; DuckDB hit count not recorded); **OS caches dropped** before cold trials | **43 / 43 PASS** vs DuckDB: `34` exact; `8` tie-break and `1` unordered-`LIMIT` matches where the SQL leaves row order open | Cold 55.286 s / hot 6.063 s sum (507.5 / 36.4 ms geomean) | Cold 84.404 s / hot 11.577 s sum (848.8 / 63.5 ms geomean) | 10.03 GiB vs 18.10 GiB · load not captured (`null`) vs 79.76 s |
+| **[TPC-H SF10](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/gcp_sf10_n2d_standard_32.json)** | SF10 (~86.6M rows, 22 queries; Q11 `FRACTION = 1e-5`) vs same-VM DuckDB 2.0.1 | TrajectDB result cache off (`0` TrajectDB hits; DuckDB hit count not recorded); OS cache drop not recorded in artifact | **22 / 22 PASS** (`max_rel_err <= 3.41e-15`) | Cold 19.004 s / hot 1.122 s sum (644.0 / 36.7 ms geomean) | Cold 26.902 s / hot 1.773 s sum (924.5 / 68.8 ms geomean) | 2.01 GiB vs 2.62 GiB · load not captured (`null`) vs 19.24 s (see `c4a-standard-16` note below) |
+| **[Multi-Agent 1M Hot SSD](https://github.com/future-agi/trajectdb/blob/main/benchmarks/prod_200x_suite/gcp_1m_hot_n2d_standard_32.json)** | 1,000,000 spans + 200,000 scores (4 shards, 24 queries, `--compact-payloads`) vs same-VM ClickHouse (version not recorded in artifact) | TrajectDB result cache bypassed by per-query nonce (`total_cache_hits_delta: 0` recorded, see note); ClickHouse hit count not recorded (`null`); **no OS cache drop** (`caches_dropped: []`, warm OS cache) | **24 / 24 PASS** for both engines vs precomputed ground truth, tolerance-checked: counts exact, float aggregates within `1e-3` relative, P50/P95/P99 and `uniq` within `3%` (each with a small absolute floor) | 1st-run (warm OS cache) 7.14 ms / warm 2.88 ms P50 (22.14 / 7.23 ms P95) | 1st-run (warm OS cache) 12.96 ms / warm 13.44 ms P50 (64.48 / 39.79 ms P95) | 3.315 GB (`0.83x`) vs 0.117 GB (`23.65x`, `system.parts` `active = 1`) · ingest 153.6 s (`bulk-convert`) vs 12.2 s (`spans_hot` INSERT + OPTIMIZE only) · peak RSS not captured (`0.0 MiB`) vs 4,786 MiB |
+| **[64-Client Soak](https://github.com/future-agi/trajectdb/blob/main/benchmarks/soak/gcp_soak_64_n2d_standard_32.json)** | 64 concurrent readers + 2 writers + live compactor (15.1 s, 480k final event rows) | Result cache off (`query_cache: false`; no hit count recorded) | `exact_consistency_verified = true`, `0` errors | 643.4 QPS (`9,745` queries), 34.69 ms P50 / 519.93 ms P99 | Standalone operational soak | 24 live compactions |
+| **[Multi-Process Cluster](https://github.com/future-agi/trajectdb/blob/main/benchmarks/cluster/gcp_multinode_n2d_standard_32.json)** | 2 shards + coordinator, 32 clients, 50,000 spans (15.0 s) | Result cache off (`0` coord hits) | Exact scatter-gather (`50,000` spans), `0` errors | 3,532.3 scatter-gather QPS (`53,025` queries), 8.83 ms P50 / 13.59 ms P99 | Standalone cluster soak | 2 local shards |
+
+Notes on the verified same-VM runs:
+
+- **Multi-Agent 1M cache state, storage, ingest, and RSS trade-offs:** In `gcp_1m_hot_n2d_standard_32.json`, both `traject_hot` and `ch_hot` record `"caches_dropped": []` (the harness only drops OS caches on `*cold` targets), so the `7.14 ms` vs `12.96 ms` P50 figures are **1st-run (warm OS cache)** executions immediately after ingest rather than cold-cache trials. On those `--compact-payloads` synthetic rows (`2.76 GB` raw), ClickHouse used ~28x less disk (`0.117 GB` / `23.65x` vs TrajectDB `3.315 GB` / `0.83x`) and recorded a shorter ingest time (`12.212 s` vs `153.648 s`), but the two figures time different work: ClickHouse's is the `spans_hot` INSERT plus `OPTIMIZE TABLE ... FINAL` only (the `scores_hot` load is not timed), while TrajectDB's is the offline `bulk-convert` elapsed time, which also converts scores when they are supplied, so no like-for-like ratio is claimed; TrajectDB peak RSS was not sampled (`0.0 MiB` in artifact vs ClickHouse `4,786.11 MiB`).
+- **Multi-Agent 1M cache-hit and shard-label provenance:** The artifact's TrajectDB `total_cache_hits_delta: 0` was read by the harness collector as it was at the time, which also returned `0` when topology or `/metrics` could not be read, so it does not by itself prove the counters were read. The harness now fails closed: it scrapes the coordinator and every replica of every shard listed in `/api/v1/cluster/topology`, and aborts an uncached run when any counter is unreadable or any delta is non-zero. The artifact's `label` fields say `TrajectDB Hot SSD (8-Shard)` and its scaling-curve note says `8-shard`; both strings were hard-coded in the harness. The artifact records `dataset_meta.shards: 4` and no live shard count. The harness now records the live coordinator shard count as `traject_shard_count` and builds the label from it.
+- **Load timings on `n2d-standard-32` vs `c4a-standard-16`:** Both `n2d-standard-32` ClickBench and TPC-H JSON artifacts ran TrajectDB query sweeps with `--skip-load`, leaving TrajectDB `load_secs: null` while recording DuckDB's fresh load (`79.76 s` ClickBench, `19.24 s` TPC-H). On the measured `c4a-standard-16` TPC-H SF10 run ([SCORECARD_SF10_GCP.md](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/SCORECARD_SF10_GCP.md)), DuckDB loaded SF10 faster (`13.71 s` / `4.08 GiB` load RSS vs TrajectDB `20.67 s` / `9.96 GiB` load RSS).
+- **ClickBench Q27/Q28 byte-length dialect:** Official ClickBench defines `length()` as UTF-8 byte length (ClickHouse `length()`, DuckDB `queries.sql` `strlen()`). The DuckDB parity verifier maps `length(URL)` and `length(Referer)` to `strlen()` so both engines compute identical byte lengths across UTF-8 rows.
+- **ClickBench Q28 AST equivalence:** [tra98_q28_ast_proof_n2d_standard_32.json](https://github.com/future-agi/trajectdb/blob/main/benchmarks/clickbench/tra98_q28_ast_proof_n2d_standard_32.json) verifies 3 equivalent domain-extraction regex spellings on the 100M `hits` table over HTTP with `--disable-query-cache`: identical rows and `1.007x` max hot latency ratio (`975.141 ms` canonical vs `981.575 ms` alternative).
+- **ClickBench and TPC-H win counts:** On `n2d-standard-32`, TrajectDB recorded shorter times than DuckDB 2.0.1 on **38 / 43 cold** and **36 / 43 hot** ClickBench queries, and **21 / 22 cold** and **20 / 22 hot** TPC-H SF10 queries.
+
+## Historical benchmark results (`c4a-standard-16`) {#historical}
+
+Use these earlier records to inspect archived measurements. The archived files do not establish exact run timestamps or binary hashes. The dates below are **report dates** and the versions describe the source tree when each report was added.
+
+## Coverage and comparison groups {#coverage}
+
+The [methodology](methodology.md) explains cache and hardware differences. The table counts queries with shorter observed times for TrajectDB. The shared subset and the full overlap have different denominators. The comparisons below are historical.
+
+| Suite and source | Comparison and coverage |
+| --- | --- |
+| **[SearchBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/searchbench/SCORECARD_1B_GCP_V3_FINAL.md)** | Published Datadog BYOC on AWS `m8gd.4xlarge` versus TrajectDB on GCP. Shared subset 57/57 cold and hot, with cold times that exclude the per-query metadata mount (median 344.3 ms). Full overlap 68/77 cold and 72/77 hot. Full-scale verdict `NO_ORACLE`. |
+| **[ClickBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/clickbench/SCORECARD_100M_GCP.md)** | Same-machine DuckDB comparison 34/43 hot and 36/43 cold. Archived parity `UNVERIFIED`. Published ClickHouse results on AWS `c6a.4xlarge` are separate. |
+| **[TPC-H](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/SCORECARD_SF10_GCP.md)** | Same-machine DuckDB comparison 20/22 hot and cold. Checks passed for 21 / 22 within the report’s tolerances; Q11 returned 0 rows in this run, so its check compared empty results. |
+| **[JSONBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/jsonbench/SCORECARD_100M_GCP.md)** | Same-machine DuckDB comparison 5 / 5 hot and cold. Published ClickHouse results on AWS `m6i.8xlarge` give 3/5 hot and 2/5 cold. |
+| **[Cohere](https://github.com/future-agi/trajectdb/blob/main/benchmarks/ann/SCORECARD_COHERE_1M_GCP.md)** | Embedded vector index 9,738 QPS at 0.958 recall. Separate SQL sample of 100,000 vectors. Median vector, filtered vector and hybrid latencies were 5.19 ms, 25.76 ms and 40.95 ms respectively. |
+
+## SQL results with the result cache disabled
+
+The linked reports used the same ARM virtual machine for TrajectDB and DuckDB. Each reports cold query sums after cache resets and hot sums using the faster of the subsequent warm attempts. Hot here means warmed data pages with SQL result reuse disabled. The figures are milliseconds summed over each suite. They are not per-query percentiles.
+
+| Suite and artifact | Report date and TrajectDB source | Result cache | Cold sum (ms) | Hot sum (ms) | Comparator and limits |
+| --- | --- | --- | ---: | ---: | --- |
+| [ClickBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/clickbench/gcp_100m_c4a_standard_16.json) | 2026-12-10, v1.12.0 | Off | 43427.75 | 4205.75 | Same-VM DuckDB timings. Result parity is **unverified** for this sweep. |
+| [TPC-H](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/gcp_sf10_c4a_standard_16.json) | 2026-12-11, v1.12.0 | Off | 16075.02 | 765.77 | Co-partitioned run. See the [scorecard](https://github.com/future-agi/trajectdb/blob/main/benchmarks/tpch/SCORECARD_SF10_GCP.md) for DuckDB results, tolerances and slower queries. |
+| [JSONBench](https://github.com/future-agi/trajectdb/blob/main/benchmarks/jsonbench/gcp_100m_c4a_standard_16.json) | 2026-12-11, v1.12.0 | Off | 5246.32 | 716.12 | Shredded JSON. DuckDB ran locally. The published ClickHouse reference used different hardware. |
+
+## Search and vectors
+
+- [SearchBench report, 2026-12-09](https://github.com/future-agi/trajectdb/blob/main/benchmarks/searchbench/gcp_1b_gcs_v3_c4a_standard_16.json), source v1.12.0. With query and block caching disabled, the shared-query geometric means were 68.24 ms cold and 40.34 ms hot. The full-scale run reports `NO_ORACLE`. Cross-checking prior TrajectDB runs does not supply an independent reference. Published AWS figures use different infrastructure.
+- [Cohere report, 2026-12-11](https://github.com/future-agi/trajectdb/blob/main/benchmarks/ann/gcp_cohere_1m_c4a_standard_16.json), source v1.12.0. Filtered hybrid SQL over 100000 rows recorded a median of 40.947603 ms and zero query-cache hits. The larger embedded vector sweep bypassed SQL. Its throughput cannot be used as hybrid SQL throughput. The [scorecard](https://github.com/future-agi/trajectdb/blob/main/benchmarks/ann/SCORECARD_COHERE_1M_GCP.md) distinguishes embedded comparisons from local gRPC.
+
+## Cached and unarchived runs
+
+The [multi-agent comparison](multi-agent-scale-vs-clickhouse.md) reports first executions separately from warm repetitions, and cites only its committed report. Figures from its earlier runs without a committed report were removed. The earlier distributed cluster summary used the coordinator result cache. The standalone concurrency soak reported it disabled. Neither operational run has a committed raw report, so their throughput figures are omitted.
+
+## Limits
+
+A published result on another machine is context only. Compare the same dataset, client path, hardware and cache policy before drawing conclusions. Read each artifact's protocol, error and parity fields before using a timing.
+
+## Not supported
+
+These historical results do not establish current release performance, production capacity or an equivalent result for a different query mix.

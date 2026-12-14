@@ -1,0 +1,100 @@
+{
+  "dataset": "otel_logs_10m",
+  "row_count": 10000000,
+  "duckdb_version": "2.0.1",
+  "passed": 10,
+  "total": 10,
+  "all_exact_match": true,
+  "checks": {
+    "Q01": {
+      "task": "count",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "tdb_cold_ms": 11.74,
+      "tdb_hot_ms": 6.71,
+      "duckdb_ms": 79.35,
+      "detail": "tdb=1,050,294 duckdb=1,050,294"
+    },
+    "Q03": {
+      "task": "count",
+      "filter": "and",
+      "status": "EXACT_MATCH",
+      "tdb_cold_ms": 11.42,
+      "tdb_hot_ms": 8.9,
+      "duckdb_ms": 84.76,
+      "detail": "tdb=826,852 duckdb=826,852"
+    },
+    "Q06": {
+      "task": "count",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "tdb_cold_ms": 8.77,
+      "tdb_hot_ms": 7.95,
+      "duckdb_ms": 99.42,
+      "detail": "tdb=1,541,429 duckdb=1,541,429"
+    },
+    "Q11": {
+      "task": "count",
+      "filter": "phrase",
+      "status": "EXACT_MATCH",
+      "tdb_cold_ms": 22.64,
+      "tdb_hot_ms": 21.78,
+      "duckdb_ms": 89.79,
+      "detail": "tdb=359,777 duckdb=359,777"
+    },
+    "Q26": {
+      "task": "count",
+      "filter": "like",
+      "status": "EXACT_MATCH",
+      "tdb_cold_ms": 7.57,
+      "tdb_hot_ms": 6.4,
+      "duckdb_ms": 82.84,
+      "detail": "tdb=1,181,664 duckdb=1,181,664"
+    },
+    "Q30": {
+      "task": "count",
+      "filter": "term,window",
+      "status": "EXACT_MATCH",
+      "tdb_cold_ms": 11.5,
+      "tdb_hot_ms": 10.4,
+      "duckdb_ms": 69.54,
+      "detail": "tdb=1,050,294 duckdb=1,050,294"
+    },
+    "Q54": {
+      "task": "group_by",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "tdb_cold_ms": 14.82,
+      "tdb_hot_ms": 10.82,
+      "duckdb_ms": 103.11,
+      "detail": "groups=5 tdb={'error': 1377855, 'info': 152495, 'warn': 10983, 'trace': 83, 'information': 13} duckdb={'error': 1377855, 'info': 152495, 'warn': 10983, 'trace': 83, 'information': 13}"
+    },
+    "Q61": {
+      "task": "group_by",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "tdb_cold_ms": 6.9,
+      "tdb_hot_ms": 6.49,
+      "duckdb_ms": 80.58,
+      "detail": "buckets=1 tdb={1758585600000000000: 1050294} duckdb={1758585600000000000: 1050294}"
+    },
+    "Q73": {
+      "task": "recent",
+      "filter": "window",
+      "status": "EXACT_MATCH",
+      "tdb_cold_ms": 3.97,
+      "tdb_hot_ms": 3.76,
+      "duckdb_ms": 41.64,
+      "detail": "rows=100/100 top5_ts_match=True top1_ts_ns=1758585616784308047"
+    },
+    "Q84": {
+      "task": "join",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "tdb_cold_ms": 32.17,
+      "tdb_hot_ms": 20.37,
+      "duckdb_ms": 69.5,
+      "detail": "tdb=57,185 duckdb=57,185"
+    }
+  }
+}

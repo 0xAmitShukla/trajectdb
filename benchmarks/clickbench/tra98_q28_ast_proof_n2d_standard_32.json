@@ -1,0 +1,137 @@
+{
+  "all_rows_identical": true,
+  "canonical_hot_min_ms": 975.141,
+  "max_hot_latency_ratio_vs_canonical": 1.007,
+  "within_20pct": true,
+  "variants": [
+    {
+      "name": "canonical_q28",
+      "pattern": "^https?://(?:www\\.)?([^/]+)/.*$",
+      "row_count": 25,
+      "runs_ms": [
+        3303.437,
+        982.23,
+        975.141
+      ],
+      "hot_min_ms": 975.141,
+      "rows_sample": [
+        {
+          "MIN(Referer)": "http://svpressa.ru/",
+          "c": 242465,
+          "k": "svpressa.ru",
+          "l": 307.8648835914462
+        },
+        {
+          "MIN(Referer)": "http://msuzie-showforumdisplay/63/~2/?name=&cost_neu%3D400%26retpath=default777TWCWkI9lalUwTXpJMU1q",
+          "c": 183636,
+          "k": "msuzie-showforumdisplay",
+          "l": 263.31170358753184
+        },
+        {
+          "MIN(Referer)": "http://saint-peters-total=\u043c\u0435\u043d\u044c\u0448\u0435 80/cash/station=search&input_age1=&int[2274/trashbox.ru/details&cad=rjt&fu=0&input_who1=2&input_who1=2&input_city-4400047.html?1=1&price_ot=&price_ot=&price=\u043c\u0435\u043d\u044c&clid=143431512&s_yers=0&model&desc=&name=1&markett.ru%2Frenazheltyj-95692465&text=\u043f\u043e\u0437\u0434\u0440\u0430\u0432\u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0443&clid=4405404/menu_29.html&ei=UIX1UZTFNJTI0ci8guSn3tW.pl?cmd=showthreadreplies=978-4121-469171&history47/11/?from=&district",
+          "c": 200501,
+          "k": "saint-peters-total=\u043c\u0435\u043d\u044c\u0448\u0435 80",
+          "l": 242.51707971531314
+        },
+        {
+          "MIN(Referer)": "http://domics/825179.11931861234499792",
+          "c": 326080,
+          "k": "domics",
+          "l": 212.896025515211
+        },
+        {
+          "MIN(Referer)": "http://e96.ru/%3Ffrom]=&input_act[count_num=0&dff=arian-carrina1201517&cad=rjt&fu=0&input_state/apartments-sale/list.htm?size=30&input_with_photo-takovo-zuevo-shpilki.ru/real.nn.ru/yandex.ua/searchAuto=on&input_who1=2&input_online.ru/clck/51cbd&ll=&top=http://loveplane=42621/page9",
+          "c": 1018998,
+          "k": "e96.ru",
+          "l": 210.09327398091065
+        }
+      ]
+    },
+    {
+      "name": "alt_group_https",
+      "pattern": "^(?:https?)://(?:www\\.)?([^/]+)/.*$",
+      "row_count": 25,
+      "runs_ms": [
+        1005.318,
+        1003.8,
+        981.575
+      ],
+      "hot_min_ms": 981.575,
+      "rows_sample": [
+        {
+          "MIN(Referer)": "http://svpressa.ru/",
+          "c": 242465,
+          "k": "svpressa.ru",
+          "l": 307.8648835914462
+        },
+        {
+          "MIN(Referer)": "http://msuzie-showforumdisplay/63/~2/?name=&cost_neu%3D400%26retpath=default777TWCWkI9lalUwTXpJMU1q",
+          "c": 183636,
+          "k": "msuzie-showforumdisplay",
+          "l": 263.31170358753184
+        },
+        {
+          "MIN(Referer)": "http://saint-peters-total=\u043c\u0435\u043d\u044c\u0448\u0435 80/cash/station=search&input_age1=&int[2274/trashbox.ru/details&cad=rjt&fu=0&input_who1=2&input_who1=2&input_city-4400047.html?1=1&price_ot=&price_ot=&price=\u043c\u0435\u043d\u044c&clid=143431512&s_yers=0&model&desc=&name=1&markett.ru%2Frenazheltyj-95692465&text=\u043f\u043e\u0437\u0434\u0440\u0430\u0432\u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0443&clid=4405404/menu_29.html&ei=UIX1UZTFNJTI0ci8guSn3tW.pl?cmd=showthreadreplies=978-4121-469171&history47/11/?from=&district",
+          "c": 200501,
+          "k": "saint-peters-total=\u043c\u0435\u043d\u044c\u0448\u0435 80",
+          "l": 242.51707971531314
+        },
+        {
+          "MIN(Referer)": "http://domics/825179.11931861234499792",
+          "c": 326080,
+          "k": "domics",
+          "l": 212.896025515211
+        },
+        {
+          "MIN(Referer)": "http://e96.ru/%3Ffrom]=&input_act[count_num=0&dff=arian-carrina1201517&cad=rjt&fu=0&input_state/apartments-sale/list.htm?size=30&input_with_photo-takovo-zuevo-shpilki.ru/real.nn.ru/yandex.ua/searchAuto=on&input_who1=2&input_online.ru/clck/51cbd&ll=&top=http://loveplane=42621/page9",
+          "c": 1018998,
+          "k": "e96.ru",
+          "l": 210.09327398091065
+        }
+      ]
+    },
+    {
+      "name": "alt_charclass_dot",
+      "pattern": "^http(?:s)?://(?:www[.])?([^/]+)/.*$",
+      "row_count": 25,
+      "runs_ms": [
+        953.765,
+        980.971,
+        947.276
+      ],
+      "hot_min_ms": 947.276,
+      "rows_sample": [
+        {
+          "MIN(Referer)": "http://svpressa.ru/",
+          "c": 242465,
+          "k": "svpressa.ru",
+          "l": 307.8648835914462
+        },
+        {
+          "MIN(Referer)": "http://msuzie-showforumdisplay/63/~2/?name=&cost_neu%3D400%26retpath=default777TWCWkI9lalUwTXpJMU1q",
+          "c": 183636,
+          "k": "msuzie-showforumdisplay",
+          "l": 263.31170358753184
+        },
+        {
+          "MIN(Referer)": "http://saint-peters-total=\u043c\u0435\u043d\u044c\u0448\u0435 80/cash/station=search&input_age1=&int[2274/trashbox.ru/details&cad=rjt&fu=0&input_who1=2&input_who1=2&input_city-4400047.html?1=1&price_ot=&price_ot=&price=\u043c\u0435\u043d\u044c&clid=143431512&s_yers=0&model&desc=&name=1&markett.ru%2Frenazheltyj-95692465&text=\u043f\u043e\u0437\u0434\u0440\u0430\u0432\u0441\u0442\u0440\u0430\u043d\u0438\u0446\u0443&clid=4405404/menu_29.html&ei=UIX1UZTFNJTI0ci8guSn3tW.pl?cmd=showthreadreplies=978-4121-469171&history47/11/?from=&district",
+          "c": 200501,
+          "k": "saint-peters-total=\u043c\u0435\u043d\u044c\u0448\u0435 80",
+          "l": 242.51707971531314
+        },
+        {
+          "MIN(Referer)": "http://domics/825179.11931861234499792",
+          "c": 326080,
+          "k": "domics",
+          "l": 212.896025515211
+        },
+        {
+          "MIN(Referer)": "http://e96.ru/%3Ffrom]=&input_act[count_num=0&dff=arian-carrina1201517&cad=rjt&fu=0&input_state/apartments-sale/list.htm?size=30&input_with_photo-takovo-zuevo-shpilki.ru/real.nn.ru/yandex.ua/searchAuto=on&input_who1=2&input_online.ru/clck/51cbd&ll=&top=http://loveplane=42621/page9",
+          "c": 1018998,
+          "k": "e96.ru",
+          "l": 210.09327398091065
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,284 @@
+{{- if .Values.pgMirror.enabled }}
+{{- if not .Values.pgMirror.credentialsSecret }}
+{{- fail "pgMirror.credentialsSecret is required when pgMirror.enabled=true (store TRAJECTDB_PG_DSN in a K8s Secret, never plain values)" }}
+{{- end }}
+{{- if and .Values.tls.enabled .Values.tls.clientAuth.enabled (not .Values.pgMirror.targetClientTlsSecret) }}
+{{- fail "pgMirror.targetClientTlsSecret is required when tls.enabled=true and tls.clientAuth.enabled=true" }}
+{{- end }}
+{{- $full := include "trajectdb.fullname" . -}}
+{{- $targetCaSecret := .Values.pgMirror.targetCaSecret | default .Values.tls.existingSecret -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-pg-mirror
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app: {{ $full }}-pg-mirror
+    app.kubernetes.io/component: pg-mirror
+spec:
+  clusterIP: None
+  # Keep scraping /metrics even when /readyz returns 503 (e.g. PG disconnected) so
+  # TrajectDbPgMirrorNotReady can actually fire in Prometheus/Alertmanager!
+  publishNotReadyAddresses: true
+  selector:
+    app: {{ $full }}-pg-mirror
+  ports:
+    - name: health
+      port: {{ .Values.pgMirror.metricsPort | default 8082 }}
+      targetPort: {{ .Values.pgMirror.metricsPort | default 8082 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $full }}-pg-mirror
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app: {{ $full }}-pg-mirror
+    app.kubernetes.io/component: pg-mirror
+spec:
+  # Strictly 1 replica + Recreate strategy so two pods never fight over the same PG replication slot.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: {{ $full }}-pg-mirror
+  template:
+    metadata:
+      labels:
+        {{- include "trajectdb.commonLabels" . | nindent 8 }}
+        app: {{ $full }}-pg-mirror
+        app.kubernetes.io/component: pg-mirror
+    spec:
+      serviceAccountName: {{ include "trajectdb.serviceAccountName" . }}
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: pg-mirror
+          image: {{ include "trajectdb.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: {{ $full }}-config
+            - secretRef:
+                name: {{ .Values.pgMirror.credentialsSecret }}
+            {{- if and .Values.objectStore.uri (not .Values.objectStore.useIrsa) .Values.objectStore.credentialsSecret }}
+            - secretRef:
+                name: {{ .Values.objectStore.credentialsSecret }}
+            {{- end }}
+          args:
+            - "pg-mirror"
+            - "--slot"
+            - {{ .Values.pgMirror.slotName | quote }}
+            - "--publication"
+            - {{ .Values.pgMirror.publicationName | quote }}
+            {{- if .Values.pgMirror.tables }}
+            - "--tables"
+            - {{ .Values.pgMirror.tables | quote }}
+            {{- end }}
+            {{- if .Values.pgMirror.targetPrefix }}
+            - "--target-prefix"
+            - {{ .Values.pgMirror.targetPrefix | quote }}
+            {{- end }}
+            {{- if .Values.pgMirror.targetDatabase }}
+            - "--target-database"
+            - {{ .Values.pgMirror.targetDatabase | quote }}
+            {{- end }}
+            - "--target-url"
+            {{- if .Values.tls.enabled }}
+            - "https://{{ $full }}.{{ .Release.Namespace }}.svc.cluster.local:4318"
+            - "--target-ca-cert"
+            - "/etc/trajectdb/target-ca/ca.crt"
+            {{- if .Values.tls.clientAuth.enabled }}
+            - "--target-client-cert"
+            - "/etc/trajectdb/target-client-tls/tls.crt"
+            - "--target-client-key"
+            - "/etc/trajectdb/target-client-tls/tls.key"
+            {{- end }}
+            {{- else }}
+            - "http://{{ $full }}.{{ .Release.Namespace }}.svc.cluster.local:4318"
+            {{- end }}
+            - "--compat-columns"
+            - {{ .Values.pgMirror.compatColumns | default "peerdb" | quote }}
+            - "--pg-tls-mode"
+            - {{ .Values.pgMirror.pgTlsMode | default "require" | quote }}
+            {{- if .Values.pgMirror.pgCaSecret }}
+            - "--pg-ca-cert"
+            - "/etc/trajectdb/pg-ca/ca.crt"
+            {{- end }}
+            {{- if .Values.pgMirror.pgTlsServerName }}
+            - "--pg-tls-server-name"
+            - {{ .Values.pgMirror.pgTlsServerName | quote }}
+            {{- end }}
+            {{- if .Values.pgMirror.autoCreatePublication }}
+            - "--auto-create-publication"
+            {{- end }}
+            {{- if .Values.pgMirror.ignoreTruncate }}
+            - "--ignore-truncate"
+            {{- end }}
+            {{- if .Values.pgMirror.allowRebootstrapOnMissingCheckpoint }}
+            - "--allow-rebootstrap-on-missing-checkpoint"
+            {{- end }}
+            {{- if .Values.pgMirror.pgoutputProtoVersion }}
+            - "--pgoutput-proto-version"
+            - {{ .Values.pgMirror.pgoutputProtoVersion | quote }}
+            {{- end }}
+            {{- if .Values.pgMirror.pgoutputStreaming }}
+            - "--pgoutput-streaming"
+            {{- end }}
+            {{- if .Values.pgMirror.pgoutputTwoPhase }}
+            - "--pgoutput-two-phase"
+            {{- end }}
+            {{- if .Values.pgMirror.publishViaPartitionRoot }}
+            - "--publish-via-partition-root"
+            {{- end }}
+            {{- if .Values.pgMirror.snapshotParallelism }}
+            - "--snapshot-parallelism"
+            - {{ .Values.pgMirror.snapshotParallelism | quote }}
+            {{- end }}
+            {{- if .Values.pgMirror.errorPolicy }}
+            - "--error-policy"
+            - {{ .Values.pgMirror.errorPolicy | quote }}
+            {{- end }}
+            {{- if .Values.pgMirror.dlqTable }}
+            - "--dlq-table"
+            - {{ .Values.pgMirror.dlqTable | quote }}
+            {{- end }}
+            {{- if .Values.pgMirror.tableRouteOverrides }}
+            - "--table-route-override"
+            - {{ .Values.pgMirror.tableRouteOverrides | quote }}
+            {{- end }}
+            {{- if .Values.pgMirror.allowPrivateEndpoints }}
+            - "--allow-private-endpoints"
+            {{- end }}
+            - "--checkpoint"
+            - "/var/run/trajectdb/pg_mirror.pgcd"
+            {{- if .Values.objectStore.uri }}
+            - "--object-store"
+            - {{ .Values.objectStore.uri | quote }}
+            - "--object-store-prefix"
+            - {{ .Values.objectStore.prefixRoot | default "trajectdb" | quote }}
+            {{- end }}
+            {{- if .Values.kms.enabled }}
+            - "--kms-key-file"
+            - "/etc/trajectdb/kms/kms-keys"
+            {{- end }}
+            - "--flush-interval-ms"
+            - {{ .Values.pgMirror.flushIntervalMs | default 250 | quote }}
+            - "--flush-max-rows"
+            - {{ .Values.pgMirror.flushMaxRows | default 4096 | quote }}
+            - "--max-tx-buffer-mb"
+            - {{ .Values.pgMirror.maxTxBufferMb | default 64 | quote }}
+            - "--max-tx-buffer-ops"
+            - {{ .Values.pgMirror.maxTxBufferOps | default 250000 | quote }}
+            {{- if kindIs "float64" .Values.pgMirror.txSpillThresholdMb }}
+            - "--tx-spill-threshold-mb"
+            - {{ .Values.pgMirror.txSpillThresholdMb | int | quote }}
+            {{- else if kindIs "int64" .Values.pgMirror.txSpillThresholdMb }}
+            - "--tx-spill-threshold-mb"
+            - {{ .Values.pgMirror.txSpillThresholdMb | quote }}
+            {{- else }}
+            - "--tx-spill-threshold-mb"
+            - "32"
+            {{- end }}
+            - "--max-tx-spill-mb"
+            - {{ .Values.pgMirror.maxTxSpillMb | default 4096 | quote }}
+            - "--max-slot-lag-mb"
+            - {{ .Values.pgMirror.maxSlotLagMb | default 4096 | quote }}
+            {{- if .Values.pgMirror.maxSlotLagHardAbortMb }}
+            - "--max-slot-lag-hard-abort-mb"
+            - {{ .Values.pgMirror.maxSlotLagHardAbortMb | quote }}
+            {{- end }}
+            {{- if .Values.pgMirror.heartbeatIntervalSecs }}
+            - "--heartbeat-interval-secs"
+            - {{ .Values.pgMirror.heartbeatIntervalSecs | quote }}
+            {{- end }}
+            {{- if .Values.pgMirror.statusIntervalSecs }}
+            - "--status-interval-secs"
+            - {{ .Values.pgMirror.statusIntervalSecs | quote }}
+            {{- end }}
+            - "--metrics-bind"
+            - "0.0.0.0:{{ .Values.pgMirror.metricsPort | default 8082 }}"
+          ports:
+            - name: health
+              containerPort: {{ .Values.pgMirror.metricsPort | default 8082 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.pgMirror.resources | nindent 12 }}
+          volumeMounts:
+            - name: runtime
+              mountPath: /var/run/trajectdb
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.tls.enabled }}
+            - name: target-ca
+              mountPath: /etc/trajectdb/target-ca
+              readOnly: true
+            {{- if .Values.tls.clientAuth.enabled }}
+            - name: target-client-tls
+              mountPath: /etc/trajectdb/target-client-tls
+              readOnly: true
+            {{- end }}
+            {{- end }}
+            {{- if .Values.pgMirror.pgCaSecret }}
+            - name: pg-ca
+              mountPath: /etc/trajectdb/pg-ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.kms.enabled }}
+            - name: kms
+              mountPath: /etc/trajectdb/kms
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: runtime
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.tls.enabled }}
+        - name: target-ca
+          secret:
+            secretName: {{ $targetCaSecret }}
+        {{- if .Values.tls.clientAuth.enabled }}
+        - name: target-client-tls
+          secret:
+            secretName: {{ .Values.pgMirror.targetClientTlsSecret }}
+        {{- end }}
+        {{- end }}
+        {{- if .Values.pgMirror.pgCaSecret }}
+        - name: pg-ca
+          secret:
+            secretName: {{ .Values.pgMirror.pgCaSecret }}
+        {{- end }}
+        {{- if .Values.kms.enabled }}
+        - name: kms
+          secret:
+            secretName: {{ .Values.kms.existingSecret }}
+        {{- end }}
+{{- end }}

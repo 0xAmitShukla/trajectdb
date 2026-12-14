@@ -1,0 +1,51 @@
+{
+  "name": "@future-agi/trajectdb",
+  "version": "1.12.0",
+  "private": false,
+  "description": "Zero-dependency TypeScript/Node.js SDK for TrajectDB — the AI Agent Telemetry, Voice/Robotics Multimodal, Cognitive Memory & RLVR Database by Future AGI",
+  "type": "module",
+  "main": "./dist/trajectdb.js",
+  "types": "./dist/trajectdb.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/trajectdb.d.ts",
+      "import": "./dist/trajectdb.js",
+      "default": "./dist/trajectdb.js"
+    },
+    "./ts": "./trajectdb.ts"
+  },
+  "files": [
+    "trajectdb.ts",
+    "dist/",
+    "scripts/prepare.mjs",
+    "README.md"
+  ],
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "restricted"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/future-agi/trajectdb.git",
+    "directory": "sdk/typescript"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "trajectdb",
+    "future-agi",
+    "ai-agents",
+    "observability",
+    "telemetry",
+    "mcp",
+    "rlvr",
+    "otlp"
+  ],
+  "scripts": {
+    "prepare": "node ./scripts/prepare.mjs",
+    "build": "tsc --declaration",
+    "test": "node --experimental-strip-types ./test_sdk_e2e.ts"
+  }
+}

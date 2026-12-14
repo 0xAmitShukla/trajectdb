@@ -1,0 +1,960 @@
+{
+  "benchmark": "Official TPC-H SF10 (22 Queries, 60M lineitem / 86.6M total rows)",
+  "dataset": {
+    "generator": "DuckDB official tpch extension dbgen(sf=10)",
+    "total_rows": 86586082,
+    "lineitem_rows": 59986052,
+    "orders_rows": 15000000,
+    "parquet_bytes": 2353169362
+  },
+  "environment": {
+    "cloud_instance_type": "c4a-standard-16",
+    "cpu": "16 vCPU ARM64 Neoverse-V2 (Google Axion)",
+    "ram_gib": 64,
+    "disk": "250 GB hyperdisk-balanced",
+    "os": "Ubuntu 24.04.1 LTS (Linux aarch64)",
+    "rust_toolchain": "rustc 1.100.1 (release --locked)",
+    "reference_engine": "DuckDB 2.0.1 (identical VM)"
+  },
+  "protocol": {
+    "load_cache_drop": "sync && echo 3 > /proc/sys/vm/drop_caches before each engine load",
+    "query_cache_drop": "sync && echo 3 > /proc/sys/vm/drop_caches + internal block/connection cache cleared before Try 0 of EVERY query",
+    "tries_per_query": 3,
+    "cold_definition": "Try 0 (first run after OS + engine cache drop)",
+    "hot_definition": "min(Try 1, Try 2) (consecutive warm runs)",
+    "trajectdb_query_cache": false,
+    "trajectdb_query_cache_hits": 0,
+    "trajectdb_block_cache_mib": 16384,
+    "trajectdb_compression_profile": "balanced",
+    "trajectdb_load_workers": 16
+  },
+  "summary": {
+    "trajectdb_copart_p64": {
+      "load_secs": 20.669,
+      "load_rows_per_sec": 4189176.2,
+      "load_peak_rss_kib": 10440684,
+      "disk_bytes": 2158235209,
+      "query_peak_rss_kib": 1498208,
+      "queries_passed": 22,
+      "queries_total": 22,
+      "query_cache_hits": 0,
+      "cold_sum_ms": 16075.02,
+      "cold_geomean_ms": 534.63,
+      "hot_min_sum_ms": 765.77,
+      "hot_min_geomean_ms": 25.37,
+      "cold_wins_vs_duckdb": 20,
+      "hot_wins_vs_duckdb": 20
+    },
+    "trajectdb_non_copart": {
+      "load_secs": 20.623,
+      "load_rows_per_sec": 4198520.2,
+      "load_peak_rss_kib": 32865276,
+      "disk_bytes": 2185598002,
+      "query_peak_rss_kib": 2481168,
+      "queries_passed": 22,
+      "queries_total": 22,
+      "query_cache_hits": 0,
+      "cold_sum_ms": 16648.54,
+      "cold_geomean_ms": 548.73,
+      "hot_min_sum_ms": 2236.24,
+      "hot_min_geomean_ms": 51.09,
+      "cold_wins_vs_duckdb": 19,
+      "hot_wins_vs_duckdb": 11
+    },
+    "duckdb_2_0_1_same_vm": {
+      "load_secs": 13.711,
+      "load_rows_per_sec": 6315081.5,
+      "load_peak_rss_kib": 4275292,
+      "disk_bytes": 3025154048,
+      "query_peak_rss_kib": 1738556,
+      "queries_passed": 22,
+      "queries_total": 22,
+      "cold_sum_ms": 22410.98,
+      "cold_geomean_ms": 729.7,
+      "hot_min_sum_ms": 1340.12,
+      "hot_min_geomean_ms": 49.27
+    }
+  },
+  "queries": [
+    {
+      "index": 1,
+      "id": "Q01",
+      "row_count": 4,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1096.087,
+          66.677,
+          66.632
+        ],
+        "cold_ms": 1096.087,
+        "hot_min_ms": 66.632
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          572.432,
+          32.381,
+          38.446
+        ],
+        "cold_ms": 572.432,
+        "hot_min_ms": 32.381,
+        "parity": "PASS",
+        "max_rel_err": 5.705468364745149e-16
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          567.51,
+          32.969,
+          31.946
+        ],
+        "cold_ms": 567.51,
+        "hot_min_ms": 31.946,
+        "parity": "PASS",
+        "max_rel_err": 2.7755124971689825e-16
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.915,
+        "hot_min": 2.058
+      }
+    },
+    {
+      "index": 2,
+      "id": "Q02",
+      "row_count": 100,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          86.316,
+          18.559,
+          18.801
+        ],
+        "cold_ms": 86.316,
+        "hot_min_ms": 18.559
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          76.725,
+          16.298,
+          15.386
+        ],
+        "cold_ms": 76.725,
+        "hot_min_ms": 15.386,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          86.466,
+          15.759,
+          15.401
+        ],
+        "cold_ms": 86.466,
+        "hot_min_ms": 15.401,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.125,
+        "hot_min": 1.206
+      }
+    },
+    {
+      "index": 3,
+      "id": "Q03",
+      "row_count": 10,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1176.25,
+          53.279,
+          52.661
+        ],
+        "cold_ms": 1176.25,
+        "hot_min_ms": 52.661
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          901.655,
+          18.999,
+          16.211
+        ],
+        "cold_ms": 901.655,
+        "hot_min_ms": 16.211,
+        "parity": "PASS",
+        "max_rel_err": 1.4013545651744204e-16
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          1021.149,
+          141.835,
+          144.931
+        ],
+        "cold_ms": 1021.149,
+        "hot_min_ms": 141.835,
+        "parity": "PASS",
+        "max_rel_err": 1.4013545651744204e-16
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.305,
+        "hot_min": 3.248
+      }
+    },
+    {
+      "index": 4,
+      "id": "Q04",
+      "row_count": 5,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          844.965,
+          61.17,
+          61.82
+        ],
+        "cold_ms": 844.965,
+        "hot_min_ms": 61.17
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          649.665,
+          10.273,
+          10.31
+        ],
+        "cold_ms": 649.665,
+        "hot_min_ms": 10.273,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          665.973,
+          66.206,
+          65.358
+        ],
+        "cold_ms": 665.973,
+        "hot_min_ms": 65.358,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.301,
+        "hot_min": 5.954
+      }
+    },
+    {
+      "index": 5,
+      "id": "Q05",
+      "row_count": 5,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1298.209,
+          53.261,
+          54.474
+        ],
+        "cold_ms": 1298.209,
+        "hot_min_ms": 53.261
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          1189.342,
+          28.309,
+          26.467
+        ],
+        "cold_ms": 1189.342,
+        "hot_min_ms": 26.467,
+        "parity": "PASS",
+        "max_rel_err": 3.3401262187293885e-16
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          1169.048,
+          70.035,
+          66.793
+        ],
+        "cold_ms": 1169.048,
+        "hot_min_ms": 66.793,
+        "parity": "PASS",
+        "max_rel_err": 1.1392829119102328e-16
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.092,
+        "hot_min": 2.012
+      }
+    },
+    {
+      "index": 6,
+      "id": "Q06",
+      "row_count": 1,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1040.063,
+          18.977,
+          18.857
+        ],
+        "cold_ms": 1040.063,
+        "hot_min_ms": 18.857
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          463.291,
+          2.566,
+          2.477
+        ],
+        "cold_ms": 463.291,
+        "hot_min_ms": 2.477,
+        "parity": "PASS",
+        "max_rel_err": 1.9381833687729718e-16
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          439.494,
+          2.353,
+          2.331
+        ],
+        "cold_ms": 439.494,
+        "hot_min_ms": 2.331,
+        "parity": "PASS",
+        "max_rel_err": 1.9381833687729718e-16
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 2.245,
+        "hot_min": 7.613
+      }
+    },
+    {
+      "index": 7,
+      "id": "Q07",
+      "row_count": 4,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1482.652,
+          53.366,
+          51.524
+        ],
+        "cold_ms": 1482.652,
+        "hot_min_ms": 51.524
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          1196.621,
+          46.79,
+          50.665
+        ],
+        "cold_ms": 1196.621,
+        "hot_min_ms": 46.79,
+        "parity": "PASS",
+        "max_rel_err": 3.407302965627227e-16
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          1601.096,
+          528.497,
+          547.982
+        ],
+        "cold_ms": 1601.096,
+        "hot_min_ms": 528.497,
+        "parity": "PASS",
+        "max_rel_err": 7.950373586463526e-16
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.239,
+        "hot_min": 1.101
+      }
+    },
+    {
+      "index": 8,
+      "id": "Q08",
+      "row_count": 2,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1696.044,
+          56.648,
+          52.986
+        ],
+        "cold_ms": 1696.044,
+        "hot_min_ms": 52.986
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          1454.644,
+          33.372,
+          31.306
+        ],
+        "cold_ms": 1454.644,
+        "hot_min_ms": 31.306,
+        "parity": "PASS",
+        "max_rel_err": 1.7571407485412666e-16
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          1547.877,
+          156.898,
+          156.186
+        ],
+        "cold_ms": 1547.877,
+        "hot_min_ms": 156.186,
+        "parity": "PASS",
+        "max_rel_err": 3.5748935755943824e-16
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.166,
+        "hot_min": 1.693
+      }
+    },
+    {
+      "index": 9,
+      "id": "Q09",
+      "row_count": 175,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1923.91,
+          157.33,
+          154.787
+        ],
+        "cold_ms": 1923.91,
+        "hot_min_ms": 154.787
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          1558.583,
+          123.174,
+          134.52
+        ],
+        "cold_ms": 1558.583,
+        "hot_min_ms": 123.174,
+        "parity": "PASS",
+        "max_rel_err": 6.624402940766343e-16
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          1748.252,
+          356.219,
+          348.87
+        ],
+        "cold_ms": 1748.252,
+        "hot_min_ms": 348.87,
+        "parity": "PASS",
+        "max_rel_err": 1.0014077555129212e-15
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.234,
+        "hot_min": 1.257
+      }
+    },
+    {
+      "index": 10,
+      "id": "Q10",
+      "row_count": 20,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1337.479,
+          88.779,
+          83.85
+        ],
+        "cold_ms": 1337.479,
+        "hot_min_ms": 83.85
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          981.562,
+          49.46,
+          44.286
+        ],
+        "cold_ms": 981.562,
+        "hot_min_ms": 44.286,
+        "parity": "PASS",
+        "max_rel_err": 1.7176331641234107e-16
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          989.993,
+          122.912,
+          125.788
+        ],
+        "cold_ms": 989.993,
+        "hot_min_ms": 122.912,
+        "parity": "PASS",
+        "max_rel_err": 3.2897970943224027e-16
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.363,
+        "hot_min": 1.893
+      }
+    },
+    {
+      "index": 11,
+      "id": "Q11",
+      "row_count": 0,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          73.493,
+          11.078,
+          10.382
+        ],
+        "cold_ms": 73.493,
+        "hot_min_ms": 10.382
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          42.395,
+          19.655,
+          19.551
+        ],
+        "cold_ms": 42.395,
+        "hot_min_ms": 19.551,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          66.518,
+          39.605,
+          37.03
+        ],
+        "cold_ms": 66.518,
+        "hot_min_ms": 37.03,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.734,
+        "hot_min": 0.531
+      }
+    },
+    {
+      "index": 12,
+      "id": "Q12",
+      "row_count": 2,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1063.547,
+          49.831,
+          49.49
+        ],
+        "cold_ms": 1063.547,
+        "hot_min_ms": 49.49
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          731.433,
+          26.743,
+          26.782
+        ],
+        "cold_ms": 731.433,
+        "hot_min_ms": 26.743,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          743.62,
+          99.603,
+          99.774
+        ],
+        "cold_ms": 743.62,
+        "hot_min_ms": 99.603,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.454,
+        "hot_min": 1.851
+      }
+    },
+    {
+      "index": 13,
+      "id": "Q13",
+      "row_count": 46,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          589.021,
+          167.646,
+          166.417
+        ],
+        "cold_ms": 589.021,
+        "hot_min_ms": 166.417
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          455.838,
+          99.131,
+          94.622
+        ],
+        "cold_ms": 455.838,
+        "hot_min_ms": 94.622,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          454.829,
+          92.718,
+          94.705
+        ],
+        "cold_ms": 454.829,
+        "hot_min_ms": 92.718,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.292,
+        "hot_min": 1.759
+      }
+    },
+    {
+      "index": 14,
+      "id": "Q14",
+      "row_count": 1,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1195.551,
+          37.887,
+          37.604
+        ],
+        "cold_ms": 1195.551,
+        "hot_min_ms": 37.604
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          735.967,
+          11.445,
+          10.798
+        ],
+        "cold_ms": 735.967,
+        "hot_min_ms": 10.798,
+        "parity": "PASS",
+        "max_rel_err": 1.4725084596120772e-14
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          693.321,
+          12.669,
+          12.115
+        ],
+        "cold_ms": 693.321,
+        "hot_min_ms": 12.115,
+        "parity": "PASS",
+        "max_rel_err": 4.481547485775887e-15
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.624,
+        "hot_min": 3.482
+      }
+    },
+    {
+      "index": 15,
+      "id": "Q15",
+      "row_count": 1,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1150.803,
+          30.432,
+          30.302
+        ],
+        "cold_ms": 1150.803,
+        "hot_min_ms": 30.302
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          727.756,
+          22.488,
+          22.414
+        ],
+        "cold_ms": 727.756,
+        "hot_min_ms": 22.414,
+        "parity": "PASS",
+        "max_rel_err": 2.1223021860149832e-16
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          655.139,
+          20.901,
+          20.885
+        ],
+        "cold_ms": 655.139,
+        "hot_min_ms": 20.885,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.581,
+        "hot_min": 1.352
+      }
+    },
+    {
+      "index": 16,
+      "id": "Q16",
+      "row_count": 27840,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          70.192,
+          52.565,
+          52.632
+        ],
+        "cold_ms": 70.192,
+        "hot_min_ms": 52.565
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          80.154,
+          58.559,
+          58.4
+        ],
+        "cold_ms": 80.154,
+        "hot_min_ms": 58.4,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          82.781,
+          57.533,
+          57.76
+        ],
+        "cold_ms": 82.781,
+        "hot_min_ms": 57.533,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 0.876,
+        "hot_min": 0.9
+      }
+    },
+    {
+      "index": 17,
+      "id": "Q17",
+      "row_count": 1,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1122.421,
+          44.181,
+          43.051
+        ],
+        "cold_ms": 1122.421,
+        "hot_min_ms": 43.051
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          779.277,
+          12.043,
+          12.048
+        ],
+        "cold_ms": 779.277,
+        "hot_min_ms": 12.043,
+        "parity": "PASS",
+        "max_rel_err": 1.83693177103305e-15
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          699.392,
+          12.459,
+          12.482
+        ],
+        "cold_ms": 699.392,
+        "hot_min_ms": 12.459,
+        "parity": "PASS",
+        "max_rel_err": 2.4021415467355257e-15
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.44,
+        "hot_min": 3.575
+      }
+    },
+    {
+      "index": 18,
+      "id": "Q18",
+      "row_count": 100,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          756.454,
+          134.343,
+          129.016
+        ],
+        "cold_ms": 756.454,
+        "hot_min_ms": 129.016
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          715.021,
+          66.952,
+          69.337
+        ],
+        "cold_ms": 715.021,
+        "hot_min_ms": 66.952,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          749.199,
+          127.788,
+          124.251
+        ],
+        "cold_ms": 749.199,
+        "hot_min_ms": 124.251,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.058,
+        "hot_min": 1.927
+      }
+    },
+    {
+      "index": 19,
+      "id": "Q19",
+      "row_count": 1,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1665.669,
+          30.514,
+          31.918
+        ],
+        "cold_ms": 1665.669,
+        "hot_min_ms": 30.514
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          933.863,
+          16.01,
+          15.906
+        ],
+        "cold_ms": 933.863,
+        "hot_min_ms": 15.906,
+        "parity": "PASS",
+        "max_rel_err": 1.1137099647798843e-15
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          842.216,
+          16.573,
+          16.427
+        ],
+        "cold_ms": 842.216,
+        "hot_min_ms": 16.427,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.784,
+        "hot_min": 1.918
+      }
+    },
+    {
+      "index": 20,
+      "id": "Q20",
+      "row_count": 1804,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1410.568,
+          45.99,
+          45.839
+        ],
+        "cold_ms": 1410.568,
+        "hot_min_ms": 45.839
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          767.611,
+          15.045,
+          15.168
+        ],
+        "cold_ms": 767.611,
+        "hot_min_ms": 15.045,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          717.636,
+          16.972,
+          16.869
+        ],
+        "cold_ms": 717.636,
+        "hot_min_ms": 16.869,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.838,
+        "hot_min": 3.047
+      }
+    },
+    {
+      "index": 21,
+      "id": "Q21",
+      "row_count": 100,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          1221.73,
+          101.734,
+          100.167
+        ],
+        "cold_ms": 1221.73,
+        "hot_min_ms": 100.167
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          940.243,
+          44.335,
+          44.484
+        ],
+        "cold_ms": 940.243,
+        "hot_min_ms": 44.335,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          1014.78,
+          238.796,
+          235.94
+        ],
+        "cold_ms": 1014.78,
+        "hot_min_ms": 235.94,
+        "parity": "PASS",
+        "max_rel_err": 0.0
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 1.299,
+        "hot_min": 2.259
+      }
+    },
+    {
+      "index": 22,
+      "id": "Q22",
+      "row_count": 7,
+      "duckdb_2_0_1": {
+        "runs_ms": [
+          109.552,
+          32.031,
+          30.491
+        ],
+        "cold_ms": 109.552,
+        "hot_min_ms": 30.491
+      },
+      "trajectdb_copart_p64": {
+        "runs_ms": [
+          120.94,
+          30.208,
+          30.21
+        ],
+        "cold_ms": 120.94,
+        "hot_min_ms": 30.208,
+        "parity": "PASS",
+        "max_rel_err": 4.4081208130105984e-16
+      },
+      "trajectdb_non_copart": {
+        "runs_ms": [
+          92.255,
+          30.36,
+          30.281
+        ],
+        "cold_ms": 92.255,
+        "hot_min_ms": 30.281,
+        "parity": "PASS",
+        "max_rel_err": 2.2040604065052997e-16
+      },
+      "speedup_copart_vs_duckdb": {
+        "cold": 0.906,
+        "hot_min": 1.009
+      }
+    }
+  ]
+}

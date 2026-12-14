@@ -1,0 +1,178 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-shards-netpol
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ include "trajectdb.fullname" . }}-shard
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: {{ include "trajectdb.fullname" . }}-coordinator
+        - podSelector:
+            matchLabels:
+              app: {{ include "trajectdb.fullname" . }}-shard
+        {{- if .Values.backupVerify.enabled }}
+        - podSelector:
+            matchLabels:
+              app: {{ include "trajectdb.fullname" . }}-backup-verify
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 4318
+    {{- if .Values.multiRaft.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app: {{ include "trajectdb.fullname" . }}-shard
+        - podSelector:
+            matchLabels:
+              app: {{ include "trajectdb.fullname" . }}-coordinator
+      ports:
+        - protocol: TCP
+          port: {{ .Values.multiRaft.port | default 7200 }}
+    {{- end }}
+    {{- if .Values.clickhouseTcp.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app: {{ include "trajectdb.fullname" . }}-coordinator
+        {{- with .Values.networkPolicy.directClientSelectors }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.clickhouseTcp.port | default 9000 }}
+    {{- end }}
+    {{- if .Values.pgwire.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app: {{ include "trajectdb.fullname" . }}-coordinator
+        {{- with .Values.networkPolicy.directClientSelectors }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.pgwire.port | default 5432 }}
+    {{- end }}
+    - ports:
+        - protocol: TCP
+          port: 8081
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-coordinator-netpol
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ include "trajectdb.fullname" . }}-coordinator
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 4318
+        - protocol: TCP
+          port: 8081
+        {{- if .Values.clickhouseTcp.enabled }}
+        - protocol: TCP
+          port: {{ .Values.clickhouseTcp.port | default 9000 }}
+        {{- end }}
+        {{- if .Values.pgwire.enabled }}
+        - protocol: TCP
+          port: {{ .Values.pgwire.port | default 5432 }}
+        {{- end }}
+{{- if .Values.readers.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-readers-netpol
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ include "trajectdb.fullname" . }}-readers
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: {{ include "trajectdb.fullname" . }}-coordinator
+      ports:
+        - protocol: TCP
+          port: 4318
+        {{- if .Values.clickhouseTcp.enabled }}
+        - protocol: TCP
+          port: {{ .Values.clickhouseTcp.port | default 9000 }}
+        {{- end }}
+    - ports:
+        - protocol: TCP
+          port: 8081
+{{- end }}
+{{- if .Values.raft.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-raft-netpol
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ include "trajectdb.fullname" . }}-raft
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: {{ include "trajectdb.fullname" . }}-raft
+      ports:
+        - protocol: TCP
+          port: 7000
+    - from:
+        - podSelector:
+            matchLabels:
+              app: {{ include "trajectdb.fullname" . }}-coordinator
+      ports:
+        - protocol: TCP
+          port: 7001
+    - ports:
+        - protocol: TCP
+          port: 8081
+{{- end }}
+{{- if .Values.pgMirror.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "trajectdb.fullname" . }}-pg-mirror-netpol
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ include "trajectdb.fullname" . }}-pg-mirror
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.pgMirror.metricsPort | default 8082 }}
+{{- end }}
+{{- end }}

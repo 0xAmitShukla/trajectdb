@@ -1,0 +1,1088 @@
+//! `TRA-13` standalone E2E tests (using ONLY shipped binaries and APIs present on the pre-fix baseline):
+//! 1. Single-node 33,000+ spans with `project_id='P'` + same-tenant live v1 (no `project_id`) AND
+//!    live tombstone v2 (`project_id='P'`) both flushed to separate on-disk segments BEFORE
+//!    `OPTIMIZE TABLE spans FINAL` -> count == 0 before AND after `OPTIMIZE TABLE spans FINAL`.
+//! 2. Coordinator + 3-replica Multi-Raft with `ta`/`tb` `user_id` RLS policies -> `tb` cannot
+//!    delete or replace `ta`'s span with the same `(trace_id, span_id)` on ANY of the 3 replicas.
+//! 3. Stateless S3 `compact_once` with AND without `_version` -> RLS-stamped `ta` and `tb` rows
+//!    sharing `(trace_id, span_id)` are NEVER dropped and NEVER merged by compaction.
+//! 4. Multi-Raft snapshot install -> stopping replica 3, committing `ta` + `tb` same-id rows,
+//!    forcing log compaction, restarting replica 3, and verifying `ta`'s stamp & row survive
+//!    snapshot install AND subsequent `tb` higher-version tombstones.
+//! 5. Live shard rebalance -> migrating traces containing same-id `ta` + `tb` spans onto a new
+//!    shard preserves RLS stamps on the target shard so neither row collapses and subsequent `tb`
+//!    tombstones cannot delete `ta`'s row.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use trajectdb::cluster::multi_raft::{MultiRaftClusterNode, MultiRaftNodeConfig, ProposeOutcome};
+use trajectdb::cluster::raft::RaftRole;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::model::span::Span;
+use trajectdb::storage::compactor::StatelessCompactor;
+use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+use trajectdb::{DbConfig, TrajectDb};
+
+struct ChildGuard(Option<Child>);
+impl ChildGuard {
+    fn new(c: Child) -> Self {
+        Self(Some(c))
+    }
+}
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_{prefix}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn http_req(
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(u16, String), String> {
+    let mut s = TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_secs(3))
+        .map_err(|e| format!("connect: {e}"))?;
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut raw = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        raw.push_str(&format!("{k}: {v}\r\n"));
+    }
+    raw.push_str("\r\n");
+    s.write_all(raw.as_bytes()).map_err(|e| e.to_string())?;
+    if !body.is_empty() {
+        s.write_all(body).map_err(|e| e.to_string())?;
+    }
+    s.flush().map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    let _ = s.read_to_end(&mut resp);
+    let text = String::from_utf8_lossy(&resp).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_str = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    Ok((status, body_str))
+}
+
+fn sql_count(addr: &str, auth: &str, sql: &str) -> Result<i64, String> {
+    let mut m = BTreeMap::new();
+    m.insert("query".into(), JsonValue::String(sql.into()));
+    let body = JsonValue::Object(m).to_canonical_string();
+    let (code, resp) = http_req(
+        addr,
+        "POST",
+        "/api/v1/query",
+        &[("Authorization", auth), ("Content-Type", "application/json")],
+        body.as_bytes(),
+    )?;
+    if code != 200 {
+        return Err(format!("HTTP {code}: {resp}"));
+    }
+    let v = json::parse(&resp).map_err(|e| format!("parse {resp}: {e}"))?;
+    let row0 = v
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .and_then(|rows| rows.first())
+        .ok_or_else(|| format!("missing row in {resp}"))?;
+    match row0 {
+        JsonValue::Array(cols) => cols.first().and_then(|c| c.as_i64()),
+        JsonValue::Object(map) => map.values().next().and_then(|c| c.as_i64()),
+        _ => None,
+    }
+    .ok_or_else(|| format!("missing count in {resp}"))
+}
+
+fn wait_until<F: FnMut() -> bool>(timeout: Duration, desc: &str, mut f: F) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if f() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for {desc}");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_span_with_user(
+    tid_hex: &str,
+    sid_hex: &str,
+    name: &str,
+    user_id: &str,
+    ns: u64,
+    proj: Option<&str>,
+    ver: Option<i64>,
+    deleted: bool,
+) -> Span {
+    let mut attrs = BTreeMap::new();
+    if let Some(p) = proj {
+        attrs.insert("project_id".into(), JsonValue::String(p.into()));
+    }
+    if let Some(v) = ver {
+        attrs.insert("_version".into(), JsonValue::Int(v));
+    }
+    if deleted {
+        attrs.insert("is_deleted".into(), JsonValue::Bool(true));
+    }
+    let mut obj = BTreeMap::new();
+    obj.insert("trace_id".into(), JsonValue::String(tid_hex.into()));
+    obj.insert("span_id".into(), JsonValue::String(sid_hex.into()));
+    obj.insert("name".into(), JsonValue::String(name.into()));
+    obj.insert("user_id".into(), JsonValue::String(user_id.into()));
+    obj.insert("start_ns".into(), JsonValue::Int(ns as i64));
+    obj.insert("end_ns".into(), JsonValue::Int((ns + 500) as i64));
+    obj.insert("attributes".into(), JsonValue::Object(attrs));
+    Span::from_json(&JsonValue::Object(obj)).unwrap()
+}
+
+#[test]
+fn test_tra13_optimize_final_33k_same_tenant_mixed_project_id_no_resurrection() {
+    let dir = make_temp_dir("tra13_opt_final_33k");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    db.query("CREATE ROLE ta").unwrap();
+    db.query("GRANT WRITE ON spans TO ta").unwrap();
+    db.query("CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')")
+        .unwrap();
+
+    // Ingest 33,000 `ta` spans with project_id='P' via `ingest_spans_as_role` (present on the
+    // pre-fix baseline; appends without eager LWW deletion) so compaction splits across >32,768 rows
+    // AND both v1 and v2 sit physically live on disk in separate `.tseg` segments before OPTIMIZE.
+    let mut batch = Vec::with_capacity(5_000);
+    let base_ns = 1_760_000_000_000_000_000u64;
+    for i in 0..33_000u64 {
+        let tid_hex = format!("{:032x}", 0xD000_0000_0000_0000u128 + (i as u128) + 1);
+        let sid_hex = format!("{:016x}", 0x1000_0000u64 + i + 1);
+        batch.push(make_span_with_user(
+            &tid_hex,
+            &sid_hex,
+            &format!("bg_{i}"),
+            "A",
+            base_ns + i * 1000,
+            Some("P"),
+            None,
+            false,
+        ));
+        if batch.len() == 5_000 {
+            db.ingest_spans_as_role(std::mem::take(&mut batch), Some("ta"))
+                .unwrap();
+        }
+    }
+    if !batch.is_empty() {
+        db.ingest_spans_as_role(batch, Some("ta")).unwrap();
+    }
+    db.flush().unwrap();
+
+    // Flush live v1 WITHOUT project_id into its own segment, then flush live tombstone v2 WITH
+    // project_id='P' into a separate segment — neither is eagerly deleted before OPTIMIZE FINAL.
+    let target_tid = format!("{:032x}", 0xEEEE_0000_0000_0001u128);
+    let target_sid = format!("{:016x}", 0xEEEE_0000_0000_0001u64);
+    let v1 = make_span_with_user(
+        &target_tid,
+        &target_sid,
+        "target_should_stay_deleted",
+        "A",
+        base_ns + 99_000_000,
+        None,
+        Some(1),
+        false,
+    );
+    db.ingest_spans_as_role(vec![v1], Some("ta")).unwrap();
+    db.flush().unwrap();
+
+    let v2 = make_span_with_user(
+        &target_tid,
+        &target_sid,
+        "target_tombstone",
+        "A",
+        base_ns + 99_001_000,
+        Some("P"),
+        Some(2),
+        true,
+    );
+    db.ingest_spans_as_role(vec![v2], Some("ta")).unwrap();
+    db.flush().unwrap();
+
+    let seg_files = fs::read_dir(dir.join("segments"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|ext| ext == "tseg")
+        })
+        .count();
+    assert!(
+        seg_files >= 3,
+        "expected >= 3 flushed .tseg segments holding live bg, v1, and v2 rows before OPTIMIZE; got {seg_files}"
+    );
+
+    let before = db
+        .query("SELECT count() FROM spans WHERE name = 'target_should_stay_deleted'")
+        .unwrap();
+    assert_eq!(
+        before.rows[0][0],
+        JsonValue::Int(0),
+        "same-tenant v2 tombstone (project_id='P') MUST shadow v1 (no project_id) before OPTIMIZE FINAL"
+    );
+
+    db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+
+    let after = db
+        .query("SELECT count() FROM spans WHERE name = 'target_should_stay_deleted'")
+        .unwrap();
+    assert_eq!(
+        after.rows[0][0],
+        JsonValue::Int(0),
+        "deleted target row MUST NOT resurrect after OPTIMIZE TABLE spans FINAL"
+    );
+    let live_total = db.query("SELECT count() FROM spans").unwrap();
+    assert_eq!(
+        live_total.rows[0][0],
+        JsonValue::Int(33_000),
+        "all 33,000 live background spans MUST survive OPTIMIZE TABLE spans FINAL"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_tra13_coordinator_multiraft_cross_tenant_lww_isolation_all_replicas() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("tra13_mr_rls");
+
+    let http_ports = [free_port(), free_port(), free_port()];
+    let raft_ports = [free_port(), free_port(), free_port()];
+    let coord_port = free_port();
+
+    let http_addrs: Vec<String> = http_ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+    let raft_addrs: Vec<String> = raft_ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+    let coord_addr = format!("127.0.0.1:{coord_port}");
+
+    let admin_key = "tra13_mr_admin_key";
+    let ta_key = "tra13_mr_ta_key";
+    let tb_key = "tra13_mr_tb_key";
+
+    let coord_keys_file = dir.join("coord_keys.json");
+    fs::write(
+        &coord_keys_file,
+        format!(
+            r#"[
+  {{"role":"admin","api_key":"{admin_key}","is_admin":true,"can_write":true}},
+  {{"role":"ta","api_key":"{ta_key}","is_admin":false,"can_write":true,"tenant_scopes":{{"user_id":["A"]}}}},
+  {{"role":"tb","api_key":"{tb_key}","is_admin":false,"can_write":true,"tenant_scopes":{{"user_id":["B"]}}}}
+]"#
+        ),
+    )
+    .unwrap();
+    let shard_keys_file = dir.join("shard_keys.txt");
+    fs::write(
+        &shard_keys_file,
+        format!("admin:{admin_key}\nta:{ta_key}\ntb:{tb_key}\n"),
+    )
+    .unwrap();
+
+    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+    let multi_raft_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+    );
+
+    let mut procs = Vec::new();
+    for idx in 0..3usize {
+        let nid = idx + 1;
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                dir.join(format!("n{nid}")).to_str().unwrap(),
+                "--bind",
+                &http_addrs[idx],
+                "--api-keys-file",
+                shard_keys_file.to_str().unwrap(),
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid.to_string(),
+                "--multi-raft-bind",
+                &raft_addrs[idx],
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "30",
+                "--multi-raft-election-timeout-ms",
+                "180",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn replica");
+        procs.push(ChildGuard::new(child));
+    }
+
+    let coord = Command::new(bin)
+        .args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--multi-raft-shards",
+            &multi_raft_spec,
+            "--api-keys-file",
+            coord_keys_file.to_str().unwrap(),
+            "--workers",
+            "8",
+            "--drain-secs",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn coord");
+    let _cg = ChildGuard::new(coord);
+
+    for addr in &http_addrs {
+        wait_until(Duration::from_secs(10), "replica healthy", || {
+            http_req(addr, "GET", "/health", &[], &[]).is_ok_and(|(c, _)| c == 200)
+        });
+    }
+    wait_until(Duration::from_secs(10), "coord ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], &[]).is_ok_and(|(c, _)| c == 200)
+    });
+    wait_until(Duration::from_secs(10), "raft leader elected", || {
+        raft_addrs.iter().any(|ra| {
+            http_req(ra, "GET", "/raft/group/0/status", &[], &[])
+                .is_ok_and(|(c, b)| c == 200 && b.contains("LEADER"))
+        })
+    });
+
+    let admin_auth = format!("Bearer {admin_key}");
+    let ta_auth = format!("Bearer {ta_key}");
+    let tb_auth = format!("Bearer {tb_key}");
+
+    for pol_sql in [
+        "CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')",
+        "CREATE POLICY tb_pol ON spans FOR tb USING (user_id = 'B')",
+    ] {
+        let mut m = BTreeMap::new();
+        m.insert("query".into(), JsonValue::String(pol_sql.into()));
+        let (st, resp) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/query",
+            &[("Authorization", &admin_auth), ("Content-Type", "application/json")],
+            JsonValue::Object(m).to_canonical_string().as_bytes(),
+        )
+        .expect("create policy");
+        assert_eq!(st, 200, "CREATE POLICY failed: {resp}");
+    }
+
+    let tid = "0000000000000000000000000000aa01";
+    let sid = "000000000000aa01";
+    let t0 = 1_760_000_000_000_000_000u64;
+
+    let span_a = format!(
+        r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"a_secret_row","user_id":"A","start_ns":{t0},"end_ns":{},"attributes":{{"_version":1}}}}]"#,
+        t0 + 1000
+    );
+    let (st_a, resp_a) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &[("Authorization", &ta_auth), ("Content-Type", "application/json")],
+        span_a.as_bytes(),
+    )
+    .expect("ingest A");
+    assert!(st_a == 200 || st_a == 201, "tenant A ingest failed ({st_a}): {resp_a}");
+
+    let tomb_b = format!(
+        r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"b_attack_tomb","user_id":"B","start_ns":{},"end_ns":{},"attributes":{{"_version":99,"is_deleted":true}}}}]"#,
+        t0 + 2000,
+        t0 + 3000
+    );
+    let (st_b, resp_b) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &[("Authorization", &tb_auth), ("Content-Type", "application/json")],
+        tomb_b.as_bytes(),
+    )
+    .expect("ingest B tomb");
+    assert!(st_b == 200 || st_b == 201, "tenant B own-scoped tombstone failed ({st_b}): {resp_b}");
+
+    let spoof_b = format!(
+        r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"b_spoof","user_id":"A","start_ns":{},"end_ns":{},"attributes":{{"_version":100,"is_deleted":true}}}}]"#,
+        t0 + 4000,
+        t0 + 5000
+    );
+    let (st_spoof, _) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &[("Authorization", &tb_auth), ("Content-Type", "application/json")],
+        spoof_b.as_bytes(),
+    )
+    .expect("spoof B");
+    assert_eq!(st_spoof, 403, "tenant B spoofing user_id='A' MUST be rejected with 403");
+
+    wait_until(Duration::from_secs(5), "all 3 replicas hold A's row intact", || {
+        http_addrs.iter().all(|addr| {
+            sql_count(addr, &ta_auth, "SELECT count() FROM spans WHERE name = 'a_secret_row'")
+                .is_ok_and(|c| c == 1)
+        })
+    });
+    for (idx, addr) in http_addrs.iter().enumerate() {
+        let cnt = sql_count(addr, &ta_auth, "SELECT count() FROM spans WHERE name = 'a_secret_row'")
+            .expect("query replica");
+        assert_eq!(cnt, 1, "replica {idx} lost tenant A's row after tenant B's tombstone!");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_tra13_stateless_compactor_preserves_rls_stamped_rows_with_and_without_version() {
+    for with_version in [true, false] {
+        let label = if with_version { "lww" } else { "no_lww" };
+        let dir = make_temp_dir(&format!("tra13_stateless_{label}"));
+        let obj_dir = dir.join("obj");
+        let scratch_dir = dir.join("scratch");
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFsObjectStore::new(&obj_dir).expect("local obj store"));
+        let prefix = format!("tra13_sl_{label}");
+
+        let mut cfg = DbConfig::new(dir.join("db1"));
+        cfg.cold_store = Some(store.clone());
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = prefix.clone();
+        let db = TrajectDb::open(cfg).expect("open object_store_primary db");
+        db.query("CREATE ROLE ta").unwrap();
+        db.query("GRANT SELECT, WRITE ON spans TO ta").unwrap();
+        db.query("CREATE ROLE tb").unwrap();
+        db.query("GRANT SELECT, WRITE ON spans TO tb").unwrap();
+        db.query("CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')")
+            .unwrap();
+        db.query("CREATE POLICY tb_pol ON spans FOR tb USING (user_id = 'B')")
+            .unwrap();
+
+        let tid = "0000000000000000000000000000cc01";
+        let sid = "000000000000cc01";
+        let t0 = 1_760_000_000_000_000_000u64;
+
+        // Same `(trace_id, span_id)` AND identical `project_id="SHARED"` written by two distinct
+        // `user_id` RLS tenants into two separate object-store segments.
+        let sp_a = make_span_with_user(
+            tid,
+            sid,
+            "ta_live_row",
+            "A",
+            t0,
+            Some("SHARED"),
+            if with_version { Some(1) } else { None },
+            false,
+        );
+        let sp_b = make_span_with_user(
+            tid,
+            sid,
+            "tb_live_row",
+            "B",
+            t0 + 1000,
+            Some("SHARED"),
+            if with_version { Some(5) } else { None },
+            false,
+        );
+        db.ingest_spans_as_role(vec![sp_a], Some("ta")).unwrap();
+        db.flush().unwrap();
+        db.ingest_spans_as_role(vec![sp_b], Some("tb")).unwrap();
+        db.flush().unwrap();
+
+        let a_before = db
+            .query_as_role("SELECT count() FROM spans WHERE name = 'ta_live_row'", Some("ta"))
+            .unwrap();
+        let b_before = db
+            .query_as_role("SELECT count() FROM spans WHERE name = 'tb_live_row'", Some("tb"))
+            .unwrap();
+        assert_eq!(
+            a_before.rows[0][0],
+            JsonValue::Int(1),
+            "TRA-13 stateless ({label}): ta row missing BEFORE compaction"
+        );
+        assert_eq!(
+            b_before.rows[0][0],
+            JsonValue::Int(1),
+            "TRA-13 stateless ({label}): tb row missing BEFORE compaction"
+        );
+
+        let compactor = StatelessCompactor::new(
+            format!("w_{label}"),
+            store.clone(),
+            &prefix,
+            &scratch_dir,
+            None,
+        )
+        .expect("compactor");
+        let report = compactor.compact_once(16, 100_000).expect("compact_once");
+        assert!(
+            report.committed,
+            "TRA-13 stateless ({label}): expected compaction to commit 2 input segments"
+        );
+        assert!(
+            report.input_segments >= 2,
+            "TRA-13 stateless ({label}): expected >= 2 compacted input segments, got {}",
+            report.input_segments
+        );
+        let _ = compactor.gc_retired_segments(0);
+
+        // Open a fresh DB mounting the compacted object-store manifest so we read the compacted output!
+        drop(db);
+        let mut cfg2 = DbConfig::new(dir.join("db2"));
+        cfg2.cold_store = Some(store.clone());
+        cfg2.object_store_primary = true;
+        cfg2.object_store_prefix = prefix.clone();
+        let db2 = TrajectDb::open(cfg2).expect("reopen compacted db");
+        // Roles/policies may already be mounted from object-store rbac_state; ensure present idempotently.
+        for sql in [
+            "CREATE ROLE ta",
+            "GRANT SELECT ON spans TO ta",
+            "CREATE ROLE tb",
+            "GRANT SELECT ON spans TO tb",
+            "CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')",
+            "CREATE POLICY tb_pol ON spans FOR tb USING (user_id = 'B')",
+        ] {
+            let _ = db2.query(sql);
+        }
+        let a_after = db2
+            .query_as_role("SELECT count() FROM spans WHERE name = 'ta_live_row'", Some("ta"))
+            .unwrap();
+        let b_after = db2
+            .query_as_role("SELECT count() FROM spans WHERE name = 'tb_live_row'", Some("tb"))
+            .unwrap();
+        assert_eq!(
+            a_after.rows[0][0],
+            JsonValue::Int(1),
+            "TRA-13 stateless ({label}): ta row dropped or merged during compact_once!"
+        );
+        assert_eq!(
+            b_after.rows[0][0],
+            JsonValue::Int(1),
+            "TRA-13 stateless ({label}): tb row dropped or merged during compact_once!"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn test_tra13_multiraft_snapshot_install_preserves_rls_stamp() {
+    let dir = make_temp_dir("tra13_mr_snap");
+    let ports = [free_port(), free_port(), free_port()];
+    let addrs: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+    let mut peers = HashMap::new();
+    for (i, a) in addrs.iter().enumerate() {
+        peers.insert((i + 1) as u64, a.clone());
+    }
+
+    let setup_db = |idx: usize| -> Arc<TrajectDb> {
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join(format!("db_{idx}")))).unwrap());
+        db.query("CREATE ROLE ta").unwrap();
+        db.query("GRANT SELECT, WRITE ON spans TO ta").unwrap();
+        db.query("CREATE ROLE tb").unwrap();
+        db.query("GRANT SELECT, WRITE ON spans TO tb").unwrap();
+        db.query("CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')")
+            .unwrap();
+        db.query("CREATE POLICY tb_pol ON spans FOR tb USING (user_id = 'B')")
+            .unwrap();
+        db
+    };
+
+    let dbs = [setup_db(1), setup_db(2), setup_db(3)];
+    let spawn_node = |idx: usize, db: Arc<TrajectDb>| -> Arc<MultiRaftClusterNode> {
+        let self_nid = (idx + 1) as u64;
+        let mut cfg = MultiRaftNodeConfig::new(
+            self_nid,
+            &addrs[idx],
+            dir.join(format!("raft_{self_nid}")),
+        );
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 260;
+        cfg.snapshot_threshold = 0;
+        let mut remote_peers = peers.clone();
+        remote_peers.remove(&self_nid);
+        let node = MultiRaftClusterNode::spawn(cfg).expect("spawn raft node");
+        node.add_shard(0, remote_peers, db, None).expect("add shard");
+        node
+    };
+
+    let mut nodes: Vec<Option<Arc<MultiRaftClusterNode>>> = vec![
+        Some(spawn_node(0, dbs[0].clone())),
+        Some(spawn_node(1, dbs[1].clone())),
+        Some(spawn_node(2, dbs[2].clone())),
+    ];
+
+    // Wait for leader election among n1/n2/n3
+    let mut leader_idx = 0usize;
+    wait_until(Duration::from_secs(10), "initial raft leader", || {
+        for (i, n_opt) in nodes.iter().enumerate() {
+            if let Some(n) = n_opt
+                && n.shard_status(0)
+                    .map(|s| s.role == RaftRole::Leader)
+                    .unwrap_or(false)
+            {
+                leader_idx = i;
+                return true;
+            }
+        }
+        false
+    });
+
+    // Pick a follower (NOT the leader) to stop so it MUST catch up via InstallSnapshot
+    let lag_idx = (leader_idx + 1) % 3;
+    if let Some(lag_node) = nodes[lag_idx].take() {
+        lag_node.stop();
+    }
+
+    let leader_db = &dbs[leader_idx];
+    let lag_db = &dbs[lag_idx];
+
+    let tid = "0000000000000000000000000000dd01";
+    let sid = "000000000000dd01";
+    let t0 = 1_760_000_000_000_000_000u64;
+
+    let mut sp_a = vec![make_span_with_user(
+        tid,
+        sid,
+        "a_snap_secret",
+        "A",
+        t0,
+        Some("SHARED"),
+        Some(1),
+        false,
+    )];
+    let mut sp_b = vec![make_span_with_user(
+        tid,
+        sid,
+        "b_snap_row",
+        "B",
+        t0 + 1000,
+        Some("SHARED"),
+        Some(5),
+        false,
+    )];
+    leader_db
+        .validate_span_write_scope(&mut sp_a, Some("ta"))
+        .unwrap();
+    leader_db
+        .validate_span_write_scope(&mut sp_b, Some("tb"))
+        .unwrap();
+
+    let find_live_leader = |nodes: &[Option<Arc<MultiRaftClusterNode>>]| -> Option<usize> {
+        for (i, n_opt) in nodes.iter().enumerate() {
+            if let Some(n) = n_opt
+                && n.shard_status(0)
+                    .map(|s| s.role == RaftRole::Leader)
+                    .unwrap_or(false)
+            {
+                return Some(i);
+            }
+        }
+        None
+    };
+
+    let propose_quorum_retry =
+        |nodes: &[Option<Arc<MultiRaftClusterNode>>], batch: Vec<Span>| -> usize {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(lidx) = find_live_leader(nodes)
+                    && let Some(ln) = &nodes[lidx]
+                    && let Ok(ProposeOutcome::Committed(_)) =
+                        ln.propose_span_batch_quorum(0, batch.clone(), Duration::from_secs(5))
+                {
+                    return lidx;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out proposing span batch to live Multi-Raft leader"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+
+    let mut active_leader_idx = leader_idx;
+    for batch in [sp_a, sp_b] {
+        active_leader_idx = propose_quorum_retry(&nodes, batch);
+    }
+
+    // Force log compaction on the active leader so the stopped follower MUST catch up via InstallSnapshot!
+    let snap_idx = nodes[active_leader_idx]
+        .as_ref()
+        .unwrap()
+        .force_compact_snapshot(0)
+        .expect("force_compact_snapshot");
+    assert!(snap_idx > 0, "expected non-zero snapshot index");
+
+    // Restart the lagging follower on the same port/dir and wait for snapshot catchup
+    let lag_restarted = spawn_node(lag_idx, lag_db.clone());
+    nodes[lag_idx] = Some(lag_restarted);
+    wait_until(Duration::from_secs(15), "lagging follower snapshot catchup", || {
+        lag_db
+            .query_as_role("SELECT count() FROM spans WHERE name = 'b_snap_row'", Some("tb"))
+            .is_ok_and(|r| r.rows[0][0] == JsonValue::Int(1))
+    });
+
+    // Both `ta` and `tb` MUST see their respective rows on the lagging follower after InstallSnapshot!
+    let a_on_lag = lag_db
+        .query_as_role(
+            "SELECT count() FROM spans WHERE name = 'a_snap_secret'",
+            Some("ta"),
+        )
+        .unwrap();
+    assert_eq!(
+        a_on_lag.rows[0][0],
+        JsonValue::Int(1),
+        "TRA-13 snapshot install dropped or collapsed tenant A's row on lagging follower!"
+    );
+
+    // Now tenant B sends a higher-version tombstone (v99) on the SAME (trace_id, span_id).
+    // If snapshot install dropped A's RLS stamp, B's tombstone or LWW key will collide with A!
+    let mut tomb_b = vec![make_span_with_user(
+        tid,
+        sid,
+        "b_snap_tomb",
+        "B",
+        t0 + 2000,
+        Some("SHARED"),
+        Some(99),
+        true,
+    )];
+    leader_db
+        .validate_span_write_scope(&mut tomb_b, Some("tb"))
+        .unwrap();
+    let _ = propose_quorum_retry(&nodes, tomb_b);
+
+    wait_until(Duration::from_secs(10), "lagging follower applies tb tombstone", || {
+        lag_db
+            .query_as_role("SELECT count() FROM spans WHERE name = 'b_snap_row'", Some("tb"))
+            .is_ok_and(|r| r.rows[0][0] == JsonValue::Int(0))
+    });
+    let a_after_tomb = lag_db
+        .query_as_role(
+            "SELECT count() FROM spans WHERE name = 'a_snap_secret'",
+            Some("ta"),
+        )
+        .unwrap();
+    assert_eq!(
+        a_after_tomb.rows[0][0],
+        JsonValue::Int(1),
+        "TRA-13 lagging follower lost tenant A's row after post-snapshot tenant B tombstone (stamp lost in snapshot)!"
+    );
+
+    for n in nodes.into_iter().flatten() {
+        n.stop();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_tra13_live_rebalance_preserves_rls_stamp_on_target_shard() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("tra13_rebal_rls");
+
+    let s0_port = free_port();
+    let s1_port = free_port();
+    let coord_port = free_port();
+    let s0_addr = format!("127.0.0.1:{s0_port}");
+    let s1_addr = format!("127.0.0.1:{s1_port}");
+    let coord_addr = format!("127.0.0.1:{coord_port}");
+
+    let admin_key = "tra13_reb_admin_key";
+    let ta_key = "tra13_reb_ta_key";
+    let tb_key = "tra13_reb_tb_key";
+
+    let coord_keys_file = dir.join("coord_keys.json");
+    fs::write(
+        &coord_keys_file,
+        format!(
+            r#"[
+  {{"role":"admin","api_key":"{admin_key}","is_admin":true,"can_write":true}},
+  {{"role":"ta","api_key":"{ta_key}","is_admin":false,"can_write":true,"tenant_scopes":{{"user_id":["A"]}}}},
+  {{"role":"tb","api_key":"{tb_key}","is_admin":false,"can_write":true,"tenant_scopes":{{"user_id":["B"]}}}}
+]"#
+        ),
+    )
+    .unwrap();
+    let shard_keys_file = dir.join("shard_keys.txt");
+    fs::write(
+        &shard_keys_file,
+        format!("admin:{admin_key}\nta:{ta_key}\ntb:{tb_key}\n"),
+    )
+    .unwrap();
+
+    let mut procs = Vec::new();
+    for (idx, addr) in [&s0_addr, &s1_addr].iter().enumerate() {
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                dir.join(format!("s{idx}")).to_str().unwrap(),
+                "--bind",
+                addr,
+                "--api-keys-file",
+                shard_keys_file.to_str().unwrap(),
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn shard");
+        procs.push(ChildGuard::new(child));
+    }
+
+    let coord = Command::new(bin)
+        .args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--shards",
+            &format!("0=http://{s0_addr}"),
+            "--api-keys-file",
+            coord_keys_file.to_str().unwrap(),
+            "--workers",
+            "8",
+            "--drain-secs",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn coord");
+    let _cg = ChildGuard::new(coord);
+
+    for addr in [&s0_addr, &s1_addr] {
+        wait_until(Duration::from_secs(10), "shard healthy", || {
+            http_req(addr, "GET", "/health", &[], &[]).is_ok_and(|(c, _)| c == 200)
+        });
+    }
+    wait_until(Duration::from_secs(10), "coord ready", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], &[]).is_ok_and(|(c, _)| c == 200)
+    });
+
+    let admin_auth = format!("Bearer {admin_key}");
+    let ta_auth = format!("Bearer {ta_key}");
+    let tb_auth = format!("Bearer {tb_key}");
+
+    // Install RLS policies on BOTH shards s0 and s1
+    for addr in [&s0_addr, &s1_addr] {
+        for pol_sql in [
+            "CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')",
+            "CREATE POLICY tb_pol ON spans FOR tb USING (user_id = 'B')",
+        ] {
+            let mut m = BTreeMap::new();
+            m.insert("query".into(), JsonValue::String(pol_sql.into()));
+            let (st, resp) = http_req(
+                addr,
+                "POST",
+                "/api/v1/query",
+                &[("Authorization", &admin_auth), ("Content-Type", "application/json")],
+                JsonValue::Object(m).to_canonical_string().as_bytes(),
+            )
+            .expect("create policy");
+            assert_eq!(st, 200, "CREATE POLICY on {addr} failed: {resp}");
+        }
+    }
+
+    // Ingest 24 traces onto shard 0 where BOTH `ta` (v1) and `tb` (v5) write the EXACT SAME
+    // `(trace_id, span_id)` and `project_id="SHARED"`.
+    let n_traces = 24usize;
+    let t0 = 1_760_000_000_000_000_000u64;
+    for i in 0..n_traces {
+        let tid = format!("{:032x}", 0xAB00_0000_0000_0000u128 + (i as u128) + 1);
+        let sid = format!("{:016x}", 0xAB00_0000u64 + (i as u64) + 1);
+        let span_a = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"a_rebal_row","user_id":"A","start_ns":{},"end_ns":{},"attributes":{{"project_id":"SHARED","_version":1}}}}]"#,
+            t0 + (i as u64) * 1000,
+            t0 + (i as u64) * 1000 + 500
+        );
+        let (sa, ra) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans/batch",
+            &[("Authorization", &ta_auth), ("Content-Type", "application/json")],
+            span_a.as_bytes(),
+        )
+        .expect("ingest a");
+        assert!(sa == 200 || sa == 201, "ta ingest failed ({sa}): {ra}");
+
+        let span_b = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"b_rebal_row","user_id":"B","start_ns":{},"end_ns":{},"attributes":{{"project_id":"SHARED","_version":5}}}}]"#,
+            t0 + (i as u64) * 1000 + 100,
+            t0 + (i as u64) * 1000 + 600
+        );
+        let (sb, rb) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans/batch",
+            &[("Authorization", &tb_auth), ("Content-Type", "application/json")],
+            span_b.as_bytes(),
+        )
+        .expect("ingest b");
+        assert!(sb == 200 || sb == 201, "tb ingest failed ({sb}): {rb}");
+    }
+
+    // Trigger live rebalance moving ~half the traces from shard 0 to shard 1
+    let rebal_body = format!(
+        r#"{{"shard_id":1,"endpoints":["http://{s1_addr}"],"prune_source":true}}"#
+    );
+    let (rs, rbody) = http_req(
+        &coord_addr,
+        "POST",
+        "/api/v1/cluster/rebalance",
+        &[("Authorization", &admin_auth), ("Content-Type", "application/json")],
+        rebal_body.as_bytes(),
+    )
+    .expect("rebalance");
+    assert_eq!(rs, 200, "rebalance failed ({rs}): {rbody}");
+
+    // Verify traces actually migrated to shard 1 AND that BOTH ta and tb rows survived intact on s1!
+    let a_on_s1 = sql_count(&s1_addr, &ta_auth, "SELECT count() FROM spans WHERE name = 'a_rebal_row'")
+        .expect("query ta on s1");
+    let b_on_s1 = sql_count(&s1_addr, &tb_auth, "SELECT count() FROM spans WHERE name = 'b_rebal_row'")
+        .expect("query tb on s1");
+    assert!(
+        b_on_s1 > 0,
+        "expected at least 1 trace migrated to target shard s1; got b_on_s1={b_on_s1}"
+    );
+    assert_eq!(
+        a_on_s1, b_on_s1,
+        "TRA-13 rebalance import dropped/collapsed tenant A's rows on target shard s1! a_on_s1={a_on_s1}, b_on_s1={b_on_s1}"
+    );
+
+    let a_total = sql_count(
+        &coord_addr,
+        &ta_auth,
+        "SELECT count() FROM spans WHERE name = 'a_rebal_row'",
+    )
+    .expect("query ta total");
+    assert_eq!(
+        a_total, n_traces as i64,
+        "TRA-13 rebalance lost tenant A rows across cluster! got {a_total}/{n_traces}"
+    );
+
+    // Seed one live row for tenant B under the first colliding (trace_id, span_id) at v1,
+    // then have tenant B send higher-version tombstones (v99) for ALL 24 traces; assert BOTH
+    // that tenant B's own row WAS tombstoned (count == 0) AND that tenant A's migrated rows
+    // on s1 remain untouched (proving `__trajectdb_rls_scope` survived rebalance import)!
+    {
+        let tid0 = format!("{:032x}", 0xAB00_0000_0000_0000u128 + 1);
+        let sid0 = format!("{:016x}", 0xAB00_0000u64 + 1);
+        let seed_b = format!(
+            r#"[{{"trace_id":"{tid0}","span_id":"{sid0}","name":"b_rebal_live","user_id":"B","start_ns":{},"end_ns":{},"attributes":{{"project_id":"SHARED","_version":10}}}}]"#,
+            t0 + 100,
+            t0 + 600
+        );
+        let (st, resp) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans/batch",
+            &[("Authorization", &tb_auth), ("Content-Type", "application/json")],
+            seed_b.as_bytes(),
+        )
+        .expect("tb seed live");
+        assert!(st == 200 || st == 201, "tb seed failed ({st}): {resp}");
+        let b_before = sql_count(
+            &coord_addr,
+            &tb_auth,
+            "SELECT count() FROM spans WHERE name = 'b_rebal_live'",
+        )
+        .expect("query tb before tomb");
+        assert_eq!(b_before, 1, "tenant B live row must exist before tombstone");
+    }
+    for i in 0..n_traces {
+        let tid = format!("{:032x}", 0xAB00_0000_0000_0000u128 + (i as u128) + 1);
+        let sid = format!("{:016x}", 0xAB00_0000u64 + (i as u64) + 1);
+        let tomb_b = format!(
+            r#"[{{"trace_id":"{tid}","span_id":"{sid}","name":"b_rebal_tomb","user_id":"B","start_ns":{},"end_ns":{},"attributes":{{"project_id":"SHARED","_version":99,"is_deleted":true}}}}]"#,
+            t0 + (i as u64) * 1000 + 200,
+            t0 + (i as u64) * 1000 + 700
+        );
+        let (st, resp) = http_req(
+            &coord_addr,
+            "POST",
+            "/api/v1/spans/batch",
+            &[("Authorization", &tb_auth), ("Content-Type", "application/json")],
+            tomb_b.as_bytes(),
+        )
+        .expect("tb tomb");
+        assert!(st == 200 || st == 201, "tb tomb failed ({st}): {resp}");
+    }
+
+    let b_after = sql_count(
+        &coord_addr,
+        &tb_auth,
+        "SELECT count() FROM spans WHERE name = 'b_rebal_live'",
+    )
+    .expect("query tb after tomb");
+    assert_eq!(
+        b_after, 0,
+        "tenant B's v99 tombstone must have actually applied to tenant B's own row"
+    );
+
+    let a_on_s1_after = sql_count(&s1_addr, &ta_auth, "SELECT count() FROM spans WHERE name = 'a_rebal_row'")
+        .expect("query ta on s1 after tomb");
+    assert_eq!(
+        a_on_s1_after, a_on_s1,
+        "TRA-13 target shard s1 lost tenant A's migrated rows after tenant B tombstone!"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

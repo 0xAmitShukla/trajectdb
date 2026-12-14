@@ -1,0 +1,649 @@
+//! Verify physical tape contents independently of the destination's deletion vectors.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::error::Result;
+use trajectdb::model::ids::{SpanId, TraceId};
+use trajectdb::model::span::Span;
+use trajectdb::storage::columnar_seg::ColumnarSegment;
+use trajectdb::storage::tiering::{read_and_verify_tape_archive, write_tape_archive};
+
+struct Fixture {
+    root: PathBuf,
+    spans: Vec<Span>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let root = std::env::temp_dir().join(format!("tape_erasure_{}", SpanId::new_random().to_hex()));
+        fs::create_dir(&root)?;
+        let alice = TraceId::new_random();
+        let spans = ["alice", "bob", "alice", "bob", "carol"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, user)| Span {
+                trace_id: if user == "alice" { alice } else { TraceId::new_random() },
+                span_id: SpanId::new_random(),
+                name: format!("operation_{i}"),
+                user_id: user.into(),
+                start_ns: 1_700_000_000_000_000_000 + i as u64,
+                end_ns: 1_700_000_000_000_000_100 + i as u64,
+                ..Span::default()
+            })
+            .collect();
+        Ok(Self { root, spans })
+    }
+
+    fn open(&self) -> Result<TrajectDb> {
+        let mut cfg = DbConfig::new(self.root.join("data"));
+        cfg.copy_allowed_dir = Some(self.root.clone());
+        cfg.auto_sketch_embeddings = false;
+        cfg.async_secondary_indexing = false;
+        TrajectDb::open(cfg)
+    }
+
+    fn seed(&self) -> Result<TrajectDb> {
+        let db = self.open()?;
+        db.ingest_spans(self.spans[..4].to_vec())?;
+        db.query("FLUSH")?;
+        Ok(db)
+    }
+
+    fn check_tape(&self, path: &Path) -> Result<()> {
+        let (_, entries) = read_and_verify_tape_archive(path)?;
+        let mut rows = Vec::new();
+        for (i, (name, bytes)) in entries.into_iter().enumerate() {
+            if name.starts_with("segments/") && name.ends_with(".tseg") {
+                let scratch = self.root.join(format!("isolated_{i}.tseg"));
+                fs::write(&scratch, bytes)?;
+                let seg = ColumnarSegment::open(scratch)?;
+                assert_eq!(seg.deleted_row_count(), 0);
+                rows.extend(seg.read_all_spans()?);
+            }
+        }
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|s| s.user_id != "alice"));
+        for expected in self.spans.iter().filter(|s| s.user_id != "alice") {
+            assert!(rows.iter().any(|s| {
+                s.trace_id == expected.trace_id && s.span_id == expected.span_id
+                    && s.name == expected.name && s.user_id == expected.user_id
+            }));
+        }
+        Ok(())
+    }
+}
+
+fn check_live(db: &TrajectDb, expected: &[Span]) -> Result<()> {
+    let count = db.query("SELECT count(*) FROM spans WHERE user_id = 'alice'")?;
+    let alice = expected.iter().filter(|s| s.user_id == "alice").count();
+    assert_eq!(count.rows[0][0].as_i64(), Some(alice as i64));
+    let result = db.query("SELECT span_id, user_id, name FROM spans")?;
+    assert_eq!(result.rows.len(), expected.len());
+    for span in expected {
+        let id = span.span_id.to_hex();
+        assert!(result.rows.iter().any(|row| {
+            row[0].as_str() == Some(id.as_str())
+                && row[1].as_str() == Some(span.user_id.as_str())
+                && row[2].as_str() == Some(span.name.as_str())
+        }), "missing span {id}");
+    }
+    Ok(())
+}
+
+#[test]
+fn manual_archive_strips_deleted_rows_with_and_without_offload() -> Result<()> {
+    for offload in [false, true] {
+        for kind in ["user", "trace", "sql", "predicate"] {
+            let f = Fixture::new()?;
+            let db = f.seed()?;
+            let sql = match kind {
+                "user" => "DELETE USER 'alice'".into(),
+                "trace" => format!("PURGE TRACE '{}'", f.spans[0].trace_id.to_hex()),
+                "sql" => "DELETE FROM spans WHERE user_id = 'alice'".into(),
+                _ => "DELETE FROM spans WHERE name IN ('operation_0', 'operation_2')".into(),
+            };
+            db.query(&sql)?;
+            db.ingest_spans(f.spans[4..].to_vec())?;
+            db.query("FLUSH")?;
+            let live: Vec<_> = f.spans.iter().filter(|s| s.user_id != "alice").cloned().collect();
+            check_live(&db, &live)?;
+            let tape = f.root.join("q.ttape");
+            let suffix = if offload { " OFFLOAD" } else { "" };
+            db.query(&format!("ARCHIVE TO TAPE '{}'{}", tape.display(), suffix))?;
+            f.check_tape(&tape)?;
+            if offload {
+                check_live(&db, &[])?;
+            }
+            db.query(&format!("RESTORE FROM TAPE '{}'", tape.display()))?;
+            check_live(&db, &live)?;
+            drop(db);
+            check_live(&f.open()?, &live)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_deletions_fail_before_writing_tape() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.seed()?;
+    let branch = db.create_branch("pin", None, "default", "pin shared segment")?;
+    assert_eq!(branch.base_segment_ids.len(), 1);
+    db.query("DELETE USER 'alice'")?;
+    // A segment outside BEFORE must neither block the archive nor be copied.
+    let excluded = f.root.join("excluded.ttape");
+    db.archive_to_tape(&excluded, Some(f.spans[0].start_ns), false)?;
+    let (_, entries) = read_and_verify_tape_archive(excluded)?;
+    assert!(!entries.iter().any(|(name, _)| name.ends_with(".tseg")));
+    let tape = f.root.join("pinned.ttape");
+    assert!(db.archive_to_tape(&tape, None, true).is_err());
+    assert!(!tape.exists());
+    db.drop_branch("pin", "default")?;
+    db.ingest_spans(f.spans[4..].to_vec())?;
+    db.archive_to_tape(&tape, None, false)?;
+    f.check_tape(&tape)
+}
+
+#[test]
+fn offloaded_rows_obey_later_purges_across_restarts() -> Result<()> {
+    for kind in ["user", "trace", "sql", "sql_trace", "none"] {
+        let f = Fixture::new()?;
+        let db = f.seed()?;
+        let tape = f.root.join("old.ttape");
+        db.archive_to_tape(&tape, None, true)?;
+        check_live(&db, &[])?;
+        match kind {
+            "user" => {
+                db.query("DELETE USER 'alice'")?;
+            }
+            "trace" => {
+                db.query(&format!("PURGE TRACE '{}'", f.spans[0].trace_id.to_hex()))?;
+            }
+            "sql" => {
+                db.query("DELETE FROM spans WHERE user_id = 'alice'")?;
+            }
+            "sql_trace" => {
+                db.query(&format!(
+                    "DELETE FROM spans WHERE trace_id = '{}'",
+                    f.spans[0].trace_id.to_hex()
+                ))?;
+            }
+            _ => {}
+        }
+        db.ingest_spans(f.spans[4..].to_vec())?;
+        db.flush()?;
+        let db = if kind == "user" {
+            db // Restore on the same live handle that received the purge.
+        } else {
+            drop(db);
+            // The ledger must work independently of the bounded WAL archive.
+            fs::rename(f.root.join("data/wal_archive"), f.root.join("retired_wal"))?;
+            f.open()?
+        };
+        db.restore_from_tape(&tape)?;
+        let live: Vec<_> = f.spans.iter()
+            .filter(|s| kind == "none" || s.user_id != "alice").cloned().collect();
+        check_live(&db, &live)?;
+        drop(db);
+        check_live(&f.open()?, &live)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn replicated_purges_cover_a_followers_offloaded_rows() -> Result<()> {
+    let f = Fixture::new()?;
+    let follower = f.seed()?;
+    let tape = f.root.join("replica.ttape");
+    follower.archive_to_tape(&tape, None, true)?;
+    let source = Fixture::new()?;
+    let leader = source.open()?;
+    leader.delete_user_data("alice")?;
+    leader.purge_trace(&f.spans[1].trace_id)?;
+    let entries = leader.wal_entries_since(0, 100)?;
+    assert!(follower.apply_replicated_wal_entries(entries)? >= 2);
+    follower.restore_from_tape(tape)?;
+    check_live(&follower, &f.spans[3..4])
+}
+
+#[test]
+fn restore_preserves_destination_metadata_and_live_segment_bytes() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.seed()?;
+    let tape = f.root.join("good.ttape");
+    db.archive_to_tape(&tape, None, false)?;
+    let (_, entries) = read_and_verify_tape_archive(&tape)?;
+    let Some((segment, _)) = entries.iter().find(|(name, _)| name.ends_with(".tseg")) else {
+        panic!("expected a live segment on the tape");
+    };
+    let different = f.root.join("different.ttape");
+    for name in [segment.as_str(), "segments/tape_purges.ledger", "segments/MANIFEST"] {
+        let path = f.root.join("data").join(name);
+        let before = fs::read(&path)?;
+        write_tape_archive(&different, &[(name.into(), b"different".to_vec())])?;
+        assert!(db.restore_from_tape(&different).is_err());
+        assert_eq!(fs::read(path)?, before);
+    }
+    db.restore_from_tape(tape)?;
+    check_live(&db, &f.spans[..4])
+}
+
+#[test]
+fn encrypted_tape_purges_survive_reopen() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut cfg = DbConfig::new(f.root.join("data"));
+    cfg.encryption_key = Some([0x5a; 32]);
+    cfg.copy_allowed_dir = Some(f.root.clone());
+    let db = TrajectDb::open(cfg.clone())?;
+    db.ingest_spans(f.spans.clone())?;
+    let tape = f.root.join("encrypted.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    db.delete_user_data("alice")?;
+    db.purge_trace(&f.spans[1].trace_id)?;
+    db.flush()?;
+    drop(db);
+    let ledger = fs::read(f.root.join("data/segments/tape_purges.ledger"))?;
+    // Each appended record, not just the initial snapshot, must be independently sealed.
+    assert!(ledger.starts_with(b"TPURG001"));
+    let mut frames = &ledger[8..];
+    for _ in 0..2 {
+        let mut len = [0; 4];
+        let mut crc = [0; 4];
+        frames.read_exact(&mut len)?;
+        frames.read_exact(&mut crc)?;
+        let (record, rest) = frames.split_at(u32::from_le_bytes(len) as usize);
+        assert_eq!(trajectdb::crypto::crc32c::crc32c(record), u32::from_le_bytes(crc));
+        assert!(trajectdb::crypto::aead::is_aead_envelope(record));
+        frames = rest;
+    }
+    assert!(frames.is_empty());
+    let db = TrajectDb::open(cfg)?;
+    db.restore_from_tape(tape)?;
+    check_live(&db, &f.spans[3..])
+}
+
+#[test]
+fn live_purges_append_fixed_size_records_without_raw_ids() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.seed()?;
+    let tape = f.root.join("appends.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    let path = f.root.join("data/segments/tape_purges.ledger");
+    let header = fs::read(&path)?;
+    db.delete_user_data("alice")?;
+    let first = fs::read(&path)?;
+    let record_len = first.len() - header.len();
+    assert!(record_len > 0 && first.starts_with(&header));
+    assert!(!first.windows(5).any(|w| w == b"alice"));
+    let trace = f.spans[1].trace_id;
+    db.purge_trace(&trace)?;
+    let second = fs::read(&path)?;
+    assert!(second.starts_with(&first));
+    assert_eq!(second.len(), first.len() + record_len);
+    assert!(!second.windows(16).any(|w| w == trace.0.as_slice()));
+    db.delete_user_data("alice")?;
+    let third = fs::read(&path)?;
+    assert!(third.starts_with(&second));
+    assert_eq!(third.len(), second.len() + record_len);
+    drop(db);
+
+    // Mid-file corruption and invalid header magic must still fail closed.
+    let mut mid_corrupt = third.clone();
+    mid_corrupt[header.len() + 10] ^= 0xff;
+    fs::write(&path, &mid_corrupt)?;
+    assert!(f.open().is_err());
+
+    let mut bad_magic = third.clone();
+    bad_magic[0] ^= 0xff;
+    fs::write(&path, &bad_magic)?;
+    assert!(f.open().is_err());
+
+    // A torn FINAL frame at EOF (crash mid-append) repairs cleanly to the last valid
+    // frame boundary and WAL replay restores the interrupted purge record.
+    fs::write(&path, &third[..third.len() - 1])?;
+    let db = f.open()?;
+    db.restore_from_tape(tape)?;
+    check_live(&db, &f.spans[3..4])
+}
+
+#[test]
+fn upgrade_does_not_commit_incomplete_history_on_archive_error() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.seed()?;
+    let tape = f.root.join("legacy.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    db.delete_user_data("alice")?;
+    db.ingest_spans(f.spans[4..].to_vec())?;
+    db.flush()?;
+    drop(db);
+    let ledger = f.root.join("data/segments/tape_purges.ledger");
+    fs::remove_file(&ledger)?;
+    let broken = f.root.join("data/wal_archive/wal_99999999.log");
+    fs::write(&broken, b"torn")?;
+    assert!(f.open().err().is_some_and(|e| e.to_string().contains("tape purge ledger")));
+    assert!(!ledger.try_exists()?);
+    fs::remove_file(broken)?;
+    let db = f.open()?;
+    db.restore_from_tape(tape)?;
+    check_live(&db, &[f.spans[1].clone(), f.spans[3].clone(), f.spans[4].clone()])
+}
+
+#[test]
+fn upgrade_imports_archived_purges_but_keeps_post_purge_rows() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.seed()?;
+    let old = f.root.join("old.ttape");
+    db.archive_to_tape(&old, None, true)?;
+    db.delete_user_data("alice")?;
+    let mut later = f.spans[0].clone();
+    later.span_id = SpanId::new_random();
+    later.name = "later".into();
+    db.ingest_spans(vec![later.clone()])?;
+    db.flush()?;
+    let new = f.root.join("new.ttape");
+    db.archive_to_tape(&new, None, true)?;
+    drop(db);
+    // Simulate a data directory from before the tape ledger existed.
+    let ledger = f.root.join("data/segments/tape_purges.ledger");
+    if ledger.try_exists()? {
+        fs::remove_file(ledger)?;
+    }
+    let db = f.open()?;
+    db.restore_from_tape(old)?;
+    db.restore_from_tape(new)?;
+    check_live(&db, &[f.spans[1].clone(), f.spans[3].clone(), later])
+}
+
+fn wal_dir_has_span_delete(dir: &Path) -> Result<bool> {
+    use trajectdb::storage::wal::{list_wal_segments, read_wal_segment_entries, WalRecordType};
+    for (_, path) in list_wal_segments(dir)? {
+        if read_wal_segment_entries(&path)?
+            .iter()
+            .any(|e| e.record_type == WalRecordType::SpanDelete)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[test]
+fn existing_ledger_backfills_archived_sql_span_deletes_once() -> Result<()> {
+    for kind in ["sql", "sql_trace"] {
+        let f = Fixture::new()?;
+        let db = f.seed()?;
+        let tape = f.root.join("backfill.ttape");
+        db.archive_to_tape(&tape, None, true)?;
+        let ledger = f.root.join("data/segments/tape_purges.ledger");
+        let marker = f.root.join("data/segments/tape_purges.span_delete_backfilled");
+        assert!(marker.try_exists()?, "a new ledger must record its archive import");
+        let stale = fs::read(&ledger)?;
+        let sql = if kind == "sql" {
+            "DELETE FROM spans WHERE user_id = 'alice'".to_string()
+        } else {
+            format!("DELETE FROM spans WHERE trace_id = '{}'", f.spans[0].trace_id.to_hex())
+        };
+        db.query(&sql)?;
+        db.ingest_spans(f.spans[4..].to_vec())?;
+        db.flush()?;
+        drop(db);
+        // Precondition: the delete is only in wal_archive/, so active-WAL replay cannot re-note it.
+        assert!(!wal_dir_has_span_delete(&f.root.join("data/wal"))?, "{kind}: delete still in active WAL");
+        assert!(wal_dir_has_span_delete(&f.root.join("data/wal_archive"))?, "{kind}: delete not archived");
+        // A ledger written by an earlier build: no frame for this delete (as on a follower
+        // that applied it before followers appended ledger frames) and no import marker.
+        fs::write(&ledger, &stale)?;
+        fs::remove_file(&marker)?;
+
+        // A damaged archive blocks the backfill instead of marking it complete.
+        let broken = f.root.join("data/wal_archive/wal_99999999.log");
+        fs::write(&broken, b"torn")?;
+        assert!(f.open().err().is_some_and(|e| e.to_string().contains("tape purge ledger")));
+        assert!(!marker.try_exists()?);
+        assert_eq!(fs::read(&ledger)?, stale);
+        fs::remove_file(broken)?;
+
+        let db = f.open()?;
+        assert!(marker.try_exists()?, "{kind}: backfill must record completion");
+        assert!(fs::read(ledger)?.len() > stale.len(), "{kind}: archived delete not backfilled");
+        db.restore_from_tape(tape)?;
+        let live: Vec<_> = f.spans.iter().filter(|s| s.user_id != "alice").cloned().collect();
+        check_live(&db, &live)?;
+        drop(db);
+        check_live(&f.open()?, &live)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn upgrade_tde_with_pre_tde_plaintext_wal_archive_succeeds_and_enforces_downgrade_boundary() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.seed()?;
+    // Archive a pre-TDE plaintext WAL segment containing a GDPR user purge.
+    db.delete_user_data("alice")?;
+    db.ingest_spans(f.spans[4..].to_vec())?;
+    db.flush()?;
+    let archive_dir = f.root.join("data/wal_archive");
+    let pre_tde_segs = trajectdb::storage::wal::list_wal_segments(&archive_dir)?;
+    assert!(
+        !pre_tde_segs.is_empty(),
+        "expected plaintext segments in wal_archive before enabling TDE"
+    );
+    let sample_plaintext_seg = fs::read(&pre_tde_segs[0].1)?;
+
+    // Enable whole-DB TDE via key rotation, then archive an encrypted purge segment too.
+    let key = [0x5a; 32];
+    db.rotate_encryption_key(1, key)?;
+    let post_tde_tape = f.root.join("post_tde.ttape");
+    db.archive_to_tape(&post_tde_tape, None, true)?;
+    db.purge_trace(&f.spans[1].trace_id)?;
+    db.flush()?;
+    drop(db);
+
+    // Simulate upgrade from a build without tape_purges.ledger while pre-TDE plaintext
+    // segments remain in wal_archive alongside post-TDE encrypted segments.
+    let ledger_path = f.root.join("data/segments/tape_purges.ledger");
+    fs::remove_file(&ledger_path)?;
+    let mut cfg = DbConfig::new(f.root.join("data"));
+    cfg.encryption_key = Some(key);
+    cfg.copy_allowed_dir = Some(f.root.clone());
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+
+    let db = TrajectDb::open(cfg.clone())?;
+    // Both the pre-TDE plaintext archived purge ("alice") and post-TDE encrypted
+    // archived purge (spans[1].trace_id) must be imported and sealed into the ledger.
+    let ledger = fs::read(&ledger_path)?;
+    assert!(ledger.starts_with(b"TPURG001"));
+    let mut frames = &ledger[8..];
+    let mut frame_count = 0usize;
+    while !frames.is_empty() {
+        let mut len = [0; 4];
+        let mut crc = [0; 4];
+        frames.read_exact(&mut len)?;
+        frames.read_exact(&mut crc)?;
+        let (record, rest) = frames.split_at(u32::from_le_bytes(len) as usize);
+        assert_eq!(trajectdb::crypto::crc32c::crc32c(record), u32::from_le_bytes(crc));
+        assert!(trajectdb::crypto::aead::is_aead_envelope(record));
+        frames = rest;
+        frame_count += 1;
+    }
+    assert_eq!(frame_count, 2, "expected both pre-TDE and post-TDE archived purges");
+    db.restore_from_tape(&post_tde_tape)?;
+    check_live(&db, &[f.spans[3].clone(), f.spans[4].clone()])?;
+    drop(db);
+
+    // Downgrade protection: a plaintext archived segment placed AFTER the TDE boundary
+    // must still be rejected and must not commit a partial ledger.
+    fs::remove_file(&ledger_path)?;
+    let forged_post_tde = archive_dir.join("wal_99999999.log");
+    fs::write(&forged_post_tde, &sample_plaintext_seg)?;
+    let err = TrajectDb::open(cfg).err().expect("post-TDE plaintext archive must fail");
+    assert!(
+        err.to_string().contains("downgrade protection"),
+        "expected downgrade protection error, got: {err}"
+    );
+    assert!(!ledger_path.try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn torn_tail_ledger_recovers_span_delete_and_user_purge_while_rejecting_mid_file_corruption() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.seed()?;
+    let tape = f.root.join("crash_tail.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    let ledger_path = f.root.join("data/segments/tape_purges.ledger");
+
+    // 1. DELETE USER followed by SQL SpanDelete on trace_id (both written to WAL + ledger).
+    db.query("DELETE USER 'alice'")?;
+    let after_user = fs::read(&ledger_path)?;
+    db.query(&format!(
+        "DELETE FROM spans WHERE trace_id = '{}'",
+        f.spans[1].trace_id.to_hex()
+    ))?;
+    let after_trace_sql = fs::read(&ledger_path)?;
+    assert!(after_trace_sql.len() > after_user.len());
+    drop(db);
+
+    // Simulate power loss mid-append on the final SpanDelete frame (truncated bytes at EOF).
+    fs::write(&ledger_path, &after_trace_sql[..after_user.len() + 5])?;
+    let db = f.open()?;
+    db.restore_from_tape(&tape)?;
+    check_live(&db, &f.spans[3..4])?;
+    drop(db);
+
+    // 2. A full-length final frame with a flipped byte (media corruption, NOT a short-EOF crash
+    //    truncation) MUST fail closed even if its WAL record is archived or active, AND a read-only
+    //    open must also refuse a torn ledger without mutating disk.
+    let f2 = Fixture::new()?;
+    let db2 = f2.seed()?;
+    let tape2 = f2.root.join("crash_sql_user.ttape");
+    db2.archive_to_tape(&tape2, None, true)?;
+    let ledger2 = f2.root.join("data/segments/tape_purges.ledger");
+    db2.query("DELETE FROM spans WHERE user_id = 'alice'")?;
+    db2.flush()?;
+    let bytes2 = fs::read(&ledger2)?;
+    drop(db2);
+    // 2a. Flipped byte in full-length archived final frame must fail closed (never drop erasure).
+    let mut bit_flipped = bytes2.clone();
+    let last_idx = bit_flipped.len() - 1;
+    bit_flipped[last_idx] ^= 0x55;
+    fs::write(&ledger2, &bit_flipped)?;
+    assert!(
+        f2.open().is_err(),
+        "full-length final frame CRC corruption must fail closed"
+    );
+    // 2b. True crash-truncated partial tail must be refused on read-only open, then recovered on
+    //     writable open (even when the WAL record was already archived into wal_archive).
+    let torn_tail = &bytes2[..bytes2.len() - 5];
+    fs::write(&ledger2, torn_tail)?;
+    let ro_cfg = DbConfig::new(f2.root.join("data")).with_read_only(true);
+    assert!(
+        TrajectDb::open(ro_cfg).is_err(),
+        "read-only open must refuse torn tape_purges.ledger without mutating disk"
+    );
+    assert_eq!(fs::read(&ledger2)?, torn_tail);
+    let db2 = f2.open()?;
+    db2.restore_from_tape(&tape2)?;
+    check_live(&db2, &[f2.spans[1].clone(), f2.spans[3].clone()])?;
+    drop(db2);
+
+    // 2c. Existing pre-upgrade ledger missing archived SQL SpanDelete target is backfilled once
+    //     on writable open when the backfill marker is absent.
+    let f3 = Fixture::new()?;
+    let db3 = f3.seed()?;
+    let tape3 = f3.root.join("backfill_sql.ttape");
+    db3.archive_to_tape(&tape3, None, true)?;
+    let ledger3 = f3.root.join("data/segments/tape_purges.ledger");
+    let before_sql_delete_ledger = fs::read(&ledger3)?;
+    db3.query("DELETE FROM spans WHERE user_id = 'alice'")?;
+    db3.flush()?;
+    drop(db3);
+    // Simulate a pre-fix follower whose existing ledger missed the SQL SpanDelete and had no marker.
+    fs::write(&ledger3, &before_sql_delete_ledger)?;
+    let _ = fs::remove_file(f3.root.join("data/segments/tape_purges.span_delete_backfilled"));
+    let db3 = f3.open()?;
+    db3.restore_from_tape(&tape3)?;
+    check_live(&db3, &[f3.spans[1].clone(), f3.spans[3].clone()])?;
+    drop(db3);
+
+    // 3. Mid-file corruption (non-EOF frame CRC corruption AND corrupted length before a valid
+    //    frame) plus invalid header magic must ALWAYS fail closed.
+    let mut mid_crc = after_trace_sql.clone();
+    mid_crc[8 + 12] ^= 0xff;
+    fs::write(&ledger_path, &mid_crc)?;
+    assert!(f.open().is_err(), "mid-file CRC corruption must fail closed");
+
+    let mut mid_len = after_trace_sql.clone();
+    mid_len[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    fs::write(&ledger_path, &mid_len)?;
+    assert!(f.open().is_err(), "mid-file length corruption before valid frame must fail closed");
+
+    fs::write(&ledger_path, b"BADMAGIC")?;
+    assert!(f.open().is_err(), "invalid header magic must fail closed");
+
+    fs::write(&ledger_path, b"TPUR")?;
+    assert!(f.open().is_err(), "truncated header magic must fail closed");
+
+    Ok(())
+}
+
+// A full-length final frame with a bad CRC or a corrupt length is media damage, not a
+// torn append. Once a flush has moved the purge record into wal_archive, the open must
+// fail and leave the ledger byte-for-byte unchanged, or a later tape restore would bring
+// the erased rows back. An all-zero or truncated tail is repaired instead and backfilled
+// from the archive.
+#[test]
+fn damaged_final_frame_with_archived_wal_record_fails_closed() -> Result<()> {
+    for damage in ["crc", "length"] {
+        let f = Fixture::new()?;
+        let db = f.seed()?;
+        let tape = f.root.join("archived_wal.ttape");
+        db.archive_to_tape(&tape, None, true)?;
+        let ledger = f.root.join("data/segments/tape_purges.ledger");
+        let before = fs::read(&ledger)?;
+        db.query(&format!(
+            "DELETE FROM spans WHERE trace_id = '{}'",
+            f.spans[1].trace_id.to_hex()
+        ))?;
+        db.query("DELETE FROM spans WHERE user_id = 'alice'")?;
+        // This flush checkpoints both purge records into wal_archive.
+        db.ingest_spans(f.spans[4..].to_vec())?;
+        db.flush()?;
+        drop(db);
+        let intact = fs::read(&ledger)?;
+        assert!(intact.starts_with(&before) && intact.len() > before.len());
+        let frame = (intact.len() - before.len()) / 2;
+        let last = intact.len() - frame;
+        let mut damaged = intact.clone();
+        if damage == "crc" {
+            damaged[intact.len() - 1] ^= 0x55;
+        } else {
+            damaged[last..last + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        fs::write(&ledger, &damaged)?;
+        let err = f
+            .open()
+            .err()
+            .expect("a damaged full-length final frame must fail closed");
+        assert!(err.to_string().contains("tape purge ledger"), "{damage}: {err}");
+        assert_eq!(fs::read(&ledger)?, damaged, "{damage}: a failed open must not modify the ledger");
+
+        // The intact ledger still opens and keeps both erasures for tape restore.
+        fs::write(&ledger, &intact)?;
+        let db = f.open()?;
+        db.restore_from_tape(&tape)?;
+        check_live(&db, &[f.spans[3].clone(), f.spans[4].clone()])?;
+    }
+    Ok(())
+}

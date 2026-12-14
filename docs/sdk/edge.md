@@ -1,0 +1,1 @@
+--8<-- "sdk/wasm/README.md"

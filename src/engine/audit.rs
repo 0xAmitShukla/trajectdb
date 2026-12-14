@@ -1,0 +1,199 @@
+//! Request attribution and statement outcomes. These labels are only for
+//! observability. Authorization continues to use the original role and request.
+use super::*;
+
+#[derive(Clone)]
+pub(crate) struct AuditLabels {
+    actor: String,
+    role: String,
+    tenant: String,
+}
+
+thread_local! {
+    static LABELS: std::cell::RefCell<Option<AuditLabels>> = const { std::cell::RefCell::new(None) };
+    static STATEMENT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREPARED_RESOURCE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct PreparedAuditGuard {
+    previous: Option<String>,
+}
+
+impl PreparedAuditGuard {
+    pub(crate) fn enter(name: &str) -> Self {
+        let redacted = format!("EXECUTE {name} ([PARAMS REDACTED])");
+        Self {
+            previous: PREPARED_RESOURCE.replace(Some(redacted)),
+        }
+    }
+}
+
+impl Drop for PreparedAuditGuard {
+    fn drop(&mut self) {
+        PREPARED_RESOURCE.set(self.previous.take());
+    }
+}
+
+struct DepthGuard;
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        STATEMENT_DEPTH.set(STATEMENT_DEPTH.get().saturating_sub(1));
+    }
+}
+
+pub(crate) struct AuditRequest {
+    previous: Option<AuditLabels>,
+    _actor: AuditActorGuard,
+}
+
+impl AuditRequest {
+    pub(crate) fn enter(principal: &AuthenticatedPrincipal) -> Self {
+        let labels = AuditLabels {
+            actor: principal.actor.clone(),
+            role: principal
+                .resolved_role
+                .as_deref()
+                .unwrap_or("admin")
+                .to_owned(),
+            tenant: principal.tenant_label(),
+        };
+        Self {
+            previous: LABELS.replace(Some(labels)),
+            _actor: AuditActorGuard::enter(&principal.actor),
+        }
+    }
+}
+
+impl Drop for AuditRequest {
+    fn drop(&mut self) {
+        LABELS.set(self.previous.take());
+    }
+}
+
+impl AuditLabels {
+    pub(crate) fn current(actor: Option<&str>, role: Option<&str>) -> Self {
+        LABELS
+            .with_borrow(|labels| labels.clone())
+            .unwrap_or_else(|| Self {
+                actor: actor
+                    .or(role)
+                    .map(str::to_owned)
+                    .unwrap_or_else(current_audit_actor),
+                role: role.unwrap_or("admin").to_owned(),
+                tenant: role.unwrap_or("*").to_owned(),
+            })
+    }
+
+    pub(crate) fn record(
+        &self,
+        db: &TrajectDb,
+        action: &str,
+        resource: &str,
+        outcome: &str,
+        buffered: bool,
+    ) {
+        let logger = db.audit_logger();
+        let logged = if buffered {
+            logger.log_event_buffered(
+                &self.actor,
+                &self.role,
+                &self.tenant,
+                action,
+                resource,
+                outcome,
+            )
+        } else {
+            logger.log_event(
+                &self.actor,
+                &self.role,
+                &self.tenant,
+                action,
+                resource,
+                outcome,
+            )
+        };
+        if let Err(e) = logged {
+            // Returning an apparent execution failure for a committed operation
+            // could prompt an unsafe retry. Surface the sink error separately.
+            eprintln!("[trajectdb] audit outcome append failed for {action}: {e}");
+        }
+    }
+}
+
+pub(crate) fn outcome<T>(result: &Result<T>) -> &'static str {
+    match result {
+        Ok(_) => "allow",
+        Err(DbError::PermissionDenied(_)) => "deny",
+        Err(DbError::InvalidArgument(msg) | DbError::QueryExec(msg))
+            if msg.to_ascii_lowercase().contains("permission denied") =>
+        {
+            "deny"
+        }
+        Err(_) => "error",
+    }
+}
+
+pub(crate) fn requires_intent(stmt: &crate::query::ast::Statement) -> bool {
+    // COMMIT is permitted in a read-only session but can publish staged writes.
+    matches!(stmt, crate::query::ast::Statement::CommitTx { .. })
+        || !crate::query::executor::is_read_only_sql_stmt(stmt)
+}
+
+impl TrajectDb {
+    /// Append the intent before starting a client mutation. Replicated apply
+    /// must not make a committed command depend on a replica's local sink.
+    pub(crate) fn require_audit_intent(&self, actor: Option<&str>, resource: &str) -> Result<()> {
+        if in_replicated_apply() {
+            return Ok(());
+        }
+        let labels = AuditLabels::current(actor, actor);
+        self.audit_logger()
+            .log_event(
+                &labels.actor,
+                &labels.role,
+                &labels.tenant,
+                "mutation.intent",
+                resource,
+                "requested",
+            )
+            .map(|_| ())
+            .map_err(|err| {
+                eprintln!("[trajectdb] audit intent append failed: {err}");
+                DbError::Storage("audit intent unavailable, mutation not started".into())
+            })
+    }
+
+    pub(crate) fn audited_statement<T>(
+        &self,
+        role: Option<&str>,
+        actor: Option<&str>,
+        resource: &str,
+        pure_select: bool,
+        mutating: bool,
+        run: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let prepared_override = PREPARED_RESOURCE.with_borrow(|r| r.clone());
+        let effective_resource = prepared_override.as_deref().unwrap_or(resource);
+        let nested_prepared = prepared_override.is_some() && STATEMENT_DEPTH.get() > 0;
+        let labels = AuditLabels::current(actor, role);
+        let _actor = AuditActorGuard::enter(&labels.actor);
+        STATEMENT_DEPTH.set(STATEMENT_DEPTH.get().saturating_add(1));
+        let _depth = DepthGuard;
+        let result = if mutating && !nested_prepared {
+            self.require_audit_intent(Some(&labels.actor), effective_resource)
+                .and_then(|()| run())
+        } else {
+            run()
+        };
+        if !nested_prepared {
+            labels.record(
+                self,
+                "sql.query",
+                effective_resource,
+                outcome(&result),
+                pure_select && result.is_ok(),
+            );
+        }
+        result
+    }
+}

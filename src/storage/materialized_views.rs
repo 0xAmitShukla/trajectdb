@@ -1,0 +1,7890 @@
+//! Incremental ClickHouse `AggregatingMergeTree` Materialized Views (`CREATE MATERIALIZED VIEW ... TO <target>`).
+//!
+//! Hardened for production scale & multi-tenancy:
+//! - **O(batch) Incremental WAL Persistence (P0 #13):** Appends compact CRC32C-verified
+//!   delta frames to `<data_dir>/mv_states/<mv_name>.wal` touching ONLY groups modified
+//!   by the current batch (never re-serializing all historical groups per batch!), and
+//!   checkpoints atomic `<mv_name>.bin` snapshots every `checkpoint_every` (default 64)
+//!   batches or on `flush()`.
+//! - **Nested ClickHouse Expression Evaluation (`eval_mv_expr`, P0 #13):** Evaluates
+//!   `toInt64(...)`, `toFloat64(...)`, `toUInt64(...)`, `toString(...)`, `coalesce(...)`,
+//!   `ifNull(...)`, `if(cond, then, else)`, `toStartOfMinute`/`Hour`/`Day`,
+//!   `toStartOfInterval(ts, INTERVAL N UNIT)`, literals, and arithmetic so FutureAGI
+//!   `008`/`009`/`010`/`016` rollups evaluate accurately.
+//! - **Idempotent Span Tracking & LWW Retract-or-Dedup (P0 #13):** Tracks ingested spans
+//!   by `Span::lww_key()` + `lww_version()` so duplicate retries never double-count and
+//!   higher-version LWW updates / tombstones cleanly retract prior reversible contributions.
+//! - **Multi-Tenant Ownership & Reserved Names (P0 #6):** `owner_role`, `tenant_scope`,
+//!   `check_owner_access`, `query_mv_rows_scoped`, `drop_mv_checked`, and reserved-name
+//!   protection against shadowing built-in tables.
+
+mod populate;
+pub(crate) use populate::Population;
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, RwLock};
+
+use crate::codec::base64::{base64_decode, base64_encode};
+use crate::codec::json::{self, JsonValue};
+use crate::crypto::aead::{is_aead_envelope, KeyRing};
+use crate::crypto::blake3;
+use crate::crypto::crc32c::crc32c;
+use crate::error::{DbError, Result};
+use crate::model::eval::EvalScore;
+use crate::model::ids::{now_unix_nanos, SpanId, TraceId};
+use crate::model::span::{lww_winner_replaces, Span};
+use crate::storage::custom_tables::{
+    atomic_write_bytes, check_create_owner, check_owner_access, is_reserved_table_name,
+    quarantine_corrupt_file, remove_file_if_exists, validate_identifier, CustomRow,
+};
+
+const MV_STATE_MAGIC: &[u8; 4] = b"TMVS";
+const MV_STATE_VERSION_V1: u32 = 1;
+const MV_STATE_VERSION_V2: u32 = 2;
+const MV_STATE_VERSION_V3: u32 = 3;
+
+const MV_WAL_MAGIC: &[u8; 4] = b"TMVW";
+const MV_WAL_VERSION: u32 = 1;
+const MV_WAL_HEADER_LEN: usize = 8;
+const MV_WAL_DELTA_V2_MAGIC: &[u8; 4] = b"MWD2";
+
+/// Default number of incremental WAL batches between full atomic `.bin` checkpoints (P0 #13).
+pub const DEFAULT_MV_CHECKPOINT_EVERY: usize = 64;
+
+/// Hot in-memory LWW seen-span buffer threshold per MV before spilling/merging into a sorted,
+/// CRC32C-verified on-disk SST (`<mv_name>.seen.<seq>.sst`). Entries are NEVER silently evicted:
+/// complete LWW tracking state is preserved unboundedly across RAM and disk (`TRA-53`).
+pub const SEEN_MEM_SPILL_THRESHOLD: usize = 65_536;
+const SEEN_SST_MAGIC: &[u8; 4] = b"TSST";
+const SEEN_SST_FOOTER_MAGIC: &[u8; 4] = b"TEND";
+const SEEN_SST_VERSION: u32 = 1;
+const SEEN_SST_BLOCK_ENTRIES: usize = 256;
+
+/// Exact set cardinality cap before `UniqState` spills over to HyperLogLog (1024 registers).
+pub const UNIQ_EXACT_CAP: usize = 4096;
+const HLL_P: u32 = 10;
+const HLL_M: usize = 1 << HLL_P; // 1024 registers (~1 KiB)
+
+/// Default maximum centroids stored in a `QuantileState` sketch (~4 KiB per group).
+pub const DEFAULT_QUANTILE_MAX_CENTROIDS: usize = 256;
+
+const NS_PER_SECOND: u64 = 1_000_000_000;
+const NS_PER_MINUTE: u64 = 60_000_000_000;
+const NS_PER_HOUR: u64 = 3_600_000_000_000;
+const NS_PER_DAY: u64 = 86_400_000_000_000;
+
+/// Source table feeding an incremental Materialized View.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MvSourceTable {
+    Spans,
+    Scores,
+    Custom(String),
+}
+
+impl MvSourceTable {
+    pub fn as_str(&self) -> &str {
+        match self {
+            MvSourceTable::Spans => "spans",
+            MvSourceTable::Scores => "scores",
+            MvSourceTable::Custom(name) => name.as_str(),
+        }
+    }
+
+    pub fn parse(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "spans" => MvSourceTable::Spans,
+            "scores" | "eval_scores" => MvSourceTable::Scores,
+            _ => MvSourceTable::Custom(name.trim().to_string()),
+        }
+    }
+}
+
+/// Time bucketing granularity matching ClickHouse `toStartOfMinute` / `toStartOfHour` /
+/// `toStartOfDay` / `toStartOfInterval`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeBucketGranularity {
+    Minute,
+    Hour,
+    Day,
+    IntervalSecs(u64),
+    /// Monday-aligned `n`-week interval (`INTERVAL n WEEK`, anchored on Monday 1970-01-05).
+    IntervalWeeks(u64),
+}
+
+impl TimeBucketGranularity {
+    pub fn as_str(&self) -> String {
+        match self {
+            TimeBucketGranularity::Minute => "minute".to_string(),
+            TimeBucketGranularity::Hour => "hour".to_string(),
+            TimeBucketGranularity::Day => "day".to_string(),
+            TimeBucketGranularity::IntervalSecs(s) => format!("interval:{s}"),
+            TimeBucketGranularity::IntervalWeeks(w) => format!("interval_weeks:{w}"),
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        let lower = s.trim().to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("interval_weeks:") {
+            let weeks = rest.parse::<u64>().map_err(|_| {
+                DbError::InvalidArgument(format!("invalid week interval granularity '{s}'"))
+            })?;
+            return Ok(TimeBucketGranularity::IntervalWeeks(weeks.max(1)));
+        }
+        if let Some(rest) = lower.strip_prefix("interval:") {
+            let secs = rest.parse::<u64>().map_err(|_| {
+                DbError::InvalidArgument(format!("invalid interval granularity '{s}'"))
+            })?;
+            return Ok(TimeBucketGranularity::IntervalSecs(secs.max(1)));
+        }
+        match lower.as_str() {
+            "minute" | "tostartofminute" => Ok(TimeBucketGranularity::Minute),
+            "hour" | "tostartofhour" => Ok(TimeBucketGranularity::Hour),
+            "day" | "tostartofday" => Ok(TimeBucketGranularity::Day),
+            other => Err(DbError::InvalidArgument(format!(
+                "unsupported time bucket granularity '{other}'"
+            ))),
+        }
+    }
+
+    pub fn floor_ns(&self, ts_ns: u64) -> u64 {
+        if let TimeBucketGranularity::IntervalWeeks(weeks) = self {
+            let n = (*weeks).max(1) as i64;
+            let days = (ts_ns / NS_PER_DAY) as i64;
+            // 1970-01-01 was Thursday; Monday 1970-01-05 is epoch day 4.
+            let step_days = 7i64.saturating_mul(n);
+            let floored_days = (days - 4).div_euclid(step_days).saturating_mul(step_days) + 4;
+            return floored_days.max(0) as u64 * NS_PER_DAY;
+        }
+        let step = match self {
+            TimeBucketGranularity::Minute => NS_PER_MINUTE,
+            TimeBucketGranularity::Hour => NS_PER_HOUR,
+            TimeBucketGranularity::Day => NS_PER_DAY,
+            TimeBucketGranularity::IntervalSecs(secs) => (*secs).max(1).saturating_mul(NS_PER_SECOND),
+            TimeBucketGranularity::IntervalWeeks(_) => unreachable!(),
+        };
+        (ts_ns / step) * step
+    }
+}
+
+/// `GROUP BY` key expression for a Materialized View.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MvGroupKey {
+    /// Direct column name (or ClickHouse expression if it contains `(`).
+    Column(String),
+    /// Time-bucketed timestamp column (`toStartOfMinute`/`toStartOfHour`/`toStartOfDay`/`toStartOfInterval`).
+    TimeBucket {
+        column: String,
+        granularity: TimeBucketGranularity,
+        alias: String,
+    },
+    /// Explicit arbitrary attribute lookup (e.g. `span.attributes[key]`).
+    Attribute { key: String, alias: String },
+    /// General ClickHouse expression evaluated per-row via `eval_mv_expr`
+    /// (e.g. `toStartOfInterval(start_time, INTERVAL 5 MINUTE)` or `coalesce(model, 'unknown')`).
+    Expr { expr: String, alias: String },
+}
+
+impl MvGroupKey {
+    pub fn output_name(&self) -> &str {
+        match self {
+            MvGroupKey::Column(c) => c.as_str(),
+            MvGroupKey::TimeBucket { alias, .. } => alias.as_str(),
+            MvGroupKey::Attribute { alias, .. } => alias.as_str(),
+            MvGroupKey::Expr { alias, .. } => alias.as_str(),
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        match self {
+            MvGroupKey::Column(c) => {
+                m.insert("kind".into(), JsonValue::String("column".into()));
+                m.insert("column".into(), JsonValue::String(c.clone()));
+            }
+            MvGroupKey::TimeBucket {
+                column,
+                granularity,
+                alias,
+            } => {
+                m.insert("kind".into(), JsonValue::String("time_bucket".into()));
+                m.insert("column".into(), JsonValue::String(column.clone()));
+                m.insert("granularity".into(), JsonValue::String(granularity.as_str()));
+                m.insert("alias".into(), JsonValue::String(alias.clone()));
+            }
+            MvGroupKey::Attribute { key, alias } => {
+                m.insert("kind".into(), JsonValue::String("attribute".into()));
+                m.insert("key".into(), JsonValue::String(key.clone()));
+                m.insert("alias".into(), JsonValue::String(alias.clone()));
+            }
+            MvGroupKey::Expr { expr, alias } => {
+                m.insert("kind".into(), JsonValue::String("expr".into()));
+                m.insert("expr".into(), JsonValue::String(expr.clone()));
+                m.insert("alias".into(), JsonValue::String(alias.clone()));
+            }
+        }
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let kind = v.get("kind").and_then(|x| x.as_str()).unwrap_or("column");
+        match kind {
+            "column" => {
+                let c = v
+                    .get("column")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| DbError::InvalidArgument("group key missing column".into()))?;
+                Ok(MvGroupKey::Column(c.to_string()))
+            }
+            "time_bucket" => {
+                let column = v
+                    .get("column")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| {
+                        DbError::InvalidArgument("time_bucket key missing column".into())
+                    })?
+                    .to_string();
+                let gran_str = v
+                    .get("granularity")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("hour");
+                let granularity = TimeBucketGranularity::parse(gran_str)?;
+                let alias = v
+                    .get("alias")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&column)
+                    .to_string();
+                Ok(MvGroupKey::TimeBucket {
+                    column,
+                    granularity,
+                    alias,
+                })
+            }
+            "attribute" => {
+                let key = v
+                    .get("key")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| DbError::InvalidArgument("attribute key missing key".into()))?
+                    .to_string();
+                let alias = v
+                    .get("alias")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&key)
+                    .to_string();
+                Ok(MvGroupKey::Attribute { key, alias })
+            }
+            "expr" => {
+                let expr = v
+                    .get("expr")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| DbError::InvalidArgument("expr group key missing expr".into()))?
+                    .to_string();
+                let alias = v
+                    .get("alias")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&expr)
+                    .to_string();
+                Ok(MvGroupKey::Expr { expr, alias })
+            }
+            other => Err(DbError::InvalidArgument(format!(
+                "unknown MV group key kind '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Composable row filter used in MV `WHERE` clauses and `*IfState` combinators.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MvFilter {
+    IsNotNull(String),
+    IsNotEmpty(String),
+    Equals { field: String, value: String },
+    NotEquals { field: String, value: String },
+    GreaterThan { field: String, value: f64 },
+    GreaterOrEqual { field: String, value: f64 },
+    LessThan { field: String, value: f64 },
+    LessOrEqual { field: String, value: f64 },
+    And(Vec<MvFilter>),
+    Or(Vec<MvFilter>),
+    Not(Box<MvFilter>),
+}
+
+impl MvFilter {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        match self {
+            MvFilter::IsNotNull(f) => {
+                m.insert("op".into(), JsonValue::String("is_not_null".into()));
+                m.insert("field".into(), JsonValue::String(f.clone()));
+            }
+            MvFilter::IsNotEmpty(f) => {
+                m.insert("op".into(), JsonValue::String("is_not_empty".into()));
+                m.insert("field".into(), JsonValue::String(f.clone()));
+            }
+            MvFilter::Equals { field, value } => {
+                m.insert("op".into(), JsonValue::String("eq".into()));
+                m.insert("field".into(), JsonValue::String(field.clone()));
+                m.insert("value".into(), JsonValue::String(value.clone()));
+            }
+            MvFilter::NotEquals { field, value } => {
+                m.insert("op".into(), JsonValue::String("ne".into()));
+                m.insert("field".into(), JsonValue::String(field.clone()));
+                m.insert("value".into(), JsonValue::String(value.clone()));
+            }
+            MvFilter::GreaterThan { field, value } => {
+                m.insert("op".into(), JsonValue::String("gt".into()));
+                m.insert("field".into(), JsonValue::String(field.clone()));
+                m.insert("value".into(), JsonValue::Float(*value));
+            }
+            MvFilter::GreaterOrEqual { field, value } => {
+                m.insert("op".into(), JsonValue::String("ge".into()));
+                m.insert("field".into(), JsonValue::String(field.clone()));
+                m.insert("value".into(), JsonValue::Float(*value));
+            }
+            MvFilter::LessThan { field, value } => {
+                m.insert("op".into(), JsonValue::String("lt".into()));
+                m.insert("field".into(), JsonValue::String(field.clone()));
+                m.insert("value".into(), JsonValue::Float(*value));
+            }
+            MvFilter::LessOrEqual { field, value } => {
+                m.insert("op".into(), JsonValue::String("le".into()));
+                m.insert("field".into(), JsonValue::String(field.clone()));
+                m.insert("value".into(), JsonValue::Float(*value));
+            }
+            MvFilter::And(items) => {
+                m.insert("op".into(), JsonValue::String("and".into()));
+                m.insert(
+                    "items".into(),
+                    JsonValue::Array(items.iter().map(|i| i.to_json()).collect()),
+                );
+            }
+            MvFilter::Or(items) => {
+                m.insert("op".into(), JsonValue::String("or".into()));
+                m.insert(
+                    "items".into(),
+                    JsonValue::Array(items.iter().map(|i| i.to_json()).collect()),
+                );
+            }
+            MvFilter::Not(inner) => {
+                m.insert("op".into(), JsonValue::String("not".into()));
+                m.insert("inner".into(), inner.to_json());
+            }
+        }
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let op = v
+            .get("op")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::InvalidArgument("MV filter missing op".into()))?;
+        let req_field = || {
+            v.get("field")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| DbError::InvalidArgument(format!("MV filter '{op}' missing field")))
+                .map(|s| s.to_string())
+        };
+        match op {
+            "is_not_null" => Ok(MvFilter::IsNotNull(req_field()?)),
+            "is_not_empty" => Ok(MvFilter::IsNotEmpty(req_field()?)),
+            "eq" => Ok(MvFilter::Equals {
+                field: req_field()?,
+                value: v
+                    .get("value")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            }),
+            "ne" => Ok(MvFilter::NotEquals {
+                field: req_field()?,
+                value: v
+                    .get("value")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            }),
+            "gt" => Ok(MvFilter::GreaterThan {
+                field: req_field()?,
+                value: v.get("value").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            }),
+            "ge" => Ok(MvFilter::GreaterOrEqual {
+                field: req_field()?,
+                value: v.get("value").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            }),
+            "lt" => Ok(MvFilter::LessThan {
+                field: req_field()?,
+                value: v.get("value").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            }),
+            "le" => Ok(MvFilter::LessOrEqual {
+                field: req_field()?,
+                value: v.get("value").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            }),
+            "and" => {
+                let mut items = Vec::new();
+                if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+                    for it in arr {
+                        items.push(Self::from_json(it)?);
+                    }
+                }
+                Ok(MvFilter::And(items))
+            }
+            "or" => {
+                let mut items = Vec::new();
+                if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+                    for it in arr {
+                        items.push(Self::from_json(it)?);
+                    }
+                }
+                Ok(MvFilter::Or(items))
+            }
+            "not" => {
+                let inner = v
+                    .get("inner")
+                    .ok_or_else(|| DbError::InvalidArgument("MV 'not' filter missing inner".into()))?;
+                Ok(MvFilter::Not(Box::new(Self::from_json(inner)?)))
+            }
+            other => Err(DbError::InvalidArgument(format!(
+                "unknown MV filter op '{other}'"
+            ))),
+        }
+    }
+
+    fn eval(&self, row: &dyn RowAccessor) -> bool {
+        match self {
+            MvFilter::IsNotNull(f) => eval_mv_expr(f, row)
+                .is_some_and(|v| !matches!(v, JsonValue::Null)),
+            MvFilter::IsNotEmpty(f) => match eval_mv_expr(f, row) {
+                None | Some(JsonValue::Null) => false,
+                Some(JsonValue::String(s)) => !s.is_empty(),
+                Some(_) => true,
+            },
+            MvFilter::Equals { field, value } => match eval_mv_expr(field, row) {
+                Some(v) => json_scalar_equals(&v, value),
+                None => false,
+            },
+            MvFilter::NotEquals { field, value } => match eval_mv_expr(field, row) {
+                Some(v) => !json_scalar_equals(&v, value),
+                None => true,
+            },
+            MvFilter::GreaterThan { field, value } => eval_mv_expr(field, row)
+                .and_then(|v| v.as_f64())
+                .is_some_and(|n| n > *value),
+            MvFilter::GreaterOrEqual { field, value } => eval_mv_expr(field, row)
+                .and_then(|v| v.as_f64())
+                .is_some_and(|n| n >= *value),
+            MvFilter::LessThan { field, value } => eval_mv_expr(field, row)
+                .and_then(|v| v.as_f64())
+                .is_some_and(|n| n < *value),
+            MvFilter::LessOrEqual { field, value } => eval_mv_expr(field, row)
+                .and_then(|v| v.as_f64())
+                .is_some_and(|n| n <= *value),
+            MvFilter::And(items) => items.iter().all(|f| f.eval(row)),
+            MvFilter::Or(items) => items.iter().any(|f| f.eval(row)),
+            MvFilter::Not(inner) => !inner.eval(row),
+        }
+    }
+}
+
+fn json_scalar_equals(v: &JsonValue, target: &str) -> bool {
+    match v {
+        JsonValue::String(s) => s == target,
+        JsonValue::Bool(b) => {
+            (*b && (target.eq_ignore_ascii_case("true") || target == "1"))
+                || (!*b && (target.eq_ignore_ascii_case("false") || target == "0"))
+        }
+        JsonValue::Int(i) => {
+            if let Ok(t) = target.parse::<i64>() {
+                *i == t
+            } else if target.eq_ignore_ascii_case("true") {
+                *i != 0
+            } else if target.eq_ignore_ascii_case("false") {
+                *i == 0
+            } else {
+                false
+            }
+        }
+        JsonValue::Float(f) => target
+            .parse::<f64>()
+            .is_ok_and(|t| (*f - t).abs() <= f64::EPSILON),
+        JsonValue::Null => target.eq_ignore_ascii_case("null"),
+        other => other.to_canonical_string() == target,
+    }
+}
+
+/// Supported ClickHouse `*State` / `*Merge` aggregate combinators.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MvAggregateFunc {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    Uniq,
+    Quantile(f64),
+    Quantiles(Vec<f64>),
+    ArgMax { arg_expr: String },
+    ArgMin { arg_expr: String },
+}
+
+impl MvAggregateFunc {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        match self {
+            MvAggregateFunc::Count => {
+                m.insert("kind".into(), JsonValue::String("count".into()));
+            }
+            MvAggregateFunc::Sum => {
+                m.insert("kind".into(), JsonValue::String("sum".into()));
+            }
+            MvAggregateFunc::Avg => {
+                m.insert("kind".into(), JsonValue::String("avg".into()));
+            }
+            MvAggregateFunc::Min => {
+                m.insert("kind".into(), JsonValue::String("min".into()));
+            }
+            MvAggregateFunc::Max => {
+                m.insert("kind".into(), JsonValue::String("max".into()));
+            }
+            MvAggregateFunc::Uniq => {
+                m.insert("kind".into(), JsonValue::String("uniq".into()));
+            }
+            MvAggregateFunc::Quantile(p) => {
+                m.insert("kind".into(), JsonValue::String("quantile".into()));
+                m.insert("quantile".into(), JsonValue::Float(*p));
+            }
+            MvAggregateFunc::Quantiles(ps) => {
+                m.insert("kind".into(), JsonValue::String("quantiles".into()));
+                m.insert(
+                    "quantiles".into(),
+                    JsonValue::Array(ps.iter().map(|p| JsonValue::Float(*p)).collect()),
+                );
+            }
+            MvAggregateFunc::ArgMax { arg_expr } => {
+                m.insert("kind".into(), JsonValue::String("arg_max".into()));
+                m.insert("arg_expr".into(), JsonValue::String(arg_expr.clone()));
+            }
+            MvAggregateFunc::ArgMin { arg_expr } => {
+                m.insert("kind".into(), JsonValue::String("arg_min".into()));
+                m.insert("arg_expr".into(), JsonValue::String(arg_expr.clone()));
+            }
+        }
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let kind = v
+            .get("kind")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::InvalidArgument("aggregate func missing kind".into()))?;
+        match kind {
+            "count" => Ok(MvAggregateFunc::Count),
+            "sum" => Ok(MvAggregateFunc::Sum),
+            "avg" => Ok(MvAggregateFunc::Avg),
+            "min" => Ok(MvAggregateFunc::Min),
+            "max" => Ok(MvAggregateFunc::Max),
+            "uniq" => Ok(MvAggregateFunc::Uniq),
+            "quantile" => Ok(MvAggregateFunc::Quantile(
+                v.get("quantile")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0),
+            )),
+            "quantiles" => {
+                let ps = v
+                    .get("quantiles")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_f64())
+                            .map(|p| p.clamp(0.0, 1.0))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_else(|| vec![0.5, 0.95, 0.99]);
+                Ok(MvAggregateFunc::Quantiles(ps))
+            }
+            "arg_max" => {
+                let arg_expr = v
+                    .get("arg_expr")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| DbError::InvalidArgument("arg_max missing arg_expr".into()))?
+                    .to_string();
+                Ok(MvAggregateFunc::ArgMax { arg_expr })
+            }
+            "arg_min" => {
+                let arg_expr = v
+                    .get("arg_expr")
+                    .and_then(|x| x.as_str())
+                    .ok_or_else(|| DbError::InvalidArgument("arg_min missing arg_expr".into()))?
+                    .to_string();
+                Ok(MvAggregateFunc::ArgMin { arg_expr })
+            }
+            other => Err(DbError::InvalidArgument(format!(
+                "unknown MV aggregate func '{other}'"
+            ))),
+        }
+    }
+
+    pub fn initial_state(&self) -> AggregateState {
+        match self {
+            MvAggregateFunc::Count => AggregateState::Count(CountState::default()),
+            MvAggregateFunc::Sum => AggregateState::Sum(SumState::default()),
+            MvAggregateFunc::Avg => AggregateState::Avg(AvgState::default()),
+            MvAggregateFunc::Min => AggregateState::Min(MinState::default()),
+            MvAggregateFunc::Max => AggregateState::Max(MaxState::default()),
+            MvAggregateFunc::Uniq => AggregateState::Uniq(UniqState::new()),
+            MvAggregateFunc::Quantile(p) => {
+                AggregateState::Quantile(QuantileState::new(vec![*p]))
+            }
+            MvAggregateFunc::Quantiles(ps) => {
+                AggregateState::Quantile(QuantileState::new(ps.clone()))
+            }
+            MvAggregateFunc::ArgMax { .. } => AggregateState::ArgMax(ArgMaxState::default()),
+            MvAggregateFunc::ArgMin { .. } => AggregateState::ArgMin(ArgMinState::default()),
+        }
+    }
+}
+
+/// Specification of one aggregated column in a [`MaterializedViewDef`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MvAggregateSpec {
+    pub alias: String,
+    pub func: MvAggregateFunc,
+    /// Input column OR ClickHouse nested expression (e.g. `toInt64(total_tokens)`,
+    /// `coalesce(cost, 0)`, `if(status = 'ERROR', 1, 0)`); empty or `"*"` for `count()`.
+    pub expr: String,
+    /// Optional predicate for ClickHouse `*IfState` combinators (e.g. `countIfState(status = 'ERROR')`).
+    pub condition: Option<MvFilter>,
+}
+
+impl MvAggregateSpec {
+    pub fn new(
+        alias: impl Into<String>,
+        func: MvAggregateFunc,
+        expr: impl Into<String>,
+    ) -> Self {
+        Self {
+            alias: alias.into(),
+            func,
+            expr: expr.into(),
+            condition: None,
+        }
+    }
+
+    pub fn with_condition(mut self, condition: MvFilter) -> Self {
+        self.condition = Some(condition);
+        self
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("alias".into(), JsonValue::String(self.alias.clone()));
+        m.insert("func".into(), self.func.to_json());
+        m.insert("expr".into(), JsonValue::String(self.expr.clone()));
+        if let Some(ref cond) = self.condition {
+            m.insert("condition".into(), cond.to_json());
+        }
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let alias = v
+            .get("alias")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::InvalidArgument("aggregate spec missing alias".into()))?
+            .to_string();
+        let func = MvAggregateFunc::from_json(
+            v.get("func")
+                .ok_or_else(|| DbError::InvalidArgument("aggregate spec missing func".into()))?,
+        )?;
+        let expr = v
+            .get("expr")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let condition = match v.get("condition") {
+            Some(c) if !matches!(c, JsonValue::Null) => Some(MvFilter::from_json(c)?),
+            _ => None,
+        };
+        Ok(Self {
+            alias,
+            func,
+            expr,
+            condition,
+        })
+    }
+}
+
+/// Complete definition of an incremental `AggregatingMergeTree` Materialized View.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaterializedViewDef {
+    pub name: String,
+    pub source_table: MvSourceTable,
+    pub target_table: Option<String>,
+    pub group_by_keys: Vec<MvGroupKey>,
+    pub where_filter: Option<MvFilter>,
+    pub aggregates: Vec<MvAggregateSpec>,
+    pub created_ns: u64,
+    /// Owning RBAC role (`None` for admin/unscoped MVs).
+    pub owner_role: Option<String>,
+    /// Optional tenant/project scope bound at creation time.
+    pub tenant_scope: Option<String>,
+    /// Creator's resolved RLS equality predicates `(column_lower, value)` enforced on live ingest.
+    pub rls_filters: Vec<(String, String)>,
+    /// Optional constant-literal `ARRAY JOIN ['k1', 'k2', ...] AS alias` expansions (`021_dashboard_attr_rollup`).
+    pub const_array_joins: Vec<(String, Vec<String>)>,
+}
+
+impl MaterializedViewDef {
+    pub fn new(
+        name: impl Into<String>,
+        source_table: MvSourceTable,
+        target_table: Option<String>,
+        group_by_keys: Vec<MvGroupKey>,
+        where_filter: Option<MvFilter>,
+        aggregates: Vec<MvAggregateSpec>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            source_table,
+            target_table,
+            group_by_keys,
+            where_filter,
+            aggregates,
+            created_ns: now_unix_nanos(),
+            owner_role: None,
+            tenant_scope: None,
+            rls_filters: Vec::new(),
+            const_array_joins: Vec::new(),
+        }
+    }
+
+    pub fn with_const_array_joins(mut self, joins: Vec<(String, Vec<String>)>) -> Self {
+        self.const_array_joins = joins;
+        self
+    }
+
+    pub(crate) fn const_array_join_expansion_count(&self) -> usize {
+        if self.const_array_joins.is_empty() {
+            return 1;
+        }
+        self.const_array_joins
+            .iter()
+            .fold(1usize, |acc, (_, vals)| acc.saturating_mul(vals.len()))
+    }
+
+    pub(crate) fn const_array_join_combinations(&self) -> Vec<Vec<(String, String)>> {
+        if self.const_array_joins.is_empty() {
+            return Vec::new();
+        }
+        let mut combos: Vec<Vec<(String, String)>> =
+            vec![Vec::with_capacity(self.const_array_joins.len())];
+        for (alias, vals) in &self.const_array_joins {
+            let mut next = Vec::with_capacity(combos.len().saturating_mul(vals.len()));
+            for combo in &combos {
+                for val in vals {
+                    let mut cloned = combo.clone();
+                    cloned.push((alias.clone(), val.clone()));
+                    next.push(cloned);
+                }
+            }
+            combos = next;
+        }
+        combos
+    }
+
+    pub fn with_owner_role(mut self, owner_role: Option<String>) -> Self {
+        self.owner_role = owner_role.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_tenant_scope(mut self, tenant_scope: Option<String>) -> Self {
+        self.tenant_scope = tenant_scope.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_rls_filters(mut self, rls_filters: Vec<(String, String)>) -> Self {
+        self.rls_filters = rls_filters;
+        self
+    }
+
+    /// Enforce multi-tenant owner/admin access check (P0 #6).
+    pub fn check_owner_access(
+        &self,
+        caller_role: Option<&str>,
+        is_admin: bool,
+        caller_tenant: Option<&str>,
+    ) -> Result<()> {
+        check_owner_access(
+            self.owner_role.as_deref(),
+            self.tenant_scope.as_deref(),
+            caller_role,
+            is_admin,
+            caller_tenant,
+        )
+    }
+
+    /// Enforce MV `tenant_scope` and `rls_filters` on an incoming [`Span`] before live
+    /// incremental capture (prevents real-time cross-tenant MV exfiltration, P0-1).
+    pub fn span_matches_live_scope(&self, span: &Span) -> bool {
+        if self.tenant_scope.is_none() && self.rls_filters.is_empty() {
+            return true;
+        }
+        if let Some(ref expected_tenant) = self.tenant_scope {
+            let matched_tenant = span_attr_ci_matches_any(
+                span,
+                &[
+                    "project_id",
+                    "project.id",
+                    "fi.project_id",
+                    "tenant_id",
+                    "tenant.id",
+                    "org_id",
+                    "org.id",
+                    "workspace_id",
+                    "workspace.id",
+                ],
+                expected_tenant,
+            );
+            if !matched_tenant {
+                return false;
+            }
+        }
+        for (col, expected) in &self.rls_filters {
+            if !span_matches_rls_predicate(span, col, expected) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Enforce MV `tenant_scope` and `rls_filters` on an incoming [`EvalScore`] before live
+    /// incremental capture (P0-1).
+    pub fn score_matches_live_scope(&self, score: &EvalScore) -> bool {
+        if self.tenant_scope.is_none() && self.rls_filters.is_empty() {
+            return true;
+        }
+        let meta = score.parse_rationale_metadata();
+        if let Some(ref expected_tenant) = self.tenant_scope {
+            let matched_tenant = meta.as_ref().is_some_and(|m| {
+                json_map_ci_matches_any(
+                    m,
+                    &[
+                        "project_id",
+                        "project.id",
+                        "fi.project_id",
+                        "tenant_id",
+                        "tenant.id",
+                        "org_id",
+                        "org.id",
+                        "workspace_id",
+                        "workspace.id",
+                    ],
+                    expected_tenant,
+                )
+            });
+            if !matched_tenant {
+                return false;
+            }
+        }
+        for (col, expected) in &self.rls_filters {
+            if !score_matches_rls_predicate(score, meta.as_ref(), col, expected) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Enforce MV `tenant_scope` and `rls_filters` on an incoming [`CustomRow`] before live
+    /// incremental capture (P0-1).
+    pub fn custom_row_matches_live_scope(&self, row: &CustomRow) -> bool {
+        if self.tenant_scope.is_none() && self.rls_filters.is_empty() {
+            return true;
+        }
+        const TENANT_COLS: &[&str] = &[
+            "project_id",
+            "project.id",
+            "fi.project_id",
+            "tenant_id",
+            "tenant.id",
+            "org_id",
+            "org.id",
+            "workspace_id",
+            "workspace.id",
+        ];
+        if let Some(ref expected_tenant) = self.tenant_scope {
+            let has_tenant_col = row
+                .keys()
+                .any(|k| TENANT_COLS.iter().any(|tc| k.eq_ignore_ascii_case(tc)));
+            if has_tenant_col || self.rls_filters.is_empty() {
+                let matched_tenant = json_map_ci_matches_any(row, TENANT_COLS, expected_tenant);
+                if !matched_tenant {
+                    return false;
+                }
+            }
+        }
+        for (col, expected) in &self.rls_filters {
+            if !json_map_ci_matches_any(row, &[col.trim()], expected) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// FutureAGI `008_per_session_rollup.sql` preset (`spans_per_session_mv` -> `spans_per_session`).
+    pub fn futureagi_per_session_rollup() -> Self {
+        Self::new(
+            "spans_per_session_mv",
+            MvSourceTable::Spans,
+            Some("spans_per_session".into()),
+            vec![
+                MvGroupKey::Column("project_id".into()),
+                MvGroupKey::Column("trace_session_id".into()),
+                MvGroupKey::TimeBucket {
+                    column: "start_time".into(),
+                    granularity: TimeBucketGranularity::Hour,
+                    alias: "hour_first_seen".into(),
+                },
+            ],
+            Some(MvFilter::IsNotEmpty("trace_session_id".into())),
+            vec![
+                MvAggregateSpec::new("span_count", MvAggregateFunc::Count, ""),
+                MvAggregateSpec::new(
+                    "total_tokens_sum",
+                    MvAggregateFunc::Sum,
+                    "toInt64(total_tokens)",
+                ),
+                MvAggregateSpec::new(
+                    "prompt_tokens_sum",
+                    MvAggregateFunc::Sum,
+                    "toInt64(prompt_tokens)",
+                ),
+                MvAggregateSpec::new(
+                    "completion_tokens_sum",
+                    MvAggregateFunc::Sum,
+                    "toInt64(completion_tokens)",
+                ),
+                MvAggregateSpec::new("cost_sum", MvAggregateFunc::Sum, "cost"),
+                MvAggregateSpec::new(
+                    "latency_q",
+                    MvAggregateFunc::Quantiles(vec![0.5, 0.95, 0.99]),
+                    "latency_ms",
+                ),
+                MvAggregateSpec::new("first_seen", MvAggregateFunc::Min, "start_time"),
+                MvAggregateSpec::new("last_seen", MvAggregateFunc::Max, "end_time"),
+                MvAggregateSpec::new("error_count", MvAggregateFunc::Count, "").with_condition(
+                    MvFilter::Equals {
+                        field: "status".into(),
+                        value: "ERROR".into(),
+                    },
+                ),
+            ],
+        )
+    }
+
+    /// FutureAGI `009_per_eval_rollup.sql` preset over native TrajectDB `scores`
+    /// (`eval_per_config_mv` -> `eval_per_config`).
+    pub fn futureagi_per_eval_rollup() -> Self {
+        Self::new(
+            "eval_per_config_mv",
+            MvSourceTable::Scores,
+            Some("eval_per_config".into()),
+            vec![
+                MvGroupKey::TimeBucket {
+                    column: "created_at".into(),
+                    granularity: TimeBucketGranularity::Hour,
+                    alias: "hour".into(),
+                },
+                MvGroupKey::Column("custom_eval_config_id".into()),
+            ],
+            Some(MvFilter::IsNotEmpty("custom_eval_config_id".into())),
+            vec![
+                MvAggregateSpec::new("n", MvAggregateFunc::Count, ""),
+                MvAggregateSpec::new("passes", MvAggregateFunc::Sum, "toUInt64(1)").with_condition(
+                    MvFilter::Equals {
+                        field: "output_bool".into(),
+                        value: "1".into(),
+                    },
+                ),
+                MvAggregateSpec::new("fails", MvAggregateFunc::Sum, "toUInt64(1)").with_condition(
+                    MvFilter::Equals {
+                        field: "output_bool".into(),
+                        value: "0".into(),
+                    },
+                ),
+                MvAggregateSpec::new("errors", MvAggregateFunc::Count, "").with_condition(
+                    MvFilter::Equals {
+                        field: "error".into(),
+                        value: "1".into(),
+                    },
+                ),
+                MvAggregateSpec::new(
+                    "score_q",
+                    MvAggregateFunc::Quantiles(vec![0.5, 0.95, 0.99]),
+                    "output_float",
+                ),
+            ],
+        )
+    }
+
+    /// FutureAGI `009_per_eval_rollup.sql` preset over the `tracer_eval_logger`
+    /// custom table (`eval_per_config_logger_mv` -> `eval_per_config_logger`).
+    pub fn futureagi_per_eval_logger_rollup() -> Self {
+        Self::new(
+            "eval_per_config_logger_mv",
+            MvSourceTable::Custom("tracer_eval_logger".into()),
+            Some("eval_per_config_logger".into()),
+            vec![
+                MvGroupKey::TimeBucket {
+                    column: "created_at".into(),
+                    granularity: TimeBucketGranularity::Hour,
+                    alias: "hour".into(),
+                },
+                MvGroupKey::Column("custom_eval_config_id".into()),
+            ],
+            Some(MvFilter::And(vec![
+                MvFilter::Equals {
+                    field: "is_deleted".into(),
+                    value: "0".into(),
+                },
+                MvFilter::IsNotEmpty("custom_eval_config_id".into()),
+            ])),
+            vec![
+                MvAggregateSpec::new("n", MvAggregateFunc::Count, ""),
+                MvAggregateSpec::new("passes", MvAggregateFunc::Sum, "toUInt64(1)").with_condition(
+                    MvFilter::Equals {
+                        field: "output_bool".into(),
+                        value: "1".into(),
+                    },
+                ),
+                MvAggregateSpec::new("fails", MvAggregateFunc::Sum, "toUInt64(1)").with_condition(
+                    MvFilter::Equals {
+                        field: "output_bool".into(),
+                        value: "0".into(),
+                    },
+                ),
+                MvAggregateSpec::new("errors", MvAggregateFunc::Count, "").with_condition(
+                    MvFilter::Equals {
+                        field: "error".into(),
+                        value: "1".into(),
+                    },
+                ),
+                MvAggregateSpec::new(
+                    "score_q",
+                    MvAggregateFunc::Quantiles(vec![0.5, 0.95, 0.99]),
+                    "output_float",
+                ),
+            ],
+        )
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("name".into(), JsonValue::String(self.name.clone()));
+        m.insert(
+            "source_table".into(),
+            JsonValue::String(self.source_table.as_str().to_string()),
+        );
+        if let Some(ref t) = self.target_table {
+            m.insert("target_table".into(), JsonValue::String(t.clone()));
+        }
+        m.insert(
+            "group_by_keys".into(),
+            JsonValue::Array(self.group_by_keys.iter().map(|k| k.to_json()).collect()),
+        );
+        if let Some(ref wf) = self.where_filter {
+            m.insert("where_filter".into(), wf.to_json());
+        }
+        m.insert(
+            "aggregates".into(),
+            JsonValue::Array(self.aggregates.iter().map(|a| a.to_json()).collect()),
+        );
+        m.insert("created_ns".into(), JsonValue::Int(self.created_ns as i64));
+        if let Some(ref owner) = self.owner_role {
+            m.insert("owner_role".into(), JsonValue::String(owner.clone()));
+        }
+        if let Some(ref tenant) = self.tenant_scope {
+            m.insert("tenant_scope".into(), JsonValue::String(tenant.clone()));
+        }
+        if !self.rls_filters.is_empty() {
+            m.insert(
+                "rls_filters".into(),
+                JsonValue::Array(
+                    self.rls_filters
+                        .iter()
+                        .map(|(col, val)| {
+                            JsonValue::Array(vec![
+                                JsonValue::String(col.clone()),
+                                JsonValue::String(val.clone()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        if !self.const_array_joins.is_empty() {
+            m.insert(
+                "const_array_joins".into(),
+                JsonValue::Array(
+                    self.const_array_joins
+                        .iter()
+                        .map(|(alias, vals)| {
+                            JsonValue::Array(vec![
+                                JsonValue::String(alias.clone()),
+                                JsonValue::Array(
+                                    vals.iter().cloned().map(JsonValue::String).collect(),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let name = v
+            .get("name")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::InvalidArgument("MV def missing name".into()))?
+            .to_string();
+        let source_table = MvSourceTable::parse(
+            v.get("source_table")
+                .and_then(|x| x.as_str())
+                .unwrap_or("spans"),
+        );
+        let target_table = v
+            .get("target_table")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let mut group_by_keys = Vec::new();
+        if let Some(arr) = v.get("group_by_keys").and_then(|x| x.as_array()) {
+            for item in arr {
+                group_by_keys.push(MvGroupKey::from_json(item)?);
+            }
+        }
+        let where_filter = match v.get("where_filter") {
+            Some(wf) if !matches!(wf, JsonValue::Null) => Some(MvFilter::from_json(wf)?),
+            _ => None,
+        };
+        let mut aggregates = Vec::new();
+        if let Some(arr) = v.get("aggregates").and_then(|x| x.as_array()) {
+            for item in arr {
+                aggregates.push(MvAggregateSpec::from_json(item)?);
+            }
+        }
+        let created_ns = v
+            .get("created_ns")
+            .and_then(|x| x.as_u64())
+            .unwrap_or_else(now_unix_nanos);
+        let owner_role = v
+            .get("owner_role")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let tenant_scope = v
+            .get("tenant_scope")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let mut rls_filters = Vec::new();
+        if let Some(arr) = v.get("rls_filters").and_then(|x| x.as_array()) {
+            for pair in arr {
+                if let Some(items) = pair.as_array()
+                    && items.len() == 2
+                    && let (Some(c), Some(val)) = (items[0].as_str(), items[1].as_str())
+                {
+                    rls_filters.push((c.to_string(), val.to_string()));
+                }
+            }
+        }
+        let mut const_array_joins = Vec::new();
+        if let Some(arr) = v.get("const_array_joins").and_then(|x| x.as_array()) {
+            for pair in arr {
+                if let Some(items) = pair.as_array()
+                    && items.len() == 2
+                    && let (Some(alias), Some(vals_arr)) = (items[0].as_str(), items[1].as_array())
+                {
+                    let vals: Vec<String> = vals_arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect();
+                    if !vals.is_empty() {
+                        const_array_joins.push((alias.to_string(), vals));
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            name,
+            source_table,
+            target_table,
+            group_by_keys,
+            where_filter,
+            aggregates,
+            created_ns,
+            owner_role,
+            tenant_scope,
+            rls_filters,
+            const_array_joins,
+        })
+    }
+}
+
+/// Ordered scalar used by `MinState`, `MaxState`, `ArgMaxState`, and `ArgMinState`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AggregateScalar {
+    Int(i64),
+    Float(f64),
+    String(String),
+}
+
+impl AggregateScalar {
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        match v {
+            JsonValue::Null => None,
+            JsonValue::Int(i) => Some(AggregateScalar::Int(*i)),
+            JsonValue::Float(f) if f.is_finite() => Some(AggregateScalar::Float(*f)),
+            JsonValue::Bool(b) => Some(AggregateScalar::Int(if *b { 1 } else { 0 })),
+            JsonValue::String(s) => Some(AggregateScalar::String(s.clone())),
+            other => Some(AggregateScalar::String(other.to_canonical_string())),
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        match self {
+            AggregateScalar::Int(i) => JsonValue::Int(*i),
+            AggregateScalar::Float(f) => JsonValue::Float(*f),
+            AggregateScalar::String(s) => JsonValue::String(s.clone()),
+        }
+    }
+
+    fn to_tagged_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        match self {
+            AggregateScalar::Int(i) => {
+                m.insert("t".into(), JsonValue::String("i".into()));
+                m.insert("v".into(), JsonValue::Int(*i));
+            }
+            AggregateScalar::Float(f) => {
+                m.insert("t".into(), JsonValue::String("f".into()));
+                m.insert("v".into(), JsonValue::Float(*f));
+            }
+            AggregateScalar::String(s) => {
+                m.insert("t".into(), JsonValue::String("s".into()));
+                m.insert("v".into(), JsonValue::String(s.clone()));
+            }
+        }
+        JsonValue::Object(m)
+    }
+
+    fn from_tagged_json(v: &JsonValue) -> Option<Self> {
+        let t = v.get("t")?.as_str()?;
+        let val = v.get("v")?;
+        match t {
+            "i" => val.as_i64().map(AggregateScalar::Int),
+            "f" => val
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .map(AggregateScalar::Float),
+            "s" => val.as_str().map(|s| AggregateScalar::String(s.to_string())),
+            _ => None,
+        }
+    }
+
+    pub fn cmp_scalar(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (AggregateScalar::Int(a), AggregateScalar::Int(b)) => a.cmp(b),
+            (AggregateScalar::Float(a), AggregateScalar::Float(b)) => {
+                a.partial_cmp(b).unwrap_or(Ordering::Equal)
+            }
+            (AggregateScalar::Int(a), AggregateScalar::Float(b)) => {
+                (*a as f64).partial_cmp(b).unwrap_or(Ordering::Equal)
+            }
+            (AggregateScalar::Float(a), AggregateScalar::Int(b)) => {
+                a.partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal)
+            }
+            (AggregateScalar::String(a), AggregateScalar::String(b)) => a.cmp(b),
+            (a, b) => a
+                .to_json()
+                .to_canonical_string()
+                .cmp(&b.to_json().to_canonical_string()),
+        }
+    }
+}
+
+/// `countState` -> `countMerge`
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CountState {
+    pub count: u64,
+}
+
+impl CountState {
+    pub fn add(&mut self, n: u64) {
+        self.count = self.count.saturating_add(n);
+    }
+
+    pub fn sub(&mut self, n: u64) {
+        self.count = self.count.saturating_sub(n);
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.count = self.count.saturating_add(other.count);
+    }
+
+    pub fn finalize(&self) -> u64 {
+        self.count
+    }
+}
+
+/// `sumState` -> `sumMerge`
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SumState {
+    pub sum: f64,
+    pub count: u64,
+}
+
+impl SumState {
+    pub fn add(&mut self, value: f64) {
+        if value.is_finite() {
+            self.sum += value;
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    pub fn retract(&mut self, value: f64) {
+        if value.is_finite() && self.count > 0 {
+            self.sum -= value;
+            self.count = self.count.saturating_sub(1);
+            if self.count == 0 {
+                self.sum = 0.0;
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.sum += other.sum;
+        self.count = self.count.saturating_add(other.count);
+    }
+
+    pub fn finalize(&self) -> f64 {
+        self.sum
+    }
+}
+
+/// `avgState` -> `avgMerge`
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AvgState {
+    pub sum: f64,
+    pub count: u64,
+}
+
+impl AvgState {
+    pub fn add(&mut self, value: f64) {
+        if value.is_finite() {
+            self.sum += value;
+            self.count = self.count.saturating_add(1);
+        }
+    }
+
+    pub fn retract(&mut self, value: f64) {
+        if value.is_finite() && self.count > 0 {
+            self.sum -= value;
+            self.count = self.count.saturating_sub(1);
+            if self.count == 0 {
+                self.sum = 0.0;
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.sum += other.sum;
+        self.count = self.count.saturating_add(other.count);
+    }
+
+    pub fn finalize(&self) -> Option<f64> {
+        if self.count == 0 {
+            None
+        } else {
+            Some(self.sum / self.count as f64)
+        }
+    }
+}
+
+/// `minState` -> `minMerge`
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MinState {
+    pub min: Option<AggregateScalar>,
+}
+
+impl MinState {
+    pub fn add(&mut self, val: AggregateScalar) {
+        match &self.min {
+            None => self.min = Some(val),
+            Some(cur) if val.cmp_scalar(cur) == Ordering::Less => self.min = Some(val),
+            Some(_) => {}
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        if let Some(ref v) = other.min {
+            self.add(v.clone());
+        }
+    }
+
+    pub fn finalize(&self) -> Option<&AggregateScalar> {
+        self.min.as_ref()
+    }
+}
+
+/// `maxState` -> `maxMerge`
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MaxState {
+    pub max: Option<AggregateScalar>,
+}
+
+impl MaxState {
+    pub fn add(&mut self, val: AggregateScalar) {
+        match &self.max {
+            None => self.max = Some(val),
+            Some(cur) if val.cmp_scalar(cur) == Ordering::Greater => self.max = Some(val),
+            Some(_) => {}
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        if let Some(ref v) = other.max {
+            self.add(v.clone());
+        }
+    }
+
+    pub fn finalize(&self) -> Option<&AggregateScalar> {
+        self.max.as_ref()
+    }
+}
+
+/// `uniqState` / `uniqExactState` -> `uniqMerge`:
+/// Exact `BTreeSet<String>` up to `exact_cap` (default 4096), seamlessly spilling
+/// over into a 1024-register HyperLogLog++ sketch for strictly bounded memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniqState {
+    exact_cap: usize,
+    mode: UniqMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UniqMode {
+    Exact(BTreeSet<String>),
+    Hll(Vec<u8>), // length = HLL_M (1024)
+}
+
+impl Default for UniqState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UniqState {
+    pub fn new() -> Self {
+        Self::with_exact_cap(UNIQ_EXACT_CAP)
+    }
+
+    pub fn with_exact_cap(exact_cap: usize) -> Self {
+        Self {
+            exact_cap: exact_cap.max(1),
+            mode: UniqMode::Exact(BTreeSet::new()),
+        }
+    }
+
+    pub fn is_hll(&self) -> bool {
+        matches!(self.mode, UniqMode::Hll(_))
+    }
+
+    pub fn add(&mut self, item: &str) {
+        match &mut self.mode {
+            UniqMode::Exact(set) => {
+                if set.contains(item) {
+                    return;
+                }
+                if set.len() < self.exact_cap {
+                    set.insert(item.to_string());
+                } else {
+                    let mut regs = vec![0u8; HLL_M];
+                    for existing in set.iter() {
+                        hll_insert(&mut regs, existing);
+                    }
+                    hll_insert(&mut regs, item);
+                    self.mode = UniqMode::Hll(regs);
+                }
+            }
+            UniqMode::Hll(regs) => {
+                hll_insert(regs, item);
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        let cap = self.exact_cap.min(other.exact_cap);
+        self.exact_cap = cap;
+        match (&mut self.mode, &other.mode) {
+            (UniqMode::Exact(a), UniqMode::Exact(b)) => {
+                for item in b {
+                    a.insert(item.clone());
+                }
+                if a.len() > cap {
+                    let mut regs = vec![0u8; HLL_M];
+                    for item in a.iter() {
+                        hll_insert(&mut regs, item);
+                    }
+                    self.mode = UniqMode::Hll(regs);
+                }
+            }
+            (UniqMode::Hll(a), UniqMode::Hll(b)) => {
+                for (ra, rb) in a.iter_mut().zip(b.iter()) {
+                    if *rb > *ra {
+                        *ra = *rb;
+                    }
+                }
+            }
+            (UniqMode::Hll(a), UniqMode::Exact(b)) => {
+                for item in b {
+                    hll_insert(a, item);
+                }
+            }
+            (UniqMode::Exact(a), UniqMode::Hll(b)) => {
+                let mut regs = b.clone();
+                for item in a.iter() {
+                    hll_insert(&mut regs, item);
+                }
+                self.mode = UniqMode::Hll(regs);
+            }
+        }
+    }
+
+    pub fn finalize(&self) -> u64 {
+        match &self.mode {
+            UniqMode::Exact(set) => set.len() as u64,
+            UniqMode::Hll(regs) => hll_estimate(regs),
+        }
+    }
+}
+
+fn hll_insert(regs: &mut [u8], item: &str) {
+    let digest = blake3::hash(item.as_bytes());
+    let h = u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    let idx = (h >> (64 - HLL_P)) as usize;
+    let remaining = (h << HLL_P) | (1u64 << (HLL_P - 1));
+    let rho = (remaining.leading_zeros() as u8).saturating_add(1);
+    if rho > regs[idx] {
+        regs[idx] = rho;
+    }
+}
+
+fn hll_estimate(regs: &[u8]) -> u64 {
+    let m = HLL_M as f64;
+    let alpha = 0.7213 / (1.0 + 1.079 / m);
+    let mut inv_sum = 0.0f64;
+    let mut zeros = 0usize;
+    for &r in regs {
+        if r == 0 {
+            zeros += 1;
+        }
+        inv_sum += 2.0f64.powi(-(r as i32));
+    }
+    let raw = alpha * m * m / inv_sum;
+    let est = if raw <= 2.5 * m && zeros > 0 {
+        m * (m / zeros as f64).ln()
+    } else {
+        raw
+    };
+    est.round().max(0.0) as u64
+}
+
+/// `quantileState(p)` / `quantilesTDigestState(...)` -> `quantileMerge` / `quantilesTDigestMerge`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuantileState {
+    pub quantiles: Vec<f64>,
+    pub centroids: Vec<(f64, u64)>,
+    pub total_count: u64,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub max_centroids: usize,
+}
+
+impl QuantileState {
+    pub fn new(quantiles: Vec<f64>) -> Self {
+        Self::with_capacity(quantiles, DEFAULT_QUANTILE_MAX_CENTROIDS)
+    }
+
+    pub fn with_capacity(quantiles: Vec<f64>, max_centroids: usize) -> Self {
+        Self {
+            quantiles,
+            centroids: Vec::new(),
+            total_count: 0,
+            min: None,
+            max: None,
+            max_centroids: max_centroids.max(16),
+        }
+    }
+
+    pub fn add(&mut self, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        self.min = Some(match self.min {
+            Some(m) => m.min(value),
+            None => value,
+        });
+        self.max = Some(match self.max {
+            Some(m) => m.max(value),
+            None => value,
+        });
+        self.total_count = self.total_count.saturating_add(1);
+        self.centroids.push((value, 1));
+        if self.centroids.len() > self.max_centroids * 2 {
+            self.compress();
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        if other.total_count == 0 {
+            return;
+        }
+        if let Some(om) = other.min {
+            self.min = Some(match self.min {
+                Some(m) => m.min(om),
+                None => om,
+            });
+        }
+        if let Some(om) = other.max {
+            self.max = Some(match self.max {
+                Some(m) => m.max(om),
+                None => om,
+            });
+        }
+        self.total_count = self.total_count.saturating_add(other.total_count);
+        self.centroids.extend_from_slice(&other.centroids);
+        if self.centroids.len() > self.max_centroids {
+            self.compress();
+        }
+    }
+
+    pub fn compress(&mut self) {
+        if self.centroids.len() <= self.max_centroids {
+            self.centroids
+                .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+            return;
+        }
+        self.centroids
+            .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        let total = self.total_count as f64;
+        let compression = self.max_centroids as f64;
+        let mut compressed: Vec<(f64, u64)> = Vec::with_capacity(self.max_centroids);
+        let mut weight_so_far = 0.0f64;
+
+        for &(mean, weight) in &self.centroids {
+            let cur_len = compressed.len();
+            if let Some(last) = compressed.last_mut() {
+                let q = (weight_so_far + (last.1 as f64) * 0.5) / total;
+                let limit = (4.0 * total * q * (1.0 - q) / compression).max(1.0);
+                if (last.1 + weight) as f64 <= limit && cur_len < self.max_centroids {
+                    let new_w = last.1 + weight;
+                    last.0 = (last.0 * last.1 as f64 + mean * weight as f64) / new_w as f64;
+                    last.1 = new_w;
+                    weight_so_far += weight as f64;
+                    continue;
+                }
+            }
+            compressed.push((mean, weight));
+            weight_so_far += weight as f64;
+        }
+
+        while compressed.len() > self.max_centroids {
+            let mut next = Vec::with_capacity(compressed.len().div_ceil(2));
+            let mut i = 0;
+            while i < compressed.len() {
+                if i + 1 < compressed.len() && i > 0 && i + 2 < compressed.len() {
+                    let (m1, w1) = compressed[i];
+                    let (m2, w2) = compressed[i + 1];
+                    let w = w1 + w2;
+                    next.push(((m1 * w1 as f64 + m2 * w2 as f64) / w as f64, w));
+                    i += 2;
+                } else {
+                    next.push(compressed[i]);
+                    i += 1;
+                }
+            }
+            if next.len() == compressed.len() {
+                break;
+            }
+            compressed = next;
+        }
+        self.centroids = compressed;
+    }
+
+    pub fn quantile(&self, q: f64) -> Option<f64> {
+        if self.total_count == 0 || self.centroids.is_empty() {
+            return None;
+        }
+        let q = q.clamp(0.0, 1.0);
+        let mut sorted = self.centroids.clone();
+        sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+
+        if sorted.len() == 1 {
+            return Some(sorted[0].0);
+        }
+        if q == 0.0 {
+            return self.min.or(Some(sorted[0].0));
+        }
+        if q == 1.0 {
+            return self.max.or_else(|| sorted.last().map(|c| c.0));
+        }
+
+        if sorted.len() as u64 == self.total_count {
+            let pos = q * (sorted.len() - 1) as f64;
+            let lo = pos.floor() as usize;
+            let hi = pos.ceil() as usize;
+            let frac = pos - lo as f64;
+            return Some(sorted[lo].0 * (1.0 - frac) + sorted[hi].0 * frac);
+        }
+
+        let target = q * self.total_count as f64;
+        let mut cum = 0.0f64;
+        let mut prev_mean = self.min.unwrap_or(sorted[0].0);
+        let mut prev_mid = 0.0f64;
+
+        for (mean, weight) in &sorted {
+            let w = *weight as f64;
+            let mid = cum + w * 0.5;
+            if target <= mid {
+                if (mid - prev_mid).abs() <= f64::EPSILON {
+                    return Some(*mean);
+                }
+                let t = ((target - prev_mid) / (mid - prev_mid)).clamp(0.0, 1.0);
+                return Some(prev_mean + t * (*mean - prev_mean));
+            }
+            prev_mean = *mean;
+            prev_mid = mid;
+            cum += w;
+        }
+        self.max.or_else(|| sorted.last().map(|c| c.0))
+    }
+
+    pub fn finalize_json(&self) -> JsonValue {
+        if self.quantiles.len() == 1 {
+            match self.quantile(self.quantiles[0]) {
+                Some(v) => JsonValue::Float(v),
+                None => JsonValue::Null,
+            }
+        } else {
+            JsonValue::Array(
+                self.quantiles
+                    .iter()
+                    .map(|&p| match self.quantile(p) {
+                        Some(v) => JsonValue::Float(v),
+                        None => JsonValue::Null,
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// `argMaxState(val, arg)` -> `argMaxMerge`
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArgMaxState {
+    pub best_val: Option<AggregateScalar>,
+    pub best_arg: Option<AggregateScalar>,
+}
+
+impl ArgMaxState {
+    pub fn add(&mut self, val: AggregateScalar, arg: AggregateScalar) {
+        let replace = match &self.best_arg {
+            None => true,
+            Some(cur) => arg.cmp_scalar(cur) == Ordering::Greater,
+        };
+        if replace {
+            self.best_val = Some(val);
+            self.best_arg = Some(arg);
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        if let (Some(v), Some(a)) = (&other.best_val, &other.best_arg) {
+            self.add(v.clone(), a.clone());
+        }
+    }
+
+    pub fn finalize(&self) -> Option<&AggregateScalar> {
+        self.best_val.as_ref()
+    }
+}
+
+/// `argMinState(val, arg)` -> `argMinMerge`
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArgMinState {
+    pub best_val: Option<AggregateScalar>,
+    pub best_arg: Option<AggregateScalar>,
+}
+
+impl ArgMinState {
+    pub fn add(&mut self, val: AggregateScalar, arg: AggregateScalar) {
+        let replace = match &self.best_arg {
+            None => true,
+            Some(cur) => arg.cmp_scalar(cur) == Ordering::Less,
+        };
+        if replace {
+            self.best_val = Some(val);
+            self.best_arg = Some(arg);
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        if let (Some(v), Some(a)) = (&other.best_val, &other.best_arg) {
+            self.add(v.clone(), a.clone());
+        }
+    }
+
+    pub fn finalize(&self) -> Option<&AggregateScalar> {
+        self.best_val.as_ref()
+    }
+}
+
+/// Unified mergeable aggregate state stored per `(mv, group_key, aggregate_alias)`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AggregateState {
+    Count(CountState),
+    Sum(SumState),
+    Avg(AvgState),
+    Min(MinState),
+    Max(MaxState),
+    Uniq(UniqState),
+    Quantile(QuantileState),
+    ArgMax(ArgMaxState),
+    ArgMin(ArgMinState),
+}
+
+impl AggregateState {
+    /// Merge another compatible partial state into `self`.
+    pub fn merge(&mut self, other: &AggregateState) -> Result<()> {
+        match (self, other) {
+            (AggregateState::Count(a), AggregateState::Count(b)) => a.merge(b),
+            (AggregateState::Sum(a), AggregateState::Sum(b)) => a.merge(b),
+            (AggregateState::Avg(a), AggregateState::Avg(b)) => a.merge(b),
+            (AggregateState::Min(a), AggregateState::Min(b)) => a.merge(b),
+            (AggregateState::Max(a), AggregateState::Max(b)) => a.merge(b),
+            (AggregateState::Uniq(a), AggregateState::Uniq(b)) => a.merge(b),
+            (AggregateState::Quantile(a), AggregateState::Quantile(b)) => a.merge(b),
+            (AggregateState::ArgMax(a), AggregateState::ArgMax(b)) => a.merge(b),
+            (AggregateState::ArgMin(a), AggregateState::ArgMin(b)) => a.merge(b),
+            (a, b) => {
+                return Err(DbError::InvalidArgument(format!(
+                    "cannot merge incompatible aggregate states: {} vs {}",
+                    a.kind_name(),
+                    b.kind_name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Finalize this aggregate state into its `*Merge` output value.
+    pub fn finalize(&self) -> JsonValue {
+        match self {
+            AggregateState::Count(s) => JsonValue::Int(s.finalize() as i64),
+            AggregateState::Sum(s) => JsonValue::Float(s.finalize()),
+            AggregateState::Avg(s) => match s.finalize() {
+                Some(v) => JsonValue::Float(v),
+                None => JsonValue::Null,
+            },
+            AggregateState::Min(s) => match s.finalize() {
+                Some(v) => v.to_json(),
+                None => JsonValue::Null,
+            },
+            AggregateState::Max(s) => match s.finalize() {
+                Some(v) => v.to_json(),
+                None => JsonValue::Null,
+            },
+            AggregateState::Uniq(s) => JsonValue::Int(s.finalize() as i64),
+            AggregateState::Quantile(s) => s.finalize_json(),
+            AggregateState::ArgMax(s) => match s.finalize() {
+                Some(v) => v.to_json(),
+                None => JsonValue::Null,
+            },
+            AggregateState::ArgMin(s) => match s.finalize() {
+                Some(v) => v.to_json(),
+                None => JsonValue::Null,
+            },
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            AggregateState::Count(_) => "count",
+            AggregateState::Sum(_) => "sum",
+            AggregateState::Avg(_) => "avg",
+            AggregateState::Min(_) => "min",
+            AggregateState::Max(_) => "max",
+            AggregateState::Uniq(_) => "uniq",
+            AggregateState::Quantile(_) => "quantile",
+            AggregateState::ArgMax(_) => "arg_max",
+            AggregateState::ArgMin(_) => "arg_min",
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("k".into(), JsonValue::String(self.kind_name().to_string()));
+        match self {
+            AggregateState::Count(s) => {
+                m.insert("count".into(), JsonValue::Int(s.count as i64));
+            }
+            AggregateState::Sum(s) => {
+                m.insert("sum".into(), JsonValue::Float(s.sum));
+                m.insert("count".into(), JsonValue::Int(s.count as i64));
+            }
+            AggregateState::Avg(s) => {
+                m.insert("sum".into(), JsonValue::Float(s.sum));
+                m.insert("count".into(), JsonValue::Int(s.count as i64));
+            }
+            AggregateState::Min(s) => {
+                if let Some(ref v) = s.min {
+                    m.insert("min".into(), v.to_tagged_json());
+                }
+            }
+            AggregateState::Max(s) => {
+                if let Some(ref v) = s.max {
+                    m.insert("max".into(), v.to_tagged_json());
+                }
+            }
+            AggregateState::Uniq(s) => {
+                m.insert("cap".into(), JsonValue::Int(s.exact_cap as i64));
+                match &s.mode {
+                    UniqMode::Exact(set) => {
+                        m.insert("mode".into(), JsonValue::String("exact".into()));
+                        m.insert(
+                            "items".into(),
+                            JsonValue::Array(
+                                set.iter().map(|i| JsonValue::String(i.clone())).collect(),
+                            ),
+                        );
+                    }
+                    UniqMode::Hll(regs) => {
+                        m.insert("mode".into(), JsonValue::String("hll".into()));
+                        m.insert(
+                            "regs".into(),
+                            JsonValue::Array(
+                                regs.iter().map(|&r| JsonValue::Int(r as i64)).collect(),
+                            ),
+                        );
+                    }
+                }
+            }
+            AggregateState::Quantile(s) => {
+                m.insert(
+                    "quantiles".into(),
+                    JsonValue::Array(s.quantiles.iter().map(|&p| JsonValue::Float(p)).collect()),
+                );
+                m.insert("total_count".into(), JsonValue::Int(s.total_count as i64));
+                m.insert(
+                    "max_centroids".into(),
+                    JsonValue::Int(s.max_centroids as i64),
+                );
+                if let Some(min) = s.min {
+                    m.insert("min".into(), JsonValue::Float(min));
+                }
+                if let Some(max) = s.max {
+                    m.insert("max".into(), JsonValue::Float(max));
+                }
+                m.insert(
+                    "centroids".into(),
+                    JsonValue::Array(
+                        s.centroids
+                            .iter()
+                            .map(|&(mean, w)| {
+                                JsonValue::Array(vec![
+                                    JsonValue::Float(mean),
+                                    JsonValue::Int(w as i64),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                );
+            }
+            AggregateState::ArgMax(s) => {
+                if let Some(ref v) = s.best_val {
+                    m.insert("val".into(), v.to_tagged_json());
+                }
+                if let Some(ref a) = s.best_arg {
+                    m.insert("arg".into(), a.to_tagged_json());
+                }
+            }
+            AggregateState::ArgMin(s) => {
+                if let Some(ref v) = s.best_val {
+                    m.insert("val".into(), v.to_tagged_json());
+                }
+                if let Some(ref a) = s.best_arg {
+                    m.insert("arg".into(), a.to_tagged_json());
+                }
+            }
+        }
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let kind = v
+            .get("k")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::Corruption("aggregate state missing kind".into()))?;
+        match kind {
+            "count" => Ok(AggregateState::Count(CountState {
+                count: v.get("count").and_then(|x| x.as_u64()).unwrap_or(0),
+            })),
+            "sum" => Ok(AggregateState::Sum(SumState {
+                sum: v.get("sum").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                count: v.get("count").and_then(|x| x.as_u64()).unwrap_or(0),
+            })),
+            "avg" => Ok(AggregateState::Avg(AvgState {
+                sum: v.get("sum").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                count: v.get("count").and_then(|x| x.as_u64()).unwrap_or(0),
+            })),
+            "min" => Ok(AggregateState::Min(MinState {
+                min: v.get("min").and_then(AggregateScalar::from_tagged_json),
+            })),
+            "max" => Ok(AggregateState::Max(MaxState {
+                max: v.get("max").and_then(AggregateScalar::from_tagged_json),
+            })),
+            "uniq" => {
+                let cap = v
+                    .get("cap")
+                    .and_then(|x| x.as_u64())
+                    .map(|c| c as usize)
+                    .unwrap_or(UNIQ_EXACT_CAP)
+                    .max(1);
+                let mode_str = v.get("mode").and_then(|x| x.as_str()).unwrap_or("exact");
+                let mode = match mode_str {
+                    "hll" => {
+                        let mut regs = vec![0u8; HLL_M];
+                        if let Some(arr) = v.get("regs").and_then(|x| x.as_array()) {
+                            for (i, item) in arr.iter().take(HLL_M).enumerate() {
+                                regs[i] = item.as_u64().unwrap_or(0).min(255) as u8;
+                            }
+                        }
+                        UniqMode::Hll(regs)
+                    }
+                    _ => {
+                        let mut set = BTreeSet::new();
+                        if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    set.insert(s.to_string());
+                                }
+                            }
+                        }
+                        UniqMode::Exact(set)
+                    }
+                };
+                Ok(AggregateState::Uniq(UniqState {
+                    exact_cap: cap,
+                    mode,
+                }))
+            }
+            "quantile" => {
+                let quantiles = v
+                    .get("quantiles")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| arr.iter().filter_map(|p| p.as_f64()).collect())
+                    .unwrap_or_else(|| vec![0.5]);
+                let total_count = v.get("total_count").and_then(|x| x.as_u64()).unwrap_or(0);
+                let max_centroids = v
+                    .get("max_centroids")
+                    .and_then(|x| x.as_u64())
+                    .map(|c| c as usize)
+                    .unwrap_or(DEFAULT_QUANTILE_MAX_CENTROIDS)
+                    .max(16);
+                let min = v.get("min").and_then(|x| x.as_f64());
+                let max = v.get("max").and_then(|x| x.as_f64());
+                let mut centroids = Vec::new();
+                if let Some(arr) = v.get("centroids").and_then(|x| x.as_array()) {
+                    for pair in arr {
+                        if let Some(p) = pair.as_array()
+                            && p.len() == 2
+                            && let (Some(mean), Some(w)) = (p[0].as_f64(), p[1].as_u64())
+                        {
+                            centroids.push((mean, w));
+                        }
+                    }
+                }
+                Ok(AggregateState::Quantile(QuantileState {
+                    quantiles,
+                    centroids,
+                    total_count,
+                    min,
+                    max,
+                    max_centroids,
+                }))
+            }
+            "arg_max" => Ok(AggregateState::ArgMax(ArgMaxState {
+                best_val: v.get("val").and_then(AggregateScalar::from_tagged_json),
+                best_arg: v.get("arg").and_then(AggregateScalar::from_tagged_json),
+            })),
+            "arg_min" => Ok(AggregateState::ArgMin(ArgMinState {
+                best_val: v.get("val").and_then(AggregateScalar::from_tagged_json),
+                best_arg: v.get("arg").and_then(AggregateScalar::from_tagged_json),
+            })),
+            other => Err(DbError::Corruption(format!(
+                "unknown aggregate state kind '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Merge a non-empty slice of compatible partial [`AggregateState`] values into one combined state.
+pub fn merge_states(states: &[AggregateState]) -> Result<AggregateState> {
+    let first = states
+        .first()
+        .ok_or_else(|| DbError::InvalidArgument("merge_states requires at least one state".into()))?;
+    let mut acc = first.clone();
+    for st in &states[1..] {
+        acc.merge(st)?;
+    }
+    Ok(acc)
+}
+
+/// One pre-aggregated row returned by [`MaterializedViewCatalog::query_mv_rows`].
+#[derive(Debug, Clone)]
+pub struct MvRow {
+    pub group_keys: BTreeMap<String, JsonValue>,
+    /// Finalized `*Merge` values keyed by aggregate alias.
+    pub values: BTreeMap<String, JsonValue>,
+    /// Underlying mergeable partial states (for secondary re-aggregation / `merge_states`).
+    pub states: BTreeMap<String, AggregateState>,
+}
+
+impl MvRow {
+    /// Flatten group keys and merged values into a single row map (ClickHouse `SELECT *` view).
+    pub fn to_flat_row(&self) -> BTreeMap<String, JsonValue> {
+        let mut out = self.group_keys.clone();
+        for (k, v) in &self.values {
+            out.insert(k.clone(), v.clone());
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MvGroupEntry {
+    group_keys: BTreeMap<String, JsonValue>,
+    states: Vec<AggregateState>,
+}
+
+impl MvGroupEntry {
+    fn to_json(&self, canon_key: &str) -> JsonValue {
+        let mut g = BTreeMap::new();
+        g.insert("key".into(), JsonValue::String(canon_key.to_string()));
+        g.insert(
+            "group_keys".into(),
+            JsonValue::Object(self.group_keys.clone()),
+        );
+        g.insert(
+            "states".into(),
+            JsonValue::Array(self.states.iter().map(|s| s.to_json()).collect()),
+        );
+        JsonValue::Object(g)
+    }
+
+    fn from_json(v: &JsonValue, expected_aggs: usize) -> Result<(String, Self)> {
+        let key = v
+            .get("key")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::Corruption("MV state group missing key".into()))?
+            .to_string();
+        let group_keys = match v.get("group_keys") {
+            Some(JsonValue::Object(m)) => m.clone(),
+            _ => BTreeMap::new(),
+        };
+        let mut states = Vec::with_capacity(expected_aggs);
+        if let Some(sarr) = v.get("states").and_then(|x| x.as_array()) {
+            for s in sarr {
+                states.push(AggregateState::from_json(s)?);
+            }
+        }
+        Ok((key, Self { group_keys, states }))
+    }
+}
+
+/// Reversible contribution record stored per tracked span LWW key (P0 #13) so
+/// retries never double-count and higher-version LWW updates / tombstones
+/// cleanly retract prior Count/Sum/Avg contributions.
+#[derive(Debug, Clone)]
+struct SeenSpanRecord {
+    version: u64,
+    is_deleted: bool,
+    group_key: String,
+    /// Per-aggregate reversible contribution (`Some(val)` for Sum/Avg, `Some(1.0)` for Count).
+    contribs: Vec<Option<f64>>,
+}
+
+impl SeenSpanRecord {
+    fn from_json(v: &JsonValue) -> Option<Self> {
+        let version = v.get("ver").and_then(|x| x.as_u64()).unwrap_or(0);
+        let is_deleted = v.get("del").and_then(|x| x.as_bool()).unwrap_or(false);
+        let group_key = v
+            .get("gk")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let contribs = v
+            .get("c")
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().map(|x| x.as_f64()).collect())
+            .unwrap_or_default();
+        Some(Self {
+            version,
+            is_deleted,
+            group_key,
+            contribs,
+        })
+    }
+
+    fn encode_bin(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.push(u8::from(self.is_deleted));
+        let gk = self.group_key.as_bytes();
+        out.extend_from_slice(&(gk.len() as u32).to_le_bytes());
+        out.extend_from_slice(gk);
+        let clen = self.contribs.len().min(u16::MAX as usize) as u16;
+        out.extend_from_slice(&clen.to_le_bytes());
+        for c in self.contribs.iter().take(clen as usize) {
+            match c {
+                Some(v) => {
+                    out.push(1);
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                None => out.push(0),
+            }
+        }
+    }
+
+    fn decode_bin(buf: &[u8], pos: &mut usize) -> Result<Self> {
+        let take = |n: usize, pos: &mut usize| -> Result<&[u8]> {
+            let end = pos
+                .checked_add(n)
+                .ok_or_else(|| DbError::Corruption("seen record offset overflow".into()))?;
+            if end > buf.len() {
+                return Err(DbError::Corruption("truncated seen span record".into()));
+            }
+            let slice = &buf[*pos..end];
+            *pos = end;
+            Ok(slice)
+        };
+        let ver_b = take(8, pos)?;
+        let version = u64::from_le_bytes(ver_b.try_into().unwrap());
+        let flags = take(1, pos)?[0];
+        let is_deleted = (flags & 1) != 0;
+        let gk_len = u32::from_le_bytes(take(4, pos)?.try_into().unwrap()) as usize;
+        let gk_bytes = take(gk_len, pos)?;
+        let group_key = std::str::from_utf8(gk_bytes)
+            .map_err(|e| DbError::Corruption(format!("invalid UTF-8 in seen group_key: {e}")))?
+            .to_string();
+        let clen = u16::from_le_bytes(take(2, pos)?.try_into().unwrap()) as usize;
+        let mut contribs = Vec::with_capacity(clen);
+        for _ in 0..clen {
+            let tag = take(1, pos)?[0];
+            if tag == 0 {
+                contribs.push(None);
+            } else {
+                let v = f64::from_le_bytes(take(8, pos)?.try_into().unwrap());
+                contribs.push(Some(v));
+            }
+        }
+        Ok(Self {
+            version,
+            is_deleted,
+            group_key,
+            contribs,
+        })
+    }
+}
+
+fn encode_span_lww_key(span: &Span) -> Vec<u8> {
+    let lk = span.lww_key();
+    let t = lk.tenant_scope.as_bytes();
+    let r = lk.raw_span_id.as_deref().unwrap_or("").as_bytes();
+    let mut out = Vec::with_capacity(4 + t.len() + 16 + 8 + 4 + r.len());
+    out.extend_from_slice(&(t.len() as u32).to_le_bytes());
+    out.extend_from_slice(t);
+    out.extend_from_slice(&lk.trace_id.0);
+    out.extend_from_slice(&lk.span_id.0);
+    out.extend_from_slice(&(r.len() as u32).to_le_bytes());
+    out.extend_from_slice(r);
+    out
+}
+
+fn decode_legacy_seen_key_str(key_str: &str) -> Vec<u8> {
+    let mut parts = key_str.splitn(4, '\x1f');
+    if let (Some(t), Some(tid_hex), Some(sid_hex), Some(raw)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+        && let (Ok(tid), Ok(sid)) = (TraceId::from_hex(tid_hex), SpanId::from_hex(sid_hex))
+    {
+        let tb = t.as_bytes();
+        let rb = raw.as_bytes();
+        let mut out = Vec::with_capacity(4 + tb.len() + 16 + 8 + 4 + rb.len());
+        out.extend_from_slice(&(tb.len() as u32).to_le_bytes());
+        out.extend_from_slice(tb);
+        out.extend_from_slice(&tid.0);
+        out.extend_from_slice(&sid.0);
+        out.extend_from_slice(&(rb.len() as u32).to_le_bytes());
+        out.extend_from_slice(rb);
+        return out;
+    }
+    key_str.as_bytes().to_vec()
+}
+
+#[inline]
+fn seen_key_hash_pair(key: &[u8]) -> (u64, u64) {
+    #[inline]
+    fn mix64(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in key {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add((b as u64) + 1);
+    }
+    (mix64(h1), mix64(h2) | 1)
+}
+
+#[inline]
+fn seen_bloom_insert(bits: &mut [u8], num_bits: usize, key: &[u8]) {
+    if num_bits == 0 || bits.is_empty() {
+        return;
+    }
+    let (h1, h2) = seen_key_hash_pair(key);
+    let m = num_bits as u64;
+    for i in 0..7u64 {
+        let bit = (h1.wrapping_add(i.wrapping_mul(h2)) % m) as usize;
+        bits[bit >> 3] |= 1u8 << (bit & 7);
+    }
+}
+
+#[inline]
+fn seen_bloom_may_contain(bits: &[u8], num_bits: usize, key: &[u8]) -> bool {
+    if num_bits == 0 || bits.is_empty() {
+        return false;
+    }
+    let (h1, h2) = seen_key_hash_pair(key);
+    let m = num_bits as u64;
+    for i in 0..7u64 {
+        let bit = (h1.wrapping_add(i.wrapping_mul(h2)) % m) as usize;
+        if (bits[bit >> 3] & (1u8 << (bit & 7))) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn mv_seen_block_aad(mv_name: &str, sst_seq: u64, blk_idx: u32) -> Vec<u8> {
+    format!("trajectdb:mv:seen:{mv_name}:{sst_seq}:b{blk_idx}").into_bytes()
+}
+
+#[inline]
+fn mv_seen_index_aad(mv_name: &str, sst_seq: u64) -> Vec<u8> {
+    format!("trajectdb:mv:seen:{mv_name}:{sst_seq}:idx").into_bytes()
+}
+
+fn mv_seen_sst_path(states_dir: &Path, mv_name: &str, sst_seq: u64) -> PathBuf {
+    states_dir.join(format!("{mv_name}.seen.{sst_seq}.sst"))
+}
+
+fn cleanup_mv_seen_sst_files(states_dir: &Path, mv_name: &str, keep: &[Arc<SeenSstHandle>]) -> Result<()> {
+    let prefix = format!("{mv_name}.seen.");
+    let paths: HashSet<_> = keep.iter().map(|s| &s.path).collect();
+    for entry in fs::read_dir(states_dir)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(&prefix)
+            && (name_str.ends_with(".sst") || name_str.ends_with(".sst.tmp"))
+            && !paths.contains(&entry.path())
+        {
+            remove_file_if_exists(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct SeenSstBlockMeta {
+    first_key: Vec<u8>,
+    last_key: Vec<u8>,
+    offset: u64,
+    len: u32,
+    crc32c: u32,
+}
+
+#[derive(Debug, Clone)]
+struct SeenSstHandle {
+    mv_name: String,
+    path: PathBuf,
+    seq: u64,
+    encrypted: bool,
+    total_entries: u64,
+    level: u32,
+    bloom_bits: Vec<u8>,
+    bloom_num_bits: usize,
+    blocks: Vec<SeenSstBlockMeta>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SEEN_WRITE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl SeenSstHandle {
+    fn open(
+        mv_name: &str,
+        path: PathBuf,
+        expected_seq: u64,
+        active_kr: Option<&KeyRing>,
+    ) -> Result<Self> {
+        let mut f = fs::File::open(&path)?;
+        let file_len = f.metadata()?.len();
+        if file_len < 40 {
+            return Err(DbError::Corruption(format!(
+                "MV '{mv_name}' seen SST '{}' truncated ({file_len} bytes)",
+                path.display()
+            )));
+        }
+        let mut hdr = [0u8; 16];
+        f.read_exact(&mut hdr)?;
+        if &hdr[0..4] != SEEN_SST_MAGIC {
+            return Err(DbError::Corruption(format!(
+                "MV '{mv_name}' seen SST invalid magic"
+            )));
+        }
+        let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        if ver != SEEN_SST_VERSION {
+            return Err(DbError::Corruption(format!(
+                "MV '{mv_name}' unsupported seen SST version {ver}"
+            )));
+        }
+        let hdr_seq = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        if hdr_seq != expected_seq {
+            return Err(DbError::Corruption(format!(
+                "MV '{mv_name}' seen SST seq mismatch (expected {expected_seq}, got {hdr_seq})"
+            )));
+        }
+        f.seek(SeekFrom::End(-24))?;
+        let mut ftr = [0u8; 24];
+        f.read_exact(&mut ftr)?;
+        if &ftr[20..24] != SEEN_SST_FOOTER_MAGIC {
+            return Err(DbError::Corruption(format!(
+                "MV '{mv_name}' seen SST invalid footer magic"
+            )));
+        }
+        let index_offset = u64::from_le_bytes(ftr[0..8].try_into().unwrap());
+        let index_len = u64::from_le_bytes(ftr[8..16].try_into().unwrap());
+        let expected_crc = u32::from_le_bytes(ftr[16..20].try_into().unwrap());
+        let index_end = index_offset
+            .checked_add(index_len)
+            .ok_or_else(|| DbError::Corruption("seen SST index offset overflow".into()))?;
+        if index_offset < 16 || index_end + 24 != file_len {
+            return Err(DbError::Corruption(format!(
+                "MV '{mv_name}' seen SST index bounds invalid"
+            )));
+        }
+        f.seek(SeekFrom::Start(index_offset))?;
+        let mut raw_index = vec![0u8; index_len as usize];
+        f.read_exact(&mut raw_index)?;
+        let actual_crc = crc32c(&raw_index);
+        if actual_crc != expected_crc {
+            return Err(DbError::Corruption(format!(
+                "MV '{mv_name}' seen SST index CRC32C mismatch"
+            )));
+        }
+        let encrypted = is_aead_envelope(&raw_index);
+        let plain_index = if encrypted {
+            let Some(kr) = active_kr else {
+                return Err(DbError::Corruption(format!(
+                    "MV '{mv_name}' seen SST is AEAD-encrypted but no KMS KeyRing was provided"
+                )));
+            };
+            kr.decrypt(&mv_seen_index_aad(mv_name, hdr_seq), &raw_index)?
+        } else if active_kr.is_some() {
+            return Err(DbError::Corruption(format!(
+                "plaintext MV '{mv_name}' seen SST rejected while KMS KeyRing is configured"
+            )));
+        } else {
+            raw_index
+        };
+
+        let mut pos = 0usize;
+        fn take<'a>(buf: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> {
+            let end = pos
+                .checked_add(n)
+                .ok_or_else(|| DbError::Corruption("seen SST index overflow".into()))?;
+            if end > buf.len() {
+                return Err(DbError::Corruption("truncated seen SST index".into()));
+            }
+            let s = &buf[*pos..end];
+            *pos = end;
+            Ok(s)
+        }
+        let total_entries =
+            u64::from_le_bytes(take(&plain_index, &mut pos, 8)?.try_into().unwrap());
+        let bloom_num_bits =
+            u64::from_le_bytes(take(&plain_index, &mut pos, 8)?.try_into().unwrap()) as usize;
+        let bloom_len =
+            u32::from_le_bytes(take(&plain_index, &mut pos, 4)?.try_into().unwrap()) as usize;
+        let bloom_bits = take(&plain_index, &mut pos, bloom_len)?.to_vec();
+        let num_blocks =
+            u32::from_le_bytes(take(&plain_index, &mut pos, 4)?.try_into().unwrap()) as usize;
+        let mut blocks = Vec::with_capacity(num_blocks);
+        for _ in 0..num_blocks {
+            let fk_len =
+                u32::from_le_bytes(take(&plain_index, &mut pos, 4)?.try_into().unwrap()) as usize;
+            let first_key = take(&plain_index, &mut pos, fk_len)?.to_vec();
+            let lk_len =
+                u32::from_le_bytes(take(&plain_index, &mut pos, 4)?.try_into().unwrap()) as usize;
+            let last_key = take(&plain_index, &mut pos, lk_len)?.to_vec();
+            let offset = u64::from_le_bytes(take(&plain_index, &mut pos, 8)?.try_into().unwrap());
+            let len = u32::from_le_bytes(take(&plain_index, &mut pos, 4)?.try_into().unwrap());
+            let crc = u32::from_le_bytes(take(&plain_index, &mut pos, 4)?.try_into().unwrap());
+            if offset < 16 || offset.saturating_add(len as u64) > index_offset {
+                return Err(DbError::Corruption(format!(
+                    "MV '{mv_name}' seen SST block range out of bounds"
+                )));
+            }
+            blocks.push(SeenSstBlockMeta {
+                first_key,
+                last_key,
+                offset,
+                len,
+                crc32c: crc,
+            });
+        }
+        Ok(Self {
+            mv_name: mv_name.to_string(),
+            path,
+            seq: hdr_seq,
+            encrypted,
+            total_entries,
+            level: 0,
+            bloom_bits,
+            bloom_num_bits,
+            blocks,
+        })
+    }
+
+    #[inline]
+    fn may_contain(&self, key: &[u8]) -> bool {
+        !self.blocks.is_empty() && seen_bloom_may_contain(&self.bloom_bits, self.bloom_num_bits, key)
+    }
+
+    fn read_block_entries(
+        &self,
+        file: &mut fs::File,
+        blk_idx: usize,
+        active_kr: Option<&KeyRing>,
+    ) -> Result<Vec<(Vec<u8>, SeenSpanRecord)>> {
+        let blk = &self.blocks[blk_idx];
+        file.seek(SeekFrom::Start(blk.offset))?;
+        let mut raw = vec![0u8; blk.len as usize];
+        file.read_exact(&mut raw)?;
+        let actual_crc = crc32c(&raw);
+        if actual_crc != blk.crc32c {
+            return Err(DbError::Corruption(format!(
+                "MV '{}' seen SST block {blk_idx} CRC32C mismatch",
+                self.mv_name
+            )));
+        }
+        let plain = if self.encrypted || is_aead_envelope(&raw) {
+            let Some(kr) = active_kr else {
+                return Err(DbError::Corruption(format!(
+                    "MV '{}' seen SST block {blk_idx} is AEAD-encrypted without KMS KeyRing",
+                    self.mv_name
+                )));
+            };
+            kr.decrypt(&mv_seen_block_aad(&self.mv_name, self.seq, blk_idx as u32), &raw)?
+        } else {
+            raw
+        };
+        if plain.len() < 4 {
+            return Err(DbError::Corruption("truncated seen SST block header".into()));
+        }
+        let mut pos = 4usize;
+        let count = u32::from_le_bytes(plain[0..4].try_into().unwrap()) as usize;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            if pos + 4 > plain.len() {
+                return Err(DbError::Corruption("truncated seen SST entry key length".into()));
+            }
+            let klen = u32::from_le_bytes(plain[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + klen > plain.len() {
+                return Err(DbError::Corruption("truncated seen SST entry key".into()));
+            }
+            let key = plain[pos..pos + klen].to_vec();
+            pos += klen;
+            let rec = SeenSpanRecord::decode_bin(&plain, &mut pos)?;
+            out.push((key, rec));
+        }
+        Ok(out)
+    }
+
+    fn prefetch_keys(
+        &self,
+        keys: &[Vec<u8>],
+        active_kr: Option<&KeyRing>,
+    ) -> Result<HashMap<Vec<u8>, SeenSpanRecord>> {
+        if self.blocks.is_empty() || keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut by_block: BTreeMap<usize, Vec<&[u8]>> = BTreeMap::new();
+        for key in keys {
+            if !self.may_contain(key) {
+                continue;
+            }
+            let idx = self
+                .blocks
+                .partition_point(|b| b.last_key.as_slice() < key.as_slice());
+            if idx < self.blocks.len() && key.as_slice() >= self.blocks[idx].first_key.as_slice() {
+                by_block.entry(idx).or_default().push(key.as_slice());
+            }
+        }
+        if by_block.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut f = fs::File::open(&self.path)?;
+        let mut out = HashMap::with_capacity(keys.len().min(4096));
+        for (blk_idx, req_keys) in by_block {
+            let entries = self.read_block_entries(&mut f, blk_idx, active_kr)?;
+            for rk in req_keys {
+                if let Ok(pos) = entries.binary_search_by(|(k, _)| k.as_slice().cmp(rk)) {
+                    let (ref k, ref rec) = entries[pos];
+                    out.insert(k.clone(), rec.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn merge_and_write(
+        states_dir: &Path,
+        mv_name: &str,
+        new_seq: u64,
+        old: &[Arc<SeenSstHandle>],
+        mem: &HashMap<Vec<u8>, SeenSpanRecord>,
+        active_kr: Option<&KeyRing>,
+    ) -> Result<Self> {
+        let mut mem_sorted: Vec<(&[u8], &SeenSpanRecord)> =
+            mem.iter().map(|(k, v)| (k.as_slice(), v)).collect();
+        mem_sorted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+        let est_entries = old.iter().map(|s| s.total_entries as usize).sum::<usize>() + mem_sorted.len();
+        let bloom_num_bits = (est_entries.max(64).saturating_mul(10)).next_multiple_of(8);
+        let mut bloom_bits = vec![0u8; bloom_num_bits / 8];
+
+        #[cfg(test)]
+        if let Some(pause) = SEEN_WRITE_HOOK.with(|hook| hook.borrow_mut().take()) {
+            pause();
+        }
+        let final_path = mv_seen_sst_path(states_dir, mv_name, new_seq);
+        let tmp_path = final_path.with_extension("sst.tmp");
+        let mut out_file = fs::File::create(&tmp_path)?;
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(SEEN_SST_MAGIC);
+        hdr[4..8].copy_from_slice(&SEEN_SST_VERSION.to_le_bytes());
+        hdr[8..16].copy_from_slice(&new_seq.to_le_bytes());
+        out_file.write_all(&hdr)?;
+        let mut cur_offset: u64 = 16;
+
+        let mut blocks: Vec<SeenSstBlockMeta> = Vec::new();
+        let mut block_buf: Vec<(Vec<u8>, SeenSpanRecord)> =
+            Vec::with_capacity(SEEN_SST_BLOCK_ENTRIES);
+        let mut total_entries: u64 = 0;
+
+        let flush_block = |buf: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
+                           out_file: &mut fs::File,
+                           cur_offset: &mut u64,
+                           blocks: &mut Vec<SeenSstBlockMeta>|
+         -> Result<()> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let first_key = buf.first().unwrap().0.clone();
+            let last_key = buf.last().unwrap().0.clone();
+            let mut plain = Vec::with_capacity(buf.len() * 64);
+            plain.extend_from_slice(&(buf.len() as u32).to_le_bytes());
+            for (k, r) in buf.iter() {
+                plain.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                plain.extend_from_slice(k);
+                r.encode_bin(&mut plain);
+            }
+            let blk_idx = blocks.len() as u32;
+            let disk = if let Some(kr) = active_kr {
+                kr.encrypt(&mv_seen_block_aad(mv_name, new_seq, blk_idx), &plain)?
+            } else {
+                plain
+            };
+            let crc = crc32c(&disk);
+            let len: u32 = disk
+                .len()
+                .try_into()
+                .map_err(|_| DbError::PayloadTooLarge("MV seen SST block exceeds u32".into()))?;
+            out_file.write_all(&disk)?;
+            blocks.push(SeenSstBlockMeta {
+                first_key,
+                last_key,
+                offset: *cur_offset,
+                len,
+                crc32c: crc,
+            });
+            *cur_offset += len as u64;
+            buf.clear();
+            Ok(())
+        };
+
+        // One sorted block per input. On a tie consume all matching heads
+        // in chronological order, so the last (newest) mutation survives.
+        let mut readers = old.iter()
+            .map(|s| SeenSstIter::new(s, active_kr)).collect::<Result<Vec<_>>>()?;
+        let mut heads = readers.iter_mut()
+            .map(SeenSstIter::next_entry).collect::<Result<Vec<_>>>()?;
+        let mut mem = mem_sorted.into_iter().peekable();
+        while let Some(key) = heads
+            .iter()
+            .flatten()
+            .map(|(k, _)| k.as_slice())
+            .chain(mem.peek().map(|(k, _)| *k))
+            .min()
+            .map(|k: &[u8]| k.to_vec())
+        {
+            let mut winner = None;
+            for (head, reader) in heads.iter_mut().zip(&mut readers) {
+                if head.as_ref().is_some_and(|(k, _)| *k == key) {
+                    winner = head.take().map(|(_, r)| r);
+                    *head = reader.next_entry()?;
+                }
+            }
+            if mem.peek().is_some_and(|(k, _)| *k == key) {
+                winner = mem.next().map(|(_, r)| r.clone());
+            }
+            let (k, r) = (key, winner.expect("minimum came from a nonempty input"));
+            seen_bloom_insert(&mut bloom_bits, bloom_num_bits, &k);
+            total_entries += 1;
+            block_buf.push((k, r));
+            if block_buf.len() >= SEEN_SST_BLOCK_ENTRIES {
+                flush_block(&mut block_buf, &mut out_file, &mut cur_offset, &mut blocks)?;
+            }
+        }
+        flush_block(&mut block_buf, &mut out_file, &mut cur_offset, &mut blocks)?;
+
+        let index_offset = cur_offset;
+        let mut plain_index = Vec::with_capacity(24 + bloom_bits.len() + blocks.len() * 96);
+        plain_index.extend_from_slice(&total_entries.to_le_bytes());
+        plain_index.extend_from_slice(&(bloom_num_bits as u64).to_le_bytes());
+        plain_index.extend_from_slice(&(bloom_bits.len() as u32).to_le_bytes());
+        plain_index.extend_from_slice(&bloom_bits);
+        plain_index.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+        for b in &blocks {
+            plain_index.extend_from_slice(&(b.first_key.len() as u32).to_le_bytes());
+            plain_index.extend_from_slice(&b.first_key);
+            plain_index.extend_from_slice(&(b.last_key.len() as u32).to_le_bytes());
+            plain_index.extend_from_slice(&b.last_key);
+            plain_index.extend_from_slice(&b.offset.to_le_bytes());
+            plain_index.extend_from_slice(&b.len.to_le_bytes());
+            plain_index.extend_from_slice(&b.crc32c.to_le_bytes());
+        }
+        let disk_index = if let Some(kr) = active_kr {
+            kr.encrypt(&mv_seen_index_aad(mv_name, new_seq), &plain_index)?
+        } else {
+            plain_index
+        };
+        let index_crc = crc32c(&disk_index);
+        let index_len = disk_index.len() as u64;
+        out_file.write_all(&disk_index)?;
+        let mut ftr = [0u8; 24];
+        ftr[0..8].copy_from_slice(&index_offset.to_le_bytes());
+        ftr[8..16].copy_from_slice(&index_len.to_le_bytes());
+        ftr[16..20].copy_from_slice(&index_crc.to_le_bytes());
+        ftr[20..24].copy_from_slice(SEEN_SST_FOOTER_MAGIC);
+        out_file.write_all(&ftr)?;
+        out_file.sync_all()?;
+        drop(out_file);
+        fs::rename(&tmp_path, &final_path)?;
+        if let Ok(dir_f) = fs::File::open(states_dir) {
+            let _ = dir_f.sync_all();
+        }
+        Ok(Self {
+            mv_name: mv_name.to_string(),
+            path: final_path,
+            seq: new_seq,
+            encrypted: active_kr.is_some(),
+            total_entries,
+            level: 0,
+            bloom_bits,
+            bloom_num_bits,
+            blocks,
+        })
+    }
+}
+
+struct SeenSstIter<'a> {
+    sst: &'a SeenSstHandle,
+    active_kr: Option<&'a KeyRing>,
+    file: fs::File,
+    next_block: usize,
+    cur_entries: std::vec::IntoIter<(Vec<u8>, SeenSpanRecord)>,
+}
+
+impl<'a> SeenSstIter<'a> {
+    fn new(sst: &'a SeenSstHandle, active_kr: Option<&'a KeyRing>) -> Result<Self> {
+        let file = fs::File::open(&sst.path)?;
+        Ok(Self {
+            sst,
+            active_kr,
+            file,
+            next_block: 0,
+            cur_entries: Vec::new().into_iter(),
+        })
+    }
+
+    fn next_entry(&mut self) -> Result<Option<(Vec<u8>, SeenSpanRecord)>> {
+        loop {
+            if let Some(item) = self.cur_entries.next() {
+                return Ok(Some(item));
+            }
+            if self.next_block >= self.sst.blocks.len() {
+                return Ok(None);
+            }
+            let blk = self
+                .sst
+                .read_block_entries(&mut self.file, self.next_block, self.active_kr)?;
+            self.next_block += 1;
+            self.cur_entries = blk.into_iter();
+        }
+    }
+}
+
+#[derive(Default)]
+struct SeenSpanStore {
+    mem: HashMap<Vec<u8>, SeenSpanRecord>,
+    // Chronological, immutable. Sharing handles keeps checkpoint planning independent of index bytes.
+    runs: Vec<Arc<SeenSstHandle>>,
+}
+
+impl SeenSpanStore {
+    #[inline]
+    fn mem_len(&self) -> usize {
+        self.mem.len()
+    }
+
+    #[inline]
+    fn sst_seq(&self) -> u64 {
+        self.runs.last().map_or(0, |s| s.seq)
+    }
+
+    #[inline]
+    fn needs_reencrypt(&self, active_kr: Option<&KeyRing>) -> bool {
+        active_kr.is_some() && self.runs.iter().any(|s| !s.encrypted)
+    }
+
+    #[inline]
+    fn insert_mem(&mut self, key: Vec<u8>, rec: SeenSpanRecord) {
+        self.mem.insert(key, rec);
+    }
+
+    fn lookup_for_mv(&self, spans: &[Span], expansion_count: usize) -> SeenLookup {
+        let mut keys = HashSet::new();
+        if !self.runs.is_empty() {
+            for span in spans {
+                if span.trace_id == TraceId::ZERO && span.span_id == SpanId::ZERO {
+                    continue;
+                }
+                let base_key = encode_span_lww_key(span);
+                if expansion_count <= 1 {
+                    if !self.mem.contains_key(&base_key) {
+                        keys.insert(base_key);
+                    }
+                } else {
+                    for idx in 0..expansion_count {
+                        let mut k = Vec::with_capacity(base_key.len() + 5);
+                        k.extend_from_slice(&base_key);
+                        k.push(0xFE);
+                        k.extend_from_slice(&(idx as u32).to_le_bytes());
+                        if !self.mem.contains_key(&k) {
+                            keys.insert(k);
+                        }
+                    }
+                }
+            }
+        }
+        SeenLookup { runs: self.runs.clone(), keys: keys.into_iter().collect() }
+    }
+
+    fn lookup_keys(&self, raw_keys: &[Vec<u8>]) -> SeenLookup {
+        let mut keys = HashSet::new();
+        if !self.runs.is_empty() {
+            for key in raw_keys {
+                if !self.mem.contains_key(key) {
+                    keys.insert(key.clone());
+                }
+            }
+        }
+        SeenLookup { runs: self.runs.clone(), keys: keys.into_iter().collect() }
+    }
+
+    fn spill(&mut self, dir: &Path, name: &str, seq: u64, kr: Option<&KeyRing>) -> Result<Vec<PathBuf>> {
+        if self.mem.is_empty() && !self.needs_reencrypt(kr) {
+            return Ok(Vec::new());
+        }
+        // Keep the oldest immutable run as a base. Subsequent deltas
+        // compact in powers of eight. One spill participates in at most
+        // one merge per level, including when several levels carry.
+        let mut keep = self.runs.len();
+        let mut level = 0;
+        if self.needs_reencrypt(kr) {
+            // Enabling TDE is an explicit whole-store migration.
+            keep = 0;
+        } else {
+            while keep > 7 && self.runs[keep - 7..keep].iter().all(|r| r.level == level) {
+                keep -= 7;
+                level += 1;
+            }
+        }
+        let mut next = SeenSstHandle::merge_and_write(dir, name, seq, &self.runs[keep..], &self.mem, kr)?;
+        next.level = level;
+        let obsolete = self.runs.drain(keep..).map(|r| r.path.clone()).collect();
+        self.runs.push(Arc::new(next));
+        self.mem = HashMap::new();
+        Ok(obsolete)
+    }
+}
+
+struct SeenLookup {
+    runs: Vec<Arc<SeenSstHandle>>,
+    keys: Vec<Vec<u8>>,
+}
+
+impl SeenLookup {
+    fn read(mut self, kr: Option<&KeyRing>) -> std::result::Result<HashMap<Vec<u8>, SeenSpanRecord>, (Arc<SeenSstHandle>, DbError)> {
+        let mut found = HashMap::new();
+        for run in self.runs.iter().rev() {
+            if self.keys.is_empty() {
+                break;
+            }
+            let entries = run.prefetch_keys(&self.keys, kr).map_err(|e| (run.clone(), e))?;
+            if !entries.is_empty() {
+                self.keys.retain(|k| !entries.contains_key(k));
+                found.extend(entries);
+            }
+        }
+        Ok(found)
+    }
+}
+
+static NEXT_MV_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+struct LoadedMv {
+    generation: u64,
+    def: MaterializedViewDef,
+    groups: BTreeMap<String, MvGroupEntry>,
+    seen_store: SeenSpanStore,
+    pending_runs: Vec<(u64, u32)>,
+    wal_seq: u64,
+    checkpoint_wal_seq: u64,
+    batches_since_checkpoint: usize,
+    /// Set to `true` once any prior span contribution was retracted by a higher-version
+    /// LWW update or tombstone (so non-retractable aggs like Min/Max/Uniq/Quantile never
+    /// serve stale state via transparent MV query rewriting!).
+    has_retraction: bool,
+    /// True until an untracked bulk span deletion/purge invalidates this MV's full-table coverage
+    /// (restored by `populate_mv_from_spans`).
+    coverage_valid: bool,
+    /// Set when this MV's own persisted state is corrupted, quarantined, or incomplete
+    /// (e.g. corrupt plaintext seen SST, legacy 200k cap, or missed ingest update), refusing
+    /// direct reads until rebuilt via `CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE`.
+    /// Distinct from `coverage_valid` so raw-span retention can disable transparent rewrites
+    /// while preserving historical aggregate direct reads.
+    state_corrupt: bool,
+    /// Highest Multi-Raft log index durably applied per `shard_id` to this MV (`TRA-63`).
+    applied_raft_indices: BTreeMap<u32, u64>,
+    /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this MV (`TRA-396`).
+    applied_raft_steps: BTreeMap<u32, (u64, u32)>,
+    // Older checkpoints could persist invalidated groups without erasing them.
+    legacy_span_checkpoint: bool,
+    /// Cached index of this MV's unconditional `COUNT(*)`/`COUNT(1)` aggregate (if any).
+    uncond_count_idx: Option<usize>,
+    /// Exact O(1) running sum of the unconditional `COUNT` state across all groups (`TRA-288`).
+    total_count_rows: u64,
+    upgrade_snapshot: bool,
+}
+
+impl LoadedMv {
+    fn new(def: MaterializedViewDef) -> Self {
+        let uncond_count_idx = def.aggregates.iter().position(|a| {
+            a.func == MvAggregateFunc::Count
+                && a.condition.is_none()
+                && matches!(a.expr.trim(), "" | "*" | "1")
+        });
+        Self {
+            generation: NEXT_MV_GENERATION.fetch_add(1, AtomicOrdering::Relaxed),
+            def,
+            groups: BTreeMap::new(),
+            seen_store: SeenSpanStore::default(),
+            pending_runs: Vec::new(),
+            wal_seq: 1,
+            checkpoint_wal_seq: 1,
+            batches_since_checkpoint: 0,
+            has_retraction: false,
+            coverage_valid: true,
+            state_corrupt: false,
+            applied_raft_indices: BTreeMap::new(),
+            applied_raft_steps: BTreeMap::new(),
+            legacy_span_checkpoint: false,
+            uncond_count_idx,
+            total_count_rows: 0,
+            upgrade_snapshot: false,
+        }
+    }
+
+    fn unconditional_count_agg_idx(&self) -> Option<usize> {
+        self.uncond_count_idx
+    }
+
+    fn is_raft_step_applied(&self, shard_id: u32, raft_index: u64, step: u32) -> bool {
+        if let Some(&(applied_idx, applied_step)) = self.applied_raft_steps.get(&shard_id)
+            && (applied_idx, applied_step) >= (raft_index, step)
+        {
+            return true;
+        }
+        self.applied_raft_indices.get(&shard_id).copied().unwrap_or(0) > raft_index
+    }
+
+    pub(super) fn record_raft_step(&mut self, shard_id: u32, raft_index: u64, step: u32) {
+        self.applied_raft_steps
+            .entry(shard_id)
+            .and_modify(|v| {
+                if (raft_index, step) > *v {
+                    *v = (raft_index, step);
+                }
+            })
+            .or_insert((raft_index, step));
+        self.applied_raft_indices
+            .entry(shard_id)
+            .and_modify(|v| *v = (*v).max(raft_index))
+            .or_insert(raft_index);
+    }
+
+    fn recompute_total_count_rows(&mut self) {
+        let Some(cnt_idx) = self.uncond_count_idx else {
+            self.total_count_rows = 0;
+            return;
+        };
+        let mut total: u64 = 0;
+        for entry in self.groups.values() {
+            if let Some(AggregateState::Count(cs)) = entry.states.get(cnt_idx) {
+                total = total.saturating_add(cs.finalize());
+            }
+        }
+        self.total_count_rows = total;
+    }
+
+    fn retract_seen_record(
+        &mut self,
+        prev: &SeenSpanRecord,
+        touched_groups: &mut HashSet<String>,
+    ) {
+        if prev.is_deleted || prev.group_key.is_empty() {
+            return;
+        }
+        self.has_retraction = true;
+        let mut should_remove = false;
+        let cnt_idx = self.unconditional_count_agg_idx();
+        if let Some(entry) = self.groups.get_mut(&prev.group_key) {
+            for (idx, (state, contrib)) in entry
+                .states
+                .iter_mut()
+                .zip(prev.contribs.iter())
+                .enumerate()
+            {
+                if let Some(v) = contrib {
+                    match state {
+                        AggregateState::Count(st) => {
+                            let before = st.finalize();
+                            st.sub(1);
+                            if Some(idx) == cnt_idx && before > 0 {
+                                self.total_count_rows = self.total_count_rows.saturating_sub(1);
+                            }
+                        }
+                        AggregateState::Sum(st) => st.retract(*v),
+                        AggregateState::Avg(st) => st.retract(*v),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(ci) = cnt_idx
+                && let Some(AggregateState::Count(cs)) = entry.states.get(ci)
+                && cs.finalize() == 0
+            {
+                should_remove = true;
+            }
+            touched_groups.insert(prev.group_key.clone());
+        }
+        if should_remove {
+            self.groups.remove(&prev.group_key);
+        }
+    }
+
+    /// Ingest a `Span` with idempotent LWW dedup + retraction on higher-version
+    /// updates or `is_deleted = 1` tombstones (`TRA-53`: backed by unbounded disk-spilling
+    /// `SeenSpanStore` with zero silent eviction!).
+    fn ingest_span_tracked(
+        &mut self,
+        span: &Span,
+        prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
+        touched_groups: &mut HashSet<String>,
+        touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
+    ) -> bool {
+        if !self.def.const_array_joins.is_empty() {
+            let combos = self.def.const_array_join_combinations();
+            let mut any_changed = false;
+            for (idx, combo) in combos.iter().enumerate() {
+                let refs: Vec<(&str, &str)> = combo
+                    .iter()
+                    .map(|(a, v)| (a.as_str(), v.as_str()))
+                    .collect();
+                let base_accessor = SpanAccessor(span);
+                let bound = BoundRowAccessor {
+                    inner: &base_accessor,
+                    bindings: &refs,
+                };
+                if self.ingest_span_tracked_one(
+                    span,
+                    &bound,
+                    Some(idx as u32),
+                    prefetched_seen,
+                    touched_groups,
+                    touched_seen,
+                ) {
+                    any_changed = true;
+                }
+            }
+            return any_changed;
+        }
+        let accessor = SpanAccessor(span);
+        self.ingest_span_tracked_one(span, &accessor, None, prefetched_seen, touched_groups, touched_seen)
+    }
+
+    fn ingest_span_tracked_one(
+        &mut self,
+        span: &Span,
+        accessor: &dyn RowAccessor,
+        expansion_idx: Option<u32>,
+        prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
+        touched_groups: &mut HashSet<String>,
+        touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
+    ) -> bool {
+        let incoming_ver = span.lww_version();
+        let incoming_del = span.is_lww_deleted();
+        if !incoming_del && !self.def.span_matches_live_scope(span) {
+            return false;
+        }
+        let trackable = span.trace_id != TraceId::ZERO || span.span_id != SpanId::ZERO;
+        let lww_key_bytes = trackable.then(|| {
+            let mut k = encode_span_lww_key(span);
+            if let Some(idx) = expansion_idx {
+                k.push(0xFE);
+                k.extend_from_slice(&idx.to_le_bytes());
+            }
+            k
+        });
+
+        let mut retracted_prior = false;
+        if let Some(ref key_bytes) = lww_key_bytes
+            && let Some(prev) = self
+                .seen_store
+                .mem
+                .get(key_bytes)
+                .or_else(|| prefetched_seen.get(key_bytes))
+                .cloned()
+        {
+            // Identical (version, is_deleted) retry -> strictly idempotent skip!
+            if incoming_ver == prev.version && incoming_del == prev.is_deleted {
+                return false;
+            }
+            // Lower version or live arriving at equal version after tombstone -> ignore stale!
+            if !lww_winner_replaces(prev.version, prev.is_deleted, 0, incoming_ver, incoming_del, 0)
+            {
+                return false;
+            }
+            // Winning higher version or tombstone: retract prior reversible contributions first!
+            self.retract_seen_record(&prev, touched_groups);
+            retracted_prior = true;
+        }
+
+        if incoming_del {
+            // If we never saw this span and it does not match this MV's tenant/RLS scope,
+            // do not record an unrelated tenant's tombstone in this MV.
+            if !retracted_prior && !self.def.span_matches_live_scope(span) {
+                return false;
+            }
+            // Winning tombstone: record so older stale versions cannot resurrect!
+            if let Some(key_bytes) = lww_key_bytes {
+                let rec = SeenSpanRecord {
+                    version: incoming_ver,
+                    is_deleted: true,
+                    group_key: String::new(),
+                    contribs: Vec::new(),
+                };
+                self.seen_store.insert_mem(key_bytes.clone(), rec.clone());
+                touched_seen.push((key_bytes, rec));
+                return true;
+            }
+            return false;
+        }
+
+        if let Some((canon_key, contribs)) = self.ingest_row_returning_key(accessor) {
+            touched_groups.insert(canon_key.clone());
+            if let Some(key_bytes) = lww_key_bytes {
+                let rec = SeenSpanRecord {
+                    version: incoming_ver,
+                    is_deleted: false,
+                    group_key: canon_key,
+                    contribs,
+                };
+                self.seen_store.insert_mem(key_bytes.clone(), rec.clone());
+                touched_seen.push((key_bytes, rec));
+            }
+            true
+        } else if retracted_prior {
+            // Prior live span was retracted because the newer version no longer matches `where_filter`.
+            if let Some(key_bytes) = lww_key_bytes {
+                let rec = SeenSpanRecord {
+                    version: incoming_ver,
+                    is_deleted: false,
+                    group_key: String::new(),
+                    contribs: Vec::new(),
+                };
+                self.seen_store.insert_mem(key_bytes.clone(), rec.clone());
+                touched_seen.push((key_bytes, rec));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ingest an `EvalScore` with idempotent LWW dedup + retraction on re-grades (`TRA-310`).
+    fn ingest_score_tracked(
+        &mut self,
+        score: &EvalScore,
+        prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
+        touched_groups: &mut HashSet<String>,
+        touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
+    ) -> bool {
+        if !self.def.score_matches_live_scope(score) {
+            return false;
+        }
+        let key_bytes = score.lsm_key().into_bytes();
+        let incoming_ver = if score.version_ns > 0 {
+            score.version_ns
+        } else {
+            score.created_ns
+        };
+        let mut retracted_prior = false;
+        if let Some(prev) = self
+            .seen_store
+            .mem
+            .get(&key_bytes)
+            .or_else(|| prefetched_seen.get(&key_bytes))
+            .cloned()
+        {
+            // Stale lower version, or live arriving at equal version after tombstone -> ignore.
+            if incoming_ver < prev.version || (incoming_ver == prev.version && prev.is_deleted) {
+                return false;
+            }
+            // Equal or higher live version: retract prior contribution before applying new grade.
+            self.retract_seen_record(&prev, touched_groups);
+            retracted_prior = true;
+        }
+        let accessor = ScoreAccessor(score);
+        if let Some((canon_key, contribs)) = self.ingest_row_returning_key(&accessor) {
+            touched_groups.insert(canon_key.clone());
+            let rec = SeenSpanRecord {
+                version: incoming_ver,
+                is_deleted: false,
+                group_key: canon_key,
+                contribs,
+            };
+            self.seen_store.insert_mem(key_bytes.clone(), rec.clone());
+            touched_seen.push((key_bytes, rec));
+            true
+        } else if retracted_prior {
+            let rec = SeenSpanRecord {
+                version: incoming_ver,
+                is_deleted: false,
+                group_key: String::new(),
+                contribs: Vec::new(),
+            };
+            self.seen_store.insert_mem(key_bytes.clone(), rec.clone());
+            touched_seen.push((key_bytes, rec));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Apply a score LWW tombstone `(lsm_key, version_ns)` to a `scores`-sourced MV (`TRA-310`).
+    fn retract_score_tombstone(
+        &mut self,
+        lsm_key: &str,
+        version_ns: u64,
+        prefetched_seen: &HashMap<Vec<u8>, SeenSpanRecord>,
+        touched_groups: &mut HashSet<String>,
+        touched_seen: &mut Vec<(Vec<u8>, SeenSpanRecord)>,
+    ) -> bool {
+        let key_bytes = lsm_key.as_bytes().to_vec();
+        if let Some(prev) = self
+            .seen_store
+            .mem
+            .get(&key_bytes)
+            .or_else(|| prefetched_seen.get(&key_bytes))
+            .cloned()
+        {
+            if version_ns < prev.version || (version_ns == prev.version && prev.is_deleted) {
+                return false;
+            }
+            self.retract_seen_record(&prev, touched_groups);
+        }
+        let rec = SeenSpanRecord {
+            version: version_ns,
+            is_deleted: true,
+            group_key: String::new(),
+            contribs: Vec::new(),
+        };
+        self.seen_store.insert_mem(key_bytes.clone(), rec.clone());
+        touched_seen.push((key_bytes, rec));
+        true
+    }
+
+    fn ingest_row_returning_key(
+        &mut self,
+        row: &dyn RowAccessor,
+    ) -> Option<(String, Vec<Option<f64>>)> {
+        self.ingest_row_with_undo(row, None)
+    }
+
+    fn ingest_row_with_undo(
+        &mut self,
+        row: &dyn RowAccessor,
+        undo: Option<&mut HashMap<String, Option<MvGroupEntry>>>,
+    ) -> Option<(String, Vec<Option<f64>>)> {
+        if !row.matches_mv_scope(&self.def) {
+            return None;
+        }
+        if let Some(ref filter) = self.def.where_filter
+            && !filter.eval(row)
+        {
+            return None;
+        }
+        let mut group_keys = BTreeMap::new();
+        let mut canon_parts = Vec::with_capacity(self.def.group_by_keys.len());
+        for gk in &self.def.group_by_keys {
+            let val = extract_group_key(gk, row);
+            canon_parts.push(val.to_canonical_string());
+            group_keys.insert(gk.output_name().to_string(), val);
+        }
+        let canon_key = canon_parts.join("\x1f");
+
+        // Keep the pre-batch state only for touched keys so rollback work is
+        // independent of the number of groups already in the view.
+        if let Some(undo) = undo {
+            undo.entry(canon_key.clone()).or_insert_with(|| self.groups.get(&canon_key).cloned());
+        }
+        let entry = self.groups.entry(canon_key.clone()).or_insert_with(|| MvGroupEntry {
+            group_keys,
+            states: self
+                .def
+                .aggregates
+                .iter()
+                .map(|a| a.func.initial_state())
+                .collect(),
+        });
+
+        let mut contribs = Vec::with_capacity(self.def.aggregates.len());
+        for (idx, (spec, state)) in self
+            .def
+            .aggregates
+            .iter()
+            .zip(entry.states.iter_mut())
+            .enumerate()
+        {
+            if let Some(ref cond) = spec.condition
+                && !cond.eval(row)
+            {
+                contribs.push(None);
+                continue;
+            }
+            let c = update_aggregate_state(spec, state, row);
+            if Some(idx) == self.uncond_count_idx && c.is_some() {
+                self.total_count_rows = self.total_count_rows.saturating_add(1);
+            }
+            contribs.push(c);
+        }
+        Some((canon_key, contribs))
+    }
+
+    fn query_rows(&self) -> Vec<MvRow> {
+        self.groups
+            .values()
+            .map(|entry| {
+                let mut values = BTreeMap::new();
+                let mut states = BTreeMap::new();
+                for (spec, st) in self.def.aggregates.iter().zip(entry.states.iter()) {
+                    values.insert(spec.alias.clone(), st.finalize());
+                    states.insert(spec.alias.clone(), st.clone());
+                }
+                MvRow {
+                    group_keys: entry.group_keys.clone(),
+                    values,
+                    states,
+                }
+            })
+            .collect()
+    }
+
+    fn encode_wal_delta_payload(
+        &self,
+        touched_groups: &HashSet<String>,
+        touched_seen: &[(Vec<u8>, SeenSpanRecord)],
+    ) -> Vec<u8> {
+        let mut sorted_keys: Vec<&String> = touched_groups.iter().collect();
+        sorted_keys.sort();
+        let mut groups_arr: Vec<JsonValue> = Vec::with_capacity(sorted_keys.len());
+        let mut removed_groups: Vec<JsonValue> = Vec::new();
+        for k in sorted_keys {
+            if let Some(e) = self.groups.get(k) {
+                groups_arr.push(e.to_json(k));
+            } else {
+                removed_groups.push(JsonValue::String(k.clone()));
+            }
+        }
+        let mut root = BTreeMap::new();
+        root.insert("groups".into(), JsonValue::Array(groups_arr));
+        if !removed_groups.is_empty() {
+            root.insert("removed_groups".into(), JsonValue::Array(removed_groups));
+        }
+        if self.has_retraction {
+            root.insert("has_retraction".into(), JsonValue::Bool(true));
+        }
+        root.insert("coverage_valid".into(), JsonValue::Bool(self.coverage_valid));
+        if self.state_corrupt {
+            root.insert("state_corrupt".into(), JsonValue::Bool(true));
+        }
+        if !self.applied_raft_indices.is_empty() {
+            let mut rm = BTreeMap::new();
+            for (&sid, &idx) in &self.applied_raft_indices {
+                rm.insert(sid.to_string(), JsonValue::Int(idx as i64));
+            }
+            root.insert("applied_raft_indices".into(), JsonValue::Object(rm));
+        }
+        if !self.applied_raft_steps.is_empty() {
+            let mut sm = BTreeMap::new();
+            for (&sid, &(idx, step)) in &self.applied_raft_steps {
+                sm.insert(
+                    sid.to_string(),
+                    JsonValue::Array(vec![
+                        JsonValue::Int(idx as i64),
+                        JsonValue::Int(i64::from(step)),
+                    ]),
+                );
+            }
+            root.insert("applied_raft_steps".into(), JsonValue::Object(sm));
+        }
+        if !touched_seen.is_empty() {
+            // TMVW v1 promises a JSON object. Older readers consume the exact
+            // same group and removal records and skip this optional LWW index.
+            let mut seen = Vec::with_capacity(4 + touched_seen.len() * 64);
+            seen.extend_from_slice(&(touched_seen.len() as u32).to_le_bytes());
+            for (key, record) in touched_seen {
+                seen.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                seen.extend_from_slice(key);
+                record.encode_bin(&mut seen);
+            }
+            root.insert(
+                "seen_records".into(),
+                JsonValue::String(base64_encode(&seen)),
+            );
+        }
+        JsonValue::Object(root).to_canonical_string().into_bytes()
+    }
+
+    fn apply_seen_records(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut pos = 0;
+        let read_len = |at: &mut usize| -> Result<usize> {
+            let n = bytes.get(*at..*at + 4)
+                .ok_or_else(|| DbError::Corruption("truncated MV seen length".into()))?;
+            *at += 4;
+            Ok(u32::from_le_bytes(n.try_into().unwrap()) as usize)
+        };
+        for _ in 0..read_len(&mut pos)? {
+            let len = read_len(&mut pos)?;
+            let key = bytes.get(pos..pos + len)
+                .ok_or_else(|| DbError::Corruption("truncated MV seen key".into()))?;
+            pos += len;
+            let rec = SeenSpanRecord::decode_bin(bytes, &mut pos)?;
+            self.seen_store.insert_mem(key.to_vec(), rec);
+        }
+        if pos != bytes.len() {
+            return Err(DbError::Corruption("trailing MV seen records".into()));
+        }
+        Ok(())
+    }
+
+    fn apply_wal_delta_payload(&mut self, payload: &[u8]) -> Result<()> {
+        if payload.starts_with(MV_WAL_DELTA_V2_MAGIC) {
+            if payload.len() < 12 {
+                return Err(DbError::Corruption("truncated MWD2 WAL delta payload".into()));
+            }
+            let glen = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+            let pos = 8usize;
+            let gend = pos
+                .checked_add(glen)
+                .ok_or_else(|| DbError::Corruption("MWD2 groups length overflow".into()))?;
+            if gend + 4 > payload.len() {
+                return Err(DbError::Corruption("truncated MWD2 groups JSON".into()));
+            }
+            let text = std::str::from_utf8(&payload[pos..gend])
+                .map_err(|e| DbError::Corruption(e.to_string()))?;
+            let parsed = json::parse(text)?;
+            self.apply_wal_groups_json(&parsed)?;
+            return self.apply_seen_records(&payload[gend..]);
+        }
+        let text = std::str::from_utf8(payload).map_err(|e| DbError::Corruption(e.to_string()))?;
+        let parsed = json::parse(text)?;
+        self.apply_wal_groups_json(&parsed)?;
+        if let Some(value) = parsed.get("seen_records") {
+            let encoded = value.as_str()
+                .ok_or_else(|| DbError::Corruption("invalid MV seen records".into()))?;
+            self.apply_seen_records(&base64_decode(encoded)?)?;
+        }
+        if let Some(obj) = parsed.get("seen").and_then(|x| x.as_object()) {
+            for (k, v) in obj {
+                if let Some(rec) = SeenSpanRecord::from_json(v) {
+                    self.seen_store
+                        .insert_mem(decode_legacy_seen_key_str(k), rec);
+                }
+            }
+        }
+        // Legacy JSON WAL frames came from pre-SST builds that silently evicted seen keys at 200k.
+        if self.seen_store.runs.is_empty() && self.seen_store.mem_len() >= 200_000 {
+            self.coverage_valid = false;
+            self.state_corrupt = true;
+        }
+        Ok(())
+    }
+
+    fn apply_wal_groups_json(&mut self, parsed: &JsonValue) -> Result<()> {
+        let cnt_idx = self.uncond_count_idx;
+        if let Some(arr) = parsed.get("groups").and_then(|x| x.as_array()) {
+            for item in arr {
+                let (key, entry) = MvGroupEntry::from_json(item, self.def.aggregates.len())?;
+                let new_cnt = cnt_idx
+                    .and_then(|ci| match entry.states.get(ci) {
+                        Some(AggregateState::Count(cs)) => Some(cs.finalize()),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                let old_cnt = self
+                    .groups
+                    .insert(key, entry)
+                    .and_then(|prev| {
+                        cnt_idx.and_then(|ci| match prev.states.get(ci) {
+                            Some(AggregateState::Count(cs)) => Some(cs.finalize()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or(0);
+                self.total_count_rows = self
+                    .total_count_rows
+                    .saturating_sub(old_cnt)
+                    .saturating_add(new_cnt);
+            }
+        }
+        if let Some(arr) = parsed.get("removed_groups").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(k) = item.as_str()
+                    && let Some(prev) = self.groups.remove(k)
+                    && let Some(ci) = cnt_idx
+                    && let Some(AggregateState::Count(cs)) = prev.states.get(ci)
+                {
+                    self.total_count_rows = self.total_count_rows.saturating_sub(cs.finalize());
+                }
+            }
+        }
+        if let Some(hr) = parsed.get("has_retraction").and_then(|x| x.as_bool()) {
+            self.has_retraction |= hr;
+        }
+        if let Some(cv) = parsed.get("coverage_valid").and_then(|x| x.as_bool()) {
+            self.coverage_valid &= cv;
+        }
+        if let Some(sc) = parsed.get("state_corrupt").and_then(|x| x.as_bool()) {
+            self.state_corrupt |= sc;
+        }
+        if let Some(obj) = parsed
+            .get("applied_raft_steps")
+            .and_then(|x| x.as_object())
+        {
+            for (k, val) in obj {
+                if let (Ok(sid), Some(arr)) = (k.parse::<u32>(), val.as_array())
+                    && let (Some(idx), Some(step_u64)) = (
+                        arr.first().and_then(JsonValue::as_u64),
+                        arr.get(1).and_then(JsonValue::as_u64),
+                    )
+                {
+                    let raw_step = u32::try_from(step_u64).unwrap_or(u32::MAX);
+                    let step = if raw_step > 0 && raw_step < 1024 {
+                        u32::MAX
+                    } else {
+                        raw_step
+                    };
+                    self.record_raft_step(sid, idx, step);
+                }
+            }
+        }
+        if let Some(obj) = parsed
+            .get("applied_raft_indices")
+            .and_then(|x| x.as_object())
+        {
+            for (k, val) in obj {
+                if let (Ok(sid), Some(idx)) = (k.parse::<u32>(), val.as_u64()) {
+                    self.applied_raft_indices
+                        .entry(sid)
+                        .and_modify(|v| *v = (*v).max(idx))
+                        .or_insert(idx);
+                    if self.applied_raft_steps.get(&sid).is_none_or(|&(si, _)| idx > si) {
+                        self.applied_raft_steps.insert(sid, (idx, u32::MAX));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_state_bin(&self) -> Vec<u8> {
+        self.encode_state_with_runs(&self.seen_store.runs)
+    }
+
+    fn encode_state_with_runs(&self, runs: &[Arc<SeenSstHandle>]) -> Vec<u8> {
+        let groups_arr: Vec<JsonValue> = self
+            .groups
+            .iter()
+            .map(|(k, e)| e.to_json(k))
+            .collect();
+        let mut root = BTreeMap::new();
+        root.insert("mv".into(), JsonValue::String(self.def.name.clone()));
+        root.insert(
+            "checkpoint_wal_seq".into(),
+            JsonValue::Int(self.wal_seq as i64),
+        );
+        root.insert("has_retraction".into(), JsonValue::Bool(self.has_retraction));
+        root.insert("coverage_valid".into(), JsonValue::Bool(self.coverage_valid));
+        if self.state_corrupt {
+            root.insert("state_corrupt".into(), JsonValue::Bool(true));
+        }
+        root.insert("groups".into(), JsonValue::Array(groups_arr));
+        root.insert("seen_sst_seq".into(), JsonValue::Int(runs.last().map_or(0, |r| r.seq as i64)));
+        if !runs.is_empty() {
+            root.insert("seen_runs".into(), JsonValue::Array(runs.iter().map(|r| {
+                JsonValue::Array(vec![JsonValue::Int(r.seq as i64), JsonValue::Int(r.level as i64)])
+            }).collect()));
+        }
+        if !self.applied_raft_indices.is_empty() {
+            let mut rm = BTreeMap::new();
+            for (&sid, &idx) in &self.applied_raft_indices {
+                rm.insert(sid.to_string(), JsonValue::Int(idx as i64));
+            }
+            root.insert("applied_raft_indices".into(), JsonValue::Object(rm));
+        }
+        if !self.applied_raft_steps.is_empty() {
+            let mut sm = BTreeMap::new();
+            for (&sid, &(idx, step)) in &self.applied_raft_steps {
+                sm.insert(
+                    sid.to_string(),
+                    JsonValue::Array(vec![
+                        JsonValue::Int(idx as i64),
+                        JsonValue::Int(i64::from(step)),
+                    ]),
+                );
+            }
+            root.insert("applied_raft_steps".into(), JsonValue::Object(sm));
+        }
+        if self.def.source_table == MvSourceTable::Spans {
+            root.insert("erasure_aware".into(), JsonValue::Bool(true));
+        }
+        let payload = JsonValue::Object(root).to_canonical_string().into_bytes();
+        let checksum = crc32c(&payload);
+
+        // v2 header (28 bytes): [MAGIC:4][version=2:4][checkpoint_wal_seq:8][payload_len:8][crc32c:4]
+        let mut buf = Vec::with_capacity(28 + payload.len());
+        buf.extend_from_slice(MV_STATE_MAGIC);
+        buf.extend_from_slice(&MV_STATE_VERSION_V2.to_le_bytes());
+        buf.extend_from_slice(&self.wal_seq.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&checksum.to_le_bytes());
+        buf.extend_from_slice(&payload);
+        buf
+    }
+
+    fn load_state_bin(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() < 20 {
+            return Err(DbError::Corruption(format!(
+                "MV '{}' state file truncated ({} bytes)",
+                self.def.name,
+                data.len()
+            )));
+        }
+        if &data[0..4] != MV_STATE_MAGIC {
+            return Err(DbError::Corruption(format!(
+                "MV '{}' state file invalid magic",
+                self.def.name
+            )));
+        }
+        let version = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+        if version > MV_STATE_VERSION_V3 {
+            return Err(DbError::Storage(format!(
+                "MV '{}' state version {version} was written by a newer TrajectDB", self.def.name
+            )));
+        }
+        self.upgrade_snapshot = version == MV_STATE_VERSION_V3;
+        let (hdr_wal_seq, payload_len, expected_crc, hdr_len) = match version {
+            MV_STATE_VERSION_V1 => {
+                let plen = u64::from_le_bytes([
+                    data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+                ]) as usize;
+                let crc = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
+                (1u64, plen, crc, 20usize)
+            }
+            MV_STATE_VERSION_V2 | MV_STATE_VERSION_V3 => {
+                if data.len() < 28 {
+                    return Err(DbError::Corruption(format!(
+                        "MV '{}' v{version} state file truncated",
+                        self.def.name
+                    )));
+                }
+                let wseq = u64::from_le_bytes([
+                    data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+                ]);
+                let plen = u64::from_le_bytes([
+                    data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23],
+                ]) as usize;
+                let crc = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
+                (wseq, plen, crc, 28usize)
+            }
+            other => {
+                return Err(DbError::Corruption(format!(
+                    "unsupported MV state version {other}"
+                )));
+            }
+        };
+        if data.len() != hdr_len + payload_len {
+            return Err(DbError::Corruption(format!(
+                "MV '{}' state payload length mismatch",
+                self.def.name
+            )));
+        }
+        let payload = &data[hdr_len..];
+        let actual_crc = crc32c(payload);
+        if actual_crc != expected_crc {
+            return Err(DbError::Corruption(format!(
+                "MV '{}' state CRC32C mismatch (expected {expected_crc:#x}, got {actual_crc:#x})",
+                self.def.name
+            )));
+        }
+        let text = std::str::from_utf8(payload).map_err(|e| DbError::Corruption(e.to_string()))?;
+        let parsed = json::parse(text)?;
+        let mut groups = BTreeMap::new();
+        if let Some(arr) = parsed.get("groups").and_then(|x| x.as_array()) {
+            for item in arr {
+                let (key, entry) = MvGroupEntry::from_json(item, self.def.aggregates.len())?;
+                groups.insert(key, entry);
+            }
+        }
+        let mut mem_seen = HashMap::new();
+        if let Some(obj) = parsed.get("seen").and_then(|x| x.as_object()) {
+            for (k, v) in obj {
+                if let Some(rec) = SeenSpanRecord::from_json(v) {
+                    mem_seen.insert(decode_legacy_seen_key_str(k), rec);
+                }
+            }
+        }
+        let seen_sst_seq = parsed
+            .get("seen_sst_seq")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        // Legacy pre-TRA-53 MVs evicted `seen` entries once the map reached 200,000 keys.
+        // An upgraded MV whose inline legacy `seen` map is at/above the old 200k cap may have
+        // already evicted keys and double-counted LWW updates, so mark its coverage invalid (`TRA-53`).
+        let legacy_capped_seen = seen_sst_seq == 0 && mem_seen.len() >= 200_000;
+        self.groups = groups;
+        self.seen_store = SeenSpanStore {
+            mem: mem_seen,
+            runs: Vec::new(),
+        };
+        self.pending_runs.clear();
+        if let Some(entries) = parsed.get("seen_runs") {
+            let invalid = || DbError::Corruption("invalid MV seen run manifest".into());
+            for entry in entries.as_array().ok_or_else(invalid)? {
+                let pair = entry.as_array().ok_or_else(invalid)?;
+                let seq = pair.first().and_then(JsonValue::as_u64).ok_or_else(invalid)?;
+                let level = pair.get(1).and_then(JsonValue::as_u64).ok_or_else(invalid)?;
+                if seq == 0 || self.pending_runs.last().is_some_and(|(prev,_)| *prev >= seq) || level > 22 {
+                    return Err(invalid());
+                }
+                self.pending_runs.push((seq, level as u32));
+            }
+            if self.pending_runs.last().map(|e| e.0) != Some(seen_sst_seq) {
+                return Err(invalid());
+            }
+        } else if seen_sst_seq > 0 {
+            self.pending_runs.push((seen_sst_seq, 0));
+        }
+        self.has_retraction = parsed
+            .get("has_retraction")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        self.legacy_span_checkpoint = self.def.source_table == MvSourceTable::Spans
+            && parsed.get("erasure_aware").and_then(JsonValue::as_bool) != Some(true);
+        self.coverage_valid = if legacy_capped_seen {
+            false
+        } else {
+            parsed
+                .get("coverage_valid")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true)
+        };
+        self.state_corrupt = legacy_capped_seen
+            || parsed
+                .get("state_corrupt")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+        self.applied_raft_indices.clear();
+        self.applied_raft_steps.clear();
+        if let Some(obj) = parsed
+            .get("applied_raft_steps")
+            .and_then(|x| x.as_object())
+        {
+            for (k, val) in obj {
+                if let (Ok(sid), Some(arr)) = (k.parse::<u32>(), val.as_array())
+                    && let (Some(idx), Some(step_u64)) = (
+                        arr.first().and_then(JsonValue::as_u64),
+                        arr.get(1).and_then(JsonValue::as_u64),
+                    )
+                {
+                    let raw_step = u32::try_from(step_u64).unwrap_or(u32::MAX);
+                    let step = if raw_step > 0 && raw_step < 1024 {
+                        u32::MAX
+                    } else {
+                        raw_step
+                    };
+                    self.record_raft_step(sid, idx, step);
+                }
+            }
+        }
+        if let Some(obj) = parsed
+            .get("applied_raft_indices")
+            .and_then(|x| x.as_object())
+        {
+            for (k, val) in obj {
+                if let (Ok(sid), Some(idx)) = (k.parse::<u32>(), val.as_u64()) {
+                    self.applied_raft_indices
+                        .entry(sid)
+                        .and_modify(|v| *v = (*v).max(idx))
+                        .or_insert(idx);
+                    if self.applied_raft_steps.get(&sid).is_none_or(|&(si, _)| idx > si) {
+                        self.applied_raft_steps.insert(sid, (idx, u32::MAX));
+                    }
+                }
+            }
+        }
+        self.checkpoint_wal_seq = hdr_wal_seq;
+        self.wal_seq = hdr_wal_seq;
+        self.batches_since_checkpoint = 0;
+        self.recompute_total_count_rows();
+        Ok(())
+    }
+}
+
+/// Metadata snapshot of a `spans`-sourced Materialized View eligible for
+/// automatic transparent SQL query rewriting (ClickHouse Projections / Snowflake Smart Rewrite).
+#[derive(Debug, Clone)]
+pub struct MvRewriteCandidate {
+    pub def: MaterializedViewDef,
+    /// Exact total live span count summed across all groups via the MV's unconditional `COUNT` agg.
+    pub total_count_rows: u64,
+    /// True if any LWW retraction occurred (disallows non-retractable `min`/`max`/`uniq`/`quantile` rewrite).
+    pub has_retraction: bool,
+}
+
+/// Names and indexes are updated together under the catalog lock.
+#[derive(Default)]
+struct MvRegistry {
+    views: HashMap<String, LoadedMv>,
+    by_source: HashMap<MvSourceTable, BTreeSet<String>>,
+    by_target: HashMap<String, BTreeSet<String>>,
+}
+
+impl MvRegistry {
+    fn from_views(views: HashMap<String, LoadedMv>) -> Self {
+        let mut registry = Self::default();
+        for (_, mv) in views {
+            registry.insert(mv);
+        }
+        registry
+    }
+
+    fn insert(&mut self, mv: LoadedMv) {
+        let name = &mv.def.name;
+        let source = mv.def.source_table.clone();
+        self.by_source.entry(source).or_default().insert(name.clone());
+        if let Some(target) = &mv.def.target_table {
+            self.by_target.entry(target.clone()).or_default().insert(name.clone());
+        }
+        self.views.insert(name.clone(), mv);
+    }
+
+    fn remove(&mut self, name: &str) {
+        let Some(mv) = self.views.remove(name) else { return };
+        let key = mv.def.source_table.clone();
+        if let Some(names) = self.by_source.get_mut(&key) {
+            names.remove(name);
+            if names.is_empty() {
+                self.by_source.remove(&key);
+            }
+        }
+        if let Some(target) = &mv.def.target_table
+            && let Some(names) = self.by_target.get_mut(target)
+        {
+            names.remove(name);
+            if names.is_empty() {
+                self.by_target.remove(target);
+            }
+        }
+    }
+
+    fn count(&self, source: &MvSourceTable) -> usize {
+        self.by_source.get(source).map_or(0, BTreeSet::len)
+    }
+}
+
+/// Cumulative work counters. Take two samples to measure one batch or flush.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MvWorkStats {
+    pub definitions_cloned: usize,
+    pub views_visited: usize,
+    pub custom_rows_shared: usize,
+    pub flush_wal_syncs: usize,
+    /// MV groups copied into [`MvRow`]s by transparent-rewrite probes (`TRA-288`).
+    pub span_rewrite_rows_copied: usize,
+}
+
+
+/// Catalog and incremental execution engine for `AggregatingMergeTree` Materialized Views.
+pub struct MaterializedViewCatalog {
+    catalog_log: super::catalog_log::CatalogLog,
+    populations: populate::Populations,
+    data_dir: PathBuf,
+    states_dir: PathBuf,
+    checkpoint_every: AtomicUsize,
+    mv_count: AtomicUsize,
+    span_mv_count: AtomicUsize,
+    span_coverage_valid: AtomicBool,
+    // Separate from rewrite eligibility: direct reads can serve partial views, but
+    // never a pre-erasure snapshot while a rebuild is outstanding.
+    span_rebuild_pending: AtomicBool,
+    /// Cached sorted list of `Arc<MaterializedViewDef>` for unfiltered `spans`-sourced MVs with
+    /// an unconditional `COUNT(*)`, rebuilt only on MV DDL/open/import (`TRA-288`).
+    span_rewrite_defs_cache: RwLock<Arc<Vec<Arc<MaterializedViewDef>>>>,
+    /// Serializes MV disk persistence (`.seen.*.sst`, `.bin`, `.wal`) and hot backup snapshots
+    /// before taking `mvs`. Normal ingest and flush release the catalog write lock
+    /// during SST I/O; an erasure holds it through replacement to exclude DDL.
+    io_lock: std::sync::Mutex<()>,
+    // Score writers use disjoint files. DDL, flush, and backup lock both in this order.
+    score_io: std::sync::Mutex<()>,
+    mvs: RwLock<MvRegistry>,
+    span_count: AtomicUsize,
+    score_count: AtomicUsize,
+    dirty_wals: std::sync::Mutex<BTreeSet<String>>,
+    definitions_cloned: AtomicUsize,
+    views_visited: AtomicUsize,
+    custom_rows_shared: AtomicUsize,
+    flush_wal_syncs: AtomicUsize,
+    span_rewrite_rows_copied: AtomicUsize,
+    key_ring: RwLock<Option<KeyRing>>,
+}
+
+impl MaterializedViewCatalog {
+    /// Open or initialize `<data_dir>/mv_catalog.json` + `<data_dir>/mv_states/`.
+    ///
+    /// Loads each MV's latest atomic `.bin` checkpoint and replays any newer
+    /// CRC32C-verified `.wal` delta frames (quarantining corrupt unencrypted files instead of
+    /// bricking DB startup).
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_keyring(data_dir, None)
+    }
+
+    /// Open or initialize `<data_dir>/mv_catalog.json` + `<data_dir>/mv_states/` with optional
+    /// KMS `KeyRing` AES-256-GCM (`TAE2`) encryption-at-rest. Encrypted files fail closed on
+    /// missing/wrong key or tamper.
+    pub fn open_with_keyring(
+        data_dir: impl AsRef<Path>,
+        key_ring: Option<KeyRing>,
+    ) -> Result<Self> {
+        Self::open_with_keyring_opts(data_dir, key_ring, false)
+    }
+
+    pub fn open_with_keyring_opts(
+        data_dir: impl AsRef<Path>,
+        key_ring: Option<KeyRing>,
+        read_only: bool,
+    ) -> Result<Self> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let states_dir = data_dir.join("mv_states");
+        if !read_only {
+            fs::create_dir_all(&states_dir)?;
+        }
+
+        let active_kr = key_ring.as_ref().filter(|kr| kr.has_master_key());
+        let catalog_path = data_dir.join("mv_catalog.json");
+        let catalog_log = super::catalog_log::CatalogLog::new(&states_dir, "views");
+        let defs = if catalog_path.exists() {
+            match load_mv_catalog_defs(&catalog_path, active_kr, &catalog_log) {
+                MvLoadOutcome::Loaded(list) => list,
+                MvLoadOutcome::FailClosed(err) => return Err(err),
+                MvLoadOutcome::LegacyCorrupt(err) if read_only => return Err(err),
+                MvLoadOutcome::LegacyCorrupt(err) => {
+                    quarantine_corrupt_file(&catalog_path, &format!("mv_catalog: {err}"));
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut mvs = HashMap::new();
+        for def in defs {
+            if validate_identifier(&def.name).is_err() {
+                continue;
+            }
+            let mut loaded = LoadedMv::new(def);
+            let mut quarantined_on_open = false;
+            let state_path = states_dir.join(format!("{}.bin", loaded.def.name));
+            let wal_path = states_dir.join(format!("{}.wal", loaded.def.name));
+            if state_path.exists() {
+                match load_mv_state_file(&state_path, &mut loaded, active_kr) {
+                    MvLoadOutcome::Loaded(()) => {
+                        for (seq, level) in std::mem::take(&mut loaded.pending_runs) {
+                            let sst_path = mv_seen_sst_path(
+                                &states_dir,
+                                &loaded.def.name,
+                                seq,
+                            );
+                            match SeenSstHandle::open(
+                                &loaded.def.name,
+                                sst_path.clone(),
+                                seq,
+                                active_kr,
+                            ) {
+                                Ok(mut handle) => {
+                                    handle.level = level;
+                                    loaded.seen_store.runs.push(Arc::new(handle));
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    let is_kms_fail_closed = active_kr.is_some()
+                                        || msg.contains("AEAD")
+                                        || msg.contains("KMS");
+                                    if is_kms_fail_closed || read_only {
+                                        return Err(err);
+                                    }
+                                    // Plaintext missing/corrupt SST: quarantine `.sst`, `.bin`,
+                                    // and `.wal`, then persist `coverage_valid = false` cleanly
+                                    // so WAL replay or a second reopen cannot revive it.
+                                    if sst_path.exists() {
+                                        quarantine_corrupt_file(
+                                            &sst_path,
+                                            &format!("MV '{}' seen SST: {err}", loaded.def.name),
+                                        );
+                                    }
+                                    quarantine_corrupt_file(
+                                        &state_path,
+                                        &format!(
+                                            "MV '{}' snapshot invalidated by missing/corrupt seen SST: {err}",
+                                            loaded.def.name
+                                        ),
+                                    );
+                                    if wal_path.exists() {
+                                        quarantine_corrupt_file(
+                                            &wal_path,
+                                            &format!(
+                                                "MV '{}' WAL invalidated by missing/corrupt seen SST: {err}",
+                                                loaded.def.name
+                                            ),
+                                        );
+                                    }
+                                    let def_keep = loaded.def.clone();
+                                    loaded = LoadedMv::new(def_keep);
+                                    loaded.coverage_valid = false;
+                                    loaded.state_corrupt = true;
+                                    quarantined_on_open = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    MvLoadOutcome::FailClosed(err) => return Err(err),
+                    MvLoadOutcome::LegacyCorrupt(err) if read_only => return Err(err),
+                    MvLoadOutcome::LegacyCorrupt(err) => {
+                        quarantine_corrupt_file(
+                            &state_path,
+                            &format!("MV '{}' snapshot: {err}", loaded.def.name),
+                        );
+                    }
+                }
+            }
+            if quarantined_on_open && !read_only {
+                let bytes = loaded.encode_state_with_runs(&[]);
+                let disk_bytes = if let Some(kr) = active_kr {
+                    kr.encrypt(&mv_state_aad(&loaded.def.name), &bytes)?
+                } else {
+                    bytes
+                };
+                atomic_write_bytes(&state_path, &disk_bytes)?;
+                init_mv_wal_file(&wal_path)?;
+            } else if wal_path.exists() {
+                match replay_mv_wal_file(
+                    &wal_path,
+                    loaded.checkpoint_wal_seq,
+                    &mut loaded,
+                    active_kr,
+                    read_only,
+                ) {
+                    MvLoadOutcome::Loaded(()) => {}
+                    MvLoadOutcome::FailClosed(err) => return Err(err),
+                    MvLoadOutcome::LegacyCorrupt(err) if read_only => return Err(err),
+                    MvLoadOutcome::LegacyCorrupt(err) => {
+                        quarantine_corrupt_file(
+                            &wal_path,
+                            &format!("MV '{}' WAL: {err}", loaded.def.name),
+                        );
+                    }
+                }
+            }
+            if !read_only {
+                let _ = cleanup_mv_seen_sst_files(
+                    &states_dir,
+                    &loaded.def.name,
+                    &loaded.seen_store.runs,
+                );
+            }
+            mvs.insert(loaded.def.name.clone(), loaded);
+        }
+
+        let migrate = !read_only && mvs.values().any(|mv| mv.upgrade_snapshot);
+        let init_count = mvs.len();
+        let init_span_count = mvs
+            .values()
+            .filter(|mv| mv.def.source_table == MvSourceTable::Spans)
+            .count();
+        let has_any_span_mv = init_span_count > 0;
+        let init_span_cov = !has_any_span_mv
+            || mvs
+                .values()
+                .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
+        let init_rewrite_defs = Self::build_span_rewrite_defs_cache(&mvs);
+        let mvs = MvRegistry::from_views(mvs);
+        let catalog = Self {
+            data_dir,
+            states_dir,
+            catalog_log,
+            populations: Default::default(),
+            dirty_wals: Default::default(),
+            definitions_cloned: AtomicUsize::new(0),
+            views_visited: AtomicUsize::new(0),
+            custom_rows_shared: AtomicUsize::new(0),
+            flush_wal_syncs: AtomicUsize::new(0),
+            span_rewrite_rows_copied: AtomicUsize::new(0),
+            span_count: AtomicUsize::new(mvs.count(&MvSourceTable::Spans)),
+            score_count: AtomicUsize::new(mvs.count(&MvSourceTable::Scores)),
+            checkpoint_every: AtomicUsize::new(DEFAULT_MV_CHECKPOINT_EVERY),
+            mv_count: AtomicUsize::new(init_count),
+            span_mv_count: AtomicUsize::new(init_span_count),
+            span_coverage_valid: AtomicBool::new(init_span_cov),
+            span_rebuild_pending: AtomicBool::new(false),
+            span_rewrite_defs_cache: RwLock::new(Arc::new(init_rewrite_defs)),
+            io_lock: std::sync::Mutex::new(()),
+            score_io: std::sync::Mutex::new(()),
+            mvs: RwLock::new(mvs),
+            key_ring: RwLock::new(key_ring),
+        };
+        // First writable open normalizes interim v3 and MWD2 data only
+        // after all version checks and WAL replay have succeeded.
+        if migrate {
+            catalog.flush()?;
+        }
+        Ok(catalog)
+    }
+
+    fn build_span_rewrite_defs_cache(
+        mvs: &HashMap<String, LoadedMv>,
+    ) -> Vec<Arc<MaterializedViewDef>> {
+        let mut defs: Vec<Arc<MaterializedViewDef>> = mvs
+            .values()
+            .filter(|mv| {
+                mv.def.source_table == MvSourceTable::Spans
+                    && mv.def.where_filter.is_none()
+                    && mv.uncond_count_idx.is_some()
+            })
+            .map(|mv| Arc::new(mv.def.clone()))
+            .collect();
+        defs.sort_by(|a, b| a.name.cmp(&b.name));
+        defs
+    }
+
+    fn refresh_span_rewrite_cache_locked(&self, mvs: &HashMap<String, LoadedMv>) {
+        let span_cnt = mvs
+            .values()
+            .filter(|mv| mv.def.source_table == MvSourceTable::Spans)
+            .count();
+        self.span_mv_count.store(span_cnt, AtomicOrdering::Release);
+        let defs = Self::build_span_rewrite_defs_cache(mvs);
+        if let Ok(mut cache) = self.span_rewrite_defs_cache.write() {
+            *cache = Arc::new(defs);
+        }
+    }
+
+    /// O(1) snapshot of candidate `spans`-sourced MV definitions eligible for transparent SQL
+    /// query rewriting, without taking `mvs.read()`, cloning definitions, or walking groups.
+    pub fn list_span_rewrite_defs(&self) -> Arc<Vec<Arc<MaterializedViewDef>>> {
+        if self.span_mv_count.load(AtomicOrdering::Acquire) == 0 {
+            return Arc::new(Vec::new());
+        }
+        self.span_rewrite_defs_cache
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(Vec::new()))
+    }
+
+    /// Execute `f` while holding `io_lock` + `mvs.read()` so hot backups never observe a split
+    /// `.bin` / `.seen.<seq>.sst` pair mid-spill (`TRA-53`).
+    pub fn with_consistent_snapshot_lock<T, F: FnOnce() -> Result<T>>(&self, f: F) -> Result<T> {
+        let _io_guard = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _read_guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        f()
+    }
+
+    /// Live-rotate or attach the KMS `KeyRing` used to encrypt future MV catalog, state & WAL writes.
+    pub fn set_key_ring(&self, key_ring: Option<KeyRing>) {
+        if let Ok(mut g) = self.key_ring.write() {
+            *g = key_ring;
+        }
+    }
+
+    /// Return a clone of the currently attached KMS `KeyRing`, if any.
+    pub fn key_ring_clone(&self) -> Option<KeyRing> {
+        self.key_ring.read().ok().and_then(|g| g.clone())
+    }
+
+    #[inline]
+    fn active_master_key_ring(&self) -> Option<KeyRing> {
+        self.key_ring
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|kr| kr.has_master_key())
+    }
+
+    /// O(1) lock-free check (~2 ns) returning `true` iff at least one MV is registered.
+    #[inline]
+    pub fn has_mvs(&self) -> bool {
+        self.mv_count.load(AtomicOrdering::Acquire) > 0 || self.populations.any()
+    }
+
+    pub(crate) fn has_legacy_invalidated_spans(&self) -> Result<bool> {
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(guard.views.values().any(|mv| mv.legacy_span_checkpoint && !mv.coverage_valid))
+    }
+
+    pub(crate) fn set_span_rebuild_pending(&self, pending: bool) {
+        self.span_rebuild_pending.store(pending, AtomicOrdering::Release);
+    }
+
+    pub(crate) fn span_rebuild_pending(&self) -> bool {
+        self.span_rebuild_pending.load(AtomicOrdering::Acquire)
+    }
+
+    pub(crate) fn ensure_span_views_ready(&self) -> Result<()> {
+        if self.span_rebuild_pending() {
+            return Err(DbError::QueryExec("span views awaiting erasure rebuild".into()));
+        }
+        Ok(())
+    }
+
+    /// Replace, rather than merge, both the groups and the LWW history. The engine
+    /// fences ingestion and records durable rebuild intent before erasing spans.
+    pub(crate) fn rebuild_span_views(
+        &self,
+        kr: Option<&KeyRing>,
+        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        let _io_guard = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut guard = self
+            .mvs
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut replacements = Vec::new();
+        for (name, mv) in guard.views.iter_mut() {
+            if mv.def.source_table == MvSourceTable::Spans {
+                let mut fresh = LoadedMv::new(mv.def.clone());
+                fresh.wal_seq = mv.wal_seq.max(mv.seen_store.sst_seq()).saturating_add(1);
+                fresh.coverage_valid = false;
+                replacements.push((name, mv, fresh));
+            }
+        }
+        let spill = |fresh: &mut LoadedMv| -> Result<()> {
+            if fresh.seen_store.mem_len() > 0 {
+                let seq = fresh.wal_seq.max(fresh.seen_store.sst_seq().saturating_add(1));
+                let obsolete = fresh.seen_store.spill(&self.states_dir, &fresh.def.name, seq, kr)?;
+                for old_path in obsolete {
+                    remove_file_if_exists(&old_path)?;
+                }
+                fresh.wal_seq = seq;
+            }
+            Ok(())
+        };
+        let empty = HashMap::new();
+        let mut groups = HashSet::new();
+        let mut seen = Vec::new();
+        scan(&mut |batch| {
+            for (_, _, fresh) in &mut replacements {
+                // The scan emits each LWW winner once, including tombstone
+                // watermarks. No lookups against earlier spills are necessary.
+                for span in batch {
+                    fresh.ingest_span_tracked(span, &empty, &mut groups, &mut seen);
+                    groups.clear();
+                    seen.clear();
+                    if fresh.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD {
+                        spill(fresh)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        for (name, mv, mut fresh) in replacements {
+            spill(&mut fresh)?;
+            fresh.seen_store.mem = HashMap::new();
+            fresh.checkpoint_wal_seq = fresh.wal_seq;
+            let bytes = fresh.encode_state_with_runs(&fresh.seen_store.runs);
+            self.write_mv_state_file_with_kr(name, &bytes, kr)?;
+            self.reset_wal(name)?;
+            cleanup_mv_seen_sst_files(&self.states_dir, name, &fresh.seen_store.runs)?;
+            *mv = fresh;
+        }
+        self.span_coverage_valid.store(false, AtomicOrdering::Release);
+        Ok(())
+    }
+
+    /// Mark span-table MV coverage invalid on all currently registered span MVs
+    /// (called when an untracked bulk delete, TTL purge, or external cold-storage mount
+    /// bypasses `on_spans_ingested`) and durably persist the invalidation into each MV's WAL.
+    /// Newly created or freshly `POPULATE`d MVs start valid.
+    pub fn invalidate_span_coverage(&self) {
+        let Ok(_io) = self.io_lock.lock() else { return };
+        self.span_coverage_valid
+            .store(false, AtomicOrdering::Release);
+        if !self.has_mvs() {
+            return;
+        }
+        let mut dirty_wal: Vec<(String, u64, Vec<u8>)> = Vec::new();
+        if let Ok(mut guard) = self.mvs.write() {
+            let empty_groups = HashSet::new();
+            for mv in guard.views.values_mut() {
+                if mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid {
+                    mv.coverage_valid = false;
+                    let frame_seq = mv.wal_seq;
+                    mv.wal_seq = mv.wal_seq.saturating_add(1);
+                    let payload = mv.encode_wal_delta_payload(&empty_groups, &[]);
+                    dirty_wal.push((mv.def.name.clone(), frame_seq, payload));
+                }
+            }
+        }
+        for (name, frame_seq, payload) in dirty_wal {
+            let _ = self.append_mv_wal_delta(&name, frame_seq, &payload, true);
+        }
+    }
+
+    /// Mark all span-table MVs as corrupted/incomplete (e.g. after a post-commit MV ingest
+    /// or tombstone retraction error), durably refusing both transparent rewrites and direct
+    /// reads until rebuilt via `CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE`.
+    pub fn invalidate_span_state_corrupt(&self) {
+        self.span_coverage_valid
+            .store(false, AtomicOrdering::Release);
+        if !self.has_mvs() {
+            return;
+        }
+        let Ok(_io_guard) = self.io_lock.lock() else {
+            return;
+        };
+        let mut dirty_wal: Vec<(String, u64, Vec<u8>)> = Vec::new();
+        if let Ok(mut guard) = self.mvs.write() {
+            let empty_groups = HashSet::new();
+            for mv in guard.views.values_mut() {
+                if mv.def.source_table == MvSourceTable::Spans
+                    && (mv.coverage_valid || !mv.state_corrupt)
+                {
+                    mv.coverage_valid = false;
+                    mv.state_corrupt = true;
+                    let frame_seq = mv.wal_seq;
+                    mv.wal_seq = mv.wal_seq.saturating_add(1);
+                    let payload = mv.encode_wal_delta_payload(&empty_groups, &[]);
+                    dirty_wal.push((mv.def.name.clone(), frame_seq, payload));
+                }
+            }
+        }
+        for (name, frame_seq, payload) in dirty_wal {
+            let _ = self.append_mv_wal_delta(&name, frame_seq, &payload, true);
+        }
+    }
+
+    /// Returns `true` when at least one span MV may be eligible for transparent query rewriting.
+    #[inline]
+    pub fn is_span_coverage_valid(&self) -> bool {
+        self.span_coverage_valid.load(AtomicOrdering::Acquire)
+    }
+
+    /// List unfiltered `spans`-sourced MVs that maintain an unconditional `COUNT(*)` aggregate
+    /// (enabling O(1) exact row-count coverage proof before transparent SQL query rewriting!).
+    pub fn list_span_rewrite_candidates(&self) -> Result<Vec<MvRewriteCandidate>> {
+        if !self.has_spans_mvs() {
+            return Ok(Vec::new());
+        }
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut out = Vec::new();
+        if self.span_rebuild_pending() {
+            return Ok(out);
+        }
+        for mv in guard.views.values() {
+            if !mv.coverage_valid
+                || mv.def.source_table != MvSourceTable::Spans
+                || mv.def.where_filter.is_some()
+                || mv.uncond_count_idx.is_none()
+            {
+                continue;
+            }
+            out.push(MvRewriteCandidate {
+                def: mv.def.clone(),
+                total_count_rows: mv.total_count_rows,
+                has_retraction: mv.has_retraction,
+            });
+        }
+        out.sort_by(|a, b| a.def.name.cmp(&b.def.name));
+        Ok(out)
+    }
+
+    /// Atomically verify coverage (`coverage_valid && total_count_rows == expected_live_span_count`)
+    /// AND snapshot scoped [`MvRow`]s for a `spans`-sourced MV under a SINGLE `mvs.read()` lock
+    /// acquisition — eliminating any TOCTOU window between candidate inspection and row reads!
+    pub fn query_span_rewrite_candidate_and_rows(
+        &self,
+        mv_name: &str,
+        expected_live_span_count: u64,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+    ) -> Result<Option<(MvRewriteCandidate, Vec<MvRow>)>> {
+        self.query_span_rewrite_candidate_and_rows_checked(
+            mv_name,
+            expected_live_span_count,
+            caller_tenant,
+            is_admin,
+            false,
+        )
+    }
+
+    /// Same as [`Self::query_span_rewrite_candidate_and_rows`], but when
+    /// `requires_no_retraction` is set (the query reads a non-retractable `min`/`max`/`uniq`/
+    /// `quantile` state) an MV with `has_retraction` is rejected under the same lock BEFORE any
+    /// group is copied, so an MV that cannot answer costs O(1), not O(groups) (`TRA-288`).
+    pub fn query_span_rewrite_candidate_and_rows_checked(
+        &self,
+        mv_name: &str,
+        expected_live_span_count: u64,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+        requires_no_retraction: bool,
+    ) -> Result<Option<(MvRewriteCandidate, Vec<MvRow>)>> {
+        if !self.has_spans_mvs() {
+            return Ok(None);
+        }
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(resolved) = find_mv_key(&guard, mv_name) else {
+            return Ok(None);
+        };
+        let mv = &guard.views[&resolved];
+        if self.span_rebuild_pending()
+            || !mv.coverage_valid
+            || mv.def.source_table != MvSourceTable::Spans
+            || mv.def.where_filter.is_some()
+        {
+            return Ok(None);
+        }
+        if !is_admin
+            && let Some(ref mt) = mv.def.tenant_scope
+            && !caller_tenant.is_some_and(|ct| ct.eq_ignore_ascii_case(mt))
+        {
+            return Ok(None);
+        }
+        if mv.uncond_count_idx.is_none() {
+            return Ok(None);
+        }
+        let total = mv.total_count_rows;
+        if total != expected_live_span_count {
+            return Ok(None);
+        }
+        if requires_no_retraction && mv.has_retraction {
+            return Ok(None);
+        }
+        let mut rows = mv.query_rows();
+        self.span_rewrite_rows_copied
+            .fetch_add(rows.len(), AtomicOrdering::Relaxed);
+        if !is_admin
+            && let Some(ct) = caller_tenant
+        {
+            rows.retain(|row| {
+                for col in ["project_id", "tenant_id", "org_id"] {
+                    if let Some(val) = row.group_keys.get(col)
+                        && let Some(s) = val.as_str()
+                        && !s.is_empty()
+                    {
+                        return s.eq_ignore_ascii_case(ct);
+                    }
+                }
+                mv.def
+                    .tenant_scope
+                    .as_deref()
+                    .is_some_and(|mt| mt.eq_ignore_ascii_case(ct))
+            });
+        }
+        let cand = MvRewriteCandidate {
+            def: mv.def.clone(),
+            total_count_rows: total,
+            has_retraction: mv.has_retraction,
+        };
+        Ok(Some((cand, rows)))
+    }
+
+    /// Configure how many incremental WAL batches accumulate before writing a
+    /// compacted `.bin` checkpoint (default `64`).
+    pub fn with_checkpoint_every(self, n: usize) -> Self {
+        self.set_checkpoint_every(n);
+        self
+    }
+
+    pub fn set_checkpoint_every(&self, n: usize) {
+        self.checkpoint_every
+            .store(n.max(1), AtomicOrdering::Relaxed);
+    }
+
+    fn validate_definition(def: &MaterializedViewDef) -> Result<()> {
+        validate_identifier(&def.name)?;
+        if is_reserved_table_name(&def.name) {
+            return Err(DbError::InvalidArgument(format!(
+                "cannot create materialized view with reserved built-in name '{}'",
+                def.name
+            )));
+        }
+        if let Some(ref target) = def.target_table {
+            validate_identifier(target)?;
+            if is_reserved_table_name(target) {
+                return Err(DbError::InvalidArgument(format!(
+                    "cannot target reserved built-in table '{}' from materialized view '{}'",
+                    target, def.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_definition(&self, loaded: &LoadedMv) -> Result<()> {
+        let path = self.data_dir.join("mv_catalog.json");
+        let kr = self.active_master_key_ring();
+        if path.try_exists()? {
+            self.catalog_log.append(&loaded.def.name, None, Some(loaded.def.to_json()), kr.as_ref())?;
+        } else {
+            let mut root = BTreeMap::new();
+            root.insert("version".into(), JsonValue::Int(1));
+            root.insert("views".into(), JsonValue::Array(vec![loaded.def.to_json()]));
+            self.catalog_log.checkpoint(&path, root, MV_CATALOG_AAD, kr.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Register a new incremental Materialized View. Rejects reserved built-in
+    /// table names (`is_reserved_table_name`) for both `def.name` and `def.target_table`.
+    pub fn create_mv(&self, def: MaterializedViewDef, if_not_exists: bool) -> Result<()> {
+        self.create_mv_with_status(def, if_not_exists).map(|_| ())
+    }
+
+    /// Return whether an existing MV has already durably applied `(shard_id, raft_index, step)`
+    /// (or was created at/after it). Used by DDL replay guards (`TRA-396`).
+    pub(crate) fn is_mv_raft_step_applied(
+        &self,
+        name: &str,
+        shard_id: u32,
+        raft_index: u64,
+        step: u32,
+    ) -> bool {
+        let Ok(guard) = self.mvs.read() else {
+            return false;
+        };
+        guard
+            .views
+            .get(name)
+            .is_some_and(|mv| mv.is_raft_step_applied(shard_id, raft_index, step))
+    }
+
+    /// Return true only to the creator, so a concurrent no-op never runs POPULATE.
+    pub(crate) fn create_mv_with_status(
+        &self,
+        def: MaterializedViewDef,
+        if_not_exists: bool,
+    ) -> Result<bool> {
+        let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
+        self.create_mv_with_status_at_step(def, if_not_exists, raft_step)
+    }
+
+    pub(crate) fn create_mv_with_status_at_step(
+        &self,
+        def: MaterializedViewDef,
+        if_not_exists: bool,
+        raft_step: Option<(u32, u64, u32)>,
+    ) -> Result<bool> {
+        Self::validate_definition(&def)?;
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Some(existing) = guard.views.get(&def.name) {
+            if let Some((sid, ridx, step)) = raft_step
+                && existing.is_raft_step_applied(sid, ridx, step)
+            {
+                return Ok(false);
+            }
+            check_create_owner(
+                &def.name,
+                existing.def.owner_role.as_deref(),
+                existing.def.tenant_scope.as_deref(),
+                def.owner_role.as_deref(),
+                def.tenant_scope.as_deref(),
+            )?;
+            if if_not_exists {
+                return Ok(false);
+            }
+            return Err(DbError::InvalidArgument(format!(
+                "materialized view '{}' already exists",
+                def.name
+            )));
+        }
+        drop(guard);
+        let is_spans_mv = def.source_table == MvSourceTable::Spans;
+        let mut loaded = LoadedMv::new(def);
+        if let Some((sid, ridx, step)) = raft_step {
+            loaded.record_raft_step(sid, ridx, step);
+        }
+        let state_bytes = loaded.encode_state_bin();
+        self.write_mv_state_file(&loaded.def.name, &state_bytes)?;
+        self.reset_wal(&loaded.def.name)?;
+        self.persist_definition(&loaded)?;
+        let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard.insert(loaded);
+        self.update_source_counts(&guard);
+        if is_spans_mv {
+            self.span_coverage_valid.store(true, AtomicOrdering::Release);
+        }
+        Ok(true)
+    }
+
+    /// Drop a Materialized View by name (or target table name) and remove BOTH
+    /// its `.bin` checkpoint and `.wal` files.
+    pub fn drop_mv(&self, name_or_target: &str) -> Result<bool> {
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let key = find_mv_key(&guard, name_or_target);
+        let Some(mv_name) = key else {
+            return Ok(false);
+        };
+        drop(guard);
+        self.catalog_log.append(&mv_name, None, None, self.active_master_key_ring().as_ref())?;
+        let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard.remove(&mv_name);
+        self.mark_wal_clean(&mv_name)?;
+        self.update_source_counts(&guard);
+        let has_any_span = guard
+            .views
+            .values()
+            .any(|mv| mv.def.source_table == MvSourceTable::Spans);
+        let span_cov = !has_any_span
+            || guard
+                .views
+                .values()
+                .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
+        self.span_coverage_valid
+            .store(span_cov, AtomicOrdering::Release);
+        drop(guard);
+        remove_file_if_exists(&self.state_path(&mv_name))?;
+        remove_file_if_exists(&self.wal_path(&mv_name))?;
+        let _ = cleanup_mv_seen_sst_files(&self.states_dir, &mv_name, &[]);
+        Ok(true)
+    }
+
+    /// Drop a Materialized View after verifying `check_owner_access` (P0 #6).
+    pub fn drop_mv_checked(
+        &self,
+        name_or_target: &str,
+        caller_role: Option<&str>,
+        is_admin: bool,
+        caller_tenant: Option<&str>,
+    ) -> Result<bool> {
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(mv_name) = find_mv_key(&guard, name_or_target) else {
+            return Ok(false);
+        };
+        if let Some(mv) = guard.views.get(&mv_name) {
+            mv.def
+                .check_owner_access(caller_role, is_admin, caller_tenant)?;
+        }
+        drop(guard);
+        self.catalog_log.append(&mv_name, None, None, self.active_master_key_ring().as_ref())?;
+        let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard.remove(&mv_name);
+        self.mark_wal_clean(&mv_name)?;
+        self.update_source_counts(&guard);
+        let has_any_span = guard
+            .views
+            .values()
+            .any(|mv| mv.def.source_table == MvSourceTable::Spans);
+        let span_cov = !has_any_span
+            || guard
+                .views
+                .values()
+                .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
+        self.span_coverage_valid
+            .store(span_cov, AtomicOrdering::Release);
+        drop(guard);
+        remove_file_if_exists(&self.state_path(&mv_name))?;
+        remove_file_if_exists(&self.wal_path(&mv_name))?;
+        let _ = cleanup_mv_seen_sst_files(&self.states_dir, &mv_name, &[]);
+        Ok(true)
+    }
+
+    /// List all registered Materialized View definitions sorted by name.
+    pub fn list_mvs(&self) -> Result<Vec<MaterializedViewDef>> {
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.definitions_cloned.fetch_add(guard.views.len(), AtomicOrdering::Relaxed);
+        let mut out: Vec<MaterializedViewDef> = guard.views.values().map(|m| m.def.clone()).collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Look up a Materialized View definition by MV name or `TO <target_table>` name.
+    pub fn get_mv(&self, name_or_target: &str) -> Result<Option<MaterializedViewDef>> {
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(find_mv_key(&guard, name_or_target)
+            .and_then(|k| guard.views.get(&k))
+            .map(|m| {
+                self.definitions_cloned.fetch_add(1, AtomicOrdering::Relaxed);
+                m.def.clone()
+            }))
+    }
+
+    /// O(1) lock-free check whether at least one `spans`-sourced incremental MV is registered.
+    #[inline]
+    pub fn has_spans_mvs(&self) -> bool {
+        self.span_count.load(AtomicOrdering::Acquire) != 0 || self.populations.active(&MvSourceTable::Spans)
+    }
+
+    pub fn has_scores_mvs(&self) -> bool {
+        self.score_count.load(AtomicOrdering::Acquire) != 0 || self.populations.active(&MvSourceTable::Scores)
+    }
+
+    pub fn has_custom_mvs(&self, table: &str) -> bool {
+        if !self.has_mvs() {
+            return false;
+        }
+        let source = MvSourceTable::Custom(table.to_owned());
+        self.populations.active(&source) || self.mvs.read().map_or(true, |g| g.count(&source) > 0)
+    }
+
+    fn update_source_counts(&self, registry: &MvRegistry) {
+        self.span_count.store(registry.count(&MvSourceTable::Spans), AtomicOrdering::Release);
+        self.score_count.store(registry.count(&MvSourceTable::Scores), AtomicOrdering::Release);
+        self.mv_count.store(registry.views.len(), AtomicOrdering::Release);
+        self.refresh_span_rewrite_cache_locked(&registry.views);
+    }
+
+    pub fn work_stats(&self) -> MvWorkStats {
+        MvWorkStats {
+            definitions_cloned: self.definitions_cloned.load(AtomicOrdering::Relaxed),
+            views_visited: self.views_visited.load(AtomicOrdering::Relaxed),
+            custom_rows_shared: self.custom_rows_shared.load(AtomicOrdering::Relaxed),
+            flush_wal_syncs: self.flush_wal_syncs.load(AtomicOrdering::Relaxed),
+            span_rewrite_rows_copied: self.span_rewrite_rows_copied.load(AtomicOrdering::Relaxed),
+        }
+    }
+
+    /// Returns `true` if any registered `spans`-sourced MV references heavy payload columns
+    /// (`input`, `output`, `output_text`, `tool_args`, `tool_result`, `attributes_extra`)
+    /// that get offloaded to Merkle-DAG before commit.
+    pub fn spans_mvs_need_payloads(&self) -> bool {
+        if self.populations.active(&MvSourceTable::Spans) {return true;}
+        const HEAVY_PAYLOAD_KEYS: &[&str] = &[
+            "input",
+            "output",
+            "output_text",
+            "tool_args",
+            "tool_result",
+            "attributes_extra",
+        ];
+        self.spans_mvs_reference_any_key(HEAVY_PAYLOAD_KEYS)
+    }
+
+    /// Returns `true` if any registered `spans`-sourced MV references small attribute map columns
+    /// (`attrs_string`, `metadata`, `resource_attrs`) which are only offloaded when >= 4 KiB.
+    pub fn spans_mvs_need_attr_maps(&self) -> bool {
+        const ATTR_MAP_KEYS: &[&str] = &["attrs_string", "metadata", "resource_attrs"];
+        self.spans_mvs_reference_any_key(ATTR_MAP_KEYS)
+    }
+
+    fn spans_mvs_reference_any_key(&self, keys: &[&str]) -> bool {
+        fn expr_mentions_key(s: &str, keys: &[&str]) -> bool {
+            let low = s.to_ascii_lowercase();
+            for k in keys {
+                let mut start = 0usize;
+                while let Some(pos) = low[start..].find(k) {
+                    let abs = start + pos;
+                    let before_ok = abs == 0
+                        || !(low.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                            || low.as_bytes()[abs - 1] == b'_');
+                    let after = abs + k.len();
+                    let after_ok = after >= low.len()
+                        || !(low.as_bytes()[after].is_ascii_alphanumeric()
+                            || low.as_bytes()[after] == b'_');
+                    if before_ok && after_ok {
+                        return true;
+                    }
+                    start = abs + 1;
+                }
+            }
+            false
+        }
+        fn filter_mentions_key(f: &MvFilter, keys: &[&str]) -> bool {
+            match f {
+                MvFilter::IsNotNull(c)
+                | MvFilter::IsNotEmpty(c)
+                | MvFilter::Equals { field: c, .. }
+                | MvFilter::NotEquals { field: c, .. }
+                | MvFilter::GreaterThan { field: c, .. }
+                | MvFilter::GreaterOrEqual { field: c, .. }
+                | MvFilter::LessThan { field: c, .. }
+                | MvFilter::LessOrEqual { field: c, .. } => expr_mentions_key(c, keys),
+                MvFilter::And(items) | MvFilter::Or(items) => {
+                    items.iter().any(|it| filter_mentions_key(it, keys))
+                }
+                MvFilter::Not(inner) => filter_mentions_key(inner, keys),
+            }
+        }
+        let Ok(guard) = self.mvs.read() else {
+            return true;
+        };
+        for name in guard.by_source.get(&MvSourceTable::Spans).into_iter().flatten() {
+            let mv = &guard.views[name];
+            for gk in &mv.def.group_by_keys {
+                let needs = match gk {
+                    MvGroupKey::Column(c) => expr_mentions_key(c, keys),
+                    MvGroupKey::TimeBucket { column, .. } => expr_mentions_key(column, keys),
+                    MvGroupKey::Attribute { key, .. } => expr_mentions_key(key, keys),
+                    MvGroupKey::Expr { expr, .. } => expr_mentions_key(expr, keys),
+                };
+                if needs {
+                    return true;
+                }
+            }
+            for agg in &mv.def.aggregates {
+                if expr_mentions_key(&agg.expr, keys) {
+                    return true;
+                }
+                if let MvAggregateFunc::ArgMax { arg_expr } | MvAggregateFunc::ArgMin { arg_expr } =
+                    &agg.func
+                    && expr_mentions_key(arg_expr, keys)
+                {
+                    return true;
+                }
+                if let Some(ref cond) = agg.condition
+                    && filter_mentions_key(cond, keys)
+                {
+                    return true;
+                }
+            }
+            if let Some(ref wf) = mv.def.where_filter
+                && filter_mentions_key(wf, keys)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn mark_wal_clean(&self, name: &str) -> Result<()> {
+        self.dirty_wals.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?.remove(name);
+        Ok(())
+    }
+
+    fn reset_wal(&self, name: &str) -> Result<()> {
+        init_mv_wal_file(&self.wal_path(name))?;
+        self.mark_wal_clean(name)
+    }
+
+    /// A buffered frame stays dirty until a successful sync or checkpoint.
+    /// Serialize with the span writer so a concurrent append cannot be lost.
+    pub fn sync_all_wals(&self) -> Result<()> {
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut names = self.dirty_wals.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        while let Some(name) = names.first() {
+            let file = OpenOptions::new().write(true).open(self.wal_path(name))?;
+            self.flush_wal_syncs.fetch_add(1, AtomicOrdering::Relaxed);
+            file.sync_data()?;
+            names.pop_first();
+        }
+        Ok(())
+    }
+
+    /// Update spans MVs with LWW dedup/retraction. WAL deltas carry touched
+    /// groups. Checkpoints serialize all groups and spill pending identities
+    /// into immutable runs, with amortized logarithmic merge work per key.
+    pub fn on_spans_ingested(&self, spans: &[Span]) -> Result<usize> {
+        self.on_spans_ingested_with_sync(spans, true)
+    }
+
+    /// Same as [`Self::on_spans_ingested`], allowing callers backed by an already-fsynced
+    /// main `WriteAheadLog` + `mv_watermark.lsn` to buffer MV `.wal` frames without paying
+    /// N serial `fsync()` calls per ingest batch (synced on flush/checkpoint!).
+    pub fn on_spans_ingested_with_sync(&self, spans: &[Span], sync_wal: bool) -> Result<usize> {
+        if spans.is_empty() || !self.has_spans_mvs() {
+            return Ok(0);
+        }
+        let active_kr = self.active_master_key_ring();
+        let checkpoint_every = self.checkpoint_every.load(AtomicOrdering::Relaxed).max(1);
+        let _io_guard = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        self.populations.capture_spans(spans);
+        let names: Vec<_> = {
+            let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            guard.by_source.get(&MvSourceTable::Spans).into_iter().flatten().cloned().collect()
+        };
+        self.views_visited.fetch_add(names.len(), AtomicOrdering::Relaxed);
+        let mut total_updates = 0;
+        for name in names {
+            total_updates += self.apply_spans(&name, spans, active_kr.as_ref(), checkpoint_every, sync_wal, false)?;
+        }
+        Ok(total_updates)
+    }
+
+    // The caller owns io_lock, serializing this source against DDL, backup,
+    // flush and competing feeds. No registry guard crosses disk I/O.
+    fn apply_spans(
+        &self,
+        name: &str,
+        spans: &[Span],
+        kr: Option<&KeyRing>,
+        checkpoint_every: usize,
+        sync: bool,
+        populate: bool,
+    ) -> Result<usize> {
+        let lookup = {
+            let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mv = &guard.views[name];
+            if !populate && mv.state_corrupt {
+                return Ok(0);
+            }
+            mv.seen_store
+                .lookup_for_mv(spans, mv.def.const_array_join_expansion_count())
+        };
+        let prefetched = match lookup.read(kr) {
+            Ok(entries) => entries,
+            Err((run, err)) => {
+                if populate || kr.is_some() || run.encrypted {
+                    return Err(err);
+                }
+                // Invalidate coverage before detaching a damaged plaintext
+                // run. Preserve all other runs, and do not count an update
+                // whose previous contribution cannot be established.
+                self.span_coverage_valid.store(false, AtomicOrdering::Release);
+                {
+                    let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    let mv = guard.views.get_mut(name).expect("registered span MV");
+                    mv.coverage_valid = false;
+                    mv.state_corrupt = true;
+                    mv.seen_store.runs.retain(|r| r.seq != run.seq);
+                    mv.wal_seq = mv.wal_seq.saturating_add(1);
+                }
+                quarantine_corrupt_file(&run.path, &format!("MV '{name}' corrupt seen SST block: {err}"));
+                self.checkpoint_one(name, kr)?;
+                return Ok(0);
+            }
+        };
+        let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mv = guard.views.get_mut(name).expect("registered span MV");
+        let restore_coverage = populate && (!mv.coverage_valid || mv.state_corrupt);
+        if populate {
+            mv.coverage_valid = true;
+            mv.state_corrupt = false;
+        }
+        let mut groups = HashSet::new();
+        let mut seen = Vec::new();
+        let matched = spans
+            .iter()
+            .filter(|sp| {
+                (sp.is_lww_deleted() || mv.def.span_matches_live_scope(sp))
+                    && mv.ingest_span_tracked(sp, &prefetched, &mut groups, &mut seen)
+            })
+            .count();
+        if matched == 0 && !restore_coverage {
+            return Ok(0);
+        }
+        let seq = mv.wal_seq;
+        mv.wal_seq = mv.wal_seq.saturating_add(1);
+        mv.batches_since_checkpoint += 1;
+        if populate
+            || mv.batches_since_checkpoint >= checkpoint_every
+            || mv.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD
+        {
+            drop(guard);
+            self.checkpoint_one(name, kr)?;
+        } else {
+            let payload = mv.encode_wal_delta_payload(&groups, &seen);
+            drop(guard);
+            self.append_mv_wal_delta_with_kr(name, seq, &payload, sync, kr)?;
+        }
+        Ok(matched)
+    }
+
+    fn checkpoint_one(&self, name: &str, kr: Option<&KeyRing>) -> Result<()> {
+        let (seq, mut store) = {
+            let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mv = guard.views.get_mut(name).expect("registered MV");
+            mv.wal_seq = mv.wal_seq.max(mv.seen_store.sst_seq().saturating_add(1));
+            (
+                mv.wal_seq,
+                SeenSpanStore {
+                    mem: mv.seen_store.mem.clone(),
+                    runs: mv.seen_store.runs.clone(),
+                },
+            )
+        };
+        let obsolete = store.spill(&self.states_dir, name, seq, kr)?;
+        let bytes = {
+            let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            guard.views[name].encode_state_with_runs(&store.runs)
+        };
+        self.write_mv_state_file_with_kr(name, &bytes, kr)?;
+        // The atomic checkpoint now references all replacement runs.
+        // A failure before this point leaves the old generation intact.
+        {
+            let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mv = guard.views.get_mut(name).expect("registered MV");
+            mv.seen_store = store;
+            mv.checkpoint_wal_seq = seq;
+            mv.batches_since_checkpoint = 0;
+            mv.upgrade_snapshot = false;
+        }
+        self.reset_wal(name)?;
+        for path in obsolete {
+            remove_file_if_exists(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Apply a batch of score upserts to one registered `scores`-sourced MV with
+    /// LWW dedup/retraction and multi-run SST persistence (`TRA-310`).
+    fn apply_scores(
+        &self,
+        name: &str,
+        scores: &[EvalScore],
+        keys: &[Vec<u8>],
+        kr: Option<&KeyRing>,
+        checkpoint_every: usize,
+        populate: bool,
+    ) -> Result<usize> {
+        let lookup = {
+            let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            guard.views[name].seen_store.lookup_keys(keys)
+        };
+        let prefetched_seen = lookup.read(kr).map_err(|(_, err)| err)?;
+        let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mv = guard.views.get_mut(name).expect("registered score MV");
+        if populate {
+            mv.coverage_valid = true;
+            mv.state_corrupt = false;
+        }
+        let mut matched = 0usize;
+        let mut touched_groups = HashSet::new();
+        let mut touched_seen = Vec::new();
+        for score in scores {
+            if mv.ingest_score_tracked(score, &prefetched_seen, &mut touched_groups, &mut touched_seen) {
+                matched += 1;
+            }
+        }
+        if matched == 0 {
+            return Ok(0);
+        }
+        let frame_seq = mv.wal_seq;
+        mv.wal_seq = mv.wal_seq.saturating_add(1);
+        mv.batches_since_checkpoint += 1;
+        if populate
+            || mv.batches_since_checkpoint >= checkpoint_every
+            || mv.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD
+        {
+            drop(guard);
+            self.checkpoint_one(name, kr)?;
+        } else {
+            let payload = mv.encode_wal_delta_payload(&touched_groups, &touched_seen);
+            drop(guard);
+            self.append_mv_wal_delta_with_kr(name, frame_seq, &payload, true, kr)?;
+        }
+        Ok(matched)
+    }
+
+    /// O(batch) real-time incremental update of all `scores`-sourced MVs with
+    /// idempotent LWW dedup/retraction and O(batch) `.wal` delta persistence (`TRA-310`).
+    pub fn on_scores_ingested(&self, scores: &[EvalScore]) -> Result<usize> {
+        if scores.is_empty() || !self.has_scores_mvs() {
+            return Ok(0);
+        }
+        let active_kr = self.active_master_key_ring();
+        let checkpoint_every = self.checkpoint_every.load(AtomicOrdering::Relaxed).max(1);
+        let _scores = self
+            .score_io
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.populations.capture_scores(scores);
+        let names: Vec<_> = {
+            let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            guard
+                .by_source
+                .get(&MvSourceTable::Scores)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect()
+        };
+        if names.is_empty() {
+            return Ok(0);
+        }
+        self.views_visited.fetch_add(names.len(), AtomicOrdering::Relaxed);
+        let keys: Vec<Vec<u8>> = scores.iter().map(|s| s.lsm_key().into_bytes()).collect();
+        let mut total_updates = 0usize;
+        for name in names {
+            total_updates += self.apply_scores(&name, scores, &keys, active_kr.as_ref(), checkpoint_every, false)?;
+        }
+        Ok(total_updates)
+    }
+
+    /// Retract deleted scores `(lsm_key, version_ns)` from all `scores`-sourced MVs.
+    pub fn on_score_deletes(&self, deletes: &[(String, u64)]) -> Result<usize> {
+        if deletes.is_empty() {
+            return Ok(0);
+        }
+        let active_kr = self.active_master_key_ring();
+        let checkpoint_every = self.checkpoint_every.load(AtomicOrdering::Relaxed).max(1);
+        let _scores = self
+            .score_io
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.populations.capture_score_deletes(deletes);
+        if !self.has_scores_mvs() {
+            return Ok(0);
+        }
+        let names: Vec<_> = {
+            let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            guard
+                .by_source
+                .get(&MvSourceTable::Scores)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect()
+        };
+        if names.is_empty() {
+            return Ok(0);
+        }
+        let keys: Vec<Vec<u8>> = deletes.iter().map(|(k, _)| k.as_bytes().to_vec()).collect();
+        let mut total_updates = 0usize;
+        for name in names {
+            let lookup = {
+                let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                guard.views[&name].seen_store.lookup_keys(&keys)
+            };
+            let prefetched_seen = lookup.read(active_kr.as_ref()).map_err(|(_, err)| err)?;
+            let mut guard = self.mvs.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mv = guard.views.get_mut(&name).expect("registered score MV");
+            let mut matched = 0usize;
+            let mut touched_groups = HashSet::new();
+            let mut touched_seen = Vec::new();
+            for (lsm_key, ver) in deletes {
+                if mv.retract_score_tombstone(
+                    lsm_key,
+                    *ver,
+                    &prefetched_seen,
+                    &mut touched_groups,
+                    &mut touched_seen,
+                ) {
+                    matched += 1;
+                }
+            }
+            if matched > 0 {
+                total_updates += matched;
+                let frame_seq = mv.wal_seq;
+                mv.wal_seq = mv.wal_seq.saturating_add(1);
+                mv.batches_since_checkpoint += 1;
+                if mv.batches_since_checkpoint >= checkpoint_every
+                    || mv.seen_store.mem_len() >= SEEN_MEM_SPILL_THRESHOLD
+                {
+                    drop(guard);
+                    self.checkpoint_one(&name, active_kr.as_ref())?;
+                } else {
+                    let payload = mv.encode_wal_delta_payload(&touched_groups, &touched_seen);
+                    drop(guard);
+                    self.append_mv_wal_delta_with_kr(&name, frame_seq, &payload, true, active_kr.as_ref())?;
+                }
+            }
+        }
+        Ok(total_updates)
+    }
+
+    /// O(batch) real-time incremental update of all MVs sourced from a generic
+    /// custom table (e.g. `tracer_eval_logger`) with O(batch) `.wal` persistence.
+    pub fn on_custom_rows_ingested(&self, table_name: &str, rows: &[CustomRow]) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        // An I/O failure must undo only this batch. Serialize through
+        // persistence with concurrent feeds, DDL, and checkpoint replacement.
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.populations.capture_rows(table_name, rows);
+        let raft_step = crate::cluster::multi_raft::current_raft_apply_step();
+        let checkpoint_every = self.checkpoint_every.load(AtomicOrdering::Relaxed).max(1);
+        let mut guard = self
+            .mvs
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut total_updates = 0usize;
+        struct PendingMvDelta {
+            name: String,
+            frame_seq: u64,
+            payload: Vec<u8>,
+            is_checkpoint: bool,
+            prev_groups: HashMap<String, Option<MvGroupEntry>>,
+            prev_wal_seq: u64,
+            prev_checkpoint_wal_seq: u64,
+            prev_batches: usize,
+            prev_raft_indices: BTreeMap<u32, u64>,
+            prev_raft_steps: BTreeMap<u32, (u64, u32)>,
+        }
+        let mut dirty_deltas: Vec<PendingMvDelta> = Vec::new();
+
+        let MvRegistry { views, by_source, .. } = &mut *guard;
+        let Some(names) = by_source.get(&MvSourceTable::Custom(table_name.to_owned())) else {
+            return Ok(0);
+        };
+        self.custom_rows_shared.fetch_add(rows.len(), AtomicOrdering::Relaxed);
+        self.views_visited.fetch_add(names.len(), AtomicOrdering::Relaxed);
+        for name in names {
+            let mv = views.get_mut(name).expect("indexed MV exists");
+            if let Some((sid, ridx, step)) = raft_step
+                && mv.is_raft_step_applied(sid, ridx, step)
+            {
+                continue;
+            }
+            let prev_wal_seq = mv.wal_seq;
+            let prev_checkpoint_wal_seq = mv.checkpoint_wal_seq;
+            let prev_batches = mv.batches_since_checkpoint;
+            let prev_raft_indices = mv.applied_raft_indices.clone();
+            let prev_raft_steps = mv.applied_raft_steps.clone();
+            let mut prev_groups = HashMap::new();
+            let mut matched = 0usize;
+            let mut touched_groups = HashSet::new();
+            for row in rows {
+                if !mv.def.custom_row_matches_live_scope(row) {
+                    continue;
+                }
+                let accessor = CustomRowAccessor(row);
+                if let Some((gk, _)) = mv.ingest_row_with_undo(&accessor, Some(&mut prev_groups)) {
+                    touched_groups.insert(gk);
+                    matched += 1;
+                }
+            }
+            if matched > 0 {
+                if let Some((sid, ridx, step)) = raft_step {
+                    mv.record_raft_step(sid, ridx, step);
+                }
+                total_updates += matched;
+                let frame_seq = mv.wal_seq;
+                mv.wal_seq = mv.wal_seq.saturating_add(1);
+                mv.batches_since_checkpoint += 1;
+                let needs_checkpoint = mv.batches_since_checkpoint >= checkpoint_every;
+                let payload = if needs_checkpoint {
+                    mv.checkpoint_wal_seq = mv.wal_seq;
+                    mv.batches_since_checkpoint = 0;
+                    mv.encode_state_bin()
+                } else {
+                    mv.encode_wal_delta_payload(&touched_groups, &[])
+                };
+                dirty_deltas.push(PendingMvDelta {
+                    name: mv.def.name.clone(),
+                    frame_seq,
+                    payload,
+                    is_checkpoint: needs_checkpoint,
+                    prev_groups,
+                    prev_wal_seq,
+                    prev_checkpoint_wal_seq,
+                    prev_batches,
+                    prev_raft_indices,
+                    prev_raft_steps,
+                });
+            }
+        }
+        drop(guard);
+
+        for idx in 0..dirty_deltas.len() {
+            let d = &dirty_deltas[idx];
+            let write_res = if d.is_checkpoint {
+                self.write_mv_state_file(&d.name, &d.payload)
+                    .and_then(|()| self.reset_wal(&d.name))
+            } else {
+                self.append_mv_wal_delta(&d.name, d.frame_seq, &d.payload, true)
+            };
+            if let Err(err) = write_res {
+                // Roll back in-memory state of this and all subsequent unpersisted MVs so an
+                // in-process retry applies and persists them exactly once (`TRA-63`).
+                if let Ok(mut guard) = self.mvs.write() {
+                    for pending in dirty_deltas.drain(idx..) {
+                        if let Some(mv) = guard.views.get_mut(&pending.name) {
+                            for (key, prev) in pending.prev_groups {
+                                if let Some(group) = prev {
+                                    mv.groups.insert(key, group);
+                                } else {
+                                    mv.groups.remove(&key);
+                                }
+                            }
+                            mv.recompute_total_count_rows();
+                            mv.wal_seq = pending.prev_wal_seq;
+                            mv.checkpoint_wal_seq = pending.prev_checkpoint_wal_seq;
+                            mv.batches_since_checkpoint = pending.prev_batches;
+                            mv.applied_raft_indices = pending.prev_raft_indices;
+                            mv.applied_raft_steps = pending.prev_raft_steps;
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(total_updates)
+    }
+
+    /// Targeted backfill for `CREATE MATERIALIZED VIEW ... POPULATE` over `spans`
+    /// affecting ONLY `mv_name` (never double-counting sibling MVs).
+    pub fn populate_mv_from_spans(&self, mv_name: &str, spans: &[Span]) -> Result<usize> {
+        if spans.is_empty() {
+            return Ok(0);
+        }
+        let active_kr = self.active_master_key_ring();
+        let _io_guard = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        let name = {
+            let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            find_mv_key(&guard, mv_name).ok_or_else(|| {
+                DbError::NotFound(format!("materialized view '{mv_name}' not found"))
+            })?
+        };
+        let mut matched = 0;
+        for chunk in spans.chunks(SEEN_MEM_SPILL_THRESHOLD) {
+            matched += self.apply_spans(&name, chunk, active_kr.as_ref(), 1, true, true)?;
+        }
+        self.span_coverage_valid.store(true, AtomicOrdering::Release);
+        Ok(matched)
+    }
+
+    /// Targeted backfill for `CREATE MATERIALIZED VIEW ... POPULATE` over `scores`
+    /// affecting ONLY `mv_name`, recording per-score LWW state for future re-grades/deletes (`TRA-310`).
+    pub fn populate_mv_from_scores(&self, mv_name: &str, scores: &[EvalScore]) -> Result<usize> {
+        if scores.is_empty() {
+            return Ok(0);
+        }
+        let active_kr = self.active_master_key_ring();
+        let _io = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _scores = self
+            .score_io
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let resolved = {
+            let guard = self
+                .mvs
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            find_mv_key(&guard, mv_name).ok_or_else(|| {
+                DbError::NotFound(format!("materialized view '{mv_name}' not found"))
+            })?
+        };
+        let keys: Vec<Vec<u8>> = scores.iter().map(|s| s.lsm_key().into_bytes()).collect();
+        self.apply_scores(&resolved, scores, &keys, active_kr.as_ref(), 1, true)
+    }
+
+    /// Targeted backfill for `CREATE MATERIALIZED VIEW ... POPULATE` over custom-table
+    /// rows affecting ONLY `mv_name`.
+    pub fn populate_mv_from_custom_rows(&self, mv_name: &str, rows: &[CustomRow]) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let (matched, snap_bytes, resolved_name) = {
+            let mut guard = self
+                .mvs
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let resolved = find_mv_key(&guard, mv_name).ok_or_else(|| {
+                DbError::NotFound(format!("materialized view '{mv_name}' not found"))
+            })?;
+            let mv = guard.views.get_mut(&resolved).expect("resolved key exists");
+            mv.coverage_valid = true;
+            let mut matched = 0usize;
+            for row in rows {
+                if mv.ingest_row_returning_key(&CustomRowAccessor(row)).is_some() {
+                    matched += 1;
+                }
+            }
+            let snap = if matched > 0 {
+                mv.wal_seq = mv.wal_seq.saturating_add(1);
+                mv.checkpoint_wal_seq = mv.wal_seq;
+                mv.batches_since_checkpoint = 0;
+                Some(mv.encode_state_bin())
+            } else {
+                None
+            };
+            (matched, snap, resolved)
+        };
+        if let Some(bytes) = snap_bytes {
+            self.write_mv_state_file(&resolved_name, &bytes)?;
+            self.reset_wal(&resolved_name)?;
+        }
+        Ok(matched)
+    }
+
+    /// Explicitly checkpoint all MVs with pending WAL deltas into atomic `.bin`
+    /// snapshots (spilling any in-memory LWW seen-span records to `.seen.<seq>.sst`)
+    /// and reset their `.wal` files (`TRA-53`).
+    pub fn flush(&self) -> Result<()> {
+        let active_kr = self.active_master_key_ring();
+        let _io_guard = self
+            .io_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+
+        let pending: Vec<_> = {
+            let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            guard.views.values().filter(|mv| {
+                mv.upgrade_snapshot || mv.batches_since_checkpoint > 0
+                    || mv.wal_seq > mv.checkpoint_wal_seq
+                    || mv.seen_store.mem_len() > 0
+                    || mv.seen_store.needs_reencrypt(active_kr.as_ref())
+            }).map(|mv| mv.def.name.clone()).collect()
+        };
+        for name in pending {
+            self.checkpoint_one(&name, active_kr.as_ref())?;
+        }
+        // A pre-DDL-log reader sees only the catalog checkpoint. Include newly created/dropped
+        // views when explicitly flushing, without rewriting mv_catalog.json if nothing changed.
+        let guard = self.mvs.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let catalog_path = self.data_dir.join("mv_catalog.json");
+        if self.catalog_log.has_pending()
+            || (!guard.views.is_empty() && !catalog_path.try_exists()?)
+        {
+            self.persist_catalog_locked(&guard.views)?;
+        }
+        Ok(())
+    }
+
+    /// Sub-millisecond pre-aggregated read of an MV by its MV name or `TO <target_table>` name.
+    pub fn query_mv_rows(&self, mv_or_target_name: &str) -> Result<Vec<MvRow>> {
+        self.query_mv_rows_scoped(mv_or_target_name, None, true)
+    }
+
+    /// Tenant-RLS-aware pre-aggregated read of an MV (P0 #6 / P0 #7):
+    /// - Denies cross-tenant reads if `def.tenant_scope` is set to another tenant.
+    /// - Filters output rows whose `project_id`/`tenant_id`/`org_id` group key
+    ///   does not match `caller_tenant` when `!is_admin`.
+    pub fn query_mv_rows_scoped(
+        &self,
+        mv_or_target_name: &str,
+        caller_tenant: Option<&str>,
+        is_admin: bool,
+    ) -> Result<Vec<MvRow>> {
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(mv_name) = find_mv_key(&guard, mv_or_target_name) else {
+            return Err(DbError::NotFound(format!(
+                "materialized view or target table '{mv_or_target_name}' not found"
+            )));
+        };
+        let mv = &guard.views[&mv_name];
+        if mv.def.source_table == MvSourceTable::Spans {
+            self.ensure_span_views_ready()?;
+        }
+        if !is_admin
+            && let Some(ref mt) = mv.def.tenant_scope
+            && !caller_tenant.is_some_and(|ct| ct.eq_ignore_ascii_case(mt))
+        {
+            return Err(DbError::PermissionDenied(format!(
+                "cross-tenant read denied for materialized view '{mv_or_target_name}'"
+            )));
+        }
+        if mv.state_corrupt {
+            return Err(DbError::InvalidArgument(format!(
+                "materialized view '{}' has corrupted or incomplete state and cannot be queried directly; rebuild with CREATE OR REPLACE MATERIALIZED VIEW ... POPULATE",
+                mv.def.name
+            )));
+        }
+        let mut rows = mv.query_rows();
+        if !is_admin
+            && let Some(ct) = caller_tenant
+        {
+            rows.retain(|row| {
+                for (k, val) in &row.group_keys {
+                    if matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "project_id" | "tenant_id" | "org_id" | "workspace_id"
+                    ) && let Some(s) = val.as_str()
+                        && !s.is_empty()
+                    {
+                        return s.eq_ignore_ascii_case(ct);
+                    }
+                }
+                // If the MV has no tenant column in GROUP BY and isn't scoped to this tenant,
+                // only expose if MV itself is explicitly owned/scoped to `ct`.
+                mv.def
+                    .tenant_scope
+                    .as_deref()
+                    .is_some_and(|mt| mt.eq_ignore_ascii_case(ct))
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Combine multiple partial [`AggregateState`] values into one merged state.
+    pub fn merge_states(&self, states: &[AggregateState]) -> Result<AggregateState> {
+        merge_states(states)
+    }
+
+    /// Export all MV definitions and group states as JSON bytes for stateless S3 persistence.
+    pub fn export_state_bytes(&self) -> Result<Vec<u8>> {
+        let guard = self
+            .mvs
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.ensure_span_views_ready()?;
+        let mut names: Vec<&String> = guard.views.keys().collect();
+        names.sort();
+        let mut arr = Vec::with_capacity(names.len());
+        for name in names {
+            let mv = &guard.views[name];
+            let mut obj = BTreeMap::new();
+            obj.insert("def".into(), mv.def.to_json());
+            obj.insert("has_retraction".into(), JsonValue::Bool(mv.has_retraction));
+            obj.insert("coverage_valid".into(), JsonValue::Bool(mv.coverage_valid));
+            if mv.state_corrupt {
+                obj.insert("state_corrupt".into(), JsonValue::Bool(true));
+            }
+            obj.insert(
+                "groups".into(),
+                JsonValue::Array(mv.groups.iter().map(|(k, e)| e.to_json(k)).collect()),
+            );
+            arr.push(JsonValue::Object(obj));
+        }
+        let mut root = BTreeMap::new();
+        root.insert("version".into(), JsonValue::Int(1));
+        root.insert("views".into(), JsonValue::Array(arr));
+        Ok(JsonValue::Object(root).to_canonical_string().into_bytes())
+    }
+
+    /// Hydrate MVs from bytes produced by [`Self::export_state_bytes`].
+    pub fn import_state_bytes(&self, bytes: &[u8]) -> Result<()> {
+        let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
+        let parsed = json::parse(text)?;
+        let mut fresh = HashMap::new();
+        if let Some(arr) = parsed.get("views").and_then(|x| x.as_array()) {
+            for item in arr {
+                let def_val = item
+                    .get("def")
+                    .ok_or_else(|| DbError::Corruption("exported MV missing def".into()))?;
+                let def = MaterializedViewDef::from_json(def_val)?;
+                validate_identifier(&def.name)?;
+                let mut loaded = LoadedMv::new(def);
+                if let Some(hr) = item.get("has_retraction").and_then(|x| x.as_bool()) {
+                    loaded.has_retraction = hr;
+                }
+                if let Some(cv) = item.get("coverage_valid").and_then(|x| x.as_bool()) {
+                    loaded.coverage_valid = cv;
+                }
+                if let Some(sc) = item.get("state_corrupt").and_then(|x| x.as_bool()) {
+                    loaded.state_corrupt = sc;
+                }
+                if let Some(garr) = item.get("groups").and_then(|x| x.as_array()) {
+                    for g in garr {
+                        let (k, e) = MvGroupEntry::from_json(g, loaded.def.aggregates.len())?;
+                        loaded.groups.insert(k, e);
+                    }
+                }
+                loaded.recompute_total_count_rows();
+                fresh.insert(loaded.def.name.clone(), loaded);
+            }
+        }
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut guard = self
+            .mvs
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let old_names: Vec<String> = guard.views.keys().cloned().collect();
+        *guard = MvRegistry::from_views(fresh);
+        self.dirty_wals.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?.clear();
+        let has_any_span = guard
+            .views
+            .values()
+            .any(|mv| mv.def.source_table == MvSourceTable::Spans);
+        let span_cov = !has_any_span
+            || guard
+                .views
+                .values()
+                .any(|mv| mv.def.source_table == MvSourceTable::Spans && mv.coverage_valid);
+        self.span_coverage_valid
+            .store(span_cov, AtomicOrdering::Release);
+        self.update_source_counts(&guard);
+        self.persist_catalog_locked(&guard.views)?;
+        for old in old_names {
+            let _ = cleanup_mv_seen_sst_files(&self.states_dir, &old, &[]);
+        }
+        for (name, mv) in guard.views.iter() {
+            let _ = cleanup_mv_seen_sst_files(&self.states_dir, name, &[]);
+            self.write_mv_state_file(name, &mv.encode_state_bin())?;
+            self.reset_wal(name)?;
+        }
+        Ok(())
+    }
+
+    fn state_path(&self, mv_name: &str) -> PathBuf {
+        self.states_dir.join(format!("{mv_name}.bin"))
+    }
+
+    fn wal_path(&self, mv_name: &str) -> PathBuf {
+        self.states_dir.join(format!("{mv_name}.wal"))
+    }
+
+    fn write_mv_state_file(&self, mv_name: &str, plain_state_bin: &[u8]) -> Result<()> {
+        let kr = self.active_master_key_ring();
+        self.write_mv_state_file_with_kr(mv_name, plain_state_bin, kr.as_ref())
+    }
+
+    fn write_mv_state_file_with_kr(
+        &self,
+        mv_name: &str,
+        plain_state_bin: &[u8],
+        active_kr: Option<&KeyRing>,
+    ) -> Result<()> {
+        let disk_bytes = if let Some(kr) = active_kr {
+            kr.encrypt(&mv_state_aad(mv_name), plain_state_bin)?
+        } else {
+            plain_state_bin.to_vec()
+        };
+        atomic_write_bytes(&self.state_path(mv_name), &disk_bytes)
+    }
+
+    fn append_mv_wal_delta(
+        &self,
+        mv_name: &str,
+        wal_seq: u64,
+        plain_payload: &[u8],
+        sync_wal: bool,
+    ) -> Result<()> {
+        let kr = self.active_master_key_ring();
+        self.append_mv_wal_delta_with_kr(mv_name, wal_seq, plain_payload, sync_wal, kr.as_ref())
+    }
+
+    fn append_mv_wal_delta_with_kr(
+        &self,
+        mv_name: &str,
+        wal_seq: u64,
+        plain_payload: &[u8],
+        sync_wal: bool,
+        active_kr: Option<&KeyRing>,
+    ) -> Result<()> {
+        let disk_payload = if let Some(kr) = active_kr {
+            kr.encrypt(&mv_wal_aad(mv_name, wal_seq), plain_payload)?
+        } else {
+            plain_payload.to_vec()
+        };
+        append_mv_wal_frame_opts(&self.wal_path(mv_name), wal_seq, &disk_payload, sync_wal)?;
+        if sync_wal {
+            self.mark_wal_clean(mv_name)?;
+        } else {
+            self.dirty_wals.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .insert(mv_name.to_owned());
+        }
+        Ok(())
+    }
+
+    fn persist_catalog_locked(&self, mvs: &HashMap<String, LoadedMv>) -> Result<()> {
+        let mut sorted: Vec<&MaterializedViewDef> = mvs.values().map(|m| &m.def).collect();
+        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut root = BTreeMap::new();
+        root.insert("version".into(), JsonValue::Int(1));
+        root.insert(
+            "views".into(),
+            JsonValue::Array(sorted.into_iter().map(|d| d.to_json()).collect()),
+        );
+        self.catalog_log.checkpoint(
+            &self.data_dir.join("mv_catalog.json"), root, MV_CATALOG_AAD, self.active_master_key_ring().as_ref(),
+        )
+    }
+}
+
+const MV_CATALOG_AAD: &[u8] = b"trajectdb:mv:catalog";
+
+#[inline]
+fn mv_state_aad(mv_name: &str) -> Vec<u8> {
+    format!("trajectdb:mv:state:{mv_name}").into_bytes()
+}
+
+#[inline]
+fn mv_wal_aad(mv_name: &str, wal_seq: u64) -> Vec<u8> {
+    format!("trajectdb:mv:wal:{mv_name}:{wal_seq}").into_bytes()
+}
+
+enum MvLoadOutcome<T> {
+    Loaded(T),
+    FailClosed(DbError),
+    LegacyCorrupt(DbError),
+}
+
+fn find_mv_key(mvs: &MvRegistry, name_or_target: &str) -> Option<String> {
+    if mvs.views.contains_key(name_or_target) {
+        return Some(name_or_target.to_string());
+    }
+    mvs.by_target.get(name_or_target)?.first().cloned()
+}
+
+fn load_mv_catalog_defs(
+    catalog_path: &Path,
+    active_kr: Option<&KeyRing>,
+    log: &super::catalog_log::CatalogLog,
+) -> MvLoadOutcome<Vec<MaterializedViewDef>> {
+    let raw = match fs::read(catalog_path) {
+        Ok(b) => b,
+        Err(e) => return MvLoadOutcome::FailClosed(DbError::Io(e)),
+    };
+    let is_env = is_aead_envelope(&raw);
+    let plain = if is_env {
+        let Some(kr) = active_kr else {
+            return MvLoadOutcome::FailClosed(DbError::Corruption(
+                "mv_catalog.json is AEAD-encrypted but no KMS KeyRing was provided".into(),
+            ));
+        };
+        match kr.decrypt(MV_CATALOG_AAD, &raw) {
+            Ok(p) => p,
+            Err(e) => return MvLoadOutcome::FailClosed(e),
+        }
+    } else if active_kr.is_some() {
+        return MvLoadOutcome::FailClosed(DbError::Corruption(
+            "plaintext or tampered mv_catalog.json rejected while KMS KeyRing is configured".into(),
+        ));
+    } else {
+        raw
+    };
+    let text = match String::from_utf8(plain) {
+        Ok(s) => s,
+        Err(e) => {
+            let err = DbError::Corruption(format!("mv_catalog.json invalid UTF-8: {e}"));
+            return if is_env {
+                MvLoadOutcome::FailClosed(err)
+            } else {
+                MvLoadOutcome::LegacyCorrupt(err)
+            };
+        }
+    };
+    let parsed = match json::parse(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            return if is_env {
+                MvLoadOutcome::FailClosed(e)
+            } else {
+                MvLoadOutcome::LegacyCorrupt(e)
+            };
+        }
+    };
+    let mut list = Vec::new();
+    if let Some(arr) = parsed.get("views").and_then(|x| x.as_array()) {
+        let entries = match log.replay(&parsed, arr, active_kr) {
+            Ok(entries) => entries,
+            Err(e) => return MvLoadOutcome::FailClosed(e),
+        };
+        for item in &entries {
+            match MaterializedViewDef::from_json(item) {
+                Ok(def) => list.push(def),
+                Err(e) => {
+                    return if is_env {
+                        MvLoadOutcome::FailClosed(e)
+                    } else {
+                        MvLoadOutcome::LegacyCorrupt(e)
+                    };
+                }
+            }
+        }
+    }
+    MvLoadOutcome::Loaded(list)
+}
+
+fn load_mv_state_file(
+    state_path: &Path,
+    loaded: &mut LoadedMv,
+    active_kr: Option<&KeyRing>,
+) -> MvLoadOutcome<()> {
+    let raw = match fs::read(state_path) {
+        Ok(b) => b,
+        Err(e) => return MvLoadOutcome::FailClosed(DbError::Io(e)),
+    };
+    let is_env = is_aead_envelope(&raw);
+    let plain = if is_env {
+        let Some(kr) = active_kr else {
+            return MvLoadOutcome::FailClosed(DbError::Corruption(format!(
+                "MV '{}' state file is AEAD-encrypted but no KMS KeyRing was provided",
+                loaded.def.name
+            )));
+        };
+        match kr.decrypt(&mv_state_aad(&loaded.def.name), &raw) {
+            Ok(p) => p,
+            Err(e) => return MvLoadOutcome::FailClosed(e),
+        }
+    } else if active_kr.is_some() {
+        return MvLoadOutcome::FailClosed(DbError::Corruption(format!(
+            "plaintext or tampered MV '{}' state file rejected while KMS KeyRing is configured",
+            loaded.def.name
+        )));
+    } else {
+        raw
+    };
+    match loaded.load_state_bin(&plain) {
+        Ok(()) => MvLoadOutcome::Loaded(()),
+        Err(e @ DbError::Storage(_)) => MvLoadOutcome::FailClosed(e),
+        Err(e) => {
+            if is_env {
+                MvLoadOutcome::FailClosed(e)
+            } else {
+                MvLoadOutcome::LegacyCorrupt(e)
+            }
+        }
+    }
+}
+
+fn init_mv_wal_file(path: &Path) -> Result<()> {
+    let mut buf = [0u8; MV_WAL_HEADER_LEN];
+    buf[0..4].copy_from_slice(MV_WAL_MAGIC);
+    buf[4..8].copy_from_slice(&MV_WAL_VERSION.to_le_bytes());
+    atomic_write_bytes(path, &buf)
+}
+
+fn append_mv_wal_frame_opts(
+    path: &Path,
+    wal_seq: u64,
+    payload: &[u8],
+    sync_wal: bool,
+) -> Result<()> {
+    if !path.exists() {
+        init_mv_wal_file(path)?;
+    }
+    let payload_len: u32 = payload
+        .len()
+        .try_into()
+        .map_err(|_| DbError::PayloadTooLarge("MV WAL delta exceeds u32 length".into()))?;
+    let checksum = crc32c(payload);
+    let mut frame = Vec::with_capacity(16 + payload.len());
+    frame.extend_from_slice(&wal_seq.to_le_bytes());
+    frame.extend_from_slice(&payload_len.to_le_bytes());
+    frame.extend_from_slice(&checksum.to_le_bytes());
+    frame.extend_from_slice(payload);
+
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    f.write_all(&frame)?;
+    if sync_wal {
+        f.sync_data()?;
+    }
+    Ok(())
+}
+
+fn replay_mv_wal_file(
+    path: &Path,
+    checkpoint_wal_seq: u64,
+    mv: &mut LoadedMv,
+    active_kr: Option<&KeyRing>,
+    read_only: bool,
+) -> MvLoadOutcome<()> {
+    let mut f = match OpenOptions::new().read(true).write(!read_only).open(path) {
+        Ok(f) => f,
+        Err(e) => return MvLoadOutcome::FailClosed(DbError::Io(e)),
+    };
+    let file_len = match f.metadata() {
+        Ok(m) => m.len(),
+        Err(e) => return MvLoadOutcome::FailClosed(DbError::Io(e)),
+    };
+    if file_len < MV_WAL_HEADER_LEN as u64 {
+        if active_kr.is_some() {
+            return MvLoadOutcome::FailClosed(DbError::Corruption(format!(
+                "MV WAL '{}' truncated header while KMS KeyRing is configured",
+                path.display()
+            )));
+        }
+        if read_only {
+            return MvLoadOutcome::Loaded(());
+        }
+        return match init_mv_wal_file(path) {
+            Ok(()) => MvLoadOutcome::Loaded(()),
+            Err(e) => MvLoadOutcome::LegacyCorrupt(e),
+        };
+    }
+    let mut hdr = [0u8; MV_WAL_HEADER_LEN];
+    if let Err(e) = f.read_exact(&mut hdr) {
+        return MvLoadOutcome::FailClosed(DbError::Io(e));
+    }
+    if &hdr[0..4] != MV_WAL_MAGIC {
+        let err = DbError::Corruption(format!("MV WAL '{}' invalid magic", path.display()));
+        return if active_kr.is_some() {
+            MvLoadOutcome::FailClosed(err)
+        } else {
+            MvLoadOutcome::LegacyCorrupt(err)
+        };
+    }
+    let ver = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if ver > MV_WAL_VERSION {
+        return MvLoadOutcome::FailClosed(DbError::Storage(format!(
+            "MV WAL '{}' version {ver} was written by a newer TrajectDB", path.display()
+        )));
+    }
+    if ver != MV_WAL_VERSION {
+        let err = DbError::Corruption(format!("unsupported MV WAL version {ver}"));
+        return if active_kr.is_some() {
+            MvLoadOutcome::FailClosed(err)
+        } else {
+            MvLoadOutcome::LegacyCorrupt(err)
+        };
+    }
+
+    let mut valid_offset = MV_WAL_HEADER_LEN as u64;
+    loop {
+        let mut fhdr = [0u8; 16];
+        match f.read_exact(&mut fhdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                if !read_only && valid_offset < file_len
+                    && let Err(ioe) = f.set_len(valid_offset).and_then(|_| f.sync_data())
+                {
+                    return MvLoadOutcome::FailClosed(DbError::Io(ioe));
+                }
+                break;
+            }
+            Err(e) => return MvLoadOutcome::FailClosed(DbError::Io(e)),
+        }
+        let frame_seq = u64::from_le_bytes([
+            fhdr[0], fhdr[1], fhdr[2], fhdr[3], fhdr[4], fhdr[5], fhdr[6], fhdr[7],
+        ]);
+        let payload_len = u32::from_le_bytes([fhdr[8], fhdr[9], fhdr[10], fhdr[11]]) as usize;
+        let expected_crc = u32::from_le_bytes([fhdr[12], fhdr[13], fhdr[14], fhdr[15]]);
+        if valid_offset + 16 + payload_len as u64 > file_len {
+            if !read_only && let Err(ioe) = f.set_len(valid_offset).and_then(|_| f.sync_data()) {
+                return MvLoadOutcome::FailClosed(DbError::Io(ioe));
+            }
+            break;
+        }
+        let mut payload = vec![0u8; payload_len];
+        if let Err(e) = f.read_exact(&mut payload) {
+            return MvLoadOutcome::FailClosed(DbError::Io(e));
+        }
+        if crc32c(&payload) != expected_crc {
+            if active_kr.is_some() || is_aead_envelope(&payload) {
+                return MvLoadOutcome::FailClosed(DbError::Corruption(format!(
+                    "MV '{}' WAL frame {frame_seq} CRC32C mismatch (possible tamper)",
+                    mv.def.name
+                )));
+            }
+            if !read_only && let Err(ioe) = f.set_len(valid_offset).and_then(|_| f.sync_data()) {
+                return MvLoadOutcome::FailClosed(DbError::Io(ioe));
+            }
+            break;
+        }
+        let is_env = is_aead_envelope(&payload);
+        let plain = if is_env {
+            let Some(kr) = active_kr else {
+                return MvLoadOutcome::FailClosed(DbError::Corruption(format!(
+                    "MV '{}' WAL frame {frame_seq} is AEAD-encrypted but no KMS KeyRing was provided",
+                    mv.def.name
+                )));
+            };
+            match kr.decrypt(&mv_wal_aad(&mv.def.name, frame_seq), &payload) {
+                Ok(p) => p,
+                Err(e) => return MvLoadOutcome::FailClosed(e),
+            }
+        } else if active_kr.is_some() {
+            return MvLoadOutcome::FailClosed(DbError::Corruption(format!(
+                "plaintext MV '{}' WAL frame {frame_seq} rejected while KMS KeyRing is configured",
+                mv.def.name
+            )));
+        } else {
+            payload
+        };
+        mv.upgrade_snapshot |= plain.starts_with(MV_WAL_DELTA_V2_MAGIC);
+        if frame_seq >= checkpoint_wal_seq {
+            if let Err(e) = mv.apply_wal_delta_payload(&plain) {
+                return if is_env || active_kr.is_some() {
+                    MvLoadOutcome::FailClosed(e)
+                } else {
+                    MvLoadOutcome::LegacyCorrupt(e)
+                };
+            }
+            if frame_seq >= mv.wal_seq {
+                mv.wal_seq = frame_seq.saturating_add(1);
+            }
+            mv.batches_since_checkpoint += 1;
+        }
+        valid_offset += 16 + payload_len as u64;
+        if let Err(e) = f.seek(SeekFrom::Start(valid_offset)) {
+            return MvLoadOutcome::FailClosed(DbError::Io(e));
+        }
+    }
+    MvLoadOutcome::Loaded(())
+}
+
+fn json_value_matches_scope(val: &JsonValue, expected: &str) -> bool {
+    match val {
+        JsonValue::String(s) => !s.trim().is_empty() && s.trim().eq_ignore_ascii_case(expected),
+        JsonValue::Int(i) => i.to_string() == expected,
+        JsonValue::Bool(b) => b.to_string().eq_ignore_ascii_case(expected),
+        JsonValue::Float(f) if f.is_finite() => f.to_string() == expected,
+        _ => false,
+    }
+}
+
+fn json_map_ci_matches_any(
+    map: &BTreeMap<String, JsonValue>,
+    keys: &[&str],
+    expected: &str,
+) -> bool {
+    let exp = expected.trim();
+    if exp.is_empty() {
+        return false;
+    }
+    for &key in keys {
+        if let Some(v) = map.get(key)
+            && json_value_matches_scope(v, exp)
+        {
+            return true;
+        }
+    }
+    map.iter().any(|(k, v)| {
+        keys.iter().any(|&key| k.eq_ignore_ascii_case(key)) && json_value_matches_scope(v, exp)
+    })
+}
+
+fn span_attr_ci_matches_any(span: &Span, keys: &[&str], expected: &str) -> bool {
+    json_map_ci_matches_any(&span.attributes, keys, expected)
+}
+
+fn span_matches_rls_predicate(span: &Span, col: &str, expected: &str) -> bool {
+    let exp = expected.trim();
+    if exp.is_empty() {
+        return false;
+    }
+    let trimmed_col = col.trim();
+    let stripped_attr = trimmed_col
+        .strip_prefix("attributes.")
+        .or_else(|| trimmed_col.strip_prefix("attr:"));
+    if let Some(ak) = stripped_attr {
+        return span_attr_ci_matches_any(span, &[ak], exp);
+    }
+    match trimmed_col.to_ascii_lowercase().as_str() {
+        "project_id" => {
+            span_attr_ci_matches_any(span, &["project_id", "project.id", "fi.project_id"], exp)
+        }
+        "tenant_id" => span_attr_ci_matches_any(span, &["tenant_id", "tenant.id"], exp),
+        "org_id" => span_attr_ci_matches_any(span, &["org_id", "org.id"], exp),
+        "workspace_id" => span_attr_ci_matches_any(span, &["workspace_id", "workspace.id"], exp),
+        "user_id" => {
+            (!span.user_id.is_empty() && span.user_id.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["user_id"], exp)
+        }
+        "agent_name" => {
+            (!span.agent_name.is_empty() && span.agent_name.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["agent_name"], exp)
+        }
+        "session_id" | "trace_session_id" => {
+            (!span.session_id.is_empty() && span.session_id.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["trace_session_id", "session_id"], exp)
+        }
+        "conversation_id" => {
+            (!span.conversation_id.is_empty() && span.conversation_id.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["conversation_id"], exp)
+        }
+        "environment" => {
+            span_attr_ci_matches_any(span, &["environment", "env", "deployment.environment"], exp)
+        }
+        "name" => {
+            (!span.name.is_empty() && span.name.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["name"], exp)
+        }
+        "model" => {
+            (!span.model.is_empty() && span.model.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["model"], exp)
+        }
+        "provider" => {
+            (!span.provider.is_empty() && span.provider.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["provider"], exp)
+        }
+        "experiment_id" => {
+            (!span.experiment_id.is_empty() && span.experiment_id.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["experiment_id"], exp)
+        }
+        "dataset_item_id" => {
+            (!span.dataset_item_id.is_empty() && span.dataset_item_id.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["dataset_item_id"], exp)
+        }
+        "tool_name" => {
+            (!span.tool_name.is_empty() && span.tool_name.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["tool_name"], exp)
+        }
+        "generation_id" => {
+            (!span.generation_id.is_empty() && span.generation_id.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["generation_id"], exp)
+        }
+        "rollout_group_id" => {
+            (!span.rollout_group_id.is_empty() && span.rollout_group_id.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["rollout_group_id"], exp)
+        }
+        "embodiment_id" => {
+            (!span.embodiment_id.is_empty() && span.embodiment_id.eq_ignore_ascii_case(exp))
+                || span_attr_ci_matches_any(span, &["embodiment_id"], exp)
+        }
+        "trace_id" => {
+            span.trace_id.to_hex().eq_ignore_ascii_case(exp)
+                || span.display_trace_id().eq_ignore_ascii_case(exp)
+        }
+        "kind" | "observation_type" => span.kind.as_str().eq_ignore_ascii_case(exp),
+        "status" | "status_code" => span.status.as_str().eq_ignore_ascii_case(exp),
+        _ => span_attr_ci_matches_any(span, &[trimmed_col], exp),
+    }
+}
+
+fn score_matches_rls_predicate(
+    score: &EvalScore,
+    meta: Option<&BTreeMap<String, JsonValue>>,
+    col: &str,
+    expected: &str,
+) -> bool {
+    let exp = expected.trim();
+    if exp.is_empty() {
+        return false;
+    }
+    let trimmed_col = col.trim();
+    let meta_hit = |keys: &[&str]| meta.is_some_and(|m| json_map_ci_matches_any(m, keys, exp));
+    match trimmed_col.to_ascii_lowercase().as_str() {
+        "project_id" => meta_hit(&["project_id", "project.id", "fi.project_id"]),
+        "tenant_id" => meta_hit(&["tenant_id", "tenant.id"]),
+        "org_id" => meta_hit(&["org_id", "org.id"]),
+        "workspace_id" => meta_hit(&["workspace_id", "workspace.id"]),
+        "user_id" => meta_hit(&["user_id"]),
+        "evaluator_name" | "name" | "eval_name" | "custom_eval_config_id" => {
+            score.name.eq_ignore_ascii_case(exp) || meta_hit(&["evaluator_name", "name"])
+        }
+        "evaluator_version" => {
+            score.evaluator_version.eq_ignore_ascii_case(exp) || meta_hit(&["evaluator_version"])
+        }
+        "trace_id" => score.trace_id.to_hex().eq_ignore_ascii_case(exp) || meta_hit(&["trace_id"]),
+        "span_id" | "observation_span_id" => {
+            score
+                .span_id
+                .is_some_and(|id| id.to_hex().eq_ignore_ascii_case(exp))
+                || meta_hit(&["span_id"])
+        }
+        "score_id" | "id" => score.score_id.eq_ignore_ascii_case(exp),
+        "experiment_id" => {
+            score.experiment_id.eq_ignore_ascii_case(exp) || meta_hit(&["experiment_id"])
+        }
+        "dataset_item_id" => {
+            score.dataset_item_id.eq_ignore_ascii_case(exp) || meta_hit(&["dataset_item_id"])
+        }
+        "source" => score.source.as_str().eq_ignore_ascii_case(exp),
+        "value_cat" | "output_str" => score
+            .value_cat
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(exp)),
+        _ => meta_hit(&[trimmed_col]),
+    }
+}
+
+trait RowAccessor {
+    fn get_value(&self, field: &str) -> Option<JsonValue>;
+    fn get_attribute(&self, key: &str) -> Option<JsonValue> {
+        self.get_value(key)
+    }
+    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool;
+}
+
+struct BoundRowAccessor<'a> {
+    inner: &'a dyn RowAccessor,
+    bindings: &'a [(&'a str, &'a str)],
+}
+
+impl RowAccessor for BoundRowAccessor<'_> {
+    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
+        self.inner.matches_mv_scope(def)
+    }
+
+    fn get_value(&self, field: &str) -> Option<JsonValue> {
+        let clean = field.trim().trim_matches('`');
+        for &(alias, val) in self.bindings {
+            if clean.eq_ignore_ascii_case(alias) {
+                return Some(JsonValue::String(val.to_string()));
+            }
+        }
+        self.inner.get_value(field)
+    }
+
+    fn get_attribute(&self, key: &str) -> Option<JsonValue> {
+        self.inner.get_attribute(key)
+    }
+}
+
+struct SpanAccessor<'a>(&'a Span);
+
+impl RowAccessor for SpanAccessor<'_> {
+    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
+        def.span_matches_live_scope(self.0)
+    }
+    fn get_value(&self, field: &str) -> Option<JsonValue> {
+        let s = self.0;
+        if field == "1" {
+            return Some(JsonValue::Int(1));
+        }
+        if let Some(attr_key) = field
+            .strip_prefix("attr:")
+            .or_else(|| field.strip_prefix("attributes."))
+        {
+            return s.attributes.get(attr_key).cloned();
+        }
+        match field {
+            "trace_id" => Some(JsonValue::String(s.display_trace_id().into_owned())),
+            "span_id" => Some(JsonValue::String(s.display_span_id().into_owned())),
+            "parent_span_id" => s
+                .display_parent_span_id()
+                .map(|p| JsonValue::String(p.into_owned())),
+            "project_id" => s
+                .attributes
+                .get("project_id")
+                .or_else(|| s.attributes.get("project.id"))
+                .or_else(|| s.attributes.get("fi.project_id"))
+                .cloned()
+                .or_else(|| Some(JsonValue::String(String::new()))),
+            "session_id" | "trace_session_id" => {
+                if !s.session_id.is_empty() {
+                    Some(JsonValue::String(s.session_id.clone()))
+                } else {
+                    s.attributes
+                        .get("trace_session_id")
+                        .or_else(|| s.attributes.get("session_id"))
+                        .cloned()
+                }
+            }
+            "conversation_id" => Some(JsonValue::String(s.conversation_id.clone())),
+            "user_id" => Some(JsonValue::String(s.user_id.clone())),
+            "agent_name" => Some(JsonValue::String(s.agent_name.clone())),
+            "agent_version" => Some(JsonValue::String(s.agent_version.clone())),
+            "generation_id" => Some(JsonValue::String(s.generation_id.clone())),
+            "rollout_group_id" => Some(JsonValue::String(s.rollout_group_id.clone())),
+            "embodiment_id" => Some(JsonValue::String(s.embodiment_id.clone())),
+            "name" => Some(JsonValue::String(s.name.clone())),
+            "operation_name" => Some(JsonValue::String(s.operation_name.clone())),
+            "kind" | "observation_type" => Some(JsonValue::String(s.kind.as_str().to_string())),
+            "provider" => Some(JsonValue::String(s.provider.clone())),
+            "model" => Some(JsonValue::String(s.model.clone())),
+            "status" | "status_code" => Some(JsonValue::String(s.status.as_str().to_string())),
+            "status_message" => Some(JsonValue::String(s.status_message.clone())),
+            "finish_reason" => Some(JsonValue::String(s.finish_reason.clone())),
+            "start_time" | "start_ns" => Some(JsonValue::Int(s.start_ns as i64)),
+            "end_time" | "end_ns" => Some(JsonValue::Int(s.end_ns as i64)),
+            "duration_ns" => Some(JsonValue::Int(s.duration_ns() as i64)),
+            "duration_ms" | "latency_ms" => Some(JsonValue::Float(s.duration_ms())),
+            "input_tokens" | "prompt_tokens" => Some(JsonValue::Int(s.input_tokens as i64)),
+            "output_tokens" | "completion_tokens" => Some(JsonValue::Int(s.output_tokens as i64)),
+            "total_tokens" => Some(JsonValue::Int(s.total_tokens() as i64)),
+            "cache_read_tokens" => Some(JsonValue::Int(s.cache_read_tokens as i64)),
+            "cache_write_tokens" => Some(JsonValue::Int(s.cache_write_tokens as i64)),
+            "reasoning_tokens" => Some(JsonValue::Int(s.reasoning_tokens as i64)),
+            "cost" | "cost_usd" => Some(JsonValue::Float(s.cost_usd)),
+            "step_index" => Some(JsonValue::Int(s.step_index as i64)),
+            "tool_name" => Some(JsonValue::String(s.tool_name.clone())),
+            "mcp_method" => Some(JsonValue::String(s.mcp_method.clone())),
+            "experiment_id" => Some(JsonValue::String(s.experiment_id.clone())),
+            "dataset_item_id" => Some(JsonValue::String(s.dataset_item_id.clone())),
+            "is_deleted" => Some(
+                s.attributes
+                    .get("is_deleted")
+                    .cloned()
+                    .unwrap_or(JsonValue::Int(0)),
+            ),
+            other => s.attributes.get(other).cloned(),
+        }
+    }
+
+    fn get_attribute(&self, key: &str) -> Option<JsonValue> {
+        self.0.attributes.get(key).cloned()
+    }
+}
+
+struct ScoreAccessor<'a>(&'a EvalScore);
+
+impl RowAccessor for ScoreAccessor<'_> {
+    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
+        def.score_matches_live_scope(self.0)
+    }
+    fn get_value(&self, field: &str) -> Option<JsonValue> {
+        let sc = self.0;
+        if field == "1" {
+            return Some(JsonValue::Int(1));
+        }
+        match field {
+            "score_id" | "id" => Some(JsonValue::String(sc.score_id.clone())),
+            "trace_id" => Some(JsonValue::String(sc.trace_id.to_hex())),
+            "span_id" | "observation_span_id" => {
+                sc.span_id.map(|id| JsonValue::String(id.to_hex()))
+            }
+            "name" | "eval_name" | "custom_eval_config_id" => {
+                Some(JsonValue::String(sc.name.clone()))
+            }
+            "value_num" | "output_float" | "score" => {
+                sc.effective_numeric().map(JsonValue::Float)
+            }
+            "value_bool" | "output_bool" | "passed" => sc
+                .effective_pass()
+                .map(|b| JsonValue::Int(if b { 1 } else { 0 })),
+            "value_cat" | "output_str" => sc.value_cat.clone().map(JsonValue::String),
+            "source" => Some(JsonValue::String(sc.source.as_str().to_string())),
+            "evaluator_version" => Some(JsonValue::String(sc.evaluator_version.clone())),
+            "rationale" => Some(JsonValue::String(sc.rationale.clone())),
+            "experiment_id" => Some(JsonValue::String(sc.experiment_id.clone())),
+            "dataset_item_id" => Some(JsonValue::String(sc.dataset_item_id.clone())),
+            "created_at" | "created_ns" | "start_time" => {
+                Some(JsonValue::Int(sc.created_ns as i64))
+            }
+            "version_ns" => Some(JsonValue::Int(sc.version_ns as i64)),
+            "error" => {
+                let is_err = sc
+                    .value_cat
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("error"));
+                Some(JsonValue::Int(if is_err { 1 } else { 0 }))
+            }
+            "is_deleted" => Some(JsonValue::Int(0)),
+            _ => None,
+        }
+    }
+}
+
+struct CustomRowAccessor<'a>(&'a CustomRow);
+
+impl RowAccessor for CustomRowAccessor<'_> {
+    fn matches_mv_scope(&self, def: &MaterializedViewDef) -> bool {
+        def.custom_row_matches_live_scope(self.0)
+    }
+    fn get_value(&self, field: &str) -> Option<JsonValue> {
+        if field == "1" {
+            return Some(JsonValue::Int(1));
+        }
+        self.0.get(field).cloned()
+    }
+}
+
+/// Evaluate a nested ClickHouse MV expression against a [`Span`] (P0 #13).
+pub fn eval_mv_expr_on_span(expr: &str, span: &Span) -> Option<JsonValue> {
+    eval_mv_expr(expr, &SpanAccessor(span))
+}
+
+/// Evaluate a nested ClickHouse MV expression against a [`CustomRow`] (P0 #13).
+pub fn eval_mv_expr_on_row(expr: &str, row: &CustomRow) -> Option<JsonValue> {
+    eval_mv_expr(expr, &CustomRowAccessor(row))
+}
+
+/// Recursive evaluator for ClickHouse MV expressions (`toInt64(...)`,
+/// `toFloat64(...)`, `toUInt64(...)`, `toString(...)`, `coalesce(...)`,
+/// `ifNull(...)`, `if(cond, a, b)`, `toStartOfMinute`/`Hour`/`Day`,
+/// `toStartOfInterval(ts, INTERVAL N UNIT)`, literals, and `+`/`-`/`*`/`/`).
+fn eval_mv_expr(expr: &str, row: &dyn RowAccessor) -> Option<JsonValue> {
+    eval_mv_expr_depth(expr, row, 0)
+}
+
+fn eval_mv_expr_depth(raw: &str, row: &dyn RowAccessor, depth: usize) -> Option<JsonValue> {
+    if depth > 16 {
+        return None;
+    }
+    let s = strip_outer_parens(raw.trim());
+    if s.is_empty() {
+        return None;
+    }
+
+    // String literal
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        return Some(JsonValue::String(s[1..s.len() - 1].replace("''", "'")));
+    }
+    // Null / bool / numeric literals
+    if s.eq_ignore_ascii_case("null") {
+        return Some(JsonValue::Null);
+    }
+    if s.eq_ignore_ascii_case("true") {
+        return Some(JsonValue::Bool(true));
+    }
+    if s.eq_ignore_ascii_case("false") {
+        return Some(JsonValue::Bool(false));
+    }
+    if let Ok(i) = s.parse::<i64>() {
+        return Some(JsonValue::Int(i));
+    }
+    if let Ok(f) = s.parse::<f64>()
+        && f.is_finite()
+    {
+        return Some(JsonValue::Float(f));
+    }
+
+    // Function call `func(arg1, arg2, ...)`
+    if let Some((func_name, inner)) = split_func_call(s) {
+        let args = split_expr_args(inner);
+        let lower = func_name.to_ascii_lowercase();
+        match lower.as_str() {
+            "toint64" | "toint32" | "toint16" | "toint8" | "toint64orzero" => {
+                let v = args
+                    .first()
+                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
+                return v
+                    .as_i64()
+                    .or_else(|| v.as_f64().map(|f| f as i64))
+                    .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))
+                    .map(JsonValue::Int);
+            }
+            "touint64" | "touint32" | "touint16" | "touint8" | "touint64orzero" => {
+                let v = args
+                    .first()
+                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
+                let u = v
+                    .as_u64()
+                    .or_else(|| v.as_i64().map(|i| i.max(0) as u64))
+                    .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+                    .or_else(|| v.as_bool().map(|b| if b { 1 } else { 0 }))?;
+                return Some(JsonValue::Int(u as i64));
+            }
+            "tofloat64" | "tofloat32" | "tofloat64orzero" => {
+                let v = args
+                    .first()
+                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
+                return v
+                    .as_f64()
+                    .or_else(|| v.as_bool().map(|b| if b { 1.0 } else { 0.0 }))
+                    .map(JsonValue::Float);
+            }
+            "tostring" => {
+                let v = args
+                    .first()
+                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
+                return Some(match v {
+                    JsonValue::String(st) => JsonValue::String(st),
+                    JsonValue::Null => JsonValue::String(String::new()),
+                    other => JsonValue::String(other.to_canonical_string()),
+                });
+            }
+            "coalesce" | "ifnull" => {
+                for a in &args {
+                    if let Some(v) = eval_mv_expr_depth(a, row, depth + 1)
+                        && !matches!(v, JsonValue::Null)
+                    {
+                        return Some(v);
+                    }
+                }
+                return Some(JsonValue::Null);
+            }
+            "if" if args.len() == 3 => {
+                let cond = eval_mv_condition(args[0], row, depth + 1);
+                return if cond {
+                    eval_mv_expr_depth(args[1], row, depth + 1)
+                } else {
+                    eval_mv_expr_depth(args[2], row, depth + 1)
+                };
+            }
+            "tostartofminute" => {
+                let v = args
+                    .first()
+                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
+                let ns = normalize_timestamp_ns(&v)?;
+                return Some(JsonValue::Int(
+                    TimeBucketGranularity::Minute.floor_ns(ns) as i64
+                ));
+            }
+            "tostartofhour" => {
+                let v = args
+                    .first()
+                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
+                let ns = normalize_timestamp_ns(&v)?;
+                return Some(JsonValue::Int(
+                    TimeBucketGranularity::Hour.floor_ns(ns) as i64
+                ));
+            }
+            "tostartofday" => {
+                let v = args
+                    .first()
+                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1))?;
+                let ns = normalize_timestamp_ns(&v)?;
+                return Some(JsonValue::Int(
+                    TimeBucketGranularity::Day.floor_ns(ns) as i64
+                ));
+            }
+            "tostartofinterval" if args.len() == 2 => {
+                let v = eval_mv_expr_depth(args[0], row, depth + 1)?;
+                let ns = normalize_timestamp_ns(&v)?;
+                let gran = parse_interval_granularity(args[1])?;
+                return Some(JsonValue::Int(gran.floor_ns(ns) as i64));
+            }
+            "empty" => {
+                let v = args
+                    .first()
+                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1));
+                let is_empty = match v {
+                    None | Some(JsonValue::Null) => true,
+                    Some(JsonValue::String(s)) => s.is_empty(),
+                    Some(JsonValue::Array(a)) => a.is_empty(),
+                    _ => false,
+                };
+                return Some(JsonValue::Int(if is_empty { 1 } else { 0 }));
+            }
+            "notempty" => {
+                let v = args
+                    .first()
+                    .and_then(|a| eval_mv_expr_depth(a, row, depth + 1));
+                let is_non_empty = match v {
+                    None | Some(JsonValue::Null) => false,
+                    Some(JsonValue::String(s)) => !s.is_empty(),
+                    Some(JsonValue::Array(a)) => !a.is_empty(),
+                    _ => true,
+                };
+                return Some(JsonValue::Int(if is_non_empty { 1 } else { 0 }));
+            }
+            "arrayelement" if args.len() == 2 => {
+                let key_val = eval_mv_expr_depth(args[1], row, depth + 1)?;
+                let key_str = match &key_val {
+                    JsonValue::String(s) => s.as_str(),
+                    JsonValue::Null => return Some(JsonValue::Null),
+                    _ => return None,
+                };
+                let col = strip_outer_parens(args[0].trim()).trim_matches('`');
+                let bare = col.rsplit('.').next().unwrap_or(col);
+                if matches!(
+                    bare.to_ascii_lowercase().as_str(),
+                    "attributes"
+                        | "attrs_string"
+                        | "attrs_num"
+                        | "attrs_bool"
+                        | "metadata"
+                        | "resource_attrs"
+                        | "attr"
+                ) {
+                    return Some(
+                        row.get_attribute(key_str)
+                            .unwrap_or_else(|| JsonValue::String(String::new())),
+                    );
+                }
+                if let Some(JsonValue::Object(map)) = row.get_value(col) {
+                    return Some(map.get(key_str).cloned().unwrap_or(JsonValue::Null));
+                }
+                return Some(row.get_attribute(key_str).unwrap_or(JsonValue::Null));
+            }
+            _ => return None,
+        }
+    }
+
+    // Binary arithmetic (+, -, *, /) outside quotes & parens
+    if let Some((lhs, op, rhs)) = split_top_level_arith(s) {
+        let lv = eval_mv_expr_depth(lhs, row, depth + 1)?.as_f64()?;
+        let rv = eval_mv_expr_depth(rhs, row, depth + 1)?.as_f64()?;
+        let res = match op {
+            '+' => lv + rv,
+            '-' => lv - rv,
+            '*' => lv * rv,
+            '/' => {
+                if rv.abs() <= f64::EPSILON {
+                    return Some(JsonValue::Null);
+                }
+                lv / rv
+            }
+            _ => return None,
+        };
+        if res.is_finite() {
+            return Some(JsonValue::Float(res));
+        }
+        return Some(JsonValue::Null);
+    }
+
+    // Fallback: direct column / attribute lookup (strip optional backticks)
+    let col = s.trim_matches('`');
+    row.get_value(col)
+}
+
+fn eval_mv_condition(raw: &str, row: &dyn RowAccessor, depth: usize) -> bool {
+    let s = strip_outer_parens(raw.trim());
+    let upper = s.to_ascii_uppercase();
+    if let Some(pos) = upper.rfind(" IS NOT NULL") {
+        let lhs = &s[..pos];
+        return eval_mv_expr_depth(lhs, row, depth + 1)
+            .is_some_and(|v| !matches!(v, JsonValue::Null));
+    }
+    if let Some(pos) = upper.rfind(" IS NULL") {
+        let lhs = &s[..pos];
+        return eval_mv_expr_depth(lhs, row, depth + 1)
+            .is_none_or(|v| matches!(v, JsonValue::Null));
+    }
+    for op in [">=", "<=", "!=", "<>", "=", ">", "<"] {
+        if let Some((lhs, rhs)) = split_top_level_op(s, op) {
+            let lv = eval_mv_expr_depth(lhs, row, depth + 1);
+            let rv = eval_mv_expr_depth(rhs, row, depth + 1);
+            return match op {
+                "=" => match (lv, rv) {
+                    (Some(l), Some(r)) => json_values_equal(&l, &r),
+                    _ => false,
+                },
+                "!=" | "<>" => match (lv, rv) {
+                    (Some(l), Some(r)) => !json_values_equal(&l, &r),
+                    _ => true,
+                },
+                ">" => lv
+                    .and_then(|v| v.as_f64())
+                    .zip(rv.and_then(|v| v.as_f64()))
+                    .is_some_and(|(a, b)| a > b),
+                ">=" => lv
+                    .and_then(|v| v.as_f64())
+                    .zip(rv.and_then(|v| v.as_f64()))
+                    .is_some_and(|(a, b)| a >= b),
+                "<" => lv
+                    .and_then(|v| v.as_f64())
+                    .zip(rv.and_then(|v| v.as_f64()))
+                    .is_some_and(|(a, b)| a < b),
+                "<=" => lv
+                    .and_then(|v| v.as_f64())
+                    .zip(rv.and_then(|v| v.as_f64()))
+                    .is_some_and(|(a, b)| a <= b),
+                _ => false,
+            };
+        }
+    }
+    match eval_mv_expr_depth(s, row, depth + 1) {
+        Some(JsonValue::Bool(b)) => b,
+        Some(JsonValue::Int(i)) => i != 0,
+        Some(JsonValue::Float(f)) => f != 0.0 && f.is_finite(),
+        Some(JsonValue::String(st)) => !st.is_empty() && st != "0" && !st.eq_ignore_ascii_case("false"),
+        _ => false,
+    }
+}
+
+fn json_values_equal(a: &JsonValue, b: &JsonValue) -> bool {
+    match (a, b) {
+        (JsonValue::String(x), JsonValue::String(y)) => x == y,
+        (JsonValue::Int(x), JsonValue::Int(y)) => x == y,
+        (JsonValue::Bool(x), JsonValue::Bool(y)) => x == y,
+        (JsonValue::Null, JsonValue::Null) => true,
+        _ => {
+            if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
+                (fa - fb).abs() <= f64::EPSILON
+            } else {
+                a.to_canonical_string() == b.to_canonical_string()
+            }
+        }
+    }
+}
+
+/// Parse ClickHouse `INTERVAL N SECOND|MINUTE|HOUR|DAY|WEEK` into a [`TimeBucketGranularity`].
+/// `WEEK`/`WEEKS`/`WK` produce Monday-aligned [`TimeBucketGranularity::IntervalWeeks`].
+pub fn parse_interval_granularity(raw: &str) -> Option<TimeBucketGranularity> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let (num_str, unit_str) = if tokens.len() >= 3 && tokens[0].eq_ignore_ascii_case("INTERVAL") {
+        (tokens[1], tokens[2])
+    } else if tokens.len() == 2 {
+        (tokens[0], tokens[1])
+    } else {
+        return None;
+    };
+    let n = num_str.parse::<u64>().ok()?.max(1);
+    match unit_str.to_ascii_uppercase().as_str() {
+        "SECOND" | "SECONDS" | "S" => Some(TimeBucketGranularity::IntervalSecs(n)),
+        "MINUTE" | "MINUTES" | "M" => {
+            Some(TimeBucketGranularity::IntervalSecs(n.saturating_mul(60)))
+        }
+        "HOUR" | "HOURS" | "H" => {
+            Some(TimeBucketGranularity::IntervalSecs(n.saturating_mul(3_600)))
+        }
+        "DAY" | "DAYS" | "D" => {
+            Some(TimeBucketGranularity::IntervalSecs(n.saturating_mul(86_400)))
+        }
+        "WEEK" | "WEEKS" | "WK" => Some(TimeBucketGranularity::IntervalWeeks(n)),
+        _ => None,
+    }
+}
+
+/// Parse ClickHouse `INTERVAL N SECOND|MINUTE|HOUR|DAY` into seconds.
+pub fn parse_interval_secs(raw: &str) -> Option<u64> {
+    match parse_interval_granularity(raw)? {
+        TimeBucketGranularity::IntervalSecs(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+            return trimmed;
+        }
+        let mut depth = 0usize;
+        let mut in_quote = false;
+        let mut encloses_all = true;
+        let last_idx = trimmed.len() - 1;
+        for (i, ch) in trimmed.char_indices() {
+            match ch {
+                '\'' => in_quote = !in_quote,
+                '(' if !in_quote => depth += 1,
+                ')' if !in_quote => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i < last_idx {
+                        encloses_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if encloses_all {
+            s = &trimmed[1..last_idx];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn split_func_call(s: &str) -> Option<(&str, &str)> {
+    let open = s.find('(')?;
+    if !s.ends_with(')') {
+        return None;
+    }
+    let name = s[..open].trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    // Verify the `(` at `open` matches the final `)`
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let last_idx = s.len() - 1;
+    for (i, ch) in s[open..].char_indices() {
+        let abs = open + i;
+        match ch {
+            '\'' => in_quote = !in_quote,
+            '(' if !in_quote => depth += 1,
+            ')' if !in_quote => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && abs < last_idx {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    Some((name, &s[open + 1..last_idx]))
+}
+
+fn split_expr_args(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '\'' => in_quote = !in_quote,
+            '(' | '[' if !in_quote => depth += 1,
+            ')' | ']' if !in_quote => depth = depth.saturating_sub(1),
+            ',' if !in_quote && depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() || !out.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn split_top_level_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let bytes = s.as_bytes();
+    let op_bytes = op.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => in_quote = !in_quote,
+            b'(' if !in_quote => depth += 1,
+            b')' if !in_quote => depth = depth.saturating_sub(1),
+            _ if !in_quote && depth == 0 && bytes[i..].starts_with(op_bytes) => {
+                // Avoid matching `=` inside `>=`, `<=`, `!=`
+                if op == "=" && i > 0 && matches!(bytes[i - 1], b'!' | b'<' | b'>') {
+                    i += 1;
+                    continue;
+                }
+                if (op == "<" || op == ">")
+                    && i + 1 < bytes.len()
+                    && matches!(bytes[i + 1], b'=' | b'>')
+                {
+                    i += 1;
+                    continue;
+                }
+                let lhs = s[..i].trim();
+                let rhs = s[i + op.len()..].trim();
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    return Some((lhs, rhs));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_arith(s: &str) -> Option<(&str, char, &str)> {
+    // Low precedence first (+ / -), then high precedence (* / /)
+    for ops in [&['+', '-'][..], &['*', '/'][..]] {
+        let mut depth = 0usize;
+        let mut in_quote = false;
+        let chars: Vec<(usize, char)> = s.char_indices().collect();
+        for &(i, ch) in chars.iter().rev() {
+            match ch {
+                '\'' => in_quote = !in_quote,
+                ')' if !in_quote => depth += 1,
+                '(' if !in_quote => depth = depth.saturating_sub(1),
+                c if !in_quote && depth == 0 && ops.contains(&c) && i > 0 => {
+                    let lhs = s[..i].trim();
+                    let rhs = s[i + 1..].trim();
+                    if !lhs.is_empty() && !rhs.is_empty() {
+                        return Some((lhs, c, rhs));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn parse_iso_datetime_ns(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.len() < 10 || !t.is_ascii() {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let y: i64 = t[0..4].parse().ok()?;
+    let mo: u32 = t[5..7].parse().ok()?;
+    let d: u32 = t[8..10].parse().ok()?;
+    let max_day = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if d < 1 || d > max_day {
+        return None;
+    }
+    let mut h: i64 = 0;
+    let mut mi: i64 = 0;
+    let mut sec: i64 = 0;
+    let mut frac_ns: i64 = 0;
+    let mut tz_offset_sec: i64 = 0;
+    if t.len() > 10 {
+        if bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ' {
+            return None;
+        }
+        let rest = &t[11..];
+        if rest.len() < 8 || rest.as_bytes()[2] != b':' || rest.as_bytes()[5] != b':' {
+            return None;
+        }
+        h = rest[0..2].parse().ok()?;
+        mi = rest[3..5].parse().ok()?;
+        sec = rest[6..8].parse().ok()?;
+        if !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=59).contains(&sec) {
+            return None;
+        }
+        let mut tail = &rest[8..];
+        if let Some(after_dot) = tail.strip_prefix('.') {
+            let frac_len = after_dot
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if frac_len == 0 {
+                return None;
+            }
+            let frac_str = &after_dot[..frac_len];
+            let mut scale = 100_000_000i64;
+            for b in frac_str.bytes().take(9) {
+                frac_ns += ((b - b'0') as i64) * scale;
+                scale /= 10;
+            }
+            tail = &after_dot[frac_len..];
+        }
+        if !tail.is_empty() && !tail.eq_ignore_ascii_case("Z") {
+            let sign = if let Some(s) = tail.strip_prefix('+') {
+                tail = s;
+                1i64
+            } else {
+                tail = tail.strip_prefix('-')?;
+                -1i64
+            };
+            let (tz_h, tz_m) = if tail.len() == 5 && tail.as_bytes()[2] == b':' {
+                (tail[0..2].parse::<i64>().ok()?, tail[3..5].parse::<i64>().ok()?)
+            } else if tail.len() == 4 {
+                (tail[0..2].parse::<i64>().ok()?, tail[2..4].parse::<i64>().ok()?)
+            } else if tail.len() == 2 {
+                (tail[0..2].parse::<i64>().ok()?, 0i64)
+            } else {
+                return None;
+            };
+            if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
+                return None;
+            }
+            tz_offset_sec = sign * (tz_h * 3600 + tz_m * 60);
+        }
+    }
+    // Howard Hinnant's civil-to-days since 1970-01-01.
+    let y_adj = y - if mo <= 2 { 1 } else { 0 };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let m_adj = if mo > 2 { mo - 3 } else { mo + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    let total_sec = days
+        .checked_mul(86_400)?
+        .checked_add(h * 3600 + mi * 60 + sec)?
+        .checked_sub(tz_offset_sec)?;
+    let total_ns = total_sec
+        .checked_mul(1_000_000_000)?
+        .checked_add(frac_ns)?;
+    u64::try_from(total_ns).ok()
+}
+
+fn normalize_timestamp_ns(val: &JsonValue) -> Option<u64> {
+    if let Some(raw) = val.as_u64() {
+        if raw == 0 {
+            return Some(0);
+        }
+        return if raw >= 100_000_000_000_000_000 {
+            Some(raw)
+        } else if raw >= 100_000_000_000_000 {
+            Some(raw.saturating_mul(1_000))
+        } else if raw >= 100_000_000_000 {
+            Some(raw.saturating_mul(1_000_000))
+        } else {
+            Some(raw.saturating_mul(1_000_000_000))
+        };
+    }
+    if let JsonValue::String(s) = val {
+        return parse_iso_datetime_ns(s);
+    }
+    None
+}
+
+fn extract_group_key(gk: &MvGroupKey, row: &dyn RowAccessor) -> JsonValue {
+    match gk {
+        MvGroupKey::Column(col) => eval_mv_expr(col, row).unwrap_or(JsonValue::Null),
+        MvGroupKey::Attribute { key, .. } => row.get_attribute(key).unwrap_or(JsonValue::Null),
+        MvGroupKey::Expr { expr, .. } => eval_mv_expr(expr, row).unwrap_or(JsonValue::Null),
+        MvGroupKey::TimeBucket {
+            column,
+            granularity,
+            ..
+        } => eval_mv_expr(column, row)
+            .and_then(|v| normalize_timestamp_ns(&v))
+            .map(|ns| JsonValue::Int(granularity.floor_ns(ns) as i64))
+            .unwrap_or(JsonValue::Null),
+    }
+}
+
+/// Update one aggregate state and return its reversible numeric contribution
+/// (`Some(1.0)` for Count, `Some(n)` for Sum/Avg) for LWW retraction tracking.
+fn update_aggregate_state(
+    spec: &MvAggregateSpec,
+    state: &mut AggregateState,
+    row: &dyn RowAccessor,
+) -> Option<f64> {
+    match state {
+        AggregateState::Count(st) => {
+            if matches!(spec.expr.trim(), "" | "*" | "1")
+                || eval_mv_expr(&spec.expr, row)
+                    .is_some_and(|v| !matches!(v, JsonValue::Null))
+            {
+                st.add(1);
+                return Some(1.0);
+            }
+            None
+        }
+        AggregateState::Sum(st) => {
+            if let Some(n) = eval_mv_expr(&spec.expr, row).and_then(|v| v.as_f64()) {
+                st.add(n);
+                return Some(n);
+            }
+            None
+        }
+        AggregateState::Avg(st) => {
+            if let Some(n) = eval_mv_expr(&spec.expr, row).and_then(|v| v.as_f64()) {
+                st.add(n);
+                return Some(n);
+            }
+            None
+        }
+        AggregateState::Min(st) => {
+            if let Some(scalar) = eval_mv_expr(&spec.expr, row)
+                .and_then(|v| AggregateScalar::from_json(&v))
+            {
+                st.add(scalar);
+            }
+            None
+        }
+        AggregateState::Max(st) => {
+            if let Some(scalar) = eval_mv_expr(&spec.expr, row)
+                .and_then(|v| AggregateScalar::from_json(&v))
+            {
+                st.add(scalar);
+            }
+            None
+        }
+        AggregateState::Uniq(st) => {
+            if let Some(v) = eval_mv_expr(&spec.expr, row)
+                && !matches!(v, JsonValue::Null)
+            {
+                let key_str = match v {
+                    JsonValue::String(s) => s,
+                    other => other.to_canonical_string(),
+                };
+                st.add(&key_str);
+            }
+            None
+        }
+        AggregateState::Quantile(st) => {
+            if let Some(n) = eval_mv_expr(&spec.expr, row).and_then(|v| v.as_f64()) {
+                st.add(n);
+            }
+            None
+        }
+        AggregateState::ArgMax(st) => {
+            if let MvAggregateFunc::ArgMax { ref arg_expr } = spec.func {
+                let val = eval_mv_expr(&spec.expr, row)
+                    .and_then(|v| AggregateScalar::from_json(&v));
+                let arg = eval_mv_expr(arg_expr, row)
+                    .and_then(|v| AggregateScalar::from_json(&v));
+                if let (Some(v), Some(a)) = (val, arg) {
+                    st.add(v, a);
+                }
+            }
+            None
+        }
+        AggregateState::ArgMin(st) => {
+            if let MvAggregateFunc::ArgMin { ref arg_expr } = spec.func {
+                let val = eval_mv_expr(&spec.expr, row)
+                    .and_then(|v| AggregateScalar::from_json(&v));
+                let arg = eval_mv_expr(arg_expr, row)
+                    .and_then(|v| AggregateScalar::from_json(&v));
+                if let (Some(v), Some(a)) = (val, arg) {
+                    st.add(v, a);
+                }
+            }
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::span::{SpanKind, SpanStatus};
+
+    fn mk_lww_span(
+        tid: TraceId,
+        sid: SpanId,
+        proj: &str,
+        cost: f64,
+        version: u64,
+        deleted: bool,
+    ) -> Span {
+        let mut s = Span {
+            trace_id: tid,
+            span_id: sid,
+            name: "op".into(),
+            kind: SpanKind::Llm,
+            status: SpanStatus::Ok,
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_000_010_000_000_000,
+            cost_usd: cost,
+            ..Span::default()
+        };
+        s.attributes
+            .insert("project_id".into(), JsonValue::String(proj.into()));
+        s.attributes
+            .insert("_version".into(), JsonValue::Int(version as i64));
+        if deleted {
+            s.attributes.insert("is_deleted".into(), JsonValue::Int(1));
+        }
+        s
+    }
+
+    #[test]
+    fn tra278_reads_and_score_writes_continue_during_checkpoint() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let dir = std::env::temp_dir().join(format!("tra278_lock_{}", SpanId::new_random().to_hex()));
+        let cat = MaterializedViewCatalog::open(&dir).unwrap().with_checkpoint_every(1);
+        for (name, source, field) in [
+            ("span_mv", MvSourceTable::Spans, "model"),
+            ("score_mv", MvSourceTable::Scores, "name"),
+        ] {
+            cat.create_mv(MaterializedViewDef::new(
+                name, source, None, vec![MvGroupKey::Column(field.into())], None,
+                vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*")],
+            ), false).unwrap();
+        }
+        let score = EvalScore::from_json(&json::parse(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","score_id":"s","name":"ok","value":1}"#
+        ).unwrap()).unwrap();
+        let (blocked, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        thread::scope(|scope| {
+            let cat = &cat;
+            scope.spawn(move || {
+                SEEN_WRITE_HOOK.with(|hook| hook.replace(Some(Box::new(move || {
+                    blocked.send(()).unwrap();
+                    let _ = resume.recv_timeout(Duration::from_secs(10));
+                }))));
+                let row = mk_lww_span(TraceId([1;16]), SpanId([1;8]), "p", 1., 1, false);
+                assert_eq!(cat.on_spans_ingested(&[row]).unwrap(), 1);
+            });
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            scope.spawn(move || {
+                assert_eq!(cat.query_mv_rows("span_mv").unwrap().len(), 1);
+                assert_eq!(cat.on_scores_ingested(&[score]).unwrap(), 1);
+                done.send(()).unwrap();
+            });
+            let complete = result.recv_timeout(Duration::from_secs(5));
+            release.send(()).unwrap();
+            complete.unwrap();
+        });
+        drop(cat);
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+        for name in ["span_mv", "score_mv"] {
+            assert_eq!(cat.query_mv_rows(name).unwrap()[0].values["cnt"].as_u64(), Some(1));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_mv_retraction_and_coverage_persist_across_wal_and_bin_restart_and_prune_empty_groups() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_persist_hardening_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let tid = TraceId::new_random();
+        let s1 = SpanId::new_random();
+        let s2 = SpanId::new_random();
+
+        {
+            let cat = MaterializedViewCatalog::open(&dir)
+                .unwrap()
+                .with_checkpoint_every(100);
+            let def = MaterializedViewDef::new(
+                "mv_proj_kpis",
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::Column("project_id".into())],
+                None,
+                vec![
+                    MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                    MvAggregateSpec::new("sum_cost", MvAggregateFunc::Sum, "cost"),
+                    MvAggregateSpec::new("max_cost", MvAggregateFunc::Max, "cost"),
+                ],
+            );
+            cat.create_mv(def, false).unwrap();
+
+            // Ingest 2 spans in two separate projects
+            cat.on_spans_ingested(&[
+                mk_lww_span(tid, s1, "proj_a", 1.5, 1, false),
+                mk_lww_span(tid, s2, "proj_b", 2.5, 1, false),
+            ])
+            .unwrap();
+            let cands = cat.list_span_rewrite_candidates().unwrap();
+            assert_eq!(cands.len(), 1);
+            assert!(!cands[0].has_retraction);
+            assert_eq!(cands[0].total_count_rows, 2);
+
+            // Tombstone proj_b's ONLY span -> must retract, mark has_retraction=true, AND prune empty group!
+            cat.on_spans_ingested(&[mk_lww_span(tid, s2, "proj_b", 0.0, 2, true)])
+                .unwrap();
+            let rows = cat.query_mv_rows("mv_proj_kpis").unwrap();
+            assert_eq!(
+                rows.len(),
+                1,
+                "empty group after tombstone retraction must be pruned!"
+            );
+            assert_eq!(rows[0].group_keys["project_id"], JsonValue::String("proj_a".into()));
+        }
+
+        // Reopen from `.bin` + `.wal` BEFORE flush -> both `has_retraction=true` and group removal MUST persist!
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            let cands = cat.list_span_rewrite_candidates().unwrap();
+            assert_eq!(cands.len(), 1);
+            assert!(
+                cands[0].has_retraction,
+                "has_retraction must persist across WAL replay!"
+            );
+            assert_eq!(cands[0].total_count_rows, 1);
+            let rows = cat.query_mv_rows("mv_proj_kpis").unwrap();
+            assert_eq!(rows.len(), 1, "pruned empty group must stay pruned after WAL replay!");
+
+            // Atomic candidate+rows check: matches exact live count, rejects stale count!
+            let hit = cat
+                .query_span_rewrite_candidate_and_rows("mv_proj_kpis", 1, None, true)
+                .unwrap();
+            assert!(hit.is_some());
+            assert!(hit.unwrap().0.has_retraction);
+            assert!(
+                cat.query_span_rewrite_candidate_and_rows("mv_proj_kpis", 99, None, true)
+                    .unwrap()
+                    .is_none(),
+                "mismatched expected_live_span_count must return None!"
+            );
+            // Non-admin tenant isolation in atomic helper:
+            let non_admin_b = cat
+                .query_span_rewrite_candidate_and_rows("mv_proj_kpis", 1, Some("proj_b"), false)
+                .unwrap()
+                .unwrap();
+            assert!(non_admin_b.1.is_empty());
+
+            // Flush to `.bin` checkpoint and verify `has_retraction` survives `.bin` reload!
+            cat.flush().unwrap();
+        }
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            let cands = cat.list_span_rewrite_candidates().unwrap();
+            assert_eq!(cands.len(), 1);
+            assert!(
+                cands[0].has_retraction,
+                "has_retraction must persist across .bin checkpoint reload!"
+            );
+
+            // Invalidate span coverage -> persists across restart via WAL!
+            cat.invalidate_span_coverage();
+            assert!(cat.list_span_rewrite_candidates().unwrap().is_empty());
+            assert!(
+                cat.query_span_rewrite_candidate_and_rows("mv_proj_kpis", 1, None, true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            assert!(
+                cat.list_span_rewrite_candidates().unwrap().is_empty(),
+                "coverage_valid=false must persist across DB restart!"
+            );
+            assert!(!cat.is_span_coverage_valid());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_mv_rewrite_rejects_nullable_count_allows_count_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_count_nullable_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let cat = MaterializedViewCatalog::open(&dir).unwrap();
+
+        let nullable_def = MaterializedViewDef::new(
+            "mv_nullable_cnt",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("project_id".into())],
+            None,
+            vec![MvAggregateSpec::new(
+                "opt_cnt",
+                MvAggregateFunc::Count,
+                "attributes->'opt_field'",
+            )],
+        );
+        cat.create_mv(nullable_def, false).unwrap();
+
+        let count_one_def = MaterializedViewDef::new(
+            "mv_count_one",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("project_id".into())],
+            None,
+            vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "1")],
+        );
+        cat.create_mv(count_one_def, false).unwrap();
+
+        let cands = cat.list_span_rewrite_candidates().unwrap();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].def.name, "mv_count_one");
+        assert!(
+            cat.query_span_rewrite_candidate_and_rows("mv_nullable_cnt", 0, None, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cat.query_span_rewrite_candidate_and_rows("mv_count_one", 0, None, true)
+                .unwrap()
+                .is_some()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tra53_unbounded_lww_seen_spans_250k_exact_retraction_and_reopen() {
+        // N = 250,000 exceeds both the historical 200,000 cap (+50,000) and the 65,536
+        // in-memory spill threshold (nearly 4x), forcing multiple disk SST spills & merges.
+        let n: usize = 250_000;
+        let chunk_size: usize = 50_000;
+        let tid = TraceId([0x53; 16]);
+
+        let make_batch = |start: usize, end: usize, version: u64, deleted: bool| -> Vec<Span> {
+            let mut batch = Vec::with_capacity(end - start);
+            for i in start..end {
+                let sid = SpanId((i as u64 + 1).to_be_bytes());
+                batch.push(mk_lww_span(tid, sid, "p", 1.0, version, deleted));
+            }
+            batch
+        };
+
+        let make_def = || {
+            MaterializedViewDef::new(
+                "mv_tra53_lww",
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::Column("project_id".into())],
+                None,
+                vec![
+                    MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                    MvAggregateSpec::new("sum_cost", MvAggregateFunc::Sum, "cost"),
+                ],
+            )
+        };
+
+        let assert_exact_counts = |cat: &MaterializedViewCatalog, label: &str| {
+            let rows = cat.query_mv_rows("mv_tra53_lww").unwrap();
+            assert_eq!(rows.len(), 1, "{label}: expected 1 group");
+            assert_eq!(
+                rows[0].group_keys["project_id"],
+                JsonValue::String("p".into())
+            );
+            let cnt = rows[0].values["cnt"].as_u64().unwrap();
+            let sum = rows[0].values["sum_cost"].as_f64().unwrap();
+            assert_eq!(cnt, n as u64, "{label}: expected exact cnt == {n}, got {cnt}");
+            assert!(
+                (sum - n as f64).abs() < 1e-6,
+                "{label}: expected exact sum == {n}, got {sum}"
+            );
+        };
+
+        // Catalog A: Steps 1 -> 2 -> 3 -> 4 -> 5 (reopen after full tombstone).
+        let dir_a = std::env::temp_dir().join(format!(
+            "tdb_tra53_a_{}",
+            SpanId::new_random().to_hex()
+        ));
+        {
+            let cat = MaterializedViewCatalog::open(&dir_a).unwrap();
+            cat.create_mv(make_def(), false).unwrap();
+
+            // Step 1: Ingest N distinct keys at v1 into one group -> cnt == N, sum == N.
+            for start in (0..n).step_by(chunk_size) {
+                let batch = make_batch(start, (start + chunk_size).min(n), 1, false);
+                cat.on_spans_ingested(&batch).unwrap();
+            }
+            assert_exact_counts(&cat, "step1_v1");
+
+            // Step 2: Re-send all N at v2 -> cnt == N, sum == N (no double counting!).
+            for start in (0..n).step_by(chunk_size) {
+                let batch = make_batch(start, (start + chunk_size).min(n), 2, false);
+                cat.on_spans_ingested(&batch).unwrap();
+            }
+            assert_exact_counts(&cat, "step2_v2_update");
+
+            // Step 3: Re-send all N at v2 again (identical retry) -> 0 updates, no change.
+            let mut retry_updates = 0usize;
+            for start in (0..n).step_by(chunk_size) {
+                let batch = make_batch(start, (start + chunk_size).min(n), 2, false);
+                retry_updates += cat.on_spans_ingested(&batch).unwrap();
+            }
+            assert_eq!(retry_updates, 0, "step3_v2_retry must be strictly idempotent");
+            assert_exact_counts(&cat, "step3_v2_retry");
+
+            // Step 4: Tombstone all N at v3 -> the group is completely gone.
+            for start in (0..n).step_by(chunk_size) {
+                let batch = make_batch(start, (start + chunk_size).min(n), 3, true);
+                cat.on_spans_ingested(&batch).unwrap();
+            }
+            let rows = cat.query_mv_rows("mv_tra53_lww").unwrap();
+            assert!(
+                rows.is_empty(),
+                "step4_v3_tombstone: group must be gone, got {} rows",
+                rows.len()
+            );
+        }
+
+        // Step 5a: Reopen Catalog A from disk and re-assert step 4 (+ stale v2 cannot resurrect).
+        {
+            let cat = MaterializedViewCatalog::open(&dir_a).unwrap();
+            let rows = cat.query_mv_rows("mv_tra53_lww").unwrap();
+            assert!(
+                rows.is_empty(),
+                "step5a_reopen_after_tombstone: group must remain gone"
+            );
+            // A stale v2 retry of the very first key (evicted in old code) must be ignored!
+            let stale = make_batch(0, 10, 2, false);
+            assert_eq!(cat.on_spans_ingested(&stale).unwrap(), 0);
+            assert!(cat.query_mv_rows("mv_tra53_lww").unwrap().is_empty());
+        }
+        let _ = fs::remove_dir_all(&dir_a);
+
+        // Step 5b: Fresh Catalog B: run steps 1-3, reopen from disk, re-assert cnt == N & sum == N.
+        let dir_b = std::env::temp_dir().join(format!(
+            "tdb_tra53_b_{}",
+            SpanId::new_random().to_hex()
+        ));
+        {
+            let cat = MaterializedViewCatalog::open(&dir_b).unwrap();
+            cat.create_mv(make_def(), false).unwrap();
+
+            for start in (0..n).step_by(chunk_size) {
+                cat.on_spans_ingested(&make_batch(start, (start + chunk_size).min(n), 1, false))
+                    .unwrap();
+            }
+            for start in (0..n).step_by(chunk_size) {
+                cat.on_spans_ingested(&make_batch(start, (start + chunk_size).min(n), 2, false))
+                    .unwrap();
+            }
+            for start in (0..n).step_by(chunk_size) {
+                assert_eq!(
+                    cat.on_spans_ingested(&make_batch(
+                        start,
+                        (start + chunk_size).min(n),
+                        2,
+                        false
+                    ))
+                    .unwrap(),
+                    0
+                );
+            }
+            assert_exact_counts(&cat, "catalog_b_before_reopen");
+        }
+        {
+            let cat = MaterializedViewCatalog::open(&dir_b).unwrap();
+            assert_exact_counts(&cat, "catalog_b_after_reopen");
+            // Post-reopen v2 retry and v3 update on earliest keys must remain exact!
+            assert_eq!(cat.on_spans_ingested(&make_batch(0, 100, 2, false)).unwrap(), 0);
+            assert_exact_counts(&cat, "catalog_b_after_reopen_retry");
+            cat.on_spans_ingested(&make_batch(0, 100, 3, true)).unwrap();
+            let rows = cat.query_mv_rows("mv_tra53_lww").unwrap();
+            assert_eq!(
+                rows[0].values["cnt"].as_u64().unwrap(),
+                (n - 100) as u64
+            );
+        }
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn test_tra53_seen_sst_kms_aead_and_tamper_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tra53_kms_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let kr = KeyRing::new(1, [0x42u8; 32]);
+        let tid = TraceId([0x99; 16]);
+        let def = MaterializedViewDef::new(
+            "mv_kms_seen",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("project_id".into())],
+            None,
+            vec![
+                MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*"),
+                MvAggregateSpec::new("sum_cost", MvAggregateFunc::Sum, "cost"),
+            ],
+        );
+
+        {
+            let cat = MaterializedViewCatalog::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+            cat.create_mv(def, false).unwrap();
+            let batch: Vec<Span> = (0..1_000u64)
+                .map(|i| mk_lww_span(tid, SpanId((i + 1).to_be_bytes()), "p", 1.0, 1, false))
+                .collect();
+            cat.on_spans_ingested(&batch).unwrap();
+            cat.flush().unwrap();
+        }
+
+        // Reopen with valid KeyRing -> updates & retries must remain exact.
+        {
+            let cat = MaterializedViewCatalog::open_with_keyring(&dir, Some(kr.clone())).unwrap();
+            let batch_v2: Vec<Span> = (0..1_000u64)
+                .map(|i| mk_lww_span(tid, SpanId((i + 1).to_be_bytes()), "p", 2.0, 2, false))
+                .collect();
+            cat.on_spans_ingested(&batch_v2).unwrap();
+            let rows = cat.query_mv_rows("mv_kms_seen").unwrap();
+            assert_eq!(rows[0].values["cnt"].as_u64(), Some(1_000));
+            assert!(
+                (rows[0].values["sum_cost"].as_f64().unwrap() - 2_000.0).abs() < 1e-6
+            );
+            cat.flush().unwrap();
+        }
+
+        // Verify SST bytes are genuinely AEAD-encrypted (BOTH first data block AND index)!
+        // With tiered seen-span runs (`TRA-278`), pick the newest run deterministically so
+        // directory entry order cannot pick a shadowed older run.
+        let sst_path = fs::read_dir(dir.join("mv_states"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("mv_kms_seen.seen.") && n.ends_with(".sst"))
+            })
+            .max_by_key(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix("mv_kms_seen.seen."))
+                    .and_then(|n| n.strip_suffix(".sst"))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+            })
+            .expect("encrypted seen SST file must exist");
+        let orig_bytes = fs::read(&sst_path).unwrap();
+        let sst_seq = u64::from_le_bytes(orig_bytes[8..16].try_into().unwrap());
+        let ftr = &orig_bytes[orig_bytes.len() - 24..];
+        let idx_off = u64::from_le_bytes(ftr[0..8].try_into().unwrap()) as usize;
+        let idx_len = u64::from_le_bytes(ftr[8..16].try_into().unwrap()) as usize;
+        assert!(
+            is_aead_envelope(&orig_bytes[16..idx_off]),
+            "TRA-53: seen SST data block 0 MUST be an AEAD envelope"
+        );
+        assert!(
+            is_aead_envelope(&orig_bytes[idx_off..idx_off + idx_len]),
+            "TRA-53: seen SST index MUST be an AEAD envelope"
+        );
+
+        // Directly exercise the SST no-key branch (`SeenSstHandle::open(..., None)`) without
+        // failing on encrypted `mv_catalog.json` first!
+        let no_key_err = SeenSstHandle::open("mv_kms_seen", sst_path.clone(), sst_seq, None)
+            .expect_err("encrypted SeenSstHandle::open without KeyRing MUST fail closed");
+        assert!(
+            no_key_err.to_string().contains("no KMS KeyRing"),
+            "unexpected no-key SST error: {no_key_err}"
+        );
+        assert!(MaterializedViewCatalog::open_with_keyring(&dir, None).is_err());
+
+        // Flip a byte strictly inside data block 0 (offset 16 + 10) and assert lookup/ingest
+        // fails closed with `Err` (NOT discarded with `let _`)!
+        let mut blk_tamper = orig_bytes.clone();
+        blk_tamper[16 + 10] ^= 0xFF;
+        fs::write(&sst_path, &blk_tamper).unwrap();
+        let cat_blk = MaterializedViewCatalog::open_with_keyring(&dir, Some(kr.clone()))
+            .expect("open with intact index + tampered block 0");
+        let probe = vec![mk_lww_span(
+            tid,
+            SpanId(1u64.to_be_bytes()),
+            "p",
+            3.0,
+            3,
+            false,
+        )];
+        let blk_err = cat_blk
+            .on_spans_ingested(&probe)
+            .expect_err("mid-file SST data block byte flip MUST fail closed with Err");
+        let blk_msg = blk_err.to_string().to_ascii_lowercase();
+        assert!(
+            blk_msg.contains("crc") || blk_msg.contains("aead") || blk_msg.contains("decrypt") || blk_msg.contains("corrupt"),
+            "unexpected tampered SST block error: {blk_err}"
+        );
+
+        // Flip a byte inside the index and verify open fails closed!
+        let mut idx_tamper = orig_bytes;
+        idx_tamper[idx_off + 10] ^= 0xAA;
+        fs::write(&sst_path, &idx_tamper).unwrap();
+        assert!(MaterializedViewCatalog::open_with_keyring(&dir, Some(kr)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tra53_legacy_200k_seen_map_invalidates_coverage_and_corrupt_plaintext_sst_quarantines() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tra53_legacy_and_quarantine_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let def = MaterializedViewDef::new(
+            "mv_up",
+            MvSourceTable::Spans,
+            None,
+            vec![MvGroupKey::Column("project_id".into())],
+            None,
+            vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "1")],
+        );
+
+        // 1. Legacy `.bin` with `seen_sst_seq = 0` and 200,000 entries in `seen` -> MUST mark
+        //    `coverage_valid = false` on upgrade!
+        {
+            let mut loaded = LoadedMv::new(def.clone());
+            let mut seen_obj = BTreeMap::new();
+            for i in 0..200_000u32 {
+                let mut rec_m = BTreeMap::new();
+                rec_m.insert("g".into(), JsonValue::String("p".into()));
+                rec_m.insert("v".into(), JsonValue::Int(1));
+                rec_m.insert("d".into(), JsonValue::Bool(false));
+                rec_m.insert("n".into(), JsonValue::Array(Vec::new()));
+                seen_obj.insert(format!("k{i}"), JsonValue::Object(rec_m));
+            }
+            let mut root = BTreeMap::new();
+            root.insert("mv".into(), JsonValue::String("mv_up".into()));
+            root.insert("checkpoint_wal_seq".into(), JsonValue::Int(1));
+            root.insert("coverage_valid".into(), JsonValue::Bool(true));
+            root.insert("groups".into(), JsonValue::Array(Vec::new()));
+            root.insert("seen".into(), JsonValue::Object(seen_obj));
+            let payload = JsonValue::Object(root).to_canonical_string().into_bytes();
+            let crc = crc32c(&payload);
+            let mut bin = Vec::with_capacity(28 + payload.len());
+            bin.extend_from_slice(MV_STATE_MAGIC);
+            bin.extend_from_slice(&MV_STATE_VERSION_V3.to_le_bytes());
+            bin.extend_from_slice(&1u64.to_le_bytes());
+            bin.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            bin.extend_from_slice(&crc.to_le_bytes());
+            bin.extend_from_slice(&payload);
+
+            loaded.load_state_bin(&bin).expect("load legacy 200k state");
+            assert!(
+                !loaded.coverage_valid,
+                "TRA-53: legacy MV with >=200,000 inline seen entries MUST invalidate coverage_valid!"
+            );
+        }
+
+        // 2. Missing or corrupt plaintext `.seen.*.sst` MUST quarantine & invalidate on open
+        //    without aborting `MaterializedViewCatalog::open`!
+        let tid = TraceId::new_random();
+        {
+            let cat = MaterializedViewCatalog::open(&dir).unwrap();
+            cat.create_mv(def, false).unwrap();
+            let batch: Vec<Span> = (0..100u64)
+                .map(|i| mk_lww_span(tid, SpanId((i + 1).to_be_bytes()), "p", 1.0, 1, false))
+                .collect();
+            cat.on_spans_ingested(&batch).unwrap();
+            cat.flush().unwrap();
+        }
+        let sst_path = fs::read_dir(dir.join("mv_states"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("mv_up.seen.") && n.ends_with(".sst"))
+            })
+            .expect("plaintext seen SST must exist");
+        fs::remove_file(&sst_path).unwrap();
+
+        let cat2 = MaterializedViewCatalog::open(&dir)
+            .expect("missing plaintext seen SST must quarantine/invalidate instead of aborting open");
+        assert!(
+            !cat2.is_span_coverage_valid(),
+            "quarantined MV must have span_coverage_valid = false"
+        );
+
+        // 3. Corrupt plaintext SST block during ingest MUST quarantine & invalidate coverage
+        //    instead of breaking future ingests!
+        let dir2 = std::env::temp_dir().join(format!(
+            "tdb_tra53_corrupt_ingest_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir2);
+        {
+            let def2 = MaterializedViewDef::new(
+                "mv_up2",
+                MvSourceTable::Spans,
+                None,
+                vec![MvGroupKey::Column("project_id".into())],
+                None,
+                vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "1")],
+            );
+            let cat = MaterializedViewCatalog::open(&dir2).unwrap();
+            cat.create_mv(def2, false).unwrap();
+            let batch: Vec<Span> = (0..100u64)
+                .map(|i| mk_lww_span(tid, SpanId((i + 1).to_be_bytes()), "p", 1.0, 1, false))
+                .collect();
+            cat.on_spans_ingested(&batch).unwrap();
+            cat.flush().unwrap();
+
+            let sst2 = fs::read_dir(dir2.join("mv_states"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("mv_up2.seen.") && n.ends_with(".sst"))
+                })
+                .expect("plaintext seen SST must exist for mv_up2");
+            let mut raw = fs::read(&sst2).unwrap();
+            raw[16 + 10] ^= 0xFF; // corrupt block 0 payload/CRC
+            fs::write(&sst2, &raw).unwrap();
+
+            // Reopen (index intact) and ingest an update touching block 0 -> must quarantine
+            // without returning Err, and mark coverage invalid!
+            drop(cat);
+            let cat_re = MaterializedViewCatalog::open(&dir2).unwrap();
+            let upd = vec![mk_lww_span(
+                tid,
+                SpanId(1u64.to_be_bytes()),
+                "p",
+                2.0,
+                2,
+                false,
+            )];
+            cat_re
+                .on_spans_ingested(&upd)
+                .expect("corrupt plaintext SST block during ingest must quarantine instead of failing ingest");
+            assert!(
+                !cat_re.is_span_coverage_valid(),
+                "corrupt plaintext SST quarantine during ingest must invalidate coverage_valid"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

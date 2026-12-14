@@ -1,0 +1,194 @@
+# Mirror PostgreSQL
+
+Use `trajectdb pg-mirror --help` to check the installed binary. The mirror copies a PostgreSQL snapshot, follows the write-ahead log (WAL) with `pgoutput`, and writes versioned rows to TrajectDB. Keep PostgreSQL as the system of record. Query the destination with `FINAL` to resolve updates and deletes.
+
+## Prepare PostgreSQL
+
+Use a disposable PostgreSQL database with logical replication enabled (`wal_level = logical`), a free replication slot and a free WAL sender. Restart PostgreSQL if you changed these settings. Use a database administrator for setup. The mirror needs a login with replication, schema usage and table read privileges.
+
+Each published table needs a primary key or a unique `REPLICA IDENTITY USING INDEX`. An explicit replica identity index determines the mirror key when both exist. `REPLICA IDENTITY FULL` is optional on a keyed table and insufficient on its own. Pre-create a partitioned publication with `publish_via_partition_root = true`.
+
+In Bash, use an empty working directory and set `PGHOST`, `PGPORT`, `PGDATABASE` and `PGUSER` for a local test cluster. Use your normal local `psql` authentication. The generated password is for this disposable role only. Retain it securely if you plan to resume in a different shell.
+
+<!-- illustrative -->
+```bash
+umask 077
+export TRAJECTDB_PG_PASSWORD="$(openssl rand -hex 32)"
+psql -X -v ON_ERROR_STOP=1 <<'SQL'
+\getenv mirror_password TRAJECTDB_PG_PASSWORD
+CREATE ROLE demo_cdc WITH LOGIN REPLICATION PASSWORD :'mirror_password';
+CREATE TABLE public.orders (
+  id bigint PRIMARY KEY, status text NOT NULL,
+  total_cents numeric(12,0) NOT NULL, created_at date NOT NULL
+);
+INSERT INTO public.orders VALUES (1, 'paid', 1250, '2026-01-02');
+GRANT USAGE ON SCHEMA public TO demo_cdc;
+GRANT SELECT ON public.orders TO demo_cdc;
+CREATE PUBLICATION demo_pub FOR TABLE public.orders;
+SQL
+```
+
+## Start the CLI
+
+This example uses a local embedded destination. Close any other process using that directory. Use the same Bash session for the remaining commands. The first start creates the slot. Wait for the snapshot to finish before checking results.
+
+<!-- illustrative -->
+```bash
+mirror=(trajectdb pg-mirror --pg-host 127.0.0.1 --pg-port "${PGPORT:-5432}"
+        --pg-db "${PGDATABASE:?set PGDATABASE}" --pg-user demo_cdc
+        --pg-tls-mode disable --allow-private-endpoints
+        --slot demo_slot --publication demo_pub --tables public.orders
+        --data ./mirror-data --checkpoint ./demo.pgcd)
+"${mirror[@]}"
+```
+
+## Password and TLS
+
+`--pg-host` reads the password from `TRAJECTDB_PG_PASSWORD`. Alternatively set `TRAJECTDB_PG_DSN` with a percent-encoded password and omit the individual connection flags. Keep secrets out of command arguments. There is no `--pg-password` flag.
+
+Use `--pg-tls-mode verify-full` outside this loopback example. The default `prefer` can fall back to plaintext. The modes `require`, `verify-ca` and `verify-full` verify both CA and hostname. Use `--pg-ca-cert` for a private CA. Private endpoints require `--allow-private-endpoints`.
+
+For a running destination, replace `--data` with `--target-url` pointing to its HTTPS endpoint. Use `--target-ca-cert` if necessary and `--api-key-file` containing a single raw Bearer key or set `TRAJECTDB_API_KEY`. The destination role needs permission to create, write and read the mirror tables. Prefix conflicting destination names with `--target-prefix`.
+
+## Check slot lag
+
+In another terminal, use the same PostgreSQL administrator connection. Compare retained bytes with available disk. A stopped or lagging consumer can retain WAL until the slot advances, is invalidated or is dropped.
+
+<!-- illustrative -->
+```bash
+psql -X -v ON_ERROR_STOP=1 -c "
+  SELECT slot_name, active, confirmed_flush_lsn,
+         pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) AS retained_bytes
+  FROM pg_replication_slots WHERE slot_name = 'demo_slot'"
+```
+
+## Stop, verify and resume
+
+Quiesce writes and wait for the mirror to catch up. Press Ctrl+C in the mirror terminal and wait for it to exit. Preserve the checkpoint, destination, publication and slot together.
+
+<!-- illustrative -->
+```bash
+"${mirror[@]}" --verify-parity
+"${mirror[@]}" --verify-parity-deep
+```
+
+`--verify-parity` compares live row counts against destination `FINAL` counts. Equal counts miss changed values and swapped keys. Neither check is atomic across databases. Deep parity briefly waits for the source snapshot position and then compares digests and keys. It holds source rows for the selected tables and destination rows for the table under comparison in memory. For large tables, begin with count parity, then compare SQL checksums over bounded key ranges using identical projections, null conventions and ordering.
+
+`--heal-drift` with `--verify-parity-deep` writes repairs and rechecks the results. Inspect reports and back up the destination first. A stale report requires another verification.
+
+### Type map
+
+[PostgreSQL type conversion](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs) wraps nullable columns in `Nullable`.
+
+| PostgreSQL | TrajectDB |
+| --- | --- |
+| Boolean | `Bool` |
+| Smallint, integer, bigint, OID | `Int64` |
+| Real, double precision | `Float64` |
+| Numeric, UUID, date, timestamp, timestamptz | `String` |
+| JSON, JSONB, bytea, text, enums and other types | `String` |
+| Arrays | `String` in PostgreSQL array syntax |
+
+While the embedded mirror is stopped, read the example order. The cast assumes whole cents within the integer range. Preserve decimal text for higher precision.
+
+<!-- illustrative -->
+```bash
+trajectdb query --data ./mirror-data "SELECT status,
+  COUNT(*) AS orders, SUM(toInt64(total_cents)) AS cents
+  FROM orders FINAL
+  WHERE toDateTime(created_at) >= toDateTime('2026-01-01')
+  GROUP BY status"
+```
+
+Restart with the identical command. Test an update on PostgreSQL and verify it after catch-up. A restart can repeat writes, so read live rows with `FINAL`.
+
+<!-- illustrative -->
+```bash
+"${mirror[@]}"
+```
+
+## CLI vs Rust API
+
+These are the [CLI defaults](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) and [library defaults](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs). Check local help before relying on a flag.
+
+| Feature | CLI | Rust `PgMirrorConfig` |
+| --- | --- | --- |
+| Protocol | `--pgoutput-proto-version 1`, supported values 1–4 | `pgoutput_proto_version = 1` |
+| Streaming, two-phase commit | Off. `--pgoutput-streaming` requires v2 or later, `--pgoutput-two-phase` v3 or later | `pgoutput_streaming` and `pgoutput_two_phase` default to false |
+| Snapshot workers | `--snapshot-parallelism 1` | `snapshot_parallelism = 1` |
+| Spill per transaction | `--tx-spill-threshold-mb 32` MiB, 0 disables spill | `tx_spill_threshold_bytes = None` |
+| Spill ceiling | `--max-tx-spill-mb 4096` MiB | `max_tx_spill_bytes` defaults to 4 GiB |
+| Buffer without spill | `--max-tx-buffer-ops 250000`, `--max-tx-buffer-mb 64` MiB | `max_tx_buffer_ops`, `max_tx_buffer_bytes` use the same limits |
+| Logical heartbeat | `--heartbeat-interval-secs` off | `heartbeat_interval = None` |
+| Lag warning and hard abort | `--max-slot-lag-mb 4096` MiB, `--max-slot-lag-hard-abort-mb` off | `max_slot_lag_bytes` defaults to 4 GiB, `max_slot_lag_hard_abort_bytes = None` |
+| Row errors | `--error-policy fail-closed`, opt in to `dead-letter` | `PgCdcErrorPolicy::FailClosed` |
+
+### Large transactions
+
+Without spill, exceeding 250,000 operations or roughly 64 MiB stops the transaction. With spill, the operation count or spill threshold starts a spill file beside the checkpoint. The disk ceiling still applies. Reserve space for concurrent transactions and monitor WAL lag. If the limit trips, inspect the failed transaction, increase capacity or the appropriate limit and resume from the preserved checkpoint. A hard abort stops the consumer and does not free retained WAL.
+
+### Rust example
+
+The example builds a runner for an application that supplies a DSN and a destination sink. Call `run_until_shutdown` for replication. The separate check uses a previously initialized destination and leaves repairs disabled unless the caller opts in.
+
+<!-- test -->
+```rust
+use std::sync::Arc;
+use trajectdb::streaming::pg_cdc::{
+    PgCdcErrorPolicy, PgCdcSink, PgMirrorConfig, PgMirrorRunner,
+    DEFAULT_PG_CDC_DLQ_TABLE,
+};
+
+fn runner(dsn: &str, sink: Arc<dyn PgCdcSink>) -> trajectdb::Result<PgMirrorRunner> {
+    let mut cfg = PgMirrorConfig::from_dsn(
+        dsn, "demo_slot", "demo_pub", "./demo.pgcd"
+    )?;
+    cfg.tables = vec!["public.orders".into()];
+    cfg.tx_spill_threshold_bytes = Some(32 * 1024 * 1024);
+    cfg.max_slot_lag_hard_abort_bytes = Some(4 * 1024 * 1024 * 1024);
+    cfg.error_policy = PgCdcErrorPolicy::DeadLetter {
+        table_name: DEFAULT_PG_CDC_DLQ_TABLE.into(),
+    };
+    PgMirrorRunner::new(cfg, sink)
+}
+
+fn verify(runner: &PgMirrorRunner, repair: bool) -> trajectdb::Result<()> {
+    for report in runner.verify_parity_deep()? {
+        if !report.matched {
+            eprintln!("Drift on {}.{}", report.schema, report.pg_table);
+            if repair {
+                runner.heal_table_drift(&report)?;
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+## Drop or replace a retired slot {#rebuild-with-a-replacement-slot}
+
+To rebuild while preserving the existing slot and its pinned WAL position as a fallback, stop the previous consumer and start `pg-mirror` against a clean destination (a new `--data` directory, or a new `--target-prefix` / `--target-database` on a remote server) with an unused `--slot NEW_SLOT` and a fresh `--checkpoint` path. Verify the initial snapshot, live WAL changes, and parity before switching readers. Only retire the old slot when you no longer need to resume it — dropping the slot releases its WAL retention and invalidates the old checkpoint for resumption:
+
+<!-- illustrative -->
+```bash
+psql -X -v ON_ERROR_STOP=1 -c "
+  SELECT pg_drop_replication_slot(slot_name)
+  FROM pg_replication_slots WHERE slot_name = 'demo_slot' AND NOT active"
+```
+
+If `--slot` already exists in PostgreSQL and no PGCD01 checkpoint exists at `--checkpoint`, `pg-mirror` fails closed by default. To rebuild **in place** under that condition, pass `--allow-rebootstrap-on-missing-checkpoint` (or set `TRAJECTDB_PG_ALLOW_REBOOTSTRAP_ON_MISSING_CHECKPOINT=1`). **Warning:** this flag truncates the resolved mirrored destination tables, drops the existing PostgreSQL replication slot (releasing its retained WAL position), recreates the slot, and runs a fresh snapshot — do not use it if you need to keep the original slot intact.
+
+## Limits
+
+- Online `ADD COLUMN` does not backfill historical defaults. Dropped names are retired in the checkpoint. Old destination segments can retain the old column. A reused name, changed key, precision or scale change or incompatible type stops replication when the relevant relation message arrives.
+- `RENAME COLUMN` on a non-key column is applied to the destination in place when the checkpoint's recorded `pg_attribute.attnum` for the old name matches the live attnum of the new name. Committed changes are written before the rename, and rows buffered by open transactions are rewritten to the new name. Replication stops with an explicit error, and no column is dropped, when the rename targets a key column, when the old column's attnum is still live under a name the relation message does not use, or when an open transaction has already spilled rows for that table to disk.
+- Integer or float widening and `varchar` to `text` require an exact comparison by key of affected values against a fresh PostgreSQL snapshot. This scan is proportional to table size. A mismatch, pending changes, an unsupported sink or a comparison exceeding the transaction budget can require a new bootstrap.
+- New published tables can be backfilled. Reintroducing tables removed from the publication or `--tables`, or changing publication mappings, can stop replication. Historical checkpoints cannot prove the absence of past gaps or column reuse. Verify those migrations separately.
+- A destination shared by several sources through `--table-route-override` is never truncated by a late-table backfill. Restarting an interrupted backfill of one of those sources, or copying it again after a publication change or a column type change that needs a re-snapshot, stops the mirror with an error naming the table; [rebuild the mirror](#rebuild-with-a-replacement-slot) with a replacement slot and a clean destination. The destination has no per-source column, so the sources' key values must never overlap, for example leaf partitions of one partitioned table whose primary key includes the partition key. Rows with the same key from different sources overwrite or delete each other, and the mirror does not detect this.
+- Pending prepared transactions hold `confirmed_flush_lsn` and standby acknowledgements at or below the oldest pending `prepare_lsn`. Check `pg_prepared_xacts` for unresolved transactions. Sustained lag can reach the configured hard abort threshold. A restart replays from that position and skips commits that were already applied. A replayed prepared or streamed transaction that updates an unchanged TOAST value of a row removed by a later, already-applied change stops replication.
+
+## Not supported
+
+A keyless table, a TOASTed primary key or a PostgreSQL client certificate cannot be used here. A missing prepared or streamed transaction buffer stops replication. Parity repair cannot reconstruct that state.
+
+After a rejected schema change or missing transaction, keep the old destination and checkpoint. Resolve pending transactions with the PostgreSQL owner. Start a clean destination with a fresh slot, checkpoint and verified publication selection. Verify both the snapshot and subsequent WAL changes before switching readers. Monitor retained WAL and retire the old slot only after verification.

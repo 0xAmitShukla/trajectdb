@@ -1,0 +1,819 @@
+//! Deterministic, zero-regex, high-speed PII & secret scanner/redactor for ingest pipelines.
+//! Detects API keys (OpenAI/Anthropic/AWS/GitHub/Google/JWT), emails, SSNs, and Luhn-valid credit cards.
+
+#[derive(Debug, Default, Clone)]
+pub struct RedactionReport {
+    pub emails: usize,
+    pub api_keys: usize,
+    pub ssns: usize,
+    pub credit_cards: usize,
+}
+
+impl RedactionReport {
+    pub fn total(&self) -> usize {
+        self.emails + self.api_keys + self.ssns + self.credit_cards
+    }
+}
+
+pub fn redact_pii(input: &str) -> (String, RedactionReport) {
+    redact(input, false, true)
+}
+
+/// Share complete-address boundaries with span redaction. In SQL previews,
+/// also mask a mailbox when the domain is a partial LIKE pattern or uses
+/// escaped separators.
+pub(crate) fn redact_sql_preview(input: &str) -> String {
+    redact(input, true, true).0
+}
+
+fn redact(input: &str, sql_preview: bool, redact_cards: bool) -> (String, RedactionReport) {
+    let mut report = RedactionReport::default();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    // Scan forward to each @ only once so repeated underscores in large SQL or
+    // span payloads do not repeatedly rescan the local part.
+    let mut next_at = 0usize;
+
+    while i < len {
+        // 1. Secret / API key prefixes
+        if let Some(end) = match_api_key(bytes, i) {
+            out.push_str("[REDACTED_API_KEY]");
+            report.api_keys += 1;
+            i = end;
+            continue;
+        }
+
+        // 2. SSN: XXX-XX-XXXX with non-digit boundaries
+        if is_ssn_at(bytes, i) {
+            out.push_str("[REDACTED_SSN]");
+            report.ssns += 1;
+            i += 11;
+            continue;
+        }
+
+        // 3. Luhn-validated credit card number (13..19 digits with optional - or space)
+        if redact_cards
+            && let Some(end) = match_credit_card(bytes, i)
+        {
+            out.push_str("[REDACTED_CARD]");
+            report.credit_cards += 1;
+            i = end;
+            continue;
+        }
+
+        // 4. Email address
+        if i >= next_at {
+            next_at = bytes[i + 1..]
+                .iter()
+                .position(|&b| b == b'@')
+                .map_or(len, |offset| i + 1 + offset);
+        }
+        if next_at < len
+            && next_at - i <= 64
+            && let Some(end) = match_email(bytes, i, next_at, sql_preview)
+        {
+            out.push_str("[REDACTED_EMAIL]");
+            report.emails += 1;
+            i = end;
+            continue;
+        }
+
+        // Safe UTF-8 char advance
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, report)
+}
+
+fn redact_string(text: &mut String) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let (clean, report) = redact_pii(text);
+    let count = report.total() as u64;
+    if count > 0 {
+        *text = clean;
+    }
+    count
+}
+
+/// Redact emails, API keys, and SSNs from structural identifier columns without
+/// collapsing 13-19 digit Luhn-valid numeric IDs (snowflakes, nanosecond IDs,
+/// prefixed call/session IDs) to `[REDACTED_CARD]`.
+fn redact_identifier_string(text: &mut String) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let (clean, report) = redact(text, false, false);
+    let count = report.total() as u64;
+    if count > 0 {
+        *text = clean;
+    }
+    count
+}
+
+fn is_structural_id_attr(key: &str) -> bool {
+    if crate::model::span::OTLP_USER_ID_KEYS.contains(&key) {
+        return true;
+    }
+    matches!(
+        key,
+        "user_id"
+            | "traceloop.association.properties.user_id"
+            | "session.id"
+            | "session_id"
+            | "fi.session.id"
+            | "langfuse.session.id"
+            | "mcp.session.id"
+            | "mcp.session_id"
+            | "gen_ai.conversation.id"
+            | "conversation_id"
+            | "voice.conversation_id"
+            | "voice.session_id"
+            | "livekit.room.sid"
+            | "livekit.room.name"
+            | "rtc.room_id"
+            | "call.id"
+            | "botx.session_id"
+            | "traceloop.association.properties.session_id"
+            | "generation_id"
+            | "trajectdb.generation_id"
+            | "rl.generation_id"
+            | "botx.policy.version"
+            | "robot.policy.version"
+            | "policy.generation_id"
+            | "rollout_group_id"
+            | "trajectdb.rollout_group_id"
+            | "rl.group_id"
+            | "botx.episode_id"
+            | "lerobot.episode_id"
+            | "robot.episode_id"
+            | "eval.task_id"
+            | "embodiment_id"
+            | "trajectdb.embodiment_id"
+            | "botx.embodiment_id"
+            | "botx.robot_id"
+            | "robot.embodiment_id"
+            | "robot.id"
+            | "robot.serial"
+            | "lerobot.robot_type"
+            | "device.id"
+            | "device.serial"
+            | "experiment_id"
+            | "trajectdb.experiment_id"
+            | "eval.experiment_id"
+            | "dataset_item_id"
+            | "trajectdb.dataset_item_id"
+            | "eval.dataset_item_id"
+            | "gen_ai.agent.name"
+            | "agent.name"
+            | "voice.agent.name"
+            | "botx.agent_name"
+            | "robot.agent_name"
+            | "service.name"
+            | "agent_name"
+            | "gen_ai.agent.version"
+            | "voice.agent.version"
+            | "botx.firmware.version"
+            | "service.version"
+            | "agent_version"
+            | "gen_ai.request.model"
+            | "gen_ai.response.model"
+            | "llm.model_name"
+            | "voice.model"
+            | "voice.asr.model"
+            | "voice.tts.model"
+            | "botx.policy.model"
+            | "robot.policy.model"
+            | "model"
+            | "gen_ai.system"
+            | "gen_ai.provider.name"
+            | "llm.provider"
+            | "voice.provider"
+            | "voice.asr.provider"
+            | "voice.tts.provider"
+            | "botx.vendor"
+            | "provider"
+    )
+}
+
+/// Recursively redact string values without changing keys or non-string types.
+pub fn redact_json_value_pii(v: &mut crate::codec::json::JsonValue) -> u64 {
+    use crate::codec::json::JsonValue;
+    match v {
+        JsonValue::String(s) => redact_string(s),
+        JsonValue::Array(arr) => arr.iter_mut().map(redact_json_value_pii).sum(),
+        JsonValue::Object(map) => map.values_mut().map(redact_json_value_pii).sum(),
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 0,
+    }
+}
+
+// Redact each source field before concatenating. Adjacent emails from two
+// parts otherwise look like one long address followed by a domain suffix.
+// Keep explicit content independent from unrelated parts.
+fn redact_parts(message: &mut crate::model::span::ChatMessage) -> u64 {
+    use crate::codec::json::JsonValue;
+    let Some(parts) = &mut message.parts else { return 0 };
+    let project = |parts: &[JsonValue]| {
+        let mut text = String::new();
+        for part in parts {
+            let field = match part.get("type").and_then(JsonValue::as_str) {
+                Some("text") => part.get("content").filter(|v| v.as_str().is_some()),
+                Some("tool_call_response") => part.get("response").or_else(|| part.get("content")),
+                _ => None,
+            };
+            match field {
+                Some(JsonValue::Null) | None => {}
+                Some(JsonValue::String(s)) => text.push_str(s),
+                Some(v) => text.push_str(&v.to_canonical_string()),
+            }
+        }
+        text
+    };
+    let from_parts = project(parts) == message.content;
+    let count = std::sync::Arc::make_mut(parts)
+        .iter_mut()
+        .map(|part| {
+            if let JsonValue::Object(map) = part
+                && matches!(
+                    map.get("type").and_then(JsonValue::as_str),
+                    Some("tool_call" | "tool_call_response")
+                )
+            {
+                let mut part_total = 0u64;
+                for (k, v) in map.iter_mut() {
+                    if k == "id"
+                        && let JsonValue::String(s) = v
+                    {
+                        part_total += redact_identifier_string(s);
+                    } else {
+                        part_total += redact_json_value_pii(v);
+                    }
+                }
+                part_total
+            } else {
+                redact_json_value_pii(part)
+            }
+        })
+        .sum();
+    if from_parts && count > 0 {
+        message.content = project(parts);
+    }
+    count
+}
+
+/// Applied before ordinary and deduplicating span writes. OTLP and native
+/// decoders can keep both a promoted field and the source attribute, so
+/// filter both representations independently. Keep structural trace/span
+/// identifiers, server routing metadata, and numeric structural IDs intact.
+pub fn redact_span_pii(sp: &mut crate::model::span::Span) -> u64 {
+    let mut total = 0;
+    // Structural ID/metadata columns: still redact emails, API keys, and SSNs,
+    // but do NOT apply Luhn card redaction so numeric snowflake/nanosecond IDs
+    // never collapse to `[REDACTED_CARD]`.
+    for id_field in [
+        &mut sp.user_id,
+        &mut sp.session_id,
+        &mut sp.conversation_id,
+        &mut sp.agent_name,
+        &mut sp.agent_version,
+        &mut sp.generation_id,
+        &mut sp.rollout_group_id,
+        &mut sp.embodiment_id,
+        &mut sp.model,
+        &mut sp.provider,
+        &mut sp.experiment_id,
+        &mut sp.dataset_item_id,
+    ] {
+        total += redact_identifier_string(id_field);
+    }
+
+    for field in [
+        &mut sp.name,
+        &mut sp.operation_name,
+        &mut sp.status_message,
+        &mut sp.finish_reason,
+        &mut sp.tool_name,
+        &mut sp.mcp_method,
+        &mut sp.mcp_resource_uri,
+        &mut sp.output_text,
+        &mut sp.tool_args,
+        &mut sp.tool_result,
+    ] {
+        total += redact_string(field);
+    }
+
+    for message in &mut sp.input_messages {
+        total += redact_string(&mut message.role);
+        total += redact_parts(message);
+        total += redact_string(&mut message.content);
+        if let Some(name) = &mut message.name {
+            total += redact_string(name);
+        }
+        if let Some(tool_call_id) = &mut message.tool_call_id {
+            total += redact_identifier_string(tool_call_id);
+        }
+        for call in &mut message.tool_calls {
+            total += redact_identifier_string(&mut call.id);
+            total += redact_string(&mut call.name);
+            total += redact_string(&mut call.arguments);
+        }
+    }
+
+    for tag in &mut sp.tags {
+        total += redact_string(tag);
+    }
+    for (k, v) in &mut sp.attributes {
+        if crate::model::ids::is_internal_raw_id_attr(k)
+            || k == crate::model::ids::ATTR_RLS_TENANT_SCOPE
+        {
+            continue;
+        }
+        // Preserve pure ASCII-digit LWW version strings (e.g. 19-digit unix nanos that
+        // happen to pass Luhn) so version ordering never collapses to 0, while still
+        // redacting any non-digit PII smuggled into `_version` / `_peerdb_version`.
+        if (k == "_version" || k == "_peerdb_version")
+            && let crate::codec::json::JsonValue::String(s) = v
+            && !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        if is_structural_id_attr(k)
+            && let crate::codec::json::JsonValue::String(s) = v
+        {
+            total += redact_identifier_string(s);
+            continue;
+        }
+        total += redact_json_value_pii(v);
+    }
+    for event in &mut sp.events {
+        total += redact_string(&mut event.name);
+        total += event
+            .attributes
+            .values_mut()
+            .map(redact_json_value_pii)
+            .sum::<u64>();
+    }
+    total
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn match_api_key(bytes: &[u8], i: usize) -> Option<usize> {
+    let rest = &bytes[i..];
+    let prefixes: &[(&[u8], usize)] = &[
+        (b"sk-ant-", 24),
+        (b"sk-proj-", 24),
+        (b"sk-", 24),
+        (b"ghp_", 24),
+        (b"gho_", 24),
+        (b"AKIA", 20),
+        (b"AIza", 30),
+        (b"eyJhbGci", 32), // JWT header base64
+    ];
+    if i > 0 && is_token_char(bytes[i - 1]) && bytes[i - 1] != b'_' {
+        return None;
+    }
+    for &(prefix, min_len) in prefixes {
+        if rest.starts_with(prefix) {
+            let mut end = i + prefix.len();
+            while end < bytes.len() && is_token_char(bytes[end]) {
+                end += 1;
+            }
+            if end - i >= min_len {
+                return Some(end);
+            }
+        }
+    }
+    None
+}
+
+fn is_ssn_at(bytes: &[u8], i: usize) -> bool {
+    if i + 11 > bytes.len() {
+        return false;
+    }
+    if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    if i + 11 < bytes.len() && bytes[i + 11].is_ascii_alphanumeric() {
+        return false;
+    }
+    let s = &bytes[i..i + 11];
+    s[0].is_ascii_digit()
+        && s[1].is_ascii_digit()
+        && s[2].is_ascii_digit()
+        && s[3] == b'-'
+        && s[4].is_ascii_digit()
+        && s[5].is_ascii_digit()
+        && s[6] == b'-'
+        && s[7].is_ascii_digit()
+        && s[8].is_ascii_digit()
+        && s[9].is_ascii_digit()
+        && s[10].is_ascii_digit()
+}
+
+fn match_credit_card(bytes: &[u8], i: usize) -> Option<usize> {
+    if !bytes[i].is_ascii_digit() {
+        return None;
+    }
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-') {
+        return None;
+    }
+    let mut digits = [0u8; 20];
+    let mut dcount = 0usize;
+    let mut j = i;
+    while j < bytes.len() && dcount < 20 {
+        let b = bytes[j];
+        if b.is_ascii_digit() {
+            digits[dcount] = b - b'0';
+            dcount += 1;
+            j += 1;
+        } else if (b == b'-' || b == b' ') && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if !(13..=19).contains(&dcount) {
+        return None;
+    }
+    if j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+        return None;
+    }
+    // Luhn check
+    let mut sum = 0u32;
+    let mut double = false;
+    for k in (0..dcount).rev() {
+        let mut d = digits[k] as u32;
+        if double {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+        double = !double;
+    }
+    if sum.is_multiple_of(10) {
+        Some(j)
+    } else {
+        None
+    }
+}
+
+fn is_email_local(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+// Accept an escaped separator in a LIKE/regular-expression preview,
+// including a backslash escaped again by the SQL string literal.
+fn escaped_separator(bytes: &[u8], start: usize, allowed: &[u8]) -> Option<usize> {
+    if bytes.get(start) != Some(&b'\\') {
+        return None;
+    }
+    let separator = if bytes.get(start + 1) == Some(&b'\\') {
+        start + 2
+    } else {
+        start + 1
+    };
+    bytes
+        .get(separator)
+        .filter(|c| allowed.contains(c))
+        .map(|_| separator + 1)
+}
+
+fn match_email(bytes: &[u8], i: usize, at: usize, sql_preview: bool) -> Option<usize> {
+    if !bytes[i].is_ascii_alphanumeric() || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
+        return None;
+    }
+    // Scan from the earliest viable start. Punctuation inside a complete
+    // address still participates, while Markdown or LIKE delimiters stay out.
+    let mut j = i;
+    while j < at {
+        if is_email_local(bytes[j]) {
+            j += 1;
+        } else if sql_preview && let Some(end) = escaped_separator(bytes, j, b"._%+-") {
+            j = end;
+        } else {
+            return None;
+        }
+    }
+    let domain_start = at + 1;
+    j = domain_start;
+    while j < bytes.len() && j - domain_start < 128 {
+        if is_email_domain(bytes[j]) {
+            j += 1;
+        } else if sql_preview && let Some(end) = escaped_separator(bytes, j, b".") {
+            j = end;
+        } else {
+            break;
+        }
+    }
+    let partial = sql_preview && matches!(bytes.get(j), Some(b'%' | b'_'));
+    if !partial {
+        while j > domain_start && bytes[j - 1] == b'.' {
+            j -= 1;
+        }
+        let last_dot = bytes[domain_start..j]
+            .iter()
+            .rposition(|&b| b == b'.')
+            .map(|rel| domain_start + rel)?;
+        if last_dot <= domain_start || j - last_dot < 3 {
+            return None;
+        }
+    }
+    // A recognized token in the domain can extend beyond the matched
+    // address (for instance, through an underscore). Mask its whole suffix.
+    Some(match_api_key(bytes, domain_start).map_or(j, |end| end.max(j)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structured_values_are_filtered_once_and_keep_their_shape() {
+        use crate::codec::json::JsonValue;
+        use crate::model::span::{ChatMessage, Span, ToolCall};
+
+        let value = "sample@fixture.invalid";
+        let mut span = Span {
+            session_id: value.into(),
+            conversation_id: value.into(),
+            agent_name: value.into(),
+            agent_version: value.into(),
+            generation_id: value.into(),
+            rollout_group_id: value.into(),
+            embodiment_id: value.into(),
+            provider: value.into(),
+            model: value.into(),
+            mcp_method: value.into(),
+            experiment_id: value.into(),
+            dataset_item_id: value.into(),
+            ..Span::default()
+        };
+        let mut message = ChatMessage::new(value, "ordinary text");
+        message.name = Some(value.into());
+        message.tool_call_id = Some(value.into());
+        message.tool_calls.push(ToolCall {
+            id: value.into(),
+            name: value.into(),
+            arguments: value.into(),
+        });
+        span.input_messages.push(message);
+        span.attributes.insert(
+            "nested".into(),
+            JsonValue::Array(vec![
+                JsonValue::Int(42),
+                JsonValue::Bool(false),
+                JsonValue::Null,
+                JsonValue::String(value.into()),
+            ]),
+        );
+        assert_eq!(redact_span_pii(&mut span), 19);
+        assert_eq!(redact_span_pii(&mut span), 0);
+        assert!(!span.to_json().to_canonical_string().contains(value));
+        assert_eq!(span.input_messages[0].content, "ordinary text");
+        assert_eq!(
+            span.attributes["nested"].to_canonical_string(),
+            r#"[42,false,null,"[REDACTED_EMAIL]"]"#
+        );
+    }
+
+    #[test]
+    fn span_and_sql_email_boundaries_agree() {
+        for prefix in ["%", "_", "%%", "%_", "-", "--", ".", "+", "@"] {
+            let raw = format!("{prefix}alice.smith@example.com%");
+            let expected = format!("{prefix}[REDACTED_EMAIL]%");
+            assert_eq!(redact_sql_preview(&raw), expected);
+            assert_eq!(redact_pii(&raw).0, expected);
+        }
+        for delimiter in ["_", "__"] {
+            let raw = format!("Contact {delimiter}alice.smith@example.com{delimiter} today");
+            let expected = format!("Contact {delimiter}[REDACTED_EMAIL]{delimiter} today");
+            assert_eq!(redact_pii(&raw).0, expected);
+            assert_eq!(redact_sql_preview(&raw), expected);
+        }
+        // Percent and underscore are also valid inside a complete address.
+        assert_eq!(redact_sql_preview("a%b_c@example.com"), "[REDACTED_EMAIL]");
+        assert_eq!(redact_sql_preview("1765555200000000002"), "[REDACTED_CARD]");
+        assert_eq!(
+            redact_sql_preview("1765555200000000000"),
+            "1765555200000000000"
+        );
+    }
+
+    #[test]
+    fn partial_and_escaped_sql_addresses_are_masked() {
+        for input in [
+            "alice.smith@%",
+            "%alice.smith@example%",
+            "%alice.smith@example.c%",
+            r"%alice\_smith@example.com%",
+            r"match(msg, 'alice\\.smith@example\\.com')",
+        ] {
+            let masked = redact_sql_preview(input);
+            assert!(!masked.contains("alice"), "{input} => {masked}");
+            assert!(masked.contains("[REDACTED_EMAIL]"));
+            assert_eq!(redact_sql_preview(&masked), masked);
+        }
+        assert_eq!(redact_pii("incomplete@").0, "incomplete@");
+        assert_eq!(
+            redact_sql_preview("identifier_only_42"),
+            "identifier_only_42"
+        );
+    }
+
+    #[test]
+    fn mask_overlapping_synthetic_token_through_its_trailing_suffix() {
+        let token = format!("sk-proj-{}", "q".repeat(30));
+        for raw in [format!("_{token}"), format!("%_{token}")] {
+            let masked = redact_sql_preview(&raw);
+            assert!(masked.contains("[REDACTED_API_KEY]"));
+            assert_eq!(redact_pii(&raw).0, masked);
+        }
+        let overlap = format!("%alice@{token}.io_tail");
+        assert_eq!(redact_pii(&overlap).0, "%[REDACTED_EMAIL]");
+        assert_eq!(redact_sql_preview(&overlap), "%[REDACTED_EMAIL]");
+    }
+
+    #[test]
+    fn numeric_lww_version_strings_are_preserved_while_smuggled_pii_is_redacted() {
+        use crate::codec::json::JsonValue;
+        use crate::model::span::Span;
+
+        let mut span = Span::default();
+        // 19-digit unix nano timestamp that passes Luhn
+        span.attributes.insert(
+            "_version".into(),
+            JsonValue::String("1765555200000000002".into()),
+        );
+        span.attributes.insert(
+            "_peerdb_version".into(),
+            JsonValue::String("1765555200000000002".into()),
+        );
+        assert_eq!(redact_span_pii(&mut span), 0);
+        assert_eq!(span.attributes["_version"].as_str(), Some("1765555200000000002"));
+        assert_eq!(
+            span.attributes["_peerdb_version"].as_str(),
+            Some("1765555200000000002")
+        );
+
+        span.attributes.insert(
+            "_version".into(),
+            JsonValue::String("alice.smith@example.com".into()),
+        );
+        assert_eq!(redact_span_pii(&mut span), 1);
+        assert_eq!(span.attributes["_version"].as_str(), Some("[REDACTED_EMAIL]"));
+    }
+
+    #[test]
+    fn structural_id_columns_preserve_numeric_luhn_ids_while_redacting_other_pii() {
+        use crate::codec::json::JsonValue;
+        use crate::model::span::{ChatMessage, Span, ToolCall};
+
+        let luhn_id = "1765555200000000002";
+        let prefixed_id = "sess_1765555200000000002";
+        let mut span = Span {
+            user_id: luhn_id.into(),
+            session_id: luhn_id.into(),
+            conversation_id: prefixed_id.into(),
+            generation_id: luhn_id.into(),
+            rollout_group_id: luhn_id.into(),
+            embodiment_id: luhn_id.into(),
+            experiment_id: luhn_id.into(),
+            dataset_item_id: luhn_id.into(),
+            model: format!("ft_{luhn_id}"),
+            provider: format!("prv_{luhn_id}"),
+            agent_name: format!("agent_{luhn_id}"),
+            agent_version: luhn_id.into(),
+            output_text: format!("card {luhn_id}"),
+            ..Span::default()
+        };
+        let mut message = ChatMessage::new("assistant", "ok");
+        message.tool_call_id = Some(luhn_id.into());
+        message.tool_calls.push(ToolCall {
+            id: format!("call_{luhn_id}"),
+            name: "lookup".into(),
+            arguments: "{}".into(),
+        });
+        span.input_messages.push(message);
+        for alias in [
+            "enduser.id",
+            "user.id",
+            "fi.user.id",
+            "langfuse.user.id",
+            "trajectdb.user_id",
+            "traceloop.association.properties.user_id",
+            "session.id",
+            "fi.session.id",
+            "langfuse.session.id",
+            "mcp.session.id",
+            "call.id",
+            "livekit.room.sid",
+            "voice.session_id",
+            "traceloop.association.properties.session_id",
+            "rl.group_id",
+            "eval.task_id",
+            "device.id",
+            "trajectdb.experiment_id",
+            "eval.dataset_item_id",
+        ] {
+            span.attributes
+                .insert(alias.into(), JsonValue::String(luhn_id.into()));
+        }
+        span.attributes.insert(
+            "gen_ai.conversation.id".into(),
+            JsonValue::String(prefixed_id.into()),
+        );
+
+        // Only the free-text output_text card-like run is redacted; all structural IDs stay intact.
+        assert_eq!(redact_span_pii(&mut span), 1);
+        assert_eq!(span.output_text, "card [REDACTED_CARD]");
+        assert_eq!(span.user_id, luhn_id);
+        assert_eq!(span.session_id, luhn_id);
+        assert_eq!(span.conversation_id, prefixed_id);
+        assert_eq!(span.generation_id, luhn_id);
+        assert_eq!(span.rollout_group_id, luhn_id);
+        assert_eq!(span.embodiment_id, luhn_id);
+        assert_eq!(span.experiment_id, luhn_id);
+        assert_eq!(span.dataset_item_id, luhn_id);
+        assert_eq!(span.model, format!("ft_{luhn_id}"));
+        assert_eq!(span.provider, format!("prv_{luhn_id}"));
+        assert_eq!(span.agent_name, format!("agent_{luhn_id}"));
+        assert_eq!(span.agent_version, luhn_id);
+        assert_eq!(
+            span.input_messages[0].tool_call_id.as_deref(),
+            Some(luhn_id)
+        );
+        assert_eq!(span.input_messages[0].tool_calls[0].id, format!("call_{luhn_id}"));
+        for alias in [
+            "enduser.id",
+            "user.id",
+            "fi.user.id",
+            "langfuse.user.id",
+            "trajectdb.user_id",
+            "traceloop.association.properties.user_id",
+            "session.id",
+            "fi.session.id",
+            "langfuse.session.id",
+            "mcp.session.id",
+            "call.id",
+            "livekit.room.sid",
+            "voice.session_id",
+            "traceloop.association.properties.session_id",
+            "rl.group_id",
+            "eval.task_id",
+            "device.id",
+            "trajectdb.experiment_id",
+            "eval.dataset_item_id",
+        ] {
+            assert_eq!(
+                span.attributes[alias].as_str(),
+                Some(luhn_id),
+                "alias attribute {alias} must preserve numeric IDs"
+            );
+        }
+        assert_eq!(
+            span.attributes["gen_ai.conversation.id"].as_str(),
+            Some(prefixed_id)
+        );
+
+        // Non-card PII (email/SSN/API key) inside ID columns is still redacted.
+        span.user_id = "bob@example.com".into();
+        span.session_id = "alice@example.com".into();
+        span.input_messages[0].tool_call_id = Some("123-45-6789".into());
+        assert_eq!(redact_span_pii(&mut span), 3);
+        assert_eq!(span.user_id, "[REDACTED_EMAIL]");
+        assert_eq!(span.session_id, "[REDACTED_EMAIL]");
+        assert_eq!(
+            span.input_messages[0].tool_call_id.as_deref(),
+            Some("[REDACTED_SSN]")
+        );
+    }
+
+    #[test]
+    fn test_pii_redaction() {
+        let s = "Contact alice.smith@example.com with key sk-proj-1234567890abcdefghijklmnop and SSN 123-45-6789";
+        let (clean, rep) = redact_pii(s);
+        assert_eq!(rep.emails, 1);
+        assert_eq!(rep.api_keys, 1);
+        assert_eq!(rep.ssns, 1);
+        assert!(clean.contains("[REDACTED_EMAIL]"));
+        assert!(clean.contains("[REDACTED_API_KEY]"));
+        assert!(clean.contains("[REDACTED_SSN]"));
+        assert!(!clean.contains("alice.smith"));
+        assert!(!clean.contains("sk-proj-"));
+    }
+}

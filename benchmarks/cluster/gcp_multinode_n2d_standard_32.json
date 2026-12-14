@@ -1,0 +1,19 @@
+{
+  "shards": 2,
+  "traces": 25000,
+  "total_spans": 50000,
+  "exact_scatter_gather_count": 50000,
+  "exact_group_by_sum": 50000,
+  "ingest_secs": 0.706,
+  "ingest_spans_per_sec": 70823.2,
+  "clients": 32,
+  "duration_s": 15.011,
+  "total_queries": 53025,
+  "scatter_gather_qps": 3532.3,
+  "coord_scatter_queries_delta": 53025,
+  "coord_query_cache_hits_delta": 0,
+  "p50_ms": 8.827,
+  "p95_ms": 12.052,
+  "p99_ms": 13.589,
+  "errors": 0
+}

@@ -1,0 +1,841 @@
+# HTTP, REST, ClickHouse HTTP & MCP API Reference
+
+The standalone server shares `127.0.0.1:4318` between REST, ClickHouse HTTP, OTLP traces, the browser console, probes and MCP. See [the route index](#route-index) for methods and required access. Examples use Bash and a local server with a write key in `TRAJECTDB_API_KEY`.
+
+> **Warning**
+> On a fresh instance without keys or OIDC, anonymous clients have **superuser** access, including writes and DDL. [Enable authentication](../getting-started/quickstart.md#enable-authentication) even on loopback. Browser origin checks cannot authenticate a client. The [current listener](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) restricts origins by default. Allow only trusted origins, especially when upgrading from versions that used wildcard CORS in local mode.
+
+## HTTP transport
+
+| Feature | Behavior |
+| :--- | :--- |
+| **Keep-Alive** | HTTP/1.1 connections support up to `1,000` requests with a `30s` idle timeout. The server and coordinator park idle sessions between requests so other clients can use the workers. The idle pool holds up to `max(workers × 8, 256)` sessions. Additional idle sessions may close sooner. |
+| **Timeouts & Body Limits** | The [HTTP reader](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) allows 10 s for headers. A known body length gets 15 s plus 1 s per full 128 KiB, capped at 300 s. Chunked requests get 60 s. See [request limits](#limits) for `Expect: 100-continue`. |
+| **Transparent HTTP Compression** | The server buffers each upload before decoding `gzip`, `deflate` or `zstd`. See [request decoding](#request-decoding) and [response buffering](#response-buffering) for limits and compression settings. |
+| **Request-Smuggling Defense** | Rejects conflicting `Content-Length` + `Transfer-Encoding` or differing duplicate `Content-Length` headers (`400 Bad Request`). |
+| **Chunked transfer** | For SQL results, chunking applies to [output encoding and delivery](#response-buffering). The server holds the full SQL result in memory. CDC returns a single buffered batch. |
+| **Admission Overflow** | The server and coordinator send requests waiting over 250 ms for a worker, or exceeding the ready queue capacity of `max(workers × 8, 256)`, to a bounded TLS-aware pool for `503` with `Retry-After: 1`. When that pool also fills, connections may close. HTTP query handlers wait up to 100 ms for a concurrency permit before reporting overload. |
+| **Dedicated Health Port** | Optional `--health-bind` serves plaintext `/health`, `/healthz`, `/ping`, `/readyz`, and `/metrics` separately from the mTLS query worker pool. The listener handles up to 64 connections concurrently, with one second to receive each probe's request line and headers. Excess connections close. |
+| **Browser clients** | The server checks `Origin` and loopback `Host` and restricts cross-site requests. For a reverse proxy, set `--cors-allowed-origins` to the external origin and `--allowed-hosts` to trusted forwarded hosts if required. Only explicitly allowed origins receive a CORS echo. |
+| **Query-string decoding** | Standalone nodes and the coordinator form-decode query-string parameter names and values once: `%XX` becomes that byte and a raw `+` becomes a space. Send a literal `+`, for example in a base64 trace ID or a `param_*` value, as `%2B`. |
+
+### Request decoding
+
+A [standalone node](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) and the [coordinator](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs) check credentials before they decode a request body, whether or not a rate limit is set. A request with missing or wrong credentials gets `401` and its body is never decompressed. The public `GET` probe and UI routes (`/health`, `/healthz`, `/readyz`, `/ping`, `/metrics`, and on a standalone node `/`, `/ui`, `/index.html` and `/favicon.ico`) do not read a body, so the server drops any body sent to them without decoding it. When `--rate-limit-rps` is set on a standalone node, the limiter also runs before decompression. Only `GET` and `HEAD` requests to `/health`, `/healthz` and `/readyz` skip it. The coordinator has no rate limiter.
+
+At most two content encodings share the [decompression budget](#limits). The Zstd decoder also limits its window to 8 MiB (`window_log_max(23)`). A file can exceed this window even when its decoded size fits the request budget.
+
+### Response buffering
+
+[Standalone nodes](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) and the [coordinator](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs) collect the query result before serializing `JSONEachRow`, `NDJSON` or `JSONStringsEachRow`. Each HTTP chunk contains up to 256 rows. Its byte size depends on the values. Use a stable key to page large results and limit server memory use.
+
+For [Arrow IPC and Parquet exports](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs), the standalone server collects rows before encoding. For `/api/v1/flight/rl` the node collects the mined rows first. The coordinator collects merged query rows or, for simple Arrow scans and RL exports, buffers the shard responses before combining their batches.
+
+The [export writer](https://github.com/future-agi/trajectdb/blob/main/src/codec/arrow_parquet.rs) queues encoded bytes. An Arrow batch or Parquet row group can span multiple HTTP chunks.
+
+On a standalone node, [HTTP response compression](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) builds the compressed body in memory before sending it. Negotiating `gzip` or `zstd` via `Accept-Encoding` applies to eligible buffered bodies of at least 512 bytes. The compressor skips chunked responses, event streams, Parquet and already encoded bodies. Parquet's internal Zstd compression is independent of HTTP content encoding.
+
+For ClickHouse HTTP on a standalone node, `?enable_http_compression=1` selects gzip if `Accept-Encoding` is absent. Set `?enable_http_compression=0` to turn response compression off even if the client advertises it. The [build configuration](https://github.com/future-agi/trajectdb/blob/main/Cargo.toml) uses `flate2` with `zlib-rs` for gzip and the `zstd` crate for Zstd.
+
+### Limits
+
+| Request | Limit | Enforcement |
+| --- | --- | --- |
+| HTTP request body | 96 MiB on the wire, 64 MiB cumulative decompression budget for encoded bodies | The [HTTP reader](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) returns HTTP 413 when `Content-Length` or cumulative chunk data exceeds 96 MiB. It checks a declared length before sending `100 Continue`. Decompression and endpoint limits can reject smaller uploads. |
+| `/api/v1/spans` and `/api/v1/spans/batch` | 10,000 spans per request | [JSON span ingestion](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs). OTLP has [separate limits](../OTLP_COMPATIBILITY.md#transport). |
+| `/api/v1/blobs` | 32 MiB decoded upload, 64 MiB read | [FastCDC handler](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) |
+| `/api/v1/media/image` | 16 × 1,024 × 1,024 pixels and 32 MiB decoded pixels | [Image handler](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) |
+| Media track chunks | 32 MiB decoded upload | [Chunk handler](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs). |
+| `/api/v1/media` | 32 MiB decoded per upload, 45 MiB for the base64 field, 64 MiB per raw read | [Media handler](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs). The request body also has a transport limit. |
+| Writes in a Multi-Raft cluster (`--multi-raft-shards`) | 8 MiB per encoded Raft command | Each write is replicated as one Raft command. A command whose encoded `AppendEntries` size exceeds the [8 MiB cap](https://github.com/future-agi/trajectdb/blob/main/src/cluster/raft.rs) is rejected before it enters the log with `exceeds AppendEntries RPC cap ...; split the write into smaller batches`. Request bodies forwarded to replicas are base64-encoded inside the command, so this applies well below the body and upload limits above. Split large uploads and batches. |
+
+## Authentication, RBAC & tenant isolation
+
+With authentication configured, SQL, REST, OTLP and MCP require credentials. The static console and GET probes are open. **Restrict `/metrics` at ingress.** It reports database-wide counts, including users, conversations and spans across tenants. Scrape via `--health-bind` on a private network. This adds a plaintext listener and leaves the route on the main listener. See [routing](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) and [metrics](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs).
+
+### Credential Extraction Precedence
+
+TrajectDB extracts credentials from HTTP headers in the following exact order:
+
+| Priority | Header | Format | Notes |
+| :--- | :--- | :--- | :--- |
+| 1 | `X-API-Key` | `<api_key>` | Recommended for REST & OTLP clients. |
+| 2 | `X-ClickHouse-Key` | `<api_key>` | Standard ClickHouse HTTP client header. |
+| 3 | `Authorization` (Bearer) | `Bearer <api_key_or_oidc_jwt>` | Supports both static RBAC API keys and OIDC SSO JWTs. |
+| 4 | `Authorization` (Basic) | `Basic base64(user:pass)` | Uses `pass` if non-empty, else `user` (for ClickHouse & BI HTTP connectors). |
+| 5 | `X-ClickHouse-User` | `<api_key>` | Fallback when ClickHouse clients pass the key as the username. |
+| 6 | ClickHouse SQL query string | `password` then `user` | Prefer headers to keep credentials out of URLs and proxy logs. |
+
+### Roles and endpoint enforcement
+
+The CLI reads `--api-keys-file` first, then `TRAJECTDB_API_KEYS`. It splits `role:key` on the **first colon**. On a writable standalone server the [loader](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) and [role registration](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) apply these rules.
+
+- The first **bare** key becomes `admin` even when named entries precede it. Later bare keys become `user_1`, `user_2` and so on, with write access on first creation. Removing the first bare entry promotes the next one to `admin`. Prefer explicit names when [editing a CLI role configuration](../sql/statements-ddl.md#role-lifecycle-and-upgrades).
+- `admin`, `superuser` and `root` create superusers. Other admin grants need not include superuser privileges.
+- `analyst`, `reader`, `readonly`, `viewer`, `auditor`, names starting with `ro_` or `read_`, and names ending in `_readonly` default to read-only on first creation. Names are case-insensitive.
+- Other names default to write access on first creation. Existing CLI roles keep their stored write flag and table grants on restart, including explicit SQL grants on read-only names. Review `SHOW ROLES` before assigning a role to a client. Table permissions, row policies, tenant scope and endpoint-specific permissions still apply.
+
+## Rate limiting and idempotency
+
+### Token-Bucket Rate Limiting (`--rate-limit-rps`)
+
+When `--rate-limit-rps <N>` is configured, TrajectDB enforces a per-principal token bucket (`rate = N req/s`, `burst = max(2*N, 4)`, capped at `16,384` buckets).
+
+- The limiter reads the credential in the same order as authentication (see Credential Extraction Precedence above): `X-API-Key`, `X-ClickHouse-Key`, Bearer, Basic, `X-ClickHouse-User`, then `password`/`user` in the ClickHouse SQL query string. A configured static or role API key gets a bucket keyed by a hash of the key, so the same key shares one bucket in every form. A verified OIDC JWT gets a bucket keyed by its issuer and subject (`iss`, `sub`), so refreshed tokens for the same user share one bucket. Requests without a credential, or with one that does not verify, use the shared client-IP bucket.
+- This [HTTP limiter](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) does not throttle PGwire, native ClickHouse TCP or gRPC.
+- `GET` and `HEAD` health probes (`/health`, `/healthz`, `/readyz`) are exempt. Other methods on those paths are limited.
+- Exceeding the bucket returns **`429 Too Many Requests`** with a **`Retry-After: <secs>`** header.
+
+### Server-Side `Idempotency-Key` Deduplication
+
+Send a unique `Idempotency-Key` of 1–256 bytes for each logical write. Reuse it only when retrying the same request. A standalone server checks keys for write statements on `POST /api/v1/query` and ClickHouse `POST /`, including `INSERT … FORMAT JSONEachRow` and `FORMAT Native`. Read-only SQL bypasses the write cache. Supported ingest routes include `POST /v1/traces`, `/api/v1/spans/batch`, `/api/v1/scores`, `/api/v1/annotations`, `/api/v1/memories` and media uploads. MCP also uses the cache.
+
+#### Replay limits
+
+[Receipts](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) are process-local and use FIFO eviction. Keep retries on the same node. For native span requests, consider `?dedup_span_id=1` when span IDs are unique.
+
+- The server reserves the key in the scope of the role and endpoint. Concurrent retries within the 60 s pending window receive `409 Conflict` and `Retry-After: 1` while the reservation exists.
+- A completed, non-streaming 2xx response can be replayed with its original status, content type and body plus `X-Idempotency-Replayed: true`. Failed requests release the reservation.
+- Each process holds up to 16,384 entries. The completed receipt TTL is 600 s. Eviction, a restart, a different replica, or expiration of a pending reservation can allow a write to execute again. A custom-table reset invalidates earlier insert receipts.
+- For durable retry safety, use stable record IDs and reconcile the destination before replaying ambiguous writes. A plain `MergeTree` accepts duplicate rows. Direct Multi-Raft custom inserts have the separate receipt policy below.
+
+<!-- test -->
+```bash
+curl -fsS -X POST http://127.0.0.1:4318/api/v1/spans/batch \
+  -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: batch-9f8e7d6c-001" \
+  -d '{"spans":[{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","name":"chat","kind":"LLM","model":"claude-4-sonnet","input_tokens":800,"output_tokens":160}]}'
+```
+
+#### Direct Multi-Raft custom inserts
+
+When the coordinator sends a typed custom-table insert to Raft, it derives a
+separate operation ID for each shard from the role, qualified table and
+`Idempotency-Key`. This covers JSONEachRow and constant SQL VALUES inserts
+on that route. Each replica stores the ID and original count with the rows
+in the table WAL. The receipt survives a flush, restart or Raft snapshot.
+During a rolling upgrade, a snapshot sent by a leader that predates receipt
+transfer carries no receipts, so a follower that installs it can apply a
+later retry of an earlier request again. Upgrade every replica before
+relying on retries across a snapshot install.
+When every targeted shard has already applied the request, a retry returns the
+first count and `X-Idempotency-Replayed: true`. A retry that finishes a
+partial write skips committed shards, writes the missing rows, and returns
+success without the replay header.
+An overlapping request at the same coordinator receives `409` and
+`Retry-After: 1`.
+
+Use the same payload and routing on a retry. Each replica keeps the most
+recent 16,384 receipts per table and evicts the oldest first, in the same
+order on every replica. A retry of an evicted request inserts again. An unkeyed
+request uses one generated ID for its internal transport retries. Sending
+the same data in a second unkeyed request inserts it again. Requests
+forwarded to the shard HTTP handler retain that handler's replay behavior.
+
+---
+
+## ClickHouse-Compatible HTTP Interface (`GET` / `POST /`)
+
+TrajectDB implements the ClickHouse HTTP protocol at `/` (with ClickHouse single-quoted backslash-escape decoding — noting `\x80`–`\xFF` decodes to Unicode `U+0080`..`U+00FF` in UTF-8 strings — and ClickHouse `LIKE`/`ILIKE` `\` escaping) so ClickHouse HTTP SDKs (`clickhouse-connect`, `@clickhouse/client`, `curl`, Grafana ClickHouse plugin) work with standard ClickHouse query syntax.
+
+### Query Parameters & Headers
+
+| Parameter / Header | Location | Description |
+| :--- | :--- | :--- |
+| `query` | Query string or POST body | SQL statement. If both `?query=` and POST body are present, they are concatenated with a space (or the POST body supplies NDJSON rows for `INSERT ... FORMAT JSONEachRow`). |
+| `default_format` / `X-ClickHouse-Format` | Query param / Header | Default output format when no trailing `FORMAT <fmt>` clause is in the SQL. Defaults to `TabSeparated`. |
+| `param_<name>` | Query string | Safe typed query parameter values substituted into ClickHouse `{name:Type}` and `%(name)s` placeholders. Missing parameters return `400` with `Code: 456. DB::Exception: ...`. |
+| `database` / `X-ClickHouse-Database` | Query param / Header | Database for `currentDatabase()` and unqualified reads, writes and DDL. In a non-default database, use `default.spans` (including JSONEachRow and Native inserts) and qualify default views and dictionaries. See [table resolution](../sql/statements-ddl.md). |
+| `user`, `password` | Query string | ClickHouse HTTP query-string auth parameters (redacted from audit/query logs). |
+| `X-ClickHouse-User`, `X-ClickHouse-Key` | Header | Standard ClickHouse HTTP authentication headers. |
+| `X-ClickHouse-Query-Id`, `X-ClickHouse-Summary`, `X-ClickHouse-Timezone`, `X-ClickHouse-Format`, `X-ClickHouse-Server-Display-Name`, `X-ClickHouse-Exception-Code` | Response headers | Emitted on ClickHouse HTTP responses for `clickhouse-connect`, `@clickhouse/client`, and `dbt-clickhouse` compatibility. |
+| `X-TrajectDB-Read-Preference` | Header | Optional Coordinator routing hint (`readers` \| `primary`; cannot weaken operator-enforced `readers_only`). |
+| `X-TrajectDB-Sql-Dialect` | Header | Optional SQL string/LIKE dialect override on `/api/v1/query` (`standard` default \| `clickhouse`; forwarded internally by the Coordinator for ClickHouse HTTP/TCP shard queries). |
+| `Idempotency-Key` | Header | Deduplicates `INSERT INTO <table> FORMAT JSONEachRow` / `FORMAT Native` batches. |
+
+### INSERT payloads over HTTP
+
+| `INSERT … FORMAT` | Payload |
+| --- | --- |
+| `JSONEachRow` | One JSON object per line. Send the SQL header as `?query=` and the file as the POST body. |
+| `Native` | Binary Native blocks on a standalone node. |
+
+These are the two [standalone upload formats](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs). Inline SQL `VALUES` is a separate statement form. The [coordinator](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs) routes JSONEachRow uploads.
+
+### SELECT output formats
+
+On a single node or coordinator, an unknown SELECT output format returns HTTP 400 with `X-ClickHouse-Exception-Code: 73` (`UNKNOWN_FORMAT`). A trailing `FORMAT` clause takes precedence over `default_format` and then `X-ClickHouse-Format`. Successful queries report their encoding in `X-ClickHouse-Format`.
+
+| Format Name | `Content-Type` | Delivery | Behavior |
+| :--- | :--- | :--- | :--- |
+| `Native` | `application/octet-stream` | Buffered | Binary ClickHouse Native block format (`clickhouse-connect` high-throughput default, bounded cell budget). |
+| `TabSeparated` (default), `TabSeparatedWithNames`, `TabSeparatedWithNamesAndTypes` and their `TSV` aliases | `text/tab-separated-values; charset=utf-8` | Buffered | Standard ClickHouse TSV escaping (`\N` for `NULL`, `\t`, `\n`, `\\`), optionally with name + ClickHouse type header rows. |
+| `JSON` | `application/json; charset=utf-8` | Buffered | `{"meta":[{"name":...,"type":...}],"data":[{...}],"rows":N,"statistics":{"elapsed":...,"rows_read":N,"bytes_read":0}}` |
+| `JSONCompact` | `application/json; charset=utf-8` | Buffered | Same envelope as `JSON`, with `data` rows encoded as positional arrays `[...]`. |
+| `JSONEachRow` / `NDJSON` / `JSONStringsEachRow` | `application/x-ndjson; charset=utf-8` | Up to 256 rows per chunk | Newline-delimited JSON objects serialized from [materialized rows](#response-buffering). `JSONStringsEachRow` uses string values. |
+| `JSONEachRowWithNamesAndTypes` | `application/x-ndjson; charset=utf-8` | Buffered | Name and type arrays followed by object rows. |
+| `JSONCompactEachRow` / `JSONCompactEachRowWithNames` / `JSONCompactEachRowWithNamesAndTypes` | `application/x-ndjson; charset=utf-8` | Buffered | Compact positional-array NDJSON rows with optional header & type metadata lines. |
+| `CSV` | `text/csv; charset=utf-8` | Buffered | RFC 4180 escaped CSV rows (no header line). |
+| `CSVWithNames` | `text/csv; charset=utf-8` | Buffered | RFC 4180 CSV with column-name header row. |
+| `Pretty` | `text/plain; charset=utf-8` | Buffered | Aligned ASCII box table. |
+
+### ClickHouse HTTP Examples
+
+<!-- test -->
+```bash
+# 1. Parameterized SELECT returning ClickHouse JSON envelope
+curl -fsS -G "http://127.0.0.1:4318/" \
+  -H "X-ClickHouse-Key: $TRAJECTDB_API_KEY" \
+  --data-urlencode "query=SELECT model, count() AS calls, sum(cost_usd) AS cost FROM spans WHERE model = {m:String} GROUP BY model FORMAT JSON" \
+  --data-urlencode "param_m=claude-4-sonnet"
+
+# 2. Upload a buffered JSONEachRow batch to spans
+curl -fsS -X POST "http://127.0.0.1:4318/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow" \
+  -H "X-ClickHouse-Key: $TRAJECTDB_API_KEY" \
+  -H "Idempotency-Key: ch-ins-001" \
+  --data-binary $'{"trace_id":"0123456789abcdef0123456789abcdef","span_id":"0123456789abcdef","name":"llm.call","kind":"LLM","model":"gpt-5","input_tokens":500,"output_tokens":120}\n'
+# Response: 200 OK  Body: "OK 1\n"
+```
+
+> **Automatic LWW & Alias Routing:** `INSERT INTO <table> FORMAT JSONEachRow` accepts `spans` (and compatibility aliases `observations`, `tracer_observation_span`, `tracer_observation_span_v2`), `scores`/`annotations`, any `CREATE TABLE` custom table, and any registered dictionary. If rows include `_version`, `_peerdb_version`, `is_deleted`, or `_peerdb_is_deleted`, TrajectDB automatically routes them through LWW upsert/tombstone ingestion. Errors return ClickHouse-format text (`Code: 60` unknown table, `Code: 27` invalid JSON, `Code: 62` syntax/parse error, `Code: 456` missing param, `Code: 497` access denied).
+
+### Score identity and LWW upserts
+
+`POST /api/v1/scores` upserts eval scores into the mutable Eval LSM overlay (single object, array, or `{"scores":[...]}`). `score_id` precedence is `score_id`/`id` > `idempotency_key`/`dedup_key` (tenant-scoped) > hash of `(tenant, trace, span, name, evaluator/version stamp)` > random ID. Resending with a new `_version`/`updated_at` and no `score_id`/`idempotency_key` creates a new score; to update or delete (`is_deleted`), resend the same `score_id` or `idempotency_key`. Returns `201 {"upserted":N}` (rows received, not replaced/removed). See [Score Identity & LWW Rules](../reference/built-in-tables.md#score-identity-lww-upsert-delete-rules).
+
+---
+
+## Route index
+
+This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts/generate_interface_docs.py) covers the standalone [router](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs). Read means an authenticated role. Write requires `can_write`. Admin and Superuser are separate checks. Tenant and table permissions apply in addition to route access. SQL GET is read-only. `{id}` stands for a path parameter such as a name, hash, trace ID or tenant.
+
+<!-- routes:start -->
+
+| Method | Path | Required access |
+| --- | --- | --- |
+| `GET` | `/` | Open UI |
+| `POST` | `/` | SQL grants |
+| `GET` | `/?query=…` | SQL grants |
+| `POST` | `/api/v1/admin/backup` | Admin |
+| `POST` | `/api/v1/admin/compact` | Admin |
+| `GET` | `/api/v1/admin/doctor` | Admin |
+| `POST` | `/api/v1/admin/flush` | Admin |
+| `GET` | `/api/v1/admin/migrations` | Admin |
+| `POST` | `/api/v1/admin/migrations/record` | Admin |
+| `POST` | `/api/v1/admin/migrations/rollback` | Admin |
+| `GET` | `/api/v1/admin/queries` | Admin |
+| `POST` | `/api/v1/admin/retention` | Admin |
+| `GET` | `/api/v1/admin/scrub` | Admin |
+| `POST` | `/api/v1/admin/scrub` | Admin |
+| `GET` | `/api/v1/admin/tiers` | Admin |
+| `POST` | `/api/v1/admin/vacuum` | Admin |
+| `GET` | `/api/v1/alerts` | Read |
+| `POST` | `/api/v1/alerts` | Admin |
+| `POST` | `/api/v1/alerts/drop` | Admin |
+| `GET` | `/api/v1/alerts/history` | Read |
+| `GET` | `/api/v1/alerts/stream` | Read |
+| `DELETE` | `/api/v1/alerts/{name}` | Admin |
+| `GET` | `/api/v1/analytics/agent-loops` | Read |
+| `POST` | `/api/v1/analytics/changepoints` | Read |
+| `POST` | `/api/v1/analytics/cohort-retention` | Read |
+| `POST` | `/api/v1/analytics/correlation` | Read |
+| `POST` | `/api/v1/analytics/drift` | Read |
+| `GET` | `/api/v1/analytics/kv-cache` | Read |
+| `GET` | `/api/v1/annotations` | Read |
+| `POST` | `/api/v1/annotations` | Write |
+| `POST` | `/api/v1/arrow/query` | Admin |
+| `POST` | `/api/v1/arrow/rl` | Admin |
+| `GET` | `/api/v1/attributes/values` | Read |
+| `GET` | `/api/v1/audit/logs` | Admin |
+| `GET` | `/api/v1/audit/verify` | Admin |
+| `GET` | `/api/v1/autocomplete` | Read |
+| `POST` | `/api/v1/blobs` | Write |
+| `GET` | `/api/v1/blobs/{id}` | Read |
+| `GET` | `/api/v1/branches` | Read |
+| `POST` | `/api/v1/branches` | Write |
+| `POST` | `/api/v1/branches/diff` | Read |
+| `POST` | `/api/v1/branches/drop` | Admin |
+| `POST` | `/api/v1/branches/merge` | Write |
+| `DELETE` | `/api/v1/branches/{name}` | Admin |
+| `POST` | `/api/v1/cluster` | Read |
+| `GET` | `/api/v1/cluster/geo/policies` | Superuser |
+| `POST` | `/api/v1/cluster/geo/policies` | Superuser |
+| `DELETE` | `/api/v1/cluster/geo/policies/{id}` | Superuser |
+| `GET` | `/api/v1/cluster/geo/status` | Superuser |
+| `POST` | `/api/v1/compaction/analyze` | Read |
+| `POST` | `/api/v1/compaction/record` | Write |
+| `POST` | `/api/v1/compaction/rehydrate` | Read |
+| `POST` | `/api/v1/computer-use` | Write |
+| `POST` | `/api/v1/contamination/check` | Admin |
+| `POST` | `/api/v1/datasets` | Admin |
+| `POST` | `/api/v1/datasets/promote` | Admin |
+| `GET` | `/api/v1/datasets/{id}` | Admin |
+| `POST` | `/api/v1/dictionaries/{id}/rows` | Write |
+| `POST` | `/api/v1/edge/sync` | Write |
+| `POST` | `/api/v1/experiments` | Admin |
+| `POST` | `/api/v1/experiments/diff` | Admin |
+| `GET` | `/api/v1/experiments/pareto` | Admin |
+| `POST` | `/api/v1/export/parquet` | Read |
+| `POST` | `/api/v1/failures/cluster` | Read |
+| `POST` | `/api/v1/flight/query` | Read |
+| `POST` | `/api/v1/flight/rl` | Admin |
+| `POST` | `/api/v1/iceberg/export` | Admin |
+| `DELETE` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs` | Write |
+| `POST` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs` | Write |
+| `DELETE` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs/{name}` | Write |
+| `GET` | `/api/v1/internal/shard/export` | Admin |
+| `POST` | `/api/v1/internal/shard/import` | Admin |
+| `POST` | `/api/v1/internal/shard/prune_traces` | Admin |
+| `POST` | `/api/v1/internal/shuffle` | Read |
+| `GET` | `/api/v1/lake/external-tables` | Read |
+| `POST` | `/api/v1/lake/external-tables` | Superuser |
+| `DELETE` | `/api/v1/lake/external-tables/{id}` | Superuser |
+| `POST` | `/api/v1/lake/query` | Read registered tables, Superuser for URIs |
+| `POST` | `/api/v1/media` | Write |
+| `POST` | `/api/v1/media/image` | Write |
+| `GET` | `/api/v1/media/image/{id}` | Read |
+| `GET` | `/api/v1/media/tracks` | Admin |
+| `POST` | `/api/v1/media/tracks` | Write |
+| `POST` | `/api/v1/media/tracks/{id}/chunks` | Write |
+| `GET` | `/api/v1/media/tracks/{id}/slice` | Admin |
+| `GET` | `/api/v1/media/{id}` | Read |
+| `POST` | `/api/v1/memories` | Write |
+| `POST` | `/api/v1/memories/recall` | Admin |
+| `POST` | `/api/v1/merkle/bm25` | Read |
+| `POST` | `/api/v1/merkle/causal-forks` | Read |
+| `POST` | `/api/v1/merkle/scan-patterns` | Read |
+| `POST` | `/api/v1/merkle/scan-pii` | Read |
+| `POST` | `/api/v1/merkle/simulate-kv` | Read |
+| `GET` | `/api/v1/multimodal/sync/{id}` | Admin |
+| `GET` | `/api/v1/query` | SQL grants |
+| `POST` | `/api/v1/query` | SQL grants |
+| `POST` | `/api/v1/replay/{id}/{step}` | Admin |
+| `GET` | `/api/v1/replication/wal` | Admin |
+| `POST` | `/api/v1/rl/generations` | Admin |
+| `GET` | `/api/v1/rl/lineage` | Admin |
+| `POST` | `/api/v1/rl/mine/dpo` | Admin |
+| `POST` | `/api/v1/rl/mine/grpo` | Admin |
+| `POST` | `/api/v1/rl/rollout-forest` | Read |
+| `POST` | `/api/v1/rl/signals` | Write |
+| `GET` | `/api/v1/robotics/episodes/{id}/lerobot` | Admin |
+| `GET` | `/api/v1/robotics/flight-recorder/policies` | Admin |
+| `POST` | `/api/v1/robotics/flight-recorder/policy` | Superuser |
+| `POST` | `/api/v1/robotics/frames` | Write |
+| `POST` | `/api/v1/robotics/mcap` | Write |
+| `POST` | `/api/v1/robotics/plans` | Write |
+| `POST` | `/api/v1/robotics/scenarios/mine` | Read |
+| `POST` | `/api/v1/robotics/spatial/ingest` | Write |
+| `POST` | `/api/v1/robotics/spatial/query` | Read |
+| `POST` | `/api/v1/robotics/video/ingest` | Write |
+| `POST` | `/api/v1/robotics/video/slice` | Read |
+| `POST` | `/api/v1/scores` | Write |
+| `POST` | `/api/v1/search/hybrid` | Admin |
+| `GET` | `/api/v1/security/attestation-key` | Read |
+| `GET` | `/api/v1/security/compliance-report` | Superuser |
+| `POST` | `/api/v1/security/kms/rotate` | Superuser |
+| `GET` | `/api/v1/security/oidc` | Superuser |
+| `POST` | `/api/v1/security/oidc` | Superuser |
+| `POST` | `/api/v1/security/prove/erasure` | Superuser |
+| `POST` | `/api/v1/security/prove/trace` | Read |
+| `POST` | `/api/v1/security/verify-proof` | Read |
+| `POST` | `/api/v1/spans` | Write |
+| `POST` | `/api/v1/spans/batch` | Write |
+| `GET` | `/api/v1/stats` | Admin |
+| `GET` | `/api/v1/stream` | Admin |
+| `GET` | `/api/v1/streaming/cdc-sinks` | Superuser |
+| `POST` | `/api/v1/streaming/cdc-sinks` | Superuser |
+| `GET` | `/api/v1/streaming/cdc-sinks/stats` | Superuser |
+| `DELETE` | `/api/v1/streaming/cdc-sinks/{id}` | Superuser |
+| `GET` | `/api/v1/streaming/rollups` | Read |
+| `POST` | `/api/v1/streaming/rollups` | Write |
+| `DELETE` | `/api/v1/streaming/rollups/{id}` | Write |
+| `GET` | `/api/v1/streaming/rollups/{id}/query` | Read |
+| `GET` | `/api/v1/streaming/sources` | Superuser |
+| `POST` | `/api/v1/streaming/sources` | Superuser |
+| `DELETE` | `/api/v1/streaming/sources/{id}` | Superuser |
+| `GET` | `/api/v1/system/capabilities` | Admin |
+| `DELETE` | `/api/v1/traces/{id}` | Write |
+| `GET` | `/api/v1/traces/{id}` | Admin |
+| `GET` | `/api/v1/traces/{id}/cache` | Admin |
+| `GET` | `/api/v1/traces/{id}/spans` | Admin |
+| `GET` | `/api/v1/traces/{id}/timeline` | Admin |
+| `GET` | `/api/v1/traces/{id}/tree` | Admin |
+| `POST` | `/api/v1/training/dlpack/export` | Admin |
+| `GET` | `/api/v1/training/grpo/stream` | Read |
+| `POST` | `/api/v1/training/grpo/stream` | Read |
+| `POST` | `/api/v1/training/per/priorities` | Write |
+| `POST` | `/api/v1/training/per/sample` | Read |
+| `GET` | `/api/v1/training/stream/stats` | Read |
+| `POST` | `/api/v1/vectors/build` | Admin |
+| `POST` | `/api/v1/vectors/search` | Read |
+| `GET` | `/api/v1/vectors/summary` | Admin |
+| `GET` | `/api/v1/voice/analyze/{id}` | Admin |
+| `GET` | `/api/v1/voice/sessions` | Admin |
+| `POST` | `/api/v1/voice/sessions` | Write |
+| `GET` | `/api/v1/voice/turns` | Admin |
+| `POST` | `/api/v1/voice/turns` | Write |
+| `GET` | `/health` | Open |
+| `GET` | `/healthz` | Open |
+| `GET` | `/index.html` | Open |
+| `POST` | `/mcp` | Per tool |
+| `GET` | `/metrics` | Open |
+| `GET` | `/ping` | Open |
+| `GET` | `/readyz` | Open |
+| `GET` | `/ui` | Open |
+| `GET` | `/v1/config` | Read |
+| `GET` | `/v1/namespaces` | Read |
+| `POST` | `/v1/namespaces` | Write |
+| `DELETE` | `/v1/namespaces/{namespace}` | Write |
+| `GET` | `/v1/namespaces/{namespace}` | Read |
+| `GET` | `/v1/namespaces/{namespace}/tables` | Read |
+| `POST` | `/v1/namespaces/{namespace}/tables` | Write |
+| `DELETE` | `/v1/namespaces/{namespace}/tables/{table}` | Write |
+| `GET` | `/v1/namespaces/{namespace}/tables/{table}` | Read |
+| `POST` | `/v1/namespaces/{namespace}/tables/{table}` | Write |
+| `POST` | `/v1/traces` | Write |
+
+<!-- routes:end -->
+
+## Request and response notes
+
+Use the [route index](#route-index) for required permissions. The idempotency column indicates whether a write uses [process-local receipts](#replay-limits).
+
+### Ingestion
+
+| Method | Path | Idempotency | Description |
+| :--- | :--- | :---: | :--- |
+| `POST` | `/v1/traces` | Yes | OTLP/HTTP replies use the request encoding. JSON requests receive JSON, including `{"partialSuccess":{},"acceptedSpans":N}` on standalone success. For `application/x-protobuf` or `application/octet-stream` requests, a successful `200` response is an `application/x-protobuf` `ExportTraceServiceResponse`, empty on full success. A coordinator reports mixed outcomes with the rejected count and message in `partial_success`. See [OTLP acknowledgements and retries](../OTLP_COMPATIBILITY.md#acknowledgements-and-retries). |
+| `POST` | `/api/v1/spans` | Yes | Ingest single span object, array of spans, or `{"spans":[...]}`. Optional `?dedup_span_id=1` skips duplicate span IDs. A non-null `embedding` must be a non-empty array of JSON numbers that remain finite as `f32`. An invalid component returns `400` with its zero-based index. The same validation applies to media chunks and voice turns. |
+| `POST` | `/api/v1/spans/batch` | Yes | Alias for `/api/v1/spans` optimized for batch SDK ingestion. |
+| `POST` | `/api/v1/dictionaries/<name>/rows` | Yes | Upsert rows into a dictionary (accepts JSON array, `{"rows":[...]}`, single object, or NDJSON). |
+| `POST` | `/api/v1/voice/sessions` | Yes | Ingest a real-time voice session record. |
+| `POST` | `/api/v1/voice/turns` | Yes | Ingest a voice turn (STT/LLM/TTS latency, barge-in, transcript). |
+| `POST` | `/api/v1/computer-use` | Yes | Ingest a GUI / computer-use action event (coordinates, screenshot blob hash, action type). |
+| `POST` | `/api/v1/robotics/frames` | Yes | Ingest a high-frequency embodied robotics `SensorFrame` (joints, EE pose, VLA latency, modal blob refs). |
+| `POST` | `/api/v1/robotics/plans` | Yes | Ingest a hierarchical agent `PlanGraph`. |
+
+### Query, search and export
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `POST` | `/api/v1/query` | Execute SQL/ATQL query. Body: `{"query":"SELECT ..."}` (also accepts `"sql"` or raw SQL body). Returns a [query result object](#query-result) with a `rows` array of objects keyed by column name. |
+| `GET` | `/api/v1/query?query=...` | Execute read-only SQL/ATQL via URL query parameter (`query` or `sql`). |
+| `POST` | `/api/v1/export/parquet` | Read-only `SELECT` delivered as chunked Zstd Parquet v2 (`application/vnd.apache.parquet`). On a standalone node, `?format=v1` buffers the encoded file and applies a [250,000-row limit](https://github.com/future-agi/trajectdb/blob/main/src/codec/arrow_parquet.rs). The coordinator uses v2. |
+| `POST` | `/api/v1/flight/query` | The `/api/v1/arrow/query` alias requires **Admin**. Read-only `SELECT` delivered as chunked Apache Arrow IPC (`application/vnd.apache.arrow.stream`). See [response buffering](#response-buffering). |
+| `POST` | `/api/v1/flight/rl` (alias `/api/v1/arrow/rl`) | Return mined `GRPO` or `DPO` trajectories as chunked Arrow IPC. Optional fields include `min_policy_version`, `exclude_eval_dataset`, `contamination_threshold` and `canaries`. See [response buffering](#response-buffering). |
+| `POST` | `/api/v1/iceberg/export` | Create an Apache Iceberg v2 table or append a query result to an existing table. See [Iceberg exports](#iceberg-exports). |
+| `GET` | `/api/v1/traces/<id>` | Fetch lossless trace metadata and hydrated spans (`{"trace_id":...,"span_count":N,"spans":[...]}`). |
+| `GET` | `/api/v1/traces/<id>/spans` | Fetch the hydrated span array for `<id>`. An unknown trace returns `404`. |
+| `GET` | `/api/v1/traces/<id>/tree` | Fetch hierarchical parent-child span tree for `<id>`. |
+| `GET` | `/api/v1/traces/<id>/cache` | Analyze prompt-cache reuse for `<id>`. A trace without prompts has zero turns. An unknown trace returns `404`. |
+| `GET` | `/api/v1/traces/<id>/timeline` | Fetch unified multimodal events for `<id>`, including media or actions recorded before any spans. An empty timeline returns `404`. |
+| `POST` | `/api/v1/replay/<trace_id>/<step>` | Build a forkable agent replay checkpoint starting from `<step>`. |
+| `GET` | `/api/v1/autocomplete` | Schema- and tenant-aware autocomplete (`?prefix=&table=&column=&mode=&limit=20`). Returns matching `tables`, `columns`, `attributes`, `values` and `terms`. Catalog failures return an HTTP error. See [autocomplete limits](../guides/vector-and-hybrid-search.md#discovery). |
+| `GET` | `/api/v1/attributes/values` | Distinct observed values for a shredded attribute key (RLS-enforced). |
+| `POST` | `/api/v1/search/hybrid` | Combined BM25 full-text + HNSW vector semantic search. |
+| `POST` | `/api/v1/cluster` | General semantic entity clustering (RLS-safe). |
+| `POST` | `/api/v1/failures/cluster` | Cluster failing traces/spans into root-cause failure modes (RLS-safe). |
+| `GET` | `/api/v1/stream` | [Poll one CDC batch](#polling-cdc) as SSE or JSON. |
+
+#### Polling CDC
+
+`GET /api/v1/stream?since_seq=0&limit=100` returns one buffered batch, then ends the response. The [handler](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) defaults to 100 events, accepts an optional `channel` filter and supports `format=json`. The [poller](https://github.com/future-agi/trajectdb/blob/main/src/streaming/mod.rs) clamps the limit to 1–1,000. After processing a batch, pass the last SSE `id:` as `since_seq` on the next request. That boundary is exclusive. Keep the previous cursor on empty responses. The server ignores `Last-Event-ID`, so automatic EventSource reconnects do not advance the cursor.
+
+### Evaluations, annotations, datasets, experiments and reinforcement learning
+
+| Method | Path | Idempotency | Description |
+| :--- | :--- | :---: | :--- |
+| `POST` | `/api/v1/scores` | Yes | Upsert eval scores into the mutable Eval LSM overlay (single object, array, or `{"scores":[...]}`). Returns `201 {"upserted":N}` counting input rows. See [score identity and how to update or delete a grade](../reference/built-in-tables.md#score-identity). |
+| `POST` | `/api/v1/annotations` | Yes | Create human/automated trace or span annotation (`trace_id`, optional `span_id`, `name`, `label`, `score`, `comment`, `annotator`). Returns `201`. |
+| `GET` | `/api/v1/annotations` | — | List annotations filtered by `?trace_id=&annotator=&limit=100` (max `2000`). |
+| `POST` | `/api/v1/datasets` | — | Create an immutable snapshot from the submitted items. Omit `version` for version 1 or the highest version plus one, with the previous highest as `parent_version`. Explicit versions must be unused positive 32-bit unsigned integers. An existing version or automatic version overflow returns HTTP 409 regardless of `created_ns`. |
+| `GET` | `/api/v1/datasets/<name>` | — | Retrieve latest (or `?version=N`) dataset snapshot. |
+| `POST` | `/api/v1/datasets/promote` | — | Promote traces matching a filter into a versioned dataset. |
+| `POST` | `/api/v1/contamination/check` | — | Check a dataset for benchmark contamination (`{"dataset":...,"threshold":0.4,"canaries":[...]}`). |
+| `POST` | `/api/v1/experiments` | — | Register an evaluation experiment run. |
+| `POST` | `/api/v1/experiments/diff` | — | Statistical experiment diff (Welch's t-test, McNemar, 95% bootstrap CI). |
+| `GET` | `/api/v1/experiments/pareto` | — | Compute cost/latency/quality Pareto frontier across experiments. |
+| `POST` | `/api/v1/rl/generations` | — | Register a policy generation for recursive self-improvement lineage. |
+| `POST` | `/api/v1/rl/signals` | Yes | Ingest RL reward/verifier/logprob training signals. |
+| `GET` | `/api/v1/rl/lineage` | — | Retrieve policy generation lineage graph. |
+| `POST` | `/api/v1/rl/mine/dpo` | — | Mine DPO preference pairs from trajectory rollouts. |
+| `POST` | `/api/v1/rl/mine/grpo` | — | Mine GRPO rollout groups from trajectory rollouts. |
+| `POST` | `/api/v1/rl/rollout-forest` | — | Score the Merkle rollout forest for a prompt group; returns the same rows as SQL `ROLLOUT_FOREST`. Each trace's reward is attached at its final context head, or at each leaf head when the trace's heads do not nest. |
+| `POST` | `/api/v1/vectors/build` | — | Build and persist a disk/object-store-paged `.tivf` (SIGMOD 2024 Residual RaBitQ + 4-bit FastScan LUT + SQ8 + lossless `TV01` exact rerank) vector index with inline ACORN tenant tags (`dim`, `metric`, `nlist`, `store_exact_f32`, `items`). |
+| `POST` | `/api/v1/vectors/search` | — | Read; table and tenant permissions apply. Submit a numeric `vector` and optionally `k`, `nprobe` and a string `tenant_id`; any other `tenant_id` type returns HTTP 400. Without `tenant_id`, a superuser (including the open-mode anonymous principal) searches all vectors. A caller limited to RLS tenant scopes can search only those tenants (HTTP 403 otherwise) and may omit `tenant_id` only when it has exactly one scope; `*` requires a superuser. An empty or whitespace-only `tenant_id` never matches untenanted vectors. With an IVF index, a dimension mismatch returns HTTP 400. Without IVF, HNSW adapts the vector length. The coordinator merges shard results. See [index-specific behavior](../guides/vector-and-hybrid-search.md#vector-http). |
+| `GET` | `/api/v1/vectors/summary` | — | Return `.tivf` index footprint & compression summary (`dim`, `total_vectors`, `nlist`, `ram_bytes`, `raw_f32_bytes`, `rabitq_bytes`, `file_bytes`, `has_exact_tv01`), aggregated across shards when queried on a Coordinator. |
+
+### Memory, media, voice and robotics
+
+| Method | Path | Idempotency | Description |
+| :--- | :--- | :---: | :--- |
+| `POST` | `/api/v1/memories` | Yes | Store or supersede a bi-temporal cognitive memory record. |
+| `POST` | `/api/v1/memories/recall` | — | Semantic + knowledge-graph + valid-time memory recall. |
+| `POST` | `/api/v1/blobs` | Yes | Store a FastCDC content-addressed lossless blob (up to 32 MiB decoded). Returns BLAKE3 hex hash. |
+| `GET` | `/api/v1/blobs/<blake3_hex>` | — | Retrieve FastCDC blob metadata or raw bytes (`?raw=1`). |
+| `POST` | `/api/v1/media` | Yes | Store a content-addressed multimodal `MediaAsset`. The [upload limit](#limits) applies to UTF-8 bytes in `data_text` or decoded bytes in `data_base64`. |
+| `GET` | `/api/v1/media/<blake3_hex>` | — | Stream up to 64 MiB of raw bytes (`application/octet-stream`), including live track chunks, keyframes and standalone blobs. Denied requests are audited and return `403` regardless of existence. Authorized reads of erased content return `404`, including for admins. |
+| `POST` | `/api/v1/media/image` | Yes | Store a bit-exact lossless raw image (`gray8`, `gray16`, `rgb8`, `rgba8`, see [limits](#limits)). |
+| `GET` | `/api/v1/media/image/<blake3_hex>` | — | Retrieve bit-exact lossless raw image. |
+| `POST` | `/api/v1/media/tracks` | Yes | Create a time-indexed media track or update its metadata. The server manages chunk lists, keyframe state and counters. Sending these read-only fields returns `400`. If the track is created or its ownership metadata changes during the update, refresh the metadata and retry after `409`. See [track metadata](../guides/robotics-and-multimodal.md#media-track-metadata). |
+| `GET` | `/api/v1/media/tracks` | — | List media tracks. |
+| `POST` | `/api/v1/media/tracks/<track_id>/chunks` | Yes | Append a time-indexed chunk to `<track_id>`. |
+| `GET` | `/api/v1/media/tracks/<track_id>/slice` | — | Slice a track by `?start_ms=0&end_ms=5000&format=wav\|json`. Percent-encode the track ID once. Chunks play in timestamp order. The 64 MiB limit counts base64 expansion for JSON, or decoded PCM plus a WAV header. Narrow the interval after HTTP 413. See [quiet PCM16](../guides/robotics-and-multimodal.md#quiet-pcm16-recordings) for sample preservation. |
+| `GET` | `/api/v1/voice/sessions` | — | List voice sessions. |
+| `GET` | `/api/v1/voice/turns` | — | List voice turns filtered by `?trace_id=` or `?session_id=`. |
+| `GET` | `/api/v1/voice/analyze/<id>` | — | Analyze turn-taking, latency breakdown, and barge-in metrics for a voice session/trace. |
+| `GET` | `/api/v1/multimodal/sync/<trace_id>` | — | Retrieve time-synchronized multimodal window (`?start_ms=&end_ms=`). |
+| `GET` | `/api/v1/robotics/episodes/<episode_id>/lerobot` | — | Export an embodied robotics episode as a LeRobot-compatible JSON bundle. |
+
+### Administration, security and health
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/ping` | ClickHouse-style liveness check returning `200` `Ok.\n`. |
+| `GET` | `/health`, `/healthz` | Liveness probe returning `200 {"status":"ok","engine":"trajectdb"}`. |
+| `GET` | `/readyz` | Readiness probe returning `200 {"status":"ready","engine":"trajectdb"}`. Returns `503` + `Retry-After: 5` during graceful drain, and `503` while Multi-Raft apply is halted or the audit ledger is degraded (`not ready: audit ledger degraded: ...`). |
+| `GET` | `/metrics` | Cross-tenant Prometheus metrics (`text/plain; version=0.0.4`). |
+| `GET` | `/`, `/ui`, `/index.html` | Embedded single-page TrajectDB Observatory Web Console. |
+| `GET` | `/api/v1/stats` | Detailed storage, Merkle-DAG, Eval LSM, and index statistics JSON. |
+| `GET` | `/api/v1/system/capabilities` | Runtime hardware/kernel capabilities (`hw_crc32c`, `simd_isa`, `mmap_zero_copy`, `io_uring_available`, `direct_io_supported`, `so_reuseport`, `tcp_quickack`, group commit stats). |
+| `GET` | `/api/v1/admin/doctor` | Comprehensive node health, storage, table parts, `CHECK TABLE`, applied migrations, auth/KMS, and disk diagnostic report. |
+| `GET` | `/api/v1/admin/migrations` | List applied schema migrations (`version`, `checksum`, `applied_at`, `statements`). |
+| `POST` | `/api/v1/admin/migrations/record` | Execute/record a validated migration batch over HTTP (used by `trajectdb migrate up --url`). |
+| `POST` | `/api/v1/admin/flush` | Synchronously flush memtable, WAL, Merkle-DAG, Eval LSM, and S3 manifests (`200 {"status":"flushed"}`). |
+| `POST` | `/api/v1/admin/compact` | Trigger compaction (`200 {"status":"compacted","segments_compacted":N,"eval_ssts_compacted":M}`). |
+| `POST` | `/api/v1/admin/backup` | Send `{"out":"snap-01"}` to an authenticated storage node with an admin credential. Verify the returned `backup_dir` on the server or a shared mount. See [server-side paths](../operations/backup-restore-pitr.md). |
+| `POST` / `GET` | `/api/v1/admin/scrub` | Verify local segments, chunks, Eval SSTs and indexes, plus remote metadata in object-store-primary mode. In stateless mode verify the active manifest and full referenced segments and index sidecars (CRC32C and configured AEAD). |
+| `POST` | `/api/v1/admin/vacuum` | Compact segments, reclaim deletion vectors (`.tdv`), and run orphan GC. |
+| `POST` | `/api/v1/admin/retention` | Trigger retention / cold-tiering lifecycle policy evaluation. |
+| `GET` | `/api/v1/admin/tiers` | List cold/archive tiering segment records. |
+| `GET` | `/api/v1/admin/queries` | Return the 50 most recent recorded SQL queries. |
+| `GET` | `/api/v1/audit/logs` | Read recent matching [audit events](../operations/enterprise-security.md#audit-export-pages). The page does not verify ledger integrity. |
+| `GET` | `/api/v1/audit/verify` | Check a local ledger snapshot and checkpoint. Inspect [`valid` and `append_failures_total`](../operations/enterprise-security.md#audit-verification) even on HTTP 200. |
+| `GET` / `POST` | `/api/v1/security/oidc` | Inspect the redacted configuration and source, replace the complete saved override or POST `{"reset_to_startup":true}` alone. See [persistence and precedence](../operations/enterprise-security.md#live-oidc-configuration). |
+| `POST` | `/api/v1/security/kms/rotate` | Rotate envelope data encryption keys (DEKs) via the configured KMS provider. |
+| `GET` | `/api/v1/security/attestation-key` | Retrieve the public `ML-DSA-65 + Ed25519` verifying keys for compliance reports and proofs. A missing `tee_attestation` means no quote is attached. Its presence does not establish verification. |
+| `GET` | `/api/v1/security/compliance-report` | Generate a signed `ComplianceEvidenceBundle`. The [hardware field](../operations/enterprise-security.md#hardware-attestation) is false. The HTTP report does not verify hardware quotes. |
+| `POST` | `/api/v1/security/prove/{trace,erasure}` | Generate an offline-verifiable `ML-DSA-65 + Ed25519` inclusion proof or local named-key retirement receipt. Pre-shred backups retain the sealed key. The receipt cannot verify backup expiry or removal of externally held `FROM SECRET` inputs. |
+| `POST` | `/api/v1/security/verify-proof` | Verify a serialized trace or erasure proof payload. |
+| `GET` / `POST` | `/api/v1/streaming/rollups` | List, create, query (`/api/v1/streaming/rollups/<name>/query`), or delete O(1) incremental rollup views (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG`/`DDSketch`/`HLL++`). |
+| `GET` / `POST` | `/api/v1/streaming/sources` | Register Kafka/Redpanda or NATS JetStream ingest sources and inspect their [delivery status](#stream-source-delivery). |
+| `GET` / `POST` | `/api/v1/streaming/cdc-sinks` | List, register, inspect stats (`/api/v1/streaming/cdc-sinks/stats`), or remove SSRF-hardened outbound CDC sinks (Webhook + DLQ, Kafka, NATS). |
+| `GET` / `POST` | `/api/v1/cluster/geo/policies` | Manage tenant geo-residency policies. Use `GET /api/v1/cluster/geo/status` to inspect counters and, with [WAN span replication](../operations/enterprise-security.md#configure-wan-span-replication) enabled, peer queues and lag. |
+| `GET` / `POST` | `/api/v1/lake/external-tables` | List and register lake tables. Use `POST /api/v1/lake/query` for reads. |
+| `GET` | `/api/v1/replication/wal` | Async WAL shipping stream (`?from_lsn=0`) for follower nodes. |
+| `GET` / `POST` | `/api/v1/internal/shard/{export,import,prune_traces}` | Internal live shard rebalancing endpoints used by the Coordinator. |
+| `POST` | `/api/v1/internal/shuffle` | Internal distributed Arrow IPC shuffle endpoint (`table_scan`, `entity_accumulators`, `trace_entity_lookup`). |
+
+---
+
+### Coordinator routing
+
+Both coordinator listeners answer `GET /ping` without credentials. A coordinator accepts read-only `GET /api/v1/query` through the `query` or `sql` parameter. Use `POST` for mutations.
+
+The coordinator sends a query to a single shard only when one shard's answer is the cluster answer: a tableless `SELECT` (`SELECT 1`), a `system.*` table, `SHOW` and `DESCRIBE` statements over catalog or configuration, and per-node `SHOW PROCESSES`, `SHOW QUERIES`, `SHOW REPLICATION STATUS` and `SHOW ATTESTATION PUBLIC KEY`. `SHOW TREE '<trace_id>'` runs on the shard that owns the trace. A tableless or `system.*` `SELECT` whose subquery reads a sharded table, such as `SELECT (SELECT count() FROM spans)`, and `SHOW TIMELINE`, `SHOW LINEAGE` and `SHOW TRAINING STREAM STATS` are refused with `400` on a multi-shard coordinator. Run those on a shard node.
+
+* Trace and user IDs determine placement for keyed ingest. Coordinator blob and image uploads without a key use a hash of the request. Content reads search the shard groups using the caller's permissions and return the first authorized hit.
+* Track creation follows trace placement. Appends look up the track by ID, checking write permission on the shard before submitting the chunk to its group. Slices use the same ID lookup. Keep track IDs unique across traces.
+* Dictionary upserts target each shard because `dictGet` runs locally. A partial write reports committed and failed shards. Dataset, experiment and policy generation writes use their name or ID as the key. Dataset reads can retrieve a specific version.
+* With `--multi-raft-shards`, each of these writes goes through its target group's quorum. Acknowledgement does not imply that all followers have applied the entry yet.
+* With `--multi-raft-shards`, every replica runs replicated SQL itself. A replicated write that calls `now()`, `now64()`, `today()`, `yesterday()`, `current_timestamp`, `current_date`, `generateUUIDv4()`, `uuid()`, `rand()`, `random()` or `uptime()` is refused with `400` before it enters the log, because each replica would compute its own value. This covers `DELETE`, `UPDATE`, `ALTER TABLE ... UPDATE` or `DELETE`, `INSERT ... VALUES`, `PROMOTE DATASET ... WHERE`, a materialized view created with `POPULATE`, and a column `DEFAULT` of these functions that is evaluated once when the DDL runs, such as `DEFAULT today()`. In `INSERT`, `UPDATE` and `ALTER TABLE ... UPDATE`, the leader first replaces `now()`, `now('TZ')`, `now64(...)` and `generateUUIDv4()` with literal values, so those calls are accepted and every replica stores the same value; the other functions are refused. Compute the value once on the client and pass it as a literal. Dynamic column defaults such as `DEFAULT now64(6, 'UTC')` and `DEFAULT generateUUIDv4()` stay supported: the leader fills them in once before replication.
+
+Routes without a cluster-wide implementation are forwarded rather than refused. The web console, the local CDC stream, hybrid search, contamination checks, vector builds, audit and security reports, experiment and RL analysis, and admin tier, query and scrub status go to the first shard, so they see that shard's data only. Dataset promotion goes to the shard that owns the dataset name, and replay to the shard that owns the trace ID. Voice-session, voice-turn and media-track lists are gathered from every shard. Voice analysis and robotics episode export return the first shard answer that succeeds. Streaming, geo, lake, Iceberg and replication routes are forwarded or broadcast to the shards. Use a node directly for local reads and node-specific maintenance. Multi-Raft replicas continue to reject direct ingest. Coordinator diagnostics, migrations, flush and compact retain their dedicated handlers. An unknown route returns `404`.
+
+
+### Resuming a CDC poll
+
+Each node keeps the latest **2,048 notifications across all channels** in memory. A database reopen starts a new epoch with sequence IDs starting at 1. Triggers persist, but the notification history does not.
+
+Save the response's `X-CDC-Epoch` and the last processed `seq_id`. Pass both as `?epoch=<epoch>&since_seq=<id>` on the next poll. Without the epoch, a restart is detectable only while the saved ID is ahead of the new counter. After processing an empty filtered page you may advance to `X-CDC-Head`. On a nonempty page, use the last processed ID so a page limit cannot skip matches.
+
+Both formats return `X-CDC-Oldest` (0 if empty), `X-CDC-Head` and `X-CDC-Cursor` with each successful poll. The cursor is checked **before** channel filtering.
+
+* `ok` means the cursor is within the retained range. Skipped IDs can belong to other channels.
+* `gap` means events from `since_seq + 1` through `X-CDC-Oldest - 1` have expired, potentially including events on your channel.
+* `reset` means the epoch changed or the cursor exceeds the current head. Discard the old cursor.
+
+On `gap` or `reset` the page starts at the earliest retained match. SSE also sends an initial `event: cursor` with JSON cursor metadata and no ID. Reconcile any missing data from the underlying records before resuming if completeness matters. SQL `LISTEN` exposes the same metadata in the JSON result's `detail` field.
+
+### Iceberg exports
+
+`POST /api/v1/iceberg/export` accepts a read-only query. Use `{"query":"SELECT id FROM ev ORDER BY id LIMIT 1000","table_name":"events","path":"/srv/exports/events"}` for a local table. For a configured object store, replace `path` with `"object_store":true,"prefix":"lake"`. With bucket `acme-data`, the table location is `s3://acme-data/lake/iceberg/events` or `gs://acme-data/lake/iceberg/events`.
+
+Exports to an existing table now append a snapshot. Older versions replaced the visible data on each export. Page a stable query with a deterministic order and disjoint ranges. Submitting the same page twice adds duplicate rows. A concurrent writer can receive HTTP 409 if another writer commits the version first. Check the current snapshot before retrying. Files staged by a losing writer may remain unreferenced.
+
+A numbered metadata file commits a snapshot. TrajectDB follows consecutive metadata versions beyond a stale `version-hint.text` and discovers the first export even if the hint was never written. The next successful write updates the hint when possible. A hint update failure alone does not fail the export. A read of an explicit metadata file stays pinned to that version. If a response is lost or a directory sync fails, inspect the latest snapshot before resubmitting a page.
+
+An existing table must have a current snapshot and manifest list. For an empty table created by another engine without a snapshot, export to a fresh directory or initialize the table in that engine first. The first result determines column names, order, types and Parquet field IDs. All-null columns default to strings. Later pages must fit that schema. Integer inputs can populate doubles, and non-string inputs in string columns use JSON text. Use a new directory or prefix when changing the schema.
+
+Tables exported with older bucket-less URIs require migration before further writes. For an old URI such as `s3://lake/iceberg/events`, mount the real store under the logical S3 bucket `lake` using `ExternalAccessPolicy::mount_object_store` with `ObjectStoreMount::include_bucket`. Read the table through that mount and export the desired rows to a fresh prefix. This copies the selected rows without copying snapshot history.
+
+
+### Local Parquet and Iceberg queries {#local-parquet-and-iceberg-queries}
+
+`trajectdb serve` initializes with `ExternalAccessPolicy::fail_closed`, so local lake reads and unmounted remote buckets require configuring [`ExternalAccessPolicy`](https://github.com/future-agi/trajectdb/blob/main/src/storage/external_lake.rs) through the Rust API (`DbConfig::with_external_access_policy` or `TrajectDb::set_external_access_policy`). A registration for an unmounted bucket fails before the table is recorded. See [external tables](../sql/statements-ddl.md#external-tables) for registration and query syntax.
+
+With an authorized root directory or mount configured, a superuser can register and query a table by name. Raw locations require a superuser. Registered queries respect the caller's tenant scope. MCP `query_external_lake` uses the same arguments and policy as `POST /api/v1/lake/query`.
+
+<!-- illustrative -->
+```bash
+curl -fsS http://127.0.0.1:4318/api/v1/lake/external-tables \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"lake_evals","format":"parquet","location":"evals.parquet"}'
+curl -fsS http://127.0.0.1:4318/api/v1/lake/query \
+  -H 'Content-Type: application/json' -d '{"table_name":"lake_evals","limit":3}'
+```
+
+### Stream source delivery
+
+`DELETE /api/v1/streaming/sources/<id>` removes the source and its local checkpoints, including skipped-message counts.
+
+`trajectdb serve` and `trajectdb quickstart` poll enabled sources. HTTP registration
+returns `201` after the server stores the definition. This does not confirm a broker
+connection. A Multi-Raft replica refuses HTTP registration with `503` and disables
+local consumers. For loopback or private brokers, set `--allow-private-stream-brokers`
+on each startup. Registration rejects disallowed literal addresses with `403`.
+The consumer checks hostnames at connection time. Link-local and cloud metadata
+addresses remain blocked.
+
+Kafka connects directly to `brokers[0]` without coordinator or leader redirection.
+Use a single broker or suitable proxy. Omitted `partitions` defaults to `[0]`.
+Specify every partition you want to read, for example `[0, 1, 2]`. For JetStream,
+provision a durable pull consumer with explicit acknowledgements.
+
+Read `GET /api/v1/streaming/sources` to distinguish a stalled source from a
+source that skipped malformed messages.
+
+| Field | Meaning |
+| --- | --- |
+| `stalled` | A poll failed, for example during connection, ingestion, checkpoint staging, or broker acknowledgement. The status clears after a successful poll. |
+| `skipped_count` | Persisted count of messages skipped for permanent decoding errors across the source. A multi-span message counts once. |
+| `last_error` | A current poll failure, otherwise the most recent persisted decode error, or `null`. |
+| `partition_status` | Per-partition status with the same fields, plus `partition`, `next_offset` and `last_skipped_offset` when available. JetStream uses partition 0 and one-based stream sequences. |
+
+For JSON, OTLP JSON, OTLP protobuf and auto-detected payloads, a decoding failure
+discards the whole malformed message. The consumer records the error class and
+position without saving the original payload. It ingests the other messages,
+then advances Kafka offsets or sends JetStream `+TERM` for malformed messages and
+`+ACK` for valid ones. Preserve a broker-side copy if you need to recover bad input.
+
+The consumer waits for local WAL fsync or synchronous S3 publication, including
+when ordinary requests use `--stateless-s3-durability async`. It writes and syncs
+the staged checkpoint before acknowledging the broker, then publishes that file.
+An ingest or staging failure leaves the batch unacknowledged. Delivery is at least
+once. Retries use deterministic span IDs. A crash between broker acknowledgement
+and local file publication can leave local status behind the broker.
+
+### Trace and media errors
+
+The trace, spans, tree and cache routes return `404` when no spans exist for that ID. The timeline route returns `404` when no matching timeline events exist across any modality. A zero trace ID returns `400`. On these routes and the media chunk append and slice routes, engine failures include a stable `code` and `retryable` flag. Storage, I/O, corruption and lock failures return `500` with `ERR_STORAGE`, `ERR_IO`, `ERR_CORRUPTION` and `ERR_INTERNAL_LOCK` respectively.
+
+## MCP over HTTP
+
+Use HTTP POST with `Content-Type: application/json` and an authorization header. The server advertises protocol version `2024-11-05`. It does not provide an SSE endpoint, stdio transport or a persistent event channel. The [dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) authenticates the caller, then handles MCP before the REST allow-list. Grants depend on the tool, action and underlying SQL. A client that only supports legacy HTTP+SSE needs a compatible bridge.
+
+### Host setup
+
+| Client | Connection |
+| --- | --- |
+| curl | POST the JSON-RPC body directly to `http://127.0.0.1:4318/mcp`. |
+| Python | Use the same URL with `urllib.request` as below. |
+| Node | Use [the TypeScript client](../getting-started/sdks-and-ingestion.md) with the server base URL and call `mcpCall`. |
+| Other MCP hosts | Select HTTP POST, configure `/mcp` and supply the key from the host's secret store. Verify support for JSON replies without SSE. |
+
+<!-- test -->
+```python
+import json
+import os
+from urllib.request import Request, urlopen
+
+def rpc(method, params):
+    data = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    req = Request("http://127.0.0.1:4318/mcp", data.encode(), headers={
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + os.environ["TRAJECTDB_API_KEY"],
+    })
+    with urlopen(req, timeout=10) as response:
+        return json.load(response)["result"]
+
+print(rpc("initialize", {"protocolVersion": "2024-11-05",
+                         "clientInfo": {"name": "demo", "version": "1"}, "capabilities": {}}))
+print([tool["name"] for tool in rpc("tools/list", {})["tools"]])
+```
+
+### Supported JSON-RPC Methods
+
+| Method | Description |
+| :--- | :--- |
+| `initialize` | Returns `protocolVersion`, `serverInfo` (`name: "trajectdb"`), and `capabilities.tools`. |
+| `notifications/initialized` | Client initialization acknowledgement (`202 {"ok":true}`). |
+| `ping` | Health ping returning `{}`. |
+| `tools/list` | Returns the manifest and input schemas. Discovery does not grant execution rights. |
+| `tools/call` | Takes `params.name` and `params.arguments`. Check `result.isError` even after HTTP 200. |
+
+### Built-in MCP tools
+
+For `trajectdb_autocomplete`, a failed role-scope lookup or catalog query sets `result.isError` to true on an HTTP 200 tool response. Read `result.content[0].text` for the error. An optional distinct-value lookup can fail independently and leave `values` empty.
+
+The names and required arguments come from `tools/list`. The [MCP catalogue](../reference/mcp.md) also lists optional arguments. The [generator](https://github.com/future-agi/trajectdb/blob/main/scripts/generate_interface_docs.py) adds reviewed [handler privileges](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs). A tool can impose extra conditions for individual actions.
+
+<!-- tools:start -->
+
+| Tool | Effect | Required access | Required arguments |
+| --- | --- | --- | --- |
+| `trajectdb_query_sql` | Read/write | SQL grants for the statement | `query` |
+| `trajectdb_recall_memory` | Read | Admin | `query` |
+| `trajectdb_store_memory` | Write | Write | `content` |
+| `trajectdb_mcp_tool_analytics` | Read | Read | — |
+| `trajectdb_mine_rl` | Read | Admin | — |
+| `trajectdb_autocomplete` | Read | Read | — |
+| `discover_causal_forks` | Read | Read | — |
+| `scan_merkle_pii` | Read | Read | — |
+| `search_merkle_bm25` | Read | Read | `query` |
+| `simulate_kv_routing` | Read | Read | — |
+| `analyze_drift` | Read | Read | `table`, `value_col`, `split_col`, `baseline`, `current` |
+| `detect_changepoints` | Read | Read | `table`, `value_col` |
+| `rehydrate_trajectory` | Read | Read | `trace_id` |
+| `analyze_compaction` | Read | Read | `trace_id` |
+| `mine_scenarios` | Read | Read | — |
+| `prove_trace` | Read | Read | `trace_id` |
+| `prove_erasure` | Read | Superuser | `key_name` |
+| `manage_branch` | Read/write | Read list/diff, Write create/merge, Admin drop | `action` |
+| `manage_continuous_alert` | Read/write | Read list/history, Admin create/drop, Superuser for global changes | `action` |
+| `get_attestation_public_key` | Read | Read | — |
+| `slice_video` | Read | Read | `track_or_rig`, `start_ns`, `end_ns` |
+| `query_spatial_4d` | Read | Read | — |
+| `training_stream_stats` | Read | Read | — |
+| `update_training_priorities` | Write | Write | — |
+| `verify_compliance` | Read | Superuser | — |
+| `manage_rollup_view` | Read/write | Read list/query, Write create/drop | `action` |
+| `query_external_lake` | Read | Read registered tables, Superuser for URIs | — |
+| `manage_geo_residency` | Read/write | Superuser | `action` |
+| `list_streaming_pipelines` | Read | Superuser | — |
+
+<!-- tools:end -->
+
+### MCP errors
+
+| JSON-RPC code | Meaning | Client action |
+| --- | --- | --- |
+| `-32700` | Invalid UTF-8 or JSON | Correct the body. |
+| `-32601` | Unknown method or tool | Refresh the manifest and check spelling. |
+| `-32003` | Write on a read-only replica | Choose a writable node after checking the operation. |
+
+JSON-RPC errors use `error.code` and `error.message` inside HTTP 200 responses. Tool failures may instead use `result.isError` and `result.content`. HTTP-level errors, including authentication failures, can precede JSON-RPC dispatch.
+
+### MCP JSON-RPC Example
+
+<!-- test -->
+```bash
+curl -fsS -X POST http://127.0.0.1:4318/mcp \
+  -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {
+      "name": "trajectdb_query_sql",
+      "arguments": {
+        "query": "SELECT model, COUNT(*) AS calls, SUM(cost_usd) AS cost FROM spans GROUP BY model LIMIT 5"
+      }
+    }
+  }'
+```
+
+---
+
+## Payload Examples & HTTP Status Codes
+
+### Query result
+
+<!-- test -->
+```bash
+curl -fsS http://127.0.0.1:4318/api/v1/query \
+  -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"SELECT 1 AS n"}'
+```
+
+Example response with illustrative timing. See [QueryResult::to_json](https://github.com/future-agi/trajectdb/blob/main/src/query/executor.rs).
+
+<!-- illustrative -->
+```json
+{
+  "columns": ["n"],
+  "rows": [{"n": 1}],
+  "row_count": 1,
+  "elapsed_ms": 0.04,
+  "segments_scanned": 0,
+  "segments_pruned": 0
+}
+```
+
+`columns` gives projection order. Each `rows` entry is an object that maps names to values, unless a column name repeats (see below). `row_count` counts returned rows. `elapsed_ms` measures execution time. `segments_scanned` and `segments_pruned` are scan counters. Depending on the statement, optional `text` and `detail` provide a rendered string and additional JSON.
+
+When a column name repeats, for example `SELECT a.id, b.id FROM a JOIN b ON a.k = b.k`, every entry in `rows` is an array of values in the exact order of `columns` instead of an object, so no value is lost. Clients that read rows by name must accept this array form, or use distinct aliases.
+
+### Export to Parquet and Arrow IPC
+
+<!-- test -->
+```bash
+# Download query result directly as Zstd-compressed Parquet v2
+curl -fsS -X POST http://127.0.0.1:4318/api/v1/export/parquet \
+  -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"SELECT trace_id, model, input_tokens, output_tokens, cost_usd FROM spans"}' \
+  --output spans.parquet
+
+# Download the Arrow IPC result. Open it with pyarrow.ipc.open_stream.
+curl -fsS http://127.0.0.1:4318/api/v1/flight/query \
+  -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"SELECT model, COUNT(*) AS n FROM spans GROUP BY model"}' \
+  --output spans.arrow
+```
+
+### Error body
+
+See [error codes and retry decisions](../reference/error-codes.md) across protocols.
+
+[REST errors](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) usually contain a JSON object such as `{"error":"missing 'query' SQL field"}`. The [Parquet and Arrow handlers](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) map most query/export failures to HTTP 400. Check the message before retrying. ClickHouse HTTP uses `Code: <number>. DB::Exception: …` text and `X-ClickHouse-Exception-Code`. MCP has its own [error envelope](#mcp-errors).
+
+### HTTP Status Code Reference
+
+| Status | Reason | Meaning & Client Action |
+| :--- | :--- | :--- |
+| `200` | OK | Query, ingest, export, or admin operation succeeded. |
+| `201` | Created | Resource created (e.g., `POST /api/v1/scores`, `POST /api/v1/annotations`). |
+| `202` | Accepted | MCP `notifications/initialized` accepted. |
+| `204` | No Content | CORS `OPTIONS` preflight response. |
+| `400` | Bad Request | Malformed JSON/UTF-8, SQL syntax error, unknown table, missing required field, or HTTP smuggling violation. Do not retry unchanged. |
+| `401` | Unauthorized | Missing or invalid API key / OIDC JWT. |
+| `403` | Forbidden | Valid credentials, but caller role lacks write, admin, table, media ACL, or tenant RLS permission. |
+| `404` | Not Found | Unknown route, trace ID, dataset, media hash, or episode ID. |
+| `408` | Request Timeout | Client exceeded header (`10s`) or body upload throughput deadline. |
+| `409` | Conflict | Another request with the same `Idempotency-Key` is currently in flight (`Retry-After: 1`). |
+| `413` | Payload Too Large | Exceeded a [request, decoding or endpoint limit](#limits) or export size limit. Split into smaller batches. |
+| `415` | Unsupported Media Type | Unsupported `Content-Encoding` on `/v1/traces`. |
+| `429` | Too Many Requests | Per-key or per-IP token bucket exhausted or engine resource exhausted. Honor `Retry-After` with exponential backoff. |
+| `500` | Internal Server Error | Unexpected storage or I/O failure. Inspect node logs and `trajectdb doctor`. |
+| `503` | Service Unavailable | Transient storage/IO/lock failure (or coordinator shard `5xx`) on OTLP `/v1/traces` before durable commit (`Retry-After: 1`; exporters should retry). |
+| `503` | Service Unavailable | `query concurrency limit reached`. Honor `Retry-After: 1` and reduce parallelism. |
+| `503` | Service Unavailable | Server draining (`/readyz`), admission queue full (`Retry-After: 1`), or fail-closed RBAC role store unavailable. Retry with backoff. |
+| `504` | Gateway Timeout | Query exceeded `--max-query-ms` timeout. Optimize query or add partition/time filters. |
+
+---
+
+## Not supported
+
+CDC polling has no automatic resume. Retry receipts do not survive restarts. Use [gRPC](pgwire-and-flight-sql.md) for Flight SQL, as the HTTP endpoint returns Arrow IPC only.
+
+## See also
+
+- [TrajectDB CLI Reference](cli-reference.md)
+- [ClickHouse Native TCP Protocol (`:9000`)](clickhouse-native-tcp.md)
+- [PostgreSQL Wire Protocol, Arrow Flight SQL & OTLP gRPC](pgwire-and-flight-sql.md)
+- [OTLP Compatibility Guide](../OTLP_COMPATIBILITY.md)
+- [Enterprise Security & RBAC](../operations/enterprise-security.md)
+- [Troubleshooting](../operations/troubleshooting.md)

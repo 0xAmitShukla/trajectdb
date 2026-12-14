@@ -1,0 +1,383 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+
+use trajectdb::cluster::multi_raft::MultiRaftCmd;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::error::Result;
+use trajectdb::model::eval::EvalScore;
+use trajectdb::model::ids::TraceId;
+use trajectdb::server::http::HttpRequest;
+use trajectdb::server::routes::handle_request;
+use trajectdb::{DbConfig, TrajectDb};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "tra309_{tag}_{}",
+            TraceId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn post_scores(db: &TrajectDb, body: &str) {
+    let resp = handle_request(
+        db,
+        &HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/scores".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: body.as_bytes().to_vec(),
+        },
+    );
+    assert_eq!(
+        resp.status,
+        201,
+        "POST /api/v1/scores failed: {}",
+        String::from_utf8_lossy(&resp.body)
+    );
+}
+
+#[test]
+fn tra309_comment_preserves_project_id_and_lsm_key_across_flush_and_reopen() -> Result<()> {
+    let dir = TempDir::new("regrade_flush_reopen");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0))?;
+        post_scores(
+            &db,
+            r#"{"score_id":"s1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.2,"project_id":"acme"}"#,
+        );
+        post_scores(
+            &db,
+            r#"{"score_id":"s1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.9,"project_id":"acme","comment":"re-graded by reviewer"}"#,
+        );
+
+        let verify = |db: &TrajectDb, phase: &str| -> Result<()> {
+            let rows = db
+                .query("SELECT score_id, value_num, project_id, comment FROM scores WHERE score_id = 's1'")?
+                .rows;
+            assert_eq!(rows.len(), 1, "{phase}: expected 1 row, got {rows:?}");
+            assert_eq!(rows[0][0], JsonValue::String("s1".into()), "{phase}");
+            assert_eq!(rows[0][1], JsonValue::Float(0.9), "{phase}");
+            assert_eq!(rows[0][2], JsonValue::String("acme".into()), "{phase}");
+            assert_eq!(
+                rows[0][3],
+                JsonValue::String("re-graded by reviewer".into()),
+                "{phase}"
+            );
+
+            let agg = db
+                .query("SELECT count(), avg(value_num) FROM scores WHERE name = 'correctness'")?
+                .rows;
+            assert_eq!(agg.len(), 1, "{phase}");
+            assert_eq!(agg[0][0], JsonValue::Int(1), "{phase}");
+            assert!((agg[0][1].as_f64().unwrap() - 0.9).abs() < 1e-9, "{phase}");
+
+            let proj = db
+                .query("SELECT value_num FROM scores WHERE project_id = 'acme'")?
+                .rows;
+            assert_eq!(proj, vec![vec![JsonValue::Float(0.9)]], "{phase}");
+            Ok(())
+        };
+
+        verify(&db, "memtable")?;
+        db.flush()?;
+        verify(&db, "after_flush")?;
+    }
+
+    let reopened = TrajectDb::open(DbConfig::new(&dir.0))?;
+    let rows = reopened
+        .query("SELECT score_id, value_num, project_id, comment FROM scores WHERE score_id = 's1'")?
+        .rows;
+    assert_eq!(rows.len(), 1, "after_reopen: expected 1 row, got {rows:?}");
+    assert_eq!(rows[0][1], JsonValue::Float(0.9));
+    assert_eq!(rows[0][2], JsonValue::String("acme".into()));
+    assert_eq!(rows[0][3], JsonValue::String("re-graded by reviewer".into()));
+    Ok(())
+}
+
+#[test]
+fn tra309_reverse_order_all_rationale_aliases_and_dashed_uuid() -> Result<()> {
+    let dir = TempDir::new("reverse_and_aliases");
+    let db = TrajectDb::open(DbConfig::new(&dir.0))?;
+
+    // Reverse order: comment first, then uncommented re-grade.
+    post_scores(
+        &db,
+        r#"{"score_id":"rev1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.3,"project_id":"acme","comment":"initial note"}"#,
+    );
+    post_scores(
+        &db,
+        r#"{"score_id":"rev1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.85,"project_id":"acme"}"#,
+    );
+    let rev = db
+        .query("SELECT value_num, project_id FROM scores WHERE score_id = 'rev1'")?
+        .rows;
+    assert_eq!(
+        rev,
+        vec![vec![JsonValue::Float(0.85), JsonValue::String("acme".into())]]
+    );
+
+    // Every rationale alias + dashed-UUID trace_id (non-canonical path in EvalScore::from_json).
+    for (idx, field) in ["comment", "rationale", "reason", "eval_explanation", "notes"]
+        .iter()
+        .enumerate()
+    {
+        let sid = format!("alias_{idx}");
+        let tid = format!("4bf92f35-77b3-4da6-a3ce-929d0e0e473{idx}");
+        let body1 = format!(
+            r#"{{"score_id":"{sid}","trace_id":"{tid}","name":"metric_{idx}","value":0.1,"project_id":"acme"}}"#
+        );
+        let body2 = format!(
+            r#"{{"score_id":"{sid}","trace_id":"{tid}","name":"metric_{idx}","value":0.95,"project_id":"acme","{field}":"text via {field}"}}"#
+        );
+        post_scores(&db, &body1);
+        post_scores(&db, &body2);
+
+        let rows = db
+            .query(&format!(
+                "SELECT value_num, project_id, rationale FROM scores WHERE score_id = '{sid}'"
+            ))?
+            .rows;
+        assert_eq!(rows.len(), 1, "field={field}: got {rows:?}");
+        assert_eq!(rows[0][0], JsonValue::Float(0.95), "field={field}");
+        assert_eq!(rows[0][1], JsonValue::String("acme".into()), "field={field}");
+        assert_eq!(
+            rows[0][2],
+            JsonValue::String(format!("text via {field}")),
+            "field={field}"
+        );
+    }
+
+    // Positive controls: multi-tenant isolation + JSON-object rationale.
+    post_scores(
+        &db,
+        r#"{"score_id":"shared_id","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"iso","value":0.4,"project_id":"acme"}"#,
+    );
+    post_scores(
+        &db,
+        r#"{"score_id":"shared_id","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"iso","value":0.8,"project_id":"globex"}"#,
+    );
+    let iso_all = db
+        .query("SELECT project_id, value_num FROM scores WHERE score_id = 'shared_id' ORDER BY project_id")?
+        .rows;
+    assert_eq!(iso_all.len(), 2);
+    assert_eq!(
+        db.query("SELECT value_num FROM scores WHERE score_id = 'shared_id' AND project_id = 'acme'")?
+            .rows,
+        vec![vec![JsonValue::Float(0.4)]]
+    );
+    assert_eq!(
+        db.query("SELECT value_num FROM scores WHERE score_id = 'shared_id' AND project_id = 'globex'")?
+            .rows,
+        vec![vec![JsonValue::Float(0.8)]]
+    );
+
+    let json_rat = json::parse(
+        r#"{"score_id":"json_rat_1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"jrat","value":0.6,"rationale":"{\"project_id\":\"acme\",\"note\":\"x\"}"}"#,
+    )?;
+    db.ingest_score_json_as_role(&[json_rat], None)?;
+    let jrows = db
+        .query("SELECT project_id FROM scores WHERE score_id = 'json_rat_1'")?
+        .rows;
+    assert_eq!(jrows, vec![vec![JsonValue::String("acme".into())]]);
+    Ok(())
+}
+
+#[test]
+fn tra309_clickhouse_insert_tracer_eval_logger_v2_preserves_metadata_with_reason() -> Result<()> {
+    let dir = TempDir::new("ch_eval_logger");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0))?;
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/".into(),
+                query: "query=INSERT%20INTO%20tracer_eval_logger_v2%20FORMAT%20JSONEachRow".into(),
+                headers: HashMap::new(),
+                body: br#"{"id":"r1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","custom_eval_config_id":"cfg-1","tracer_project_id":"acme","annotator_id":"u7","output_float":0.7,"reason":"too verbose"}"#.to_vec(),
+            },
+        );
+        assert_eq!(
+            resp.status,
+            200,
+            "ClickHouse INSERT failed: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+
+        let verify = |db: &TrajectDb, phase: &str| -> Result<()> {
+            let rows = db
+                .query("SELECT project_id, custom_eval_config_id, annotator_id, rationale FROM scores WHERE score_id = 'r1'")?
+                .rows;
+            assert_eq!(rows.len(), 1, "{phase}: {rows:?}");
+            assert_eq!(rows[0][0], JsonValue::String("acme".into()), "{phase}");
+            assert_eq!(rows[0][1], JsonValue::String("cfg-1".into()), "{phase}");
+            assert_eq!(rows[0][2], JsonValue::String("u7".into()), "{phase}");
+            assert_eq!(rows[0][3], JsonValue::String("too verbose".into()), "{phase}");
+
+            let proj = db
+                .query("SELECT score_id FROM scores WHERE project_id = 'acme'")?
+                .rows;
+            assert_eq!(proj, vec![vec![JsonValue::String("r1".into())]], "{phase}");
+
+            let grp = db
+                .query("SELECT custom_eval_config_id, count() FROM scores GROUP BY custom_eval_config_id")?
+                .rows;
+            assert_eq!(
+                grp,
+                vec![vec![JsonValue::String("cfg-1".into()), JsonValue::Int(1)]],
+                "{phase}"
+            );
+            Ok(())
+        };
+
+        verify(&db, "memtable")?;
+        db.flush()?;
+        verify(&db, "after_flush")?;
+    }
+
+    let reopened = TrajectDb::open(DbConfig::new(&dir.0))?;
+    let rows = reopened
+        .query("SELECT project_id, custom_eval_config_id, annotator_id FROM scores WHERE score_id = 'r1'")?
+        .rows;
+    assert_eq!(
+        rows,
+        vec![vec![
+            JsonValue::String("acme".into()),
+            JsonValue::String("cfg-1".into()),
+            JsonValue::String("u7".into()),
+        ]]
+    );
+    Ok(())
+}
+
+fn score(raw: &str) -> Result<EvalScore> {
+    EvalScore::from_json(&json::parse(raw)?)
+}
+
+fn replicate(items: &[(EvalScore, bool)]) -> Result<Vec<(EvalScore, bool)>> {
+    let MultiRaftCmd::IngestScoreBatch { scores_json, .. } =
+        MultiRaftCmd::from_scores_lww_scoped(1, items, None, None)
+    else {
+        panic!("expected IngestScoreBatch");
+    };
+    MultiRaftCmd::parse_scores_lww_json(&scores_json)
+}
+
+/// Multi-Raft score batches (and Raft snapshots / rebalance transfers, which use the same
+/// encoder) must keep a commented score's project/config/annotator/session metadata, so every
+/// replica stores it under the same scoped key as the leader.
+#[test]
+fn tra309_replicated_commented_score_keeps_scope_and_key() -> Result<()> {
+    let commented = score(
+        r#"{"score_id":"s1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.9,"version_ns":2,"project_id":"acme","session_id":"sess-1","custom_eval_config_id":"cfg-1","annotator_id":"u7","comment":"re-graded by reviewer"}"#,
+    )?;
+    let dashed = score(
+        r#"{"score_id":"s2","trace_id":"4bf92f35-77b3-4da6-a3ce-929d0e0e4736","name":"correctness","value":0.1,"project_id":"acme","reason":"too verbose"}"#,
+    )?;
+    let plain = score(
+        r#"{"score_id":"s3","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.5,"project_id":"acme"}"#,
+    )?;
+    let json_rationale = score(
+        r#"{"score_id":"s4","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"jrat","value":0.6,"rationale":"{\"project_id\":\"acme\",\"note\":\"x\"}"}"#,
+    )?;
+    assert_eq!(commented.tenant_scope(), "acme");
+    assert!(commented.lsm_key().contains(":t=acme:"), "{}", commented.lsm_key());
+
+    let items = vec![
+        (commented.clone(), false),
+        (dashed.clone(), false),
+        (plain.clone(), false),
+        (json_rationale.clone(), false),
+        (dashed.clone(), true),
+    ];
+    let parsed = replicate(&items)?;
+    assert_eq!(parsed.len(), items.len());
+    for ((orig, del), (got, got_del)) in items.iter().zip(&parsed) {
+        let id = &orig.score_id;
+        assert_eq!(got.lsm_key(), orig.lsm_key(), "{id}: replica key");
+        assert_eq!(got.tenant_scope(), orig.tenant_scope(), "{id}: replica scope");
+        assert_eq!(got.display_rationale(), orig.display_rationale(), "{id}: comment");
+        assert_eq!(got.display_trace_id(), orig.display_trace_id(), "{id}: trace id");
+        assert_eq!(got_del, del, "{id}: tombstone flag");
+        if !*del {
+            assert_eq!(
+                got.parse_rationale_metadata(),
+                orig.parse_rationale_metadata(),
+                "{id}: metadata"
+            );
+            // A second hop (snapshot of a replica, rebalance of a replicated row) is stable.
+            assert_eq!(
+                got.to_replication_json().to_canonical_string(),
+                orig.to_replication_json().to_canonical_string(),
+                "{id}: re-encoding"
+            );
+        }
+    }
+    let meta = parsed[0].0.parse_rationale_metadata().expect("metadata kept");
+    for (k, v) in [
+        ("project_id", "acme"),
+        ("session_id", "sess-1"),
+        ("custom_eval_config_id", "cfg-1"),
+        ("annotator_id", "u7"),
+    ] {
+        assert_eq!(meta.get(k), Some(&JsonValue::String(v.into())), "{k}");
+    }
+    // The public form still shows only the reviewer's text.
+    assert_eq!(
+        commented.to_json().get("rationale"),
+        Some(&JsonValue::String("re-graded by reviewer".into()))
+    );
+
+    // Applying the replicated commands on a node: the commented re-grade replaces the earlier
+    // uncommented score instead of adding a second, unscoped row.
+    let dir = TempDir::new("replicated_regrade");
+    let db = TrajectDb::open(DbConfig::new(&dir.0))?;
+    let first = score(
+        r#"{"score_id":"s1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.2,"version_ns":1,"project_id":"acme"}"#,
+    )?;
+    db.put_scores_lww(replicate(&[(first, false)])?)?;
+    db.put_scores_lww(replicate(&[(commented.clone(), false)])?)?;
+    let rows = db
+        .query("SELECT score_id, value_num, project_id, comment FROM scores WHERE score_id = 's1'")?
+        .rows;
+    assert_eq!(
+        rows,
+        vec![vec![
+            JsonValue::String("s1".into()),
+            JsonValue::Float(0.9),
+            JsonValue::String("acme".into()),
+            JsonValue::String("re-graded by reviewer".into()),
+        ]]
+    );
+
+    // Rebalance export: the coordinator reads this exact column list from the source shard,
+    // rebuilds each score with `from_json` and sends `to_replication_json` to the new shard.
+    let export = db.query(
+        "SELECT score_id, trace_id, span_id, name, value_num, value_bool, value_cat, source, evaluator_version, rationale, experiment_id, dataset_item_id, created_ns, version_ns, project_id, session_id, target_type, custom_eval_config_id, annotator_id FROM scores WHERE score_id = 's1'",
+    )?;
+    assert_eq!(export.rows.len(), 1);
+    let row: BTreeMap<String, JsonValue> = export
+        .columns
+        .iter()
+        .cloned()
+        .zip(export.rows[0].iter().cloned())
+        .collect();
+    let exported = EvalScore::from_json(&JsonValue::Object(row))?;
+    let transferred = EvalScore::from_json(&exported.to_replication_json())?;
+    assert_eq!(transferred.lsm_key(), commented.lsm_key());
+    assert_eq!(transferred.tenant_scope(), "acme");
+    assert_eq!(transferred.display_rationale(), "re-graded by reviewer");
+    Ok(())
+}

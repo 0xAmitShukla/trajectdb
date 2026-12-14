@@ -1,0 +1,862 @@
+{
+  "benchmark": "Official VectorDBBench Cohere Medium 1M x 768d + Filtered ACORN (1%/10%/99%) + Hybrid SQL",
+  "dataset": {
+    "source": "Official Zilliz VectorDBBench cohere_medium_1m (shuffle_train.parquet, test.parquet, neighbors.parquet)",
+    "train_vectors": 1000000,
+    "test_queries": 1000,
+    "dimension": 768,
+    "metric": "Cosine",
+    "raw_f32_mib": 2929.7
+  },
+  "environment": {
+    "cloud_instance_type": "c4a-standard-16",
+    "cpu": "16 vCPU ARM64 Neoverse-V2 (Google Axion, neon+dotprod)",
+    "ram_gib": 64,
+    "disk": "250 GB hyperdisk-balanced",
+    "os": "Ubuntu 24.04.1 LTS (Linux aarch64)",
+    "rust_toolchain": "rustc 1.100.1 (release --locked)",
+    "reference_engines": [
+      "Qdrant v1.20.3 (ARM64 gRPC, same VM; harness not in this repository, cannot be reproduced from this repository)",
+      "LanceDB 0.42.1 (IVF_PQ & IVF_HNSW_SQ, same VM; harness not in this repository, cannot be reproduced from this repository)"
+    ]
+  },
+  "architecture_note": "TrajectDB and LanceDB ran embedded in-process; Qdrant v1.20.3 ran locally over localhost gRPC on the identical VM. TrajectDB SQL hybrid tests ran with enable_query_cache=false and verified query_cache_hits==0.",
+  "trajectdb": {
+    "benchmark": "vectordbbench_cohere_1m",
+    "cpus": 16,
+    "dataset": "cohere_1m",
+    "dim": 768,
+    "filtered_acorn": [
+      {
+        "leaks": 0,
+        "p50_ms": 5.099134,
+        "p95_ms": 6.404139,
+        "p99_ms": 7.803079,
+        "qps": 2719.2103674137225,
+        "recall_at_10": 1.0,
+        "selectivity_pct": 1,
+        "threads": 16
+      },
+      {
+        "leaks": 0,
+        "p50_ms": 3.7295760000000002,
+        "p95_ms": 5.110174000000001,
+        "p99_ms": 5.513666000000001,
+        "qps": 4063.736620451957,
+        "recall_at_10": 0.9930000000000001,
+        "selectivity_pct": 10,
+        "threads": 16
+      },
+      {
+        "leaks": 0,
+        "p50_ms": 1.270851,
+        "p95_ms": 1.7835660000000002,
+        "p99_ms": 1.8994909999999998,
+        "qps": 10488.022363819846,
+        "recall_at_10": 0.9329999999999998,
+        "selectivity_pct": 99,
+        "threads": 16
+      }
+    ],
+    "metric": "Cosine",
+    "modes": [
+      {
+        "block256_fwht": true,
+        "build_time_s": 19.217403688,
+        "build_vecs_per_sec": 52036.16556301172,
+        "compression_ratio": 0.8885968033143059,
+        "index_footprint_mib": 3296.981813430786,
+        "mode": "tiv2_b4_exact",
+        "nlist": 2048,
+        "peak_rss_mib": 9489.25390625,
+        "rabitq_bits": 4,
+        "rabitq_code_bytes": 384,
+        "ram_meta_mib": 6.109375,
+        "raw_f32_mib": 2929.6875,
+        "stage1_compression_ratio": 8.111938284120036,
+        "stage1_footprint_mib": 361.1575183868408,
+        "store_exact_f32": true,
+        "sweep": [
+          {
+            "nprobe": 16,
+            "peak_qps": 22177.369724031465,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 1385.5667750886062,
+              "t16": 22177.369724031465,
+              "t32": 22160.528787446558,
+              "t4": 5776.148462356933,
+              "t8": 11489.966983809672
+            },
+            "recall_at_10": 0.8850999999999974,
+            "recall_at_100": 0.812040000000003,
+            "serial_p50_ms": 0.8129759999999999,
+            "serial_p95_ms": 2.5785460000000002,
+            "serial_p99_ms": 5.151933,
+            "serial_qps": 919.8408076402447
+          },
+          {
+            "nprobe": 24,
+            "peak_qps": 16813.653870624177,
+            "peak_qps_threads": 32,
+            "qps_by_threads": {
+              "t1": 1073.1142518720949,
+              "t16": 16486.691621033016,
+              "t32": 16813.653870624177,
+              "t4": 4468.095743302823,
+              "t8": 8805.023117764296
+            },
+            "recall_at_10": 0.9191999999999968,
+            "recall_at_100": 0.8594000000000019,
+            "serial_p50_ms": 0.898843,
+            "serial_p95_ms": 1.315599,
+            "serial_p99_ms": 1.484657,
+            "serial_qps": 1069.4985276481143
+          },
+          {
+            "nprobe": 32,
+            "peak_qps": 13314.86047344395,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 858.9968336904261,
+              "t16": 13314.86047344395,
+              "t32": 13192.931169430522,
+              "t4": 3571.7463292895095,
+              "t8": 7122.3269844507
+            },
+            "recall_at_10": 0.9364999999999971,
+            "recall_at_100": 0.8898500000000034,
+            "serial_p50_ms": 1.110892,
+            "serial_p95_ms": 1.5801509999999999,
+            "serial_p99_ms": 1.966729,
+            "serial_qps": 863.099557728712
+          },
+          {
+            "nprobe": 48,
+            "peak_qps": 9738.12023098081,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 626.8450718473806,
+              "t16": 9738.12023098081,
+              "t32": 9549.195742384127,
+              "t4": 2551.481575440263,
+              "t8": 5068.6478145711435
+            },
+            "recall_at_10": 0.9579999999999975,
+            "recall_at_100": 0.9234100000000038,
+            "serial_p50_ms": 1.5658020000000001,
+            "serial_p95_ms": 2.192373,
+            "serial_p99_ms": 2.5979419999999998,
+            "serial_qps": 619.021936859162
+          },
+          {
+            "nprobe": 64,
+            "peak_qps": 7612.829981541323,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 491.3733323392262,
+              "t16": 7612.829981541323,
+              "t32": 7531.068387109115,
+              "t4": 1992.7643245494335,
+              "t8": 3977.345169191332
+            },
+            "recall_at_10": 0.9702999999999978,
+            "recall_at_100": 0.9431900000000046,
+            "serial_p50_ms": 2.00679,
+            "serial_p95_ms": 2.769431,
+            "serial_p99_ms": 3.2464820000000003,
+            "serial_qps": 483.1779453032594
+          },
+          {
+            "nprobe": 96,
+            "peak_qps": 5236.28692380815,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 343.333175049873,
+              "t16": 5236.28692380815,
+              "t32": 5111.5814527105285,
+              "t4": 1383.5794393016927,
+              "t8": 2770.967286683436
+            },
+            "recall_at_10": 0.9839999999999983,
+            "recall_at_100": 0.9646000000000041,
+            "serial_p50_ms": 2.871508,
+            "serial_p95_ms": 3.781234,
+            "serial_p99_ms": 4.306671,
+            "serial_qps": 342.4031173409751
+          }
+        ]
+      },
+      {
+        "block256_fwht": true,
+        "build_time_s": 12.940011668,
+        "build_vecs_per_sec": 77279.68302168921,
+        "compression_ratio": 7.976996958224607,
+        "index_footprint_mib": 367.26696968078613,
+        "mode": "tiv2_b4_zero",
+        "nlist": 2048,
+        "peak_rss_mib": 10400.75390625,
+        "rabitq_bits": 4,
+        "rabitq_code_bytes": 384,
+        "ram_meta_mib": 6.109375,
+        "raw_f32_mib": 2929.6875,
+        "stage1_compression_ratio": 8.111938284120036,
+        "stage1_footprint_mib": 361.1575183868408,
+        "store_exact_f32": false,
+        "sweep": [
+          {
+            "nprobe": 16,
+            "peak_qps": 26140.33827479832,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 1728.9864382729988,
+              "t16": 26140.33827479832,
+              "t32": 25698.372547764924,
+              "t4": 6842.622093607384,
+              "t8": 13729.725708775464
+            },
+            "recall_at_10": 0.8696999999999955,
+            "recall_at_100": 0.807940000000004,
+            "serial_p50_ms": 0.596645,
+            "serial_p95_ms": 0.8668509999999999,
+            "serial_p99_ms": 1.068488,
+            "serial_qps": 1607.0600074599724
+          },
+          {
+            "nprobe": 24,
+            "peak_qps": 19374.617569267455,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 1221.0349433325803,
+              "t16": 19374.617569267455,
+              "t32": 18962.021592698697,
+              "t4": 5039.61076102643,
+              "t8": 10002.473511674702
+            },
+            "recall_at_10": 0.9006999999999946,
+            "recall_at_100": 0.8529000000000024,
+            "serial_p50_ms": 0.783582,
+            "serial_p95_ms": 1.150381,
+            "serial_p99_ms": 1.298928,
+            "serial_qps": 1231.5822963907135
+          },
+          {
+            "nprobe": 32,
+            "peak_qps": 15218.540370313352,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 982.2258135672051,
+              "t16": 15218.540370313352,
+              "t32": 15106.021308432808,
+              "t4": 3985.2290196342988,
+              "t8": 7979.398660866996
+            },
+            "recall_at_10": 0.9165999999999946,
+            "recall_at_100": 0.8813500000000041,
+            "serial_p50_ms": 0.988957,
+            "serial_p95_ms": 1.404941,
+            "serial_p99_ms": 1.587537,
+            "serial_qps": 981.2119344226707
+          },
+          {
+            "nprobe": 48,
+            "peak_qps": 10601.286975036195,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 681.7545562994941,
+              "t16": 10601.286975036195,
+              "t32": 10557.304367158806,
+              "t4": 2777.2469533101016,
+              "t8": 5559.182644271811
+            },
+            "recall_at_10": 0.9354999999999946,
+            "recall_at_100": 0.9113100000000048,
+            "serial_p50_ms": 1.4232529999999999,
+            "serial_p95_ms": 1.971952,
+            "serial_p99_ms": 2.22303,
+            "serial_qps": 684.9712858530033
+          },
+          {
+            "nprobe": 64,
+            "peak_qps": 8268.910663797222,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 525.8178098424258,
+              "t16": 8268.910663797222,
+              "t32": 8211.735999585471,
+              "t4": 2114.850970565489,
+              "t8": 4183.298537841363
+            },
+            "recall_at_10": 0.9460999999999948,
+            "recall_at_100": 0.9282300000000074,
+            "serial_p50_ms": 1.878029,
+            "serial_p95_ms": 2.606685,
+            "serial_p99_ms": 2.8563780000000003,
+            "serial_qps": 519.9047585225092
+          },
+          {
+            "nprobe": 96,
+            "peak_qps": 5709.836837815163,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 363.9188268430297,
+              "t16": 5709.836837815163,
+              "t32": 5558.677957608977,
+              "t4": 1461.597628022319,
+              "t8": 2953.1625844849245
+            },
+            "recall_at_10": 0.9570999999999948,
+            "recall_at_100": 0.9448200000000081,
+            "serial_p50_ms": 2.704617,
+            "serial_p95_ms": 3.589022,
+            "serial_p99_ms": 3.873843,
+            "serial_qps": 364.0401977962614
+          }
+        ]
+      },
+      {
+        "block256_fwht": true,
+        "build_time_s": 12.50572535,
+        "build_vecs_per_sec": 79963.37453548826,
+        "compression_ratio": 13.922695285878708,
+        "index_footprint_mib": 210.42531204223633,
+        "mode": "tiv2_b2_zero",
+        "nlist": 2048,
+        "peak_rss_mib": 10620.15625,
+        "rabitq_bits": 2,
+        "rabitq_code_bytes": 192,
+        "ram_meta_mib": 6.109375,
+        "raw_f32_mib": 2929.6875,
+        "stage1_compression_ratio": 14.339011613049747,
+        "stage1_footprint_mib": 204.31586074829102,
+        "store_exact_f32": false,
+        "sweep": [
+          {
+            "nprobe": 16,
+            "peak_qps": 35583.555543741815,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 2201.624236832277,
+              "t16": 35583.555543741815,
+              "t32": 34712.1171392328,
+              "t4": 8852.13051528119,
+              "t8": 17792.60969722138
+            },
+            "recall_at_10": 0.823999999999994,
+            "recall_at_100": 0.7773299999999997,
+            "serial_p50_ms": 0.465604,
+            "serial_p95_ms": 0.6276339999999999,
+            "serial_p99_ms": 0.719733,
+            "serial_qps": 2083.108357630709
+          },
+          {
+            "nprobe": 24,
+            "peak_qps": 27221.94053563088,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 1692.8026680682667,
+              "t16": 27221.94053563088,
+              "t32": 26641.714392189802,
+              "t4": 6803.948715182129,
+              "t8": 13770.528329040717
+            },
+            "recall_at_10": 0.8489999999999925,
+            "recall_at_100": 0.8127799999999991,
+            "serial_p50_ms": 0.56966,
+            "serial_p95_ms": 0.772545,
+            "serial_p99_ms": 0.840585,
+            "serial_qps": 1706.1149445807803
+          },
+          {
+            "nprobe": 32,
+            "peak_qps": 22117.78743651725,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 1361.8638044215297,
+              "t16": 22117.78743651725,
+              "t32": 21904.05271411803,
+              "t4": 5521.15748681571,
+              "t8": 11266.463500032565
+            },
+            "recall_at_10": 0.8610999999999921,
+            "recall_at_100": 0.834069999999999,
+            "serial_p50_ms": 0.7202569999999999,
+            "serial_p95_ms": 0.9507129999999999,
+            "serial_p99_ms": 1.0369929999999998,
+            "serial_qps": 1358.4409463421816
+          },
+          {
+            "nprobe": 48,
+            "peak_qps": 15875.125500804648,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 975.4508118598095,
+              "t16": 15875.125500804648,
+              "t32": 15546.964199492488,
+              "t4": 4051.9473590124308,
+              "t8": 8108.870867950508
+            },
+            "recall_at_10": 0.8745999999999914,
+            "recall_at_100": 0.8550699999999983,
+            "serial_p50_ms": 0.9849279999999999,
+            "serial_p95_ms": 1.287862,
+            "serial_p99_ms": 1.418622,
+            "serial_qps": 992.7217571940689
+          },
+          {
+            "nprobe": 64,
+            "peak_qps": 12603.787781051233,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 762.1290444336414,
+              "t16": 12603.787781051233,
+              "t32": 12334.43959688634,
+              "t4": 3147.5721249627677,
+              "t8": 6364.7224109380095
+            },
+            "recall_at_10": 0.8822999999999911,
+            "recall_at_100": 0.8664099999999982,
+            "serial_p50_ms": 1.29535,
+            "serial_p95_ms": 1.665419,
+            "serial_p99_ms": 1.793767,
+            "serial_qps": 762.3161994943592
+          },
+          {
+            "nprobe": 96,
+            "peak_qps": 8741.577839414838,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 537.7159219995069,
+              "t16": 8741.577839414838,
+              "t32": 8711.311931242799,
+              "t4": 2227.506357353263,
+              "t8": 4467.732569963441
+            },
+            "recall_at_10": 0.8886999999999908,
+            "recall_at_100": 0.8781299999999985,
+            "serial_p50_ms": 1.8424159999999998,
+            "serial_p95_ms": 2.298922,
+            "serial_p99_ms": 2.465509,
+            "serial_qps": 538.1432647216492
+          }
+        ]
+      }
+    ],
+    "peak_rss_mib": 10620.15625,
+    "queries": 1000,
+    "simd_arch": "neon",
+    "simd_hal": "neon+dotprod",
+    "sql_hybrid": {
+      "dim": 768,
+      "filtered_hybrid_rrf_sql": {
+        "avg_rows": 10.0,
+        "mean_ms": 40.836092525000005,
+        "p50_ms": 40.947603,
+        "p95_ms": 42.798014,
+        "p99_ms": 43.461664999999996,
+        "queries": 40,
+        "workload": "filtered_hybrid_rrf_sql_10pct"
+      },
+      "filtered_sql_vector": {
+        "avg_rows": 10.0,
+        "mean_ms": 25.673765125,
+        "p50_ms": 25.760669,
+        "p95_ms": 27.842558,
+        "p99_ms": 27.999881000000002,
+        "queries": 40,
+        "workload": "filtered_sql_vector_10pct"
+      },
+      "ingest_s": 98.463210227,
+      "ivf_build_s": 1.656758934,
+      "ivf_file_mib": 329.9855031967163,
+      "pure_sql_vector": {
+        "avg_rows": 10.0,
+        "mean_ms": 5.394275425000002,
+        "p50_ms": 5.190745,
+        "p95_ms": 6.750576000000001,
+        "p99_ms": 7.364369,
+        "queries": 40,
+        "workload": "pure_sql_vector"
+      },
+      "query_cache_hits": 0,
+      "sql_rows": 100000
+    },
+    "vectors": 1000000
+  },
+  "qdrant_v1_20_3": {
+    "engine": "qdrant",
+    "version": "qdrant 1.20.3",
+    "provenance": "Measured outside this repository with a Qdrant gRPC harness that is not committed; these numbers cannot be reproduced from this repository.",
+    "dataset": "cohere_medium_1m",
+    "vectors": 1000000,
+    "dim": 768,
+    "queries": 1000,
+    "metric": "Cosine",
+    "hnsw_config": {
+      "m": 16,
+      "ef_construct": 100
+    },
+    "upsert_time_s": 65.96847361000005,
+    "index_wait_time_s": 83.24089249100007,
+    "build_time_s": 149.20936610100011,
+    "build_vecs_per_sec": 6701.992147886333,
+    "disk_mib": 3475.2102785110474,
+    "rss_mib": 3423.8125,
+    "peak_rss_mib": 9272.2265625,
+    "sweep": [
+      {
+        "hnsw_ef": 64,
+        "recall_at_10": 0.9574999999999981,
+        "recall_at_100": 0.94777,
+        "serial_p50_ms": 1.484556500031431,
+        "serial_p95_ms": 1.6290682000999368,
+        "serial_p99_ms": 1.7337827101482617,
+        "serial_qps": 665.0509794030619,
+        "peak_qps": 1917.9753815046013,
+        "peak_qps_threads": 32,
+        "qps_by_threads": {
+          "t1": 665.0509794030619,
+          "t4": 1468.6482869728648,
+          "t8": 1716.916520943483,
+          "t16": 1869.118194614458,
+          "t32": 1917.9753815046013
+        }
+      },
+      {
+        "hnsw_ef": 128,
+        "recall_at_10": 0.9786999999999982,
+        "recall_at_100": 0.97644,
+        "serial_p50_ms": 2.396582000073977,
+        "serial_p95_ms": 2.6113306499382816,
+        "serial_p99_ms": 2.7138019500625887,
+        "serial_qps": 415.72768247056956,
+        "peak_qps": 1165.1778720984241,
+        "peak_qps_threads": 32,
+        "qps_by_threads": {
+          "t1": 415.72768247056956,
+          "t4": 906.1499344007783,
+          "t8": 1022.3217189792055,
+          "t16": 1087.676631057795,
+          "t32": 1165.1778720984241
+        }
+      },
+      {
+        "hnsw_ef": 256,
+        "recall_at_10": 0.9888999999999989,
+        "recall_at_100": 0.99029,
+        "serial_p50_ms": 4.099016999930427,
+        "serial_p95_ms": 4.468612199968902,
+        "serial_p99_ms": 4.621497089801778,
+        "serial_qps": 244.3838140421117,
+        "peak_qps": 656.7028734039103,
+        "peak_qps_threads": 32,
+        "qps_by_threads": {
+          "t1": 244.3838140421117,
+          "t4": 515.6038377896832,
+          "t8": 579.8738354115499,
+          "t16": 616.873715507347,
+          "t32": 656.7028734039103
+        }
+      }
+    ],
+    "filtered": [
+      {
+        "selectivity_pct": 1,
+        "hnsw_ef": 128,
+        "recall_at_10": 1.0,
+        "p50_ms": 1.472006499852796,
+        "p95_ms": 1.6022006500861607,
+        "p99_ms": 1.7510371998810141,
+        "threads": 16,
+        "qps": 3875.872658787173,
+        "leaks": 0
+      },
+      {
+        "selectivity_pct": 10,
+        "hnsw_ef": 128,
+        "recall_at_10": 0.9890000000000001,
+        "p50_ms": 2.0662765000452055,
+        "p95_ms": 2.3831528000414437,
+        "p99_ms": 2.498693389968595,
+        "threads": 16,
+        "qps": 1682.6264274068378,
+        "leaks": 0
+      },
+      {
+        "selectivity_pct": 99,
+        "hnsw_ef": 128,
+        "recall_at_10": 0.9799999999999998,
+        "p50_ms": 2.6589684999862584,
+        "p95_ms": 2.9760548500348705,
+        "p99_ms": 3.09998021006777,
+        "threads": 16,
+        "qps": 1114.005579201945,
+        "leaks": 0
+      }
+    ]
+  },
+  "lancedb_0_42_1": {
+    "engine": "lancedb",
+    "version": "0.42.1",
+    "provenance": "Measured outside this repository with a LanceDB harness that is not committed; these numbers cannot be reproduced from this repository.",
+    "dataset": "cohere_medium_1m",
+    "vectors": 1000000,
+    "dim": 768,
+    "queries": 1000,
+    "metric": "Cosine",
+    "configs": [
+      {
+        "disk_mib": 3035.7797718048096,
+        "rss_mib": 8137.640625,
+        "peak_rss_mib": 15023.671875,
+        "sweep": [
+          {
+            "nprobes": 32,
+            "refine_factor": 10,
+            "ef": null,
+            "recall_at_10": 0.885499999999996,
+            "recall_at_100": 0.8112,
+            "serial_p50_ms": 3.9611715000091863,
+            "serial_p95_ms": 4.357533399866043,
+            "serial_p99_ms": 4.7822055100959915,
+            "serial_qps": 248.56429870053088,
+            "peak_qps": 957.9885135108124,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 248.56429870053088,
+              "t4": 638.7807235634336,
+              "t8": 859.6455735114258,
+              "t16": 957.9885135108124
+            }
+          },
+          {
+            "nprobes": 64,
+            "refine_factor": 10,
+            "ef": null,
+            "recall_at_10": 0.9341999999999967,
+            "recall_at_100": 0.88514,
+            "serial_p50_ms": 4.764196500104845,
+            "serial_p95_ms": 5.093171749877001,
+            "serial_p99_ms": 5.253753479801162,
+            "serial_qps": 208.33459666565088,
+            "peak_qps": 906.7234599072651,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 208.33459666565088,
+              "t4": 561.0476138679015,
+              "t8": 782.0523123550162,
+              "t16": 906.7234599072651
+            }
+          },
+          {
+            "nprobes": 64,
+            "refine_factor": 20,
+            "ef": null,
+            "recall_at_10": 0.9365999999999967,
+            "recall_at_100": 0.88786,
+            "serial_p50_ms": 5.801065500008917,
+            "serial_p95_ms": 6.170165200035171,
+            "serial_p99_ms": 6.378204029845165,
+            "serial_qps": 170.49158144733917,
+            "peak_qps": 531.9165550074788,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 170.49158144733917,
+              "t4": 376.14617428514555,
+              "t8": 492.3787521668206,
+              "t16": 531.9165550074788
+            }
+          },
+          {
+            "nprobes": 128,
+            "refine_factor": 20,
+            "ef": null,
+            "recall_at_10": 0.9698999999999977,
+            "recall_at_100": 0.94178,
+            "serial_p50_ms": 6.648395499951221,
+            "serial_p95_ms": 7.032951250050701,
+            "serial_p99_ms": 7.185452249889295,
+            "serial_qps": 150.1527966270088,
+            "peak_qps": 500.67446157118525,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 150.1527966270088,
+              "t4": 333.0210621475329,
+              "t8": 460.64548941432406,
+              "t16": 500.67446157118525
+            }
+          }
+        ],
+        "filtered": [
+          {
+            "selectivity_pct": 1,
+            "nprobes": 64,
+            "refine_factor": 20,
+            "ef": null,
+            "recall_at_10": 0.7820000000000001,
+            "p50_ms": 5.919708499959597,
+            "p95_ms": 6.292002600048363,
+            "p99_ms": 6.451564559970393,
+            "threads": 16,
+            "qps": 518.5499096092575,
+            "leaks": 0
+          },
+          {
+            "selectivity_pct": 10,
+            "nprobes": 64,
+            "refine_factor": 20,
+            "ef": null,
+            "recall_at_10": 0.9030000000000004,
+            "p50_ms": 6.001937000064572,
+            "p95_ms": 6.479754400004367,
+            "p99_ms": 6.822887700102457,
+            "threads": 16,
+            "qps": 515.70453356485,
+            "leaks": 0
+          },
+          {
+            "selectivity_pct": 99,
+            "nprobes": 64,
+            "refine_factor": 20,
+            "ef": null,
+            "recall_at_10": 0.9330000000000003,
+            "p50_ms": 7.6097019999679105,
+            "p95_ms": 8.208168449925779,
+            "p99_ms": 8.584251590014011,
+            "threads": 16,
+            "qps": 503.0939118458413,
+            "leaks": 0
+          }
+        ],
+        "index_type": "IVF_PQ",
+        "params": {
+          "num_partitions": 2048,
+          "num_sub_vectors": 96,
+          "metric": "cosine"
+        },
+        "ingest_time_s": 2.293195917000048,
+        "scalar_index_time_s": 0.10358486100017217,
+        "index_build_time_s": 24.031027576000042,
+        "build_time_s": 26.427808354000263,
+        "build_vecs_per_sec": 37838.93036475097
+      },
+      {
+        "disk_mib": 3834.9895305633545,
+        "rss_mib": 10111.3828125,
+        "peak_rss_mib": 15023.671875,
+        "sweep": [
+          {
+            "nprobes": 32,
+            "refine_factor": 5,
+            "ef": 64,
+            "recall_at_10": 0.8831999999999971,
+            "recall_at_100": 0.80748,
+            "serial_p50_ms": 4.064930000140521,
+            "serial_p95_ms": 5.669326399834062,
+            "serial_p99_ms": 7.767712339853005,
+            "serial_qps": 231.51781563022286,
+            "peak_qps": 1170.7754324099035,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 231.51781563022286,
+              "t4": 714.4273311331366,
+              "t8": 1068.0825396671125,
+              "t16": 1170.7754324099035
+            }
+          },
+          {
+            "nprobes": 64,
+            "refine_factor": 5,
+            "ef": 128,
+            "recall_at_10": 0.9345999999999975,
+            "recall_at_100": 0.88939,
+            "serial_p50_ms": 4.830057500043949,
+            "serial_p95_ms": 5.187648449918925,
+            "serial_p99_ms": 5.408547729869042,
+            "serial_qps": 205.66525727467643,
+            "peak_qps": 892.2658255478763,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 205.66525727467643,
+              "t4": 527.5990272126716,
+              "t8": 775.3202225256626,
+              "t16": 892.2658255478763
+            }
+          },
+          {
+            "nprobes": 96,
+            "refine_factor": 10,
+            "ef": 128,
+            "recall_at_10": 0.9575999999999975,
+            "recall_at_100": 0.9243899999999999,
+            "serial_p50_ms": 6.226782999988245,
+            "serial_p95_ms": 6.650970899931963,
+            "serial_p99_ms": 6.867851510046421,
+            "serial_qps": 159.98487241920833,
+            "peak_qps": 600.3784093856782,
+            "peak_qps_threads": 16,
+            "qps_by_threads": {
+              "t1": 159.98487241920833,
+              "t4": 379.3911994633427,
+              "t8": 539.1552935078603,
+              "t16": 600.3784093856782
+            }
+          }
+        ],
+        "filtered": [
+          {
+            "selectivity_pct": 1,
+            "nprobes": 64,
+            "refine_factor": 5,
+            "ef": 128,
+            "recall_at_10": 0.7829999999999997,
+            "p50_ms": 5.3689019999865195,
+            "p95_ms": 5.892428349943657,
+            "p99_ms": 6.04750558991782,
+            "threads": 16,
+            "qps": 1091.0287985863645,
+            "leaks": 0
+          },
+          {
+            "selectivity_pct": 10,
+            "nprobes": 64,
+            "refine_factor": 5,
+            "ef": 128,
+            "recall_at_10": 0.8960000000000001,
+            "p50_ms": 5.614588499952333,
+            "p95_ms": 6.167837599923587,
+            "p99_ms": 6.39322958019193,
+            "threads": 16,
+            "qps": 861.4774127425679,
+            "leaks": 0
+          },
+          {
+            "selectivity_pct": 99,
+            "nprobes": 64,
+            "refine_factor": 5,
+            "ef": 128,
+            "recall_at_10": 0.94,
+            "p50_ms": 5.955930500135764,
+            "p95_ms": 6.3715166499150655,
+            "p99_ms": 6.5375306798682935,
+            "threads": 16,
+            "qps": 701.551433289998,
+            "leaks": 0
+          }
+        ],
+        "index_type": "IVF_HNSW_SQ",
+        "params": {
+          "num_partitions": 2048,
+          "m": 20,
+          "ef_construction": 150,
+          "metric": "cosine"
+        },
+        "ingest_time_s": 2.2063925289999133,
+        "scalar_index_time_s": 0.09720222199985074,
+        "index_build_time_s": 33.65981929999998,
+        "build_time_s": 35.963414050999745,
+        "build_vecs_per_sec": 27806.036395262676
+      }
+    ]
+  }
+}

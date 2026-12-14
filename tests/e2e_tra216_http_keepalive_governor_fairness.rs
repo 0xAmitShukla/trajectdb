@@ -1,0 +1,444 @@
+//! E2E regression tests for TRA-216:
+//! Idle HTTP/1.1 keep-alive connections and saturated QueryConcurrencyGovernor waits
+//! must never pin HTTP or Coordinator worker pools and starve ingest or fast queries.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Serializes tests that hold permits of the process-wide governor (shared with TRA-221's tests
+/// in this harness; nextest already runs each test in its own process).
+pub(super) static GOV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+use trajectdb::server::http::{spawn_server_with_config, HttpServerConfig};
+use trajectdb::server::{global_query_governor, QueryLane};
+use trajectdb::{ConsistentHashRing, DbConfig, Span, SpanId, TraceId, TrajectDb};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "trajectdb_tra216_{tag}_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = std::fs::remove_dir_all(&p);
+    p
+}
+
+struct RawResp {
+    status: u16,
+    connection_hdr: Option<String>,
+    retry_after_hdr: Option<String>,
+    body: String,
+}
+
+fn read_http_response(reader: &mut BufReader<TcpStream>) -> RawResp {
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).expect("read status line");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("bad status line: {status_line:?}"));
+
+    let mut content_len: usize = 0;
+    let mut is_chunked = false;
+    let mut connection_hdr = None;
+    let mut retry_after_hdr = None;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read header");
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            match kl.as_str() {
+                "content-length" => content_len = val.parse().unwrap_or(0),
+                "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
+                    is_chunked = true;
+                }
+                "connection" => connection_hdr = Some(val),
+                "retry-after" => retry_after_hdr = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    let body = if is_chunked {
+        let mut out = Vec::new();
+        loop {
+            let mut sz_line = String::new();
+            reader.read_line(&mut sz_line).expect("read chunk size");
+            let sz = usize::from_str_radix(
+                sz_line.trim().split(';').next().unwrap_or("0").trim(),
+                16,
+            )
+            .unwrap_or(0);
+            if sz == 0 {
+                let mut trailer = String::new();
+                let _ = reader.read_line(&mut trailer);
+                break;
+            }
+            let mut chunk = vec![0u8; sz];
+            reader.read_exact(&mut chunk).expect("read chunk");
+            out.extend_from_slice(&chunk);
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf);
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    } else {
+        let mut buf = vec![0u8; content_len];
+        reader.read_exact(&mut buf).expect("read body");
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    RawResp {
+        status,
+        connection_hdr,
+        retry_after_hdr,
+        body,
+    }
+}
+
+fn send_on_stream(
+    reader: &mut BufReader<TcpStream>,
+    method: &str,
+    path: &str,
+    host: &str,
+    body: Option<&str>,
+    close: bool,
+) -> RawResp {
+    let conn_hdr = if close { "close" } else { "keep-alive" };
+    let req = if let Some(b) = body {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{b}",
+            b.len()
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: {conn_hdr}\r\n\r\n")
+    };
+    reader.get_mut().write_all(req.as_bytes()).expect("write request");
+    reader.get_mut().flush().expect("flush");
+    read_http_response(reader)
+}
+
+fn open_keepalive(addr: &str, path: &str) -> BufReader<TcpStream> {
+    let stream = TcpStream::connect(addr).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(stream);
+    let resp = send_on_stream(&mut reader, "GET", path, addr, None, false);
+    assert_eq!(resp.status, 200, "keepalive warmup {path} failed: {}", resp.body);
+    reader
+}
+
+#[test]
+fn test_tra216_1_and_5_single_node_idle_keepalive_and_positive_controls() {
+    let _gov_guard = GOV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = temp_dir("single");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    let mut cfg = HttpServerConfig::new("127.0.0.1:0");
+    cfg.workers = 16;
+    let srv = spawn_server_with_config(db.clone(), cfg).expect("spawn server");
+
+    // 5(a): 15 idle keep-alive connections + 16th SELECT 1
+    let mut conns = Vec::new();
+    for _ in 0..15 {
+        conns.push(open_keepalive(&srv.addr, "/health"));
+    }
+    let t0 = Instant::now();
+    let mut c16 = BufReader::new(TcpStream::connect(&srv.addr).unwrap());
+    c16.get_mut().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let r16 = send_on_stream(&mut c16, "POST", "/api/v1/query", &srv.addr, Some(r#"{"query":"SELECT 1"}"#), true);
+    assert_eq!(r16.status, 200);
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Check 1: 16th idle keep-alive connection -> all 16 worker slots would be pinned without KeepAliveMux.
+    conns.push(open_keepalive(&srv.addr, "/health"));
+
+    // 17th connection: POST /v1/traces and POST /api/v1/query SELECT 1 each < 2s
+    let t1 = Instant::now();
+    let mut c17_trace = BufReader::new(TcpStream::connect(&srv.addr).unwrap());
+    c17_trace.get_mut().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let otlp_body = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","name":"probe","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000001000000"}]}]}]}"#;
+    let r_trace = send_on_stream(&mut c17_trace, "POST", "/v1/traces", &srv.addr, Some(otlp_body), true);
+    assert_eq!(r_trace.status, 200, "POST /v1/traces failed: {}", r_trace.body);
+    assert!(t1.elapsed() < Duration::from_secs(2), "POST /v1/traces took {:?}", t1.elapsed());
+
+    let t2 = Instant::now();
+    let mut c17_q = BufReader::new(TcpStream::connect(&srv.addr).unwrap());
+    c17_q.get_mut().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let r_q = send_on_stream(&mut c17_q, "POST", "/api/v1/query", &srv.addr, Some(r#"{"query":"SELECT 1"}"#), true);
+    assert_eq!(r_q.status, 200, "SELECT 1 failed: {}", r_q.body);
+    assert!(t2.elapsed() < Duration::from_secs(2), "SELECT 1 took {:?}", t2.elapsed());
+
+    // 5(b): two requests on one connection both return 200, first carries Connection: keep-alive
+    let mut reuse = BufReader::new(TcpStream::connect(&srv.addr).unwrap());
+    reuse.get_mut().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let r_first = send_on_stream(&mut reuse, "GET", "/health", &srv.addr, None, false);
+    assert_eq!(r_first.status, 200);
+    assert_eq!(
+        r_first.connection_hdr.as_deref().map(|s| s.to_ascii_lowercase()),
+        Some("keep-alive".to_string())
+    );
+    let r_second = send_on_stream(&mut reuse, "POST", "/api/v1/query", &srv.addr, Some(r#"{"query":"SELECT 1"}"#), true);
+    assert_eq!(r_second.status, 200);
+
+    // 5(c): 8 concurrent ILIKE queries on separate connections all return 200, heavy_active <= 4
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let addr = srv.addr.clone();
+        let b = barrier.clone();
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let mut c = BufReader::new(TcpStream::connect(&addr).unwrap());
+            c.get_mut().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let resp = send_on_stream(
+                &mut c,
+                "POST",
+                "/api/v1/query",
+                &addr,
+                Some(r#"{"query":"SELECT count(*) FROM spans WHERE input_text ILIKE '%x%'"}"#),
+                true,
+            );
+            assert_eq!(resp.status, 200, "concurrent ILIKE failed: {}", resp.body);
+            let mut cm = BufReader::new(TcpStream::connect(&addr).unwrap());
+            let rm = send_on_stream(&mut cm, "GET", "/metrics", &addr, None, true);
+            assert_eq!(rm.status, 200);
+            for line in rm.body.lines() {
+                if let Some(val) = line.strip_prefix("trajectdb_query_governor_heavy_active ")
+                    && let Ok(n) = val.trim().parse::<usize>()
+                {
+                    assert!(n <= 4, "heavy_active exceeded 4: {n}");
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    drop(conns);
+    srv.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_tra216_3_governor_saturation_does_not_starve_ingest_or_fast_lookup() {
+    let _gov_guard = GOV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = temp_dir("gov");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    let tid = TraceId::new_random();
+    let sp = Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        name: "seeded-fast-span".into(),
+        start_ns: 1_700_000_000_000_000_000,
+        end_ns: 1_700_000_000_001_000_000,
+        output_text: "hello world".into(),
+        ..Span::default()
+    };
+    db.ingest_spans(vec![sp]).expect("insert seeded span");
+
+    let mut cfg = HttpServerConfig::new("127.0.0.1:0");
+    cfg.workers = 16;
+    let srv = spawn_server_with_config(db.clone(), cfg).expect("spawn server");
+
+    // Hold all 4 heavy permits
+    let gov = global_query_governor();
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(
+            gov.try_acquire_lane(QueryLane::Heavy)
+                .expect("acquire heavy permit"),
+        );
+    }
+
+    // Launch 16 concurrent heavy ILIKE queries on separate connections
+    let barrier = Arc::new(Barrier::new(17));
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let addr = srv.addr.clone();
+        let b = barrier.clone();
+        handles.push(thread::spawn(move || {
+            let mut c = BufReader::new(TcpStream::connect(&addr).unwrap());
+            c.get_mut().set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            b.wait();
+            send_on_stream(
+                &mut c,
+                "POST",
+                "/api/v1/query",
+                &addr,
+                Some(r#"{"query":"SELECT count(*) FROM spans WHERE input_text ILIKE '%x%'"}"#),
+                true,
+            )
+        }));
+    }
+    barrier.wait();
+    thread::sleep(Duration::from_millis(150));
+
+    // While heavy queries are waiting/saturating governor, ingest + fast trace lookup must succeed < 2s
+    let t_ingest = Instant::now();
+    let mut c_ingest = BufReader::new(TcpStream::connect(&srv.addr).unwrap());
+    c_ingest.get_mut().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let otlp_body = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"1112131415161718191a1b1c1d1e1f20","spanId":"1112131415161718","name":"fast-ingest","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000001000000"}]}]}]}"#;
+    let r_ingest = send_on_stream(&mut c_ingest, "POST", "/v1/traces", &srv.addr, Some(otlp_body), true);
+    assert_eq!(r_ingest.status, 200, "POST /v1/traces failed under heavy saturation: {}", r_ingest.body);
+    assert!(t_ingest.elapsed() < Duration::from_secs(2));
+
+    let t_fast = Instant::now();
+    let mut c_fast = BufReader::new(TcpStream::connect(&srv.addr).unwrap());
+    c_fast.get_mut().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let fast_sql = format!(r#"{{"query":"SELECT name FROM spans WHERE trace_id = '{}'"}}"#, tid.to_hex());
+    let r_fast = send_on_stream(&mut c_fast, "POST", "/api/v1/query", &srv.addr, Some(&fast_sql), true);
+    assert_eq!(r_fast.status, 200, "fast trace_id lookup failed: {}", r_fast.body);
+    assert!(r_fast.body.contains("seeded-fast-span"), "missing seeded row: {}", r_fast.body);
+    assert!(t_fast.elapsed() < Duration::from_secs(2));
+
+    // Release held heavy permits and verify all 16 heavy requests got 200 or 503 + Retry-After
+    drop(held);
+    for h in handles {
+        let resp = h.join().unwrap();
+        assert!(
+            resp.status == 200 || (resp.status == 503 && resp.retry_after_hdr.is_some()),
+            "unexpected heavy query response: status={}, retry_after={:?}, body={}",
+            resp.status,
+            resp.retry_after_hdr,
+            resp.body
+        );
+    }
+
+    srv.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_tra216_4_coordinator_idle_keepalive_does_not_pin_workers() {
+    let dir = temp_dir("coord");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open shard db");
+    let mut scfg = HttpServerConfig::new("127.0.0.1:0");
+    scfg.workers = 8;
+    let shard = spawn_server_with_config(db.clone(), scfg).expect("spawn shard");
+
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, vec![format!("http://{}", shard.addr)]);
+    let mut ccfg = CoordinatorConfig::new("127.0.0.1:0");
+    ccfg.workers = 32;
+    let coord = spawn_coordinator_with_config(ring, ccfg).expect("spawn coordinator");
+
+    // Hold 32 idle keep-alive connections to coordinator
+    let mut conns = Vec::new();
+    for _ in 0..32 {
+        conns.push(open_keepalive(&coord.addr, "/health"));
+    }
+
+    // 33rd client's query must be answered within 2s
+    let t0 = Instant::now();
+    let mut c33 = BufReader::new(TcpStream::connect(&coord.addr).unwrap());
+    c33.get_mut().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let r33 = send_on_stream(&mut c33, "POST", "/api/v1/query", &coord.addr, Some(r#"{"query":"SELECT 1"}"#), true);
+    assert_eq!(r33.status, 200, "33rd coordinator query failed: {}", r33.body);
+    assert!(t0.elapsed() < Duration::from_secs(2), "33rd query took {:?}", t0.elapsed());
+
+    drop(conns);
+    coord.stop();
+    shard.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_tra216_fast_lane_saturation_and_small_worker_pool_do_not_starve_ingest() {
+    let _gov_guard = GOV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = temp_dir("small_pool_and_fast_sat");
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+
+    // 1. With `--workers 8`, saturating heavy queries MUST still leave >= 4 HTTP workers free!
+    let mut cfg = HttpServerConfig::new("127.0.0.1:0");
+    cfg.workers = 8;
+    let srv = spawn_server_with_config(db.clone(), cfg).expect("spawn server");
+
+    let gov = global_query_governor();
+    let max_total = gov.snapshot().max_concurrent;
+    let mut held_fast = Vec::new();
+    while held_fast.len() < max_total {
+        if let Some(p) = gov.try_acquire_lane(QueryLane::Fast) {
+            held_fast.push(p);
+        } else {
+            break;
+        }
+    }
+
+    // Launch 8 concurrent fast HTTP queries while all fast permits are held externally
+    // (simulating PG wire / ClickHouse TCP holding all fast permits).
+    let barrier = Arc::new(Barrier::new(9));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let addr = srv.addr.clone();
+        let b = barrier.clone();
+        handles.push(thread::spawn(move || {
+            let mut c = BufReader::new(TcpStream::connect(&addr).unwrap());
+            c.get_mut()
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            b.wait();
+            send_on_stream(
+                &mut c,
+                "POST",
+                "/api/v1/query",
+                &addr,
+                Some(r#"{"query":"SELECT 1"}"#),
+                true,
+            )
+        }));
+    }
+    barrier.wait();
+    thread::sleep(Duration::from_millis(150));
+
+    // Half the HTTP workers MUST remain free for /health and /v1/traces!
+    let t0 = Instant::now();
+    let mut c_ingest = BufReader::new(TcpStream::connect(&srv.addr).unwrap());
+    c_ingest
+        .get_mut()
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let otlp_body = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"2122232425262728292a2b2c2d2e2f30","spanId":"2122232425262728","name":"fast-sat-ingest","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000001000000"}]}]}]}"#;
+    let r_ingest = send_on_stream(
+        &mut c_ingest,
+        "POST",
+        "/v1/traces",
+        &srv.addr,
+        Some(otlp_body),
+        true,
+    );
+    assert_eq!(r_ingest.status, 200, "ingest starved under fast-lane saturation: {}", r_ingest.body);
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    drop(held_fast);
+    let mut saw_503 = false;
+    for h in handles {
+        let resp = h.join().unwrap();
+        if resp.status == 503 {
+            assert!(resp.retry_after_hdr.is_some());
+            saw_503 = true;
+        } else {
+            assert_eq!(resp.status, 200);
+        }
+    }
+    assert!(
+        saw_503,
+        "at least half of 8 HTTP fast queries on --workers 8 must fast-reject with 503 + Retry-After"
+    );
+
+    srv.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

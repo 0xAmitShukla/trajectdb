@@ -1,0 +1,202 @@
+//! Standalone regression test for TRA-83 (public APIs that predate the fix):
+//! `MIN`/`MAX` on integer core span columns (`start_ns`, `end_ns` > 2^60 where f64 ULP is 256 ns)
+//! MUST preserve exact `i64` precision and return `JsonValue::Int`, across flushed segments,
+//! memtable, grouped queries, custom tables (`Int64`), and distributed coordinator scatter-gather!
+
+use trajectdb::cluster::coordinator::{
+    parse_shard_spec, spawn_coordinator_with_config, CoordinatorConfig,
+};
+use trajectdb::codec::json::JsonValue;
+use trajectdb::engine::{DbConfig, TrajectDb};
+use trajectdb::model::ids::{SpanId, TraceId};
+use trajectdb::model::span::{Span, SpanKind};
+use trajectdb::server::http::spawn_server;
+
+fn make_temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_tra83_{tag}_{}_{}",
+        std::process::id(),
+        trajectdb::model::ids::now_unix_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn test_tra83_min_max_int64_exact_spans_custom_table_and_coordinator() {
+    let dir = make_temp_dir("exact");
+    let db = TrajectDb::open(DbConfig::new(dir.join("s0"))).unwrap();
+
+    // Timestamps > 2^60 (~1.74e18 ns) where f64 spacing is 256 ns — low bits +13, +97, +127 are
+    // destroyed if cast to f64!
+    let base: u64 = 1_740_000_000_000_000_000;
+    let t_min: u64 = base + 13;
+    let t_mid: u64 = base + 97;
+    let t_max_end: u64 = base + 127;
+
+    let mut s1 = Span {
+        trace_id: TraceId(1u128.to_be_bytes()),
+        span_id: SpanId(1u64.to_be_bytes()),
+        name: "s1".into(),
+        kind: SpanKind::Llm,
+        user_id: "u1".into(),
+        start_ns: t_min,
+        end_ns: t_mid,
+        ..Span::default()
+    };
+    s1.input_tokens = 11;
+    let s2 = Span {
+        trace_id: TraceId(2u128.to_be_bytes()),
+        span_id: SpanId(2u64.to_be_bytes()),
+        name: "s2".into(),
+        kind: SpanKind::Llm,
+        user_id: "u1".into(),
+        start_ns: t_mid,
+        end_ns: t_max_end,
+        ..Span::default()
+    };
+    db.ingest_spans(vec![s1]).unwrap();
+    db.flush().unwrap();
+    db.ingest_spans(vec![s2]).unwrap();
+
+    // 1. Scalar MIN/MAX on flushed + memtable spans
+    let res = db
+        .query("SELECT MIN(start_ns), MAX(end_ns) FROM spans")
+        .unwrap();
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(
+        res.rows[0][0],
+        JsonValue::Int(t_min as i64),
+        "TRA-83: MIN(start_ns) must be exact Int({t_min}), got {:?}",
+        res.rows[0][0]
+    );
+    assert_eq!(
+        res.rows[0][1],
+        JsonValue::Int(t_max_end as i64),
+        "TRA-83: MAX(end_ns) must be exact Int({t_max_end}), got {:?}",
+        res.rows[0][1]
+    );
+
+    // 2. Segment-only O(1) metadata-only shortcut (`SELECT MIN(start_ns), MAX(start_ns) FROM spans`)
+    let db_seg_only = TrajectDb::open(DbConfig::new(dir.join("seg_only"))).unwrap();
+    let r1_start: u64 = 1_733_900_000_123_456_789;
+    let r2_start: u64 = 1_733_900_000_123_456_900;
+    db_seg_only
+        .ingest_spans(vec![
+            Span {
+                trace_id: TraceId(10u128.to_be_bytes()),
+                span_id: SpanId(10u64.to_be_bytes()),
+                name: "r1".into(),
+                kind: SpanKind::Llm,
+                start_ns: r1_start,
+                end_ns: r1_start + 1_000,
+                ..Span::default()
+            },
+            Span {
+                trace_id: TraceId(10u128.to_be_bytes()),
+                span_id: SpanId(11u64.to_be_bytes()),
+                name: "r2".into(),
+                kind: SpanKind::Llm,
+                start_ns: r2_start,
+                end_ns: r2_start + 1_000,
+                ..Span::default()
+            },
+        ])
+        .unwrap();
+    db_seg_only.flush().unwrap();
+    let o1_res = db_seg_only
+        .query("SELECT MIN(start_ns), MAX(start_ns) FROM spans")
+        .unwrap();
+    assert_eq!(
+        o1_res.rows,
+        vec![vec![
+            JsonValue::Int(r1_start as i64),
+            JsonValue::Int(r2_start as i64),
+        ]],
+        "O(1) zonemap shortcut on segment-only DB must return exact Int64 repro timestamps"
+    );
+    drop(db_seg_only);
+
+    // 2b. Grouped MIN/MAX on spans
+    let grp = db
+        .query("SELECT user_id, MIN(start_ns), MAX(end_ns) FROM spans GROUP BY user_id")
+        .unwrap();
+    assert_eq!(grp.rows.len(), 1);
+    assert_eq!(grp.rows[0][1], JsonValue::Int(t_min as i64));
+    assert_eq!(grp.rows[0][2], JsonValue::Int(t_max_end as i64));
+
+    // 3. Sibling control: custom table Int64 MIN/MAX preserves exact 64-bit precision
+    db.query("CREATE TABLE ct_ts (id Int64, ts Int64) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    db.query(&format!(
+        "INSERT INTO ct_ts (id, ts) VALUES (1, {}), (2, {})",
+        t_min as i64, t_max_end as i64
+    ))
+    .unwrap();
+    let ct_res = db.query("SELECT MIN(ts), MAX(ts) FROM ct_ts").unwrap();
+    assert_eq!(ct_res.rows[0][0], JsonValue::Int(t_min as i64));
+    assert_eq!(ct_res.rows[0][1], JsonValue::Int(t_max_end as i64));
+
+    // 4. Sibling control: Distributed Coordinator scatter-gather MIN/MAX across 2 shards
+    let db1 = TrajectDb::open(DbConfig::new(dir.join("s1"))).unwrap();
+    let t_s1_max: u64 = base + 219;
+    db1.ingest_spans(vec![Span {
+        trace_id: TraceId(3u128.to_be_bytes()),
+        span_id: SpanId(3u64.to_be_bytes()),
+        name: "s3".into(),
+        kind: SpanKind::Llm,
+        user_id: "u1".into(),
+        start_ns: base + 55,
+        end_ns: t_s1_max,
+        ..Span::default()
+    }])
+    .unwrap();
+    db1.flush().unwrap();
+
+    let srv0 = spawn_server(db, "127.0.0.1:0", 2).unwrap();
+    let srv1 = spawn_server(db1, "127.0.0.1:0", 2).unwrap();
+    let ring = parse_shard_spec(&format!("0=http://{},1=http://{}", srv0.addr, srv1.addr)).unwrap();
+    let coord =
+        spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+
+    let mut s = std::net::TcpStream::connect(&coord.addr).unwrap();
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let body = r#"{"query":"SELECT MIN(start_ns) AS mn, MAX(end_ns) AS mx FROM spans"}"#;
+    let req = format!(
+        "POST /api/v1/query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    std::io::Write::write_all(&mut s, req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    std::io::Read::read_to_string(&mut s, &mut raw).unwrap();
+    let jbody = raw.split_once("\r\n\r\n").unwrap_or_else(|| panic!("bad HTTP response: {raw}")).1;
+    let parsed = trajectdb::codec::json::parse(jbody)
+        .unwrap_or_else(|e| panic!("bad JSON ({e}): {jbody}"));
+    let rows = parsed
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .unwrap_or_else(|| panic!("missing rows in coordinator response: {jbody}"));
+    assert_eq!(rows.len(), 1, "unexpected rows: {jbody}");
+    let (mn_val, mx_val) = match &rows[0] {
+        JsonValue::Array(a) => (a[0].clone(), a[1].clone()),
+        JsonValue::Object(m) => (m["mn"].clone(), m["mx"].clone()),
+        other => panic!("unexpected row shape: {other:?}"),
+    };
+    assert_eq!(
+        mn_val,
+        JsonValue::Int(t_min as i64),
+        "TRA-83 coordinator MIN(start_ns) must be exact Int({t_min}), got {mn_val:?}"
+    );
+    assert_eq!(
+        mx_val,
+        JsonValue::Int(t_s1_max as i64),
+        "TRA-83 coordinator MAX(end_ns) must be exact Int({t_s1_max}), got {mx_val:?}"
+    );
+
+    drop(coord);
+    drop(srv0);
+    drop(srv1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

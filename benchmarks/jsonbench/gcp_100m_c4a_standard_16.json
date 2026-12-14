@@ -1,0 +1,286 @@
+{
+  "benchmark": "Official JSONBench (ClickHouse/JSONBench, 100M Real Bluesky Jetstream Events, Q1-Q5)",
+  "dataset": {
+    "source": "https://datasets.clickhouse.com/bluesky/file_{0001..0100}.json.gz",
+    "files": 100,
+    "raw_lines": 100000000,
+    "valid_documents_loaded": 99999968,
+    "upstream_malformed_lines_skipped": 32
+  },
+  "environment": {
+    "cloud_instance_type": "c4a-standard-16",
+    "cpu": "16 vCPU ARM64 Neoverse-V2 (Google Axion)",
+    "ram_gib": 64,
+    "disk": "250 GB hyperdisk-balanced",
+    "os": "Ubuntu 24.04.1 LTS (Linux aarch64)",
+    "rust_toolchain": "rustc 1.100.1 (release --locked)",
+    "reference_engine": "DuckDB 2.0.1 (identical VM, both Native JSON and Shredded STRUCT modes)"
+  },
+  "protocol": {
+    "load_cache_drop": "sync && echo 3 > /proc/sys/vm/drop_caches before each engine load",
+    "query_cache_drop": "sync && echo 3 > /proc/sys/vm/drop_caches + internal block/connection cache cleared before Try 0 of EVERY query",
+    "tries_per_query": 3,
+    "trajectdb_query_cache": false,
+    "trajectdb_query_cache_hits": 0
+  },
+  "summary": {
+    "trajectdb_json_shred": {
+      "rows_loaded": 99999968,
+      "load_secs": 46.462,
+      "load_rows_per_sec": 2152295.8,
+      "load_peak_rss_kib": 9503396,
+      "disk_bytes": 9913818340,
+      "segments": 200,
+      "query_peak_rss_kib": 3539904,
+      "query_cache_hits": 0,
+      "cold_sum_ms": 5246.32,
+      "cold_geomean_ms": 669.5,
+      "hot_min_sum_ms": 716.12,
+      "hot_min_geomean_ms": 99.8
+    },
+    "duckdb_2_0_1_shredded_struct": {
+      "rows_loaded": 99999968,
+      "load_secs": 216.346,
+      "load_rows_per_sec": 462222.4,
+      "load_peak_rss_kib": 29471368,
+      "disk_bytes": 20225470464,
+      "query_peak_rss_kib": 24410168,
+      "cold_sum_ms": 43229.29,
+      "cold_geomean_ms": 2998.4,
+      "hot_min_sum_ms": 2936.8,
+      "hot_min_geomean_ms": 219.26
+    },
+    "duckdb_2_0_1_native_json": {
+      "rows_loaded": 99999968,
+      "load_secs": 157.017,
+      "load_rows_per_sec": 636873.5,
+      "load_peak_rss_kib": 30742628,
+      "disk_bytes": 27276881920,
+      "query_peak_rss_kib": 33198700,
+      "cold_sum_ms": 250562.23,
+      "cold_geomean_ms": 50112.33,
+      "hot_min_sum_ms": 74689.82,
+      "hot_min_geomean_ms": 13500.58
+    },
+    "published_clickhouse_25_11_m6i_8xlarge_ref": {
+      "hardware_note": "AWS m6i.8xlarge (32 vCPU x86_64, 128 GiB RAM \u2014 2x vCPUs and 2x RAM vs c4a-standard-16)",
+      "rows_loaded": 99999968,
+      "disk_gib": 9.0,
+      "cold_ms": [
+        77.0,
+        2322.0,
+        2680.0,
+        234.0,
+        513.0
+      ],
+      "cold_sum_ms": 5826.0,
+      "cold_geomean_ms": 564.9,
+      "hot_min_ms": [
+        27.0,
+        402.0,
+        214.0,
+        79.0,
+        88.0
+      ],
+      "hot_min_sum_ms": 810.0,
+      "hot_min_geomean_ms": 110.1
+    }
+  },
+  "queries": [
+    {
+      "id": "Q1",
+      "trajectdb": {
+        "runs_ms": [
+          77.535,
+          14.648,
+          14.572
+        ],
+        "cold_ms": 77.535,
+        "hot_min_ms": 14.572
+      },
+      "duckdb_shredded_struct": {
+        "runs_ms": [
+          424.59,
+          17.877,
+          18.006
+        ],
+        "cold_ms": 424.59,
+        "hot_min_ms": 17.877
+      },
+      "duckdb_native_json": {
+        "runs_ms": [
+          50014.099,
+          5746.634,
+          5742.313
+        ],
+        "cold_ms": 50014.099,
+        "hot_min_ms": 5742.313
+      },
+      "speedup_vs_duckdb_json": {
+        "cold": 645.05,
+        "hot_min": 394.06
+      },
+      "speedup_vs_duckdb_shred": {
+        "cold": 5.48,
+        "hot_min": 1.23
+      },
+      "parity": "EXACT"
+    },
+    {
+      "id": "Q2",
+      "trajectdb": {
+        "runs_ms": [
+          1863.432,
+          277.209,
+          267.841
+        ],
+        "cold_ms": 1863.432,
+        "hot_min_ms": 267.841
+      },
+      "duckdb_shredded_struct": {
+        "runs_ms": [
+          33940.672,
+          2217.115,
+          2230.655
+        ],
+        "cold_ms": 33940.672,
+        "hot_min_ms": 2217.115
+      },
+      "duckdb_native_json": {
+        "runs_ms": [
+          50313.518,
+          20305.088,
+          20282.771
+        ],
+        "cold_ms": 50313.518,
+        "hot_min_ms": 20282.771
+      },
+      "speedup_vs_duckdb_json": {
+        "cold": 27.0,
+        "hot_min": 75.73
+      },
+      "speedup_vs_duckdb_shred": {
+        "cold": 18.21,
+        "hot_min": 8.28
+      },
+      "parity": "EXACT"
+    },
+    {
+      "id": "Q3",
+      "trajectdb": {
+        "runs_ms": [
+          459.947,
+          82.09,
+          83.29
+        ],
+        "cold_ms": 459.947,
+        "hot_min_ms": 82.09
+      },
+      "duckdb_shredded_struct": {
+        "runs_ms": [
+          1122.428,
+          228.433,
+          228.484
+        ],
+        "cold_ms": 1122.428,
+        "hot_min_ms": 228.433
+      },
+      "duckdb_native_json": {
+        "runs_ms": [
+          50111.212,
+          22592.109,
+          22500.559
+        ],
+        "cold_ms": 50111.212,
+        "hot_min_ms": 22500.559
+      },
+      "speedup_vs_duckdb_json": {
+        "cold": 108.95,
+        "hot_min": 274.1
+      },
+      "speedup_vs_duckdb_shred": {
+        "cold": 2.44,
+        "hot_min": 2.78
+      },
+      "parity": "EXACT"
+    },
+    {
+      "id": "Q4",
+      "trajectdb": {
+        "runs_ms": [
+          1425.839,
+          177.846,
+          177.954
+        ],
+        "cold_ms": 1425.839,
+        "hot_min_ms": 177.846
+      },
+      "duckdb_shredded_struct": {
+        "runs_ms": [
+          3865.475,
+          232.978,
+          229.893
+        ],
+        "cold_ms": 3865.475,
+        "hot_min_ms": 229.893
+      },
+      "duckdb_native_json": {
+        "runs_ms": [
+          50082.88,
+          13099.003,
+          13092.039
+        ],
+        "cold_ms": 50082.88,
+        "hot_min_ms": 13092.039
+      },
+      "speedup_vs_duckdb_json": {
+        "cold": 35.13,
+        "hot_min": 73.61
+      },
+      "speedup_vs_duckdb_shred": {
+        "cold": 2.71,
+        "hot_min": 1.29
+      },
+      "parity": "EXACT"
+    },
+    {
+      "id": "Q5",
+      "trajectdb": {
+        "runs_ms": [
+          1419.571,
+          174.557,
+          173.772
+        ],
+        "cold_ms": 1419.571,
+        "hot_min_ms": 173.772
+      },
+      "duckdb_shredded_struct": {
+        "runs_ms": [
+          3876.121,
+          245.265,
+          243.482
+        ],
+        "cold_ms": 3876.121,
+        "hot_min_ms": 243.482
+      },
+      "duckdb_native_json": {
+        "runs_ms": [
+          50040.52,
+          13072.14,
+          13094.271
+        ],
+        "cold_ms": 50040.52,
+        "hot_min_ms": 13072.14
+      },
+      "speedup_vs_duckdb_json": {
+        "cold": 35.25,
+        "hot_min": 75.23
+      },
+      "speedup_vs_duckdb_shred": {
+        "cold": 2.73,
+        "hot_min": 1.4
+      },
+      "parity": "EXACT"
+    }
+  ]
+}

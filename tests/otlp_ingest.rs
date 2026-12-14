@@ -1,0 +1,1618 @@
+//! Tests for OTLP/HTTP JSON + Binary Protobuf ingestion (OTel GenAI, MCP, OpenInference)
+//! and live HTTP server round-trip.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+use trajectdb::codec::base64::base64_encode;
+use trajectdb::codec::json::{self, JsonValue};
+use trajectdb::codec::protobuf::{ProtoReader, ProtoWriter};
+use trajectdb::server::http::spawn_server;
+use trajectdb::{Span, SpanId, SpanKind, TraceId, TrajectDb};
+
+fn encode_kv_str(key: &str, val: &str) -> Vec<u8> {
+    let mut av = ProtoWriter::new();
+    av.write_string(1, val);
+    let mut kv = ProtoWriter::new();
+    kv.write_string(1, key);
+    kv.write_message(2, &av.buf);
+    kv.buf
+}
+
+fn encode_kv_int(key: &str, val: u64) -> Vec<u8> {
+    let mut av = ProtoWriter::new();
+    av.write_varint(3, val);
+    let mut kv = ProtoWriter::new();
+    kv.write_string(1, key);
+    kv.write_message(2, &av.buf);
+    kv.buf
+}
+
+#[test]
+fn otlp_identity_rollups_and_erasure() -> trajectdb::Result<()> {
+    let dir = std::env::temp_dir().join(format!("otlp_ids_{}", SpanId::new_random().to_hex()));
+    let db = TrajectDb::open_path(&dir)?;
+    for flush in [false, true] {
+        for (key, wire) in [
+            ("user.id", "stringValue"),
+            ("user.id", "intValue"),
+            ("enduser.id", "intValue"),
+            ("user.id", "protobuf"),
+            ("enduser.id", "protobuf"),
+        ] {
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            if wire == "protobuf" {
+                let mut sp = ProtoWriter::new();
+                sp.write_bytes(1, &tid.0);
+                sp.write_bytes(2, &sid.0);
+                sp.write_string(5, "chat");
+                sp.write_fixed64(7, 1_760_000_000_000_000_000);
+                sp.write_fixed64(8, 1_760_000_000_001_000_000);
+                sp.write_message(9, &encode_kv_int(key, 12345));
+                sp.write_message(9, &encode_kv_int("session.id", 777));
+                sp.write_message(9, &encode_kv_str("llm.input_messages.0.message.role", "user"));
+                sp.write_message(9, &encode_kv_str("llm.input_messages.0.message.content", "prompt"));
+                let mut scope = ProtoWriter::new();
+                scope.write_message(2, &sp.buf);
+                let mut resource = ProtoWriter::new();
+                resource.write_message(2, &scope.buf);
+                let mut request = ProtoWriter::new();
+                request.write_message(1, &resource.buf);
+                assert_eq!(db.ingest_otlp_protobuf(&request.buf)?, 1);
+            } else {
+                let body = format!(
+                    r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+                        "traceId":"{}","spanId":"{}","name":"chat",
+                        "startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000",
+                        "attributes":[
+                            {{"key":"{key}","value":{{"{wire}":"12345"}}}},
+                            {{"key":"session.id","value":{{"{wire}":"777"}}}},
+                            {{"key":"llm.input_messages.0.message.role","value":{{"stringValue":"user"}}}},
+                            {{"key":"llm.input_messages.0.message.content","value":{{"stringValue":"prompt"}}}}
+                        ]
+                    }}]}}]}}]}}"#,
+                    tid.to_hex(), sid.to_hex()
+                );
+                assert_eq!(db.ingest_otlp_json(&body)?, 1);
+            }
+            if flush {
+                db.flush()?;
+            }
+            assert_eq!(db.query("DELETE USER '1234'")?.rows[0][1], JsonValue::Int(0));
+            let spans = db.get_trace_spans(&tid)?;
+            assert_eq!(spans.len(), 1);
+            let span = &spans[0];
+            assert_eq!(span.user_id, "12345", "{key} {wire} flush={flush}");
+            assert_eq!(span.session_id, "777");
+            assert_eq!(span.conversation_id, "777");
+            if wire != "stringValue" {
+                assert_eq!(span.attributes[key], JsonValue::Int(12345));
+            }
+            assert_eq!(db.query("SELECT user_id FROM users")?.rows[0][0].as_str(), Some("12345"));
+            let conversations = db.query("SELECT conversation_id FROM conversations")?;
+            assert_eq!(conversations.rows[0][0].as_str(), Some("777"));
+            let sql = format!("SELECT input_text, attributes->'{key}' FROM spans");
+            let before = db.query(&sql)?;
+            assert_eq!(before.rows[0][0].as_str(), Some("prompt"));
+            assert_eq!(before.rows[0][1].as_i64(), Some(12345));
+            assert_eq!(db.query("DELETE USER '12345'")?.rows[0][1], JsonValue::Int(1));
+            assert_eq!(db.query("SELECT count(*) FROM spans")?.rows[0][0], JsonValue::Int(0));
+            assert!(db.query(&sql)?.rows.is_empty());
+        }
+    }
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn stateless_span_ingest_erases_integer_ids_and_local_memory() -> trajectdb::Result<()> {
+    use std::sync::Arc;
+    use trajectdb::storage::object_store::InMemoryObjectStore;
+    use trajectdb::storage::stateless_ingest::StatelessS3Config;
+
+    let dir = std::env::temp_dir().join(format!("stateless_ids_{}", SpanId::new_random().to_hex()));
+    let cfg = StatelessS3Config::new("ids", &dir).with_manifest_poll_ttl_ms(0);
+    let db = TrajectDb::open_stateless_s3(Arc::new(InMemoryObjectStore::new()), cfg, None)?;
+    let span = Span::from_json(&json::parse(r#"{"name":"chat","user_id":42}"#)?)?;
+    let (tid, _) = db.ingest_span(span)?;
+    db.flush()?;
+    assert_eq!(db.get_trace_spans(&tid)?[0].user_id, "42");
+    db.put_memory(trajectdb::MemoryRecord::from_json(&json::parse(
+        r#"{"user_id":"42","content":"saved note"}"#,
+    )?)?)?;
+    assert_eq!(db.recall_memories("note", Some("42"), None, 1)?.len(), 1);
+    let result = db.query("DELETE USER '42'")?;
+    assert_eq!(result.rows[0][1], JsonValue::Int(1));
+    assert_eq!(result.rows[0][3], JsonValue::Int(1));
+    assert!(db.recall_memories("note", Some("42"), None, 1)?.is_empty());
+    assert!(db.get_trace_spans(&tid)?.is_empty());
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn empty_identity_strings_keep_their_existing_precedence() -> trajectdb::Result<()> {
+    let spans = trajectdb::ingest::otlp::parse_otlp_json(
+        r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{
+            "traceId":"5b8efff798038103d269b633813fc60c","spanId":"eee19b7ec3c1b174","name":"chat",
+            "attributes":[
+                {"key":"enduser.id","value":{"stringValue":""}},
+                {"key":"user.id","value":{"stringValue":"bob"}},
+                {"key":"session.id","value":{"stringValue":""}},
+                {"key":"fi.session.id","value":{"stringValue":"other"}},
+                {"key":"gen_ai.conversation.id","value":{"stringValue":""}},
+                {"key":"project.id","value":{"stringValue":""}},
+                {"key":"fi.project.id","value":{"stringValue":"project"}}
+            ]
+        }]}]}]}"#,
+    )?;
+    let span = &spans[0];
+    assert!(span.user_id.is_empty());
+    assert!(span.session_id.is_empty());
+    assert!(span.conversation_id.is_empty());
+    assert_eq!(span.tenant_scope(), "project");
+    let native = Span::from_json(&json::parse(
+        r#"{"user_id":" ","end_user_id":" bob ","session_id":"s","conversation_id":""}"#,
+    )?)?;
+    assert_eq!(native.user_id, "bob");
+    assert_eq!(native.session_id, "s");
+    assert!(native.conversation_id.is_empty());
+    Ok(())
+}
+
+#[test]
+fn native_and_otlp_identity_types_and_precedence() -> trajectdb::Result<()> {
+    let native = Span::from_json(&json::parse(
+        r#"{"end_user_id":-12,"trace_session_id":0,"conversation_id":9007199254740993}"#,
+    )?)?;
+    assert_eq!(native.user_id, "-12");
+    assert_eq!(native.session_id, "0");
+    assert_eq!(native.conversation_id, "9007199254740993");
+    let native = Span::from_json(&json::parse(
+        r#"{"user_id":42,"session_id":7,"conversation_id":2.0}"#,
+    )?)?;
+    assert_eq!(native.user_id, "42");
+    assert_eq!(native.conversation_id, "7");
+    let spans = trajectdb::ingest::otlp::parse_otlp_json(
+        r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{
+            "traceId":"5b8efff798038103d269b633813fc60c","spanId":"eee19b7ec3c1b174","name":"chat",
+            "attributes":[
+                {"key":"enduser.id","value":{"intValue":9}},
+                {"key":"user.id","value":{"stringValue":"009"}},
+                {"key":"session.id","value":{"boolValue":true}},
+                {"key":"gen_ai.conversation.id","value":{"doubleValue":7.0}},
+                {"key":"fi.project.id","value":{"int_value":"-19"}},
+                {"key":"org.id","value":{"intValue":0}},
+                {"key":"workspace_id","value":{"stringValue":"preferred"}},
+                {"key":"workspace.id","value":{"intValue":8}},
+                {"key":"gen_ai.prompt.name","value":{"intValue":9}}
+            ]
+        }]}]}]}"#,
+    )?;
+    let span = &spans[0];
+    assert_eq!(span.user_id, "009");
+    assert!(span.session_id.is_empty() && span.conversation_id.is_empty());
+    assert_eq!(span.tenant_scope(), "-19");
+    assert_eq!(span.attributes["fi.project.id"], JsonValue::Int(-19));
+    assert_eq!(span.attributes["org_id"].as_str(), Some("0"));
+    assert_eq!(span.attributes["workspace_id"].as_str(), Some("preferred"));
+    assert!(!span.attributes.contains_key("prompt_name"));
+    Ok(())
+}
+
+#[test]
+fn test_otlp_json_and_binary_protobuf_over_http() {
+    let dir = std::env::temp_dir().join(format!(
+        "trajectdb_otlp_test_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let db = TrajectDb::open_path(&dir).unwrap();
+    let handle = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+
+    // 1. OTLP JSON with Base64 trace/span IDs + OpenInference + MCP attributes
+    let tid1 = TraceId::new_random();
+    let sid1 = SpanId::new_random();
+    let otlp_json = format!(
+        r#"{{
+          "resourceSpans": [{{
+            "resource": {{"attributes": [{{"key":"service.name","value":{{"stringValue":"McpAgent"}}}}]}},
+            "scopeSpans": [{{
+              "spans": [{{
+                "traceId": "{}",
+                "spanId": "{}",
+                "name": "mcp.call_tool",
+                "startTimeUnixNano": "1700000001000000000",
+                "endTimeUnixNano": "1700000001250000000",
+                "attributes": [
+                  {{"key":"mcp.method.name","value":{{"stringValue":"tools/call"}}}},
+                  {{"key":"mcp.resource.uri","value":{{"stringValue":"file:///repo/main.rs"}}}},
+                  {{"key":"gen_ai.tool.name","value":{{"stringValue":"read_file"}}}},
+                  {{"key":"gen_ai.tool.call.arguments","value":{{"stringValue":"{{\"path\":\"main.rs\"}}"}}}}
+                ]
+              }}]
+            }}]
+          }}]
+        }}"#,
+        base64_encode(&tid1.0),
+        base64_encode(&sid1.0)
+    );
+    let resp1 = http_post(&handle.addr, "/v1/traces", "application/json", otlp_json.as_bytes());
+    assert!(resp1.contains("200 OK") && resp1.contains("\"acceptedSpans\":1"), "got: {resp1}");
+
+    // 2. Binary Protobuf OTLP ExportTraceServiceRequest (field numbers per opentelemetry-proto spec)
+    let tid2 = TraceId::new_random();
+    let sid2 = SpanId::new_random();
+    let mut sp = ProtoWriter::new();
+    sp.write_bytes(1, &tid2.0);
+    sp.write_bytes(2, &sid2.0);
+    sp.write_string(5, "chat claude-4-sonnet");
+    sp.write_fixed64(7, 1_700_000_002_000_000_000);
+    sp.write_fixed64(8, 1_700_000_002_600_000_000);
+    sp.write_message(9, &encode_kv_str("gen_ai.operation.name", "chat"));
+    sp.write_message(9, &encode_kv_str("gen_ai.provider.name", "anthropic"));
+    sp.write_message(9, &encode_kv_str("gen_ai.request.model", "claude-4-sonnet"));
+    sp.write_message(9, &encode_kv_int("gen_ai.usage.input_tokens", 2000));
+    sp.write_message(9, &encode_kv_int("gen_ai.usage.output_tokens", 400));
+    sp.write_message(9, &encode_kv_int("gen_ai.usage.cache_read.input_tokens", 1500));
+
+    let mut ss = ProtoWriter::new();
+    ss.write_message(2, &sp.buf);
+    let mut rs = ProtoWriter::new();
+    rs.write_message(2, &ss.buf);
+    let mut req_proto = ProtoWriter::new();
+    req_proto.write_message(1, &rs.buf);
+
+    let resp2 = http_post(
+        &handle.addr,
+        "/v1/traces",
+        "application/x-protobuf",
+        &req_proto.buf,
+    );
+    assert_otlp_protobuf_success(&resp2);
+
+    // Verify both ingested spans in DB
+    let s1 = db.get_trace_spans(&tid1).unwrap();
+    assert_eq!(s1.len(), 1);
+    assert_eq!(s1[0].kind, SpanKind::Mcp);
+    assert_eq!(s1[0].mcp_method, "tools/call");
+
+    let s2 = db.get_trace_spans(&tid2).unwrap();
+    assert_eq!(s2.len(), 1);
+    assert_eq!(s2[0].kind, SpanKind::Llm);
+    assert_eq!(s2[0].model, "claude-4-sonnet");
+    assert_eq!(s2[0].input_tokens, 2000);
+    assert_eq!(s2[0].cache_read_tokens, 1500);
+    assert!(s2[0].cost_usd > 0.0);
+
+    handle.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn otlp_string_ids_survive_http_protobuf_and_grpc() {
+    use trajectdb::server::grpc::{spawn_grpc_server, GrpcServerConfig};
+
+    for transport in ["http", "grpc"] {
+        let dir = std::env::temp_dir().join(format!(
+            "otlp_str_ids_{transport}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open_path(&dir).unwrap();
+        let handle = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+        let grpc = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
+
+        // Non-hex string ids, plus attributes that try to spoof the decoder's raw-id keys.
+        let spoof_kvs = |w: &mut ProtoWriter, field: u32| {
+            for key in ["trace_id", "span_id", "parent_span_id"] {
+                w.write_message(field, &encode_kv_str(&format!("__trajectdb_raw_{key}"), "spoof"));
+            }
+        };
+        let mut span = ProtoWriter::new();
+        span.write_bytes(1, b"550e8400-e29b-41d4-a716-446655440000");
+        span.write_bytes(2, b"01J9Z4K8M2P5Q7R9S1T3V5W7X9");
+        span.write_bytes(4, b"parent-observation-id");
+        span.write_string(5, "chat");
+        span.write_fixed64(7, 1_700_000_000_000_000_000);
+        span.write_fixed64(8, 1_700_000_000_001_000_000);
+        spoof_kvs(&mut span, 9);
+        let mut scope = ProtoWriter::new();
+        spoof_kvs(&mut scope, 3);
+        let mut scope_spans = ProtoWriter::new();
+        scope_spans.write_message(1, &scope.buf);
+        scope_spans.write_message(2, &span.buf);
+        let mut resource = ProtoWriter::new();
+        spoof_kvs(&mut resource, 1);
+        let mut resource_spans = ProtoWriter::new();
+        resource_spans.write_message(1, &resource.buf);
+        resource_spans.write_message(2, &scope_spans.buf);
+        let mut req = ProtoWriter::new();
+        req.write_message(1, &resource_spans.buf);
+
+        if transport == "http" {
+            assert_otlp_protobuf_success(&http_post(
+                &handle.addr,
+                "/v1/traces",
+                "application/x-protobuf",
+                &req.buf,
+            ));
+        } else {
+            send_otlp_grpc_export(&grpc.addr, &req.buf);
+        }
+
+        let r = db
+            .query("SELECT trace_id, span_id, parent_span_id FROM spans")
+            .unwrap();
+        assert_eq!(
+            r.rows,
+            vec![vec![
+                JsonValue::String("550e8400-e29b-41d4-a716-446655440000".into()),
+                JsonValue::String("01J9Z4K8M2P5Q7R9S1T3V5W7X9".into()),
+                JsonValue::String("parent-observation-id".into()),
+            ]],
+            "{transport}"
+        );
+        assert!(
+            !format!("{:?}", r.rows).contains("spoof"),
+            "{transport}: spoofed raw-id attributes leaked: {:?}",
+            r.rows
+        );
+
+        grpc.stop();
+        handle.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn genai_parts_survive_http_ingest_dag_hydration_and_sql() {
+    use trajectdb::codec::json::{self, JsonValue};
+    use trajectdb::crypto::blake3::Blake3Hasher;
+    use trajectdb::Hash256;
+
+    let dir = std::env::temp_dir().join(format!("otlp_parts_{}", SpanId::new_random().to_hex()));
+    let db = TrajectDb::open_path(&dir).expect("open database");
+    let handle = spawn_server(db.clone(), "127.0.0.1:0", 4).expect("start HTTP server");
+    let send = |transport: &str, name: &str, messages: &str| {
+        let tid = TraceId::new_random();
+        let sid = SpanId::new_random();
+        let response = match transport {
+            "native" => {
+                let body = format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"{name}","input_messages":{messages}}}"#,
+                    tid.to_hex(), sid.to_hex()
+                );
+                http_post(&handle.addr, "/api/v1/spans", "application/json", body.as_bytes())
+            }
+            "json" => {
+                let encoded = JsonValue::String(messages.into()).to_canonical_string();
+                let body = format!(
+                    r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+                        "traceId":"{}","spanId":"{}","name":"{name}",
+                        "startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000",
+                        "attributes":[{{"key":"gen_ai.input.messages","value":{{"stringValue":{encoded}}}}}]
+                    }}]}}]}}]}}"#,
+                    tid.to_hex(), sid.to_hex()
+                );
+                http_post(&handle.addr, "/v1/traces", "application/json", body.as_bytes())
+            }
+            "protobuf" => {
+                let mut span = ProtoWriter::new();
+                span.write_bytes(1, &tid.0);
+                span.write_bytes(2, &sid.0);
+                span.write_string(5, name);
+                span.write_fixed64(7, 1_700_000_000_000_000_000);
+                span.write_fixed64(8, 1_700_000_000_100_000_000);
+                span.write_message(9, &encode_kv_str("gen_ai.input.messages", messages));
+                let mut scope = ProtoWriter::new();
+                scope.write_message(2, &span.buf);
+                let mut resource = ProtoWriter::new();
+                resource.write_message(2, &scope.buf);
+                let mut request = ProtoWriter::new();
+                request.write_message(1, &resource.buf);
+                http_post(&handle.addr, "/v1/traces", "application/x-protobuf", &request.buf)
+            }
+            _ => unreachable!(),
+        };
+        assert!(response.contains("200 ") || response.contains("201 "), "{response}");
+        let mut spans = db.get_trace_spans_hydrated(&tid).expect("hydrate trace");
+        assert_eq!(spans.len(), 1);
+        let span = spans.remove(0);
+        assert!(span.context_dag_head.is_some());
+        let source = json::parse(messages).expect("message array");
+        let originals = source.as_array().expect("array");
+        assert_eq!(span.input_messages.len(), originals.len());
+        for (msg, original) in span.input_messages.iter().zip(originals) {
+            assert_eq!(msg.to_json().get("parts"), original.get("parts"));
+        }
+        span
+    };
+    let assert_sql = |name: &str, expected: &str| {
+        let result = db.query(&format!("SELECT input_text FROM spans WHERE name = '{name}'"))
+            .expect("select input text");
+        assert_eq!(result.rows, vec![vec![JsonValue::String(expected.into())]]);
+    };
+
+    // Pin the pre-parts flat canonical bytes and the resulting single-node head.
+    let flat = send("native", "flat", r#"[{"role":"user","content":"Explain photosynthesis"}]"#);
+    let mut chunk = Blake3Hasher::new();
+    chunk.update(&[0]);
+    chunk.update(br#"{"content":"Explain photosynthesis","role":"user"}"#);
+    let mut node = Blake3Hasher::new();
+    node.update(&[1]);
+    node.update(&Hash256::ZERO.0);
+    node.update(&chunk.finalize());
+    assert_eq!(flat.context_dag_head, Some(Hash256(node.finalize())));
+    assert_sql("flat", "Explain photosynthesis");
+
+    let mut expected_heads = None;
+    for transport in ["json", "protobuf", "native"] {
+        let mut heads = Vec::new();
+        for (i, prompt) in ["Explain photosynthesis", "Explain gravity"].into_iter().enumerate() {
+            let name = format!("{transport}_{i}");
+            let messages = format!(r#"[{{"role":"user","parts":[{{"type":"text","content":"{prompt}"}}]}}]"#);
+            let span = send(transport, &name, &messages);
+            assert_eq!(span.input_messages[0].content, prompt);
+            assert_sql(&name, prompt);
+            heads.push(span.context_dag_head);
+        }
+        assert_ne!(heads[0], heads[1]);
+        if let Some(expected) = &expected_heads {
+            assert_eq!(&heads, expected);
+        } else {
+            expected_heads = Some(heads);
+        }
+    }
+
+    let tools = send("json", "tools", r#"[
+        {"role":"assistant","content":null,"parts":[{"type":"tool_call","id":"c1","name":"get_weather","arguments":{"city":"Paris"}}]},
+        {"role":"tool","parts":[{"type":"tool_call_response","id":"c1","response":{"temp":22}}]},
+        {"role":"tool","parts":[{"type":"tool_call_response","id":"c2","response":null}]}
+    ]"#);
+    let calls = &tools.input_messages[0].tool_calls;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "c1");
+    assert_eq!(calls[0].name, "get_weather");
+    assert_eq!(calls[0].arguments, r#"{"city":"Paris"}"#);
+    assert_eq!(tools.input_messages[1].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(tools.input_messages[1].content, r#"{"temp":22}"#);
+    assert_eq!(tools.input_messages[2].tool_call_id.as_deref(), Some("c2"));
+    assert!(tools.input_messages[2].content.is_empty());
+    let a = send("json", "uri_a", r#"[{"role":"user","parts":[{"type":"uri","uri":"file:///a"}]}]"#);
+    let b = send("json", "uri_b", r#"[{"role":"user","parts":[{"type":"uri","uri":"file:///b"}]}]"#);
+    assert_ne!(a.context_dag_head, b.context_dag_head);
+    db.flush().expect("flush messages");
+    assert_sql("tools", r#"{"temp":22}"#);
+    handle.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn hydration_charges_non_text_message_parts_to_the_query_budget() {
+    use trajectdb::codec::json;
+    use trajectdb::{ChatMessage, DbConfig, Span};
+
+    let dir = std::env::temp_dir().join(format!("parts_budget_{}", SpanId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.max_query_memory_bytes = 200 * 1024;
+    let db = TrajectDb::open(cfg).expect("open database");
+    let span = |message| Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "chat".into(),
+        input_messages: vec![message],
+        ..Span::default()
+    };
+    let sql = "SELECT span_id, input_text FROM spans";
+    db.ingest_span(span(ChatMessage::new("user", "short"))).expect("flat span");
+    db.flush().expect("flush flat span");
+    assert_eq!(db.query(sql).expect("flat prompt fits").rows.len(), 1);
+
+    // No OTLP attribute copy: the large value is only in the DAG, not in input_text.
+    let source = json::parse(&format!(
+        r#"{{"role":"user","parts":[{{"type":"text","content":"short"}},{{"type":"blob","content":"{}"}}]}}"#,
+        "x".repeat(300 * 1024)
+    ))
+    .expect("multipart message");
+    db.ingest_span(span(ChatMessage::from_json(&source).expect("project message")))
+        .expect("multipart span");
+    db.flush().expect("flush multipart span");
+    assert_eq!(db.query("SELECT span_id FROM spans").expect("metadata fits").rows.len(), 2);
+    for query in [sql, "SELECT input_text FROM spans LIMIT 2"] {
+        let err = db.query(query).expect_err("hydrated parts exceed the query budget");
+        assert!(err.to_string().contains("max_query_memory_bytes"), "{err}");
+    }
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn structured_otlp_array_projects_parts_and_keeps_source_attribute() {
+    let body = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{
+        "traceId":"0af7651916cd43dd8448eb211c80319a","spanId":"b7ad6b7169203331",
+        "name":"structured","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000100000000",
+        "attributes":[{"key":"gen_ai.input.messages","value":{"arrayValue":{"values":[
+            {"kvlistValue":{"values":[
+                {"key":"role","value":{"stringValue":"user"}},
+                {"key":"parts","value":{"arrayValue":{"values":[
+                    {"kvlistValue":{"values":[
+                        {"key":"type","value":{"stringValue":"text"}},
+                        {"key":"content","value":{"stringValue":"structured prompt"}}
+                    ]}}
+                ]}}}
+            ]}}
+        ]}}}]
+    }]}]}]}"#;
+    let spans = trajectdb::ingest::otlp::parse_otlp_json(body).expect("decode structured OTLP");
+    let span = &spans[0];
+    assert_eq!(span.input_text(), "structured prompt");
+    let original = span.attributes["gen_ai.input.messages"].get_index(0).expect("message");
+    assert_eq!(span.input_messages[0].to_json().get("parts"), original.get("parts"));
+}
+
+#[test]
+fn multipart_projection_keeps_boundaries_and_round_trips_without_reprojecting() {
+    use trajectdb::codec::json::{self, JsonValue};
+    use trajectdb::{ChatMessage, Span};
+
+    let raw = r#"[{"parts":[{"type":"text","content":"left "},{"type":"text","content":"right"}]}]"#;
+    let array = json::parse(raw).expect("messages");
+    for input in [array, JsonValue::String(raw.into())] {
+        let mut row = JsonValue::Object([("input".into(), input)].into());
+        let regular = Span::from_json(&row).expect("native input");
+        let fast = Span::from_json_owned_fast(&mut row, false).expect("owned input");
+        assert_eq!(regular.input_messages, fast.input_messages);
+        let split = &regular.input_messages[0];
+        assert_eq!(split.content, "left right");
+        let joined = json::parse(r#"{"parts":[{"type":"text","content":"left right"}]}"#)
+            .expect("one part");
+        let joined = ChatMessage::from_json(&joined).expect("message");
+        assert_eq!(split.content, joined.content);
+        assert_ne!(split.canonical_bytes(), joined.canonical_bytes());
+    }
+    for raw in [
+        r#"{"role":"user","content":"explicit","parts":[{"type":"text","content":"ignored"}]}"#,
+        r#"{"role":"tool","name":"a\"b","parts":[{"type":"tool_call_response","id":"c1","response":"ok"},{"type":"tool_call","id":"c2","name":"next","arguments":{"x":"y"}},{"type":"reasoning","content":"note"}]}"#,
+        r#"{"parts":[{"type":"blob","content":"abc"},{"type":"file","file_id":"f1"},{"type":"extension","data":[1,true]},null]}"#,
+    ] {
+        let source = json::parse(raw).expect("source message");
+        let msg = ChatMessage::from_json(&source).expect("project message");
+        if source.get("content").is_some() {
+            assert_eq!(msg.content, "explicit");
+        }
+        let output = msg.to_json();
+        assert_eq!(output.get("parts"), source.get("parts"));
+        assert_eq!(msg.canonical_bytes(), output.to_canonical_string().into_bytes());
+        assert_eq!(ChatMessage::from_json(&output), Some(msg));
+    }
+}
+
+#[test]
+fn redaction_covers_projected_fields_and_retained_parts() {
+    use trajectdb::codec::json;
+    use trajectdb::model::pii::redact_span_pii;
+    use trajectdb::Span;
+
+    let source = json::parse(r#"{"input_messages":[{"parts":[
+        {"type":"text","content":"user@example.com"},
+        {"type":"tool_call","name":"lookup","id":"user@example.com","arguments":{"q":"user@example.com"}},
+        {"type":"tool_call_response","id":"user@example.com","response":"user@example.com"},
+        {"type":"extension","data":{"value":"user@example.com"}}
+    ]}]}"#).expect("multipart input");
+    let mut span = Span::from_json(&source).expect("parse span");
+    assert!(redact_span_pii(&mut span) > 0);
+    let bytes = span.input_messages[0].canonical_bytes();
+    assert!(!contains_subslice(&bytes, b"@example.com"));
+    assert_eq!(span.input_messages[0].content, "[REDACTED_EMAIL][REDACTED_EMAIL]");
+    assert!(contains_subslice(&bytes, b"[REDACTED_EMAIL]"));
+    assert_eq!(redact_span_pii(&mut span), 0);
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn dir_contains_subslice(root: &std::path::Path, needle: &[u8]) -> (usize, bool) {
+    let mut stack = vec![root.to_path_buf()];
+    let mut files_checked = 0usize;
+    let mut found = false;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                let bytes = fs::read(&p).unwrap_or_default();
+                files_checked += 1;
+                if contains_subslice(&bytes, needle) {
+                    found = true;
+                }
+            }
+        }
+    }
+    (files_checked, found)
+}
+
+fn assert_dir_has_no_raw_pii(root: &std::path::Path, mode: &str, require_files: bool) {
+    let (files_checked, has_email) = dir_contains_subslice(root, b"alice.smith@example.com");
+    let (_, has_ssn) = dir_contains_subslice(root, b"123-45-6789");
+    assert!(
+        !has_email,
+        "{mode}: raw PII email leaked on disk under {}",
+        root.display()
+    );
+    assert!(
+        !has_ssn,
+        "{mode}: raw PII SSN leaked on disk under {}",
+        root.display()
+    );
+    if require_files {
+        assert!(
+            files_checked > 0,
+            "{mode}: expected persisted files to grep in {}",
+            root.display()
+        );
+    }
+}
+
+fn send_otlp_grpc_export(addr: &str, proto_body: &[u8]) {
+    const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    fn write_frame(s: &mut TcpStream, ftype: u8, flags: u8, sid: u32, payload: &[u8]) {
+        let len = payload.len();
+        let hdr = [
+            ((len >> 16) & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            (len & 0xff) as u8,
+            ftype,
+            flags,
+            ((sid >> 24) & 0x7f) as u8,
+            ((sid >> 16) & 0xff) as u8,
+            ((sid >> 8) & 0xff) as u8,
+            (sid & 0xff) as u8,
+        ];
+        s.write_all(&hdr).unwrap();
+        if !payload.is_empty() {
+            s.write_all(payload).unwrap();
+        }
+    }
+    fn hpack_lit(out: &mut Vec<u8>, name: &str, val: &str) {
+        fn enc_int(out: &mut Vec<u8>, mut v: usize) {
+            if v < 127 {
+                out.push(v as u8);
+            } else {
+                out.push(127);
+                v -= 127;
+                while v >= 128 {
+                    out.push(((v & 0x7f) as u8) | 0x80);
+                    v >>= 7;
+                }
+                out.push(v as u8);
+            }
+        }
+        out.push(0x00);
+        enc_int(out, name.len());
+        out.extend_from_slice(name.as_bytes());
+        enc_int(out, val.len());
+        out.extend_from_slice(val.as_bytes());
+    }
+    let mut s = TcpStream::connect(addr).expect("connect grpc");
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    s.write_all(H2_PREFACE).unwrap();
+    write_frame(&mut s, 0x4, 0x0, 0, &[]); // client SETTINGS
+    let mut hdrs = Vec::new();
+    hpack_lit(&mut hdrs, ":method", "POST");
+    hpack_lit(&mut hdrs, ":scheme", "http");
+    hpack_lit(
+        &mut hdrs,
+        ":path",
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+    );
+    hpack_lit(&mut hdrs, ":authority", "127.0.0.1");
+    hpack_lit(&mut hdrs, "content-type", "application/grpc");
+    hpack_lit(&mut hdrs, "te", "trailers");
+    write_frame(&mut s, 0x1, 0x4, 1, &hdrs); // HEADERS | END_HEADERS
+    let mut grpc_msg = Vec::with_capacity(5 + proto_body.len());
+    grpc_msg.push(0u8);
+    grpc_msg.extend_from_slice(&(proto_body.len() as u32).to_be_bytes());
+    grpc_msg.extend_from_slice(proto_body);
+    write_frame(&mut s, 0x0, 0x1, 1, &grpc_msg); // DATA | END_STREAM
+    s.flush().unwrap();
+    let mut hdr = [0u8; 9];
+    loop {
+        s.read_exact(&mut hdr).expect("read grpc response frame");
+        let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+        let ftype = hdr[3];
+        let flags = hdr[4];
+        let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            s.read_exact(&mut payload).unwrap();
+        }
+        if ftype == 0x4 && (flags & 0x1) == 0 {
+            write_frame(&mut s, 0x4, 0x1, 0, &[]); // SETTINGS ACK
+            s.flush().unwrap();
+        }
+        if sid == 1 && ftype == 0x1 && (flags & 0x1) != 0 {
+            // Trailers received (END_STREAM)
+            break;
+        }
+    }
+}
+
+fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool) {
+    use std::sync::Arc;
+    use trajectdb::engine::{AuthenticatedPrincipal, DbConfig};
+    use trajectdb::server::clickhouse_tcp::{ClickHouseTcpHandler, LocalDbClickHouseHandler};
+    use trajectdb::server::grpc::{spawn_grpc_server, GrpcServerConfig};
+    use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+    use trajectdb::storage::stateless_ingest::StatelessS3Config;
+
+    let mode = format!(
+        "{}_{}",
+        if stateless_s3 { "stateless_s3" } else { "local" },
+        if enable_pii_redaction { "redact" } else { "control" }
+    );
+    let base_dir = std::env::temp_dir().join(format!(
+        "trajectdb_tra59_pii_{mode}_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let data_dir = base_dir.join("data");
+    let bucket_dir = base_dir.join("s3_bucket");
+    let scratch_dir = base_dir.join("s3_scratch");
+    let _ = fs::remove_dir_all(&base_dir);
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.enable_pii_redaction = enable_pii_redaction;
+    if stateless_s3 {
+        fs::create_dir_all(&bucket_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
+        let s3_cfg = StatelessS3Config::new("tra59/pii", &scratch_dir).with_manifest_poll_ttl_ms(0);
+        cfg = cfg.with_stateless_s3(store, s3_cfg);
+    }
+
+    let db = TrajectDb::open(cfg).unwrap();
+    let handle = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let grpc = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
+    let pii = "alice.smith@example.com SSN 123-45-6789";
+
+    // 1. Native JSON: input < 2 KiB + output + status_message + nested attributes + events
+    let r1 = http_post(
+        &handle.addr,
+        "/api/v1/spans",
+        "application/json",
+        format!(
+            r#"{{
+              "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+              "span_id": "00f067aa0ba902b1",
+              "kind": "LLM",
+              "input": "short mail {pii}",
+              "output": "short out {pii}",
+              "status_message": "status err {pii}",
+              "attributes": {{"nested": {{"contact": "attr {pii}"}}, "list": ["arr {pii}"]}},
+              "events": [{{"name": "ev {pii}", "timestamp_ns": 1700000001000000000, "attributes": {{"detail": "ev_attr {pii}"}}}}]
+            }}"#
+        )
+        .as_bytes(),
+    );
+    assert!(r1.contains("201 ") || r1.contains("200 "), "{mode} r1: {r1}");
+
+    // 2. Native JSON: input > 2 KiB + output
+    let long_pad = "x".repeat(2600);
+    let r2 = http_post(
+        &handle.addr,
+        "/api/v1/spans",
+        "application/json",
+        format!(
+            r#"{{
+              "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+              "span_id": "00f067aa0ba902b2",
+              "kind": "LLM",
+              "input": "{long_pad} long mail {pii}",
+              "output": "long out {pii}"
+            }}"#
+        )
+        .as_bytes(),
+    );
+    assert!(r2.contains("201 ") || r2.contains("200 "), "{mode} r2: {r2}");
+
+    // 3. ClickHouse INSERT INTO spans FORMAT JSONEachRow (without _version)
+    let r3 = http_post(
+        &handle.addr,
+        "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+        "application/x-ndjson",
+        format!(
+            r#"{{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b3","kind":"LLM","input":"ch plain {pii}","output":"ch out {pii}","status_message":"ch status {pii}"}}"#
+        )
+        .as_bytes(),
+    );
+    assert!(r3.contains("200 OK"), "{mode} r3: {r3}");
+
+    // 4. ClickHouse INSERT INTO spans FORMAT JSONEachRow WITH _version (non-zero span_id -> LWW path)
+    let r4 = http_post(
+        &handle.addr,
+        "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+        "application/x-ndjson",
+        format!(
+            r#"{{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b4","kind":"LLM","_version":2,"input":"ch lww {pii}","output":"ch lww out {pii}","status_message":"ch lww status {pii}","attributes":{{"custom_lww":"lww attr {pii}"}}}}"#
+        )
+        .as_bytes(),
+    );
+    assert!(r4.contains("200 OK"), "{mode} r4: {r4}");
+
+    // 5. OTLP JSON: input.value, output.value, gen_ai.input.messages, llm.input_messages.0.message.content,
+    //    event attribute, status.message
+    let tid_oj = TraceId::new_random();
+    let sid_oj = SpanId::new_random();
+    let gen_ai_msgs = format!(r#"[{{\"role\":\"user\",\"content\":\"genai {pii}\"}}]"#);
+    let otlp_json = format!(
+        r#"{{
+          "resourceSpans": [{{
+            "scopeSpans": [{{
+              "spans": [{{
+                "traceId": "{}",
+                "spanId": "{}",
+                "name": "otlp_json_pii",
+                "startTimeUnixNano": "1700000005000000000",
+                "endTimeUnixNano": "1700000005100000000",
+                "status": {{"code": 2, "message": "otlp json status {pii}"}},
+                "attributes": [
+                  {{"key":"input.value","value":{{"stringValue":"oj input {pii}"}}}},
+                  {{"key":"output.value","value":{{"stringValue":"oj output {pii}"}}}},
+                  {{"key":"gen_ai.input.messages","value":{{"stringValue":"{gen_ai_msgs}"}}}},
+                  {{"key":"llm.input_messages.0.message.content","value":{{"stringValue":"oj llm msg {pii}"}}}}
+                ],
+                "events": [{{
+                  "timeUnixNano": "1700000005050000000",
+                  "name": "oj event {pii}",
+                  "attributes": [{{"key":"ev.key","value":{{"stringValue":"oj ev attr {pii}"}}}}]
+                }}]
+              }}]
+            }}]
+          }}]
+        }}"#,
+        base64_encode(&tid_oj.0),
+        base64_encode(&sid_oj.0)
+    );
+    let r5 = http_post(&handle.addr, "/v1/traces", "application/json", otlp_json.as_bytes());
+    assert!(r5.contains("200 OK") && r5.contains("\"acceptedSpans\":1"), "{mode} r5: {r5}");
+
+    // 6. OTLP Protobuf over HTTP
+    let tid_op = TraceId::new_random();
+    let sid_op = SpanId::new_random();
+    let mut sp = ProtoWriter::new();
+    sp.write_bytes(1, &tid_op.0);
+    sp.write_bytes(2, &sid_op.0);
+    sp.write_string(5, "otlp_proto_pii");
+    sp.write_fixed64(7, 1_700_000_006_000_000_000);
+    sp.write_fixed64(8, 1_700_000_006_100_000_000);
+    sp.write_message(9, &encode_kv_str("input.value", &format!("op input {pii}")));
+    sp.write_message(9, &encode_kv_str("output.value", &format!("op output {pii}")));
+    sp.write_message(
+        9,
+        &encode_kv_str(
+            "gen_ai.input.messages",
+            &format!(r#"[{{"role":"user","content":"op genai {pii}"}}]"#),
+        ),
+    );
+    sp.write_message(
+        9,
+        &encode_kv_str("llm.input_messages.0.message.content", &format!("op llm msg {pii}")),
+    );
+    let mut ev = ProtoWriter::new();
+    ev.write_fixed64(1, 1_700_000_006_050_000_000);
+    ev.write_string(2, &format!("op event {pii}"));
+    ev.write_message(3, &encode_kv_str("ev.proto", &format!("op ev attr {pii}")));
+    sp.write_message(11, &ev.buf);
+    let mut st = ProtoWriter::new();
+    st.write_string(2, &format!("op status {pii}"));
+    st.write_varint(3, 2);
+    sp.write_message(15, &st.buf);
+
+    let mut ss = ProtoWriter::new();
+    ss.write_message(2, &sp.buf);
+    let mut rs = ProtoWriter::new();
+    rs.write_message(2, &ss.buf);
+    let mut req_proto = ProtoWriter::new();
+    req_proto.write_message(1, &rs.buf);
+    let r6 = http_post(&handle.addr, "/v1/traces", "application/x-protobuf", &req_proto.buf);
+    assert_otlp_protobuf_success(&r6);
+
+    // 7. Native JSON ?dedup_span_id=1 with non-zero span_id
+    let r7 = http_post(
+        &handle.addr,
+        "/api/v1/spans?dedup_span_id=1",
+        "application/json",
+        format!(
+            r#"{{
+              "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+              "span_id": "00f067aa0ba902b7",
+              "kind": "LLM",
+              "input": "dedup in {pii}",
+              "output": "dedup out {pii}",
+              "status_message": "dedup status {pii}",
+              "attributes": {{"dedup_k": "dedup attr {pii}"}},
+              "events": [{{"name": "dedup ev {pii}", "timestamp_ns": 1700000007000000000, "attributes": {{"dk": "dedup ev attr {pii}"}}}}]
+            }}"#
+        )
+        .as_bytes(),
+    );
+    assert!(r7.contains("201 ") || r7.contains("200 "), "{mode} r7: {r7}");
+
+    // 8. OTLP/gRPC TraceService/Export over HTTP/2
+    let tid_grpc = TraceId::new_random();
+    let sid_grpc = SpanId::new_random();
+    let mut gsp = ProtoWriter::new();
+    gsp.write_bytes(1, &tid_grpc.0);
+    gsp.write_bytes(2, &sid_grpc.0);
+    gsp.write_string(5, &format!("grpc span {pii}"));
+    gsp.write_fixed64(7, 1_700_000_008_000_000_000);
+    gsp.write_fixed64(8, 1_700_000_008_100_000_000);
+    gsp.write_message(9, &encode_kv_str("input.value", &format!("grpc in {pii}")));
+    gsp.write_message(9, &encode_kv_str("output.value", &format!("grpc out {pii}")));
+    gsp.write_message(9, &encode_kv_str("session.id", &format!("grpc_sess_{pii}")));
+    let mut gss = ProtoWriter::new();
+    gss.write_message(2, &gsp.buf);
+    let mut grs = ProtoWriter::new();
+    grs.write_message(2, &gss.buf);
+    let mut greq = ProtoWriter::new();
+    greq.write_message(1, &grs.buf);
+    send_otlp_grpc_export(&grpc.addr, &greq.buf);
+
+    // 9. ClickHouse Native TCP streaming INSERT INTO spans handler
+    let ch_handler = LocalDbClickHouseHandler::new(db.clone());
+    let admin_principal = AuthenticatedPrincipal {
+        actor: "admin".into(),
+        resolved_role: None,
+        is_admin: true,
+        is_superuser: true,
+        can_write: true,
+        tenant_scopes: Vec::new(),
+        unscoped_single_tenant: true,
+        auth_method: "test",
+        forwarding_credential: None,
+    };
+    let ch_row = json::parse(&format!(
+        r#"{{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b9","agent_name":"tcp_agent {pii}","name":"tcp_span {pii}","output_text":"tcp out {pii}","status_message":"tcp status {pii}"}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        ch_handler.execute_insert("spans", vec![ch_row], &admin_principal).unwrap(),
+        1
+    );
+
+    // 10. Kafka/NATS stream consumer decode + LWW ingest path
+    let stream_spans = trajectdb::streaming::kafka_nats::decode_stream_payload_to_spans(
+        format!(
+            r#"{{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902ba","kind":"LLM","name":"stream_span {pii}","input":"stream in {pii}","output":"stream out {pii}"}}"#
+        )
+        .as_bytes(),
+        trajectdb::streaming::kafka_nats::PayloadFormat::TrajectJson,
+        "acme",
+        None,
+    )
+    .unwrap();
+    db.ingest_spans_lww(stream_spans).unwrap();
+
+    // 11. `is_deleted` tombstone carrying PII (must NEVER leak into WAL, segments, or S3)
+    let r_tomb = http_post(
+        &handle.addr,
+        "/api/v1/spans?dedup_span_id=1",
+        "application/json",
+        format!(
+            r#"{{
+              "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+              "span_id": "00f067aa0ba902bb",
+              "kind": "LLM",
+              "_version": 9,
+              "is_deleted": true,
+              "input": "tombstone in {pii}",
+              "output": "tombstone out {pii}",
+              "status_message": "tombstone status {pii}",
+              "attributes": {{"tomb_attr": "tomb {pii}"}}
+            }}"#
+        )
+        .as_bytes(),
+    );
+    assert!(r_tomb.contains("201 ") || r_tomb.contains("200 "), "{mode} r_tomb: {r_tomb}");
+
+    // Flush to disk / S3 so `.tseg`, `.tidx`, `.wal`, `.tpak`, and S3 objects are all materialized!
+    db.flush().unwrap();
+
+    let sel = db
+        .query("SELECT input_text, output_text, attributes, events, status_message, session_id, agent_name, name FROM spans")
+        .unwrap();
+    assert_eq!(sel.rows.len(), 10, "{mode}: expected 10 live spans (11th is is_deleted tombstone)");
+    let sel_json = sel.to_json().to_canonical_string();
+
+    let like_preds = [
+        "output_text LIKE '%alice.smith%'",
+        "output_text LIKE '%123-45-6789%'",
+        "input_text LIKE '%alice.smith%'",
+        "input_text LIKE '%123-45-6789%'",
+        "status_message LIKE '%alice.smith%'",
+        "status_message LIKE '%123-45-6789%'",
+        "attributes.input LIKE '%alice.smith%'",
+        "attributes.input LIKE '%123-45-6789%'",
+        "attributes.\"output.value\" LIKE '%alice.smith%'",
+        "attributes.\"input.value\" LIKE '%123-45-6789%'",
+        "attributes.\"gen_ai.input.messages\" LIKE '%alice.smith%'",
+        "attributes.\"llm.input_messages.0.message.content\" LIKE '%alice.smith%'",
+    ];
+
+    if enable_pii_redaction {
+        // Check hydrated message payloads on OTLP JSON, OTLP Protobuf, gRPC, and dedup paths.
+        for tid in [tid_oj, tid_op, tid_grpc] {
+            let trace = get_trace_json(&handle.addr, &tid.to_hex());
+            assert!(
+                !trace.to_canonical_string().contains("alice.smith@example.com"),
+                "{mode}: trace leaked email: {trace}"
+            );
+            assert!(
+                !trace.to_canonical_string().contains("123-45-6789"),
+                "{mode}: trace leaked SSN: {trace}"
+            );
+        }
+        let native = get_trace_json(&handle.addr, "4bf92f3577b34da6a3ce929d0e0e4736");
+        let dedup = native
+            .get("spans")
+            .and_then(JsonValue::as_array)
+            .expect("native spans")
+            .iter()
+            .find(|s| s.get("span_id").and_then(JsonValue::as_str) == Some("00f067aa0ba902b7"))
+            .expect("deduplicated span");
+        let prompt = dedup
+            .get("input_messages")
+            .expect("deduplicated prompt")
+            .to_canonical_string();
+        assert!(prompt.contains("[REDACTED_EMAIL]"));
+        assert!(!prompt.contains("alice.smith@example.com"));
+
+        // (a) SELECT returns NEITHER planted string
+        assert!(!sel_json.contains("alice.smith@example.com"), "{mode}: SELECT leaked email: {sel_json}");
+        assert!(!sel_json.contains("123-45-6789"), "{mode}: SELECT leaked SSN: {sel_json}");
+        assert!(
+            sel_json.contains("[REDACTED_EMAIL]") && sel_json.contains("[REDACTED_SSN]"),
+            "{mode}: expected redacted markers in SELECT output: {sel_json}"
+        );
+
+        // (b) LIKE and fulltext searches return 0 hits
+        for pred in like_preds {
+            let q = db.query(&format!("SELECT count() FROM spans WHERE {pred}")).unwrap();
+            assert_eq!(
+                q.rows,
+                vec![vec![JsonValue::Int(0)]],
+                "{mode}: search '{pred}' must return 0 hits"
+            );
+        }
+        assert!(db.search_fulltext("alice.smith", 50).unwrap().is_empty());
+        assert!(db.search_fulltext("123-45-6789", 50).unwrap().is_empty());
+
+        // (c) Byte grep of local data dir and S3 prefix finds NEITHER planted string
+        if stateless_s3 {
+            assert_dir_has_no_raw_pii(&bucket_dir, &mode, true);
+            assert_dir_has_no_raw_pii(&scratch_dir, &mode, false);
+            assert_dir_has_no_raw_pii(&data_dir, &mode, false);
+        } else {
+            assert_dir_has_no_raw_pii(&data_dir, &mode, true);
+        }
+    } else {
+        // Positive control: with redaction disabled, SELECT, every LIKE predicate,
+        // local fulltext search, and disk/S3 byte grep MUST find the planted markers.
+        assert!(sel_json.contains("alice.smith@example.com"), "{mode}: control SELECT missed email");
+        assert!(sel_json.contains("123-45-6789"), "{mode}: control SELECT missed SSN");
+        for pred in like_preds {
+            let q = db.query(&format!("SELECT count() FROM spans WHERE {pred}")).unwrap();
+            let count = q.rows[0][0].as_i64().unwrap_or(0);
+            assert!(count > 0, "{mode}: control LIKE '{pred}' expected >0 hits, got {count}");
+        }
+        if !stateless_s3 {
+            assert!(
+                !db.search_fulltext("alice.smith", 50).unwrap().is_empty(),
+                "{mode}: control fulltext search must find email"
+            );
+            assert!(
+                !db.search_fulltext("123-45-6789", 50).unwrap().is_empty(),
+                "{mode}: control fulltext search must find SSN"
+            );
+        }
+        let scan_root = if stateless_s3 { &bucket_dir } else { &data_dir };
+        let (n_files, found_email) = dir_contains_subslice(scan_root, b"alice.smith@example.com");
+        let (_, found_ssn) = dir_contains_subslice(scan_root, b"123-45-6789");
+        assert!(n_files > 0 && found_email && found_ssn, "{mode}: control byte grep failed");
+    }
+
+    grpc.stop();
+    handle.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn test_tra59_pii_redaction_local() {
+    run_tra59_pii_redaction_suite(false, true);
+}
+
+#[test]
+fn test_tra59_pii_redaction_stateless_s3() {
+    run_tra59_pii_redaction_suite(true, true);
+}
+
+#[test]
+fn test_tra59_pii_redaction_disabled_positive_control_local() {
+    run_tra59_pii_redaction_suite(false, false);
+}
+
+#[test]
+fn test_tra59_pii_redaction_disabled_positive_control_stateless_s3() {
+    run_tra59_pii_redaction_suite(true, false);
+}
+
+#[test]
+fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use trajectdb::cluster::geo_replication::{GeoResidencyPolicy, RegionId};
+    use trajectdb::cluster::multi_raft::{
+        normalize_spans_for_replication, MultiRaftCmd, ShardRaftConfig, ShardRaftGroup,
+    };
+    use trajectdb::engine::DbConfig;
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "trajectdb_tra59_deep_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&base_dir);
+
+    // 1. All promoted fields + Luhn-valid numeric `_version` preservation + Geo-residency on LWW + SQL audit
+    let db_dir = base_dir.join("main_db");
+    let mut cfg = DbConfig::new(&db_dir).with_region_id("eu-west-1");
+    cfg.enable_pii_redaction = true;
+    let db = TrajectDb::open(cfg).unwrap();
+    db.set_geo_default_deny_unregistered(true).unwrap();
+    // Use an SSN-shaped tenant ID ("123-45-6789") allowed in eu-west-1 so geo-residency
+    // MUST evaluate BEFORE redaction (otherwise it would see "[REDACTED_SSN]" and deny!).
+    db.set_geo_residency_policy(
+        GeoResidencyPolicy::strict_pinned(
+            "123-45-6789",
+            RegionId::new("eu-west-1").unwrap(),
+            vec![RegionId::new("eu-west-1").unwrap()],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    db.set_geo_residency_policy(
+        GeoResidencyPolicy::strict_pinned(
+            "987-65-4321",
+            RegionId::new("us-east-1").unwrap(),
+            vec![RegionId::new("us-east-1").unwrap()],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let server = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let email = "alice.smith@example.com";
+
+    // Disallowed tenant on LWW path must still be rejected
+    let denied = http_post(
+        &server.addr,
+        "/api/v1/spans?dedup_span_id=1",
+        "application/json",
+        r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902c0","attributes":{"tenant_id":"987-65-4321"}}"#.as_bytes(),
+    );
+    assert!(denied.contains("403 "), "disallowed geo tenant must be 403, got: {denied}");
+
+    // Allowed SSN-shaped tenant on LWW path with ALL promoted fields + Luhn-valid string _version
+    // Lower version "1765555200000000001" followed by higher Luhn-valid "1765555200000000002":
+    // if _version were redacted to "[REDACTED_CARD]" (version 0), v2 would lose to v1!
+    let v1 = http_post(
+        &server.addr,
+        "/api/v1/spans?dedup_span_id=1",
+        "application/json",
+        r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902c1","_version":"1765555200000000001","output":"old_v1","attributes":{"tenant_id":"123-45-6789"}}"#.as_bytes(),
+    );
+    assert!(v1.contains("201 ") || v1.contains("200 "), "v1: {v1}");
+
+    let v2 = http_post(
+        &server.addr,
+        "/api/v1/spans?dedup_span_id=1",
+        "application/json",
+        format!(
+            r#"{{
+              "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+              "span_id": "00f067aa0ba902c1",
+              "_version": "1765555200000000002",
+              "session_id": "sess {email}",
+              "conversation_id": "conv {email}",
+              "user_id": "usr {email}",
+              "agent_name": "ag {email}",
+              "agent_version": "ver {email}",
+              "generation_id": "gen {email}",
+              "rollout_group_id": "rg {email}",
+              "embodiment_id": "emb {email}",
+              "name": "nm {email}",
+              "operation_name": "op {email}",
+              "model": "mdl {email}",
+              "provider": "prv {email}",
+              "status_message": "st {email}",
+              "finish_reason": "fin {email}",
+              "tool_name": "tn {email}",
+              "mcp_method": "mm {email}",
+              "mcp_resource_uri": "uri {email}",
+              "output_text": "winner_v2 {email}",
+              "tool_args": "ta {email}",
+              "tool_result": "tr {email}",
+              "experiment_id": "exp {email}",
+              "dataset_item_id": "ds {email}",
+              "tags": ["tag {email}"],
+              "attributes": {{"tenant_id": "123-45-6789"}}
+            }}"#
+        )
+        .as_bytes(),
+    );
+    assert!(v2.contains("201 ") || v2.contains("200 "), "v2: {v2}");
+
+    let winners = db
+        .get_trace_spans_hydrated(&TraceId::parse_flexible("4bf92f3577b34da6a3ce929d0e0e4736").unwrap())
+        .unwrap();
+    assert_eq!(winners.len(), 1);
+    assert!(winners[0].output_text.starts_with("winner_v2 "), "v2 must beat v1: {}", winners[0].output_text);
+    assert_eq!(winners[0].lww_version(), 1_765_555_200_000_000_002);
+    let win_json = winners[0].to_json().to_canonical_string();
+    assert!(!win_json.contains(email), "promoted field leaked email: {win_json}");
+    assert!(!win_json.contains("123-45-6789"), "tenant_id attr leaked SSN: {win_json}");
+
+    // SQL preview PII filtering: run SELECT with email in literal & LIKE wildcard (twice for cache hit)
+    let q_body = format!(r#"{{"sql":"SELECT '{email}' AS echoed FROM spans WHERE output_text LIKE '%{email}%' OR output_text LIKE 'winner_v2%'"}}"#);
+    let qr1 = http_post(&server.addr, "/api/v1/query", "application/json", q_body.as_bytes());
+    let qr2 = http_post(&server.addr, "/api/v1/query", "application/json", q_body.as_bytes());
+    assert!(qr1.contains("200 OK") && qr1.contains(email), "SQL execution must keep original literal: {qr1}");
+    assert!(qr2.contains("200 OK") && qr2.contains(email), "cached SQL execution must keep original literal: {qr2}");
+    // Also trigger a denied/invalid SQL query containing PII
+    let _ = http_post(
+        &server.addr,
+        "/api/v1/query",
+        "application/json",
+        format!(r#"{{"sql":"SELECT * FROM nonexistent_table WHERE note LIKE '%{email}%'"}}"#).as_bytes(),
+    );
+    let audit_entries = db.audit_logger().query_logs(32, Some("sql.query")).unwrap();
+    assert!(!audit_entries.is_empty(), "expected sql.query audit entries");
+    for entry in &audit_entries {
+        assert!(
+            !entry.resource.contains(email),
+            "SIEM audit entry leaked email: {}",
+            entry.resource
+        );
+    }
+    assert!(
+        audit_entries
+            .iter()
+            .any(|e| e.resource.contains("[REDACTED_EMAIL]")),
+        "expected [REDACTED_EMAIL] in SIEM audit entries"
+    );
+    let recent = db.recent_queries(16).unwrap();
+    assert!(!recent.is_empty());
+    for entry in &recent {
+        assert!(!entry.sql.contains(email), "query_log leaked email: {}", entry.sql);
+    }
+    assert!(recent.iter().any(|e| e.sql.contains("[REDACTED_EMAIL]")));
+    db.flush().unwrap();
+    // Entire `db_dir` (including `audit/siem_audit.jsonl`, `wal/`, `segments/`, `chunks/`) must
+    // contain zero raw email; `wal/`, `segments/`, and `chunks/` must also contain zero raw SSN
+    // (`cluster/geo_residency.tgeo` and `audit/siem_audit.jsonl` record the configured admin
+    // geo-residency policy tenant ID `123-45-6789` from `set_geo_residency_policy`).
+    let (all_files, any_email) = dir_contains_subslice(&db_dir, email.as_bytes());
+    assert!(all_files > 0 && !any_email, "main_db_with_audit leaked raw email");
+    for sub in ["wal", "segments", "chunks"] {
+        let p = db_dir.join(sub);
+        if p.exists() {
+            assert_dir_has_no_raw_pii(&p, &format!("main_db/{sub}"), false);
+        }
+    }
+    server.stop();
+    drop(db);
+
+    // 2. Multi-Raft pre-append redaction: raw PII must NEVER enter the Raft log on disk
+    for redact in [true, false] {
+        let rdir = base_dir.join(if redact { "raft_redact" } else { "raft_control" });
+        let mut rcfg = DbConfig::new(rdir.join("db"));
+        rcfg.enable_pii_redaction = redact;
+        let rdb = Arc::new(TrajectDb::open(rcfg).unwrap());
+        let sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: format!("raft_step {email}"),
+            kind: SpanKind::Llm,
+            output_text: format!("raft output {email} 123-45-6789"),
+            ..Span::default()
+        };
+        let cmd = MultiRaftCmd::from_spans(1, &normalize_spans_for_replication(vec![sp]));
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            rdir.clone(),
+            rdb.clone(),
+        ))
+        .unwrap();
+        assert!(group.trigger_election().unwrap().is_none());
+        let (idx, term, count) = group.propose_cmd_local(cmd, None).unwrap().unwrap();
+        group
+            .wait_for_commit(idx, term, count, Duration::from_secs(2))
+            .unwrap();
+        drop(group);
+        let raft_log_dir = rdir.join("multi_raft");
+        let (n_files, has_email) = dir_contains_subslice(&raft_log_dir, email.as_bytes());
+        let (_, has_ssn) = dir_contains_subslice(&raft_log_dir, b"123-45-6789");
+        assert!(n_files > 0, "expected Raft log files in {}", raft_log_dir.display());
+        if redact {
+            assert!(!has_email && !has_ssn, "Multi-Raft log leaked raw PII");
+        } else {
+            assert!(has_email && has_ssn, "Multi-Raft positive control missed raw PII in log");
+        }
+    }
+
+    // 3. Follower WAL apply redaction: unredacted leader -> redacted follower
+    let leader_dir = base_dir.join("wal_leader");
+    let follower_dir = base_dir.join("wal_follower");
+    let leader = TrajectDb::open(DbConfig::new(&leader_dir)).unwrap();
+    let mut fcfg = DbConfig::new(&follower_dir);
+    fcfg.enable_pii_redaction = true;
+    let follower = TrajectDb::open(fcfg).unwrap();
+    let lsp = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "leader_step".into(),
+        kind: SpanKind::Llm,
+        model: "gpt-4o".into(),
+        output_text: format!("replicated {email} 123-45-6789"),
+        ..Span::default()
+    };
+    leader.ingest_span(lsp).unwrap();
+    let entries = leader.wal_entries_since(0, 64).unwrap();
+    assert!(!entries.is_empty());
+    follower.apply_replicated_wal_entries(entries).unwrap();
+    follower.flush().unwrap();
+    let fq = follower.query("SELECT output_text FROM spans").unwrap();
+    let fq_str = fq.to_json().to_canonical_string();
+    assert!(!fq_str.contains(email) && !fq_str.contains("123-45-6789"));
+    assert!(fq_str.contains("[REDACTED_EMAIL]") && fq_str.contains("[REDACTED_SSN]"));
+    assert_dir_has_no_raw_pii(&follower_dir, "wal_follower", true);
+
+    drop(leader);
+    drop(follower);
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+const ORDER_TRACE: &str = "33333333333333333333333333333333";
+const TICKET_TRACE: &str = "aabbccddeeff00112233445566778899";
+const ORDER: &str = r#"[{"role":"user","content":"Where is my order?"}]"#;
+const TICKET: &str = r#"[{"role":"system","content":"You are a precise enterprise support triage agent."},{"role":"user","content":"Why was invoice #4821 charged twice?"}]"#;
+
+fn get_trace_json(addr: &str, tid: &str) -> JsonValue {
+    let mut stream = TcpStream::connect(addr).expect("connect to trace server");
+    write!(stream, "GET /api/v1/traces/{tid} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        .expect("send GET");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("read GET");
+    let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+    assert!(headers.contains("200 OK"), "{response}");
+    json::parse(body).expect("trace JSON")
+}
+
+fn check_prompt(db: &TrajectDb, addr: &str, tid: &str, sid: &str, messages: &str, output: &str) {
+    let trace = get_trace_json(addr, tid);
+    let span = trace.get("spans").and_then(JsonValue::as_array).expect("spans")
+        .iter().find(|s| s.get("span_id").and_then(JsonValue::as_str) == Some(sid))
+        .expect("requested span");
+    assert_eq!(span.get("output_text").and_then(JsonValue::as_str), Some(output));
+    let expected = json::parse(messages).expect("expected prompt");
+    assert_eq!(span.get("input_messages"), Some(&expected));
+    let text = expected.as_array().expect("message array").iter()
+        .filter_map(|m| m.get("content").and_then(JsonValue::as_str))
+        .collect::<Vec<_>>().join("\n");
+    let result = db.query(&format!(
+        "SELECT input_text, output_text FROM spans WHERE trace_id = '{tid}' AND span_id = '{sid}'"
+    )).expect("prompt projection");
+    assert_eq!(result.rows, vec![vec![JsonValue::String(text), JsonValue::String(output.into())]]);
+    let trace_id = TraceId::parse_flexible(tid).expect("trace id");
+    let replay = db.create_replay_plan(&trace_id, 1).expect("replay");
+    assert_eq!(replay.to_json().get("reconstructed_messages"), Some(&expected));
+    let cache = db.analyze_prompt_cache(&trace_id).expect("prefix analysis");
+    assert_eq!(cache.turns_analyzed, 1);
+    assert_eq!(cache.steps[0].total_messages as usize, expected.as_array().expect("messages").len());
+}
+
+fn check_order_and_ticket(db: &TrajectDb, addr: &str) {
+    check_prompt(db, addr, ORDER_TRACE, "3333333333333333", ORDER, "In transit");
+    check_prompt(db, addr, TICKET_TRACE, "1122334455667788", TICKET, "Billing");
+    let rows = db.query("SELECT input_text, attributes FROM spans WHERE input_text LIKE '%invoice #4821%'")
+        .expect("search after segment rewrite").rows;
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0][1].to_canonical_string().contains("invoice #4821"));
+    let trajectory = db.rehydrate_trajectory(
+        TICKET_TRACE,
+        "default",
+        trajectdb::query::compaction::RehydrateMode::ExactLlmView,
+    ).expect("rehydrate both turns");
+    assert_eq!(trajectory.turns.len(), 2);
+    assert_eq!(trajectory.turns[1].content, "Why was invoice #4821 charged twice?");
+}
+
+fn round_trip_prompts(stateless: bool) {
+    use std::sync::Arc;
+    use trajectdb::storage::object_store::InMemoryObjectStore;
+    use trajectdb::storage::stateless_ingest::StatelessS3Config;
+    use trajectdb::DbConfig;
+
+    let dir = std::env::temp_dir().join(format!("prompt_round_trip_{}", SpanId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(dir.join("data"));
+    if stateless {
+        let s3 = StatelessS3Config::new("prompts", dir.join("scratch")).with_manifest_poll_ttl_ms(0);
+        cfg = cfg.with_stateless_s3(Arc::new(InMemoryObjectStore::new()), s3);
+    }
+    let db = TrajectDb::open(cfg.clone()).expect("open");
+    let server = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("server");
+    let addr = &server.addr;
+    let post = |path: &str, body: &str| {
+        let response = http_post(addr, path, "application/json", body.as_bytes());
+        assert!(response.contains("200 OK") || response.contains("201 "), "{response}");
+    };
+    let otlp = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{
+        "traceId":"33333333333333333333333333333333","spanId":"3333333333333333","name":"chat",
+        "startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000",
+        "attributes":[{"key":"llm.input_messages.0.message.role","value":{"stringValue":"user"}},
+        {"key":"llm.input_messages.0.message.content","value":{"stringValue":"Where is my order?"}},
+        {"key":"output.value","value":{"stringValue":"In transit"}}]}]}]}]}"#;
+    post("/v1/traces", otlp);
+    let result = db.query("SELECT input_text, output_text FROM spans").expect("all rows");
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0][1].as_str(), Some("In transit"));
+    assert_eq!(result.rows[0][0].as_str(), Some("Where is my order?"));
+
+    let gen_ai = r#"[{"role":"system","content":"Be brief"},{"role":"user","content":"Where is my order?"}]"#;
+    let gen_body = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{
+        "traceId":"44444444444444444444444444444444","spanId":"4444444444444444","name":"chat",
+        "startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000",
+        "attributes":[{"key":"gen_ai.input.messages","value":{"stringValue":MESSAGES}},
+        {"key":"output.value","value":{"stringValue":"In transit"}}]}]}]}]}"#
+        .replace("MESSAGES", &JsonValue::String(gen_ai.into()).to_canonical_string());
+    post("/v1/traces", &gen_body);
+    check_prompt(&db, addr, "44444444444444444444444444444444", "4444444444444444", gen_ai, "In transit");
+
+    let batch = format!(r#"{{"spans":[
+        {{"trace_id":"{TICKET_TRACE}","span_id":"1122334455667788","name":"classify_ticket",
+          "kind":"LLM","input_messages":{TICKET},"output_text":"Billing"}},
+        {{"trace_id":"{TICKET_TRACE}","span_id":"1122334455667789","parent_span_id":"1122334455667788",
+          "name":"lookup_invoice","kind":"TOOL","tool_name":"lookup","step_index":1}}
+    ]}}"#);
+    post("/api/v1/spans/batch", &batch);
+    let large = format!(r#"[{{"role":"user","content":"{}"}}]"#, "x".repeat(3072));
+    post("/api/v1/spans", &format!(r#"{{"trace_id":"55555555555555555555555555555555",
+        "span_id":"5555555555555555","input":{large},"output_text":"Long"}}"#));
+    check_prompt(&db, addr, "55555555555555555555555555555555", "5555555555555555", &large, "Long");
+    check_order_and_ticket(&db, addr);
+
+    if stateless {
+        // Send the decoded OTLP span and the native batch through the LWW endpoint.
+        let mut order = trajectdb::ingest::otlp::parse_otlp_json(otlp).expect("decode").remove(0);
+        order.attributes.insert("_version".into(), JsonValue::Int(2));
+        let path = "/api/v1/spans?dedup_span_id=1";
+        post(path, &order.to_json().to_canonical_string());
+        post(path, &batch.replace("\"kind\":", "\"_version\":2,\"kind\":"));
+        check_order_and_ticket(&db, addr);
+        for tid in [ORDER_TRACE, TICKET_TRACE] {
+            let winners = db.get_trace_spans_by_str(tid).expect("LWW winners");
+            assert!(winners.iter().all(|sp| sp.lww_version() == 2));
+        }
+    }
+    server.stop();
+    drop(db);
+    if let Some((_, s3)) = &mut cfg.stateless_s3 {
+        s3.local_cache_dir = dir.join("cold-reader");
+        let db = TrajectDb::open(cfg).expect("reopen on the same store");
+        let server = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("restart");
+        check_order_and_ticket(&db, &server.addr);
+        db.stateless_s3().expect("stateless").compact_segments(2)
+            .expect("compaction").expect("merged segments");
+        check_order_and_ticket(&db, &server.addr);
+        let tid = TraceId::parse_flexible(TICKET_TRACE).expect("ticket trace");
+        let dataset = db.promote_traces_to_dataset("support", &[tid], "").expect("promote");
+        let prompt = db.resolve_dataset_item_messages(&dataset.items[0]).expect("dataset prompt");
+        assert_eq!(prompt.len(), 2);
+        assert_eq!(prompt[1].content, "Why was invoice #4821 charged twice?");
+        server.stop();
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn inline_message_row_round_trip_preserves_tool_metadata() {
+    use trajectdb::{ChatMessage, Span, ToolCall};
+
+    let mut span = Span {
+        embedding: Some(vec![1.0, 0.5]),
+        ..Span::default()
+    };
+    let old_row = span.encode_bin();
+    let decoded = Span::decode_bin(&old_row).expect("row without messages");
+    assert_eq!(decoded.embedding, span.embedding);
+    assert!(decoded.input_messages.is_empty());
+    let mut message = ChatMessage::new("tool", "lookup result");
+    message.name = Some(String::new());
+    message.tool_call_id = Some("call-1".into());
+    message.tool_calls.push(ToolCall {
+        id: "call-1".into(),
+        name: "lookup".into(),
+        arguments: r#"{"id":42}"#.into(),
+    });
+    span.input_messages.push(message);
+    let row = span.encode_bin();
+    assert!(row.starts_with(&old_row));
+    let decoded = Span::decode_bin(&row).expect("inline messages");
+    assert_eq!(decoded.input_messages, span.input_messages);
+    assert!(decoded.attributes.is_empty());
+    assert!(Span::decode_bin(&row[..row.len() - 1]).is_err());
+}
+
+#[test]
+fn inline_parts_round_trip_with_a_flat_ancestor() {
+    use trajectdb::{ChatMessage, Span};
+    use trajectdb::codec::json;
+    let source = json::parse(r#"{"role":"user","parts":[{"type":"text","content":"look"},{"type":"uri","uri":"example:a"}]}"#).unwrap();
+    let span = Span {
+        input_messages: vec![ChatMessage::new("system", "hello"), ChatMessage::from_json(&source).unwrap()],
+        ..Span::default()
+    };
+    let row = span.encode_bin();
+    let decoded = Span::decode_bin(&row).unwrap();
+    assert_eq!(span.input_messages, decoded.input_messages);
+    assert_eq!(decoded.input_text(), "hello\nlook");
+    assert!(Span::decode_bin(&row[..row.len()-1]).is_err());
+}
+
+#[test]
+fn stateless_prompt_round_trip() {
+    round_trip_prompts(true);
+}
+
+#[test]
+fn local_prompt_round_trip_control() {
+    round_trip_prompts(false);
+}
+
+fn assert_otlp_protobuf_success(response: &str) {
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.contains("200 OK"), "{response}");
+    assert!(
+        headers.lines().any(|h| h.eq_ignore_ascii_case("Content-Type: application/x-protobuf")),
+        "{response}"
+    );
+    // Full success is an empty ExportTraceServiceResponse, without field 1 (partial_success).
+    assert_eq!(ProtoReader::new(body.as_bytes()).read_tag().unwrap(), None);
+}
+
+fn http_post(addr: &str, path: &str, content_type: &str, body: &[u8]) -> String {
+    let mut s = TcpStream::connect(addr).unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(body).unwrap();
+    s.flush().unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).unwrap();
+    String::from_utf8_lossy(&buf).into_owned()
+}

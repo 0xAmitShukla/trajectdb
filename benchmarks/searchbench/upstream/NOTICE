@@ -1,0 +1,23 @@
+Third-party notice for benchmarks/searchbench/upstream/
+
+All files in this directory except LICENSE and NOTICE are copied from the
+SearchBench benchmark. They are used under the Apache License, Version 2.0.
+A copy of that license is in LICENSE in this directory.
+
+Upstream repositories (both licensed under the Apache License, Version 2.0):
+
+  https://github.com/quickwit-oss/searchbench
+    runs/hippo-20261105/run.json links to PUBLIC_BENCH.md and
+    duckdb-parquet/TUNING.md in this repository.
+
+  https://github.com/serenedb/searchbench
+    runs/hippo-20261105/README.md and runs/hippo-20261105/details.json name
+    pull request #17 of this repository as the source of the queries used
+    for runs/hippo-20261105/clickhouse-pr17/.
+
+This is a partial copy. Some files and directories that the copied README
+files link to, for example runs/hippo-20261105/extra/, are not included.
+
+The upstream commit these files were taken from is not recorded here.
+
+Local modifications, if any, are marked in the file that was changed.

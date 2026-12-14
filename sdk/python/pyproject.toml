@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=70.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trajectdb"
+version = "1.12.0"
+description = "Zero-dependency Python SDK for TrajectDB — the AI Agent Telemetry, Voice/Robotics Multimodal, Cognitive Memory & RLVR Database by Future AGI"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+dependencies = []
+keywords = ["ai", "agents", "telemetry", "observability", "rlvr", "grpo", "dpo", "otlp", "mcp", "robotics", "voice", "future-agi"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+arrow = ["pyarrow>=15.0"]
+torch = ["torch>=2.1"]
+
+[tool.setuptools]
+py-modules = ["trajectdb", "trajectdb_dlpack"]
+
+[project.urls]
+Homepage = "https://github.com/future-agi/trajectdb"
+Repository = "https://github.com/future-agi/trajectdb"
+Documentation = "https://future-agi.github.io/trajectdb/"

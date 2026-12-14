@@ -1,0 +1,128 @@
+# Publishing to private registries
+
+This page is for maintainers who publish TrajectDB builds to registries they control, for example from a fork or an organization mirror. Three workflows are involved:
+
+- [`.github/workflows/release.yml`](https://github.com/future-agi/trajectdb/blob/main/.github/workflows/release.yml) builds and pushes multi-arch container images to GitHub Container Registry on version tags.
+- [`.github/workflows/publish-private.yml`](https://github.com/future-agi/trajectdb/blob/main/.github/workflows/publish-private.yml) builds the Python wheel and sdist and the TypeScript package, and publishes them only to private registries.
+- [`.github/workflows/metrics-badges.yml`](https://github.com/future-agi/trajectdb/blob/main/.github/workflows/metrics-badges.yml) refreshes the SVG badges in `docs/assets/metrics/`.
+
+> **Registry guards:**
+> - **Containers:** `release.yml` pushes to GitHub Container Registry (`ghcr.io/<org>/trajectdb`) using `GITHUB_TOKEN`.
+> - **Python SDK:** Before uploading, `publish-private.yml` requires an `https://` index URL and fails closed (`exit 1`) on `pypi.org`, `upload.pypi.org`, `test.pypi.org`, `files.pythonhosted.org` and `pypi.python.org`, so this workflow never uploads to public PyPI.
+> - **TypeScript SDK:** A fail-closed manifest guard requires the package name `@future-agi/trajectdb`, `"registry": "https://npm.pkg.github.com"` and `"access": "restricted"`. A fork that publishes under its own scope must change `sdk/typescript/package.json` and this guard together.
+
+---
+
+## 1. Required GitHub secrets and repository variables
+
+Configure these in **GitHub Repository → Settings → Secrets and variables → Actions**:
+
+| Name | Type | Used by | Required? | Purpose / Example |
+| :--- | :---: | :--- | :---: | :--- |
+| `GITHUB_TOKEN` | Built-in | All three workflows | Automatic | `ghcr.io` push, GitHub Packages npm publish, release uploads and metrics API queries |
+| `PRIVATE_PYPI_URL` | Secret | `publish-private.yml` | Optional | Private HTTPS upload endpoint (GCP Artifact Registry, devpi, Cloudsmith, GitLab and similar), e.g. `https://<region>-python.pkg.dev/<project>/<repo>/` |
+| `PRIVATE_PYPI_TOKEN` | Secret | `publish-private.yml` | Optional | Registry upload token (or base64 JSON key for GCP Artifact Registry) |
+| `PRIVATE_PYPI_USERNAME` | Variable | `publish-private.yml` | Optional | Twine username (defaults to `__token__`; set to `_json_key_base64` for GCP service-account keys) |
+| `DOCKERHUB_REPO` | Variable | `metrics-badges.yml` | Optional | Docker Hub repository slug (`<namespace>/trajectdb`) for the pull-count badge; defaults to `<DOCKERHUB_USERNAME>/<repository name>` |
+| `DOCKERHUB_USERNAME` | Secret | `metrics-badges.yml` | Optional | Docker Hub login used to read the pull count |
+| `DOCKERHUB_TOKEN` | Secret | `metrics-badges.yml` | Optional | Docker Hub token used with `DOCKERHUB_USERNAME`, which lets the badge read a private repository's pull count |
+
+If `PRIVATE_PYPI_URL` or `PRIVATE_PYPI_TOKEN` is unset, `publish-private.yml` skips the upload. The wheel and sdist remain available as workflow artifacts and, for tag pushes, as GitHub Release assets.
+
+---
+
+## 2. Dry runs and tagged releases
+
+### Validate without pushing (`dry_run: true`)
+
+Go to **Actions → Publish Private Packages → Run workflow** with `dry_run = true` (the default). The workflow runs Clippy and the full test suite, builds the Python wheel and sdist with `python3 -m build` and `twine check`, checks the npm manifest guard, compiles the TypeScript `.d.ts`/`.js` output and runs `npm pack --dry-run`. It pushes nothing. The Python index guard runs only in the upload step, so a dry run does not check `PRIVATE_PYPI_URL`.
+
+### Publish on a version tag (`v*.*.*`)
+
+<!-- illustrative -->
+```bash
+git tag -a vX.Y.Z -m "Release vX.Y.Z"
+git push origin vX.Y.Z
+```
+
+A tag push:
+
+1. `release.yml` builds and pushes multi-arch `linux/amd64,linux/arm64` OCI images with an SBOM and SLSA provenance to `ghcr.io/<org>/trajectdb:<tag>` and `:latest`.
+2. `publish-private.yml` builds the wheel and sdist, keeps them as workflow artifacts, attaches them to the GitHub Release for the tag and uploads them to `PRIVATE_PYPI_URL` when it and `PRIVATE_PYPI_TOKEN` are set.
+3. `publish-private.yml` compiles `sdk/typescript/dist/` and publishes `@future-agi/trajectdb` to `https://npm.pkg.github.com` with `access: restricted`.
+
+---
+
+## 3. Installing from private registries
+
+### Container image
+
+For a private GHCR package, set `GITHUB_USERNAME` to your GitHub login and supply `GH_PAT` (`read:packages`) through your environment:
+
+<!-- illustrative -->
+```bash
+printf '%s\n' "${GH_PAT:?set a token with read:packages}" |
+  docker login ghcr.io --username "${GITHUB_USERNAME:?set GitHub login}" --password-stdin
+docker pull "ghcr.io/${IMAGE_OWNER:?set the image owner}/trajectdb:${TRAJECTDB_TAG:?set a release tag}"
+```
+
+### Python SDK
+
+Use a virtual environment and set `PRIVATE_PYPI_URL` to your authenticated simple index:
+
+<!-- illustrative -->
+```bash
+python3 -m pip install --index-url "${PRIVATE_PYPI_URL:?set the simple index}" trajectdb
+```
+
+Or download a wheel from a release:
+
+<!-- illustrative -->
+```bash
+gh release download "${TRAJECTDB_TAG:?set a release tag}" -p "trajectdb-*.whl" \
+  --repo "${TRAJECTDB_REPO:?set owner/repository}"
+python3 -m pip install ./trajectdb-*.whl
+```
+
+### TypeScript / Node.js SDK
+
+Add the following to your project `.npmrc` (never commit raw tokens):
+
+<!-- illustrative -->
+```ini
+@future-agi:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
+```
+
+Then install:
+
+<!-- illustrative -->
+```bash
+export NODE_AUTH_TOKEN="<github-pat-with-read-packages>"
+npm install @future-agi/trajectdb
+```
+
+---
+
+## 4. Metrics badges
+
+[`.github/workflows/metrics-badges.yml`](https://github.com/future-agi/trajectdb/blob/main/.github/workflows/metrics-badges.yml) runs daily (`03:17 UTC`), on every published GitHub Release, and via manual `workflow_dispatch`:
+
+- Queries GitHub Releases (`/repos/<owner>/<repo>/releases`) for cumulative release asset download counts.
+- Queries the GitHub Packages API for the number of published container (`ghcr.io`) and npm package versions.
+- Queries the Docker Hub pull count when `DOCKERHUB_REPO` or `DOCKERHUB_USERNAME` is configured.
+- Counts active Rust test functions across `src/` and `tests/`.
+- Renders SVG badges into `docs/assets/metrics/` (`downloads.svg`, `docker-pulls.svg`, `packages.svg`, `tests.svg`). When a value changes, it commits the badges with `[skip ci]` to the `chore/refresh-metrics-badges` branch and opens or updates a pull request against `main`. The workflow renders the badges itself, so they do not depend on a third-party badge service being able to read the repository.
+
+### Refreshing brand and benchmark visual assets
+
+All marketing visuals in `docs/assets/` are generated deterministically by [`scripts/generate_brand_assets.py`](https://github.com/future-agi/trajectdb/blob/main/scripts/generate_brand_assets.py):
+
+<!-- illustrative -->
+```bash
+# Regenerate default brand visuals & badges
+uv run scripts/generate_brand_assets.py
+
+# Refresh benchmark charts automatically from a 200x (10.34M-span) benchmark report JSON
+uv run scripts/generate_brand_assets.py --bench-json path/to/report_200x.json --skip-gif
+```

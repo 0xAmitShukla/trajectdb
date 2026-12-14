@@ -1,0 +1,122 @@
+# Cutover and rollback
+
+Use this runbook after [mapping your source](clickhouse-source-schema.md). Agree on acceptable delay, query latency and error rates, a rollback owner and a period for keeping ClickHouse current. Preserve a source snapshot, a tested destination backup and a durable record of writes that need retry.
+
+## Rehearse on a replica
+
+Use a read-only replica or snapshot. Check the largest partition, plus any full-table verification scans. Size `--max-bytes-per-query` above the largest expected read within the replica's budget. If the source cannot accommodate this, split staging tables or reduce scope. The [migrator defaults](https://github.com/future-agi/trajectdb/blob/main/deploy/migration/clickhouse_to_trajectdb.py) are 500,000,000 bytes per query, 60 seconds for `--max-execution-time` and 4 workers. These are per-query limits. Concurrent scans, `FINAL` and retries still consume CPU, I/O and memory. Monitor replication lag and stop if it rises.
+
+> **Known compatibility issue.** With a username and password, the source client sends both `X-ClickHouse-User` and `X-ClickHouse-Key` alongside HTTP Basic authentication. Some ClickHouse configurations may reject this combination. Validate the exact password-protected source in staging before scheduling a migration. Stop on an authentication failure and resolve client compatibility before continuing.
+
+Use an isolated ClickHouse database with the mapped `spans` and `scores` tables and an empty, authenticated TrajectDB target. The example uses local HTTP endpoints. Use HTTPS for remote services. In Bash, run from the repository root and keep the same session throughout. Set the source username and provide the secrets through your environment or secret manager. The client also accepts `--ch-password-file` and `--tdb-api-key-file` pointing to separate owner-readable files with raw values.
+
+<!-- illustrative -->
+```bash
+umask 077
+export CLICKHOUSE_USER="${CLICKHOUSE_USER:?set the read-only source user}"
+export CLICKHOUSE_PASSWORD="${CLICKHOUSE_PASSWORD:?set the source password}"
+export TRAJECTDB_API_KEY="${TRAJECTDB_API_KEY:?set a migration key}"
+export CUTOFF_TS=2026-01-02T00:00:00Z
+export OVERLAP_SECS=60
+export MIGRATION_DIR="$(mktemp -d)"
+```
+
+## Cutoff backfill
+
+The [cutoff calculation](https://github.com/future-agi/trajectdb/blob/main/deploy/migration/clickhouse_to_trajectdb.py) adds `--overlap-secs` to `--cutoff-ts`. The upper bound is inclusive, in UTC at microsecond precision. In this example, the effective cutoff is `2026-01-02 00:01:00 UTC`. Change both inputs to match your test window before the first run.
+
+<!-- illustrative -->
+```bash
+python3 deploy/migration/clickhouse_to_trajectdb.py \
+  --ch-url http://127.0.0.1:8123 --ch-database default --ch-user "$CLICKHOUSE_USER" \
+  --tdb-url http://127.0.0.1:4318 --tables spans,scores \
+  --cutoff-ts "$CUTOFF_TS" --overlap-secs "$OVERLAP_SECS" \
+  --checkpoint-db "$MIGRATION_DIR/backfill.sqlite"
+```
+
+After an interruption, keep the same source snapshot, target, tables, batch size, timestamp columns and effective cutoff. The SQLite journal tracks completed partitions and batches. `--resume` rejects a changed source database or effective cutoff. It cannot prove that the target is unchanged. Investigate a lost acknowledgement before retrying because the destination's idempotency receipts can expire or disappear on restart.
+
+<!-- illustrative -->
+```bash
+python3 deploy/migration/clickhouse_to_trajectdb.py \
+  --ch-url http://127.0.0.1:8123 --ch-database default --ch-user "$CLICKHOUSE_USER" \
+  --tdb-url http://127.0.0.1:4318 --tables spans,scores \
+  --cutoff-ts "$CUTOFF_TS" --overlap-secs "$OVERLAP_SECS" \
+  --checkpoint-db "$MIGRATION_DIR/backfill.sqlite" --resume
+```
+
+## Aggregate parity spot-check
+
+On the rehearsal copy, run this **before dual-write** and follow [verification beyond counts](clickhouse-verification.md). A passing spot-check is insufficient to authorize the switch.
+
+<!-- illustrative -->
+```bash
+python3 deploy/migration/clickhouse_to_trajectdb.py \
+  --ch-url http://127.0.0.1:8123 --ch-database default --ch-user "$CLICKHOUSE_USER" \
+  --tdb-url http://127.0.0.1:4318 --tables spans,scores \
+  --cutoff-ts "$CUTOFF_TS" --overlap-secs "$OVERLAP_SECS" \
+  --checkpoint-db "$MIGRATION_DIR/backfill.sqlite" \
+  --shadow-diff --output-json "$MIGRATION_DIR/spot-check.json"
+```
+
+## Dual-write and live backfill
+
+1. Keep ClickHouse authoritative. Start sending the same writes, updates and deletes to both stores **before** the live cutoff. Record failures on either side for replay. Confirm stable event IDs, tenant scope and a deterministic version order on both paths.
+2. Choose a new UTC cutoff after the dual writer is healthy. Pick an overlap covering measured delay. Wait for the replica to catch up through the end of that window. Use a fresh checkpoint and a dedicated live destination, then repeat the cutoff backfill with the live connection settings.
+3. Reconcile overlapping rows by key and version. Replay or reconcile late arrivals separately, including old event times written after the snapshot. A plain `MergeTree` can retain duplicates from overlap. Do not resume a completed partition to catch late writes.
+
+## Validate storage and endpoints before boot
+
+- [Bulk conversion](https://github.com/future-agi/trajectdb/blob/main/src/storage/bulk_convert.rs) produces `<base>/shard_<i>` and a cutoff manifest. [Helm](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/_helpers.tpl) uses `<objectStore.prefixRoot>/<release>-shard-<ordinal>`. Setting a bucket or changing only the prefix root does not align these layouts.
+- Record a mapping from logical source shard to destination data, including every manifest and referenced object. The chart's `shards.replicas` counts pods, which can exceed the number of logical shards. An offline export is not a Multi-Raft group snapshot. Do not rename object trees or clone one member's consensus metadata to seed peers.
+- Prefer replay through a new coordinator with a matching schema. If using converted data directly, provide a validated import or layout adapter and demonstrate correct reads after restart on an isolated copy. Stop cutover if there is no verified path for a data family.
+- For release and namespace `trajectdb`, the HTTPS address is `https://trajectdb.trajectdb.svc.cluster.local:4318`. Use the public CA and a dedicated API key. Native TCP needs `clickhouseTcp.enabled=true` and a TLS-capable client. The plaintext health port is port `8081` (`health`) on the `trajectdb` Service. Its readiness does not establish data parity.
+
+## Shadow reads and read switch
+
+Serve users from ClickHouse while replaying selected read requests against TrajectDB. Compare normalized results over matching visibility windows. Track mismatches, missing events, dual-write failures, queue age, errors and latency per tenant. Investigate every unexplained difference, including any that disappear after retries.
+
+When the [daily checks](clickhouse-verification.md) and service objectives pass, switch a small read cohort first. Expand only after checking each cohort. Keep writing to both stores during the rollback window. Halt expansion on a mismatch or unexpected error or latency increase.
+
+## Phase 3 shadow metrics
+
+The application must export the comparison counters at the configured metrics endpoint. The TrajectDB coordinator and shards do not publish them. The application must publish `shadow_diff_count`, including a zero series when comparisons agree, and `shadow_queries_executed_total` for completed comparisons. Keep the same reporting replicas throughout the soak. The monitor sums labeled series by exact metric name.
+
+<!-- illustrative -->
+```bash
+python3 benchmarks/prod_10k_suite/cutover_pipeline.py phase3-shadow \
+  --monitor-metrics-url "${SHADOW_METRICS_URL:?set a trusted metrics endpoint}" \
+  --soak-hours 24 \
+  --poll-interval-secs 60 \
+  --max-allowed-diffs 0 \
+  --max-allowed-errors 0 \
+  --out-dir ./cutover_artifacts
+```
+
+Inspect `phase3_shadow_gate_report.json` for the highest execution count seen (`shadow_queries_executed_total`), the series matched on the final poll (`matched_diff_series`, `matched_exec_series`) and per-poll totals for the last 100 polls (`samples`). The monitor exits `0` when the required counters pass, `2` for an observed threshold violation, or `3` when any poll has no `shadow_diff_count` or `shadow_queries_executed_total` series, the execution count stays zero, or it does not grow over the soak. A failed scrape (non-200 response or connection error) stops the monitor with exit `1` before it writes the report. Any non-zero exit blocks promotion. A single `--check-once` scrape requires a positive execution count but cannot establish growth. Omitting `--monitor-metrics-url` only generates configuration.
+
+Check shadow error rate, dual-write lag and read latency separately. The monitor checks errors only when the application exports an error counter such as `shadow_error_count`.
+
+## Phase 4 rollback history
+
+Keep a persistent `--out-dir` for this deployment across all stages. The CLI cannot observe out-of-band changes.
+
+Once dual-write stops, ClickHouse misses new writes. Switching reads back would hide those records. Freeze or capture new writes, restore ClickHouse write access, backfill the gap and verify parity up to a common cutoff before changing routing. Restarting dual-write alone does not repair the gap.
+
+The CLI checks `phase4_cutover_trajectdb-only.json` before planning or executing rollback. An `EXECUTE` record blocks both by default, including an interrupted attempt, because the plan precedes the Kubernetes update. A preview writes a separate `.dry-run.json` file. Legacy `DRY_RUN` records do not block rollback.
+
+## Rollback
+
+Stop expanding read traffic. Verify that ClickHouse has all acknowledged writes through the intended rollback point. If it has gaps, pause affected writes or buffer them, replay missing records from the durable log and recheck the affected keys before restoring reads. Route reads back to ClickHouse and verify the change using application metrics and representative queries. Preserve the target, checkpoints and reports for investigation. Keep dual-write only if it remains safe.
+
+## Decommission
+
+After the rollback window, confirm that restored backups are queryable and that all retry queues are empty. Agree on a final write position, compare through that position and archive the source and reports under the applicable retention policy. Disable ClickHouse writes only after approval. From then on, returning to ClickHouse requires replaying newer writes.
+
+## Limits
+
+A cutoff is an event-time filter, not a cross-database snapshot. The [benchmark cutover helper](https://github.com/future-agi/trajectdb/blob/main/benchmarks/prod_10k_suite/cutover_pipeline.py) patches the application Deployment named by `--k8s-deployment`; its default is a placeholder. Its routing and environment settings are application-specific. Preserve the original persistent `--out-dir`. After Phase 4 reaches `trajectdb-only`, ClickHouse misses new writes. Backfill and verify that interval before routing reads back. Rollback requires `--allow-stale-clickhouse` after that stage. The flag records acknowledgement of the risk and does not repair missing data.
+
+## Not supported
+
+The migrator does not implement dual-write, traffic routing, automatic rollback or decommissioning. Arrange those controls in your application before starting.

@@ -1,0 +1,1582 @@
+//! Segmented, CRC32C-verified Write-Ahead Log (WAL) with crash recovery and torn-tail repair.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use crate::crypto::aead::KeyRing;
+use crate::crypto::crc32c::{crc32c, crc32c_append};
+use crate::error::{DbError, Result};
+
+const WAL_MAGIC: &[u8; 4] = b"TWAL";
+const WAL_VERSION: u32 = 1;
+const FILE_HEADER_LEN: usize = 8;
+const FRAME_OVERHEAD: usize = 4 + 4; // payload_len(u32) + crc32c(u32)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    /// `sync_data()` on every write (strictest ACID durability).
+    Always,
+    /// `sync_data()` every N appends or on explicit flush.
+    EveryN(u64),
+    /// Rely on OS page cache; explicit flush syncs.
+    Buffered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WalRecordType {
+    Span = 1,
+    EvalPut = 2,
+    EvalDelete = 3,
+    DatasetSnapshot = 4,
+    Experiment = 5,
+    Checkpoint = 6,
+    FlushMarker = 7,
+    RlGeneration = 8,
+    RlSignal = 9,
+    Memory = 10,
+    SensorFrame = 11,
+    PlanGraph = 12,
+    MediaAsset = 13,
+    ComputerAction = 14,
+    MaterializedView = 15,
+    MaterializedViewDrop = 16,
+    GdprPurgeUser = 17,
+    GdprPurgeTrace = 18,
+    UserTablePut = 19,
+    UserTableDrop = 20,
+    SecondaryIndex = 21,
+    RolePut = 22,
+    PolicyPut = 23,
+    TriggerPut = 24,
+    VoiceSession = 25,
+    VoiceTurn = 26,
+    MediaTrack = 27,
+    MediaChunk = 28,
+    RoleDrop = 29,
+    PolicyDrop = 30,
+    TriggerDrop = 31,
+    SecondaryIndexDrop = 32,
+    RebalancePruneSpans = 33,
+    SpanDelete = 34,
+    CliRoleBatch = 35,
+    RebalancePruneAux = 36,
+}
+
+impl WalRecordType {
+    pub fn from_u8(v: u8) -> Result<Self> {
+        match v {
+            1 => Ok(WalRecordType::Span),
+            2 => Ok(WalRecordType::EvalPut),
+            3 => Ok(WalRecordType::EvalDelete),
+            4 => Ok(WalRecordType::DatasetSnapshot),
+            5 => Ok(WalRecordType::Experiment),
+            6 => Ok(WalRecordType::Checkpoint),
+            7 => Ok(WalRecordType::FlushMarker),
+            8 => Ok(WalRecordType::RlGeneration),
+            9 => Ok(WalRecordType::RlSignal),
+            10 => Ok(WalRecordType::Memory),
+            11 => Ok(WalRecordType::SensorFrame),
+            12 => Ok(WalRecordType::PlanGraph),
+            13 => Ok(WalRecordType::MediaAsset),
+            14 => Ok(WalRecordType::ComputerAction),
+            15 => Ok(WalRecordType::MaterializedView),
+            16 => Ok(WalRecordType::MaterializedViewDrop),
+            17 => Ok(WalRecordType::GdprPurgeUser),
+            18 => Ok(WalRecordType::GdprPurgeTrace),
+            19 => Ok(WalRecordType::UserTablePut),
+            20 => Ok(WalRecordType::UserTableDrop),
+            21 => Ok(WalRecordType::SecondaryIndex),
+            22 => Ok(WalRecordType::RolePut),
+            23 => Ok(WalRecordType::PolicyPut),
+            24 => Ok(WalRecordType::TriggerPut),
+            25 => Ok(WalRecordType::VoiceSession),
+            26 => Ok(WalRecordType::VoiceTurn),
+            27 => Ok(WalRecordType::MediaTrack),
+            28 => Ok(WalRecordType::MediaChunk),
+            29 => Ok(WalRecordType::RoleDrop),
+            30 => Ok(WalRecordType::PolicyDrop),
+            31 => Ok(WalRecordType::TriggerDrop),
+            32 => Ok(WalRecordType::SecondaryIndexDrop),
+            33 => Ok(WalRecordType::RebalancePruneSpans),
+            34 => Ok(WalRecordType::SpanDelete),
+            35 => Ok(WalRecordType::CliRoleBatch),
+            36 => Ok(WalRecordType::RebalancePruneAux),
+            other => Err(DbError::Corruption(format!("unknown WAL record type {other}"))),
+        }
+    }
+}
+
+/// Canonical 9-byte AEAD Associated Data binding every WAL frame to its exact `(lsn, record_type)`.
+#[inline]
+pub fn wal_frame_aad(lsn: u64, record_type: WalRecordType) -> [u8; 9] {
+    let mut aad = [0u8; 9];
+    aad[0..8].copy_from_slice(&lsn.to_le_bytes());
+    aad[8] = record_type as u8;
+    aad
+}
+
+#[derive(Debug, Clone)]
+pub struct WalEntry {
+    pub lsn: u64,
+    pub record_type: WalRecordType,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct WalRecoveryReport {
+    pub segments_scanned: usize,
+    pub entries_recovered: usize,
+    pub last_lsn: u64,
+    pub truncated_corrupt_tail_bytes: u64,
+}
+
+/// Prepared under the exclusive engine lock while the old writer is still
+/// usable. No retired segment is removed until the encrypted marker is durable.
+pub(crate) struct EncryptionCheckpoint {
+    retired: Vec<PathBuf>,
+    watermark: Option<StagedPruningWatermark>,
+}
+
+pub struct WriteAheadLog {
+    dir: PathBuf,
+    segment_id: u64,
+    file: File,
+    file_size: u64,
+    max_segment_bytes: u64,
+    next_lsn: u64,
+    sync_mode: SyncMode,
+    writes_since_sync: u64,
+    // A successful checkpoint left just its own marker in the active WAL.
+    clean_checkpoint: Option<u64>,
+    key_ring: Option<KeyRing>,
+}
+
+impl WriteAheadLog {
+    /// Open WAL directory, replay all valid frames, truncate any torn tail, and position for append.
+    pub fn open(
+        dir: impl AsRef<Path>,
+        max_segment_bytes: u64,
+        sync_mode: SyncMode,
+    ) -> Result<(Self, Vec<WalEntry>, WalRecoveryReport)> {
+        Self::open_with_keyring(dir, max_segment_bytes, sync_mode, None)
+    }
+
+    /// Open WAL with optional static 256-bit key (auto-wrapped into a KMS `KeyRing` with `kid = 1`).
+    pub fn open_with_encryption(
+        dir: impl AsRef<Path>,
+        max_segment_bytes: u64,
+        sync_mode: SyncMode,
+        encryption_key: Option<[u8; 32]>,
+    ) -> Result<(Self, Vec<WalEntry>, WalRecoveryReport)> {
+        Self::open_with_keyring(
+            dir,
+            max_segment_bytes,
+            sync_mode,
+            KeyRing::from_optional_key(encryption_key),
+        )
+    }
+
+    /// Open WAL with a live rotatable KMS `KeyRing` (`TAE2` AES-256-GCM + HKDF-SHA256 envelopes).
+    pub fn open_with_keyring(
+        dir: impl AsRef<Path>,
+        max_segment_bytes: u64,
+        sync_mode: SyncMode,
+        key_ring: Option<KeyRing>,
+    ) -> Result<(Self, Vec<WalEntry>, WalRecoveryReport)> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+
+        let mut seg_files = list_wal_segments(&dir)?;
+        seg_files.sort_by_key(|(id, _)| *id);
+
+        let mut entries = Vec::new();
+        let mut report = WalRecoveryReport::default();
+        let mut max_lsn = 0u64;
+
+        for (idx, (_seg_id, path)) in seg_files.iter().enumerate() {
+            report.segments_scanned += 1;
+            let is_last = idx + 1 == seg_files.len();
+            let (seg_entries, truncated) =
+                read_and_repair_segment_with_keyring(path, is_last, key_ring.as_ref())?;
+            report.truncated_corrupt_tail_bytes += truncated;
+            for e in seg_entries {
+                if e.lsn > max_lsn {
+                    max_lsn = e.lsn;
+                }
+                entries.push(e);
+            }
+        }
+        report.entries_recovered = entries.len();
+        report.last_lsn = max_lsn;
+
+        let (segment_id, file, file_size) = if let Some((last_id, last_path)) = seg_files.last() {
+            let f = OpenOptions::new().read(true).write(true).open(last_path)?;
+            let sz = f.metadata()?.len();
+            let mut f = f;
+            f.seek(SeekFrom::End(0))?;
+            (*last_id, f, sz)
+        } else {
+            let (f, sz) = create_wal_segment(&dir, 1)?;
+            (1, f, sz)
+        };
+
+        Ok((
+            Self {
+                dir,
+                segment_id,
+                file,
+                file_size,
+                max_segment_bytes: max_segment_bytes.max(64 * 1024),
+                next_lsn: max_lsn + 1,
+                sync_mode,
+                writes_since_sync: 0,
+                clean_checkpoint: (seg_files.len() == 1 && entries.len() == 1
+                    && entries[0].record_type == WalRecordType::FlushMarker).then_some(max_lsn),
+                key_ring,
+            },
+            entries,
+            report,
+        ))
+    }
+
+    pub fn last_lsn(&self) -> u64 {
+        self.next_lsn.saturating_sub(1)
+    }
+
+    /// Advance `next_lsn` so future WAL appends always receive an LSN strictly greater than
+    /// `floor_lsn` (and strictly greater than any already-recovered local WAL LSN).
+    /// Prevents post-data-dir-loss restarts from reusing LSNs below an existing remote/local
+    /// `flushed_lsn` watermark (`TRA-17`).
+    pub fn fast_forward_lsn(&mut self, floor_lsn: u64) {
+        let min_next = floor_lsn.saturating_add(1);
+        if self.next_lsn < min_next {
+            self.next_lsn = min_next;
+        }
+    }
+
+    pub(crate) fn writer_key_ring(&self) -> Option<&KeyRing> {
+        self.key_ring.as_ref()
+    }
+
+    pub fn set_key_ring(&mut self, key_ring: Option<KeyRing>) {
+        self.key_ring = key_ring;
+    }
+
+    /// Append a record to the WAL and return its assigned monotonic LSN.
+    /// On ANY write or fsync failure, truncates back to the exact pre-append offset and rolls back
+    /// LSN so a partial frame can NEVER poison subsequent acknowledged writes!
+    pub fn append(&mut self, record_type: WalRecordType, payload: &[u8]) -> Result<u64> {
+        let lsn = self.next_lsn;
+
+        let sealed_buf: Vec<u8>;
+        let stored_payload: &[u8] = if let Some(ref kr) = self.key_ring {
+            let aad = wal_frame_aad(lsn, record_type);
+            sealed_buf = kr.encrypt(&aad, payload)?;
+            &sealed_buf
+        } else {
+            payload
+        };
+
+        let body_len = 8 + 1 + stored_payload.len();
+        let body_len_u32 = u32::try_from(body_len)
+            .map_err(|_| DbError::Storage("WAL record exceeds u32::MAX".into()))?;
+        let mut frame = Vec::with_capacity(FRAME_OVERHEAD + body_len);
+        frame.extend_from_slice(&body_len_u32.to_le_bytes());
+
+        let mut body = Vec::with_capacity(body_len);
+        body.extend_from_slice(&lsn.to_le_bytes());
+        body.push(record_type as u8);
+        body.extend_from_slice(stored_payload);
+
+        let checksum = crc32c(&body);
+        frame.extend_from_slice(&checksum.to_le_bytes());
+        frame.extend_from_slice(&body);
+
+        if self.file_size + (frame.len() as u64) > self.max_segment_bytes
+            && self.file_size > FILE_HEADER_LEN as u64
+        {
+            self.rotate()?;
+        }
+
+        let prev_size = self.file_size;
+        if let Err(e) = self.file.write_all(&frame) {
+            let _ = self.file.set_len(prev_size);
+            let _ = self.file.seek(SeekFrom::Start(prev_size));
+            return Err(e.into());
+        }
+
+        let needs_sync = match self.sync_mode {
+            SyncMode::Always => true,
+            SyncMode::EveryN(n) if n > 0 && self.writes_since_sync + 1 >= n => true,
+            _ => false,
+        };
+        if needs_sync {
+            if let Err(e) = self.file.sync_data() {
+                let _ = self.file.set_len(prev_size);
+                let _ = self.file.seek(SeekFrom::Start(prev_size));
+                return Err(e.into());
+            }
+            self.writes_since_sync = 0;
+        } else {
+            self.writes_since_sync += 1;
+        }
+
+        self.file_size = prev_size + frame.len() as u64;
+        self.next_lsn = lsn + 1;
+        Ok(lsn)
+    }
+
+    /// High-throughput group-commit batch append:
+    /// encodes all records into a SINGLE contiguous write buffer (1 `write_all` syscall + at most 1 `sync_data`),
+    /// with atomic rollback to `prev_size` on any I/O or fsync error.
+    /// Returns `(min_lsn, max_lsn)` of the committed batch!
+    pub fn append_batch(
+        &mut self,
+        record_type: WalRecordType,
+        payloads: &[Vec<u8>],
+    ) -> Result<(u64, u64)> {
+        if payloads.is_empty() {
+            return Ok((self.last_lsn(), self.last_lsn()));
+        }
+        let start_lsn = self.next_lsn;
+        let est_bytes: usize = payloads.iter().map(|p| p.len() + 96).sum();
+        let mut batch_buf = Vec::with_capacity(est_bytes);
+
+        let mut lsn = start_lsn;
+        for payload in payloads {
+            let sealed_buf: Vec<u8>;
+            let stored_payload: &[u8] = if let Some(ref kr) = self.key_ring {
+                let aad = wal_frame_aad(lsn, record_type);
+                sealed_buf = kr.encrypt(&aad, payload)?;
+                &sealed_buf
+            } else {
+                payload.as_slice()
+            };
+            let body_len = 8 + 1 + stored_payload.len();
+            let body_len_u32 = u32::try_from(body_len)
+                .map_err(|_| DbError::Storage("WAL record exceeds u32::MAX".into()))?;
+            // Zero-allocation in-place WAL frame assembly directly into `batch_buf`!
+            let hdr_pos = batch_buf.len();
+            batch_buf.extend_from_slice(&body_len_u32.to_le_bytes());
+            batch_buf.extend_from_slice(&[0u8; 4]); // placeholder for hardware CRC32C
+            let body_start = batch_buf.len();
+            batch_buf.extend_from_slice(&lsn.to_le_bytes());
+            batch_buf.push(record_type as u8);
+            batch_buf.extend_from_slice(stored_payload);
+            let checksum = crc32c(&batch_buf[body_start..]);
+            batch_buf[hdr_pos + 4..hdr_pos + 8].copy_from_slice(&checksum.to_le_bytes());
+            lsn += 1;
+        }
+
+        if self.file_size + (batch_buf.len() as u64) > self.max_segment_bytes
+            && self.file_size > FILE_HEADER_LEN as u64
+        {
+            self.rotate()?;
+        }
+
+        let prev_size = self.file_size;
+        if let Err(e) = self.file.write_all(&batch_buf) {
+            let _ = self.file.set_len(prev_size);
+            let _ = self.file.seek(SeekFrom::Start(prev_size));
+            return Err(e.into());
+        }
+
+        let count = payloads.len() as u64;
+        let needs_sync = match self.sync_mode {
+            SyncMode::Always => true,
+            SyncMode::EveryN(n) if n > 0 && self.writes_since_sync + count >= n => true,
+            _ => false,
+        };
+        if needs_sync {
+            if let Err(e) = self.file.sync_data() {
+                let _ = self.file.set_len(prev_size);
+                let _ = self.file.seek(SeekFrom::Start(prev_size));
+                return Err(e.into());
+            }
+            self.writes_since_sync = 0;
+        } else {
+            self.writes_since_sync += count;
+        }
+
+        self.file_size = prev_size + batch_buf.len() as u64;
+        self.next_lsn = lsn;
+        Ok((start_lsn, lsn - 1))
+    }
+
+    /// Returns `true` if `append_batch` for `batch_count` records (~`approx_payload_bytes`) will
+    /// fsync or rotate the WAL — callers MUST fsync referenced Merkle pack/DAG files first!
+    pub fn will_sync_on_batch(&self, batch_count: usize, approx_payload_bytes: usize) -> bool {
+        let count = batch_count as u64;
+        let will_rotate = self.file_size
+            + (approx_payload_bytes as u64)
+            + count.saturating_mul(64)
+            > self.max_segment_bytes
+            && self.file_size > FILE_HEADER_LEN as u64;
+        if will_rotate {
+            return true;
+        }
+        match self.sync_mode {
+            SyncMode::Always => true,
+            SyncMode::EveryN(n) if n > 0 && self.writes_since_sync + count >= n => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn sync_pending(&mut self) -> Result<()> {
+        if self.writes_since_sync != 0 {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    pub fn sync(&mut self) -> Result<()> {
+        self.file.sync_data()?;
+        self.writes_since_sync = 0;
+        Ok(())
+    }
+
+    pub(crate) fn rotate(&mut self) -> Result<()> {
+        let next = self.segment_id.checked_add(1)
+            .ok_or_else(|| DbError::Storage("WAL segment ID exhausted".into()))?;
+        self.file.sync_data()?;
+        let (f, sz) = create_wal_segment(&self.dir, next)?;
+        self.segment_id = next;
+        self.clean_checkpoint = None;
+        self.file = f;
+        self.file_size = sz;
+        self.writes_since_sync = 0;
+        Ok(())
+    }
+
+    /// Validate the plaintext WAL and reserve the new files before activating
+    /// any key. A bad segment or failed write must leave the old writer usable.
+    pub(crate) fn prepare_encryption_checkpoint(&mut self) -> Result<EncryptionCheckpoint> {
+        let mut retired = Vec::new();
+        let mut last_data = 0;
+        for (_, path) in list_wal_segments(&self.dir)? {
+            let (entries, _) = read_and_repair_segment_with_keyring(&path, false, None)?;
+            for entry in entries {
+                if entry.record_type != WalRecordType::FlushMarker {
+                    last_data = last_data.max(entry.lsn);
+                }
+            }
+            retired.push(path);
+        }
+        // A marker-only rotation loses no rows and must not force a snapshot.
+        let mut watermark = None;
+        if last_data != 0 {
+            let parent = self.dir.parent().ok_or_else(|| {
+                DbError::Storage("missing WAL parent during encryption checkpoint".into())
+            })?;
+            let archive = parent.join("wal_archive");
+            fs::create_dir_all(&archive)?;
+            if last_data > load_archive_pruned_lsn(&archive)? {
+                watermark = Some(StagedPruningWatermark::new(&archive, last_data)?);
+                File::open(parent)?.sync_all()?;
+            }
+        }
+        self.rotate()?;
+        Ok(EncryptionCheckpoint { retired, watermark })
+    }
+
+    /// Complete the first plaintext-to-encrypted checkpoint under the exclusive engine lock.
+    /// The caller rotated before changing keys and has flushed every old record to disk.
+    /// Do not feed the old files to the encrypted reader or archive plaintext under the new key.
+    pub(crate) fn finish_encryption_checkpoint(
+        &mut self,
+        ring: KeyRing,
+        flushed_lsn: u64,
+        checkpoint: EncryptionCheckpoint,
+    ) -> Result<()> {
+        if self.file_size != FILE_HEADER_LEN as u64 || self.last_lsn() != flushed_lsn {
+            return Err(DbError::Storage("WAL changed during encryption checkpoint".into()));
+        }
+        self.set_key_ring(Some(ring));
+        let marker = self.append(WalRecordType::FlushMarker, &flushed_lsn.to_le_bytes())?;
+        self.sync()?;
+        // Retiring unarchived data creates a replication gap. Publish the
+        // greatest lost data LSN durably before unlinking the first segment.
+        if let Some(watermark) = checkpoint.watermark {
+            watermark.publish()?;
+        }
+        for path in checkpoint.retired {
+            fs::remove_file(path)?;
+        }
+        File::open(&self.dir)?.sync_all()?;
+        self.clean_checkpoint = Some(marker);
+        Ok(())
+    }
+
+    /// Returns `true` when archiving the current active WAL segment would push `wal_archive`
+    /// past its configured segment or byte retention cap (triggering oldest-segment pruning).
+    pub(crate) fn archive_would_prune(&self) -> bool {
+        let Some(archive_dir) = self.dir.parent().map(|p| p.join("wal_archive")) else {
+            return false;
+        };
+        let mut total_segs = 1usize; // include the segment about to be archived
+        let mut total_bytes = fs::metadata(wal_segment_path(&self.dir, self.segment_id))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if let Ok(segs) = list_wal_segments(&archive_dir) {
+            total_segs += segs.len();
+            for (_, p) in segs {
+                total_bytes = total_bytes
+                    .saturating_add(fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
+            }
+        }
+        total_segs > 1
+            && (total_segs > wal_archive_max_segments() || total_bytes > wal_archive_max_bytes())
+    }
+
+    /// Record a flush marker and prune older WAL segments whose data records are strictly <= `flushed_lsn`.
+    pub fn checkpoint_and_prune(&mut self, flushed_lsn: u64) -> Result<usize> {
+        if self.clean_checkpoint == Some(self.last_lsn()) {
+            return Ok(0);
+        }
+        // Rotate FIRST so the new FlushMarker lands in the fresh segment and the old segment can be pruned!
+        self.rotate()?;
+        self.append(WalRecordType::FlushMarker, &flushed_lsn.to_le_bytes())?;
+        self.sync()?;
+
+        let mut segs = list_wal_segments(&self.dir)?;
+        segs.sort_by_key(|(id, _)| *id);
+        let mut pruned = 0usize;
+        let old_segments = segs.len().saturating_sub(1);
+        let archive_dir = self.dir.parent().map(|p| p.join("wal_archive"));
+        if let Some(ref ad) = archive_dir {
+            fs::create_dir_all(ad)?;
+        }
+        for (id, path) in segs {
+            if id >= self.segment_id {
+                continue;
+            }
+            // Pre-TRA-241 incomplete headers contain no frame and should not be archived.
+            if path.metadata()?.len() < FILE_HEADER_LEN as u64 {
+                fs::remove_file(&path)?;
+                File::open(&self.dir)?.sync_all()?;
+                pruned += 1;
+                continue;
+            }
+            let (entries, _) =
+                read_and_repair_segment_with_keyring(&path, false, self.key_ring.as_ref())?;
+            let seg_min = entries
+                .iter()
+                .filter(|e| e.record_type != WalRecordType::FlushMarker)
+                .map(|e| e.lsn)
+                .min()
+                .unwrap_or(0);
+            let seg_max = entries
+                .iter()
+                .filter(|e| e.record_type != WalRecordType::FlushMarker)
+                .map(|e| e.lsn)
+                .max()
+                .unwrap_or(0);
+            if seg_max <= flushed_lsn {
+                // DURABLE WAL ARCHIVE: copy to temp -> sync_data -> atomic rename -> fsync archive dir -> index LSN bounds -> ONLY THEN unlink!
+                if let Some(ref ad) = archive_dir
+                    && let Some(fname) = path.file_name()
+                {
+                    let tmp = ad.join(format!(".tmp.{}", fname.to_string_lossy()));
+                    let dst = ad.join(fname);
+                    fs::copy(&path, &tmp)?;
+                    File::open(&tmp)?.sync_data()?;
+                    fs::rename(&tmp, &dst)?;
+                    File::open(ad)?.sync_all()?;
+                    append_archive_index(ad, id, seg_min, seg_max)?;
+                }
+                fs::remove_file(&path)?;
+                File::open(&self.dir)?.sync_all()?;
+                pruned += 1;
+            }
+        }
+        // Bounded archive retention cap (default: 512 MiB total bytes AND 4096 archived segments,
+        // configurable via `TRAJECTDB_WAL_ARCHIVE_MAX_BYTES` and `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS`)
+        // so frequent small FLUSH checkpoints do not prematurely prune PITR WAL history.
+        if let Some(ref ad) = archive_dir {
+            let max_segs = wal_archive_max_segments();
+            let max_bytes = wal_archive_max_bytes();
+            prune_old_archive_segments(ad, max_segs, max_bytes)?;
+        }
+        if pruned == old_segments {
+            self.clean_checkpoint = Some(self.last_lsn());
+        }
+        Ok(pruned)
+    }
+
+    /// One-time tape ledger migration, or backfill of a ledger written before archived
+    /// SQL span deletes were imported. Read only retained history, even if the
+    /// archive has already rolled over, and keep at most one segment of span data.
+    /// When TDE is enabled after earlier plaintext flushes, pre-TDE plaintext
+    /// segments strictly older than the earliest encrypted segment / active WAL
+    /// boundary are still readable here, while any plaintext segment at or after
+    /// the TDE boundary is rejected by downgrade protection.
+    pub(crate) fn archived_gdpr_purges(
+        &self,
+        mut keep: impl FnMut(&WalEntry) -> bool,
+    ) -> Result<Vec<WalEntry>> {
+        let mut purges = Vec::new();
+        if let Some(dir) = self.dir.parent().map(|p| p.join("wal_archive"))
+            && dir.try_exists()?
+        {
+            let earliest_active_seg_id = list_wal_segments(&self.dir)?
+                .first()
+                .map(|(id, _)| *id);
+            let mut saw_encrypted = false;
+            for (seg_id, path) in list_wal_segments(&dir)? {
+                // Ordinary recovery tolerates a pre-upgrade empty WAL. When
+                // seeding an erasure ledger, a damaged archive cannot prove
+                // absence of a purge. Leave the migration retryable.
+                if fs::metadata(&path)?.len() < FILE_HEADER_LEN as u64 {
+                    return Err(DbError::Corruption(format!(
+                        "incomplete archived WAL header in {}", path.display()
+                    )));
+                }
+                let policy = if self.key_ring.is_some()
+                    && !saw_encrypted
+                    && earliest_active_seg_id.is_none_or(|min_active| seg_id < min_active)
+                {
+                    PlaintextPolicy::AllowWholePlaintextSegment
+                } else {
+                    PlaintextPolicy::RejectWithKeyRing
+                };
+                let (entries, _, seg_encrypted) = read_segment_with_keyring_and_policy(
+                    &path,
+                    false,
+                    self.key_ring.as_ref(),
+                    None,
+                    policy,
+                )?;
+                if seg_encrypted {
+                    saw_encrypted = true;
+                }
+                purges.extend(entries.into_iter().filter(|e| keep(e)));
+            }
+        }
+        Ok(purges)
+    }
+
+    /// Read committed WAL entries with `lsn > from_lsn` using the archive LSN index to skip
+    /// irrelevant historical WAL files in O(1) for live Primary->Follower WAL shipping & PITR!
+    /// Fails loudly if `from_lsn` falls before pruned WAL history (caller must take a fresh snapshot!).
+    pub fn read_entries_since(&self, from_lsn: u64, limit: usize) -> Result<Vec<WalEntry>> {
+        let mut all_paths: Vec<(u64, PathBuf)> = Vec::new();
+        // Push active `wal/` segments BEFORE `wal_archive/` segments so intact active segments
+        // ALWAYS win deduplication if a segment exists in both directories during crash recovery.
+        all_paths.extend(list_wal_segments(&self.dir)?);
+        let archive_bounds = if let Some(ad) = self.dir.parent().map(|p| p.join("wal_archive")) {
+            if ad.try_exists()? {
+                let pruned_lsn = load_archive_pruned_lsn(&ad)?;
+                if pruned_lsn > 0 && from_lsn < pruned_lsn {
+                    return Err(DbError::Storage(format!(
+                        "WAL history truncated up to LSN {pruned_lsn} (requested from_lsn={from_lsn}; full snapshot required)"
+                    )));
+                }
+                all_paths.extend(list_wal_segments(&ad)?);
+                load_archive_index(&ad)
+            } else {
+                std::collections::HashMap::new()
+            }
+        } else {
+            std::collections::HashMap::new()
+        };
+        all_paths.sort_by_key(|(id, p)| {
+            let is_archive = p
+                .parent()
+                .and_then(|d| d.file_name())
+                .and_then(|n| n.to_str())
+                == Some("wal_archive");
+            (*id, is_archive)
+        });
+        all_paths.dedup_by_key(|(id, _)| *id);
+
+        let mut out = Vec::new();
+        let mut delete_bytes = 0usize;
+        for (seg_id, path) in all_paths {
+            // Skip archived segments whose indexed max_lsn <= from_lsn in O(1)!
+            if let Some(&(_, max_lsn)) = archive_bounds.get(&seg_id)
+                && max_lsn <= from_lsn
+                && path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("wal_archive")
+            {
+                continue;
+            }
+            let (entries, _) =
+                read_and_repair_segment_with_keyring(&path, false, self.key_ring.as_ref())?;
+            for e in entries {
+                if e.lsn > from_lsn && e.record_type != WalRecordType::FlushMarker {
+                    if e.record_type == WalRecordType::SpanDelete {
+                        delete_bytes = delete_bytes.saturating_add(e.payload.len());
+                        if !out.is_empty() && delete_bytes > 8 * 1024 * 1024 {
+                            return Ok(out);
+                        }
+                    }
+                    out.push(e);
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn append_archive_index(archive_dir: &Path, seg_id: u64, min_lsn: u64, max_lsn: u64) -> Result<()> {
+    let idx_path = archive_dir.join("ARCHIVE_INDEX");
+    let mut f = OpenOptions::new().create(true).append(true).open(&idx_path)?;
+    writeln!(f, "{seg_id},{min_lsn},{max_lsn}")?;
+    f.sync_data()?;
+    Ok(())
+}
+
+fn load_archive_index(archive_dir: &Path) -> std::collections::HashMap<u64, (u64, u64)> {
+    let mut map = std::collections::HashMap::new();
+    let idx_path = archive_dir.join("ARCHIVE_INDEX");
+    if let Ok(text) = fs::read_to_string(&idx_path) {
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split(',').collect();
+            if parts.len() == 3
+                && let (Ok(id), Ok(mn), Ok(mx)) = (
+                    parts[0].parse::<u64>(),
+                    parts[1].parse::<u64>(),
+                    parts[2].parse::<u64>(),
+                )
+            {
+                map.insert(id, (mn, mx));
+            }
+        }
+    }
+    map
+}
+
+fn load_archive_pruned_lsn(archive_dir: &Path) -> Result<u64> {
+    match fs::read_to_string(archive_dir.join("ARCHIVE_PRUNED_LSN")) {
+        Ok(text) => text
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| DbError::Corruption("invalid ARCHIVE_PRUNED_LSN".into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e.into()),
+    }
+}
+
+struct StagedPruningWatermark {
+    tmp: PathBuf,
+    archive: PathBuf,
+}
+
+impl StagedPruningWatermark {
+    fn new(archive: &Path, lsn: u64) -> Result<Self> {
+        let tmp = archive.join("ARCHIVE_PRUNED_LSN.tmp");
+        let mut f = File::create(&tmp)?;
+        let staged = Self {
+            tmp,
+            archive: archive.to_owned(),
+        };
+        writeln!(f, "{lsn}")?;
+        f.sync_data()?;
+        Ok(staged)
+    }
+
+    fn publish(self) -> Result<()> {
+        fs::rename(&self.tmp, self.archive.join("ARCHIVE_PRUNED_LSN"))?;
+        File::open(&self.archive)?.sync_all()?;
+        Ok(())
+    }
+}
+
+impl Drop for StagedPruningWatermark {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
+/// Scan frame headers of a WAL segment file to determine its exact maximum LSN (works even if encrypted).
+pub fn scan_segment_max_lsn(path: &Path) -> u64 {
+    let Ok(raw) = fs::read(path) else {
+        return 0;
+    };
+    if raw.len() < FILE_HEADER_LEN || &raw[0..4] != WAL_MAGIC {
+        return 0;
+    }
+    let mut pos = FILE_HEADER_LEN;
+    let mut max_lsn = 0u64;
+    while pos + FRAME_OVERHEAD <= raw.len() {
+        let body_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap());
+        let Some(frame_end) = pos
+            .checked_add(FRAME_OVERHEAD)
+            .and_then(|v| v.checked_add(body_len))
+        else {
+            break;
+        };
+        if body_len < 9 || frame_end > raw.len() {
+            break;
+        }
+        let body = &raw[pos + FRAME_OVERHEAD..frame_end];
+        if crc32c(body) != expected_crc {
+            break;
+        }
+        let lsn = u64::from_le_bytes(body[0..8].try_into().unwrap());
+        max_lsn = max_lsn.max(lsn);
+        pos = frame_end;
+    }
+    max_lsn
+}
+
+pub const DEFAULT_WAL_ARCHIVE_MAX_SEGMENTS: usize = 4096;
+pub const DEFAULT_WAL_ARCHIVE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+pub fn wal_archive_max_segments() -> usize {
+    std::env::var("TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_WAL_ARCHIVE_MAX_SEGMENTS)
+}
+
+pub fn wal_archive_max_bytes() -> u64 {
+    std::env::var("TRAJECTDB_WAL_ARCHIVE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_WAL_ARCHIVE_MAX_BYTES)
+}
+
+fn prune_old_archive_segments(
+    archive_dir: &Path,
+    max_keep_segments: usize,
+    max_keep_bytes: u64,
+) -> Result<()> {
+    let mut segs = list_wal_segments(archive_dir)?;
+    if segs.len() <= 1 {
+        return Ok(());
+    }
+    segs.sort_by_key(|(id, _)| *id);
+    let sizes: Vec<u64> = segs
+        .iter()
+        .map(|(_, p)| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .collect();
+    let mut remaining_bytes: u64 = sizes.iter().copied().sum();
+    let mut remaining_segs: usize = segs.len();
+    let mut drop_n: usize = 0;
+    while remaining_segs > 1
+        && (remaining_segs > max_keep_segments || remaining_bytes > max_keep_bytes)
+    {
+        remaining_bytes = remaining_bytes.saturating_sub(sizes[drop_n]);
+        remaining_segs -= 1;
+        drop_n += 1;
+    }
+    if drop_n == 0 {
+        return Ok(());
+    }
+    let mut idx_map = load_archive_index(archive_dir);
+    let mut max_pruned_lsn = load_archive_pruned_lsn(archive_dir)?;
+    let mut to_remove: Vec<PathBuf> = Vec::with_capacity(drop_n);
+
+    // 1. Compute exact new `max_pruned_lsn` FIRST (reading segment headers if missing from ARCHIVE_INDEX)
+    for (id, p) in segs.into_iter().take(drop_n) {
+        let seg_max = match idx_map.remove(&id) {
+            Some((_, mx)) => mx,
+            None => scan_segment_max_lsn(&p),
+        };
+        max_pruned_lsn = max_pruned_lsn.max(seg_max);
+        to_remove.push(p);
+    }
+
+    // 2. Crash-safe ordering: durably persist `ARCHIVE_PRUNED_LSN` and compacted `ARCHIVE_INDEX` BEFORE unlinking!
+    if max_pruned_lsn > 0 {
+        StagedPruningWatermark::new(archive_dir, max_pruned_lsn)?.publish()?;
+    }
+    if !to_remove.is_empty() {
+        let mut lines = String::new();
+        let mut entries: Vec<(u64, (u64, u64))> = idx_map.into_iter().collect();
+        entries.sort_by_key(|(id, _)| *id);
+        for (id, (mn, mx)) in entries {
+            lines.push_str(&format!("{id},{mn},{mx}\n"));
+        }
+        let tmp = archive_dir.join("ARCHIVE_INDEX.tmp");
+        let dst = archive_dir.join("ARCHIVE_INDEX");
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(lines.as_bytes())?;
+            f.sync_data()?;
+        }
+        fs::rename(&tmp, &dst)?;
+        File::open(archive_dir)?.sync_all()?;
+
+        // 3. Watermark & index are durably persisted — NOW unlink pruned segments!
+        for p in to_remove {
+            let _ = fs::remove_file(p);
+        }
+    }
+    Ok(())
+}
+
+/// Inspect records through `target_lsn`, rejecting a pruned archive. To
+/// inspect a partial tail, use [`read_available_wal_history_up_to_with_keyring`].
+/// Exact recovery separately verifies continuity, including flush markers.
+pub fn read_wal_history_up_to(data_dir: &Path, target_lsn: u64) -> Result<Vec<WalEntry>> {
+    read_wal_history_up_to_with_key(data_dir, target_lsn, None)
+}
+
+pub fn read_wal_history_up_to_with_key(
+    data_dir: &Path,
+    target_lsn: u64,
+    encryption_key: Option<&[u8; 32]>,
+) -> Result<Vec<WalEntry>> {
+    read_wal_history_up_to_with_keyring(
+        data_dir,
+        target_lsn,
+        KeyRing::from_optional_key(encryption_key.copied()).as_ref(),
+    )
+}
+
+pub fn read_wal_history_up_to_with_keyring(
+    data_dir: &Path,
+    target_lsn: u64,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<WalEntry>> {
+    // Preserve the public range readers' contract: consumers requiring a complete
+    // log must never silently receive only a post-pruning tail.
+    let archive_dir = data_dir.join("wal_archive");
+    if archive_dir.try_exists()? {
+        let pruned_lsn = load_archive_pruned_lsn(&archive_dir)?;
+        if pruned_lsn > 0 {
+            return Err(DbError::Storage(format!(
+                "PITR unavailable: WAL history pruned up to LSN {pruned_lsn}"
+            )));
+        }
+    }
+    read_available_wal_history_up_to_with_keyring(data_dir, target_lsn, key_ring)
+}
+
+/// Explicitly inspect remaining, readable non-marker records in LSN order.
+/// This can return a partial history and does not establish recoverability.
+pub fn read_available_wal_history_up_to_with_keyring(
+    data_dir: &Path,
+    target_lsn: u64,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<WalEntry>> {
+    let mut entries = read_wal_history(data_dir, target_lsn, key_ring, false)?;
+    // Range reads promise LSN order even when segment IDs no longer reflect it.
+    // PITR instead checks continuity in physical order before applying records.
+    entries.sort_by_key(|entry| entry.lsn);
+    Ok(entries)
+}
+
+/// Unlike the range reader, RESTORE PITR requires the exact continuous prefix
+/// starting from LSN 1 through `target_lsn` (including flush markers).
+pub(crate) fn read_pitr_history(
+    data_dir: &Path,
+    target_lsn: u64,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<WalEntry>> {
+    read_wal_history_from(data_dir, 0, target_lsn, key_ring, true)
+}
+
+/// Read the exact continuous WAL tail strictly after `start_after_lsn` through `target_lsn`
+/// for base-snapshot-plus-tail PITR after older WAL archive segments have been pruned.
+pub(crate) fn read_pitr_history_from(
+    data_dir: &Path,
+    start_after_lsn: u64,
+    target_lsn: u64,
+    key_ring: Option<&KeyRing>,
+) -> Result<Vec<WalEntry>> {
+    if target_lsn < start_after_lsn {
+        return Err(DbError::Storage(format!(
+            "PITR unavailable: target LSN {target_lsn} precedes PITR base snapshot at LSN {start_after_lsn}"
+        )));
+    }
+    if target_lsn == start_after_lsn {
+        return Ok(Vec::new());
+    }
+    read_wal_history_from(data_dir, start_after_lsn, target_lsn, key_ring, true)
+}
+
+fn read_wal_history(
+    data_dir: &Path,
+    target_lsn: u64,
+    key_ring: Option<&KeyRing>,
+    require_prefix: bool,
+) -> Result<Vec<WalEntry>> {
+    read_wal_history_from(data_dir, 0, target_lsn, key_ring, require_prefix)
+}
+
+fn read_wal_history_from(
+    data_dir: &Path,
+    start_after_lsn: u64,
+    target_lsn: u64,
+    key_ring: Option<&KeyRing>,
+    require_prefix: bool,
+) -> Result<Vec<WalEntry>> {
+    let mut all_paths: Vec<(u64, PathBuf)> = Vec::new();
+    // Push active `wal/` files BEFORE `wal_archive/` files so intact active segments win deduplication.
+    for sub in ["wal", "wal_archive"] {
+        let d = data_dir.join(sub);
+        if d.exists() {
+            all_paths.extend(list_wal_segments(&d)?);
+        }
+    }
+    all_paths.sort_by_key(|(id, p)| {
+        let is_archive = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+            == Some("wal_archive");
+        (*id, is_archive)
+    });
+    all_paths.dedup_by_key(|(id, _)| *id);
+    if require_prefix && all_paths.is_empty() {
+        return Err(DbError::Storage("PITR unavailable: no WAL segments".into()));
+    }
+    // A pruning watermark beyond all surviving records indicates an incomplete source.
+    // A stale watermark alone is harmless once the operator has restored the original WAL prefix.
+    if require_prefix {
+        let pruned = load_archive_pruned_lsn(&data_dir.join("wal_archive"))?;
+        if pruned > start_after_lsn
+            && pruned > target_lsn
+            && !all_paths
+                .iter()
+                .any(|(_, p)| scan_segment_max_lsn(p) >= pruned)
+        {
+            return Err(DbError::Storage(format!(
+                "PITR unavailable: WAL history pruned up to LSN {pruned}, beyond supplied history"
+            )));
+        }
+    }
+    let mut last = start_after_lsn;
+    let mut out = Vec::new();
+    for (_, path) in all_paths {
+        if require_prefix && last == target_lsn {
+            break;
+        }
+        let (entries, _) = read_segment_with_keyring(
+            &path,
+            false,
+            key_ring,
+            require_prefix.then_some(target_lsn),
+        )?;
+        for e in entries {
+            if start_after_lsn > 0 && e.lsn <= start_after_lsn {
+                continue;
+            }
+            if require_prefix && e.lsn != last + 1 {
+                let pruned = load_archive_pruned_lsn(&data_dir.join("wal_archive"))?;
+                return Err(DbError::Storage(format!(
+                    "PITR unavailable: expected LSN {}, found {} (archive pruned through LSN {pruned}, target {target_lsn})",
+                    last + 1,
+                    e.lsn
+                )));
+            }
+            last = e.lsn;
+            if e.lsn <= target_lsn && e.record_type != WalRecordType::FlushMarker {
+                out.push(e);
+            }
+        }
+    }
+    if require_prefix && last != target_lsn {
+        return Err(DbError::Storage(format!(
+            "PITR unavailable: target LSN {target_lsn} exceeds available WAL ending at LSN {last}"
+        )));
+    }
+    Ok(out)
+}
+
+fn wal_segment_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("wal_{id:08}.log"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_HEADER_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn create_wal_segment(dir: &Path, id: u64) -> Result<(File, u64)> {
+    let path = wal_segment_path(dir, id);
+    let temp = dir.join(format!(".wal_{id:08}.{}.tmp", crate::model::ids::SpanId::new_random().to_hex()));
+    let mut file = OpenOptions::new().create_new(true).read(true).write(true).open(&temp)?;
+    let mut published = false;
+    let result = (|| -> Result<()> {
+        crate::storage::kernel_io::hint_wal_file(&file, 8 * 1024 * 1024, false);
+        #[cfg(test)]
+        if let Some(bytes) = FAIL_HEADER_AFTER.take() {
+            file.write_all(&WAL_MAGIC[..bytes])?;
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        }
+        file.write_all(WAL_MAGIC)?;
+        file.write_all(&WAL_VERSION.to_le_bytes())?;
+        file.sync_all()?;
+        let parent = File::open(dir)?;
+        if path.try_exists()? {
+            return Err(DbError::Storage(format!("WAL segment {} already exists", path.display())));
+        }
+        fs::rename(&temp, &path)?;
+        published = true;
+        parent.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        drop(file);
+        let _ = fs::remove_file(if published { &path } else { &temp });
+        return Err(err);
+    }
+    Ok((file, FILE_HEADER_LEN as u64))
+}
+
+/// List all WAL segment files in `dir` matching `wal_<u64>.log` (created as `wal_{id:08}.log`),
+/// sorted ascending by segment ID.
+pub fn list_wal_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(rest) = name.strip_prefix("wal_").and_then(|s| s.strip_suffix(".log"))
+            && let Ok(id) = rest.parse::<u64>() {
+                out.push((id, entry.path()));
+            }
+    }
+    out.sort_by_key(|(id, _)| *id);
+    Ok(out)
+}
+
+/// Decode all valid WAL entries from a single segment file without modifying it.
+pub fn read_wal_segment_entries(path: &Path) -> Result<Vec<WalEntry>> {
+    let (entries, _) = read_and_repair_segment_with_keyring(path, false, None)?;
+    Ok(entries)
+}
+
+/// A torn body can contain many overlapping candidate frame lengths. Once direct
+/// checksum work exceeds a linear budget, index prefix CRCs every 256 bytes so
+/// even repetitive payloads do not trigger quadratic hashing during recovery.
+struct TailCrcIndex {
+    prefixes: Vec<u32>,
+    shifts: [[u32; 32]; 32],
+}
+
+impl TailCrcIndex {
+    const BLOCK: usize = 256;
+
+    fn apply(matrix: &[u32; 32], mut crc: u32) -> u32 {
+        let mut out = 0;
+        while crc != 0 {
+            out ^= matrix[crc.trailing_zeros() as usize];
+            crc &= crc - 1;
+        }
+        out
+    }
+
+    fn new(raw: &[u8]) -> Self {
+        let mut prefixes = Vec::with_capacity(raw.len() / Self::BLOCK + 1);
+        let mut crc = 0;
+        prefixes.push(crc);
+        for block in raw.as_chunks::<{ Self::BLOCK }>().0 {
+            crc = crc32c_append(crc, block);
+            prefixes.push(crc);
+        }
+
+        // CRC(A || B) = shift(CRC(A), len(B)) XOR CRC(B). Subtract the
+        // CRC of a zero byte to get the linear one-byte shift, then square
+        // it for each bit of a u32 frame length.
+        let mut shifts = [[0; 32]; 32];
+        let zero = crc32c(&[0]);
+        shifts[0] = std::array::from_fn(|bit| crc32c_append(1 << bit, &[0]) ^ zero);
+        for i in 1..shifts.len() {
+            let prev = &shifts[i - 1];
+            shifts[i] = std::array::from_fn(|bit| Self::apply(prev, prev[bit]));
+        }
+        Self { prefixes, shifts }
+    }
+
+    fn range(&self, raw: &[u8], start: usize, end: usize) -> u32 {
+        let prefix = |offset: usize| {
+            let block = offset / Self::BLOCK;
+            crc32c_append(self.prefixes[block], &raw[block * Self::BLOCK..offset])
+        };
+        let mut lhs = prefix(start);
+        let mut len = end - start;
+        while len != 0 {
+            lhs = Self::apply(&self.shifts[len.trailing_zeros() as usize], lhs);
+            len &= len - 1;
+        }
+        prefix(end) ^ lhs
+    }
+}
+
+/// Search only a proposed truncation, without trusting the broken frame's
+/// length. The checksum covers the stored body even when its payload is encrypted.
+fn later_valid_frame(tail: &[u8], previous_lsn: u64) -> Option<(usize, u64)> {
+    let mut checksum_budget = tail.len().saturating_mul(2);
+    let mut index = None;
+    for (offset, header) in tail.windows(FRAME_OVERHEAD + 9).enumerate().skip(1) {
+        let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let start = offset + FRAME_OVERHEAD;
+        if len < 9 || len > tail.len() - start || header[FRAME_OVERHEAD + 8] == 0 {
+            continue;
+        }
+        let body = &tail[start..start + len];
+        let lsn = u64::from_le_bytes(body[..8].try_into().unwrap());
+        if lsn <= previous_lsn {
+            continue;
+        }
+        let expected = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let actual = if len <= TailCrcIndex::BLOCK || len <= checksum_budget {
+            checksum_budget = checksum_budget.saturating_sub(len);
+            crc32c(body)
+        } else {
+            index.get_or_insert_with(|| TailCrcIndex::new(tail)).range(tail, start, start + len)
+        };
+        if actual == expected && WalRecordType::from_u8(body[8]).is_ok() {
+            return Some((offset, lsn));
+        }
+    }
+    None
+}
+
+fn warn_wal_repair(path: &Path, offset: usize, bytes: u64) {
+    eprintln!(
+        "[trajectdb-wal] warning: repaired torn tail in {} at offset {offset}, truncated {bytes} bytes",
+        path.display()
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaintextPolicy {
+    /// Strict downgrade protection for active WAL and all post-TDE segments:
+    /// reject any plaintext frame whenever a KMS KeyRing is configured.
+    RejectWithKeyRing,
+    /// Archive-migration mode strictly before the TDE boundary: allow a segment
+    /// that is wholly plaintext (pre-TDE) OR wholly encrypted (post-TDE), while
+    /// still rejecting mixed plaintext/encrypted frames within the same segment.
+    AllowWholePlaintextSegment,
+}
+
+fn read_and_repair_segment_with_keyring(
+    path: &Path,
+    repair_tail: bool,
+    key_ring: Option<&KeyRing>,
+) -> Result<(Vec<WalEntry>, u64)> {
+    read_segment_with_keyring(path, repair_tail, key_ring, None)
+}
+
+fn read_segment_with_keyring(
+    path: &Path,
+    repair_tail: bool,
+    key_ring: Option<&KeyRing>,
+    stop_at: Option<u64>,
+) -> Result<(Vec<WalEntry>, u64)> {
+    let (entries, truncated, _) = read_segment_with_keyring_and_policy(
+        path,
+        repair_tail,
+        key_ring,
+        stop_at,
+        PlaintextPolicy::RejectWithKeyRing,
+    )?;
+    Ok((entries, truncated))
+}
+
+fn read_segment_with_keyring_and_policy(
+    path: &Path,
+    repair_tail: bool,
+    key_ring: Option<&KeyRing>,
+    stop_at: Option<u64>,
+    plaintext_policy: PlaintextPolicy,
+) -> Result<(Vec<WalEntry>, u64, bool)> {
+    let mut raw = Vec::new();
+    {
+        let mut f = File::open(path)?;
+        f.read_to_end(&mut raw)?;
+    }
+    if raw.len() < FILE_HEADER_LEN {
+        if repair_tail {
+            let truncated = raw.len() as u64;
+            let mut f = OpenOptions::new().write(true).truncate(true).open(path)?;
+            f.write_all(WAL_MAGIC)?;
+            f.write_all(&WAL_VERSION.to_le_bytes())?;
+            f.sync_data()?;
+            warn_wal_repair(path, 0, truncated);
+            return Ok((Vec::new(), truncated, false));
+        }
+        // Older versions published the filename before writing the header. A short
+        // header cannot contain a WAL frame. Never repair a historical frame in place.
+        return Ok((Vec::new(), 0, false));
+    }
+    if &raw[0..4] != WAL_MAGIC {
+        return Err(DbError::Corruption(format!("bad WAL magic in {:?}", path)));
+    }
+    let version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+    if version != WAL_VERSION {
+        return Err(DbError::Corruption(format!(
+            "unsupported WAL version {version} in {:?}",
+            path
+        )));
+    }
+
+    let mut entries = Vec::new();
+    let mut pos = FILE_HEADER_LEN;
+    let mut valid_end = pos;
+    let mut seg_saw_encrypted = false;
+    let mut seg_saw_plaintext = false;
+
+    while pos < raw.len() {
+        let all_zero_tail = raw[pos..].iter().all(|&b| b == 0);
+        if pos + FRAME_OVERHEAD > raw.len() {
+            if repair_tail {
+                break;
+            }
+            return Err(DbError::Corruption(format!(
+                "truncated WAL frame header in {:?} at byte {pos}",
+                path
+            )));
+        }
+        let body_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().unwrap());
+        let frame_end_opt = pos
+            .checked_add(FRAME_OVERHEAD)
+            .and_then(|v| v.checked_add(body_len));
+        let reaches_eof = frame_end_opt.is_none_or(|end| end >= raw.len());
+        if body_len < 9 || frame_end_opt.is_none_or(|end| end > raw.len()) {
+            if repair_tail && (reaches_eof || all_zero_tail) {
+                break;
+            }
+            return Err(DbError::Corruption(format!(
+                "mid-segment WAL frame length corruption in {:?} at byte {pos} (body_len={body_len}, file_len={})",
+                path,
+                raw.len()
+            )));
+        }
+        let frame_end = frame_end_opt.unwrap();
+        let body = &raw[pos + FRAME_OVERHEAD..frame_end];
+        let actual_crc = crc32c(body);
+        if actual_crc != expected_crc {
+            if repair_tail && (frame_end >= raw.len() || all_zero_tail) {
+                break;
+            }
+            return Err(DbError::Corruption(format!(
+                "mid-segment WAL CRC32C corruption in {:?} at byte {pos} (frame_end={frame_end} < file_len={}); refusing to silently truncate committed entries",
+                path,
+                raw.len()
+            )));
+        }
+        let lsn = u64::from_le_bytes(body[0..8].try_into().unwrap());
+        let record_type = match WalRecordType::from_u8(body[8]) {
+            Ok(rt) => rt,
+            Err(e) => {
+                if repair_tail && (frame_end >= raw.len() || all_zero_tail) {
+                    break;
+                }
+                return Err(e);
+            }
+        };
+        let raw_payload = &body[9..];
+        let payload = if let Some(kr) = key_ring {
+            if crate::crypto::aead::is_aead_envelope(raw_payload) {
+                if seg_saw_plaintext {
+                    return Err(DbError::Corruption(format!(
+                        "mixed plaintext and encrypted WAL frames in {} at LSN {lsn}",
+                        path.display()
+                    )));
+                }
+                seg_saw_encrypted = true;
+                let aad = wal_frame_aad(lsn, record_type);
+                kr.decrypt(&aad, raw_payload)?
+            } else {
+                if plaintext_policy == PlaintextPolicy::RejectWithKeyRing || seg_saw_encrypted {
+                    return Err(DbError::Corruption(format!(
+                        "plaintext WAL frame at LSN {lsn} rejected while KMS KeyRing is configured (downgrade protection)"
+                    )));
+                }
+                seg_saw_plaintext = true;
+                raw_payload.to_vec()
+            }
+        } else if crate::crypto::aead::is_aead_envelope(raw_payload) {
+            return Err(DbError::Corruption(
+                "WAL record is AEAD-encrypted but no KMS KeyRing was configured".into(),
+            ));
+        } else {
+            raw_payload.to_vec()
+        };
+        entries.push(WalEntry {
+            lsn,
+            record_type,
+            payload,
+        });
+        pos = frame_end;
+        valid_end = pos;
+        // A corrupt or incomplete suffix cannot affect an earlier target.
+        if stop_at == Some(lsn) {
+            return Ok((entries, 0, seg_saw_encrypted));
+        }
+    }
+
+    let truncated = (raw.len() - valid_end) as u64;
+    if truncated > 0 {
+        if repair_tail {
+            let previous_lsn = entries.last().map_or(0, |entry| entry.lsn);
+            if let Some((offset, lsn)) = later_valid_frame(&raw[valid_end..], previous_lsn) {
+                return Err(DbError::Corruption(format!(
+                    "WAL corruption in {} at byte {valid_end}: valid frame at byte {} with LSN {lsn}; refusing to truncate committed entries",
+                    path.display(), valid_end + offset
+                )));
+            }
+            let f = OpenOptions::new().write(true).open(path)?;
+            f.set_len(valid_end as u64)?;
+            f.sync_data()?;
+            warn_wal_repair(path, valid_end, truncated);
+        } else {
+            return Err(DbError::Corruption(format!(
+                "corrupted historical WAL segment {:?} at byte {valid_end}",
+                path
+            )));
+        }
+    }
+
+    Ok((entries, truncated, seg_saw_encrypted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tra119_index_matches_direct_crc_for_unaligned_ranges() {
+        let raw: Vec<u8> = (0..100_000).map(|i| (i * 37 % 251) as u8).collect();
+        let index = TailCrcIndex::new(&raw);
+        for start in [0, 1, 127, 255, 256, 257, 4097] {
+            for len in [9, 251, 256, 701, 32_000, 65_537, raw.len() - start] {
+                assert_eq!(index.range(&raw, start, start + len), crc32c(&raw[start..start + len]));
+            }
+        }
+    }
+
+    #[test]
+    fn tra241_failed_header_does_not_advance_rotation_or_publish_a_file() {
+        for mode in ["checkpoint", "append", "batch"] {
+            let root = std::env::temp_dir().join(format!(
+                "tra241-{}", crate::model::ids::SpanId::new_random().to_hex()
+            ));
+            let dir = root.join("wal");
+            FAIL_HEADER_AFTER.set(Some(0));
+            assert!(WriteAheadLog::open(&dir, 65536, SyncMode::Always).is_err());
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+            let (mut wal, _, _) = WriteAheadLog::open(&dir, 65536, SyncMode::Always).unwrap();
+            let large = vec![7u8; 65536];
+            assert_eq!(wal.append(WalRecordType::Span, &large).unwrap(), 1);
+            let rotate = |w: &mut WriteAheadLog| -> Result<()> {
+                match mode {
+                    "checkpoint" => { w.checkpoint_and_prune(0)?; }
+                    "append" => { w.append(WalRecordType::Span, b"retry")?; }
+                    _ => { w.append_batch(WalRecordType::Span, &[b"retry".to_vec()])?; }
+                }
+                Ok(())
+            };
+            for failed_after in [0, 4] {
+                FAIL_HEADER_AFTER.set(Some(failed_after));
+                let e = rotate(&mut wal).unwrap_err();
+                assert!(matches!(e, DbError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull));
+                assert_eq!(wal.segment_id, 1);
+                assert_eq!(wal.last_lsn(), 1);
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            }
+            rotate(&mut wal).unwrap();
+            assert_eq!(wal.segment_id, 2);
+            drop(wal);
+            let (mut wal, entries, _) = WriteAheadLog::open(&dir, 65536, SyncMode::Always).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].payload, large);
+            if mode != "checkpoint" {
+                assert_eq!(entries[1].payload, b"retry");
+            }
+            assert_eq!(wal.checkpoint_and_prune(2).unwrap(), 2);
+            drop(wal);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn tra241_first_encryption_rotation_failure_keeps_plaintext_wal_replayable() {
+        use crate::{DbConfig, Span, SpanId, TraceId, TrajectDb};
+        let dir = std::env::temp_dir().join(format!("tra241-tde-{}", SpanId::new_random().to_hex()));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let trace_id = TraceId::new_random();
+        let span = || Span { trace_id, span_id: SpanId::new_random(), ..Span::default() };
+        db.ingest_spans(vec![span()]).unwrap();
+        let before = list_wal_segments(&dir.join("wal")).unwrap();
+        FAIL_HEADER_AFTER.set(Some(4));
+        assert!(db.rotate_encryption_key(1, [17; 32]).is_err());
+        assert_eq!(list_wal_segments(&dir.join("wal")).unwrap(), before);
+        assert!(!db.has_key_ring());
+        db.ingest_spans(vec![span()]).unwrap();
+        drop(db);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_eq!(db.get_trace_spans(&trace_id).unwrap().len(), 2);
+        db.rotate_encryption_key(1, [17; 32]).unwrap();
+        db.ingest_spans(vec![span()]).unwrap();
+        drop(db);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.key_ring = Some(KeyRing::new(1, [17; 32]));
+        let db = TrajectDb::open(cfg).unwrap();
+        assert_eq!(db.get_trace_spans(&trace_id).unwrap().len(), 3);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_wal_crash_recovery_torn_tail() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_wal_test_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        {
+            let (mut wal, recovered, _) =
+                WriteAheadLog::open(&dir, 1024 * 1024, SyncMode::Always).unwrap();
+            assert!(recovered.is_empty());
+            assert_eq!(wal.append(WalRecordType::Span, b"span-one").unwrap(), 1);
+            assert_eq!(wal.append(WalRecordType::Span, b"span-two").unwrap(), 2);
+        }
+        // Simulate power-loss torn write at the tail
+        let seg_path = dir.join("wal_00000001.log");
+        {
+            let mut f = OpenOptions::new().append(true).open(&seg_path).unwrap();
+            f.write_all(&[0xFF, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE]).unwrap();
+        }
+        let (mut wal2, recovered, report) =
+            WriteAheadLog::open(&dir, 1024 * 1024, SyncMode::Always).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(report.truncated_corrupt_tail_bytes, 7);
+        assert_eq!(recovered[0].payload, b"span-one");
+        assert_eq!(recovered[1].payload, b"span-two");
+        assert_eq!(wal2.append(WalRecordType::EvalPut, b"score-1").unwrap(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fast_forward_lsn_monotonic_and_saturating() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_wal_ff_test_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let (mut wal, recovered, _) =
+            WriteAheadLog::open(&dir, 1024 * 1024, SyncMode::Always).unwrap();
+        assert!(recovered.is_empty());
+        assert_eq!(wal.last_lsn(), 0);
+
+        // Fast-forward raises next_lsn strictly past floor_lsn
+        wal.fast_forward_lsn(10_000);
+        assert_eq!(wal.last_lsn(), 10_000);
+        assert_eq!(wal.append(WalRecordType::Span, b"post-ff-1").unwrap(), 10_001);
+        assert_eq!(wal.last_lsn(), 10_001);
+
+        // Calling fast_forward_lsn with a lower floor is a strict no-op
+        wal.fast_forward_lsn(500);
+        assert_eq!(wal.last_lsn(), 10_001);
+        assert_eq!(wal.append(WalRecordType::Span, b"post-ff-2").unwrap(), 10_002);
+
+        // Saturates cleanly at u64::MAX without overflow panic
+        wal.fast_forward_lsn(u64::MAX);
+        assert_eq!(wal.last_lsn(), u64::MAX - 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

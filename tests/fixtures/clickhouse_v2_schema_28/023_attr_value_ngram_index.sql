@@ -1,0 +1,53 @@
+-- =============================================================================
+-- 023 — ngram bloom for substring (ILIKE) search over attribute values
+-- =============================================================================
+--
+-- The value picker's search (`attrs_string[k] ILIKE '%q%'`) has no usable
+-- index: the 022 value blooms hash whole values (equality only). Measured: a
+-- search reads the same I/O as a full enumeration.
+--
+-- Two requirements, verified empirically on 25.3:
+--   1. The ILIKE alone never engages the index (40/40 granules). The query
+--      must AND a companion in the index's exact expression:
+--        arrayStringConcat(arrayMap(x -> lower(x), mapValues(attrs_string)))
+--            LIKE '%<lowered needle>%'
+--      With it: 1/40 granules. Emitted by DashboardViewSet.filter_values —
+--      keep the two expressions byte-identical or the index silently
+--      disengages (same contract as 022's lowered bloom).
+--   2. Needles < 4 chars (the ngram size) cannot prune; harmless otherwise.
+--
+-- Sizing: chosen from the measured count of distinct lowered 4-grams per
+-- 8192-row granule; 32768 bytes ≈ 6% fpp (1024 would saturate).
+-- Selectivity is global, not per-key: common needles prune little,
+-- distinctive ones (ids, slugs) prune hard. Never add the companion to
+-- negated ops.
+--
+-- ADD INDEX is metadata-only and instant; parts written AFTER it are indexed
+-- on insert/merge. Existing parts are NOT indexed until MATERIALIZE runs.
+--
+-- ============================ MANUAL STEP =====================================
+-- MATERIALIZE is deliberately NOT in this file — it is a full-table mutation
+-- (reads attrs_string once per replica) and must not fire unattended from an
+-- applier run. Run it by hand on each deployment, off-peak, after this file
+-- is applied:
+--
+--   ALTER TABLE spans MATERIALIZE INDEX idx_attrs_str_ngram;
+--
+-- On a replicated deployment add the cluster clause the applier's
+-- --replicated mode would have injected, so it fans out to every replica;
+-- single-node deployments take the statement as written.
+--
+-- Watch it in system.mutations (clusterAllReplicas when replicated), filtering
+-- command LIKE '%idx_attrs_str_ngram%'. Abort with KILL MUTATION;
+-- reverse with DROP INDEX.
+--
+-- Until it completes, search over historical data is unindexed: queries stay
+-- correct but scan, and on large tenants will hit the endpoint's break budget
+-- and return empty. Deploy the schema (and this backfill) BEFORE the code that
+-- relies on it.
+-- =============================================================================
+
+ALTER TABLE spans
+    ADD INDEX IF NOT EXISTS idx_attrs_str_ngram
+    arrayStringConcat(arrayMap(x -> lower(x), mapValues(attrs_string)))
+    TYPE ngrambf_v1(4, 32768, 3, 0) GRANULARITY 1;

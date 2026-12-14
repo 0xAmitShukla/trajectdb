@@ -1,0 +1,1522 @@
+{
+  "schema_version": "200x_report_v1",
+  "generated_at_utc": "2026-12-13T15:01:38Z",
+  "hardware_spec": "GCP n2d-standard-32 (32 vCPU AMD EPYC 7B13, 125 GiB RAM, Local SSD)",
+  "dataset_meta": {
+    "total_spans": 1000000,
+    "scores_count": 200000,
+    "shards": 4,
+    "seed": 20261203,
+    "compact_payloads": true,
+    "span_files": [
+      "spans_part_000.jsonl.zst",
+      "spans_part_001.jsonl.zst",
+      "spans_part_002.jsonl.zst",
+      "spans_part_003.jsonl.zst",
+      "spans_part_004.jsonl.zst",
+      "spans_part_005.jsonl.zst",
+      "spans_part_006.jsonl.zst",
+      "spans_part_007.jsonl.zst",
+      "spans_part_008.jsonl.zst",
+      "spans_part_009.jsonl.zst",
+      "spans_part_010.jsonl.zst",
+      "spans_part_011.jsonl.zst",
+      "spans_part_012.jsonl.zst",
+      "spans_part_013.jsonl.zst",
+      "spans_part_014.jsonl.zst",
+      "spans_part_015.jsonl.zst"
+    ],
+    "scores_file": "scores.jsonl.zst",
+    "spans_raw_bytes": 2674576855,
+    "spans_compressed_bytes": 163554154,
+    "scores_raw_bytes": 83839081,
+    "scores_compressed_bytes": 13498500,
+    "total_raw_bytes": 2758415936,
+    "total_compressed_bytes": 177052654,
+    "avg_span_raw_bytes": 2674.6,
+    "zstd_ratio": 16.35,
+    "min_start_time": "2026-11-01 00:00:01.790763",
+    "max_end_time": "2026-11-30 23:54:44.871313",
+    "generation_elapsed_secs": 4.663,
+    "spans_per_sec": 214469.1,
+    "peak_worker_rss_mib": 28.62,
+    "hierarchy_counts": {
+      "orgs": 16,
+      "workspaces": 48,
+      "customers": 64,
+      "projects": 100
+    },
+    "monster_trace_count": 20
+  },
+  "storage_sources": {
+    "traject_hot": "traject_bulk_report.compressed_bytes",
+    "traject_cold": "traject_bulk_report.compressed_bytes",
+    "ch_hot": "system.parts.active_1.bytes_on_disk"
+  },
+  "cli_byte_overrides": {},
+  "has_cli_byte_overrides": false,
+  "targets": {
+    "traject_hot": {
+      "target": "traject_hot",
+      "label": "TrajectDB Hot SSD (8-Shard)",
+      "measured_at_utc": "2026-12-13T15:01:35Z",
+      "uncached": true,
+      "query_cache_hits_delta": {
+        "coord_cache_hits_delta": 0,
+        "shard_cache_hits_delta": 0,
+        "total_cache_hits_delta": 0
+      },
+      "caches_dropped": [],
+      "parity_passed": 24,
+      "parity_failed": 0,
+      "parity_total": 24,
+      "summary_latency": {
+        "cold_p50_ms": 7.14,
+        "cold_p95_ms": 22.14,
+        "cold_mean_ms": 9.62,
+        "warm_p50_ms": 2.88,
+        "warm_p95_ms": 7.23,
+        "warm_mean_ms": 3.5
+      },
+      "peak_rss_mib": 0.0,
+      "telemetry": {
+        "nodes_sampled": 0,
+        "total_rss_mib": 0.0,
+        "per_node_rss_mib": {},
+        "gcs_range_gets": 0,
+        "gcs_bytes_read": 0
+      },
+      "queries": {
+        "A1": {
+          "id": "A1",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "4-Level Tenant: Coding Rust Failing Tests",
+          "cold_ms": 50.95,
+          "warm_median_ms": 3.04,
+          "warm_runs_ms": [
+            5.94,
+            2.98,
+            3.04
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=3744/3744, cost=75.8419/75.8419",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 42.108469,
+            "segments_scanned": 4,
+            "segments_pruned": 15,
+            "shards_queried": 4
+          }
+        },
+        "A2": {
+          "id": "A2",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "4-Level Tenant: Robotics Safety Stop & Torque > 85 Nm",
+          "cold_ms": 12.47,
+          "warm_median_ms": 1.99,
+          "warm_runs_ms": [
+            1.99,
+            2.35,
+            1.9
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=6954/6954, avg_torque=97.75/97.75",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 12.049038,
+            "segments_scanned": 4,
+            "segments_pruned": 15,
+            "shards_queried": 4
+          }
+        },
+        "A3": {
+          "id": "A3",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "4-Level Tenant: Voice Barge-In & TTFA > 500ms",
+          "cold_ms": 6.76,
+          "warm_median_ms": 1.72,
+          "warm_runs_ms": [
+            1.72,
+            1.74,
+            1.72
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=4970/4970, avg_ttfa=750.21/750.21",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 6.438314,
+            "segments_scanned": 4,
+            "segments_pruned": 15,
+            "shards_queried": 4
+          }
+        },
+        "A4": {
+          "id": "A4",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "4-Level Tenant: Mega-Elephant High-Cost Anthropic LLM",
+          "cold_ms": 4.47,
+          "warm_median_ms": 1.41,
+          "warm_runs_ms": [
+            1.83,
+            1.38,
+            1.41
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=9044/9044, tokens=70972946/70972946",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 4.166186,
+            "segments_scanned": 4,
+            "segments_pruned": 15,
+            "shards_queried": 4
+          }
+        },
+        "A5": {
+          "id": "A5",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "Rare 0.002% Fulltext Needle #1 (Robotics Emergency)",
+          "cold_ms": 13.02,
+          "warm_median_ms": 1.75,
+          "warm_runs_ms": [
+            1.75,
+            2.08,
+            1.51
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=20/20",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 12.762777,
+            "segments_scanned": 10,
+            "segments_pruned": 9,
+            "shards_queried": 4
+          }
+        },
+        "A6": {
+          "id": "A6",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "Rare 0.002% Fulltext Needle #2 (Coding Segfault)",
+          "cold_ms": 3.48,
+          "warm_median_ms": 1.57,
+          "warm_runs_ms": [
+            1.44,
+            1.57,
+            1.63
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=20/20",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 3.254907,
+            "segments_scanned": 8,
+            "segments_pruned": 11,
+            "shards_queried": 4
+          }
+        },
+        "A7": {
+          "id": "A7",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "Rare 0.002% Attribute Value Search (ANY_ATTR_CONTAINS)",
+          "cold_ms": 3.92,
+          "warm_median_ms": 1.27,
+          "warm_runs_ms": [
+            1.21,
+            1.27,
+            1.29
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=20/20",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 3.689616,
+            "segments_scanned": 10,
+            "segments_pruned": 9,
+            "shards_queried": 4
+          }
+        },
+        "A8": {
+          "id": "A8",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "Cross-Org/Workspace/Customer Zero-Leak Isolation Gate",
+          "cold_ms": 3.45,
+          "warm_median_ms": 1.05,
+          "warm_runs_ms": [
+            1.05,
+            5.62,
+            0.91
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=0/0",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 3.209287,
+            "segments_scanned": 8,
+            "segments_pruned": 11,
+            "shards_queried": 4
+          }
+        },
+        "B1": {
+          "id": "B1",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster Full KPI + P50/P95/P99 Rollup",
+          "cold_ms": 8.47,
+          "warm_median_ms": 2.88,
+          "warm_runs_ms": [
+            2.88,
+            2.88,
+            3.07
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=24175/24175, errs=802/802, p95=1729.0/1729.0",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 8.108722,
+            "segments_scanned": 1,
+            "segments_pruned": 4,
+            "shards_queried": 1
+          }
+        },
+        "B2": {
+          "id": "B2",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster GROUP BY observation_type",
+          "cold_ms": 4.41,
+          "warm_median_ms": 2.87,
+          "warm_runs_ms": [
+            2.77,
+            2.87,
+            2.92
+          ],
+          "row_count": 8,
+          "parity_ok": true,
+          "parity_note": "groups=8/8 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 4.163456,
+            "segments_scanned": 1,
+            "segments_pruned": 4,
+            "shards_queried": 1
+          }
+        },
+        "B3": {
+          "id": "B3",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster Parent-Child Agent Graph Self-JOIN",
+          "cold_ms": 10.17,
+          "warm_median_ms": 4.48,
+          "warm_runs_ms": [
+            4.48,
+            4.62,
+            4.43
+          ],
+          "row_count": 64,
+          "parity_ok": true,
+          "parity_note": "total_edges=24174/24174, pairs=64 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 9.68365,
+            "segments_scanned": 1,
+            "segments_pruned": 4,
+            "shards_queried": 1
+          }
+        },
+        "B4": {
+          "id": "B4",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster Top-50 Slowest Spans",
+          "cold_ms": 8.63,
+          "warm_median_ms": 3.64,
+          "warm_runs_ms": [
+            3.93,
+            3.48,
+            3.64
+          ],
+          "row_count": 50,
+          "parity_ok": true,
+          "parity_note": "top50 exact (max=49184ms)",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 8.264911999999999,
+            "segments_scanned": 1,
+            "segments_pruned": 4,
+            "shards_queried": 1
+          }
+        },
+        "B5": {
+          "id": "B5",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster Minute Needle Attribute",
+          "cold_ms": 2.22,
+          "warm_median_ms": 1.63,
+          "warm_runs_ms": [
+            1.51,
+            1.63,
+            1.63
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=4/4, cost=0.0521/0.0521",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 1.9539380000000002,
+            "segments_scanned": 1,
+            "segments_pruned": 4,
+            "shards_queried": 1
+          }
+        },
+        "B6": {
+          "id": "B6",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "TRAJECTORY Pattern Match across 20 Monster Traces (Native vs Multi-CTE)",
+          "cold_ms": 23.46,
+          "warm_median_ms": 10.2,
+          "warm_runs_ms": [
+            10.76,
+            9.5,
+            10.2
+          ],
+          "row_count": 12,
+          "parity_ok": true,
+          "parity_note": "matched_traces=12/12, spans=128123/128123",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 23.052398,
+            "segments_scanned": 13,
+            "segments_pruned": 6,
+            "shards_queried": 4
+          }
+        },
+        "B7": {
+          "id": "B7",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "Cross-Monster-Trace Leaderboard (All 20 Traces / 2M Spans)",
+          "cold_ms": 7.52,
+          "warm_median_ms": 5.35,
+          "warm_runs_ms": [
+            5.2,
+            5.49,
+            5.35
+          ],
+          "row_count": 20,
+          "parity_ok": true,
+          "parity_note": "all 20 monster traces exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 7.030493,
+            "segments_scanned": 13,
+            "segments_pruned": 6,
+            "shards_queried": 4
+          }
+        },
+        "B8": {
+          "id": "B8",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster #2 (Robotics) Safety & Torque by Model",
+          "cold_ms": 3.44,
+          "warm_median_ms": 2.34,
+          "warm_runs_ms": [
+            2.3,
+            2.34,
+            2.61
+          ],
+          "row_count": 4,
+          "parity_ok": true,
+          "parity_note": "models=4 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 3.034637,
+            "segments_scanned": 1,
+            "segments_pruned": 4,
+            "shards_queried": 1
+          }
+        },
+        "C1": {
+          "id": "C1",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Coding Fleet: Failure Rates by (code.repo, code.lang)",
+          "cold_ms": 13.5,
+          "warm_median_ms": 5.32,
+          "warm_runs_ms": [
+            5.32,
+            5.68,
+            5.2
+          ],
+          "row_count": 24,
+          "parity_ok": true,
+          "parity_note": "groups=24 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 13.091587,
+            "segments_scanned": 11,
+            "segments_pruned": 8,
+            "shards_queried": 4
+          }
+        },
+        "C2": {
+          "id": "C2",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Robotics Fleet: Safety, Torque, Battery & LiDAR by (fleet_id, model)",
+          "cold_ms": 14.63,
+          "warm_median_ms": 7.33,
+          "warm_runs_ms": [
+            7.08,
+            7.33,
+            8.88
+          ],
+          "row_count": 16,
+          "parity_ok": true,
+          "parity_note": "groups=16 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 14.291096,
+            "segments_scanned": 12,
+            "segments_pruned": 7,
+            "shards_queried": 4
+          }
+        },
+        "C3": {
+          "id": "C3",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Voice Fleet: TTFA P95, WER & Barge-In by (audio.codec, deploy.region)",
+          "cold_ms": 9.93,
+          "warm_median_ms": 6.19,
+          "warm_runs_ms": [
+            6.19,
+            8.25,
+            5.95
+          ],
+          "row_count": 16,
+          "parity_ok": true,
+          "parity_note": "groups=16 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 9.6038,
+            "segments_scanned": 8,
+            "segments_pruned": 11,
+            "shards_queried": 4
+          }
+        },
+        "C4": {
+          "id": "C4",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Mega-Elephant: Hourly Dashboard Timeseries",
+          "cold_ms": 9.17,
+          "warm_median_ms": 5.24,
+          "warm_runs_ms": [
+            5.49,
+            5.23,
+            5.24
+          ],
+          "row_count": 720,
+          "parity_ok": true,
+          "parity_note": "hours=720, spans=98305 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 7.402563,
+            "segments_scanned": 4,
+            "segments_pruned": 15,
+            "shards_queried": 4
+          }
+        },
+        "C5": {
+          "id": "C5",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Eval Scores Point Lookup on 250k-Span Ultra-Monster Trace",
+          "cold_ms": 4.03,
+          "warm_median_ms": 1.28,
+          "warm_runs_ms": [
+            1.32,
+            1.13,
+            1.28
+          ],
+          "row_count": 8,
+          "parity_ok": true,
+          "parity_note": "eval_names=8 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 3.587757,
+            "segments_scanned": 0,
+            "segments_pruned": 5,
+            "shards_queried": 1
+          }
+        },
+        "C6": {
+          "id": "C6",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Eval Scores Fleet Pass-Rate by Eval Name (2M Scores)",
+          "cold_ms": 1.47,
+          "warm_median_ms": 1.24,
+          "warm_runs_ms": [
+            1.27,
+            1.24,
+            1.21
+          ],
+          "row_count": 8,
+          "parity_ok": true,
+          "parity_note": "eval_names=8 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 1.120089,
+            "segments_scanned": 0,
+            "segments_pruned": 19,
+            "shards_queried": 4
+          }
+        },
+        "C7": {
+          "id": "C7",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Users Top-50 Rollup on Mega-Elephant Customer",
+          "cold_ms": 5.24,
+          "warm_median_ms": 3.52,
+          "warm_runs_ms": [
+            3.27,
+            6.91,
+            3.52
+          ],
+          "row_count": 50,
+          "parity_ok": true,
+          "parity_note": "top50 users exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 4.927165,
+            "segments_scanned": 4,
+            "segments_pruned": 15,
+            "shards_queried": 4
+          }
+        },
+        "C8": {
+          "id": "C8",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Sessions Top-50 Rollup on Mega-Elephant Customer",
+          "cold_ms": 5.98,
+          "warm_median_ms": 6.67,
+          "warm_runs_ms": [
+            5.57,
+            6.7,
+            6.67
+          ],
+          "row_count": 50,
+          "parity_ok": true,
+          "parity_note": "top50 sessions exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 5.503883999999999,
+            "segments_scanned": 4,
+            "segments_pruned": 15,
+            "shards_queried": 4
+          }
+        }
+      },
+      "cat_d_stress": null
+    },
+    "ch_hot": {
+      "target": "ch_hot",
+      "label": "ClickHouse Hot SSD",
+      "measured_at_utc": "2026-12-13T15:01:38Z",
+      "uncached": true,
+      "query_cache_hits_delta": null,
+      "caches_dropped": [],
+      "parity_passed": 24,
+      "parity_failed": 0,
+      "parity_total": 24,
+      "summary_latency": {
+        "cold_p50_ms": 12.96,
+        "cold_p95_ms": 64.48,
+        "cold_mean_ms": 19.54,
+        "warm_p50_ms": 13.44,
+        "warm_p95_ms": 39.79,
+        "warm_mean_ms": 17.0
+      },
+      "peak_rss_mib": 4786.11,
+      "telemetry": {
+        "peak_rss_mib": 4786.11
+      },
+      "queries": {
+        "A1": {
+          "id": "A1",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "4-Level Tenant: Coding Rust Failing Tests",
+          "cold_ms": 26.71,
+          "warm_median_ms": 23.03,
+          "warm_runs_ms": [
+            23.03,
+            22.87,
+            73.2
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=3744/3744, cost=75.8419/75.8419",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 24.861,
+            "rows_read": 96917,
+            "bytes_read": 68924478
+          }
+        },
+        "A2": {
+          "id": "A2",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "4-Level Tenant: Robotics Safety Stop & Torque > 85 Nm",
+          "cold_ms": 12.82,
+          "warm_median_ms": 13.13,
+          "warm_runs_ms": [
+            12.39,
+            13.13,
+            38.84
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=6954/6954, avg_torque=97.75/97.75",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 11.983,
+            "rows_read": 113637,
+            "bytes_read": 37197449
+          }
+        },
+        "A3": {
+          "id": "A3",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "4-Level Tenant: Voice Barge-In & TTFA > 500ms",
+          "cold_ms": 13.09,
+          "warm_median_ms": 11.48,
+          "warm_runs_ms": [
+            11.48,
+            10.63,
+            34.95
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=4970/4970, avg_ttfa=750.21/750.21",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 12.177,
+            "rows_read": 46330,
+            "bytes_read": 12747778
+          }
+        },
+        "A4": {
+          "id": "A4",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "4-Level Tenant: Mega-Elephant High-Cost Anthropic LLM",
+          "cold_ms": 19.88,
+          "warm_median_ms": 22.55,
+          "warm_runs_ms": [
+            20.23,
+            22.55,
+            45.67
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=9044/9044, tokens=70972946/70972946",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 19.255,
+            "rows_read": 103200,
+            "bytes_read": 53478417
+          }
+        },
+        "A5": {
+          "id": "A5",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "Rare 0.002% Fulltext Needle #1 (Robotics Emergency)",
+          "cold_ms": 74.6,
+          "warm_median_ms": 41.37,
+          "warm_runs_ms": [
+            50.84,
+            40.57,
+            41.37
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=20/20",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 73.528,
+            "rows_read": 1000000,
+            "bytes_read": 1309943977
+          }
+        },
+        "A6": {
+          "id": "A6",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "Rare 0.002% Fulltext Needle #2 (Coding Segfault)",
+          "cold_ms": 70.42,
+          "warm_median_ms": 46.37,
+          "warm_runs_ms": [
+            55.24,
+            46.37,
+            46.25
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=20/20",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 69.576,
+            "rows_read": 1000000,
+            "bytes_read": 1309943977
+          }
+        },
+        "A7": {
+          "id": "A7",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "Rare 0.002% Attribute Value Search (ANY_ATTR_CONTAINS)",
+          "cold_ms": 23.16,
+          "warm_median_ms": 22.69,
+          "warm_runs_ms": [
+            22.69,
+            22.01,
+            23.81
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=20/20",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 22.507,
+            "rows_read": 1000000,
+            "bytes_read": 433543804
+          }
+        },
+        "A8": {
+          "id": "A8",
+          "category": "Cat A: 4-Level Tenant & Minute Attrs",
+          "name": "Cross-Org/Workspace/Customer Zero-Leak Isolation Gate",
+          "cold_ms": 8.94,
+          "warm_median_ms": 3.34,
+          "warm_runs_ms": [
+            3.34,
+            2.53,
+            18.62
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=0/0",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 8.387,
+            "rows_read": 775979,
+            "bytes_read": 121052700
+          }
+        },
+        "B1": {
+          "id": "B1",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster Full KPI + P50/P95/P99 Rollup",
+          "cold_ms": 7.88,
+          "warm_median_ms": 8.0,
+          "warm_runs_ms": [
+            8.0,
+            7.05,
+            34.4
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=24175/24175, errs=802/802, p95=1730.0/1729.0",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 7.383,
+            "rows_read": 27420,
+            "bytes_read": 2651388
+          }
+        },
+        "B2": {
+          "id": "B2",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster GROUP BY observation_type",
+          "cold_ms": 7.02,
+          "warm_median_ms": 7.32,
+          "warm_runs_ms": [
+            7.32,
+            6.73,
+            32.66
+          ],
+          "row_count": 8,
+          "parity_ok": true,
+          "parity_note": "groups=8/8 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 6.304,
+            "rows_read": 27420,
+            "bytes_read": 2459448
+          }
+        },
+        "B3": {
+          "id": "B3",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster Parent-Child Agent Graph Self-JOIN",
+          "cold_ms": 14.95,
+          "warm_median_ms": 15.65,
+          "warm_runs_ms": [
+            15.65,
+            14.41,
+            38.4
+          ],
+          "row_count": 64,
+          "parity_ok": true,
+          "parity_note": "total_edges=24174/24174, pairs=64 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 14.197,
+            "rows_read": 54840,
+            "bytes_read": 5241424
+          }
+        },
+        "B4": {
+          "id": "B4",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster Top-50 Slowest Spans",
+          "cold_ms": 7.41,
+          "warm_median_ms": 7.16,
+          "warm_runs_ms": [
+            7.69,
+            6.67,
+            7.16
+          ],
+          "row_count": 50,
+          "parity_ok": true,
+          "parity_note": "top50 exact (max=49184ms)",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 6.377,
+            "rows_read": 54840,
+            "bytes_read": 3172368
+          }
+        },
+        "B5": {
+          "id": "B5",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster Minute Needle Attribute",
+          "cold_ms": 12.09,
+          "warm_median_ms": 12.84,
+          "warm_runs_ms": [
+            12.84,
+            12.28,
+            33.02
+          ],
+          "row_count": 1,
+          "parity_ok": true,
+          "parity_note": "cnt=4/4, cost=0.0521/0.0521",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 11.569,
+            "rows_read": 27420,
+            "bytes_read": 14754478
+          }
+        },
+        "B6": {
+          "id": "B6",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "TRAJECTORY Pattern Match across 20 Monster Traces (Native vs Multi-CTE)",
+          "cold_ms": 30.84,
+          "warm_median_ms": 30.82,
+          "warm_runs_ms": [
+            51.06,
+            28.51,
+            30.82
+          ],
+          "row_count": 12,
+          "parity_ok": true,
+          "parity_note": "matched_traces=12/12, spans=128123/128123",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 29.5,
+            "rows_read": 2085008,
+            "bytes_read": 85811700
+          }
+        },
+        "B7": {
+          "id": "B7",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "Cross-Monster-Trace Leaderboard (All 20 Traces / 2M Spans)",
+          "cold_ms": 11.29,
+          "warm_median_ms": 13.74,
+          "warm_runs_ms": [
+            13.74,
+            9.16,
+            34.82
+          ],
+          "row_count": 20,
+          "parity_ok": true,
+          "parity_note": "all 20 monster traces exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 8.833,
+            "rows_read": 382245,
+            "bytes_read": 19843879
+          }
+        },
+        "B8": {
+          "id": "B8",
+          "category": "Cat B: Monster Traces (250k Spans/Trace)",
+          "name": "250k-Span Ultra-Monster #2 (Robotics) Safety & Torque by Model",
+          "cold_ms": 19.97,
+          "warm_median_ms": 18.06,
+          "warm_runs_ms": [
+            18.06,
+            17.03,
+            46.31
+          ],
+          "row_count": 4,
+          "parity_ok": true,
+          "parity_note": "models=4 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 18.873,
+            "rows_read": 40276,
+            "bytes_read": 21044012
+          }
+        },
+        "C1": {
+          "id": "C1",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Coding Fleet: Failure Rates by (code.repo, code.lang)",
+          "cold_ms": 21.92,
+          "warm_median_ms": 24.88,
+          "warm_runs_ms": [
+            24.88,
+            21.61,
+            47.26
+          ],
+          "row_count": 24,
+          "parity_ok": true,
+          "parity_note": "groups=24 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 20.955,
+            "rows_read": 458385,
+            "bytes_read": 227291172
+          }
+        },
+        "C2": {
+          "id": "C2",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Robotics Fleet: Safety, Torque, Battery & LiDAR by (fleet_id, model)",
+          "cold_ms": 23.53,
+          "warm_median_ms": 26.16,
+          "warm_runs_ms": [
+            24.44,
+            26.16,
+            53.27
+          ],
+          "row_count": 16,
+          "parity_ok": true,
+          "parity_note": "groups=16 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 22.486,
+            "rows_read": 433916,
+            "bytes_read": 234349758
+          }
+        },
+        "C3": {
+          "id": "C3",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Voice Fleet: TTFA P95, WER & Barge-In by (audio.codec, deploy.region)",
+          "cold_ms": 24.07,
+          "warm_median_ms": 23.4,
+          "warm_runs_ms": [
+            23.4,
+            20.15,
+            50.88
+          ],
+          "row_count": 16,
+          "parity_ok": true,
+          "parity_note": "groups=16 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 22.93,
+            "rows_read": 401817,
+            "bytes_read": 201752943
+          }
+        },
+        "C4": {
+          "id": "C4",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Mega-Elephant: Hourly Dashboard Timeseries",
+          "cold_ms": 11.94,
+          "warm_median_ms": 10.61,
+          "warm_runs_ms": [
+            10.61,
+            10.1,
+            33.33
+          ],
+          "row_count": 720,
+          "parity_ok": true,
+          "parity_note": "hours=720, spans=98305 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 10.488,
+            "rows_read": 103200,
+            "bytes_read": 9588660
+          }
+        },
+        "C5": {
+          "id": "C5",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Eval Scores Point Lookup on 250k-Span Ultra-Monster Trace",
+          "cold_ms": 6.1,
+          "warm_median_ms": 5.57,
+          "warm_runs_ms": [
+            5.57,
+            4.97,
+            30.66
+          ],
+          "row_count": 8,
+          "parity_ok": true,
+          "parity_note": "eval_names=8 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 5.542,
+            "rows_read": 65536,
+            "bytes_read": 1083868
+          }
+        },
+        "C6": {
+          "id": "C6",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Eval Scores Fleet Pass-Rate by Eval Name (2M Scores)",
+          "cold_ms": 4.83,
+          "warm_median_ms": 4.55,
+          "warm_runs_ms": [
+            4.09,
+            4.57,
+            4.55
+          ],
+          "row_count": 8,
+          "parity_ok": true,
+          "parity_note": "eval_names=8 exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 4.06,
+            "rows_read": 200000,
+            "bytes_read": 2000000
+          }
+        },
+        "C7": {
+          "id": "C7",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Users Top-50 Rollup on Mega-Elephant Customer",
+          "cold_ms": 7.17,
+          "warm_median_ms": 7.42,
+          "warm_runs_ms": [
+            7.23,
+            7.42,
+            7.91
+          ],
+          "row_count": 50,
+          "parity_ok": true,
+          "parity_note": "top50 users exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 6.563,
+            "rows_read": 103200,
+            "bytes_read": 9487416
+          }
+        },
+        "C8": {
+          "id": "C8",
+          "category": "Cat C: Multi-Domain Fleet & Eval Scores",
+          "name": "Sessions Top-50 Rollup on Mega-Elephant Customer",
+          "cold_ms": 8.45,
+          "warm_median_ms": 7.98,
+          "warm_runs_ms": [
+            7.98,
+            7.73,
+            34.67
+          ],
+          "row_count": 50,
+          "parity_ok": true,
+          "parity_note": "top50 sessions exact",
+          "error": null,
+          "meta": {
+            "server_elapsed_ms": 7.843,
+            "rows_read": 103200,
+            "bytes_read": 9487416
+          }
+        }
+      },
+      "cat_d_stress": null
+    }
+  },
+  "pairwise_parity": {
+    "traject_hot_vs_ch_hot": {
+      "compared": 24,
+      "exact_matches": 24,
+      "mismatches": [],
+      "pass": true
+    }
+  },
+  "tco": {
+    "pricing_model": {
+      "gcs_standard_usd_per_gb_mo": 0.02,
+      "ssd_pd_usd_per_gb_mo": 0.17,
+      "compute_vcpu_usd_mo": 30.84,
+      "compute_ram_gib_usd_mo": 4.13
+    },
+    "measured_storage": {
+      "traject_hot": {
+        "target": "traject_hot",
+        "label": "TrajectDB Hot SSD (8-Shard)",
+        "raw_gb": 2.76,
+        "stored_gb": 3.315,
+        "local_ssd_gb": 3.315,
+        "gcs_gb": 0.0,
+        "compression_ratio": 0.83,
+        "peak_rss_gib": 0.0,
+        "measured_storage_cost_usd_mo": 0.56,
+        "boot_time_secs": null,
+        "ingest_elapsed_secs": 153.648
+      },
+      "ch_hot": {
+        "target": "ch_hot",
+        "label": "ClickHouse Hot SSD",
+        "raw_gb": 2.76,
+        "stored_gb": 0.117,
+        "local_ssd_gb": 0.117,
+        "gcs_gb": 0.0,
+        "compression_ratio": 23.65,
+        "peak_rss_gib": 4.67,
+        "measured_storage_cost_usd_mo": 0.02,
+        "boot_time_secs": null,
+        "ingest_elapsed_secs": 12.212
+      },
+      "traject_cold": {
+        "target": "traject_cold",
+        "label": "TrajectDB Cold GCS (Stateless)",
+        "raw_gb": 2.76,
+        "stored_gb": 3.315,
+        "local_ssd_gb": 0.0,
+        "gcs_gb": 3.315,
+        "compression_ratio": 0.83,
+        "peak_rss_gib": 0.0,
+        "measured_storage_cost_usd_mo": 0.07,
+        "boot_time_secs": null,
+        "ingest_elapsed_secs": null
+      },
+      "ch_cold": {
+        "target": "ch_cold",
+        "label": "ClickHouse Cold GCS",
+        "raw_gb": 2.76,
+        "stored_gb": 0.0,
+        "local_ssd_gb": 0.0,
+        "gcs_gb": 0.0,
+        "compression_ratio": null,
+        "peak_rss_gib": 0.0,
+        "measured_storage_cost_usd_mo": 0.0,
+        "boot_time_secs": null,
+        "ingest_elapsed_secs": null
+      }
+    },
+    "tco_projections": [
+      {
+        "tier": "10.34M Spans (Measured 200x)",
+        "mode": "Measured",
+        "raw_gb": 2.76,
+        "spans": 1000000,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 3.33,
+            "ssd_gb": 3.33,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 0.57,
+            "est_vcpus": 16,
+            "est_ram_gib": 64,
+            "compute_cost_usd_mo": 757.92,
+            "total_tco_usd_mo": 758.48
+          },
+          "ch_hot": {
+            "stored_gb": 0.12,
+            "ssd_gb": 0.12,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 0.02,
+            "est_vcpus": 16,
+            "est_ram_gib": 64,
+            "compute_cost_usd_mo": 757.92,
+            "total_tco_usd_mo": 757.94
+          },
+          "traject_cold": {
+            "stored_gb": 3.33,
+            "ssd_gb": 0.0,
+            "gcs_gb": 3.33,
+            "storage_cost_usd_mo": 0.07,
+            "est_vcpus": 8,
+            "est_ram_gib": 16,
+            "compute_cost_usd_mo": 312.85,
+            "total_tco_usd_mo": 312.92
+          },
+          "ch_cold": null
+        }
+      },
+      {
+        "tier": "200M Spans (~4 TB Raw)",
+        "mode": "Linearly Projected",
+        "raw_gb": 4000.0,
+        "spans": 200000000,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 4819.28,
+            "ssd_gb": 4819.28,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 819.28,
+            "est_vcpus": 104,
+            "est_ram_gib": 416,
+            "compute_cost_usd_mo": 4926.45,
+            "total_tco_usd_mo": 5745.73
+          },
+          "ch_hot": {
+            "stored_gb": 169.13,
+            "ssd_gb": 169.13,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 28.75,
+            "est_vcpus": 16,
+            "est_ram_gib": 3048,
+            "compute_cost_usd_mo": 13087.21,
+            "total_tco_usd_mo": 13115.96
+          },
+          "traject_cold": {
+            "stored_gb": 4819.28,
+            "ssd_gb": 0.0,
+            "gcs_gb": 4819.28,
+            "storage_cost_usd_mo": 96.39,
+            "est_vcpus": 72,
+            "est_ram_gib": 144,
+            "compute_cost_usd_mo": 2815.64,
+            "total_tco_usd_mo": 2912.02
+          },
+          "ch_cold": null
+        }
+      },
+      {
+        "tier": "1B Spans (~20 TB Raw)",
+        "mode": "Linearly Projected",
+        "raw_gb": 20000.0,
+        "spans": 1000000000,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 24096.39,
+            "ssd_gb": 24096.39,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 4096.39,
+            "est_vcpus": 488,
+            "est_ram_gib": 1952,
+            "compute_cost_usd_mo": 23116.41,
+            "total_tco_usd_mo": 27212.8
+          },
+          "ch_hot": {
+            "stored_gb": 845.67,
+            "ssd_gb": 845.67,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 143.76,
+            "est_vcpus": 48,
+            "est_ram_gib": 15238,
+            "compute_cost_usd_mo": 64440.81,
+            "total_tco_usd_mo": 64584.57
+          },
+          "traject_cold": {
+            "stored_gb": 24096.39,
+            "ssd_gb": 0.0,
+            "gcs_gb": 24096.39,
+            "storage_cost_usd_mo": 481.93,
+            "est_vcpus": 328,
+            "est_ram_gib": 656,
+            "compute_cost_usd_mo": 12826.8,
+            "total_tco_usd_mo": 13308.73
+          },
+          "ch_cold": null
+        }
+      },
+      {
+        "tier": "10 TB Raw (~360M Spans)",
+        "mode": "Linearly Projected",
+        "raw_gb": 10000.0,
+        "spans": 3625269079,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 12048.19,
+            "ssd_gb": 12048.19,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 2048.19,
+            "est_vcpus": 248,
+            "est_ram_gib": 992,
+            "compute_cost_usd_mo": 11747.69,
+            "total_tco_usd_mo": 13795.88
+          },
+          "ch_hot": {
+            "stored_gb": 422.83,
+            "ssd_gb": 422.83,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 71.88,
+            "est_vcpus": 32,
+            "est_ram_gib": 7619,
+            "compute_cost_usd_mo": 32467.14,
+            "total_tco_usd_mo": 32539.03
+          },
+          "traject_cold": {
+            "stored_gb": 12048.19,
+            "ssd_gb": 0.0,
+            "gcs_gb": 12048.19,
+            "storage_cost_usd_mo": 240.96,
+            "est_vcpus": 168,
+            "est_ram_gib": 336,
+            "compute_cost_usd_mo": 6569.82,
+            "total_tco_usd_mo": 6810.79
+          },
+          "ch_cold": null
+        }
+      },
+      {
+        "tier": "100 TB Raw (~3.6B Spans)",
+        "mode": "Linearly Projected",
+        "raw_gb": 100000.0,
+        "spans": 36252690790,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 120481.93,
+            "ssd_gb": 120481.93,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 20481.93,
+            "est_vcpus": 2416,
+            "est_ram_gib": 9664,
+            "compute_cost_usd_mo": 114445.2,
+            "total_tco_usd_mo": 134927.12
+          },
+          "ch_hot": {
+            "stored_gb": 4228.33,
+            "ssd_gb": 4228.33,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 718.82,
+            "est_vcpus": 208,
+            "est_ram_gib": 76186,
+            "compute_cost_usd_mo": 321200.55,
+            "total_tco_usd_mo": 321919.37
+          },
+          "traject_cold": {
+            "stored_gb": 120481.93,
+            "ssd_gb": 0.0,
+            "gcs_gb": 120481.93,
+            "storage_cost_usd_mo": 2409.64,
+            "est_vcpus": 1608,
+            "est_ram_gib": 3216,
+            "compute_cost_usd_mo": 62882.61,
+            "total_tco_usd_mo": 65292.25
+          },
+          "ch_cold": null
+        }
+      },
+      {
+        "tier": "1 PB Raw (~36B Spans)",
+        "mode": "Linearly Projected",
+        "raw_gb": 1000000.0,
+        "spans": 362526907907,
+        "engines": {
+          "traject_hot": {
+            "stored_gb": 1204819.28,
+            "ssd_gb": 1204819.28,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 204819.28,
+            "est_vcpus": 24104,
+            "est_ram_gib": 96416,
+            "compute_cost_usd_mo": 1141799.25,
+            "total_tco_usd_mo": 1346618.53
+          },
+          "ch_hot": {
+            "stored_gb": 42283.3,
+            "ssd_gb": 42283.3,
+            "gcs_gb": 0.0,
+            "storage_cost_usd_mo": 7188.16,
+            "est_vcpus": 1936,
+            "est_ram_gib": 761851,
+            "compute_cost_usd_mo": 3207527.04,
+            "total_tco_usd_mo": 3214715.2
+          },
+          "traject_cold": {
+            "stored_gb": 1204819.28,
+            "ssd_gb": 0.0,
+            "gcs_gb": 1204819.28,
+            "storage_cost_usd_mo": 24096.39,
+            "est_vcpus": 16072,
+            "est_ram_gib": 32144,
+            "compute_cost_usd_mo": 628513.24,
+            "total_tco_usd_mo": 652609.62
+          },
+          "ch_cold": null
+        }
+      }
+    ],
+    "linear_scaling_curve": [
+      {
+        "scale": "1x (Baseline)",
+        "status": "Measured",
+        "spans": 51707,
+        "raw_gb": 10.95,
+        "shards": 1,
+        "traject_stored_gb": 0.46,
+        "traject_ratio": 23.8,
+        "notes": "Single-node real-workload reference snapshot"
+      },
+      {
+        "scale": "20x (Distributed)",
+        "status": "Measured",
+        "spans": 1000000,
+        "raw_gb": 173.7,
+        "shards": 4,
+        "traject_stored_gb": 7.6,
+        "traject_ratio": 22.9,
+        "notes": "4-shard distributed cluster + GCS publish"
+      },
+      {
+        "scale": "200x (This Run)",
+        "status": "Measured",
+        "spans": 1000000,
+        "raw_gb": 2.76,
+        "shards": 4,
+        "traject_stored_gb": 3.315,
+        "traject_ratio": 0.83,
+        "traject_hot_p50_ms": 2.88,
+        "traject_cold_p50_ms": null,
+        "notes": "8-shard Multi-Agent + 20 Monster Traces (250k spans/trace) vs ClickHouse Hot & Cold"
+      },
+      {
+        "scale": "10 TB Raw",
+        "status": "Linearly Projected",
+        "spans": 3625269079,
+        "raw_gb": 10000.0,
+        "shards": 14502,
+        "traject_stored_gb": 12048.2,
+        "traject_ratio": 0.83,
+        "notes": "Derived linearly from measured 200x ratio (0.83x) & per-shard footprint"
+      },
+      {
+        "scale": "100 TB Raw",
+        "status": "Linearly Projected",
+        "spans": 36252690790,
+        "raw_gb": 100000.0,
+        "shards": 145011,
+        "traject_stored_gb": 120481.9,
+        "traject_ratio": 0.83,
+        "notes": "Derived linearly from measured 200x ratio (0.83x) & per-shard footprint"
+      },
+      {
+        "scale": "1 PB Raw",
+        "status": "Linearly Projected",
+        "spans": 362526907907,
+        "raw_gb": 1000000.0,
+        "shards": 1450108,
+        "traject_stored_gb": 1204819.3,
+        "traject_ratio": 0.83,
+        "notes": "Derived linearly from measured 200x ratio (0.83x) & per-shard footprint"
+      }
+    ]
+  }
+}

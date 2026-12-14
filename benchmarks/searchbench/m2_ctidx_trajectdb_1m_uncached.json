@@ -1,0 +1,3554 @@
+{
+  "binary": "target/release/trajectdb",
+  "parquet": "benchmarks/searchbench/data/otel_logs_1m/part_000.parquet",
+  "row_count": 1000000,
+  "storage_backend": "local_disk",
+  "stored_bytes": 47906016,
+  "stored_mib": 45.69,
+  "layout": {
+    "num_segments": 1,
+    "active_seg_ids": [
+      68
+    ],
+    "ctseg_files": 1,
+    "ctidx_files": 1,
+    "ctseg_bytes": 25090357,
+    "ctidx_bytes": 22813879,
+    "ctseg_mib": 23.93,
+    "ctidx_mib": 21.76
+  },
+  "benchmark_config": {
+    "cold_restart_mode": "query",
+    "query_cache_disabled": true,
+    "query_cache_hits_observed": 0,
+    "os_page_cache_dropped": false,
+    "tries": 3,
+    "rounds": 3
+  },
+  "geomean_ms": {
+    "all_92_cold": 4.91,
+    "all_92_hot": 3.31
+  },
+  "ddl": {},
+  "ingest": {},
+  "summary": {
+    "EXACT_MATCH": 92,
+    "MISMATCH": 0,
+    "PARSE_ERROR": 0,
+    "EXEC_ERROR": 0,
+    "TIMEOUT": 0,
+    "OK": 0,
+    "NO_ORACLE": 0
+  },
+  "results": {
+    "Q01": {
+      "id": "Q01",
+      "task": "count",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "detail": "count=101481",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        101481
+      ],
+      "timings_ms": [
+        0.72,
+        0.38,
+        0.31
+      ],
+      "cold_ms": 0.72,
+      "hot_ms": 0.31,
+      "rounds_timings_ms": [
+        [
+          1.76,
+          0.34,
+          0.31
+        ],
+        [
+          0.47,
+          0.38,
+          0.28
+        ],
+        [
+          0.72,
+          0.49,
+          0.43
+        ]
+      ]
+    },
+    "Q02": {
+      "id": "Q02",
+      "task": "count",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "detail": "count=1744",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1744
+      ],
+      "timings_ms": [
+        0.9,
+        0.5,
+        0.43
+      ],
+      "cold_ms": 0.9,
+      "hot_ms": 0.43,
+      "rounds_timings_ms": [
+        [
+          0.91,
+          0.5,
+          0.44
+        ],
+        [
+          0.86,
+          0.54,
+          0.39
+        ],
+        [
+          0.9,
+          0.41,
+          0.43
+        ]
+      ]
+    },
+    "Q03": {
+      "id": "Q03",
+      "task": "count",
+      "filter": "and",
+      "status": "EXACT_MATCH",
+      "detail": "count=62029",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        62029
+      ],
+      "timings_ms": [
+        1.37,
+        1.07,
+        1.02
+      ],
+      "cold_ms": 1.37,
+      "hot_ms": 1.02,
+      "rounds_timings_ms": [
+        [
+          2.41,
+          1.29,
+          1.22
+        ],
+        [
+          1.37,
+          1.07,
+          1.02
+        ],
+        [
+          1.29,
+          0.98,
+          0.95
+        ]
+      ]
+    },
+    "Q04": {
+      "id": "Q04",
+      "task": "count",
+      "filter": "and",
+      "status": "EXACT_MATCH",
+      "detail": "count=50798",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        50798
+      ],
+      "timings_ms": [
+        2.01,
+        1.68,
+        1.6
+      ],
+      "cold_ms": 2.01,
+      "hot_ms": 1.6,
+      "rounds_timings_ms": [
+        [
+          2.09,
+          1.4,
+          1.3
+        ],
+        [
+          1.97,
+          1.74,
+          1.62
+        ],
+        [
+          2.01,
+          1.68,
+          1.6
+        ]
+      ]
+    },
+    "Q05": {
+      "id": "Q05",
+      "task": "count",
+      "filter": "and",
+      "status": "EXACT_MATCH",
+      "detail": "count=1071",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1071
+      ],
+      "timings_ms": [
+        1.33,
+        0.66,
+        0.58
+      ],
+      "cold_ms": 1.33,
+      "hot_ms": 0.58,
+      "rounds_timings_ms": [
+        [
+          1.85,
+          0.66,
+          0.57
+        ],
+        [
+          0.87,
+          0.6,
+          0.58
+        ],
+        [
+          1.33,
+          0.91,
+          0.83
+        ]
+      ]
+    },
+    "Q06": {
+      "id": "Q06",
+      "task": "count",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "count=137116",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        137116
+      ],
+      "timings_ms": [
+        1.96,
+        1.61,
+        1.5
+      ],
+      "cold_ms": 1.96,
+      "hot_ms": 1.5,
+      "rounds_timings_ms": [
+        [
+          1.77,
+          1.28,
+          1.23
+        ],
+        [
+          2.73,
+          2.22,
+          2.05
+        ],
+        [
+          1.96,
+          1.61,
+          1.5
+        ]
+      ]
+    },
+    "Q07": {
+      "id": "Q07",
+      "task": "count",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "count=80270",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        80270
+      ],
+      "timings_ms": [
+        1.85,
+        0.93,
+        0.77
+      ],
+      "cold_ms": 1.85,
+      "hot_ms": 0.77,
+      "rounds_timings_ms": [
+        [
+          1.34,
+          0.93,
+          0.77
+        ],
+        [
+          2.19,
+          0.61,
+          0.62
+        ],
+        [
+          1.85,
+          1.39,
+          1.14
+        ]
+      ]
+    },
+    "Q08": {
+      "id": "Q08",
+      "task": "count",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "count=12799",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        12799
+      ],
+      "timings_ms": [
+        1.4,
+        0.75,
+        0.6
+      ],
+      "cold_ms": 1.4,
+      "hot_ms": 0.6,
+      "rounds_timings_ms": [
+        [
+          1.4,
+          0.75,
+          0.6
+        ],
+        [
+          1.58,
+          1.07,
+          0.79
+        ],
+        [
+          0.86,
+          0.57,
+          0.55
+        ]
+      ]
+    },
+    "Q09": {
+      "id": "Q09",
+      "task": "count",
+      "filter": "or,minmatch",
+      "status": "EXACT_MATCH",
+      "detail": "count=93367",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        93367
+      ],
+      "timings_ms": [
+        4.1,
+        2.96,
+        2.8
+      ],
+      "cold_ms": 4.1,
+      "hot_ms": 2.8,
+      "rounds_timings_ms": [
+        [
+          4.1,
+          2.96,
+          2.8
+        ],
+        [
+          4.83,
+          3.78,
+          3.23
+        ],
+        [
+          3.35,
+          2.91,
+          2.62
+        ]
+      ]
+    },
+    "Q10": {
+      "id": "Q10",
+      "task": "count",
+      "filter": "phrase",
+      "status": "EXACT_MATCH",
+      "detail": "count=31323",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        31323
+      ],
+      "timings_ms": [
+        7.27,
+        5.22,
+        5.12
+      ],
+      "cold_ms": 7.27,
+      "hot_ms": 5.12,
+      "rounds_timings_ms": [
+        [
+          7.27,
+          5.22,
+          5.12
+        ],
+        [
+          6.34,
+          4.72,
+          4.44
+        ],
+        [
+          9.24,
+          7.02,
+          5.87
+        ]
+      ]
+    },
+    "Q11": {
+      "id": "Q11",
+      "task": "count",
+      "filter": "phrase",
+      "status": "EXACT_MATCH",
+      "detail": "count=31323",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        31323
+      ],
+      "timings_ms": [
+        14.84,
+        13.45,
+        13.31
+      ],
+      "cold_ms": 14.84,
+      "hot_ms": 13.31,
+      "rounds_timings_ms": [
+        [
+          14.84,
+          12.76,
+          13.31
+        ],
+        [
+          16.89,
+          14.13,
+          13.72
+        ],
+        [
+          14.02,
+          13.45,
+          12.15
+        ]
+      ]
+    },
+    "Q12": {
+      "id": "Q12",
+      "task": "count",
+      "filter": "phrase",
+      "status": "EXACT_MATCH",
+      "detail": "count=1071",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1071
+      ],
+      "timings_ms": [
+        1.98,
+        1.37,
+        1.09
+      ],
+      "cold_ms": 1.98,
+      "hot_ms": 1.09,
+      "rounds_timings_ms": [
+        [
+          2.1,
+          0.88,
+          0.8
+        ],
+        [
+          1.98,
+          1.47,
+          1.44
+        ],
+        [
+          1.41,
+          1.37,
+          1.09
+        ]
+      ]
+    },
+    "Q13": {
+      "id": "Q13",
+      "task": "count",
+      "filter": "phrase,proximity",
+      "status": "EXACT_MATCH",
+      "detail": "count=62029",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        62029
+      ],
+      "timings_ms": [
+        14.7,
+        11.68,
+        9.92
+      ],
+      "cold_ms": 14.7,
+      "hot_ms": 9.92,
+      "rounds_timings_ms": [
+        [
+          16.47,
+          11.8,
+          9.92
+        ],
+        [
+          11.25,
+          9.41,
+          9.61
+        ],
+        [
+          14.7,
+          11.68,
+          10.68
+        ]
+      ]
+    },
+    "Q14": {
+      "id": "Q14",
+      "task": "count",
+      "filter": "phrase,or",
+      "status": "EXACT_MATCH",
+      "detail": "count=91935",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        91935
+      ],
+      "timings_ms": [
+        15.05,
+        13.3,
+        13.15
+      ],
+      "cold_ms": 15.05,
+      "hot_ms": 13.15,
+      "rounds_timings_ms": [
+        [
+          16.22,
+          12.27,
+          11.86
+        ],
+        [
+          14.4,
+          14.58,
+          13.39
+        ],
+        [
+          15.05,
+          13.3,
+          13.15
+        ]
+      ]
+    },
+    "Q15": {
+      "id": "Q15",
+      "task": "count",
+      "filter": "phrase,and",
+      "status": "EXACT_MATCH",
+      "detail": "count=7260",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        7260
+      ],
+      "timings_ms": [
+        14.69,
+        13.16,
+        13.36
+      ],
+      "cold_ms": 14.69,
+      "hot_ms": 13.16,
+      "rounds_timings_ms": [
+        [
+          13.84,
+          12.21,
+          11.99
+        ],
+        [
+          17.26,
+          14.93,
+          15.12
+        ],
+        [
+          14.69,
+          13.16,
+          13.36
+        ]
+      ]
+    },
+    "Q16": {
+      "id": "Q16",
+      "task": "count",
+      "filter": "regexp",
+      "status": "EXACT_MATCH",
+      "detail": "count=67872",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        67872
+      ],
+      "timings_ms": [
+        0.63,
+        0.36,
+        0.31
+      ],
+      "cold_ms": 0.63,
+      "hot_ms": 0.31,
+      "rounds_timings_ms": [
+        [
+          1.04,
+          0.36,
+          0.3
+        ],
+        [
+          0.6,
+          0.36,
+          0.31
+        ],
+        [
+          0.63,
+          0.38,
+          0.36
+        ]
+      ]
+    },
+    "Q17": {
+      "id": "Q17",
+      "task": "count",
+      "filter": "regexp",
+      "status": "EXACT_MATCH",
+      "detail": "count=68706",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        68706
+      ],
+      "timings_ms": [
+        1.29,
+        1.02,
+        0.98
+      ],
+      "cold_ms": 1.29,
+      "hot_ms": 0.98,
+      "rounds_timings_ms": [
+        [
+          2.2,
+          1.1,
+          1.08
+        ],
+        [
+          1.29,
+          1.02,
+          0.98
+        ],
+        [
+          0.94,
+          0.68,
+          0.64
+        ]
+      ]
+    },
+    "Q18": {
+      "id": "Q18",
+      "task": "count",
+      "filter": "regexp",
+      "status": "EXACT_MATCH",
+      "detail": "count=30448",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        30448
+      ],
+      "timings_ms": [
+        0.86,
+        0.55,
+        0.5
+      ],
+      "cold_ms": 0.86,
+      "hot_ms": 0.5,
+      "rounds_timings_ms": [
+        [
+          1.56,
+          0.91,
+          0.7
+        ],
+        [
+          0.84,
+          0.55,
+          0.5
+        ],
+        [
+          0.86,
+          0.52,
+          0.47
+        ]
+      ]
+    },
+    "Q19": {
+      "id": "Q19",
+      "task": "count",
+      "filter": "regexp",
+      "status": "EXACT_MATCH",
+      "detail": "count=57206",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        57206
+      ],
+      "timings_ms": [
+        0.93,
+        0.38,
+        0.35
+      ],
+      "cold_ms": 0.93,
+      "hot_ms": 0.35,
+      "rounds_timings_ms": [
+        [
+          0.93,
+          0.38,
+          0.35
+        ],
+        [
+          1.04,
+          0.69,
+          0.73
+        ],
+        [
+          0.59,
+          0.35,
+          0.29
+        ]
+      ]
+    },
+    "Q20": {
+      "id": "Q20",
+      "task": "count",
+      "filter": "prefix",
+      "status": "EXACT_MATCH",
+      "detail": "count=30448",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        30448
+      ],
+      "timings_ms": [
+        0.99,
+        0.55,
+        0.56
+      ],
+      "cold_ms": 0.99,
+      "hot_ms": 0.55,
+      "rounds_timings_ms": [
+        [
+          1.25,
+          0.63,
+          0.59
+        ],
+        [
+          0.99,
+          0.55,
+          0.56
+        ],
+        [
+          0.84,
+          0.46,
+          0.56
+        ]
+      ]
+    },
+    "Q21": {
+      "id": "Q21",
+      "task": "count",
+      "filter": "prefix",
+      "status": "EXACT_MATCH",
+      "detail": "count=67872",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        67872
+      ],
+      "timings_ms": [
+        0.59,
+        0.35,
+        0.33
+      ],
+      "cold_ms": 0.59,
+      "hot_ms": 0.33,
+      "rounds_timings_ms": [
+        [
+          0.59,
+          0.35,
+          0.34
+        ],
+        [
+          0.69,
+          0.38,
+          0.33
+        ],
+        [
+          0.52,
+          0.27,
+          0.22
+        ]
+      ]
+    },
+    "Q22": {
+      "id": "Q22",
+      "task": "count",
+      "filter": "fuzzy",
+      "status": "EXACT_MATCH",
+      "detail": "count=30112",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        30112
+      ],
+      "timings_ms": [
+        0.8,
+        0.41,
+        0.37
+      ],
+      "cold_ms": 0.8,
+      "hot_ms": 0.37,
+      "rounds_timings_ms": [
+        [
+          1.16,
+          0.4,
+          0.37
+        ],
+        [
+          0.74,
+          0.41,
+          0.3
+        ],
+        [
+          0.8,
+          0.41,
+          0.37
+        ]
+      ]
+    },
+    "Q23": {
+      "id": "Q23",
+      "task": "count",
+      "filter": "fuzzy",
+      "status": "EXACT_MATCH",
+      "detail": "count=30112",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        30112
+      ],
+      "timings_ms": [
+        1.38,
+        0.92,
+        0.84
+      ],
+      "cold_ms": 1.38,
+      "hot_ms": 0.84,
+      "rounds_timings_ms": [
+        [
+          1.81,
+          0.97,
+          0.84
+        ],
+        [
+          1.27,
+          0.92,
+          0.84
+        ],
+        [
+          1.38,
+          0.83,
+          0.9
+        ]
+      ]
+    },
+    "Q24": {
+      "id": "Q24",
+      "task": "count",
+      "filter": "fuzzy,prefix",
+      "status": "EXACT_MATCH",
+      "detail": "count=30112",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        30112
+      ],
+      "timings_ms": [
+        1.74,
+        1.25,
+        1.31
+      ],
+      "cold_ms": 1.74,
+      "hot_ms": 1.25,
+      "rounds_timings_ms": [
+        [
+          2.97,
+          1.69,
+          2.41
+        ],
+        [
+          1.72,
+          1.25,
+          1.31
+        ],
+        [
+          1.74,
+          1.24,
+          1.14
+        ]
+      ]
+    },
+    "Q25": {
+      "id": "Q25",
+      "task": "count",
+      "filter": "like",
+      "status": "EXACT_MATCH",
+      "detail": "count=30448",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        30448
+      ],
+      "timings_ms": [
+        0.91,
+        0.55,
+        0.49
+      ],
+      "cold_ms": 0.91,
+      "hot_ms": 0.49,
+      "rounds_timings_ms": [
+        [
+          2.57,
+          0.7,
+          0.58
+        ],
+        [
+          0.83,
+          0.55,
+          0.48
+        ],
+        [
+          0.91,
+          0.54,
+          0.49
+        ]
+      ]
+    },
+    "Q26": {
+      "id": "Q26",
+      "task": "count",
+      "filter": "like",
+      "status": "EXACT_MATCH",
+      "detail": "count=113086",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        113086
+      ],
+      "timings_ms": [
+        1.37,
+        0.87,
+        0.82
+      ],
+      "cold_ms": 1.37,
+      "hot_ms": 0.82,
+      "rounds_timings_ms": [
+        [
+          2.12,
+          0.92,
+          1.15
+        ],
+        [
+          1.37,
+          0.87,
+          0.82
+        ],
+        [
+          1.21,
+          0.81,
+          0.75
+        ]
+      ]
+    },
+    "Q27": {
+      "id": "Q27",
+      "task": "count",
+      "filter": "like",
+      "status": "EXACT_MATCH",
+      "detail": "count=30127",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        30127
+      ],
+      "timings_ms": [
+        0.9,
+        0.55,
+        0.42
+      ],
+      "cold_ms": 0.9,
+      "hot_ms": 0.42,
+      "rounds_timings_ms": [
+        [
+          1.21,
+          0.69,
+          0.72
+        ],
+        [
+          0.88,
+          0.55,
+          0.42
+        ],
+        [
+          0.9,
+          0.54,
+          0.41
+        ]
+      ]
+    },
+    "Q28": {
+      "id": "Q28",
+      "task": "count",
+      "filter": "and,negation",
+      "status": "EXACT_MATCH",
+      "detail": "count=50683",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        50683
+      ],
+      "timings_ms": [
+        1.27,
+        0.96,
+        0.94
+      ],
+      "cold_ms": 1.27,
+      "hot_ms": 0.94,
+      "rounds_timings_ms": [
+        [
+          1.35,
+          0.96,
+          0.9
+        ],
+        [
+          1.27,
+          0.94,
+          0.94
+        ],
+        [
+          1.26,
+          1.0,
+          1.0
+        ]
+      ]
+    },
+    "Q29": {
+      "id": "Q29",
+      "task": "count",
+      "filter": "or,negation",
+      "status": "EXACT_MATCH",
+      "detail": "count=86318",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        86318
+      ],
+      "timings_ms": [
+        3.19,
+        2.55,
+        2.33
+      ],
+      "cold_ms": 3.19,
+      "hot_ms": 2.33,
+      "rounds_timings_ms": [
+        [
+          3.85,
+          3.08,
+          2.74
+        ],
+        [
+          2.11,
+          1.74,
+          1.66
+        ],
+        [
+          3.19,
+          2.55,
+          2.33
+        ]
+      ]
+    },
+    "Q30": {
+      "id": "Q30",
+      "task": "count",
+      "filter": "term,window",
+      "status": "EXACT_MATCH",
+      "detail": "count=101481",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        101481
+      ],
+      "timings_ms": [
+        0.53,
+        0.32,
+        0.3
+      ],
+      "cold_ms": 0.53,
+      "hot_ms": 0.3,
+      "rounds_timings_ms": [
+        [
+          1.25,
+          0.53,
+          0.5
+        ],
+        [
+          0.48,
+          0.3,
+          0.23
+        ],
+        [
+          0.53,
+          0.32,
+          0.3
+        ]
+      ]
+    },
+    "Q31": {
+      "id": "Q31",
+      "task": "count",
+      "filter": "and,window",
+      "status": "EXACT_MATCH",
+      "detail": "count=127566",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        127566
+      ],
+      "timings_ms": [
+        2.49,
+        1.37,
+        1.58
+      ],
+      "cold_ms": 2.49,
+      "hot_ms": 1.37,
+      "rounds_timings_ms": [
+        [
+          2.85,
+          0.99,
+          0.9
+        ],
+        [
+          2.18,
+          1.37,
+          1.58
+        ],
+        [
+          2.49,
+          1.69,
+          1.71
+        ]
+      ]
+    },
+    "Q32": {
+      "id": "Q32",
+      "task": "count",
+      "filter": "or,window",
+      "status": "EXACT_MATCH",
+      "detail": "count=12799",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        12799
+      ],
+      "timings_ms": [
+        1.14,
+        0.66,
+        0.58
+      ],
+      "cold_ms": 1.14,
+      "hot_ms": 0.58,
+      "rounds_timings_ms": [
+        [
+          1.01,
+          0.64,
+          0.57
+        ],
+        [
+          1.14,
+          0.66,
+          0.58
+        ],
+        [
+          1.5,
+          0.92,
+          1.03
+        ]
+      ]
+    },
+    "Q33": {
+      "id": "Q33",
+      "task": "top_k",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "payment",
+        "Charge request received."
+      ],
+      "timings_ms": [
+        6.32,
+        3.95,
+        3.81
+      ],
+      "cold_ms": 6.32,
+      "hot_ms": 3.81,
+      "rounds_timings_ms": [
+        [
+          11.77,
+          4.96,
+          4.71
+        ],
+        [
+          5.04,
+          3.95,
+          3.81
+        ],
+        [
+          6.32,
+          3.81,
+          3.51
+        ]
+      ]
+    },
+    "Q34": {
+      "id": "Q34",
+      "task": "top_k",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.765851413",
+        "frontend",
+        "  details: 'Connection dropped',"
+      ],
+      "timings_ms": [
+        7.55,
+        6.31,
+        5.97
+      ],
+      "cold_ms": 7.55,
+      "hot_ms": 5.97,
+      "rounds_timings_ms": [
+        [
+          7.03,
+          6.31,
+          5.56
+        ],
+        [
+          10.37,
+          7.85,
+          6.71
+        ],
+        [
+          7.55,
+          6.23,
+          5.97
+        ]
+      ]
+    },
+    "Q35": {
+      "id": "Q35",
+      "task": "top_k",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.009708812",
+        "checkout",
+        "{\"message\":\"payment went through (transaction_id: e4035664-88cd-429c-aa7d-502d824a108a)\",\"severity\":\"info\",\"timestamp\":\"2025-09-24T00:00:00.009494302Z\"}"
+      ],
+      "timings_ms": [
+        6.02,
+        4.17,
+        3.99
+      ],
+      "cold_ms": 6.02,
+      "hot_ms": 3.99,
+      "rounds_timings_ms": [
+        [
+          4.48,
+          4.07,
+          3.26
+        ],
+        [
+          6.02,
+          4.17,
+          3.99
+        ],
+        [
+          7.94,
+          5.26,
+          5.15
+        ]
+      ]
+    },
+    "Q36": {
+      "id": "Q36",
+      "task": "top_k",
+      "filter": "and",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "Failed to place order"
+      ],
+      "timings_ms": [
+        7.73,
+        6.15,
+        6.33
+      ],
+      "cold_ms": 7.73,
+      "hot_ms": 6.15,
+      "rounds_timings_ms": [
+        [
+          7.66,
+          6.23,
+          6.01
+        ],
+        [
+          7.73,
+          6.15,
+          6.33
+        ],
+        [
+          8.4,
+          6.06,
+          6.66
+        ]
+      ]
+    },
+    "Q37": {
+      "id": "Q37",
+      "task": "top_k",
+      "filter": "and",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000369555",
+        "frontend",
+        "  details: 'failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.',"
+      ],
+      "timings_ms": [
+        7.92,
+        6.73,
+        6.27
+      ],
+      "cold_ms": 7.92,
+      "hot_ms": 6.27,
+      "rounds_timings_ms": [
+        [
+          8.57,
+          6.73,
+          6.58
+        ],
+        [
+          7.82,
+          6.83,
+          6.23
+        ],
+        [
+          7.92,
+          6.73,
+          6.27
+        ]
+      ]
+    },
+    "Q38": {
+      "id": "Q38",
+      "task": "top_k",
+      "filter": "and",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.003411406",
+        "checkout",
+        "{\"message\":\"failed to send order confirmation to \\\"laurenblankenship@example.com\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-21T00:00:00.003161656Z\"}"
+      ],
+      "timings_ms": [
+        6.25,
+        4.36,
+        3.83
+      ],
+      "cold_ms": 6.25,
+      "hot_ms": 3.83,
+      "rounds_timings_ms": [
+        [
+          6.25,
+          4.36,
+          3.83
+        ],
+        [
+          4.67,
+          3.7,
+          3.55
+        ],
+        [
+          7.02,
+          5.31,
+          4.67
+        ]
+      ]
+    },
+    "Q39": {
+      "id": "Q39",
+      "task": "top_k",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000507981",
+        "frontend",
+        "Error: 13 INTERNAL: failed to prepare order: failed to convert price of \"1YMWWN1N4O\" to USD"
+      ],
+      "timings_ms": [
+        9.82,
+        7.71,
+        7.58
+      ],
+      "cold_ms": 9.82,
+      "hot_ms": 7.58,
+      "rounds_timings_ms": [
+        [
+          10.0,
+          8.17,
+          7.59
+        ],
+        [
+          9.82,
+          7.71,
+          7.58
+        ],
+        [
+          9.38,
+          7.61,
+          7.57
+        ]
+      ]
+    },
+    "Q40": {
+      "id": "Q40",
+      "task": "top_k",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000617961",
+        "currency",
+        "Convert conversion successful"
+      ],
+      "timings_ms": [
+        7.28,
+        5.64,
+        5.35
+      ],
+      "cold_ms": 7.28,
+      "hot_ms": 5.35,
+      "rounds_timings_ms": [
+        [
+          7.28,
+          5.59,
+          5.35
+        ],
+        [
+          7.04,
+          5.7,
+          5.29
+        ],
+        [
+          7.5,
+          5.64,
+          5.39
+        ]
+      ]
+    },
+    "Q41": {
+      "id": "Q41",
+      "task": "top_k",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.003411406",
+        "checkout",
+        "{\"message\":\"failed to send order confirmation to \\\"laurenblankenship@example.com\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-21T00:00:00.003161656Z\"}"
+      ],
+      "timings_ms": [
+        5.41,
+        4.07,
+        3.88
+      ],
+      "cold_ms": 5.41,
+      "hot_ms": 3.88,
+      "rounds_timings_ms": [
+        [
+          5.41,
+          4.07,
+          3.83
+        ],
+        [
+          7.0,
+          5.59,
+          5.03
+        ],
+        [
+          5.17,
+          3.86,
+          3.88
+        ]
+      ]
+    },
+    "Q42": {
+      "id": "Q42",
+      "task": "top_k",
+      "filter": "or,minmatch",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000337935",
+        "frontend",
+        "Error: 13 INTERNAL: failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item."
+      ],
+      "timings_ms": [
+        11.35,
+        8.83,
+        8.58
+      ],
+      "cold_ms": 11.35,
+      "hot_ms": 8.58,
+      "rounds_timings_ms": [
+        [
+          10.25,
+          8.52,
+          8.58
+        ],
+        [
+          11.35,
+          8.83,
+          8.46
+        ],
+        [
+          15.05,
+          11.34,
+          10.03
+        ]
+      ]
+    },
+    "Q43": {
+      "id": "Q43",
+      "task": "top_k",
+      "filter": "phrase",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "Failed to place order"
+      ],
+      "timings_ms": [
+        11.25,
+        9.18,
+        7.76
+      ],
+      "cold_ms": 11.25,
+      "hot_ms": 7.76,
+      "rounds_timings_ms": [
+        [
+          11.25,
+          9.18,
+          7.76
+        ],
+        [
+          9.18,
+          7.72,
+          7.26
+        ],
+        [
+          19.21,
+          16.47,
+          18.0
+        ]
+      ]
+    },
+    "Q44": {
+      "id": "Q44",
+      "task": "top_k",
+      "filter": "phrase",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "Failed to place order"
+      ],
+      "timings_ms": [
+        22.55,
+        16.84,
+        15.78
+      ],
+      "cold_ms": 22.55,
+      "hot_ms": 15.78,
+      "rounds_timings_ms": [
+        [
+          22.55,
+          17.28,
+          15.54
+        ],
+        [
+          24.82,
+          16.84,
+          15.78
+        ],
+        [
+          18.13,
+          16.43,
+          16.1
+        ]
+      ]
+    },
+    "Q45": {
+      "id": "Q45",
+      "task": "top_k",
+      "filter": "phrase",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.003411406",
+        "checkout",
+        "{\"message\":\"failed to send order confirmation to \\\"laurenblankenship@example.com\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-21T00:00:00.003161656Z\"}"
+      ],
+      "timings_ms": [
+        5.85,
+        4.51,
+        4.31
+      ],
+      "cold_ms": 5.85,
+      "hot_ms": 4.31,
+      "rounds_timings_ms": [
+        [
+          5.17,
+          4.04,
+          3.93
+        ],
+        [
+          6.55,
+          5.13,
+          5.25
+        ],
+        [
+          5.85,
+          4.51,
+          4.31
+        ]
+      ]
+    },
+    "Q46": {
+      "id": "Q46",
+      "task": "top_k",
+      "filter": "regexp",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.013700774",
+        "",
+        "{\"t\":{\"$date\":\"2025-09-25T00:00:00.013+00:00\"},\"s\":\"I\",  \"c\":\"NETWORK\",  \"id\":22944,   \"ctx\":\"conn152121\",\"msg\":\"Connection ended\",\"attr\":{\"remote\":\"10.56.0.52:47568\",\"uuid\":\"d4072554-8c8b-4a90-b5f4-3e29d4c51027\",\"connectionId\":152121,\"connectionCount\":24}}"
+      ],
+      "timings_ms": [
+        8.0,
+        5.73,
+        5.68
+      ],
+      "cold_ms": 8.0,
+      "hot_ms": 5.68,
+      "rounds_timings_ms": [
+        [
+          8.86,
+          5.73,
+          5.74
+        ],
+        [
+          6.3,
+          5.47,
+          4.93
+        ],
+        [
+          8.0,
+          6.16,
+          5.68
+        ]
+      ]
+    },
+    "Q47": {
+      "id": "Q47",
+      "task": "top_k",
+      "filter": "prefix",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "payment",
+        "Charge request received."
+      ],
+      "timings_ms": [
+        5.49,
+        4.05,
+        4.11
+      ],
+      "cold_ms": 5.49,
+      "hot_ms": 4.05,
+      "rounds_timings_ms": [
+        [
+          5.49,
+          4.05,
+          4.11
+        ],
+        [
+          4.96,
+          3.86,
+          3.74
+        ],
+        [
+          9.26,
+          6.47,
+          5.55
+        ]
+      ]
+    },
+    "Q48": {
+      "id": "Q48",
+      "task": "top_k",
+      "filter": "fuzzy",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.765851413",
+        "frontend",
+        "  details: 'Connection dropped',"
+      ],
+      "timings_ms": [
+        9.72,
+        7.04,
+        6.83
+      ],
+      "cold_ms": 9.72,
+      "hot_ms": 6.83,
+      "rounds_timings_ms": [
+        [
+          11.99,
+          9.23,
+          7.46
+        ],
+        [
+          9.72,
+          7.04,
+          6.83
+        ],
+        [
+          6.73,
+          5.33,
+          5.51
+        ]
+      ]
+    },
+    "Q49": {
+      "id": "Q49",
+      "task": "top_k",
+      "filter": "fuzzy",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.003493208",
+        "",
+        "{\"t\":{\"$date\":\"2025-09-25T00:00:00.003+00:00\"},\"s\":\"I\",  \"c\":\"NETWORK\",  \"id\":22943,   \"ctx\":\"listener\",\"msg\":\"Connection accepted\",\"attr\":{\"remote\":\"10.56.0.52:47538\",\"uuid\":\"ddfd4598-51d0-4fc6-89fe-a4109e8106c2\",\"connectionId\":152117,\"connectionCount\":22}}"
+      ],
+      "timings_ms": [
+        8.88,
+        5.08,
+        4.98
+      ],
+      "cold_ms": 8.88,
+      "hot_ms": 4.98,
+      "rounds_timings_ms": [
+        [
+          6.71,
+          3.49,
+          3.56
+        ],
+        [
+          8.88,
+          5.08,
+          4.98
+        ],
+        [
+          9.55,
+          6.12,
+          5.05
+        ]
+      ]
+    },
+    "Q50": {
+      "id": "Q50",
+      "task": "top_k",
+      "filter": "like",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.013700774",
+        "",
+        "{\"t\":{\"$date\":\"2025-09-25T00:00:00.013+00:00\"},\"s\":\"I\",  \"c\":\"NETWORK\",  \"id\":22944,   \"ctx\":\"conn152121\",\"msg\":\"Connection ended\",\"attr\":{\"remote\":\"10.56.0.52:47568\",\"uuid\":\"d4072554-8c8b-4a90-b5f4-3e29d4c51027\",\"connectionId\":152121,\"connectionCount\":24}}"
+      ],
+      "timings_ms": [
+        9.59,
+        7.31,
+        6.3
+      ],
+      "cold_ms": 9.59,
+      "hot_ms": 6.3,
+      "rounds_timings_ms": [
+        [
+          9.59,
+          7.31,
+          6.3
+        ],
+        [
+          6.28,
+          5.61,
+          5.11
+        ],
+        [
+          10.88,
+          7.74,
+          6.94
+        ]
+      ]
+    },
+    "Q51": {
+      "id": "Q51",
+      "task": "top_k",
+      "filter": "phrase,or",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "Failed to place order"
+      ],
+      "timings_ms": [
+        23.87,
+        20.33,
+        19.6
+      ],
+      "cold_ms": 23.87,
+      "hot_ms": 19.6,
+      "rounds_timings_ms": [
+        [
+          32.34,
+          23.34,
+          20.27
+        ],
+        [
+          23.87,
+          20.33,
+          19.51
+        ],
+        [
+          23.46,
+          20.28,
+          19.6
+        ]
+      ]
+    },
+    "Q52": {
+      "id": "Q52",
+      "task": "top_k",
+      "filter": "and,negation",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.659897189",
+        "shipping",
+        "OpenTelemetry trace error occurred. Exporter otlp encountered the following error(s): the grpc server returns error (The operation was cancelled): , detailed error message: Timeout expired"
+      ],
+      "timings_ms": [
+        17.56,
+        14.9,
+        13.62
+      ],
+      "cold_ms": 17.56,
+      "hot_ms": 13.62,
+      "rounds_timings_ms": [
+        [
+          21.21,
+          14.95,
+          12.89
+        ],
+        [
+          17.56,
+          14.9,
+          15.73
+        ],
+        [
+          12.42,
+          11.19,
+          13.62
+        ]
+      ]
+    },
+    "Q53": {
+      "id": "Q53",
+      "task": "top_k",
+      "filter": "and,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "payment",
+        "Charge request received."
+      ],
+      "timings_ms": [
+        5.32,
+        4.14,
+        3.99
+      ],
+      "cold_ms": 5.32,
+      "hot_ms": 3.99,
+      "rounds_timings_ms": [
+        [
+          8.92,
+          4.17,
+          3.91
+        ],
+        [
+          5.21,
+          4.14,
+          4.03
+        ],
+        [
+          5.32,
+          4.04,
+          3.99
+        ]
+      ]
+    },
+    "Q54": {
+      "id": "Q54",
+      "task": "group_by",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "groups=4",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 4,
+      "sample_row": [
+        "error",
+        125916
+      ],
+      "timings_ms": [
+        4.05,
+        3.24,
+        3.21
+      ],
+      "cold_ms": 4.05,
+      "hot_ms": 3.21,
+      "rounds_timings_ms": [
+        [
+          5.3,
+          3.0,
+          3.42
+        ],
+        [
+          3.85,
+          3.24,
+          3.07
+        ],
+        [
+          4.05,
+          3.28,
+          3.21
+        ]
+      ]
+    },
+    "Q55": {
+      "id": "Q55",
+      "task": "group_by",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "detail": "groups=2",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 2,
+      "sample_row": [
+        "error",
+        50798
+      ],
+      "timings_ms": [
+        3.44,
+        2.34,
+        2.34
+      ],
+      "cold_ms": 3.44,
+      "hot_ms": 2.34,
+      "rounds_timings_ms": [
+        [
+          4.48,
+          3.04,
+          2.62
+        ],
+        [
+          3.44,
+          2.34,
+          2.34
+        ],
+        [
+          2.27,
+          1.81,
+          1.82
+        ]
+      ]
+    },
+    "Q56": {
+      "id": "Q56",
+      "task": "group_by",
+      "filter": "and",
+      "status": "EXACT_MATCH",
+      "detail": "groups=3",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 3,
+      "sample_row": [
+        "error",
+        50875
+      ],
+      "timings_ms": [
+        3.22,
+        2.61,
+        2.25
+      ],
+      "cold_ms": 3.22,
+      "hot_ms": 2.25,
+      "rounds_timings_ms": [
+        [
+          2.52,
+          2.02,
+          1.98
+        ],
+        [
+          3.22,
+          2.61,
+          2.25
+        ],
+        [
+          3.24,
+          2.73,
+          2.61
+        ]
+      ]
+    },
+    "Q57": {
+      "id": "Q57",
+      "task": "group_by",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "groups=3",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 3,
+      "sample_row": [
+        "",
+        91014
+      ],
+      "timings_ms": [
+        5.25,
+        3.08,
+        2.76
+      ],
+      "cold_ms": 5.25,
+      "hot_ms": 2.76,
+      "rounds_timings_ms": [
+        [
+          5.4,
+          3.83,
+          3.58
+        ],
+        [
+          5.25,
+          2.42,
+          2.16
+        ],
+        [
+          4.28,
+          3.08,
+          2.76
+        ]
+      ]
+    },
+    "Q58": {
+      "id": "Q58",
+      "task": "group_by",
+      "filter": "regexp",
+      "status": "EXACT_MATCH",
+      "detail": "groups=2",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 2,
+      "sample_row": [
+        "",
+        45384
+      ],
+      "timings_ms": [
+        2.74,
+        2.06,
+        1.75
+      ],
+      "cold_ms": 2.74,
+      "hot_ms": 1.75,
+      "rounds_timings_ms": [
+        [
+          2.29,
+          1.63,
+          1.75
+        ],
+        [
+          2.74,
+          3.29,
+          1.49
+        ],
+        [
+          2.82,
+          2.06,
+          2.1
+        ]
+      ]
+    },
+    "Q59": {
+      "id": "Q59",
+      "task": "group_by",
+      "filter": "fuzzy",
+      "status": "EXACT_MATCH",
+      "detail": "groups=2",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 2,
+      "sample_row": [
+        "",
+        22284
+      ],
+      "timings_ms": [
+        1.97,
+        1.11,
+        0.98
+      ],
+      "cold_ms": 1.97,
+      "hot_ms": 0.98,
+      "rounds_timings_ms": [
+        [
+          3.83,
+          1.78,
+          1.57
+        ],
+        [
+          1.97,
+          1.11,
+          0.96
+        ],
+        [
+          1.83,
+          1.01,
+          0.98
+        ]
+      ]
+    },
+    "Q60": {
+      "id": "Q60",
+      "task": "group_by",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "groups=3",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 3,
+      "sample_row": [
+        "",
+        91014
+      ],
+      "timings_ms": [
+        2.99,
+        2.37,
+        2.25
+      ],
+      "cold_ms": 2.99,
+      "hot_ms": 2.25,
+      "rounds_timings_ms": [
+        [
+          2.99,
+          2.37,
+          2.25
+        ],
+        [
+          2.99,
+          2.34,
+          2.19
+        ],
+        [
+          3.71,
+          3.43,
+          3.57
+        ]
+      ]
+    },
+    "Q61": {
+      "id": "Q61",
+      "task": "group_by",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "detail": "groups=1",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1758585600000000000,
+        101481
+      ],
+      "timings_ms": [
+        0.85,
+        0.47,
+        0.46
+      ],
+      "cold_ms": 0.85,
+      "hot_ms": 0.46,
+      "rounds_timings_ms": [
+        [
+          1.46,
+          0.47,
+          0.51
+        ],
+        [
+          0.52,
+          0.29,
+          0.28
+        ],
+        [
+          0.85,
+          0.48,
+          0.46
+        ]
+      ]
+    },
+    "Q62": {
+      "id": "Q62",
+      "task": "group_by",
+      "filter": "and",
+      "status": "EXACT_MATCH",
+      "detail": "groups=1",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1758585600000000000,
+        62029
+      ],
+      "timings_ms": [
+        1.32,
+        1.14,
+        1.01
+      ],
+      "cold_ms": 1.32,
+      "hot_ms": 1.01,
+      "rounds_timings_ms": [
+        [
+          1.3,
+          1.14,
+          1.01
+        ],
+        [
+          2.58,
+          1.66,
+          1.12
+        ],
+        [
+          1.32,
+          0.99,
+          0.91
+        ]
+      ]
+    },
+    "Q63": {
+      "id": "Q63",
+      "task": "group_by",
+      "filter": "phrase",
+      "status": "EXACT_MATCH",
+      "detail": "groups=1",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1758585600000000000,
+        31323
+      ],
+      "timings_ms": [
+        15.56,
+        13.37,
+        13.12
+      ],
+      "cold_ms": 15.56,
+      "hot_ms": 13.12,
+      "rounds_timings_ms": [
+        [
+          15.56,
+          12.69,
+          13.05
+        ],
+        [
+          20.93,
+          16.04,
+          13.71
+        ],
+        [
+          14.8,
+          13.37,
+          13.12
+        ]
+      ]
+    },
+    "Q64": {
+      "id": "Q64",
+      "task": "group_by",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "groups=1",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1758585600000000000,
+        154190
+      ],
+      "timings_ms": [
+        2.4,
+        2.01,
+        1.95
+      ],
+      "cold_ms": 2.4,
+      "hot_ms": 1.95,
+      "rounds_timings_ms": [
+        [
+          2.15,
+          1.73,
+          1.67
+        ],
+        [
+          2.94,
+          2.42,
+          2.32
+        ],
+        [
+          2.4,
+          2.01,
+          1.95
+        ]
+      ]
+    },
+    "Q65": {
+      "id": "Q65",
+      "task": "group_by",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "detail": "groups=1",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        1758585600000000000,
+        101481
+      ],
+      "timings_ms": [
+        0.73,
+        0.4,
+        0.36
+      ],
+      "cold_ms": 0.73,
+      "hot_ms": 0.36,
+      "rounds_timings_ms": [
+        [
+          0.75,
+          0.45,
+          0.45
+        ],
+        [
+          0.56,
+          0.32,
+          0.31
+        ],
+        [
+          0.73,
+          0.4,
+          0.36
+        ]
+      ]
+    },
+    "Q66": {
+      "id": "Q66",
+      "task": "group_by",
+      "filter": "and",
+      "status": "EXACT_MATCH",
+      "detail": "groups=2",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 2,
+      "sample_row": [
+        "error",
+        117472
+      ],
+      "timings_ms": [
+        2.94,
+        2.38,
+        2.29
+      ],
+      "cold_ms": 2.94,
+      "hot_ms": 2.29,
+      "rounds_timings_ms": [
+        [
+          2.94,
+          2.29,
+          2.11
+        ],
+        [
+          2.94,
+          2.38,
+          2.29
+        ],
+        [
+          3.06,
+          2.47,
+          2.49
+        ]
+      ]
+    },
+    "Q67": {
+      "id": "Q67",
+      "task": "group_by",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "groups=6",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 6,
+      "sample_row": [
+        "error",
+        "",
+        79818
+      ],
+      "timings_ms": [
+        3.81,
+        3.2,
+        3.07
+      ],
+      "cold_ms": 3.81,
+      "hot_ms": 3.07,
+      "rounds_timings_ms": [
+        [
+          4.37,
+          3.2,
+          3.07
+        ],
+        [
+          3.58,
+          2.99,
+          3.02
+        ],
+        [
+          3.81,
+          3.62,
+          3.14
+        ]
+      ]
+    },
+    "Q68": {
+      "id": "Q68",
+      "task": "recent",
+      "filter": "and,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.765988485",
+        "checkout",
+        "warn",
+        "{\"message\":\"failed to send order confirmation to \\\"msmith@example.net\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-24T00:00:01.765825705Z\"}"
+      ],
+      "timings_ms": [
+        11.37,
+        7.04,
+        6.42
+      ],
+      "cold_ms": 11.37,
+      "hot_ms": 6.42,
+      "rounds_timings_ms": [
+        [
+          16.91,
+          9.53,
+          8.43
+        ],
+        [
+          11.37,
+          6.26,
+          6.2
+        ],
+        [
+          8.95,
+          7.04,
+          6.42
+        ]
+      ]
+    },
+    "Q69": {
+      "id": "Q69",
+      "task": "recent",
+      "filter": "or,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.767706264",
+        "frontend",
+        "error",
+        "{\"error\":{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"bd800114db439ffc\",\"trace_flags\":\"01\",\"trace_id\":\"836dbedeea11992f0e900cb2d3c1e00f\"}"
+      ],
+      "timings_ms": [
+        25.02,
+        18.1,
+        17.95
+      ],
+      "cold_ms": 25.02,
+      "hot_ms": 17.95,
+      "rounds_timings_ms": [
+        [
+          20.75,
+          17.61,
+          17.93
+        ],
+        [
+          27.86,
+          19.8,
+          18.47
+        ],
+        [
+          25.02,
+          18.1,
+          17.95
+        ]
+      ]
+    },
+    "Q70": {
+      "id": "Q70",
+      "task": "recent",
+      "filter": "term,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.767706264",
+        "frontend",
+        "error",
+        "{\"error\":{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"bd800114db439ffc\",\"trace_flags\":\"01\",\"trace_id\":\"836dbedeea11992f0e900cb2d3c1e00f\"}"
+      ],
+      "timings_ms": [
+        22.65,
+        20.58,
+        17.65
+      ],
+      "cold_ms": 22.65,
+      "hot_ms": 17.65,
+      "rounds_timings_ms": [
+        [
+          28.05,
+          20.78,
+          18.25
+        ],
+        [
+          19.79,
+          17.44,
+          17.65
+        ],
+        [
+          22.65,
+          20.58,
+          17.36
+        ]
+      ]
+    },
+    "Q71": {
+      "id": "Q71",
+      "task": "recent",
+      "filter": "phrase,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.767706264",
+        "frontend",
+        "error",
+        "{\"error\":{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"bd800114db439ffc\",\"trace_flags\":\"01\",\"trace_id\":\"836dbedeea11992f0e900cb2d3c1e00f\"}"
+      ],
+      "timings_ms": [
+        31.38,
+        26.85,
+        23.48
+      ],
+      "cold_ms": 31.38,
+      "hot_ms": 23.48,
+      "rounds_timings_ms": [
+        [
+          36.49,
+          26.98,
+          23.06
+        ],
+        [
+          28.49,
+          25.02,
+          23.48
+        ],
+        [
+          31.38,
+          26.85,
+          25.13
+        ]
+      ]
+    },
+    "Q72": {
+      "id": "Q72",
+      "task": "recent",
+      "filter": "and,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.767624962",
+        "payment",
+        "info",
+        "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"nanos\":49999978,\"units\":{\"high\":0,\"low\":3965,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":666,\"creditCardExpirationMonth\":11,\"creditCardExpirationYear\":2035,\"creditCardNumber\":\"4861-8285-1777-3267\"}},\"span_id\":\"9d0ca21f83491f89\",\"trace_flags\":\"01\",\"trace_id\":\"cab0fd9db3e6df2450bed0dc01141501\"}"
+      ],
+      "timings_ms": [
+        10.57,
+        7.17,
+        6.76
+      ],
+      "cold_ms": 10.57,
+      "hot_ms": 6.76,
+      "rounds_timings_ms": [
+        [
+          10.63,
+          7.19,
+          6.8
+        ],
+        [
+          10.57,
+          7.15,
+          6.42
+        ],
+        [
+          9.97,
+          7.17,
+          6.76
+        ]
+      ]
+    },
+    "Q73": {
+      "id": "Q73",
+      "task": "recent",
+      "filter": "window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.767705900",
+        "cart",
+        "information",
+        "GetCartAsync called with userId={userId}"
+      ],
+      "timings_ms": [
+        45.9,
+        41.74,
+        40.8
+      ],
+      "cold_ms": 45.9,
+      "hot_ms": 40.8,
+      "rounds_timings_ms": [
+        [
+          43.75,
+          40.61,
+          40.45
+        ],
+        [
+          46.58,
+          41.74,
+          40.8
+        ],
+        [
+          45.9,
+          45.87,
+          41.85
+        ]
+      ]
+    },
+    "Q74": {
+      "id": "Q74",
+      "task": "recent",
+      "filter": "regexp,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.767706264",
+        "frontend",
+        "error",
+        "{\"error\":{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"bd800114db439ffc\",\"trace_flags\":\"01\",\"trace_id\":\"836dbedeea11992f0e900cb2d3c1e00f\"}"
+      ],
+      "timings_ms": [
+        19.73,
+        16.77,
+        15.02
+      ],
+      "cold_ms": 19.73,
+      "hot_ms": 15.02,
+      "rounds_timings_ms": [
+        [
+          21.86,
+          17.6,
+          15.02
+        ],
+        [
+          18.81,
+          15.1,
+          14.09
+        ],
+        [
+          19.73,
+          16.77,
+          15.24
+        ]
+      ]
+    },
+    "Q75": {
+      "id": "Q75",
+      "task": "recent",
+      "filter": "or,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.767624962",
+        "payment",
+        "info",
+        "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"nanos\":49999978,\"units\":{\"high\":0,\"low\":3965,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":666,\"creditCardExpirationMonth\":11,\"creditCardExpirationYear\":2035,\"creditCardNumber\":\"4861-8285-1777-3267\"}},\"span_id\":\"9d0ca21f83491f89\",\"trace_flags\":\"01\",\"trace_id\":\"cab0fd9db3e6df2450bed0dc01141501\"}"
+      ],
+      "timings_ms": [
+        20.76,
+        20.33,
+        19.27
+      ],
+      "cold_ms": 20.76,
+      "hot_ms": 19.27,
+      "rounds_timings_ms": [
+        [
+          29.57,
+          20.59,
+          19.27
+        ],
+        [
+          19.63,
+          16.4,
+          16.43
+        ],
+        [
+          20.76,
+          20.33,
+          19.32
+        ]
+      ]
+    },
+    "Q76": {
+      "id": "Q76",
+      "task": "recent",
+      "filter": "and,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.003411406",
+        "checkout",
+        "warn",
+        "{\"message\":\"failed to send order confirmation to \\\"laurenblankenship@example.com\\\": failed POST to email service: expected 200, got 500\",\"severity\":\"warning\",\"timestamp\":\"2025-09-21T00:00:00.003161656Z\"}"
+      ],
+      "timings_ms": [
+        5.94,
+        4.96,
+        5.92
+      ],
+      "cold_ms": 5.94,
+      "hot_ms": 4.96,
+      "rounds_timings_ms": [
+        [
+          5.94,
+          4.9,
+          5.92
+        ],
+        [
+          5.87,
+          4.96,
+          4.68
+        ],
+        [
+          10.81,
+          7.56,
+          6.13
+        ]
+      ]
+    },
+    "Q77": {
+      "id": "Q77",
+      "task": "recent",
+      "filter": "or,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.074227804",
+        "",
+        "error",
+        "2025-09-24T00:00:01.074Z\tinfo\tinternal/retry_sender.go:133\tExporting failed. Will retry the request after interval.\t{\"error\": \"rpc error: code = Unavailable desc = error exporting items, request to http://my-hyperdx-hdx-oss-v2-otel-collector:4318/v1/metrics responded with HTTP Status Code 503, Message=data refused due to high memory usage, Details=[]\", \"interval\": \"3.143764575s\"}"
+      ],
+      "timings_ms": [
+        10.68,
+        8.98,
+        8.26
+      ],
+      "cold_ms": 10.68,
+      "hot_ms": 8.26,
+      "rounds_timings_ms": [
+        [
+          11.54,
+          9.31,
+          8.3
+        ],
+        [
+          8.59,
+          7.25,
+          8.26
+        ],
+        [
+          10.68,
+          8.98,
+          7.96
+        ]
+      ]
+    },
+    "Q78": {
+      "id": "Q78",
+      "task": "recent",
+      "filter": "term,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:01.074227804",
+        "",
+        "error",
+        "2025-09-24T00:00:01.074Z\tinfo\tinternal/retry_sender.go:133\tExporting failed. Will retry the request after interval.\t{\"error\": \"rpc error: code = Unavailable desc = error exporting items, request to http://my-hyperdx-hdx-oss-v2-otel-collector:4318/v1/metrics responded with HTTP Status Code 503, Message=data refused due to high memory usage, Details=[]\", \"interval\": \"3.143764575s\"}"
+      ],
+      "timings_ms": [
+        8.35,
+        7.18,
+        7.21
+      ],
+      "cold_ms": 8.35,
+      "hot_ms": 7.18,
+      "rounds_timings_ms": [
+        [
+          8.06,
+          7.14,
+          7.02
+        ],
+        [
+          8.35,
+          7.18,
+          7.21
+        ],
+        [
+          9.57,
+          8.51,
+          8.08
+        ]
+      ]
+    },
+    "Q79": {
+      "id": "Q79",
+      "task": "recent",
+      "filter": "phrase,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "error",
+        "Failed to place order"
+      ],
+      "timings_ms": [
+        18.95,
+        17.18,
+        15.68
+      ],
+      "cold_ms": 18.95,
+      "hot_ms": 15.68,
+      "rounds_timings_ms": [
+        [
+          17.02,
+          16.71,
+          15.5
+        ],
+        [
+          18.95,
+          17.72,
+          15.68
+        ],
+        [
+          19.57,
+          17.18,
+          17.33
+        ]
+      ]
+    },
+    "Q80": {
+      "id": "Q80",
+      "task": "recent",
+      "filter": "and,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "payment",
+        "info",
+        "Charge request received."
+      ],
+      "timings_ms": [
+        5.96,
+        5.04,
+        5.76
+      ],
+      "cold_ms": 5.96,
+      "hot_ms": 5.04,
+      "rounds_timings_ms": [
+        [
+          5.81,
+          5.04,
+          5.98
+        ],
+        [
+          5.96,
+          4.86,
+          4.64
+        ],
+        [
+          8.52,
+          6.64,
+          5.76
+        ]
+      ]
+    },
+    "Q81": {
+      "id": "Q81",
+      "task": "recent",
+      "filter": "window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000003900",
+        "cart",
+        "information",
+        "GetCartAsync called with userId={userId}"
+      ],
+      "timings_ms": [
+        9.12,
+        4.45,
+        4.26
+      ],
+      "cold_ms": 9.12,
+      "hot_ms": 4.26,
+      "rounds_timings_ms": [
+        [
+          9.12,
+          4.45,
+          4.23
+        ],
+        [
+          10.57,
+          4.43,
+          4.26
+        ],
+        [
+          7.6,
+          4.91,
+          4.71
+        ]
+      ]
+    },
+    "Q82": {
+      "id": "Q82",
+      "task": "recent",
+      "filter": "regexp,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.000000000",
+        "frontend",
+        "error",
+        "{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}"
+      ],
+      "timings_ms": [
+        8.94,
+        5.16,
+        4.45
+      ],
+      "cold_ms": 8.94,
+      "hot_ms": 4.45,
+      "rounds_timings_ms": [
+        [
+          8.94,
+          6.12,
+          5.39
+        ],
+        [
+          13.4,
+          5.16,
+          4.19
+        ],
+        [
+          6.87,
+          4.71,
+          4.45
+        ]
+      ]
+    },
+    "Q83": {
+      "id": "Q83",
+      "task": "recent",
+      "filter": "or,window",
+      "status": "EXACT_MATCH",
+      "detail": "rows=100",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 100,
+      "sample_row": [
+        "2025-09-23 00:00:00.003493208",
+        "",
+        "info",
+        "{\"t\":{\"$date\":\"2025-09-25T00:00:00.003+00:00\"},\"s\":\"I\",  \"c\":\"NETWORK\",  \"id\":22943,   \"ctx\":\"listener\",\"msg\":\"Connection accepted\",\"attr\":{\"remote\":\"10.56.0.52:47538\",\"uuid\":\"ddfd4598-51d0-4fc6-89fe-a4109e8106c2\",\"connectionId\":152117,\"connectionCount\":22}}"
+      ],
+      "timings_ms": [
+        5.43,
+        4.23,
+        3.96
+      ],
+      "cold_ms": 5.43,
+      "hot_ms": 3.96,
+      "rounds_timings_ms": [
+        [
+          4.92,
+          3.96,
+          3.94
+        ],
+        [
+          5.43,
+          4.23,
+          3.96
+        ],
+        [
+          5.74,
+          4.66,
+          4.57
+        ]
+      ]
+    },
+    "Q84": {
+      "id": "Q84",
+      "task": "join",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "detail": "count=5308",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        5308
+      ],
+      "timings_ms": [
+        14.61,
+        13.0,
+        11.87
+      ],
+      "cold_ms": 14.61,
+      "hot_ms": 11.87,
+      "rounds_timings_ms": [
+        [
+          20.57,
+          13.14,
+          11.87
+        ],
+        [
+          11.94,
+          10.38,
+          10.36
+        ],
+        [
+          14.61,
+          13.0,
+          12.97
+        ]
+      ]
+    },
+    "Q85": {
+      "id": "Q85",
+      "task": "join",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "count=5308",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        5308
+      ],
+      "timings_ms": [
+        12.92,
+        12.45,
+        12.06
+      ],
+      "cold_ms": 12.92,
+      "hot_ms": 12.06,
+      "rounds_timings_ms": [
+        [
+          16.78,
+          13.28,
+          12.06
+        ],
+        [
+          12.87,
+          11.5,
+          11.17
+        ],
+        [
+          12.92,
+          12.45,
+          12.82
+        ]
+      ]
+    },
+    "Q86": {
+      "id": "Q86",
+      "task": "join",
+      "filter": "phrase",
+      "status": "EXACT_MATCH",
+      "detail": "count=5308",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        5308
+      ],
+      "timings_ms": [
+        22.62,
+        21.65,
+        22.4
+      ],
+      "cold_ms": 22.62,
+      "hot_ms": 21.65,
+      "rounds_timings_ms": [
+        [
+          22.08,
+          19.53,
+          19.29
+        ],
+        [
+          22.62,
+          21.65,
+          23.05
+        ],
+        [
+          24.18,
+          21.99,
+          22.4
+        ]
+      ]
+    },
+    "Q87": {
+      "id": "Q87",
+      "task": "join",
+      "filter": "regexp",
+      "status": "EXACT_MATCH",
+      "detail": "count=8774",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        8774
+      ],
+      "timings_ms": [
+        20.66,
+        16.8,
+        15.55
+      ],
+      "cold_ms": 20.66,
+      "hot_ms": 15.55,
+      "rounds_timings_ms": [
+        [
+          28.18,
+          19.42,
+          17.08
+        ],
+        [
+          19.88,
+          16.49,
+          15.46
+        ],
+        [
+          20.66,
+          16.8,
+          15.55
+        ]
+      ]
+    },
+    "Q88": {
+      "id": "Q88",
+      "task": "join",
+      "filter": "and",
+      "status": "EXACT_MATCH",
+      "detail": "count=5192",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        5192
+      ],
+      "timings_ms": [
+        27.24,
+        25.43,
+        24.76
+      ],
+      "cold_ms": 27.24,
+      "hot_ms": 24.76,
+      "rounds_timings_ms": [
+        [
+          32.65,
+          28.95,
+          25.55
+        ],
+        [
+          27.24,
+          25.43,
+          24.76
+        ],
+        [
+          26.44,
+          24.77,
+          24.68
+        ]
+      ]
+    },
+    "Q89": {
+      "id": "Q89",
+      "task": "join",
+      "filter": "or",
+      "status": "EXACT_MATCH",
+      "detail": "count=10742",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        10742
+      ],
+      "timings_ms": [
+        23.87,
+        18.2,
+        16.09
+      ],
+      "cold_ms": 23.87,
+      "hot_ms": 16.09,
+      "rounds_timings_ms": [
+        [
+          19.16,
+          17.35,
+          16.09
+        ],
+        [
+          23.87,
+          18.68,
+          16.78
+        ],
+        [
+          24.27,
+          18.2,
+          16.05
+        ]
+      ]
+    },
+    "Q90": {
+      "id": "Q90",
+      "task": "join",
+      "filter": "and",
+      "status": "EXACT_MATCH",
+      "detail": "count=6768",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        6768
+      ],
+      "timings_ms": [
+        15.95,
+        13.23,
+        11.95
+      ],
+      "cold_ms": 15.95,
+      "hot_ms": 11.95,
+      "rounds_timings_ms": [
+        [
+          16.76,
+          13.25,
+          13.0
+        ],
+        [
+          15.95,
+          13.23,
+          11.95
+        ],
+        [
+          13.59,
+          10.97,
+          10.88
+        ]
+      ]
+    },
+    "Q91": {
+      "id": "Q91",
+      "task": "join",
+      "filter": "term",
+      "status": "EXACT_MATCH",
+      "detail": "count=5308",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        5308
+      ],
+      "timings_ms": [
+        13.08,
+        10.29,
+        10.05
+      ],
+      "cold_ms": 13.08,
+      "hot_ms": 10.05,
+      "rounds_timings_ms": [
+        [
+          13.08,
+          10.29,
+          10.05
+        ],
+        [
+          14.55,
+          11.4,
+          10.39
+        ],
+        [
+          11.61,
+          9.85,
+          9.64
+        ]
+      ]
+    },
+    "Q92": {
+      "id": "Q92",
+      "task": "join",
+      "filter": "prefix",
+      "status": "EXACT_MATCH",
+      "detail": "count=8774",
+      "http_code": 200,
+      "error": "",
+      "returned_rows": 1,
+      "sample_row": [
+        8774
+      ],
+      "timings_ms": [
+        24.01,
+        18.57,
+        16.55
+      ],
+      "cold_ms": 24.01,
+      "hot_ms": 16.55,
+      "rounds_timings_ms": [
+        [
+          22.96,
+          17.79,
+          16.43
+        ],
+        [
+          24.01,
+          19.76,
+          17.46
+        ],
+        [
+          25.43,
+          18.57,
+          16.55
+        ]
+      ]
+    }
+  }
+}

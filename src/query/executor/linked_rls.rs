@@ -1,0 +1,870 @@
+//! Span policy inheritance for auxiliary tables. A trace lookup must include
+//! foreign spans too; a tenant predicate is only a pruning hint for discovery.
+
+use super::*;
+use crate::storage::stateless_ingest::StatelessSegmentMeta;
+
+// Reserve room for hash table slack and control bytes as well as owned strings.
+fn key_bytes(key: &SpanLwwKey) -> usize {
+    2 * std::mem::size_of::<SpanLwwKey>()
+        + key.tenant_scope.len()
+        + key.raw_span_id.as_ref().map_or(0, String::len)
+}
+
+// A tenant catalog usually has one scope and canonical span IDs. Store that
+// scope once. Keep the full key for other scopes and lossless string IDs: a
+// fingerprint collision must never merge two spans or hide a winning update.
+#[derive(Default)]
+struct CatalogKeys<T> {
+    scope: Option<String>,
+    canonical: HashMap<(TraceId, SpanId), T>,
+    other: HashMap<SpanLwwKey, T>,
+    charged: usize,
+}
+
+impl<T> CatalogKeys<T> {
+    fn compact(&self, key: &SpanLwwKey) -> bool {
+        key.raw_span_id.is_none() && self.scope.as_ref().is_none_or(|s| s == &key.tenant_scope)
+    }
+
+    // Return the existing value on a duplicate, or reserve and insert the first value.
+    fn record(
+        &mut self,
+        key: SpanLwwKey,
+        value: T,
+        replay_bytes: usize,
+        qctx: &QueryExecutionContext,
+    ) -> Result<Option<&mut T>> {
+        fn insert<K: Eq + std::hash::Hash, V>(
+            map: &mut HashMap<K, V>,
+            key: K,
+            value: V,
+            strings: usize,
+            charge: impl FnOnce(usize) -> Result<()>,
+        ) -> Result<Option<&mut V>> {
+            use std::collections::hash_map::Entry;
+            match map.entry(key) {
+                Entry::Occupied(e) => {
+                    charge(0)?;
+                    Ok(Some(e.into_mut()))
+                }
+                Entry::Vacant(e) => {
+                    charge(2 * std::mem::size_of::<(K, V)>() + 16 + strings)?;
+                    e.insert(value);
+                    Ok(None)
+                }
+            }
+        }
+
+        let compact = self.compact(&key);
+        // Reserve once per candidate. Replay flags outlive the key maps.
+        let charge = |bytes| {
+            if bytes + replay_bytes > 0 {
+                qctx.reserve_memory(bytes + replay_bytes)?;
+                self.charged += bytes;
+            }
+            Ok(())
+        };
+        if compact {
+            let mut strings = 0;
+            if self.scope.is_none() {
+                strings = key.tenant_scope.len();
+                self.scope = Some(key.tenant_scope);
+            }
+            insert(&mut self.canonical, (key.trace_id, key.span_id), value, strings, charge)
+        } else {
+            let strings = key.tenant_scope.len() + key.raw_span_id.as_ref().map_or(0, String::len);
+            insert(&mut self.other, key, value, strings, charge)
+        }
+    }
+
+    fn get_mut(&mut self, key: &SpanLwwKey) -> Option<&mut T> {
+        if self.compact(key) {
+            self.canonical.get_mut(&(key.trace_id, key.span_id))
+        } else {
+            self.other.get_mut(key)
+        }
+    }
+}
+
+fn add_trace(ids: &mut HashSet<TraceId>, id: TraceId, qctx: &QueryExecutionContext) -> Result<()> {
+    if !ids.contains(&id) {
+        qctx.reserve_memory(48)?;
+        ids.insert(id);
+    }
+    Ok(())
+}
+
+fn visible(sp: &Span, policies: &[RlsPolicy]) -> bool {
+    // These fields are copied verbatim from attributes (or NULL) by span_to_row.
+    // Avoid materializing the payload, embedding and attribute map for tenant roles.
+    for p in policies {
+        if p.filter_value.eq_ignore_ascii_case("null") {
+            return false;
+        }
+        match p.filter_column.as_str() {
+            "project_id" | "org_id" | "workspace_id" | "environment" => {
+                let Some(value) = sp.attributes.get(&p.filter_column) else {
+                    return false;
+                };
+                if !rls_value_matches(value, &p.filter_value) {
+                    return false;
+                }
+            }
+            "user_id" if sp.user_id == p.filter_value => {}
+            "user_id" => return false,
+            _ => return row_satisfies_rls(&span_to_row(sp), policies),
+        }
+    }
+    true
+}
+
+fn tenant_segment(seg: &ColumnarSegment, policies: &[RlsPolicy]) -> bool {
+    policies.iter().all(|p| {
+        let value = p.filter_value.as_str();
+        match p.filter_column.as_str() {
+            // The project index contains only non-empty strings. A policy that
+            // can match a formatted non-string value needs the residual check.
+            "project_id" | "org_id" | "workspace_id"
+                if !value.eq_ignore_ascii_case("null")
+                    && !matches!(value, "true" | "false")
+                    && !value.starts_with(['[', '{'])
+                    && value.parse::<f64>().is_err() => seg.zonemap.may_match_project(value),
+            "project_id" | "org_id" | "workspace_id" | "tenant_id" | "customer_id" | "environment"
+                if !value.eq_ignore_ascii_case("null")
+                    && !matches!(value, "-0.0000" | "")
+                    && !value.starts_with(['[', '{']) => {
+                    seg.zonemap.may_match_attr_value(&p.filter_column, value)
+                }
+            "user_id" if !value.is_empty() => seg.zonemap.may_match_user(value),
+            "experiment_id" if !value.is_empty() => seg.zonemap.may_match_experiment(value),
+            _ => true,
+        }
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Traces(&'a HashSet<TraceId>),
+    Experiments(&'a HashSet<&'a str>),
+    Catalog,
+}
+
+impl Scope<'_> {
+    fn accepts(self, sp: &Span) -> bool {
+        match self {
+            Self::Traces(ids) => ids.contains(&sp.trace_id),
+            Self::Experiments(ids) => ids.contains(sp.experiment_id.as_str()),
+            Self::Catalog => true,
+        }
+    }
+
+    fn segment(self, seg: &ColumnarSegment, policies: &[RlsPolicy]) -> bool {
+        match self {
+            Self::Traces(ids) => ids.iter().any(|id| seg.zonemap.may_match_trace(id)),
+            Self::Experiments(ids) => {
+                tenant_segment(seg, policies)
+                    && seg.zonemap.experiments.iter().any(|id| ids.contains(id.as_str()))
+            }
+            Self::Catalog => tenant_segment(seg, policies),
+        }
+    }
+}
+
+/// Keep one immutable snapshot across discovery and LWW resolution. In particular,
+/// never refresh the manifest between reading a candidate and its tombstone.
+struct Snapshot<'a> {
+    db: &'a TrajectDb,
+    policies: &'a [RlsPolicy],
+    qctx: &'a QueryExecutionContext,
+    local: Vec<Arc<ColumnarSegment>>,
+    remote: Vec<StatelessSegmentMeta>,
+    total: usize,
+    mem: Vec<Arc<Span>>,
+    lww: bool,
+}
+
+impl<'a> Snapshot<'a> {
+    fn new(
+        db: &'a TrajectDb,
+        policies: &'a [RlsPolicy],
+        scope: Scope<'_>,
+        qctx: &'a QueryExecutionContext,
+    ) -> Result<Self> {
+        qctx.check()?;
+        if let Some(engine) = db.stateless_s3() {
+            // Linked tables use committed objects only. The stateless catalog also
+            // includes the local memtable, as in the unrestricted catalog path.
+            let mem = if matches!(scope, Scope::Catalog) {
+                db.inner.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                    .snapshot_all_memtable()
+            } else {
+                Vec::new()
+            };
+            let remote = engine.list_active_segments()?;
+            qctx.check()?;
+            return Ok(Self {
+                db,
+                policies,
+                qctx,
+                local: Vec::new(),
+                total: remote.len(),
+                remote,
+                mem,
+                // Remote reads resolve duplicates even without explicit versions.
+                lww: true,
+            });
+        }
+        let (mut local, mem, mut lww) = {
+            let g = db.inner.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mem = match scope {
+                Scope::Traces(ids) => g.span_memtable.spans_for_traces(ids),
+                _ => g.snapshot_all_memtable(),
+            };
+            let lww = g.memtable_has_lww_attrs()
+                || g.lww_read_dedup_needed.load(AtomicOrdering::Acquire);
+            (g.columnar.segments.clone(), mem, lww)
+        };
+        let total = local.len();
+        if !lww {
+            // Confirmation may read a shredded-attribute directory. Do not do
+            // even that I/O for a segment excluded by the trace Bloom filter.
+            if matches!(scope, Scope::Traces(_)) {
+                local.retain(|seg| scope.segment(seg, policies));
+            }
+            lww = confirm_lww_active(&local, &mem);
+        }
+        Ok(Self {
+            db,
+            policies,
+            qctx,
+            local,
+            remote: Vec::new(),
+            total,
+            mem,
+            lww,
+        })
+    }
+
+    fn visit(
+        &self,
+        scope: Scope<'_>,
+        accept: impl FnMut(u64, &Span) -> Result<()>,
+    ) -> Result<usize> {
+        self.visit_except(scope, |_| false, accept)
+    }
+
+    fn visit_except(
+        &self,
+        scope: Scope<'_>,
+        skip: impl Fn(u64) -> bool,
+        mut accept: impl FnMut(u64, &Span) -> Result<()>,
+    ) -> Result<usize> {
+        // Preserve memtable-first catalog deduplication on unversioned reads.
+        if !skip(u64::MAX) {
+            for sp in &self.mem {
+                if scope.accepts(sp) {
+                    self.qctx.check()?;
+                    accept(u64::MAX, sp)?;
+                }
+            }
+        }
+        let mut scanned = 0;
+        let mut segment = |seg: &ColumnarSegment, order: u64| -> Result<()> {
+            if !scope.segment(seg, self.policies) {
+                return Ok(());
+            }
+            let mut batch = |rows: Vec<Span>| -> Result<bool> {
+                self.qctx.check()?;
+                for mut sp in rows {
+                    if scope.accepts(&sp) {
+                        if self.db.is_stateless_s3() {
+                            crate::engine::restore_stateless_inline_payloads(&mut sp);
+                        }
+                        accept(order, &sp)?;
+                    }
+                }
+                Ok(true)
+            };
+            // Sparse lookups use the exact trace index, including deletion masks.
+            // For broad sets decode each matching group at most once.
+            if let Scope::Traces(ids) = scope
+                && ids.len() <= 64
+                && seg.has_trace_index()
+                && seg.has_row_groups()
+            {
+                if seg.zonemap.row_count as usize > crate::codec::columnar::MAX_COL_ROWS {
+                    return Err(DbError::Corruption("trace index exceeds segment row limit".into()));
+                }
+                let index = seg.read_trace_index_cached()?;
+                let mut matched = false;
+                for id in ids {
+                    let Ok(pos) = index.binary_search_by_key(&id.0, |entry| entry.0) else {
+                        continue;
+                    };
+                    matched = true;
+                    let (_, start, count) = index[pos];
+                    let end = start.checked_add(count)
+                        .filter(|&n| n <= seg.zonemap.row_count)
+                        .ok_or_else(|| DbError::Corruption("invalid trace index range".into()))?;
+                    // A single trace can itself span many remote row groups. Bound
+                    // scratch space and check cancellation between range reads.
+                    for lo in (start as usize..end as usize).step_by(1024) {
+                        self.qctx.check()?;
+                        batch(seg.read_span_range(lo, lo.saturating_add(1024).min(end as usize))?)?;
+                    }
+                }
+                scanned += usize::from(matched);
+            } else if let Scope::Traces(ids) = scope
+                && seg.has_trace_index()
+                && seg.has_row_groups()
+            {
+                // A large union of Bloom probes is almost always positive. Intersect
+                // the exact index instead and read each affected group only once.
+                let index = seg.read_trace_index_cached()?;
+                let mut ranges = index.iter().filter(|entry| ids.contains(&TraceId(entry.0))).peekable();
+                if ranges.peek().is_none() {
+                    return Ok(());
+                }
+                let groups = seg.read_row_group_dir()?;
+                self.qctx.reserve_memory(groups.len())?;
+                let mut needed = vec![false; groups.len()];
+                for &(_, start, count) in ranges {
+                    let end = start.checked_add(count)
+                        .filter(|&n| n <= seg.zonemap.row_count)
+                        .ok_or_else(|| DbError::Corruption("invalid trace index range".into()))?;
+                    let first = groups.partition_point(|g| g.start_row.saturating_add(g.row_count) <= start);
+                    for (g, flag) in groups[first..].iter().zip(&mut needed[first..]) {
+                        if g.start_row >= end {
+                            break;
+                        }
+                        *flag = true;
+                    }
+                }
+                scanned += 1;
+                for (g, read) in groups.iter().zip(needed) {
+                    if read {
+                        self.qctx.check()?;
+                        batch(seg.read_row_group(g.rg_idx)?)?;
+                    }
+                }
+                self.qctx.release_memory(groups.len());
+            } else {
+                scanned += 1;
+                seg.for_each_row_group_filtered(
+                    |rg| match scope {
+                        Scope::Traces(ids) if ids.len() <= 4096 => ids.iter().any(|id| {
+                            *id >= rg.min_trace_id && *id <= rg.max_trace_id
+                        }),
+                        _ => true,
+                    },
+                    batch,
+                )?;
+            }
+            Ok(())
+        };
+        if let Some(engine) = self.db.stateless_s3() {
+            let mut seen = HashSet::new();
+            for (i, meta) in self.remote.iter().enumerate() {
+                self.qctx.check()?;
+                // A complete source needs no Bloom probes on recheck. Still mark
+                // its object seen so a duplicate manifest entry cannot replay it.
+                let complete = skip(i as u64);
+                if !complete {
+                    match scope {
+                        Scope::Traces(ids) if !meta.may_contain_any_trace(ids.iter()) => continue,
+                        Scope::Experiments(ids) if !meta.experiments.is_empty()
+                            && !meta.experiments.iter().any(|id| ids.contains(id.as_str())) => continue,
+                        _ => {}
+                    }
+                }
+                if !seen.insert(meta.object_key.as_str()) {
+                    continue;
+                }
+                self.qctx.reserve_memory(48)?;
+                if !complete {
+                    let seg = engine.reader().open_remote_segment(meta)?;
+                    self.qctx.check()?;
+                    segment(seg.as_ref(), i as u64)?;
+                }
+            }
+            self.qctx.release_memory(48 * seen.len());
+        } else {
+            for seg in &self.local {
+                self.qctx.check()?;
+                if !skip(seg.zonemap.segment_id) {
+                    segment(seg.as_ref(), seg.zonemap.segment_id)?;
+                }
+            }
+        }
+        self.qctx.check()?;
+        Ok(scanned)
+    }
+
+    // Only trace identity is immutable across versions. Discover traces in
+    // tenant/experiment segments, then include updates outside those segments.
+    fn discover(&self, scope: Scope<'_>) -> Result<HashSet<TraceId>> {
+        let mut ids = HashSet::new();
+        self.visit(scope, |_, sp| {
+            if !span_is_lww_deleted(sp) && visible(sp, self.policies) {
+                add_trace(&mut ids, sp.trace_id, self.qctx)?;
+            }
+            Ok(())
+        })?;
+        Ok(ids)
+    }
+
+    // Remote segments use manifest order and the storage reader's version/delete
+    // coercions before the executor's tombstone check.
+    fn rank(&self, order: u64, sp: &Span) -> ((u64, bool, u64), bool) {
+        if self.db.is_stateless_s3() && order != u64::MAX {
+            let deleted = sp.is_lww_deleted();
+            ((sp.lww_version(), deleted, order), !deleted && !span_is_lww_deleted(sp))
+        } else {
+            let deleted = span_is_lww_deleted(sp);
+            ((span_lww_version(sp), deleted, order), !deleted)
+        }
+    }
+
+    // Resolve the same (version, delete, source, row) ordering as insert_span_lww,
+    // retaining only the requested projection, never a span or its payload.
+    fn winners<T: Copy>(
+        &self,
+        ids: &HashSet<TraceId>,
+        project: impl Fn(&Span) -> T,
+        mut emit: impl FnMut(T) -> Result<()>,
+    ) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut winners = HashMap::<SpanLwwKey, ((u64, bool, u64), Option<T>)>::new();
+        let mut charged = 0;
+        let scanned = self.visit(Scope::Traces(ids), |order, sp| {
+            let (rank, live) = self.rank(order, sp);
+            let value = || live.then(|| project(sp));
+            match winners.entry(sp.lww_key()) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if rank >= e.get().0 {
+                        e.insert((rank, value()));
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let bytes = key_bytes(e.key()) + 64 + 2 * std::mem::size_of::<Option<T>>();
+                    self.qctx.reserve_memory(bytes)?;
+                    charged += bytes;
+                    e.insert((rank, value()));
+                }
+            }
+            Ok(())
+        })?;
+        for (_, value) in winners.into_values() {
+            if let Some(value) = value {
+                emit(value)?;
+            }
+        }
+        self.qctx.release_memory(charged);
+        Ok(scanned)
+    }
+
+    // Aggregate during discovery. Tenant-pure segments with unique live keys
+    // need only one decode, even when the store requires LWW resolution.
+    fn catalog_lww(&self, catalog: &mut Catalog) -> Result<usize> {
+        let mut winners = CatalogKeys::default();
+        let mut complete = HashMap::new();
+        let mut current = None;
+        let mut all_visible = true;
+        let mut keep = Vec::new();
+        let mut charged = 0;
+        let mut scanned = self.visit(Scope::Catalog, |order, sp| {
+            let (rank, live) = self.rank(order, sp);
+            let candidate = live && visible(sp, self.policies);
+            // A visit processes each source contiguously. Update the source map
+            // only at its first row and its first hidden row.
+            if current != Some(order) {
+                self.qctx.reserve_memory(48)?;
+                charged += 48;
+                complete.insert(order, candidate);
+                current = Some(order);
+                all_visible = candidate;
+            }
+            if !candidate {
+                if all_visible {
+                    complete.insert(order, false);
+                    all_visible = false;
+                }
+                return Ok(());
+            }
+            let ordinal = keep.len();
+            if let Some(prev) = winners.record(sp.lww_key(), (rank, ordinal), 2, self.qctx)? {
+                if rank < prev.0 {
+                    keep.push(false);
+                    return Ok(());
+                }
+                keep[prev.1] = false;
+                *prev = (rank, ordinal);
+            }
+            keep.push(true);
+            catalog.observe(sp, self)
+        })?;
+
+        // A policy column can change without changing the LWW key. Check hidden
+        // rows and tombstones too, but only for traces with a visible candidate.
+        // Revisit mixed sources in row order so the last equal-rank row wins.
+        // Defer the trace set until we know whether any source needs checking.
+        // Count pruned sources too: they can still contain a newer hidden row.
+        let sources = self.total + usize::from(!self.mem.is_empty());
+        if !keep.is_empty() && (complete.len() != sources || complete.values().any(|&v| !v)) {
+            let mut ids = HashSet::new();
+            let traces = winners.canonical.keys().map(|k| k.0)
+                .chain(winners.other.keys().map(|k| k.trace_id));
+            for (i, id) in traces.enumerate() {
+                // Many spans may share one trace, so reservations alone aren't a deadline check.
+                if i.is_multiple_of(1024) {
+                    self.qctx.check()?;
+                }
+                add_trace(&mut ids, id, self.qctx)?;
+            }
+            charged += 48 * ids.len();
+            let mut last = None;
+            self.visit_except(
+                Scope::Traces(&ids),
+                |order| complete.get(&order) == Some(&true),
+                |order, sp| {
+                    if last != Some(order) {
+                        if order != u64::MAX && !complete.contains_key(&order) {
+                            scanned += 1;
+                        }
+                        last = Some(order);
+                    }
+                    if let Some((best, ordinal)) = winners.get_mut(&sp.lww_key()) {
+                        let (rank, live) = self.rank(order, sp);
+                        if rank >= *best {
+                            *best = rank;
+                            keep[*ordinal] = live && visible(sp, self.policies);
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        charged += winners.charged;
+        drop(winners);
+        drop(complete);
+        self.qctx.release_memory(charged);
+
+        // Only actual replacements require a replay. Reuse discovery order and
+        // tenant pruning, not a second scan of every segment sharing a trace.
+        if keep.contains(&false) {
+            catalog.clear(self.qctx);
+            let mut flags = keep.iter();
+            let mismatch = || DbError::Corruption("catalog snapshot changed during replay".into());
+            self.visit(Scope::Catalog, |order, sp| {
+                if self.rank(order, sp).1 && visible(sp, self.policies)
+                    && *flags.next().ok_or_else(mismatch)?
+                {
+                    catalog.observe(sp, self)?;
+                }
+                Ok(())
+            })?;
+            if flags.next().is_some() {
+                return Err(mismatch());
+            }
+        }
+        self.qctx.release_memory(2 * keep.len());
+        Ok(scanned)
+    }
+}
+
+/// Only push necessary equalities on the link itself. Never evaluate arbitrary
+/// user expressions on hidden rows or move predicates across sampling or joins.
+fn prefilter(stmt: &SelectStmt, rows: &mut Vec<RowMap>, column: &str) {
+    let Some(expr) = &stmt.where_clause else { return };
+    if !stmt.joins.is_empty()
+        || !stmt.array_joins.is_empty()
+        || stmt.sample.is_some()
+        || !stmt.from_column_aliases.is_empty()
+    {
+        return;
+    }
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(expr, &mut conjuncts);
+    for conjunct in conjuncts {
+        let Expr::Binary { left, op: BinOp::Eq, right } = conjunct else { continue };
+        let (name, value) = match (left.as_ref(), right.as_ref()) {
+            (Expr::Column(c), Expr::Literal(Literal::Str(s)))
+            | (Expr::Literal(Literal::Str(s)), Expr::Column(c)) => (c, s),
+            _ => continue,
+        };
+        let bare = match name.split_once('.') {
+            Some((alias, field)) if stmt.from_alias.as_deref().or(stmt.from_raw_name.as_deref())
+                .is_some_and(|a| a.eq_ignore_ascii_case(alias)) => field,
+            Some(_) => continue,
+            None => name.as_str(),
+        };
+        let field = if bare.eq_ignore_ascii_case(column) {
+            column
+        } else if bare.eq_ignore_ascii_case("span_id") && column == "trace_id" {
+            "span_id"
+        } else {
+            continue;
+        };
+        if matches!(stmt.from, TableRef::Scores) && field == "trace_id" {
+            // Score rows can contain lossless IDs; the score store already pushed
+            // its indexable predicates. Leave residual comparisons to SQL.
+            continue;
+        }
+        if stmt.projections.iter().any(|item| {
+            matches!(item, SelectItem::Expr { alias: Some(a), .. } if a.eq_ignore_ascii_case(field))
+        }) {
+            continue;
+        }
+        // These trace IDs are canonical hex. Normalize the literal once using
+        // the same strict parser as trace_id_json_eq; other links compare exactly.
+        let canonical = if field == "trace_id" {
+            TraceId::from_hex(value).ok().map(|t| t.to_hex())
+        } else {
+            None
+        };
+        let expected = canonical.as_deref().unwrap_or(value);
+        rows.retain(|row| row.get(field).is_none_or(|v| v.as_str() == Some(expected)));
+    }
+}
+
+pub(super) fn retain_visible(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    rows: &mut Vec<RowMap>,
+    policies: &[RlsPolicy],
+    qctx: &QueryExecutionContext,
+    plan: &mut crate::query::planner::QueryPlan,
+) -> Result<()> {
+    // With no candidate links we take no span snapshot. Don't report the
+    // source table's segment count as span segments pruned by this check.
+    plan.segments_total = 0;
+    plan.segments_scanned = 0;
+    plan.segments_pruned = 0;
+    let column = match stmt.from {
+        TableRef::DatasetNamed { .. } => "source_trace_id",
+        TableRef::Experiments => "experiment_id",
+        _ => "trace_id",
+    };
+    prefilter(stmt, rows, column);
+    if rows.is_empty() {
+        return Ok(());
+    }
+    fn link<'a>(row: &'a RowMap, column: &str) -> Option<(&'a str, &'a str)> {
+        let id = row.get(column)?.as_str().filter(|s| !s.is_empty())?;
+        Some((id, row.get("span_id").and_then(JsonValue::as_str).unwrap_or("")))
+    }
+    // Borrow the requested keys from the source. None means unseen; false for a
+    // trace is sticky, whereas an exact span or experiment needs one visible hit.
+    let mut links = HashMap::new();
+    let mut states = Vec::<Option<bool>>::new();
+    let mut traces = HashSet::new();
+    let mut experiments = HashSet::new();
+    let mut need_span = false;
+    for row in rows.iter() {
+        let Some((id, sid)) = link(row, column) else { continue };
+        if let std::collections::hash_map::Entry::Vacant(e) = links.entry((id.as_bytes(), sid.as_bytes())) {
+            qctx.reserve_memory(96)?;
+            e.insert(states.len());
+            states.push(None);
+            need_span |= !sid.is_empty();
+            if column == "experiment_id" {
+                qctx.reserve_memory(48)?;
+                experiments.insert(id);
+            } else {
+                let tid = if id.len() == 32 && !id.starts_with('+')
+                    && let Ok(bits) = u128::from_str_radix(id, 16)
+                {
+                    TraceId(bits.to_be_bytes())
+                } else {
+                    TraceId::parse_flexible(id)?
+                };
+                add_trace(&mut traces, tid, qctx)?;
+            }
+        }
+    }
+    if links.is_empty() {
+        drop(links);
+        drop(experiments);
+        rows.clear();
+        return Ok(());
+    }
+    let scope = if column == "experiment_id" {
+        Scope::Experiments(&experiments)
+    } else {
+        Scope::Traces(&traces)
+    };
+    let snapshot = Snapshot::new(db, policies, scope, qctx)?;
+    let lookup = |id: &[u8], sid: &[u8]| links.get(&(id, sid)).copied();
+    let project = |sp: &Span| {
+        let allowed = visible(sp, policies);
+        let mut hits = [None; 4];
+        if column == "experiment_id" {
+            if allowed {
+                hits[0] = lookup(sp.experiment_id.as_bytes(), b"");
+            }
+        } else {
+            // Preserve the original canonical and display pairs independently.
+            let tid = trace_id_to_hex_stack(&sp.trace_id.0);
+            hits[0] = lookup(&tid, b"");
+            let raw_tid = sp.raw_trace_id().map(str::as_bytes);
+            if let Some(raw) = raw_tid {
+                hits[1] = lookup(raw, b"");
+            }
+            if allowed && need_span {
+                let sid = span_id_to_hex_stack(&sp.span_id.0);
+                hits[2] = lookup(&tid, &sid);
+                let raw_sid = sp.raw_span_id().map(str::as_bytes);
+                if raw_tid.is_some() || raw_sid.is_some() {
+                    hits[3] = lookup(raw_tid.unwrap_or(&tid), raw_sid.unwrap_or(&sid));
+                }
+            }
+        }
+        (hits, allowed)
+    };
+    let mut apply = |(hits, allowed): ([Option<usize>; 4], bool)| -> Result<()> {
+        for i in hits.into_iter().flatten() {
+            states[i] = Some(allowed && states[i] != Some(false));
+        }
+        Ok(())
+    };
+    let scanned = if !snapshot.lww {
+        snapshot.visit(scope, |_, sp| apply(project(sp)))?
+    } else if matches!(scope, Scope::Experiments(_)) {
+        let discovered = snapshot.discover(scope)?;
+        let scanned = snapshot.winners(&discovered, project, apply)?;
+        qctx.release_memory(48 * discovered.len());
+        scanned
+    } else {
+        snapshot.winners(&traces, project, apply)?
+    };
+    plan.segments_total = snapshot.total;
+    plan.segments_scanned = scanned;
+    plan.segments_pruned = plan.segments_total.saturating_sub(scanned);
+    qctx.reserve_memory(rows.len())?;
+    let mut keep = Vec::with_capacity(rows.len());
+    for row in rows.iter() {
+        keep.push(link(row, column).is_some_and(|(id, sid)| {
+            lookup(id.as_bytes(), sid.as_bytes()).is_some_and(|i| states[i] == Some(true))
+        }));
+    }
+    let bytes = rows.len() + 96 * links.len() + 48 * (traces.len() + experiments.len());
+    drop(links);
+    drop(experiments);
+    let mut keep = keep.into_iter();
+    rows.retain(|_| keep.next().unwrap_or(false));
+    qctx.release_memory(bytes);
+    Ok(())
+}
+
+struct CatalogEntry {
+    ty: &'static str,
+    non_null: u64,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+#[derive(Default)]
+struct Catalog {
+    entries: BTreeMap<String, CatalogEntry>,
+    charged: usize,
+}
+
+impl Catalog {
+    fn clear(&mut self, qctx: &QueryExecutionContext) {
+        self.entries.clear();
+        qctx.release_memory(self.charged);
+        self.charged = 0;
+    }
+
+    fn observe(&mut self, sp: &Span, snapshot: &Snapshot<'_>) -> Result<()> {
+        for (k, v) in &sp.attributes {
+            if is_internal_raw_id_attr(k) || (snapshot.db.is_stateless_s3() && matches!(v, JsonValue::Null)) {
+                continue;
+            }
+            let (ty, num) = match v {
+                JsonValue::Int(i) => ("INT64", Some(*i as f64)),
+                JsonValue::Float(f) => ("FLOAT64", Some(*f)),
+                JsonValue::Bool(_) => ("BOOL", None),
+                _ => ("STRING", None),
+            };
+            if let Some(e) = self.entries.get_mut(k) {
+                e.non_null += 1;
+                if let Some(n) = num {
+                    e.min = Some(e.min.map_or(n, |c| c.min(n)));
+                    e.max = Some(e.max.map_or(n, |c| c.max(n)));
+                }
+            } else {
+                snapshot.qctx.reserve_memory(k.len() + 128)?;
+                self.charged += k.len() + 128;
+                self.entries.insert(k.clone(), CatalogEntry { ty, non_null: 1, min: num, max: num });
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn attribute_catalog(
+    db: &TrajectDb,
+    policies: &[RlsPolicy],
+    qctx: &QueryExecutionContext,
+) -> Result<(Vec<RowMap>, usize, usize)> {
+    let snapshot = Snapshot::new(db, policies, Scope::Catalog, qctx)?;
+    let total = snapshot.total;
+    let mut catalog = Catalog::default();
+    let scanned = if snapshot.lww {
+        snapshot.catalog_lww(&mut catalog)?
+    } else {
+        let mut seen = CatalogKeys::default();
+        let scanned = snapshot.visit(Scope::Catalog, |_, sp| {
+            if visible(sp, policies) && seen.record(sp.lww_key(), (), 0, qctx)?.is_none() {
+                catalog.observe(sp, &snapshot)?;
+            }
+            Ok(())
+        })?;
+        qctx.release_memory(seen.charged);
+        scanned
+    };
+    let count = if db.is_stateless_s3() { total as i64 } else { 0 };
+    let rows: Vec<RowMap> = catalog.entries.into_iter().map(|(k, e)| {
+        BTreeMap::from([
+            ("attr_key".into(), JsonValue::String(k)),
+            ("value_type".into(), JsonValue::String(e.ty.into())),
+            ("segment_count".into(), JsonValue::Int(count)),
+            ("non_null_rows".into(), JsonValue::Int(e.non_null as i64)),
+            ("min_num".into(), e.min.map(JsonValue::Float).unwrap_or(JsonValue::Null)),
+            ("max_num".into(), e.max.map(JsonValue::Float).unwrap_or(JsonValue::Null)),
+        ])
+    }).collect();
+    Ok((rows, total, scanned))
+}
+
+#[test]
+fn catalog_keys_preserve_scope_and_lossless_ids() -> Result<()> {
+    let qctx = QueryExecutionContext::default();
+    let mut index = CatalogKeys::default();
+    let key = |scope: &str, raw: Option<&str>| SpanLwwKey {
+        tenant_scope: scope.into(),
+        trace_id: TraceId([1; 16]),
+        span_id: SpanId([2; 8]),
+        raw_span_id: raw.map(str::to_owned),
+    };
+    let keys = [
+        key("a", Some("step-A")),
+        key("a", None),
+        key("b", None),
+        key("a", Some("step-B")),
+    ];
+    for (i, k) in keys.iter().enumerate() {
+        assert!(index.record(k.clone(), i, 0, &qctx)?.is_none());
+    }
+    let charged = index.charged;
+    for (i, k) in keys.iter().enumerate() {
+        assert_eq!(index.get_mut(k).copied(), Some(i));
+        assert_eq!(index.record(k.clone(), 99, 0, &qctx)?.copied(), Some(i));
+    }
+    assert_eq!(index.charged, charged);
+    Ok(())
+}

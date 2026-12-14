@@ -1,0 +1,101 @@
+# OpenTelemetry (OTLP), GenAI, MCP & OpenInference Compatibility
+
+## Transport
+
+TrajectDB accepts **traces only**. It does not implement OTLP logs or metrics, including `/v1/logs` and `/v1/metrics`. Prometheus `GET /metrics` is a separate monitoring endpoint.
+
+| Transport | Destination | Format and limits |
+| --- | --- | --- |
+| [HTTP](https://github.com/future-agi/trajectdb/blob/main/src/server/http.rs) | `POST /v1/traces` on the main listener, normally `127.0.0.1:4318` | `application/json` or `application/x-protobuf`. The server also accepts `application/octet-stream` as Protobuf. Up to 96 MiB on the wire and 64 MiB cumulative decompression with gzip, deflate or zstd. |
+| [gRPC](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs) | Enable `--grpc-bind 127.0.0.1:4317`. Call `/opentelemetry.proto.collector.trace.v1.TraceService/Export`. | Protobuf only, identity or gzip, 32 MiB of buffered request DATA including framing and 64 MiB after gzip decoding. |
+
+Send `Authorization: Bearer <key>` or `X-API-Key: <key>` as an HTTP header or lowercase gRPC metadata. Use a role with write access to `spans` and the correct tenant scope. Enable TLS for remote endpoints.
+
+Both transports receive an `ExportTraceServiceRequest`. The [decoder](https://github.com/future-agi/trajectdb/blob/main/src/ingest/otlp.rs) limits a request to 1,000,000 spans and a span to 4,096 events and 4,096 links. Body limits may apply first. JSON supports hex or Base64 IDs and string or integer nanosecond timestamps. Binary Protobuf uses canonical ID bytes.
+
+### Acknowledgements and retries {#acknowledgements-and-retries}
+
+- [HTTP](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) rejects the whole batch with 403 on a tenant write-policy violation. Success returns `acceptedSpans` and an empty `partialSuccess`.
+- [gRPC](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs) can accept valid spans from a mixed batch. Inspect `partial_success.rejected_spans` and `error_message` even on OK. If every span fails the per-span checks, the server returns an error status. Missing write privileges can reject the RPC before decoding.
+- Avoid resending accepted spans after partial success. Correct rejected records. Back off on transient HTTP 429/503 or gRPC UNAVAILABLE and reconcile writes when delivery is uncertain.
+
+See [Collector recipes](guides/otel-recipes.md) to configure a local traces pipeline.
+
+## Attribute Mapping Table
+
+| Standard | Incoming Attribute | TrajectDB Native Field |
+| :--- | :--- | :--- |
+| **OTel GenAI** | `gen_ai.operation.name` | `operation_name` & inferred `kind` (`invoke_agent`, `chat`, `execute_tool`, `embeddings` → `EMBEDDING`) |
+| **OTel GenAI** | `gen_ai.provider.name`, `gen_ai.system` | `provider` |
+| **OTel GenAI** | `gen_ai.request.model`, `gen_ai.response.model` | `model` |
+| **OTel GenAI** | `gen_ai.agent.name`, `gen_ai.agent.version` | `agent_name`, `agent_version` |
+| **OTel** | `enduser.id`, `user.id` | `user_id` |
+| **OTel** | `session.id` | `session_id`, `conversation_id` |
+| **OTel resource** | `service.name` | Fallback for `agent_name` |
+| **OTel resource** | `service.version` | Fallback for `agent_version` |
+| **OTel GenAI** | `gen_ai.conversation.id` | `conversation_id`, `session_id` |
+| **OTel GenAI** | `gen_ai.usage.input_tokens` | `input_tokens` *(total input, including cache reads and writes)* |
+| **OTel GenAI** | `gen_ai.usage.output_tokens` | `output_tokens` |
+| **OTel GenAI** | `gen_ai.usage.cache_read.input_tokens` | `cache_read_tokens` *(subset of `input_tokens` priced at the cache-read rate)* |
+| **OTel GenAI** | `gen_ai.usage.cache_creation.input_tokens` | `cache_write_tokens` *(subset of `input_tokens` priced at the cache-write rate)* |
+| **OTel GenAI** | `gen_ai.usage.reasoning.output_tokens` | `reasoning_tokens` |
+| **OTel GenAI** | `gen_ai.input.messages` | Ordered `input_messages` (Merkle-DAG locally, inline in `--stateless-s3`) |
+| **OTel GenAI** | `gen_ai.tool.name`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result` | `tool_name`, content-addressed `tool_args_ref`, `tool_result_ref` |
+| **MCP** | `mcp.method.name`, `mcp.resource.uri`, `mcp.session.id` | `kind = MCP`, `mcp_method`, `mcp_resource_uri`, `session_id` |
+| **OpenInference** | `openinference.span.kind` | `kind` (`LLM`, `AGENT`, `TOOL`, `RETRIEVER`, `GUARDRAIL`, `EVALUATOR`, `CHAIN`) |
+| **OpenInference** | `llm.model_name`, `llm.token_count.prompt`, `llm.token_count.completion` | `model`, `input_tokens`, `output_tokens` |
+| **OpenInference** | `llm.input_messages.{i}.message.role`, `llm.input_messages.{i}.message.content` | Reconstructed `input_messages` (Merkle-DAG locally, inline in `--stateless-s3`) |
+| **OpenInference** | `input.value`, `output.value` | For tools, fallback call arguments and result. `output.value` also supplies `output_text` |
+| **OpenInference** | `tool.parameters` | Tool definition retained in `attributes`. Without call arguments, `tool_args` stays empty. |
+| **Traceloop** | `traceloop.span.kind` | `workflow` and `task` → `CHAIN`, `agent` → `AGENT`, `tool` → `TOOL` |
+| **Traceloop** | `traceloop.entity.name`, `traceloop.entity.input`, `traceloop.entity.output` | Fallback `tool_name`, `tool_args`, `tool_result` on tool spans |
+| **Traceloop** | `traceloop.association.properties.user_id`, `traceloop.association.properties.session_id` | Fallback `user_id` and `session_id` after standard aliases, including integer aliases |
+| **OpenLLMetry** | `llm.request.type` | `chat` and `completion` → `LLM`, `embedding` and `embeddings` → `EMBEDDING`, `rerank` → `RETRIEVER` |
+| **OpenLLMetry** | `gen_ai.prompt.{i}.role`, `gen_ai.prompt.{i}.content`, `gen_ai.completion.{i}.content` | Fallback `input_messages` and `output_text` |
+| **TrajectDB Eval** | `trajectdb.experiment_id`, `trajectdb.dataset_item_id` | `experiment_id`, `dataset_item_id` |
+
+When present, `gen_ai.input.messages` takes priority over indexed OpenInference messages. TrajectDB reads the available `llm.input_messages.{i}.message.*` indices from 0 through 4095 in numeric order. It skips gaps and defaults missing roles to `user` and missing content to an empty string. A tool-call-only or multipart message keeps its position. The nested fields stay in `attributes`.
+
+OpenLLMetry indexed prompts and completions use the same index range and numeric ordering. Prompts are used when neither `gen_ai.input.messages` nor indexed OpenInference messages are present. Completions supply newline-separated nonempty content when no existing output string is available.
+
+An explicit OpenInference, Future AGI or Langfuse kind takes precedence over Traceloop. TrajectDB checks `llm.request.type` after explicit kinds, MCP, tool, agent and recognized GenAI operations. Unrecognized request types fall through to model-based inference.
+
+**Upgrade note:** `tool.parameters` no longer supplies `tool_args`. Tool spans stored before this change keep the tool definition in `tool_args` and `tool_args_ref`; existing rows are not rewritten.
+
+User, session and conversation IDs accept strings and signed 64-bit integers on both OTLP transports. For example, `user.id` with `{"intValue":"12345"}` sets `user_id` to the string `'12345'` and keeps the integer in `attributes`. Among standard aliases, the first string in priority order wins, even if empty. If there is no string, the first integer alias supplies its decimal spelling. Booleans and doubles (even `7.0`) are ignored as IDs. Traceloop associations supply IDs only when all standard aliases for that field are missing or unsupported. Other association keys such as `chat_id` remain in `attributes`.
+
+**Upgrade note.** Existing spans retain their stored columns. `DELETE USER` did not reach historical spans identified solely by a Traceloop association. Review retained `attributes` for those IDs and purge the affected rows separately. Repeating the command alone will still miss those rows.
+
+Project, organization and workspace aliases such as `fi.project.id` are promoted only when the canonical key (for example, `project_id`) is absent. Promotion prefers the first **nonempty** string, then the first integer.
+
+Native span JSON accepts integers in `user_id` / `end_user_id`, `session_id` / `trace_session_id` and `conversation_id`. Native user and session aliases prefer nonempty trimmed strings. A missing or unsupported `conversation_id` falls back to the session ID; an explicit empty string stays empty. See the [upgrade notes on erasure and tenant scope](sql/statements-dml.md#engine-specific-delete-semantics).
+
+All unmapped attributes are preserved intact in `span.attributes` and queryable via `attributes->'nested.key'`. At ingest the inverted JSON-path index holds at most 32 attribute keys per span: a serially prepared batch adds at most 16,384 paths in total, a batch of 128 or more spans prepared in parallel gets 8 to 32 keys per span, leaf values are cut to 256 bytes, indexing of a span stops after 4 KiB of path text, and stateless S3 mode adds no JSON-path entries at ingest. Rebuilding the index at open, WAL replay and replica apply index up to 64 keys per span.
+
+### Span cost estimation
+
+For OTLP and native JSON spans, automatic cost estimation preserves a nonzero `cost_usd`. When estimating a missing or zero cost, it charges the regular input rate on `input_tokens - cache_read_tokens - cache_write_tokens` and bills reads and writes separately at their respective rates.
+
+If the two cache counts together exceed `input_tokens`, the estimator treats `input_tokens` as uncached input and charges for both cache counts in addition. If your source reports uncached input separately, add both cache counts to it before sending: the estimator cannot detect that convention when the counts fit within the reported input.
+
+**Upgrade note:** The corrected calculation applies only to new estimates. Previously stored `cost_usd` values are not recalculated, so historical totals can still include the extra regular input charge for cache writes.
+
+**Upgrade note:** `gpt-4.1-nano` and `gpt-5-nano`, including dated and provider-prefixed names, are now estimated at their own rates instead of the `gpt-4.1`/`gpt-5` family rate (USD 2.50 input / USD 10.00 output per 1M tokens). Previously stored `cost_usd` values for those spans are not recalculated, so historical totals for nano traffic can still be too high.
+
+---
+
+## Lossless Arbitrary-String `trace_id` / `span_id` Preservation
+
+TrajectDB preserves non-canonical IDs — including **dashed UUIDs**, **ULIDs**, **FutureAGI `ObservationSpan.id`**, and **arbitrary OTLP JSON string IDs** — across OTLP/HTTP JSON, ClickHouse Native TCP, ClickHouse HTTP, and native JSON ingestion:
+
+- **Zero Overhead for Canonical OTel Hex:** Canonical 16/32-character lowercase hex IDs incur **0 extra bytes** (no auxiliary raw-ID attribute is written).
+- **Deterministic Indexing + Lossless Round-Trip:** Non-canonical IDs map deterministically to internal 128-bit `TraceId` / 64-bit `SpanId` values for Bloom/tree/shard indexing while preserving exact original string values via internal `__trajectdb_raw_trace_id`, `__trajectdb_raw_span_id`, and `__trajectdb_raw_parent_span_id` markers.
+- **Anti-Spoof Stripping:** Client-supplied internal `__trajectdb_raw_*` attributes are automatically stripped during OTLP and JSON ingestion (and rejected up front on ClickHouse Native TCP `INSERT`) so callers can never spoof span/trace identity.
+
+## Limits
+
+The [transport caps](#transport) and decoder limits apply together. Size batches using compressed and decoded sizes.
+
+## Not supported
+
+There is no OTLP log or metric export service. Protobuf trace and span IDs use byte fields. Arbitrary text IDs require a string-capable input such as JSON.

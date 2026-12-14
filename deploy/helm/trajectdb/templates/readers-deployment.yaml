@@ -1,0 +1,228 @@
+{{- if .Values.readers.enabled }}
+{{- include "trajectdb.validateMeshTls" . -}}
+{{- $full := include "trajectdb.fullname" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-readers
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app: {{ $full }}-readers
+    app.kubernetes.io/component: cold-readers
+spec:
+  clusterIP: None
+  selector:
+    app: {{ $full }}-readers
+  ports:
+    - name: https
+      port: 4318
+      targetPort: 4318
+    {{- if .Values.clickhouseTcp.enabled }}
+    - name: clickhouse-tcp
+      port: {{ .Values.clickhouseTcp.port }}
+      targetPort: {{ .Values.clickhouseTcp.port }}
+    {{- end }}
+    - name: health
+      port: 8081
+      targetPort: 8081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $full }}-readers
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app: {{ $full }}-readers
+    app.kubernetes.io/component: cold-readers
+spec:
+  replicas: {{ .Values.readers.replicas }}
+  selector:
+    matchLabels:
+      app: {{ $full }}-readers
+  template:
+    metadata:
+      labels:
+        {{- include "trajectdb.commonLabels" . | nindent 8 }}
+        app: {{ $full }}-readers
+        app.kubernetes.io/component: cold-readers
+    spec:
+      serviceAccountName: {{ include "trajectdb.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.readers.terminationGracePeriodSeconds | default 60 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: {{ $full }}-readers
+                topologyKey: kubernetes.io/hostname
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: {{ $full }}-readers
+      containers:
+        - name: reader
+          image: {{ include "trajectdb.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: {{ $full }}-config
+            {{- if and (not .Values.objectStore.useIrsa) .Values.objectStore.credentialsSecret }}
+            - secretRef:
+                name: {{ .Values.objectStore.credentialsSecret }}
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: TRAJECTDB_OBJECT_STORE_PREFIXES
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ $full }}-config
+                  key: TRAJECTDB_READER_PREFIXES
+            {{- if .Values.clickhouseTcp.enabled }}
+            - name: TRAJECTDB_CLICKHOUSE_TCP_PORT
+              value: {{ .Values.clickhouseTcp.port | default 9000 | quote }}
+            {{- end }}
+          args:
+            - reader
+            - --bind
+            - 0.0.0.0:4318
+            - --health-bind
+            - 0.0.0.0:8081
+            - --workers
+            - {{ .Values.readers.workers | default 16 | quote }}
+            {{- if and (not .Values.tls.enabled) .Values.allowInsecureBind }}
+            - --allow-insecure-bind
+            {{- end }}
+            {{- if or .Values.multiRaft.enabled (gt (int .Values.shards.replicas) 1) }}
+            - --object-store-prefixes
+            - {{ include "trajectdb.readerPrefixes" . | quote }}
+            {{- else }}
+            - --object-store-prefix
+            - {{ include "trajectdb.shardPrefixes" . | quote }}
+            {{- end }}
+            - --sync-interval-secs
+            - {{ .Values.readers.syncIntervalSecs | default 5 | quote }}
+            - --drain-secs
+            - {{ .Values.engine.drainSecs | quote }}
+            {{- if .Values.readers.nvmeCache.enabled }}
+            - --nvme-cache-dir
+            - /var/cache/trajectdb
+            - --nvme-cache-max-mb
+            - {{ .Values.readers.nvmeCache.maxBytesMb | default 40960 | quote }}
+            {{- end }}
+            {{- if .Values.tls.enabled }}
+            - --tls-cert
+            - /etc/trajectdb/mesh-tls/tls.crt
+            - --tls-key
+            - /etc/trajectdb/mesh-tls/tls.key
+            - --tls-client-ca
+            - /etc/trajectdb/mesh-tls/ca.crt
+            {{- end }}
+            {{- if .Values.auth.enabled }}
+            - --api-keys-file
+            - /etc/trajectdb/auth/api-keys
+            {{- end }}
+            {{- if .Values.kms.enabled }}
+            - --kms-key-file
+            - /etc/trajectdb/kms/kms-keys
+            {{- end }}
+            {{- if .Values.clickhouseTcp.enabled }}
+            - --clickhouse-tcp-port
+            - {{ .Values.clickhouseTcp.port | default 9000 | quote }}
+            {{- end }}
+          ports:
+            - name: https
+              containerPort: 4318
+            {{- if .Values.clickhouseTcp.enabled }}
+            - name: clickhouse-tcp
+              containerPort: {{ .Values.clickhouseTcp.port }}
+            {{- end }}
+            - name: health
+              containerPort: 8081
+          resources:
+            {{- toYaml .Values.readers.resources | nindent 12 }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            periodSeconds: {{ .Values.readers.startupProbe.periodSeconds | default 5 }}
+            failureThreshold: {{ .Values.readers.startupProbe.failureThreshold | default 60 }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "5"]
+          volumeMounts:
+            - name: nvme-cache
+              mountPath: /var/cache/trajectdb
+            {{- if .Values.tls.enabled }}
+            - name: mesh-tls
+              mountPath: /etc/trajectdb/mesh-tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.auth.enabled }}
+            - name: auth
+              mountPath: /etc/trajectdb/auth
+              readOnly: true
+            {{- end }}
+            {{- if .Values.kms.enabled }}
+            - name: kms
+              mountPath: /etc/trajectdb/kms
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: nvme-cache
+          emptyDir:
+            sizeLimit: {{ .Values.readers.nvmeCache.sizeLimit | default "50Gi" }}
+        {{- if .Values.tls.enabled }}
+        - name: mesh-tls
+          secret:
+            secretName: {{ .Values.meshTls.readersSecret | default .Values.meshTls.existingSecret }}
+        {{- end }}
+        {{- if .Values.auth.enabled }}
+        - name: auth
+          secret:
+            secretName: {{ .Values.auth.existingSecret }}
+        {{- end }}
+        {{- if .Values.kms.enabled }}
+        - name: kms
+          secret:
+            secretName: {{ .Values.kms.existingSecret }}
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+{{- end }}

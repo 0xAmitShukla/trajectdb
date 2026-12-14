@@ -1,0 +1,2107 @@
+{
+  "dataset": "otel_logs_1m",
+  "parquet_path": "benchmarks/searchbench/data/otel_logs_1m/part_000.parquet",
+  "row_count": 1000000,
+  "duckdb_version": "2.0.1",
+  "tokenizer": "splitByNonAlpha(lower(Body)) == [a-z0-9]+",
+  "queries": {
+    "Q01": {
+      "id": "Q01",
+      "task": "count",
+      "filter": "term",
+      "freq": "hi",
+      "description": "task=count filter=term freq=hi",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 66.31,
+      "count": 101481,
+      "rows": 1
+    },
+    "Q02": {
+      "id": "Q02",
+      "task": "count",
+      "filter": "term",
+      "freq": "lo",
+      "description": "task=count filter=term freq=lo",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 53.85,
+      "count": 1744,
+      "rows": 1
+    },
+    "Q03": {
+      "id": "Q03",
+      "task": "count",
+      "filter": "and",
+      "freq": "hi",
+      "description": "task=count filter=and freq=hi (AND, 2 tokens)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 71.66,
+      "count": 62029,
+      "rows": 1
+    },
+    "Q04": {
+      "id": "Q04",
+      "task": "count",
+      "filter": "and",
+      "freq": "hi",
+      "description": "task=count filter=and freq=hi (AND, 4 tokens)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 83.73,
+      "count": 50798,
+      "rows": 1
+    },
+    "Q05": {
+      "id": "Q05",
+      "task": "count",
+      "filter": "and",
+      "freq": "lo",
+      "description": "task=count filter=and freq=lo (AND, 8 tokens)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 55.06,
+      "count": 1071,
+      "rows": 1
+    },
+    "Q06": {
+      "id": "Q06",
+      "task": "count",
+      "filter": "or",
+      "freq": "hi",
+      "description": "task=count filter=or freq=hi (OR, 2 tokens)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 95.45,
+      "count": 137116,
+      "rows": 1
+    },
+    "Q07": {
+      "id": "Q07",
+      "task": "count",
+      "filter": "or",
+      "freq": "hi",
+      "description": "task=count filter=or freq=hi (OR, 4 tokens)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 166.8,
+      "count": 80270,
+      "rows": 1
+    },
+    "Q08": {
+      "id": "Q08",
+      "task": "count",
+      "filter": "or",
+      "freq": "mid",
+      "description": "task=count filter=or freq=mid (OR, 8 tokens)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 149.8,
+      "count": 12799,
+      "rows": 1
+    },
+    "Q09": {
+      "id": "Q09",
+      "task": "count",
+      "filter": "or,minmatch",
+      "freq": "hi",
+      "description": "task=count filter=or,minmatch freq=hi (>=2 of 4)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 211.67,
+      "count": 93367,
+      "rows": 1
+    },
+    "Q10": {
+      "id": "Q10",
+      "task": "count",
+      "filter": "phrase",
+      "freq": "mid",
+      "description": "task=count filter=phrase freq=mid (phrase, 2 tokens)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 55.98,
+      "count": 31323,
+      "rows": 1
+    },
+    "Q11": {
+      "id": "Q11",
+      "task": "count",
+      "filter": "phrase",
+      "freq": "mid",
+      "description": "task=count filter=phrase freq=mid (phrase, 4 tokens)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 72.0,
+      "count": 31323,
+      "rows": 1
+    },
+    "Q12": {
+      "id": "Q12",
+      "task": "count",
+      "filter": "phrase",
+      "freq": "lo",
+      "description": "task=count filter=phrase freq=lo (phrase, 8 tokens)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 46.43,
+      "count": 1071,
+      "rows": 1
+    },
+    "Q13": {
+      "id": "Q13",
+      "task": "count",
+      "filter": "phrase,proximity",
+      "freq": "hi",
+      "description": "task=count filter=phrase,proximity freq=hi (failed within 2 of order)",
+      "source": "python_exact_oracle",
+      "count": 62029,
+      "count_ordered_only": 62029,
+      "rows": 1,
+      "semantics": "Lucene/Tantivy match_phrase('failed order', slop=2): 1 <= pos(order)-pos(failed) <= 3 OR pos(failed)-pos(order) == 1"
+    },
+    "Q14": {
+      "id": "Q14",
+      "task": "count",
+      "filter": "phrase,or",
+      "freq": "hi",
+      "description": "task=count filter=phrase,or freq=hi (phrase OR term)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 101.58,
+      "count": 91935,
+      "rows": 1
+    },
+    "Q15": {
+      "id": "Q15",
+      "task": "count",
+      "filter": "phrase,and",
+      "freq": "mid",
+      "description": "task=count filter=phrase,and freq=mid (phrase AND term)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 62.53,
+      "count": 7260,
+      "rows": 1
+    },
+    "Q16": {
+      "id": "Q16",
+      "task": "count",
+      "filter": "regexp",
+      "freq": "hi",
+      "description": "task=count filter=regexp freq=hi (charg.*)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 50.63,
+      "count": 67872,
+      "rows": 1
+    },
+    "Q17": {
+      "id": "Q17",
+      "task": "count",
+      "filter": "regexp",
+      "freq": "hi",
+      "description": "task=count filter=regexp freq=hi (ord.*)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 59.66,
+      "count": 68706,
+      "rows": 1
+    },
+    "Q18": {
+      "id": "Q18",
+      "task": "count",
+      "filter": "regexp",
+      "freq": "mid",
+      "description": "task=count filter=regexp freq=mid (conn.*)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 58.66,
+      "count": 30448,
+      "rows": 1
+    },
+    "Q19": {
+      "id": "Q19",
+      "task": "count",
+      "filter": "regexp",
+      "freq": "hi",
+      "description": "task=count filter=regexp freq=hi (single-char wildcard mid: c.che -> cache)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 68.85,
+      "count": 57206,
+      "rows": 1
+    },
+    "Q20": {
+      "id": "Q20",
+      "task": "count",
+      "filter": "prefix",
+      "freq": "mid",
+      "description": "task=count filter=prefix freq=mid (conn)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 79.92,
+      "count": 30448,
+      "rows": 1
+    },
+    "Q21": {
+      "id": "Q21",
+      "task": "count",
+      "filter": "prefix",
+      "freq": "hi",
+      "description": "task=count filter=prefix freq=hi (charg)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 56.57,
+      "count": 67872,
+      "rows": 1
+    },
+    "Q22": {
+      "id": "Q22",
+      "task": "count",
+      "filter": "fuzzy",
+      "freq": "mid",
+      "description": "task=count filter=fuzzy freq=mid (levenshtein distance 1)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 247.8,
+      "count": 30112,
+      "rows": 1
+    },
+    "Q23": {
+      "id": "Q23",
+      "task": "count",
+      "filter": "fuzzy",
+      "freq": "mid",
+      "description": "task=count filter=fuzzy freq=mid (levenshtein distance 2)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 270.63,
+      "count": 30112,
+      "rows": 1
+    },
+    "Q24": {
+      "id": "Q24",
+      "task": "count",
+      "filter": "fuzzy,prefix",
+      "freq": "mid",
+      "description": "task=count filter=fuzzy,prefix freq=mid (levenshtein-2 AND prefix, same 'conn' root)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 212.55,
+      "count": 30112,
+      "rows": 1
+    },
+    "Q25": {
+      "id": "Q25",
+      "task": "count",
+      "filter": "like",
+      "freq": "mid",
+      "description": "task=count filter=like freq=mid (prefix wildcard conn%)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 53.38,
+      "count": 30448,
+      "rows": 1
+    },
+    "Q26": {
+      "id": "Q26",
+      "task": "count",
+      "filter": "like",
+      "freq": "hi",
+      "description": "task=count filter=like freq=hi (suffix wildcard %tion)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 63.76,
+      "count": 113086,
+      "rows": 1
+    },
+    "Q27": {
+      "id": "Q27",
+      "task": "count",
+      "filter": "like",
+      "freq": "mid",
+      "description": "task=count filter=like freq=mid (middle wildcard %nnec%)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 44.62,
+      "count": 30127,
+      "rows": 1
+    },
+    "Q28": {
+      "id": "Q28",
+      "task": "count",
+      "filter": "and,negation",
+      "freq": "hi",
+      "description": "task=count filter=and,negation freq=hi (error but NOT cache)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 76.31,
+      "count": 50683,
+      "rows": 1
+    },
+    "Q29": {
+      "id": "Q29",
+      "task": "count",
+      "filter": "or,negation",
+      "freq": "hi",
+      "description": "task=count filter=or,negation freq=hi (error/failed, excluding charge)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 103.19,
+      "count": 86318,
+      "rows": 1
+    },
+    "Q30": {
+      "id": "Q30",
+      "task": "count",
+      "filter": "term,window",
+      "freq": "hi",
+      "description": "task=count filter=term,window freq=hi (term + Timestamp BETWEEN 6h)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 52.34,
+      "count": 101481,
+      "rows": 1
+    },
+    "Q31": {
+      "id": "Q31",
+      "task": "count",
+      "filter": "and,window",
+      "freq": "hi",
+      "description": "task=count filter=and,window freq=hi (term + service + Timestamp BETWEEN 6h)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 31.67,
+      "count": 127566,
+      "rows": 1
+    },
+    "Q32": {
+      "id": "Q32",
+      "task": "count",
+      "filter": "or,window",
+      "freq": "mid",
+      "description": "task=count filter=or,window freq=mid (8-token OR within a BETWEEN 6h window)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 125.72,
+      "count": 12799,
+      "rows": 1
+    },
+    "Q33": {
+      "id": "Q33",
+      "task": "top_k",
+      "filter": "term",
+      "freq": "hi",
+      "description": "task=top_k filter=term freq=hi",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 67872,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 26,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600000000000,
+          "service": "payment"
+        },
+        {
+          "row_id": 27,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600000000000,
+          "service": "payment"
+        },
+        {
+          "row_id": 29,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600000000000,
+          "service": "payment"
+        },
+        {
+          "row_id": 470,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600001000000,
+          "service": "payment"
+        },
+        {
+          "row_id": 471,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600001000000,
+          "service": "payment"
+        }
+      ],
+      "kth_score": 3.853649,
+      "note": "term: charge"
+    },
+    "Q34": {
+      "id": "Q34",
+      "task": "top_k",
+      "filter": "term",
+      "freq": "mid",
+      "description": "task=top_k filter=term freq=mid",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 30112,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 416885,
+          "bm25": 5.017841,
+          "timestamp_ns": 1758585600765851413,
+          "service": "frontend"
+        },
+        {
+          "row_id": 418884,
+          "bm25": 5.017841,
+          "timestamp_ns": 1758585600769382463,
+          "service": "frontend"
+        },
+        {
+          "row_id": 420603,
+          "bm25": 5.017841,
+          "timestamp_ns": 1758585600772877213,
+          "service": "frontend"
+        },
+        {
+          "row_id": 423224,
+          "bm25": 5.017841,
+          "timestamp_ns": 1758585600778434172,
+          "service": "frontend"
+        },
+        {
+          "row_id": 427829,
+          "bm25": 5.017841,
+          "timestamp_ns": 1758585600787512062,
+          "service": "frontend"
+        }
+      ],
+      "kth_score": 5.017841,
+      "note": "term: connection"
+    },
+    "Q35": {
+      "id": "Q35",
+      "task": "top_k",
+      "filter": "term",
+      "freq": "lo",
+      "description": "task=top_k filter=term freq=lo",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 1744,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 5352,
+          "bm25": 4.865656,
+          "timestamp_ns": 1758585600009708812,
+          "service": "checkout"
+        },
+        {
+          "row_id": 5982,
+          "bm25": 4.865656,
+          "timestamp_ns": 1758585600010863138,
+          "service": "checkout"
+        },
+        {
+          "row_id": 9723,
+          "bm25": 4.865656,
+          "timestamp_ns": 1758585600017154196,
+          "service": "checkout"
+        },
+        {
+          "row_id": 11778,
+          "bm25": 4.865656,
+          "timestamp_ns": 1758585600020550504,
+          "service": "checkout"
+        },
+        {
+          "row_id": 11895,
+          "bm25": 4.865656,
+          "timestamp_ns": 1758585600020796424,
+          "service": "checkout"
+        }
+      ],
+      "kth_score": 4.865656,
+      "note": "term: payment"
+    },
+    "Q36": {
+      "id": "Q36",
+      "task": "top_k",
+      "filter": "and",
+      "freq": "hi",
+      "description": "task=top_k filter=and freq=hi (AND, 2 tokens)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 62029,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 0,
+          "bm25": 6.503098,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 4,
+          "bm25": 6.503098,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 9,
+          "bm25": 6.503098,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 11,
+          "bm25": 6.503098,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 20,
+          "bm25": 6.503098,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        }
+      ],
+      "kth_score": 6.503098,
+      "note": "and: failed, order"
+    },
+    "Q37": {
+      "id": "Q37",
+      "task": "top_k",
+      "filter": "and",
+      "freq": "hi",
+      "description": "task=top_k filter=and freq=hi (AND, 4 tokens)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 50798,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 191,
+          "bm25": 9.757873,
+          "timestamp_ns": 1758585600000369555,
+          "service": "frontend"
+        },
+        {
+          "row_id": 216,
+          "bm25": 9.757873,
+          "timestamp_ns": 1758585600000416765,
+          "service": "frontend"
+        },
+        {
+          "row_id": 236,
+          "bm25": 9.757873,
+          "timestamp_ns": 1758585600000441699,
+          "service": "frontend"
+        },
+        {
+          "row_id": 335,
+          "bm25": 9.757873,
+          "timestamp_ns": 1758585600000710792,
+          "service": "frontend"
+        },
+        {
+          "row_id": 372,
+          "bm25": 9.757873,
+          "timestamp_ns": 1758585600000843012,
+          "service": "frontend"
+        }
+      ],
+      "kth_score": 9.757873,
+      "note": "and: 4 tokens"
+    },
+    "Q38": {
+      "id": "Q38",
+      "task": "top_k",
+      "filter": "and",
+      "freq": "lo",
+      "description": "task=top_k filter=and freq=lo (AND, 8 tokens)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 1071,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 1859,
+          "bm25": 22.77743,
+          "timestamp_ns": 1758585600003411406,
+          "service": "checkout"
+        },
+        {
+          "row_id": 2092,
+          "bm25": 22.77743,
+          "timestamp_ns": 1758585600003811932,
+          "service": "checkout"
+        },
+        {
+          "row_id": 2478,
+          "bm25": 22.77743,
+          "timestamp_ns": 1758585600004591707,
+          "service": "checkout"
+        },
+        {
+          "row_id": 2584,
+          "bm25": 22.77743,
+          "timestamp_ns": 1758585600004828686,
+          "service": "checkout"
+        },
+        {
+          "row_id": 3681,
+          "bm25": 22.77743,
+          "timestamp_ns": 1758585600006988581,
+          "service": "checkout"
+        }
+      ],
+      "kth_score": 22.77743,
+      "note": "and: 8 tokens"
+    },
+    "Q39": {
+      "id": "Q39",
+      "task": "top_k",
+      "filter": "or",
+      "freq": "hi",
+      "description": "task=top_k filter=or freq=hi (OR, 2 tokens)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 137116,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 261,
+          "bm25": 4.620784,
+          "timestamp_ns": 1758585600000507981,
+          "service": "frontend"
+        },
+        {
+          "row_id": 289,
+          "bm25": 4.620784,
+          "timestamp_ns": 1758585600000584298,
+          "service": "frontend"
+        },
+        {
+          "row_id": 316,
+          "bm25": 4.620784,
+          "timestamp_ns": 1758585600000673755,
+          "service": "frontend"
+        },
+        {
+          "row_id": 477,
+          "bm25": 4.620784,
+          "timestamp_ns": 1758585600001007676,
+          "service": "frontend"
+        },
+        {
+          "row_id": 566,
+          "bm25": 4.620784,
+          "timestamp_ns": 1758585600001154828,
+          "service": "frontend"
+        }
+      ],
+      "kth_score": 4.620784,
+      "note": "or: 2 tokens"
+    },
+    "Q40": {
+      "id": "Q40",
+      "task": "top_k",
+      "filter": "or",
+      "freq": "hi",
+      "description": "task=top_k filter=or freq=hi (OR, 4 tokens)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 80270,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 297,
+          "bm25": 6.001941,
+          "timestamp_ns": 1758585600000617961,
+          "service": "currency"
+        },
+        {
+          "row_id": 306,
+          "bm25": 6.001941,
+          "timestamp_ns": 1758585600000644691,
+          "service": "currency"
+        },
+        {
+          "row_id": 368,
+          "bm25": 6.001941,
+          "timestamp_ns": 1758585600000819068,
+          "service": "currency"
+        },
+        {
+          "row_id": 420,
+          "bm25": 6.001941,
+          "timestamp_ns": 1758585600000976316,
+          "service": "currency"
+        },
+        {
+          "row_id": 713,
+          "bm25": 6.001941,
+          "timestamp_ns": 1758585600001420938,
+          "service": "currency"
+        }
+      ],
+      "kth_score": 6.001941,
+      "note": "or: 4 tokens"
+    },
+    "Q41": {
+      "id": "Q41",
+      "task": "top_k",
+      "filter": "or",
+      "freq": "mid",
+      "description": "task=top_k filter=or freq=mid (OR, 8 tokens)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 12799,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 1859,
+          "bm25": 14.093773,
+          "timestamp_ns": 1758585600003411406,
+          "service": "checkout"
+        },
+        {
+          "row_id": 2092,
+          "bm25": 14.093773,
+          "timestamp_ns": 1758585600003811932,
+          "service": "checkout"
+        },
+        {
+          "row_id": 2478,
+          "bm25": 14.093773,
+          "timestamp_ns": 1758585600004591707,
+          "service": "checkout"
+        },
+        {
+          "row_id": 2584,
+          "bm25": 14.093773,
+          "timestamp_ns": 1758585600004828686,
+          "service": "checkout"
+        },
+        {
+          "row_id": 3681,
+          "bm25": 14.093773,
+          "timestamp_ns": 1758585600006988581,
+          "service": "checkout"
+        }
+      ],
+      "kth_score": 14.093773,
+      "note": "or: 8 tokens"
+    },
+    "Q42": {
+      "id": "Q42",
+      "task": "top_k",
+      "filter": "or,minmatch",
+      "freq": "hi",
+      "description": "task=top_k filter=or,minmatch freq=hi (>=2 of 4)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 93367,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 178,
+          "bm25": 8.622104,
+          "timestamp_ns": 1758585600000337935,
+          "service": "frontend"
+        },
+        {
+          "row_id": 204,
+          "bm25": 8.622104,
+          "timestamp_ns": 1758585600000390439,
+          "service": "frontend"
+        },
+        {
+          "row_id": 322,
+          "bm25": 8.622104,
+          "timestamp_ns": 1758585600000687702,
+          "service": "frontend"
+        },
+        {
+          "row_id": 360,
+          "bm25": 8.622104,
+          "timestamp_ns": 1758585600000800085,
+          "service": "frontend"
+        },
+        {
+          "row_id": 361,
+          "bm25": 8.622104,
+          "timestamp_ns": 1758585600000802142,
+          "service": "frontend"
+        }
+      ],
+      "kth_score": 8.622104,
+      "note": "minmatch >=2 of 4"
+    },
+    "Q43": {
+      "id": "Q43",
+      "task": "top_k",
+      "filter": "phrase",
+      "freq": "mid",
+      "description": "task=top_k filter=phrase freq=mid (phrase, 2 tokens)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 31323,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 0,
+          "bm25": 8.432021,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 4,
+          "bm25": 8.432021,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 9,
+          "bm25": 8.432021,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 11,
+          "bm25": 8.432021,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 20,
+          "bm25": 8.432021,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        }
+      ],
+      "kth_score": 8.432021,
+      "note": "phrase: 2 tokens"
+    },
+    "Q44": {
+      "id": "Q44",
+      "task": "top_k",
+      "filter": "phrase",
+      "freq": "mid",
+      "description": "task=top_k filter=phrase freq=mid (phrase, 4 tokens)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 31323,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 0,
+          "bm25": 13.92909,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 4,
+          "bm25": 13.92909,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 9,
+          "bm25": 13.92909,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 11,
+          "bm25": 13.92909,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 20,
+          "bm25": 13.92909,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        }
+      ],
+      "kth_score": 13.92909,
+      "note": "phrase: 4 tokens"
+    },
+    "Q45": {
+      "id": "Q45",
+      "task": "top_k",
+      "filter": "phrase",
+      "freq": "lo",
+      "description": "task=top_k filter=phrase freq=lo (phrase, 8 tokens)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 1071,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 1859,
+          "bm25": 24.470613,
+          "timestamp_ns": 1758585600003411406,
+          "service": "checkout"
+        },
+        {
+          "row_id": 2092,
+          "bm25": 24.470613,
+          "timestamp_ns": 1758585600003811932,
+          "service": "checkout"
+        },
+        {
+          "row_id": 2478,
+          "bm25": 24.470613,
+          "timestamp_ns": 1758585600004591707,
+          "service": "checkout"
+        },
+        {
+          "row_id": 2584,
+          "bm25": 24.470613,
+          "timestamp_ns": 1758585600004828686,
+          "service": "checkout"
+        },
+        {
+          "row_id": 3681,
+          "bm25": 24.470613,
+          "timestamp_ns": 1758585600006988581,
+          "service": "checkout"
+        }
+      ],
+      "kth_score": 24.470613,
+      "note": "phrase: 8 tokens"
+    },
+    "Q46": {
+      "id": "Q46",
+      "task": "top_k",
+      "filter": "regexp",
+      "freq": "mid",
+      "description": "task=top_k filter=regexp freq=mid (conn.*)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 30448,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 7620,
+          "bm25": 16.140153,
+          "timestamp_ns": 1758585600013700774,
+          "service": ""
+        },
+        {
+          "row_id": 11332,
+          "bm25": 16.140153,
+          "timestamp_ns": 1758585600019894045,
+          "service": ""
+        },
+        {
+          "row_id": 11592,
+          "bm25": 16.140153,
+          "timestamp_ns": 1758585600020198902,
+          "service": ""
+        },
+        {
+          "row_id": 14209,
+          "bm25": 16.140153,
+          "timestamp_ns": 1758585600024548301,
+          "service": ""
+        },
+        {
+          "row_id": 14268,
+          "bm25": 16.140153,
+          "timestamp_ns": 1758585600024710812,
+          "service": ""
+        }
+      ],
+      "kth_score": 15.877964,
+      "note": "regexp conn.* (357 terms)"
+    },
+    "Q47": {
+      "id": "Q47",
+      "task": "top_k",
+      "filter": "prefix",
+      "freq": "hi",
+      "description": "task=top_k filter=prefix freq=hi (charg)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 67872,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 26,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600000000000,
+          "service": "payment"
+        },
+        {
+          "row_id": 27,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600000000000,
+          "service": "payment"
+        },
+        {
+          "row_id": 29,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600000000000,
+          "service": "payment"
+        },
+        {
+          "row_id": 470,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600001000000,
+          "service": "payment"
+        },
+        {
+          "row_id": 471,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600001000000,
+          "service": "payment"
+        }
+      ],
+      "kth_score": 3.853649,
+      "note": "prefix charg (1 terms)"
+    },
+    "Q48": {
+      "id": "Q48",
+      "task": "top_k",
+      "filter": "fuzzy",
+      "freq": "mid",
+      "description": "task=top_k filter=fuzzy freq=mid (levenshtein distance 1)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 30112,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 416885,
+          "bm25": 5.017841,
+          "timestamp_ns": 1758585600765851413,
+          "service": "frontend"
+        },
+        {
+          "row_id": 418884,
+          "bm25": 5.017841,
+          "timestamp_ns": 1758585600769382463,
+          "service": "frontend"
+        },
+        {
+          "row_id": 420603,
+          "bm25": 5.017841,
+          "timestamp_ns": 1758585600772877213,
+          "service": "frontend"
+        },
+        {
+          "row_id": 423224,
+          "bm25": 5.017841,
+          "timestamp_ns": 1758585600778434172,
+          "service": "frontend"
+        },
+        {
+          "row_id": 427829,
+          "bm25": 5.017841,
+          "timestamp_ns": 1758585600787512062,
+          "service": "frontend"
+        }
+      ],
+      "kth_score": 5.017841,
+      "note": "fuzzy1 connection (1 terms)"
+    },
+    "Q49": {
+      "id": "Q49",
+      "task": "top_k",
+      "filter": "fuzzy",
+      "freq": "mid",
+      "description": "task=top_k filter=fuzzy freq=mid (levenshtein distance 2)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 30112,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 1919,
+          "bm25": 5.527557,
+          "timestamp_ns": 1758585600003493208,
+          "service": ""
+        },
+        {
+          "row_id": 2270,
+          "bm25": 5.527557,
+          "timestamp_ns": 1758585600004107543,
+          "service": ""
+        },
+        {
+          "row_id": 2501,
+          "bm25": 5.527557,
+          "timestamp_ns": 1758585600004638790,
+          "service": ""
+        },
+        {
+          "row_id": 2554,
+          "bm25": 5.527557,
+          "timestamp_ns": 1758585600004770528,
+          "service": ""
+        },
+        {
+          "row_id": 2945,
+          "bm25": 5.527557,
+          "timestamp_ns": 1758585600005476068,
+          "service": ""
+        }
+      ],
+      "kth_score": 5.527557,
+      "note": "fuzzy2 connection (2 terms)"
+    },
+    "Q50": {
+      "id": "Q50",
+      "task": "top_k",
+      "filter": "like",
+      "freq": "mid",
+      "description": "task=top_k filter=like freq=mid (prefix wildcard conn%)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 30448,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 7620,
+          "bm25": 16.140153,
+          "timestamp_ns": 1758585600013700774,
+          "service": ""
+        },
+        {
+          "row_id": 11332,
+          "bm25": 16.140153,
+          "timestamp_ns": 1758585600019894045,
+          "service": ""
+        },
+        {
+          "row_id": 11592,
+          "bm25": 16.140153,
+          "timestamp_ns": 1758585600020198902,
+          "service": ""
+        },
+        {
+          "row_id": 14209,
+          "bm25": 16.140153,
+          "timestamp_ns": 1758585600024548301,
+          "service": ""
+        },
+        {
+          "row_id": 14268,
+          "bm25": 16.140153,
+          "timestamp_ns": 1758585600024710812,
+          "service": ""
+        }
+      ],
+      "kth_score": 15.877964,
+      "note": "wildcard conn* (357 terms)"
+    },
+    "Q51": {
+      "id": "Q51",
+      "task": "top_k",
+      "filter": "phrase,or",
+      "freq": "hi",
+      "description": "task=top_k filter=phrase,or freq=hi (phrase OR term)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 91935,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 0,
+          "bm25": 13.92909,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 4,
+          "bm25": 13.92909,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 9,
+          "bm25": 13.92909,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 11,
+          "bm25": 13.92909,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        },
+        {
+          "row_id": 20,
+          "bm25": 13.92909,
+          "timestamp_ns": 1758585600000000000,
+          "service": "frontend"
+        }
+      ],
+      "kth_score": 13.92909,
+      "note": "phrase OR charge"
+    },
+    "Q52": {
+      "id": "Q52",
+      "task": "top_k",
+      "filter": "and,negation",
+      "freq": "hi",
+      "description": "task=top_k filter=and,negation freq=hi (error but NOT cache)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 50683,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 361295,
+          "bm25": 3.213797,
+          "timestamp_ns": 1758585600659897189,
+          "service": "shipping"
+        },
+        {
+          "row_id": 360660,
+          "bm25": 2.988838,
+          "timestamp_ns": 1758585600658870709,
+          "service": "shipping"
+        },
+        {
+          "row_id": 389677,
+          "bm25": 2.988838,
+          "timestamp_ns": 1758585600713311317,
+          "service": "shipping"
+        },
+        {
+          "row_id": 416838,
+          "bm25": 2.973147,
+          "timestamp_ns": 1758585600765806084,
+          "service": "frontend"
+        },
+        {
+          "row_id": 418855,
+          "bm25": 2.973147,
+          "timestamp_ns": 1758585600769310603,
+          "service": "frontend"
+        }
+      ],
+      "kth_score": 2.973147,
+      "note": "error AND NOT cache"
+    },
+    "Q53": {
+      "id": "Q53",
+      "task": "top_k",
+      "filter": "and,window",
+      "freq": "hi",
+      "description": "task=top_k filter=and,window freq=hi (term + service + Timestamp BETWEEN 6h)",
+      "source": "python_exact_oracle",
+      "total_matching_docs": 17074,
+      "rows": 100,
+      "top5": [
+        {
+          "row_id": 26,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600000000000,
+          "service": "payment"
+        },
+        {
+          "row_id": 27,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600000000000,
+          "service": "payment"
+        },
+        {
+          "row_id": 29,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600000000000,
+          "service": "payment"
+        },
+        {
+          "row_id": 470,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600001000000,
+          "service": "payment"
+        },
+        {
+          "row_id": 471,
+          "bm25": 3.853649,
+          "timestamp_ns": 1758585600001000000,
+          "service": "payment"
+        }
+      ],
+      "kth_score": 3.853649,
+      "note": "charge + service=payment + 6h window"
+    },
+    "Q54": {
+      "id": "Q54",
+      "task": "group_by",
+      "filter": "or",
+      "freq": "hi",
+      "description": "task=group_by filter=or freq=hi (key=SeverityText, ordered)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 84.86,
+      "rows": 4,
+      "groups": {
+        "error": 125916,
+        "info": 10102,
+        "warn": 1083,
+        "trace": 15
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            "error"
+          ],
+          "count": 125916
+        },
+        {
+          "keys": [
+            "info"
+          ],
+          "count": 10102
+        },
+        {
+          "keys": [
+            "warn"
+          ],
+          "count": 1083
+        },
+        {
+          "keys": [
+            "trace"
+          ],
+          "count": 15
+        }
+      ]
+    },
+    "Q55": {
+      "id": "Q55",
+      "task": "group_by",
+      "filter": "term",
+      "freq": "hi",
+      "description": "task=group_by filter=term freq=hi (key=SeverityText, ordered)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 48.93,
+      "rows": 2,
+      "groups": {
+        "error": 50798,
+        "info": 17074
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            "error"
+          ],
+          "count": 50798
+        },
+        {
+          "keys": [
+            "info"
+          ],
+          "count": 17074
+        }
+      ]
+    },
+    "Q56": {
+      "id": "Q56",
+      "task": "group_by",
+      "filter": "and",
+      "freq": "hi",
+      "description": "task=group_by filter=and freq=hi (key=SeverityText, NO order by)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 62.39,
+      "rows": 3,
+      "groups": {
+        "error": 50875,
+        "info": 10094,
+        "warn": 1060
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            "error"
+          ],
+          "count": 50875
+        },
+        {
+          "keys": [
+            "info"
+          ],
+          "count": 10094
+        },
+        {
+          "keys": [
+            "warn"
+          ],
+          "count": 1060
+        }
+      ]
+    },
+    "Q57": {
+      "id": "Q57",
+      "task": "group_by",
+      "filter": "or",
+      "freq": "hi",
+      "description": "task=group_by filter=or freq=hi (key=ScopeName, top 20 ordered)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 80.96,
+      "rows": 3,
+      "groups": {
+        "": 91014,
+        "node-logger": 46098,
+        "opentelemetry.exporter.otlp.proto.grpc.exporter": 4
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            ""
+          ],
+          "count": 91014
+        },
+        {
+          "keys": [
+            "node-logger"
+          ],
+          "count": 46098
+        },
+        {
+          "keys": [
+            "opentelemetry.exporter.otlp.proto.grpc.exporter"
+          ],
+          "count": 4
+        }
+      ]
+    },
+    "Q58": {
+      "id": "Q58",
+      "task": "group_by",
+      "filter": "regexp",
+      "freq": "hi",
+      "description": "task=group_by filter=regexp freq=hi (key=ScopeName)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 55.76,
+      "rows": 2,
+      "groups": {
+        "": 45384,
+        "node-logger": 22488
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            ""
+          ],
+          "count": 45384
+        },
+        {
+          "keys": [
+            "node-logger"
+          ],
+          "count": 22488
+        }
+      ]
+    },
+    "Q59": {
+      "id": "Q59",
+      "task": "group_by",
+      "filter": "fuzzy",
+      "freq": "mid",
+      "description": "task=group_by filter=fuzzy freq=mid (key=ScopeName)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 232.63,
+      "rows": 2,
+      "groups": {
+        "": 22284,
+        "node-logger": 7828
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            ""
+          ],
+          "count": 22284
+        },
+        {
+          "keys": [
+            "node-logger"
+          ],
+          "count": 7828
+        }
+      ]
+    },
+    "Q60": {
+      "id": "Q60",
+      "task": "group_by",
+      "filter": "or",
+      "freq": "hi",
+      "description": "task=group_by filter=or freq=hi (key=ScopeName, NO order by)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 78.99,
+      "rows": 3,
+      "groups": {
+        "node-logger": 46098,
+        "opentelemetry.exporter.otlp.proto.grpc.exporter": 4,
+        "": 91014
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            "node-logger"
+          ],
+          "count": 46098
+        },
+        {
+          "keys": [
+            "opentelemetry.exporter.otlp.proto.grpc.exporter"
+          ],
+          "count": 4
+        },
+        {
+          "keys": [
+            ""
+          ],
+          "count": 91014
+        }
+      ]
+    },
+    "Q61": {
+      "id": "Q61",
+      "task": "group_by",
+      "filter": "term",
+      "freq": "hi",
+      "description": "task=group_by filter=term freq=hi (key=minute)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 59.55,
+      "rows": 1,
+      "groups": {
+        "2025-09-23T00:00:00+00:00": 101481
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            "2025-09-23T00:00:00+00:00"
+          ],
+          "count": 101481
+        }
+      ]
+    },
+    "Q62": {
+      "id": "Q62",
+      "task": "group_by",
+      "filter": "and",
+      "freq": "hi",
+      "description": "task=group_by filter=and freq=hi (key=minute)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 65.84,
+      "rows": 1,
+      "groups": {
+        "2025-09-23T00:00:00+00:00": 62029
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            "2025-09-23T00:00:00+00:00"
+          ],
+          "count": 62029
+        }
+      ]
+    },
+    "Q63": {
+      "id": "Q63",
+      "task": "group_by",
+      "filter": "phrase",
+      "freq": "mid",
+      "description": "task=group_by filter=phrase freq=mid (key=minute)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 77.92,
+      "rows": 1,
+      "groups": {
+        "2025-09-23T00:00:00+00:00": 31323
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            "2025-09-23T00:00:00+00:00"
+          ],
+          "count": 31323
+        }
+      ]
+    },
+    "Q64": {
+      "id": "Q64",
+      "task": "group_by",
+      "filter": "or",
+      "freq": "hi",
+      "description": "task=group_by filter=or freq=hi (key=minute)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 106.18,
+      "rows": 1,
+      "groups": {
+        "2025-09-23T00:00:00+00:00": 154190
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            "2025-09-23T00:00:00+00:00"
+          ],
+          "count": 154190
+        }
+      ]
+    },
+    "Q65": {
+      "id": "Q65",
+      "task": "group_by",
+      "filter": "term",
+      "freq": "hi",
+      "description": "task=group_by filter=term freq=hi (key=minute, NO order by)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 57.85,
+      "rows": 1,
+      "groups": {
+        "2025-09-23T00:00:00+00:00": 101481
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            "2025-09-23T00:00:00+00:00"
+          ],
+          "count": 101481
+        }
+      ]
+    },
+    "Q66": {
+      "id": "Q66",
+      "task": "group_by",
+      "filter": "and",
+      "freq": "hi",
+      "description": "task=group_by filter=and freq=hi (key=SeverityText, Body term + indexed service)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 35.38,
+      "rows": 2,
+      "groups": {
+        "error": 117472,
+        "info": 10094
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            "error"
+          ],
+          "count": 117472
+        },
+        {
+          "keys": [
+            "info"
+          ],
+          "count": 10094
+        }
+      ]
+    },
+    "Q67": {
+      "id": "Q67",
+      "task": "group_by",
+      "filter": "or",
+      "freq": "hi",
+      "description": "task=group_by filter=or freq=hi (two keys: SeverityText, ScopeName)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 82.31,
+      "rows": 6,
+      "groups": {
+        "error|": 79818,
+        "error|node-logger": 46098,
+        "info|": 10102,
+        "warn|": 1079,
+        "trace|": 15,
+        "warn|opentelemetry.exporter.otlp.proto.grpc.exporter": 4
+      },
+      "ordered_rows": [
+        {
+          "keys": [
+            "error",
+            ""
+          ],
+          "count": 79818
+        },
+        {
+          "keys": [
+            "error",
+            "node-logger"
+          ],
+          "count": 46098
+        },
+        {
+          "keys": [
+            "info",
+            ""
+          ],
+          "count": 10102
+        },
+        {
+          "keys": [
+            "warn",
+            ""
+          ],
+          "count": 1079
+        },
+        {
+          "keys": [
+            "trace",
+            ""
+          ],
+          "count": 15
+        },
+        {
+          "keys": [
+            "warn",
+            "opentelemetry.exporter.otlp.proto.grpc.exporter"
+          ],
+          "count": 4
+        }
+      ]
+    },
+    "Q68": {
+      "id": "Q68",
+      "task": "recent",
+      "filter": "and,window",
+      "freq": "hi",
+      "description": "task=recent filter=and,window freq=hi (recent failed-order logs from checkout)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 25.98,
+      "rows": 100,
+      "top5_timestamps": [
+        "2025-09-23T00:00:01.765988+00:00",
+        "2025-09-23T00:00:01.765459+00:00",
+        "2025-09-23T00:00:01.764725+00:00",
+        "2025-09-23T00:00:01.762499+00:00",
+        "2025-09-23T00:00:01.760942+00:00"
+      ],
+      "top5_services": [
+        "checkout",
+        "checkout",
+        "checkout",
+        "checkout",
+        "checkout"
+      ],
+      "last_timestamp": "2025-09-23T00:00:01.639141+00:00"
+    },
+    "Q69": {
+      "id": "Q69",
+      "task": "recent",
+      "filter": "or,window",
+      "freq": "hi",
+      "description": "task=recent filter=or,window freq=hi (recent error/failed/charge, severity>=warn)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 25.21,
+      "rows": 100,
+      "top5_timestamps": [
+        "2025-09-23T00:00:01.767706+00:00",
+        "2025-09-23T00:00:01.767687+00:00",
+        "2025-09-23T00:00:01.767684+00:00",
+        "2025-09-23T00:00:01.767681+00:00",
+        "2025-09-23T00:00:01.767636+00:00"
+      ],
+      "top5_services": [
+        "frontend",
+        "frontend",
+        "frontend",
+        "frontend",
+        "frontend"
+      ],
+      "last_timestamp": "2025-09-23T00:00:01.766343+00:00"
+    },
+    "Q70": {
+      "id": "Q70",
+      "task": "recent",
+      "filter": "term,window",
+      "freq": "hi",
+      "description": "task=recent filter=term,window freq=hi (recent error logs in a 6h window)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 56.47,
+      "rows": 100,
+      "top5_timestamps": [
+        "2025-09-23T00:00:01.767706+00:00",
+        "2025-09-23T00:00:01.767687+00:00",
+        "2025-09-23T00:00:01.767684+00:00",
+        "2025-09-23T00:00:01.767681+00:00",
+        "2025-09-23T00:00:01.767636+00:00"
+      ],
+      "top5_services": [
+        "frontend",
+        "frontend",
+        "frontend",
+        "frontend",
+        "frontend"
+      ],
+      "last_timestamp": "2025-09-23T00:00:01.766536+00:00"
+    },
+    "Q71": {
+      "id": "Q71",
+      "task": "recent",
+      "filter": "phrase,window",
+      "freq": "mid",
+      "description": "task=recent filter=phrase,window freq=mid (recent 'failed to place order')",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 75.49,
+      "rows": 100,
+      "top5_timestamps": [
+        "2025-09-23T00:00:01.767706+00:00",
+        "2025-09-23T00:00:01.767687+00:00",
+        "2025-09-23T00:00:01.767684+00:00",
+        "2025-09-23T00:00:01.767636+00:00",
+        "2025-09-23T00:00:01.767509+00:00"
+      ],
+      "top5_services": [
+        "frontend",
+        "frontend",
+        "frontend",
+        "frontend",
+        "frontend"
+      ],
+      "last_timestamp": "2025-09-23T00:00:01.764000+00:00"
+    },
+    "Q72": {
+      "id": "Q72",
+      "task": "recent",
+      "filter": "and,window",
+      "freq": "hi",
+      "description": "task=recent filter=and,window freq=hi (recent payment charges)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 20.86,
+      "rows": 100,
+      "top5_timestamps": [
+        "2025-09-23T00:00:01.767624+00:00",
+        "2025-09-23T00:00:01.767471+00:00",
+        "2025-09-23T00:00:01.767401+00:00",
+        "2025-09-23T00:00:01.767000+00:00",
+        "2025-09-23T00:00:01.767000+00:00"
+      ],
+      "top5_services": [
+        "payment",
+        "payment",
+        "payment",
+        "payment",
+        "payment"
+      ],
+      "last_timestamp": "2025-09-23T00:00:01.756000+00:00"
+    },
+    "Q73": {
+      "id": "Q73",
+      "task": "recent",
+      "filter": "window",
+      "freq": "",
+      "description": "task=recent filter=window (pure time-series tail: recent cart logs, no text search)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 21.75,
+      "rows": 100,
+      "top5_timestamps": [
+        "2025-09-23T00:00:01.767705+00:00",
+        "2025-09-23T00:00:01.767697+00:00",
+        "2025-09-23T00:00:01.767696+00:00",
+        "2025-09-23T00:00:01.767690+00:00",
+        "2025-09-23T00:00:01.767684+00:00"
+      ],
+      "top5_services": [
+        "cart",
+        "cart",
+        "cart",
+        "cart",
+        "cart"
+      ],
+      "last_timestamp": "2025-09-23T00:00:01.767372+00:00"
+    },
+    "Q74": {
+      "id": "Q74",
+      "task": "recent",
+      "filter": "regexp,window",
+      "freq": "hi",
+      "description": "task=recent filter=regexp,window freq=hi (recent charg* logs in a 6h window)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 53.21,
+      "rows": 100,
+      "top5_timestamps": [
+        "2025-09-23T00:00:01.767706+00:00",
+        "2025-09-23T00:00:01.767687+00:00",
+        "2025-09-23T00:00:01.767684+00:00",
+        "2025-09-23T00:00:01.767681+00:00",
+        "2025-09-23T00:00:01.767636+00:00"
+      ],
+      "top5_services": [
+        "frontend",
+        "frontend",
+        "frontend",
+        "frontend",
+        "frontend"
+      ],
+      "last_timestamp": "2025-09-23T00:00:01.765886+00:00"
+    },
+    "Q75": {
+      "id": "Q75",
+      "task": "recent",
+      "filter": "or,window",
+      "freq": "mid",
+      "description": "task=recent filter=or,window freq=mid (recent connection/request/conversion logs)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 113.83,
+      "rows": 100,
+      "top5_timestamps": [
+        "2025-09-23T00:00:01.767624+00:00",
+        "2025-09-23T00:00:01.767614+00:00",
+        "2025-09-23T00:00:01.767511+00:00",
+        "2025-09-23T00:00:01.767509+00:00",
+        "2025-09-23T00:00:01.767471+00:00"
+      ],
+      "top5_services": [
+        "payment",
+        "currency",
+        "currency",
+        "frontend",
+        "payment"
+      ],
+      "last_timestamp": "2025-09-23T00:00:01.765340+00:00"
+    },
+    "Q76": {
+      "id": "Q76",
+      "task": "recent",
+      "filter": "and,window",
+      "freq": "hi",
+      "description": "task=recent filter=and,window freq=hi (checkout failed&order, NO order by)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 9.96,
+      "rows": 100
+    },
+    "Q77": {
+      "id": "Q77",
+      "task": "recent",
+      "filter": "or,window",
+      "freq": "hi",
+      "description": "task=recent filter=or,window freq=hi (error/failed/charge sev>=warn, NO order by)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 5.98,
+      "rows": 100
+    },
+    "Q78": {
+      "id": "Q78",
+      "task": "recent",
+      "filter": "term,window",
+      "freq": "hi",
+      "description": "task=recent filter=term,window freq=hi (error 6h, NO order by)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 3.31,
+      "rows": 100
+    },
+    "Q79": {
+      "id": "Q79",
+      "task": "recent",
+      "filter": "phrase,window",
+      "freq": "mid",
+      "description": "task=recent filter=phrase,window freq=mid (failed to place order 6h, NO order by)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 3.74,
+      "rows": 100
+    },
+    "Q80": {
+      "id": "Q80",
+      "task": "recent",
+      "filter": "and,window",
+      "freq": "hi",
+      "description": "task=recent filter=and,window freq=hi (payment charges, NO order by)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 3.19,
+      "rows": 100
+    },
+    "Q81": {
+      "id": "Q81",
+      "task": "recent",
+      "filter": "window",
+      "freq": "",
+      "description": "task=recent filter=window (cart tail, NO order by, no text search)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 2.59,
+      "rows": 100
+    },
+    "Q82": {
+      "id": "Q82",
+      "task": "recent",
+      "filter": "regexp,window",
+      "freq": "hi",
+      "description": "task=recent filter=regexp,window freq=hi (charg.* 6h, NO order by)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 2.98,
+      "rows": 100
+    },
+    "Q83": {
+      "id": "Q83",
+      "task": "recent",
+      "filter": "or,window",
+      "freq": "mid",
+      "description": "task=recent filter=or,window freq=mid (connection/request/conversion, NO order by)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 5.21,
+      "rows": 100
+    },
+    "Q84": {
+      "id": "Q84",
+      "task": "join",
+      "filter": "term",
+      "freq": "hi",
+      "description": "task=join filter=term freq=hi (frontend 'failed' traces that also involve payment)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 35.5,
+      "count": 5308,
+      "rows": 1
+    },
+    "Q85": {
+      "id": "Q85",
+      "task": "join",
+      "filter": "or",
+      "freq": "hi",
+      "description": "task=join filter=or freq=hi",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 47.15,
+      "count": 5308,
+      "rows": 1
+    },
+    "Q86": {
+      "id": "Q86",
+      "task": "join",
+      "filter": "phrase",
+      "freq": "mid",
+      "description": "task=join filter=phrase freq=mid",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 41.42,
+      "count": 5308,
+      "rows": 1
+    },
+    "Q87": {
+      "id": "Q87",
+      "task": "join",
+      "filter": "regexp",
+      "freq": "hi",
+      "description": "task=join filter=regexp freq=hi",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 38.93,
+      "count": 8774,
+      "rows": 1
+    },
+    "Q88": {
+      "id": "Q88",
+      "task": "join",
+      "filter": "and",
+      "freq": "hi",
+      "description": "task=join filter=and freq=hi (failed&order traces that also involve cart)",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 43.26,
+      "count": 5192,
+      "rows": 1
+    },
+    "Q89": {
+      "id": "Q89",
+      "task": "join",
+      "filter": "or",
+      "freq": "mid",
+      "description": "task=join filter=or freq=mid",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 47.12,
+      "count": 10742,
+      "rows": 1
+    },
+    "Q90": {
+      "id": "Q90",
+      "task": "join",
+      "filter": "and",
+      "freq": "hi",
+      "description": "task=join filter=and freq=hi",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 42.2,
+      "count": 6768,
+      "rows": 1
+    },
+    "Q91": {
+      "id": "Q91",
+      "task": "join",
+      "filter": "term",
+      "freq": "hi",
+      "description": "task=join filter=term freq=hi",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 36.01,
+      "count": 5308,
+      "rows": 1
+    },
+    "Q92": {
+      "id": "Q92",
+      "task": "join",
+      "filter": "prefix",
+      "freq": "hi",
+      "description": "task=join filter=prefix freq=hi",
+      "source": "duckdb_2.0.1",
+      "duckdb_ms": 40.04,
+      "count": 8774,
+      "rows": 1
+    }
+  },
+  "corpus_stats": {
+    "unique_alnum_tokens": 212067,
+    "total_tokens": 11452371,
+    "avgdl": 11.4524,
+    "expanded_terms": {
+      "conn_star": 357,
+      "charg_star": 1,
+      "fuzzy1_connection": [
+        "connection"
+      ],
+      "fuzzy2_connection": [
+        "connection",
+        "connectionid"
+      ]
+    }
+  }
+}

@@ -1,0 +1,70 @@
+# GCP GKE Production Overlay (Native GCS `gs://` + GKE Workload Identity + pd-ssd + Stateless Readers + Prometheus)
+#
+# Uses native GCS Workload Identity (ZERO static S3 HMAC keys or credential Secrets!).
+# Bind your Kubernetes ServiceAccount to your GCP ServiceAccount with `roles/storage.objectAdmin`
+# on your GCS bucket via Workload Identity Federation.
+#
+# Usage:
+#   helm upgrade --install trajectdb ./deploy/helm/trajectdb \
+#     -n trajectdb --create-namespace \
+#     -f ./deploy/helm/trajectdb/values/values-gcp-gke.yaml \
+#     --set objectStore.uri=gs://YOUR-GCS-BUCKET
+
+serviceAccount:
+  create: true
+  annotations:
+    iam.gke.io/gcp-service-account: "trajectdb@YOUR-GCP-PROJECT.iam.gserviceaccount.com"
+
+objectStore:
+  primary: true
+  uri: "gs://<your-bucket>"
+  endpoint: ""
+  region: "auto"
+  # Native GKE Workload Identity authenticates directly against GCS metadata server (no HMAC secret).
+  useIrsa: true
+  credentialsSecret: ""
+
+clickhouseTcp:
+  enabled: true
+  port: 9000
+
+shards:
+  replicas: 6
+  storageClassName: "premium-rwo"
+  storageSize: "200Gi"
+  minAvailable: 4
+
+coordinator:
+  replicas: 3
+  hpa:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 30
+
+readers:
+  enabled: true
+  replicas: 3
+  minAvailable: 2
+  # Each reader tails all six pod prefixes. With Multi-Raft these are grouped by logical
+  # shard ID; only one published replica per group answers a coordinator subquery.
+  readRoutingPolicy: "prefer_readers"
+  nvmeCache:
+    enabled: true
+    sizeLimit: "50Gi"
+    maxBytesMb: 40960
+  hpa:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 24
+
+compactor:
+  enabled: true
+  replicas: 2
+
+raft:
+  enabled: true
+  replicas: 3
+  storageClassName: "premium-rwo"
+
+serviceMonitor:
+  enabled: true

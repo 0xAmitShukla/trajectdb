@@ -1,0 +1,27 @@
+# Shard scale-out
+
+## Ring and certificates {#ring}
+
+Capture the original shard map, ownership epoch, per-shard counts, replica membership and a verified backup. Identify which keys would move to the proposed ring. Increasing replicas and adding a shard are separate changes. Rendering a new shard count alone will not relocate old data.
+
+Provision the new storage identity, volume, unique object-store prefix and peer permissions. Check the service and pod DNS names against certificate SANs. Reissue certificates before enabling new names and verify the trust chain from each coordinator.
+
+## Rebalance and coordinator rollout {#rebalance}
+
+`trajectdb coordinator` offers only the manual four-phase `POST /api/v1/cluster/rebalance` endpoint: Preparing, Backfilling, Verifying, then Pruning to Committed. It never splits a shard by itself. The [coordinator](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs) persists the in-flight migration to `active_migration.json` in its `--state-dir` / `TRAJECTDB_STATE_DIR`. On restart, a migration that has not reached cutover is marked aborted, and a post-cutover one rolls forward. `ShardSplitController` in the [rebalancer module](https://github.com/future-agi/trajectdb/blob/main/src/cluster/rebalancer.rs) and its TRBL01 journal are a library API that the server does not build or call. If the manual endpoint does not fit, use a rehearsed offline export, reload and verification with writes stopped. Do not assume Helm performs a live migration.
+
+Without a Raft control plane the migration state lives only in `--state-dir`. If it is omitted, a standalone coordinator falls back to a directory under the OS temp dir. The Helm chart mounts `/tmp` as an `emptyDir` that a pod replacement discards, so with `raft.enabled=false` it sets `TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR` and the coordinator refuses `POST /api/v1/cluster/rebalance` with HTTP 400. To allow it, run one coordinator replica and set `coordinator.stateDir.existingClaim` to an existing ReadWriteOnce PVC; the chart then mounts it and passes `--state-dir`. Outside Kubernetes, set the same variable when the temp dir does not survive restarts. A standalone coordinator started with `--multi-raft-shards` also records the `multi_raft_replicas` of each added shard in `multi_raft_replicas.json` in the state dir and re-registers them on restart.
+
+| Phase | Required check |
+| --- | --- |
+| Preparing | Confirm original owners and the new epoch. Verify that affected writes are fenced or captured. |
+| Backfilling | Monitor destination free space, source load and copy progress. Keep original state. |
+| Verifying | Compare partition counts and digests. Sample updated rows and tombstones. |
+| Pruning | The new ring is live. Preserve `active_migration.json` and let pending source pruning roll forward. Do not revert routing. |
+| Committed | Wait for persisted `Committed` and verify ownership before changing coordinator routing. Track source pruning separately. |
+
+Roll coordinators to a consistent view and compare the same trace lookups and aggregates through each endpoint. Check write-read behavior for keys on both sides of the moved boundary.
+
+## Rollback {#rollback}
+
+Before cutover, pause the transfer and confirm the coordinator's restart recovery returns ownership and pending writes to the source. After cutover, freeze affected writes and reconcile all changes before a reverse migration or snapshot recovery. Reverting a ring configuration after writes have moved can hide data. Preserve both copies and `active_migration.json` until verification completes.

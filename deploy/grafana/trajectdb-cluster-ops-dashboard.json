@@ -1,0 +1,745 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "TrajectDB v1.12.0 Cluster Operations Dashboard: Ingest & Stateless Read/Write Split Throughput, Cold Reader vs Warm Writer P50/P95 Latency Histogram, Multi-Raft Readiness & Shard-Skew Rebalancer, NVMe & Columnar Cache Hit Ratio, Merkle Compression Dedup Ratio, Group-Commit & Query Governor, and GDPR/KMS Storage Integrity.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "title": "Cluster Executive SLO Summary (TrajectDB v1.12)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "blue", "value": null }]
+          },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(trajectdb_ingests_total{namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "Ingest ops/s",
+          "refId": "A"
+        }
+      ],
+      "title": "Cluster Ingest Rate",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1.6 },
+              { "color": "red", "value": 1.8 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "id": 2,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max(trajectdb_spans_total{namespace=~\"$namespace\",pod=~\".*-shard-.*\"}) / clamp_min(avg(trajectdb_spans_total{namespace=~\"$namespace\",pod=~\".*-shard-.*\"}), 1)",
+          "legendFormat": "Max/Mean Skew",
+          "refId": "A"
+        }
+      ],
+      "title": "Hot-Shard Skew Ratio (x)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "mappings": [
+            {
+              "options": {
+                "0": { "color": "green", "text": "IDLE" },
+                "1": { "color": "blue", "text": "PREPARING" },
+                "2": { "color": "yellow", "text": "BACKFILLING" },
+                "3": { "color": "orange", "text": "VERIFYING" },
+                "4": { "color": "green", "text": "COMMITTED" },
+                "5": { "color": "red", "text": "ABORTED" }
+              },
+              "type": "value"
+            }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "green", "value": null }]
+          }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "id": 3,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max(trajectdb_rebalancer_phase{namespace=~\"$namespace\"}) or max(trajectdb_coordinator_rebalance_active{namespace=~\"$namespace\"})",
+          "legendFormat": "Rebalance Phase",
+          "refId": "A"
+        }
+      ],
+      "title": "Online Rebalance Phase",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 1,
+          "max": 1,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 0.7 },
+              { "color": "green", "value": 0.85 }
+            ]
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "id": 4,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(trajectdb_column_cache_hits_total{namespace=~\"$namespace\"}[5m])) / clamp_min(sum(rate(trajectdb_column_cache_hits_total{namespace=~\"$namespace\"}[5m])) + sum(rate(trajectdb_column_cache_misses_total{namespace=~\"$namespace\"}[5m])), 1)",
+          "legendFormat": "Column Cache Hit Ratio",
+          "refId": "A"
+        }
+      ],
+      "title": "Columnar Cache Hit Ratio",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "yellow", "value": null },
+              { "color": "green", "value": 2 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "id": 5,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "avg(trajectdb_merkle_dedup_ratio{namespace=~\"$namespace\"})",
+          "legendFormat": "Merkle Dedup Ratio",
+          "refId": "A"
+        }
+      ],
+      "title": "Merkle Prompt Dedup Ratio (x)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "id": 6,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "min(trajectdb_component_ready{namespace=~\"$namespace\"})",
+          "legendFormat": "Min Component Ready",
+          "refId": "A"
+        }
+      ],
+      "title": "Cluster Readiness (All Roles)",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 },
+      "id": 101,
+      "title": "Ingest, Stateless Reader Split & Cold vs Warm P50 / P95 Query Latency",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "line", "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 6 },
+      "id": 7,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(trajectdb_ingests_total{namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "Shard Ingests/s",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(trajectdb_coordinator_routed_writes_total{namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "Coordinator Routed Writes/s",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(trajectdb_reader_routed_queries_total{namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "Stateless Reader Queries/s",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(trajectdb_reader_fallback_total{namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "Reader -> Writer Fallbacks/s",
+          "refId": "D"
+        }
+      ],
+      "title": "Ingest & Stateless Read/Write Split Throughput",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "line", "fillOpacity": 10, "lineWidth": 2 },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 6 },
+      "id": 8,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(trajectdb_query_duration_seconds_bucket{tier=\"warm\",namespace=~\"$namespace\"}[5m])))",
+          "legendFormat": "Warm Writer Tier P50",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(trajectdb_query_duration_seconds_bucket{tier=\"warm\",namespace=~\"$namespace\"}[5m])))",
+          "legendFormat": "Warm Writer Tier P95",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(trajectdb_query_duration_seconds_bucket{tier=\"cold\",namespace=~\"$namespace\"}[5m])))",
+          "legendFormat": "Cold Reader Tier P50",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(trajectdb_query_duration_seconds_bucket{tier=\"cold\",namespace=~\"$namespace\"}[5m])))",
+          "legendFormat": "Cold Reader Tier P95",
+          "refId": "D"
+        }
+      ],
+      "title": "Cold Reader vs Warm Writer Query Latency (P50 / P95)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "line", "fillOpacity": 10, "lineWidth": 2 },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 6 },
+      "id": 9,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(trajectdb_query_governor_active{namespace=~\"$namespace\"})",
+          "legendFormat": "Governor Active Queries",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(trajectdb_query_governor_waiting{namespace=~\"$namespace\"})",
+          "legendFormat": "Governor Waiting Queries",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(trajectdb_query_governor_rejected_total{namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "Governor Rejections/s",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(trajectdb_group_commit_writers_coalesced_total{namespace=~\"$namespace\"}[5m])) / clamp_min(sum(rate(trajectdb_group_commit_batches_total{namespace=~\"$namespace\"}[5m])), 1)",
+          "legendFormat": "WAL Group-Commit Fan-In",
+          "refId": "D"
+        }
+      ],
+      "title": "Query Concurrency Governor & WAL Group-Commit Fan-In",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 },
+      "id": 102,
+      "title": "Multi-Raft Readiness, Circuit Breaker & Shard Skew / Rebalancer",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "line", "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 15 },
+      "id": 10,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum by (role) (trajectdb_component_ready{namespace=~\"$namespace\"})",
+          "legendFormat": "Ready Pods ({{role}})",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max(trajectdb_reader_pool_size{namespace=~\"$namespace\"})",
+          "legendFormat": "Active Reader Pool Size",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(trajectdb_coordinator_ejected_endpoints{namespace=~\"$namespace\"})",
+          "legendFormat": "Ejected Shard/Reader Endpoints",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(trajectdb_coordinator_replica_failovers_total{namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "Replica Failovers/s",
+          "refId": "D"
+        }
+      ],
+      "title": "Component Readiness, Reader Pool & Circuit Breaker Health",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "line", "fillOpacity": 15, "lineWidth": 2 },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1.6 },
+              { "color": "red", "value": 1.8 }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 15 },
+      "id": 11,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max(trajectdb_spans_total{namespace=~\"$namespace\",pod=~\".*-shard-.*\"}) / clamp_min(avg(trajectdb_spans_total{namespace=~\"$namespace\",pod=~\".*-shard-.*\"}), 1)",
+          "legendFormat": "Span Skew Ratio (max/mean)",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max(trajectdb_columnar_disk_bytes{namespace=~\"$namespace\",pod=~\".*-shard-.*\"}) / clamp_min(avg(trajectdb_columnar_disk_bytes{namespace=~\"$namespace\",pod=~\".*-shard-.*\"}), 1)",
+          "legendFormat": "Disk Bytes Skew Ratio (max/mean)",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max(trajectdb_rebalancer_ring_epoch{namespace=~\"$namespace\"})",
+          "legendFormat": "Ring Epoch",
+          "refId": "C"
+        }
+      ],
+      "title": "Shard Skew Ratio (1.6x Warn / 1.8x Alert) & Ring Epoch",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "bars", "fillOpacity": 45, "lineWidth": 1 },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 15 },
+      "id": 12,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum by (pod) (trajectdb_spans_total{namespace=~\"$namespace\",pod=~\".*-shard-.*\"})",
+          "legendFormat": "{{pod}} spans",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(trajectdb_coordinator_rebalance_spans_migrated_total{namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "Rebalance Spans Migrated/s",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max(trajectdb_rebalancer_dual_write_active{namespace=~\"$namespace\"})",
+          "legendFormat": "Dual-Write Active (0/1)",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(increase(trajectdb_rebalancer_splits_committed_total{namespace=~\"$namespace\"}[1h]))",
+          "legendFormat": "Splits Committed (1h)",
+          "refId": "D"
+        }
+      ],
+      "title": "Per-Shard Span Distribution & Online Rebalance Progress",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 23 },
+      "id": 103,
+      "title": "NVMe & Columnar Cache Efficiency, Compression Footprint & GDPR / KMS Integrity",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "line", "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "percentunit"
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Column Cache Resident Bytes" },
+            "properties": [
+              { "id": "unit", "value": "bytes" },
+              { "id": "custom.axisPlacement", "value": "right" }
+            ]
+          }
+        ]
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 24 },
+      "id": 13,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum by (pod) (rate(trajectdb_column_cache_hits_total{namespace=~\"$namespace\"}[5m])) / clamp_min(sum by (pod) (rate(trajectdb_column_cache_hits_total{namespace=~\"$namespace\"}[5m])) + sum by (pod) (rate(trajectdb_column_cache_misses_total{namespace=~\"$namespace\"}[5m])), 1)",
+          "legendFormat": "{{pod}} Column Cache Hit Ratio",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(rate(trajectdb_query_cache_hits_total{namespace=~\"$namespace\"}[5m])) / clamp_min(sum(rate(trajectdb_queries_total{namespace=~\"$namespace\"}[5m])), 1)",
+          "legendFormat": "Query Result Cache Hit Ratio",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(trajectdb_column_cache_bytes{namespace=~\"$namespace\"})",
+          "legendFormat": "Column Cache Resident Bytes",
+          "refId": "C"
+        }
+      ],
+      "title": "Columnar & Query Cache Hit Ratio & Resident Memory",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "line", "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "short"
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Columnar Disk Bytes" },
+            "properties": [
+              { "id": "unit", "value": "bytes" },
+              { "id": "custom.axisPlacement", "value": "right" }
+            ]
+          }
+        ]
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 24 },
+      "id": 14,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "avg(trajectdb_merkle_dedup_ratio{namespace=~\"$namespace\"})",
+          "legendFormat": "Merkle Prompt Dedup Ratio (x)",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(trajectdb_columnar_segments{namespace=~\"$namespace\"})",
+          "legendFormat": "Columnar Segments (.tseg)",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(trajectdb_columnar_disk_bytes{namespace=~\"$namespace\"})",
+          "legendFormat": "Columnar Disk Bytes",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(trajectdb_kernel_mmap_active_segments{namespace=~\"$namespace\"})",
+          "legendFormat": "Active mmap Segments",
+          "refId": "D"
+        }
+      ],
+      "title": "Merkle Dedup Ratio, Segments & Disk Footprint",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "drawStyle": "line", "fillOpacity": 15, "lineWidth": 2 },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 24 },
+      "id": 15,
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(trajectdb_scrub_corrupted_objects{namespace=~\"$namespace\"})",
+          "legendFormat": "Scrub Corrupted Objects",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(increase(trajectdb_wal_errors_total{namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "WAL Errors (5m)",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(increase(trajectdb_flush_errors_total{namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "Flush Errors (5m)",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(increase(trajectdb_s3_errors_total{namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "Object-Store (S3/GCS) Errors (5m)",
+          "refId": "D"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "sum(increase(trajectdb_rebalancer_splits_aborted_total{namespace=~\"$namespace\"}[15m]))",
+          "legendFormat": "Rebalancer Splits Aborted (15m)",
+          "refId": "E"
+        }
+      ],
+      "title": "Storage Integrity, WAL / Flush / Object-Store Errors & Aborts",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": ["trajectdb", "cluster-ops", "future-agi", "stateless-readers", "rebalancer", "v1.12"],
+  "templating": {
+    "list": [
+      {
+        "current": { "selected": false, "text": "Prometheus", "value": "trajectdb-prometheus" },
+        "hide": 0,
+        "includeAll": false,
+        "label": "Prometheus",
+        "multi": false,
+        "name": "datasource",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "type": "datasource"
+      },
+      {
+        "current": { "selected": false, "text": "trajectdb", "value": "trajectdb" },
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "definition": "label_values(trajectdb_spans_total, namespace)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Namespace",
+        "multi": false,
+        "name": "namespace",
+        "options": [],
+        "query": "label_values(trajectdb_spans_total, namespace)",
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": { "selected": false, "text": "prod", "value": "prod" },
+        "hide": 0,
+        "label": "Cluster",
+        "name": "cluster",
+        "options": [
+          { "selected": true, "text": "prod", "value": "prod" }
+        ],
+        "query": "prod",
+        "type": "textbox"
+      }
+    ]
+  },
+  "time": { "from": "now-6h", "to": "now" },
+  "timepicker": {},
+  "timezone": "utc",
+  "title": "TrajectDB v1.12 — Cluster Operations, Stateless Readers & Manual Rebalance",
+  "uid": "trajectdb-cluster-ops-v111",
+  "version": 2
+}

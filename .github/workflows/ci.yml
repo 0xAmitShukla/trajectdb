@@ -1,0 +1,324 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-check-and-test:
+    name: Rust Clippy, Unit, DST & E2E Tests
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/.ghcup
+          sudo apt-get clean
+          df -h /
+      - name: Add swap for the test build
+        # The runner (about 7.7 GiB RAM) is shut down with exit 143 while compiling the
+        # crate in test mode; extra swap and two build jobs keep the build alive.
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /mnt/tdb-swapfile
+          sudo chmod 600 /mnt/tdb-swapfile
+          sudo mkswap /mnt/tdb-swapfile
+          sudo swapon /mnt/tdb-swapfile
+          free -h
+          df -h /
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install PostgreSQL 17 server & client and lld linker
+        # docs/interfaces/cli-reference.md gives PostgreSQL 15-17 as the tested source range.
+        # The image ships PostgreSQL 18 and its Ubuntu archive has no postgresql-17, so enable
+        # the PGDG repository with postgresql-common's script and install 17. PG_BIN_DIR points
+        # the e2e_v120 live-PG helper (which does not search PATH) at it.
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17 postgresql-client-17 lld
+          sudo systemctl stop postgresql || true
+          PG_BIN=/usr/lib/postgresql/17/bin
+          echo "$PG_BIN" >> "$GITHUB_PATH"
+          echo "PG_BIN_DIR=$PG_BIN" >> "$GITHUB_ENV"
+          "$PG_BIN/postgres" --version
+          "$PG_BIN/initdb" --version
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Setup uv (for live Python clickhouse-driver TCP tests)
+        uses: astral-sh/setup-uv@v7
+      - name: Pre-warm clickhouse-driver + lz4 + clickhouse-cityhash
+        run: uv run --with clickhouse-driver --with lz4 --with clickhouse-cityhash python3 -c "import clickhouse_driver, lz4, clickhouse_cityhash"
+      - name: Pre-warm pyarrow + protobuf (for the offline Flight SQL snapshot test)
+        # tests/e2e_tra269_flight_snapshots.rs runs `uv run --offline --with pyarrow --with protobuf`.
+        run: uv run --with pyarrow --with protobuf python3 -c "import pyarrow.flight, google.protobuf"
+      - name: Verify all integration test files are registered in suites
+        run: python3 scripts/check_test_suites.py
+      - name: Clippy (-D warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Full Test Suite (Unit + DST + Fuzz + E2E)
+        env:
+          TDB_REQUIRE_LIVE_PG: "1"
+          CARGO_BUILD_JOBS: "2"
+        run: cargo nextest run --locked --all-targets --no-fail-fast
+      - name: Rust Doctests
+        run: cargo test --locked --doc
+      - name: Free debug test binaries before release build
+        run: |
+          rm -rf target/debug
+          df -h /
+      - name: Release Build
+        run: cargo build --locked --release
+      - name: Release Latency Gate (<5ms zero-overflow Pass-0 queries)
+        run: |
+          cargo test --locked --release --test suite_query e2e_v104_fulltext_and_trajectory_fast::
+
+  supply-chain-security:
+    name: Supply-Chain Security (cargo-audit & cargo-deny)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Run cargo-deny (advisories, licenses, bans, sources)
+        run: cargo deny --all-features check advisories licenses bans sources
+
+  edge-wasm-budget:
+    name: Edge WASM Build & Size Budget (wasm + --npm-stage)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install Binaryen for deterministic WASM optimization
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y binaryen
+          wasm-opt --version
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Build WASM & enforce raw/gzip size budget
+        run: ./scripts/build_edge_targets.sh wasm
+      - name: Stage @future-agi/trajectdb-edge npm package & enforce size budget
+        run: ./scripts/build_edge_targets.sh --npm-stage
+      - name: Run Node+WASM E2E against freshly built WASM
+        run: node sdk/wasm/test_wasm_e2e.mjs "${CARGO_TARGET_DIR:-target}/npm-stage/trajectdb.wasm"
+
+  sdk-e2e:
+    name: Multi-Language SDK Install & E2E (Python, TypeScript Node 20/22, Go)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/.ghcup
+          sudo apt-get clean
+          df -h /
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+      - name: Build release binary and native cdylib
+        run: cargo build --locked --release --lib --bin trajectdb
+      - name: JVM persistent encryption roundtrip through JNI
+        run: |
+          edge_jni_classes="$RUNNER_TEMP/edge-jni-classes"
+          mkdir -p "$edge_jni_classes"
+          javac --release 17 -d "$edge_jni_classes" tests/edge_jni/TrajectEdge.java
+          java -Djava.library.path="$PWD/target/release" \
+            -cp "$edge_jni_classes" \
+            ai.futureagi.trajectdb.TrajectEdge target/release/libtrajectdb.so
+      - name: Python SDK source install (pip install ./sdk/python) & embedded smoke test
+        run: |
+          python3 -m venv /tmp/tdb-py-venv
+          /tmp/tdb-py-venv/bin/pip install --no-build-isolation ./sdk/python || /tmp/tdb-py-venv/bin/pip install ./sdk/python
+          (cd /tmp && /tmp/tdb-py-venv/bin/python -c '
+          import tempfile, os, trajectdb
+          with tempfile.TemporaryDirectory() as d:
+              with trajectdb.open(os.path.join(d, "agent_runs.tdb")) as db:
+                  db.ingest_spans([{"trace_id": "aabbccddeeff00112233445566778899", "name": "plan_patch", "kind": "LLM", "model": "claude-sonnet-4", "cost_usd": 0.012}])
+                  res = db.query("SELECT model, COUNT(*) AS n FROM spans GROUP BY model")
+                  assert res["rows"], res
+          print("PY_SOURCE_INSTALL_OK")
+          ')
+      - name: Python SDK E2E
+        run: /tmp/tdb-py-venv/bin/python sdk/python/test_sdk_e2e.py
+      - name: TrajectDB Studio Security & Read-Only E2E
+        run: python3 -m unittest discover -s studio -p 'test_*.py' -v
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+      - name: TypeScript SDK source install (npm install ./sdk/typescript) on Node 20
+        run: |
+          rm -rf /tmp/tdb-ts-node20 && mkdir -p /tmp/tdb-ts-node20
+          printf '{"name":"tdb-consumer-20","type":"module"}\n' > /tmp/tdb-ts-node20/package.json
+          (cd /tmp/tdb-ts-node20 && npm install --no-audit --no-fund "$GITHUB_WORKSPACE/sdk/typescript" && node -e 'import { TrajectClient, newTraceId } from "@future-agi/trajectdb"; const id = newTraceId(); if (id.length !== 32) process.exit(2); new TrajectClient({ baseUrl: "http://127.0.0.1:4318" }); console.log("TS_NODE20_OK", id);')
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: TypeScript SDK source install (npm install ./sdk/typescript) & E2E on Node 22
+        run: |
+          rm -rf /tmp/tdb-ts-node22 && mkdir -p /tmp/tdb-ts-node22
+          printf '{"name":"tdb-consumer-22","type":"module"}\n' > /tmp/tdb-ts-node22/package.json
+          (cd /tmp/tdb-ts-node22 && npm install --no-audit --no-fund "$GITHUB_WORKSPACE/sdk/typescript" && node -e 'import { TrajectClient, newTraceId } from "@future-agi/trajectdb"; const id = newTraceId(); if (id.length !== 32) process.exit(2); new TrajectClient({ baseUrl: "http://127.0.0.1:4318" }); console.log("TS_NODE22_OK", id);')
+          node --experimental-strip-types sdk/typescript/test_sdk_e2e.ts
+      - name: Go SDK E2E
+        run: cd sdk/go && go test -v ./...
+      - name: Documentation Snippet & Reference Checks
+        run: |
+          python3 scripts/check_docs_snippets.py --binary target/release/trajectdb
+          python3 scripts/generate_cli_docs.py --check --binary target/release/trajectdb
+          python3 scripts/check_sql_reference.py --binary target/release/trajectdb
+          python3 scripts/check_interface_docs.py --binary target/release/trajectdb
+          python3 scripts/test_architecture_docs.py target/release/trajectdb
+      - name: Multi-Node SIGKILL Recovery Smoke Test
+        run: ./deploy/benchmarks/soak_and_chaos.sh
+
+  container-and-k8s:
+    name: Docker Build, Helm Lint & Kubernetes Manifest Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+      - name: Lint Helm Chart (--strict)
+        run: helm lint deploy/helm/trajectdb --strict && helm template trajectdb deploy/helm/trajectdb >/dev/null
+      - name: Helm Security/Upgrade & ClickHouse Migration Pagination Unit Tests
+        run: |
+          python3 -m unittest discover -s deploy/helm -p 'test_*.py' -v
+          python3 -m unittest discover -s deploy/migration -p 'test_*.py' -v
+      - name: Verify Helm & Sandbox Image Tags Match Release Workflows (TRA-51)
+        run: |
+          python3 - << 'PYEOF'
+          import glob, re, subprocess, sys, yaml
+
+          with open("deploy/helm/trajectdb/Chart.yaml") as f:
+              chart = yaml.safe_load(f)
+          app_ver = str(chart["appVersion"]).lstrip("v")
+          allowed_tags = {f"v{app_ver}", "latest"}
+
+          overlays = [None] + sorted(glob.glob("deploy/helm/trajectdb/values/*.yaml")) + [
+              "deploy/k8s-sandbox/trajectdb-values-sandbox.yaml"
+          ]
+          img_re = re.compile(r"ghcr\.io/future-agi/trajectdb:([A-Za-z0-9_.-]+)")
+
+          for overlay in overlays:
+              cmd = ["helm", "template", "t", "deploy/helm/trajectdb"]
+              if overlay:
+                  cmd.extend(["-f", overlay])
+              out = subprocess.check_output(cmd, text=True)
+              tags = set(img_re.findall(out))
+              assert tags, f"no trajectdb image refs found for overlay={overlay}"
+              bad = tags - allowed_tags
+              if bad:
+                  sys.exit(f"FAIL overlay={overlay}: rendered tags {sorted(bad)} not in release set {sorted(allowed_tags)}")
+              print(f"OK overlay={overlay or '<default>'}: {sorted(tags)}")
+
+          with open("deploy/k8s-sandbox/sandbox-soak-job.yaml") as f:
+              soak_text = f.read()
+          soak_tags = set(img_re.findall(soak_text))
+          assert soak_tags, "no trajectdb image ref found in sandbox-soak-job.yaml"
+          bad_soak = soak_tags - allowed_tags
+          if bad_soak:
+              sys.exit(f"FAIL sandbox-soak-job.yaml: tags {sorted(bad_soak)} not in release set {sorted(allowed_tags)}")
+          print(f"OK sandbox-soak-job.yaml: {sorted(soak_tags)}")
+          PYEOF
+      - uses: docker/setup-buildx-action@v4
+      - name: Validate Docker image build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: false
+          tags: trajectdb:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Verify single workflow owner per GHCR image tag (TRA-109)
+        run: python3 scripts/check_workflow_ghcr_owners.py
+      - name: Verify fuzz.yml matrix matches fuzz/fuzz_targets/ (TRA-133)
+        run: python3 scripts/check_fuzz_matrix.py
+      - name: Verify GitHub repo owner URLs & installer shell usage (TRA-114)
+        run: python3 scripts/check_docs_github_urls.py
+      - name: Validate Kubernetes YAML syntax
+        run: |
+          python3 -c "
+          import glob, yaml
+          for path in sorted(glob.glob('deploy/kubernetes/*.yaml')):
+              with open(path) as f:
+                  docs = list(yaml.safe_load_all(f))
+              assert docs, f'empty yaml: {path}'
+              print(f'OK {path} ({len(docs)} resources)')
+          "
+
+  native-edge-sdks:
+    name: Native Edge SDKs (C++20, ROS 2, Swift 6, Kotlin JNI)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Ensure Swift and Kotlin compilers on PATH
+        run: |
+          if ! command -v swiftc >/dev/null 2>&1 && [ -d /usr/share/swift/usr/bin ]; then
+            echo "/usr/share/swift/usr/bin" >> "$GITHUB_PATH"
+          fi
+          curl -fsSL https://github.com/JetBrains/kotlin/releases/download/v2.0.21/kotlin-compiler-2.0.21.zip -o /tmp/kotlinc.zip
+          unzip -q -o /tmp/kotlinc.zip -d /tmp/kotlin-sdk
+          rm -f /tmp/kotlinc.zip
+          echo "/tmp/kotlin-sdk/kotlinc/bin" >> "$GITHUB_PATH"
+      - name: Build native edge JNI/C-ABI library
+        run: cargo build --locked --no-default-features --features edge --lib
+      - name: Compile and test Kotlin Android SDK against live JNI library
+        run: |
+          kotlinc sdk/android/TrajectEdge.kt sdk/android/test_kotlin_jni.kt -include-runtime -d /tmp/traject_kotlin_jni_test.jar
+          java -Djava.library.path="$GITHUB_WORKSPACE/target/debug" -jar /tmp/traject_kotlin_jni_test.jar
+      - name: Run required C++20, ROS 2, Swift 6, and Kotlin live SDK tests
+        env:
+          TRAJECTDB_REQUIRE_NATIVE_DRIVERS: "1"
+        run: cargo test --locked --test suite_platform e2e_v110_redteam_fix_flight_iceberg_sdks::test_10_rt5_2_8_9_11_live_cpp20_ros2_swift6_and_kotlin_redteam_verification -- --nocapture
+
