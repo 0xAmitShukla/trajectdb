@@ -18,11 +18,6 @@ validation:
     unrecognized_links: warn
 exclude_docs: |
   overrides/
-  ops/
-  ZERO_SDK_QUICKSTART.md
-  DEPLOY_ANY_CLOUD.md
-  operations/sandbox-and-shadow-validation.md
-  benchmarks/grand-slam-scorecards.md
 
 theme:
   name: material
@@ -62,15 +57,7 @@ plugins:
   - search
 
   - redirects:
-      redirect_maps:
-        ZERO_SDK_QUICKSTART.md: getting-started/connect.md
-        DEPLOY_ANY_CLOUD.md: operations/production-deployment.md
-        operations/sandbox-and-shadow-validation.md: operations/clickhouse-verification.md
-        ops/production-cutover-runbook.md: operations/production-cutover-runbook.md
-        MEMORY_AND_STORAGE.md: architecture/storage.md
-        SEARCH_AND_INDEXING.md: guides/vector-and-hybrid-search.md
-        MODALITIES_VOICE_ROBOTICS.md: guides/robotics-and-multimodal.md
-        benchmarks/grand-slam-scorecards.md: benchmarks/results-summary.md
+      redirect_maps: {}
   - mike:
       version_selector: false
 
@@ -124,11 +111,12 @@ nav:
       - Authentication and TLS: getting-started/authentication.md
       - Release artifacts and SDKs: getting-started/access.md
       - Connect a client: getting-started/connect.md
+      - Zero-SDK Quickstart: ZERO_SDK_QUICKSTART.md
       - Embedded mode: getting-started/embedded.md
       - Studio:
           - Overview: guides/trajectdb-studio.md
           - Security, limits and troubleshooting: guides/studio-troubleshooting.md
-      - Browser playground: playground.md
+      - WASM Playground: playground.md
       - First-run troubleshooting: getting-started/troubleshooting.md
   - Concepts:
       - Data model and identity: getting-started/concepts.md
@@ -148,22 +136,26 @@ nav:
           - Overview: MIGRATION_CLICKHOUSE.md
           - Source schema and mapping: operations/clickhouse-source-schema.md
           - Cutover and rollback: operations/production-cutover-runbook.md
+          - Production Zero-Downtime GCS Cutover Runbook: ops/production-cutover-runbook.md
           - Verification beyond counts: operations/clickhouse-verification.md
           - Tuning after migration: operations/clickhouse-tuning.md
       - Mirror PostgreSQL: guides/postgresql-cdc.md
       - Robotics, voice and multimodal: guides/robotics-and-multimodal.md
-      - Schema design: guides/best-practices.md
+      - Voice, Robotics & Wide-Attribute Modalities: MODALITIES_VOICE_ROBOTICS.md
+      - Production Best Practices: guides/best-practices.md
   - Operations:
       - Production checklist: operations/checklist.md
       - Deploy:
           - Overview: operations/production-deployment.md
           - Bare metal (systemd): operations/systemd.md
+          - Deploy Any Cloud: DEPLOY_ANY_CLOUD.md
       - Kubernetes prerequisites: operations/kubernetes.md
       - Shard scale-out: operations/scale-out.md
       - Security model: operations/security-model.md
       - Security how-to: operations/enterprise-security.md
       - Key management: operations/key-management.md
       - Backup and restore: operations/backup-restore-pitr.md
+      - Sandbox & Shadow Validation: operations/sandbox-and-shadow-validation.md
       - Maintenance and compaction: operations/maintenance-and-compaction.md
       - Monitoring and alerts:
           - Overview: operations/monitoring-and-alerts.md
@@ -225,6 +217,7 @@ nav:
       - Go: sdk/go.md
       - Edge: sdk/edge.md
   - Benchmarks:
+      - 5-Benchmark Scorecards: benchmarks/grand-slam-scorecards.md
       - Methodology: benchmarks/methodology.md
       - Results summary: benchmarks/results-summary.md
       - SearchBench: benchmarks/searchbench.md
@@ -236,6 +229,8 @@ nav:
       - Public datasets: benchmarks/real-world-benchmarks.md
   - Architecture (contributors):
       - Overview: ARCHITECTURE.md
+      - Memory & Storage Engine: MEMORY_AND_STORAGE.md
+      - Search, Indexing & Autocomplete: SEARCH_AND_INDEXING.md
       - Engine internals: architecture/engine-internals.md
       - Research lineage: architecture/research-lineage-1920-2026.md
   - Release notes:

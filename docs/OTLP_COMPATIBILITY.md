@@ -1,5 +1,21 @@
 # OpenTelemetry (OTLP), GenAI, MCP & OpenInference Compatibility
 
+TrajectDB natively exposes an **OpenTelemetry OTLP/HTTP** ingestion endpoint at:
+
+<!-- illustrative -->
+```text
+POST /v1/traces
+```
+
+It accepts **both**:
+
+1. `Content-Type: application/json` (`ExportTraceServiceRequest`, supporting both Base64 and Hex `traceId`/`spanId`/`parentSpanId`, and string or integer nanosecond timestamps).
+2. `Content-Type: application/x-protobuf` (wire-decoded directly via TrajectDB's pure-Rust Protobuf decoder with zero external dependencies).
+
+An optional OTLP/gRPC listener accepts the same `ExportTraceServiceRequest`. The [transport table](#transport) lists both listeners and their limits.
+
+---
+
 ## Transport
 
 TrajectDB accepts **traces only**. It does not implement OTLP logs or metrics, including `/v1/logs` and `/v1/metrics`. Prometheus `GET /metrics` is a separate monitoring endpoint.
@@ -11,7 +27,7 @@ TrajectDB accepts **traces only**. It does not implement OTLP logs or metrics, i
 
 Send `Authorization: Bearer <key>` or `X-API-Key: <key>` as an HTTP header or lowercase gRPC metadata. Use a role with write access to `spans` and the correct tenant scope. Enable TLS for remote endpoints.
 
-Both transports receive an `ExportTraceServiceRequest`. The [decoder](https://github.com/future-agi/trajectdb/blob/main/src/ingest/otlp.rs) limits a request to 1,000,000 spans and a span to 4,096 events and 4,096 links. Body limits may apply first. JSON supports hex or Base64 IDs and string or integer nanosecond timestamps. Binary Protobuf uses canonical ID bytes.
+Both transports receive an `ExportTraceServiceRequest`. The [decoder](https://github.com/future-agi/trajectdb/blob/main/src/ingest/otlp.rs) limits a request to 1,000,000 spans and a span to 4,096 events and 4,096 links. Body limits may apply first. JSON supports hex or Base64 IDs and string or integer nanosecond timestamps. Binary Protobuf reads a 16-byte trace or 8-byte span field as a canonical ID and other UTF-8 values as text IDs (see [Not supported](#not-supported)).
 
 ### Acknowledgements and retries {#acknowledgements-and-retries}
 
@@ -37,15 +53,15 @@ See [Collector recipes](guides/otel-recipes.md) to configure a local traces pipe
 | **OTel GenAI** | `gen_ai.conversation.id` | `conversation_id`, `session_id` |
 | **OTel GenAI** | `gen_ai.usage.input_tokens` | `input_tokens` *(total input, including cache reads and writes)* |
 | **OTel GenAI** | `gen_ai.usage.output_tokens` | `output_tokens` |
-| **OTel GenAI** | `gen_ai.usage.cache_read.input_tokens` | `cache_read_tokens` *(subset of `input_tokens` priced at the cache-read rate)* |
+| **OTel GenAI** | `gen_ai.usage.cache_read.input_tokens` | `cache_read_tokens` *(subset of `input_tokens` priced at the cache-read rate; never double-counted in cost calculation)* |
 | **OTel GenAI** | `gen_ai.usage.cache_creation.input_tokens` | `cache_write_tokens` *(subset of `input_tokens` priced at the cache-write rate)* |
 | **OTel GenAI** | `gen_ai.usage.reasoning.output_tokens` | `reasoning_tokens` |
-| **OTel GenAI** | `gen_ai.input.messages` | Ordered `input_messages` (Merkle-DAG locally, inline in `--stateless-s3`). Each message keeps its `parts` array; see [GenAI message parts](#genai-message-parts). |
+| **OTel GenAI** | `gen_ai.input.messages` | Ordered `input_messages`, interned directly into **Merkle-DAG** (`context_dag_head`) locally; stored inline in `--stateless-s3`. Each message keeps its `parts` array; see [GenAI message parts](#genai-message-parts). |
 | **OTel GenAI** | `gen_ai.tool.name`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result` | `tool_name`, content-addressed `tool_args_ref`, `tool_result_ref` |
 | **MCP** | `mcp.method.name`, `mcp.resource.uri`, `mcp.session.id` | `kind = MCP`, `mcp_method`, `mcp_resource_uri`, `session_id` |
 | **OpenInference** | `openinference.span.kind` | `kind` (`LLM`, `AGENT`, `TOOL`, `RETRIEVER`, `GUARDRAIL`, `EVALUATOR`, `CHAIN`) |
 | **OpenInference** | `llm.model_name`, `llm.token_count.prompt`, `llm.token_count.completion` | `model`, `input_tokens`, `output_tokens` |
-| **OpenInference** | `llm.input_messages.{i}.message.role`, `llm.input_messages.{i}.message.content` | Reconstructed `input_messages` (Merkle-DAG locally, inline in `--stateless-s3`) |
+| **OpenInference** | `llm.input_messages.{i}.message.role`, `llm.input_messages.{i}.message.content` | Reconstructed `input_messages`, interned into **Merkle-DAG** locally; stored inline in `--stateless-s3` |
 | **OpenInference** | `input.value`, `output.value` | For tools, fallback call arguments and result. `output.value` also supplies `output_text` |
 | **OpenInference** | `tool.parameters` | Tool definition retained in `attributes`. Without call arguments, `tool_args` stays empty. |
 | **Traceloop** | `traceloop.span.kind` | `workflow` and `task` → `CHAIN`, `agent` → `AGENT`, `tool` → `TOOL` |
@@ -73,7 +89,7 @@ Project, organization and workspace aliases such as `fi.project.id` are promoted
 
 Native span JSON accepts integers in `user_id` / `end_user_id`, `session_id` / `trace_session_id` and `conversation_id`. Native user and session aliases prefer nonempty trimmed strings. A missing or unsupported `conversation_id` falls back to the session ID; an explicit empty string stays empty. See the [upgrade notes on erasure and tenant scope](sql/statements-dml.md#engine-specific-delete-semantics).
 
-All unmapped attributes are preserved intact in `span.attributes` and queryable via `attributes->'nested.key'`. At ingest the inverted JSON-path index holds at most 32 attribute keys per span: a serially prepared batch adds at most 16,384 paths in total, a batch of 128 or more spans prepared in parallel gets 8 to 32 keys per span, leaf values are cut to 256 bytes, indexing of a span stops after 4 KiB of path text, and stateless S3 mode adds no JSON-path entries at ingest. Rebuilding the index at open, WAL replay and replica apply index up to 64 keys per span.
+All unmapped attributes are preserved intact in `span.attributes`, flattened into the inverted JSON-path index, and queryable via `attributes->'nested.key'`. At ingest the inverted JSON-path index holds at most 32 attribute keys per span: a serially prepared batch adds at most 16,384 paths in total, a batch of 128 or more spans prepared in parallel gets 8 to 32 keys per span, leaf values are cut to 256 bytes, indexing of a span stops after 4 KiB of path text, and stateless S3 mode adds no JSON-path entries at ingest. Rebuilding the index at open, WAL replay and replica apply index up to 64 keys per span.
 
 ### GenAI message parts {#genai-message-parts}
 
@@ -101,7 +117,7 @@ If the two cache counts together exceed `input_tokens`, the estimator treats `in
 
 ## Lossless Arbitrary-String `trace_id` / `span_id` Preservation
 
-TrajectDB preserves non-canonical IDs — including **dashed UUIDs**, **ULIDs**, **FutureAGI `ObservationSpan.id`**, and **arbitrary OTLP JSON string IDs** — across OTLP/HTTP JSON, ClickHouse Native TCP, ClickHouse HTTP, and native JSON ingestion:
+TrajectDB preserves non-canonical IDs — including **dashed UUIDs**, **ULIDs**, **FutureAGI `ObservationSpan.id`**, and **arbitrary OTLP string IDs** — losslessly across OTLP/HTTP, OTLP/gRPC, ClickHouse Native TCP, ClickHouse HTTP, and native JSON ingestion (see the Protobuf ID length rule under [Not supported](#not-supported)):
 
 - **Zero Overhead for Canonical OTel Hex:** Canonical 16/32-character lowercase hex IDs incur **0 extra bytes** (no auxiliary raw-ID attribute is written).
 - **Deterministic Indexing + Lossless Round-Trip:** Non-canonical IDs map deterministically to internal 128-bit `TraceId` / 64-bit `SpanId` values for Bloom/tree/shard indexing while preserving exact original string values via internal `__trajectdb_raw_trace_id`, `__trajectdb_raw_span_id`, and `__trajectdb_raw_parent_span_id` markers.
@@ -113,4 +129,4 @@ The [transport caps](#transport) and decoder limits apply together. Size batches
 
 ## Not supported
 
-There is no OTLP log or metric export service. Protobuf trace and span IDs use byte fields. Arbitrary text IDs require a string-capable input such as JSON.
+There is no OTLP log or metric export service. Protobuf trace and span IDs use byte fields: the [decoder](https://github.com/future-agi/trajectdb/blob/main/src/ingest/otlp.rs) reads a field of exactly 16 bytes (trace) or 8 bytes (span) as a canonical binary ID and treats any other UTF-8 value as a text ID. It strips surrounding whitespace from a text ID before preserving it, and it ignores a value of another length that is not valid UTF-8. Send a text ID of exactly that length through a string-capable input such as JSON.

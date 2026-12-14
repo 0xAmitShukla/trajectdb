@@ -1,5 +1,7 @@
 # DML Statements & Ingestion (INSERT, UPDATE, DELETE)
 
+TrajectDB supports SQL `INSERT`, `UPDATE`, and `DELETE` across custom `.ctseg` tables, built-in AI telemetry tables (`spans`, `scores`), and dictionaries, alongside high-throughput ClickHouse `FORMAT JSONEachRow`, ClickHouse Native TCP binary `INSERT`, HTTP batch ingest, and OpenTelemetry OTLP ingestion. Every write path enforces RBAC `can_write` privileges, tenant Row-Level Security (RLS) policies, CRC32C WAL durability on a persistent local writer (see [durability](../architecture/durability.md) for `--stateless-s3` sync and async modes), and automatic incremental Materialized View updates.
+
 Run the examples in order on a fresh local server. The examples use custom tables for analytics and separate [relational tables](statements-ddl.md#two-table-kinds) for `COPY FROM` and session transactions.
 
 ---
@@ -8,11 +10,21 @@ Run the examples in order on a fresh local server. The examples use custom table
 
 Insert one or more rows into user-defined `.ctseg` custom tables, inline dictionaries, or relational tables using standard SQL syntax.
 
+### Syntax
+
+<!-- illustrative -->
+```text
+INSERT INTO [ <db>. ]<table_name> [ ( col1, col2, ... ) ]
+VALUES
+    ( expr1, expr2, ... ),
+    ( expr1, expr2, ... );
+```
+
 SQL inserts require `VALUES`. **`INSERT ... SELECT` is unsupported.** To backfill a table, retrieve the projected rows over ClickHouse HTTP and send them back as `JSONEachRow`. Validate the result before discarding the source.
 
 - When the column list is omitted, values map positionally to the table's declared columns (or primary keys followed by attributes for dictionaries).
 - Omitted columns receive their declared `DEFAULT` literal or dynamic expression (`now64(6)`, `generateUUIDv4()`).
-- Review [custom-table coercion](../reference/data-types.md) before loading data. The row loader can accept text outside a declared enum or IP type.
+- Values are automatically coerced to the target column's ClickHouse type (`Int8..128`, `UInt8..128`, `Float32/64`, `Decimal`, `Bool`, `DateTime64`, `UUID`, `JSON`, `Dynamic`, `Array`, `Map`, etc.). Review [custom-table coercion](../reference/data-types.md) before loading data. The row loader can accept text outside a declared enum or IP type.
 - Every inserted row is validated against active tenant RLS policies before being persisted; cross-tenant writes are rejected with `403 PermissionDenied`.
 
 ### Examples
@@ -60,6 +72,18 @@ For high-throughput ingestion from ClickHouse clients, log shippers, and collect
 | Any user-defined custom table | `.ctseg` disk-paged columnar store | Preserves undeclared JSON keys in `__extra` when `SETTINGS allow_extra_columns = 1`; triggers custom-table MVs. |
 | Any user-defined dictionary | In-memory dictionary store | Upserts dictionary rows atomically with tenant isolation checks. |
 
+### Example
+
+<!-- illustrative -->
+```text
+curl -X POST "http://127.0.0.1:4318/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow" \
+  -H "Authorization: Bearer tdb_acme_rw_secret" \
+  -H "Idempotency-Key: batch-2026-01-15-0001" \
+  --data-binary $'{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","project_id":"acme_prod","kind":"LLM","model":"claude-sonnet-4","input_tokens":840,"output_tokens":210,"cost_usd":0.00567,"duration_ms":1120.5,"status":"OK"}\n{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"11a067aa0ba902c8","parent_span_id":"00f067aa0ba902b7","project_id":"acme_prod","kind":"TOOL","tool_name":"sql_query","duration_ms":42.1,"status":"OK"}'
+```
+
+Response: `200 OK` with body `OK 2`. Malformed JSON lines return HTTP `400` with ClickHouse error `Code: 27. DB::Exception: JSONEachRow line N: ...`; unknown tables return `Code: 60`.
+
 ### JSONEachRow backfill
 
 Create the destination and expose only the needed columns. This example expects a new `dml_export` table and a disposable local server. It uses a temporary file to avoid forwarding a partial response after a failed download.
@@ -88,9 +112,32 @@ SELECT count(*) AS exported, max(score) AS highest FROM dml_export;
 
 The two sample rows give `exported = 2` and `highest = 0.96`. A failed request can leave a partial write. Check the destination before retrying.
 
-## Native inserts
+## ClickHouse Native TCP Binary `INSERT` (`:9000`) {#native-inserts}
 
-Enable the Native TCP listener explicitly to use a ClickHouse driver. Send a column list and values matching the declared wire types.
+When `--clickhouse-tcp-port 9000` is enabled, standard ClickHouse drivers (`clickhouse-driver` for Python, `clickhouse-go`, `clickhouse-client`) stream columnar binary `Data` blocks with LZ4 (`0x82`) compression and CityHash128 checksums directly over TCP. Enable the Native TCP listener explicitly to use a ClickHouse driver. Send a column list and values matching the declared wire types.
+
+<!-- illustrative -->
+```text
+from clickhouse_driver import Client
+
+client = Client(host="127.0.0.1", port=9000, user="acme_writer", password="tdb_acme_rw_secret")
+
+# Binary columnar INSERT into built-in `spans` (including online extension columns!)
+client.execute(
+    "INSERT INTO spans (trace_id, span_id, project_id, model, duration_ms, cost_usd, prompt_version) VALUES",
+    [
+        ("4bf92f3577b34da6a3ce929d0e0e4736", "aa11bb22cc33dd44", "acme_prod", "claude-sonnet-4", 890.0, 0.0042, "v3"),
+    ],
+)
+
+# Binary columnar INSERT into a custom `.ctseg` table with JSON/Dynamic columns
+client.execute(
+    "INSERT INTO customer_eval_runs (run_id, project_id, trace_id, status, score, payload) VALUES",
+    [
+        ("550e8400-e29b-41d4-a716-446655440000", "acme_prod", "4bf92f3577b34da6a3ce929d0e0e4736", "passed", 0.98, '{"judge":"llm-v2"}'),
+    ],
+)
+```
 
 See [ClickHouse Native TCP (:9000)](../interfaces/clickhouse-native-tcp.md) for TLS 1.3, authentication, and wire-type mapping details.
 
@@ -98,7 +145,7 @@ See [ClickHouse Native TCP (:9000)](../interfaces/clickhouse-native-tcp.md) for 
 
 ## HTTP Batch & OpenTelemetry OTLP Ingestion
 
-Use the following REST and OTLP HTTP routes. The gRPC listener is configured separately.
+For native REST collectors and OpenTelemetry SDKs (Python, TypeScript, Go, Java, Rust), TrajectDB exposes zero-overhead JSON and OTLP ingest endpoints on port `:4318` (and gRPC OTLP on `:4317`, configured separately with `--grpc-bind`):
 
 | Endpoint | Method | Payload | Notes |
 | :--- | :--- | :--- | :--- |
@@ -139,7 +186,24 @@ See [HTTP REST API](../interfaces/http-rest-api.md) for complete payload schemas
 
 ## `UPDATE` & `ALTER TABLE ... UPDATE`
 
+Modify existing rows in custom `.ctseg` tables (or relational tables) using either PostgreSQL `UPDATE ... SET` syntax or ClickHouse `ALTER TABLE ... UPDATE` mutation syntax. On a persistent local writer, both paths execute atomically with CRC32C WAL durability (in `--stateless-s3` mode, custom tables persist through a catalog bundle upload; see [durability](../architecture/durability.md)), enforce `owner_role` / `tenant_scope` ownership, and verify that updated rows continue to satisfy all active tenant RLS policies.
+
 Use `UPDATE ... SET ... WHERE` for custom or relational tables. The alternative `ALTER TABLE ... UPDATE ... WHERE` targets custom tables. Consider the memory required to materialize active rows for a full-table rewrite.
+
+### Syntax
+
+<!-- illustrative -->
+```text
+-- PostgreSQL syntax
+UPDATE [ <db>. ]<table_name>
+SET col1 = expr1 [, col2 = expr2 ...]
+[ WHERE <bool_expr> ];
+
+-- ClickHouse mutation syntax (may be chained with other ALTER TABLE actions)
+ALTER TABLE [ <db>. ]<table_name> [ ON CLUSTER <cluster> ]
+UPDATE col1 = expr1 [, col2 = expr2 ...]
+WHERE <bool_expr>;
+```
 
 ### Examples
 
@@ -167,11 +231,23 @@ Delete rows conditionally from built-in `spans`, custom `.ctseg` tables, or rela
 
 For a conditional deletion, use `DELETE FROM table WHERE predicate`. Omitting the predicate can remove every row. The alternative `ALTER TABLE ... DELETE WHERE` targets custom tables and spans.
 
+### Syntax
+
+<!-- illustrative -->
+```text
+-- SQL DELETE (supports spans, custom tables, and relational tables)
+DELETE FROM <table_name> [ WHERE <bool_expr> ];
+
+-- ClickHouse mutation syntax (supports custom tables and spans)
+ALTER TABLE [ <db>. ]<table_name> [ ON CLUSTER <cluster> ]
+DELETE WHERE <bool_expr>;
+```
+
 ### Engine-Specific Delete Semantics
 
 | Target | Storage Mechanism | Physical Reclamation |
 | :--- | :--- | :--- |
-| **`spans`** | Local segments use `.tdv` deletion vectors; fully deleted unpinned segments are dropped. Stateless S3 replaces segments through individual manifest commits. Finding rows holds the engine write lock and scans segments (see Cost and blocking below). | Local rows are reclaimed on `COMPACT`, `OPTIMIZE TABLE spans`, `VACUUM`, S3 publish, or cold tiering. Retired stateless objects follow the orphan GC grace period. |
+| **`spans`** | Writes compact Roaring+Run `.tdv` deletion vector sidecars without rewriting local `.tseg` files; fully deleted unpinned segments are dropped immediately. Stateless S3 replaces segments through individual manifest commits. Finding rows holds the engine write lock and scans segments (see Cost and blocking below). | Local rows are reclaimed on `COMPACT`, `OPTIMIZE TABLE spans`, `VACUUM`, S3 publish, or cold tiering. Retired stateless objects follow the orphan GC grace period. |
 | **Custom `.ctseg` tables** | Crash-safe WAL-durable mutation across memtable and `.ctseg` segments *(note: full-table `UPDATE`/`DELETE` currently materializes active rows in memory)*. | Physical bytes reclaimed on `OPTIMIZE TABLE <table> [FINAL]`. |
 | **GDPR / Compliance helpers** | `DELETE USER '<user_id>';` and `PURGE TRACE '<trace_id>';` | Marks spans via `.tdv` and tombstones linked Eval LSM records, including future-dated versions. Compaction reclaims superseded local entries. It also queues the erased Merkle payload hashes; `VACUUM` repacks local Merkle packs and reports the outcome in `merkle_reclaim` (see [maintenance](statements-maintenance.md)). |
 
@@ -251,13 +327,19 @@ SELECT run_id, status, score FROM dml_runs FINAL WHERE project_id = 'acme_prod';
 ```
 
 !!! note "Automatic LWW Detection on `spans`"
-    When rows inserted via `INSERT INTO spans FORMAT JSONEachRow` carry `_version`, `_peerdb_version`, `is_deleted`, or `_peerdb_is_deleted`, TrajectDB routes them through `ingest_spans_lww`. Tombstones use incremental seen-key retraction for reversible MV aggregates (`count`, `sum`, `avg`); they do not trigger an erasure rebuild, recompute extrema or sketches, or retract rollup buckets.
+    When rows inserted via `INSERT INTO spans FORMAT JSONEachRow` carry `_version`, `_peerdb_version`, `is_deleted`, or `_peerdb_is_deleted`, TrajectDB automatically routes them through `ingest_spans_lww`, ensuring duplicate retries never double-count. Tombstones use incremental seen-key retraction for reversible MV aggregates (`count`, `sum`, `avg`); they do not trigger an erasure rebuild, recompute extrema or sketches, or retract rollup buckets.
 
 ---
 
 ## `Idempotency-Key` Deduplication
 
-See the [server receipt cache](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) for scope, lifetime and capacity. Send a unique `Idempotency-Key` of 1–256 bytes for each logical write. Reuse it only when retrying the same request. A standalone server checks keys for write statements on `POST /api/v1/query` and ClickHouse `POST /`, including `INSERT … FORMAT JSONEachRow` and `FORMAT Native`. Read-only SQL bypasses the write cache. Supported ingest routes include `POST /v1/traces`, `/api/v1/spans/batch`, `/api/v1/scores`, `/api/v1/annotations`, `/api/v1/memories` and media uploads. MCP also uses the cache.
+All mutating HTTP write endpoints — including `POST /` (`INSERT ... FORMAT JSONEachRow`), `POST /v1/traces`, `POST /api/v1/spans`, `POST /api/v1/spans/batch`, `POST /api/v1/scores`, `POST /api/v1/annotations`, `POST /api/v1/memories`, `POST /api/v1/blobs`, `POST /api/v1/media*`, `POST /api/v1/dictionaries/<name>/rows`, and `POST /mcp` — support server-side **`Idempotency-Key`** deduplication (up to 256 bytes, scoped per `(role, endpoint, key)`):
+
+- **First request**: Executes the write, caches the HTTP response, and returns its normal `2xx` status.
+- **Concurrent duplicate in flight**: Returns `409 Conflict` with `Retry-After: 1`.
+- **Completed retry**: Replays the exact cached status and body without re-inserting data, adding response header `X-Idempotency-Replayed: true`.
+
+See the [server receipt cache](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) for scope, lifetime and capacity. Send a unique `Idempotency-Key` of 1–256 bytes for each logical write. Reuse it only when retrying the same request. A standalone server checks keys for write statements on `POST /api/v1/query` and ClickHouse `POST /`, including `INSERT … FORMAT JSONEachRow` and `FORMAT Native`. Read-only SQL bypasses the write cache.
 
 - The server reserves the key in the scope of the role and endpoint. Concurrent retries within the 60 s pending window receive `409 Conflict` and `Retry-After: 1` while the reservation exists.
 - A completed, non-streaming 2xx response can be replayed with its original status, content type and body plus `X-Idempotency-Replayed: true`. When the server reserves a key for a SQL write on ClickHouse `POST /`, it buffers `JSONEachRow` and `JSONStringsEachRow` output instead of streaming it, so that reply can be replayed too. Failed requests release the reservation.
@@ -273,7 +355,16 @@ Export queryable tables or import legacy session relational tables in `CSV`, `JS
 - **`COPY <table> TO ...`** executes `SELECT * FROM <table>` and exports rows from built-in tables, `.ctseg` custom tables, or legacy session relational tables.
 - **`COPY <table> FROM ...`** imports **only into legacy session relational tables** (it does **not** import into `.ctseg` custom tables or built-in `spans`/`scores`). For bulk imports into `.ctseg` custom tables (such as `dml_runs`), use **`INSERT INTO <table> FORMAT JSONEachRow`** over HTTP (`POST /`), or **`INSERT INTO <table> VALUES ...` / `FORMAT Native`** over **ClickHouse Native TCP (`:9000`)**.
 
-Relative paths resolve under the configured directory or the data directory's `exports` subdirectory by default. This round trip uses two legacy tables.
+<!-- illustrative -->
+```text
+-- Export any table (including .ctseg custom tables) to CSV/JSONL/TSV
+COPY customer_eval_runs TO '/mnt/exports/eval_runs.csv' (FORMAT CSV);
+
+-- Import into a legacy session relational table (NOT a .ctseg custom table)
+COPY eval_rubrics FROM '/mnt/imports/eval_rubrics.jsonl' FORMAT JSONL;
+```
+
+Absolute paths such as these must sit inside the configured `copy_allowed_dir`. Relative paths resolve under the configured directory or the data directory's `exports` subdirectory by default. This round trip uses two legacy tables.
 
 <!-- test -->
 ```sql
@@ -291,6 +382,18 @@ SELECT * FROM rubric_copy;
 ## Transactions & Materialized View Auto-Triggering
 
 ### Explicit Session Transactions (Relational Tables)
+
+TrajectDB supports copy-on-write snapshot transactions with savepoints and atomic WAL commit for session relational tables:
+
+<!-- illustrative -->
+```text
+BEGIN TRANSACTION;
+INSERT INTO eval_rubrics (rubric_id, name, weight) VALUES ('r1', 'faithfulness', 0.5);
+SAVEPOINT sp1;
+UPDATE eval_rubrics SET weight = 0.9 WHERE rubric_id = 'r1';
+ROLLBACK TO SAVEPOINT sp1;
+COMMIT;
+```
 
 Use a stateful session. Stateless HTTP rejects transaction commands with `SQLSTATE 0A000`. Writes to custom tables, dictionaries and built-ins are outside relational transactions. This local CLI example uses a fresh embedded directory for a transaction and a savepoint.
 

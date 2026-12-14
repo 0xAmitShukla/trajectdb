@@ -152,20 +152,41 @@ rm -f /var/lib/trajectdb/lww_reconciled
 
 ### HTTP Admin & CLI Compaction Endpoints
 
-For CLI requests set `TRAJECTDB_API_KEY` via the secret manager or use `--api-key-file`. For curl, set `ADMIN_HEADERS` to a protected file containing an Authorization bearer header. Set `SHARD_URL` to the storage node's HTTPS base URL. The examples assume a trusted CA. Supply the mesh CA and client identity for Helm.
-
 <!-- illustrative -->
 ```bash
-trajectdb compact --url "${SHARD_URL:?}"
+# Trigger live flush + compaction over HTTP (admin role required when auth enabled)
+curl -sS -X POST https://trajectdb:4318/api/v1/admin/flush \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}"
+
+curl -sS -X POST https://trajectdb:4318/api/v1/admin/compact \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}"
+
+curl -sS -X POST https://trajectdb:4318/api/v1/admin/vacuum \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}"
+
+# Online CLI compaction (entire node or a single table)
+trajectdb compact --url https://trajectdb:4318 --api-key "${TRAJECTDB_API_KEY}"
+trajectdb compact --url https://trajectdb:4318 --table trace_sessions --api-key "${TRAJECTDB_API_KEY}"
+
+# Offline CLI compaction on a stopped local NVMe data directory
+trajectdb compact --data /var/lib/trajectdb
+
+# Tenant-partitioned compaction (packs heavy tenants into pure segments with 8,192-row GranuleMark pruning)
+trajectdb compact --data /var/lib/trajectdb --tenant-partition --target-rows 250000 --workers 4
+
+# Standalone eval-score SST compaction (upgrades L1 .tsst files to 0xB4 SCOL columnar layout with dashed-UUID support)
+trajectdb compact --data /var/lib/trajectdb --table scores
 ```
 
-Authenticated storage-node admin endpoints include `POST /api/v1/admin/flush`, `POST /api/v1/admin/compact` and `POST /api/v1/admin/vacuum`. Schedule maintenance on individual storage nodes. Allow time and capacity for a merge before starting the next.
+For CLI requests you can also set `TRAJECTDB_API_KEY` via the secret manager or use `--api-key-file` instead of a literal `--api-key`. The offline commands open the directory without a KeyRing, so use them on stopped, unencrypted directories. Allow time and capacity for a merge before starting the next node.
 
-### Background compaction and storage caching
+### Online Background `AutoTenantCompactor`, Persistent NVMe Cache Ring & Shard Growth
+
+TrajectDB supports **zero-downtime background tenant-partitioned compaction** and a **restart-resilient local NVMe object-store cache**:
 
 - **Online `AutoTenantCompactor` (`--auto-tenant-compaction` / `TRAJECTDB_AUTO_TENANT_COMPACTION=1`):** Runs continuously in a low-priority background worker completely off the write/read mutexes, detecting fragmented multi-tenant `.tseg` segments and non-`0xB4 SCOL` eval SSTs, repacking them off-lock with global cross-group LWW reconciliation, validating `.tdv` deletion vectors optimistically before atomic `MANIFEST` swap, and shutting down cleanly via `Weak` references before releasing `.trajectdb.lock`.
 - **Persistent NVMe Disk Cache + Consistent-Hash Cache Ring (`--nvme-cache-dir /var/cache/trajectdb --nvme-cache-mb 8192`):** Stores immutable object-store byte ranges in `TNC1` CRC32C-checksummed (and optionally KMS AEAD encrypted) files managed by S3-FIFO eviction and atomic rename. Because the cache survives full stateless pod restarts and OS page-cache drops (`drop_caches`), stateless object-store clusters achieve Hot-SSD-class latency (`20.1 ms` Cold P50 / `3,161.8 QPS` on `10.34M` spans with only `540 MiB` cached and `0` local `.tseg` files), paired with BLAKE3 rendezvous-hashing (`CacheRingRouter`) and adaptive P95 hedged Range-GETs (`HedgeTracker`).
-- **Shard growth.** Review [the scale-out procedure](kubernetes.md#scale-out-without-changing-the-live-ring) before changing any placement. The optional `backupVerify` CronJob deletes each verified backup. Maintain a separate [retention job](backup-restore-pitr.md#kubernetes).
+- **Shard growth (`SkewDetector` + `ShardSplitController`).** The rebalancer module provides per-shard span/disk/QPS skew detection and an epoch-fenced split controller with BLAKE3 digest verification and a KMS-encrypted `TRBL01` journal, but these are library APIs: the server never splits a shard by itself. Shard moves use the manual coordinator rebalance described in [shard scale-out](scale-out.md). Review [the scale-out procedure](kubernetes.md#scale-out-without-changing-the-live-ring) before changing any placement. The Helm chart in `deploy/helm/trajectdb/` ships `PodDisruptionBudget`, `HorizontalPodAutoscaler`, `PrometheusRule`, and PITR `backup-verify` `CronJob` manifests. The optional `backupVerify` CronJob deletes each verified backup. Maintain a separate [retention job](backup-restore-pitr.md#kubernetes).
 
 ### Inspecting Active Parts (`system.parts`)
 
@@ -180,7 +201,7 @@ SELECT
     ROUND(SUM(bytes_on_disk) / 1048576.0, 2) AS disk_mib,
     MAX(schema_version) AS latest_schema_ver
 FROM system.parts
-WHERE active = 1
+WHERE active = true
 GROUP BY table
 ORDER BY active_parts DESC;
 ```
@@ -204,10 +225,10 @@ A delete is not constant-time. `DELETE FROM spans`, `ALTER TABLE spans DELETE WH
 ### `.tdv` Lifecycle & Reclamation Rules
 
 1. **Atomic Sidecar Persistence:** `.tdv` files are written via temp file + `sync_data()` + atomic `rename()`, guarded by a trailing `CRC32C` checksum and a hard `560 MiB` (`MAX_TDV_FILE_BYTES`) zip-bomb cap.
-2. **Fully deleted segments:** A delete can retire an unpinned segment without rewriting it. Existing readers delay unlink of its `.tseg`, `.tidx` and `.tdv`; a branch pin can keep the segment in place with a deletion vector.
-3. **Physical reclamation:** The following operations rewrite partially deleted local segments using only live rows:
+2. **100%-Deleted Segment Retirement:** If a delete or GDPR purge marks every row in an unpinned `.tseg` segment as deleted, TrajectDB retires the segment with zero rewrite overhead. Existing readers delay unlink of its `.tseg`, `.tidx` and `.tdv`; a branch pin can keep the segment in place with a deletion vector.
+3. **Physical Reclamation:** Partial `.tdv` tombstones are physically stripped and rewritten into compact live-only `.tseg` segments during:
    - `VACUUM` and `OPTIMIZE TABLE spans [FINAL]` / `db.compact()`
-   - `APPLY RETENTION` before moving eligible segments to Cold S3 or tape. It skips pinned tape candidates.
+   - Pre-offload Phase 0 of `APPLY RETENTION`, before moving eligible segments to Cold S3 or a `.ttape` archive, so GDPR/TTL-deleted rows do not resurrect in cold object storage. It skips pinned tape candidates.
    - `ARCHIVE TO TAPE` reclaims selected segments locally, even without `OFFLOAD`. Partially deleted segments get new IDs; segments outside `BEFORE` are not rewritten. If a selected segment still has deletions (for example, a branch pins it), the command fails before writing the tape. See [tape restore and erasure history](backup-restore-pitr.md#5-sequential-worm-ttape-cold-archives).
 
 ---
@@ -231,13 +252,14 @@ Via the CLI:
 <!-- illustrative -->
 ```bash
 trajectdb check-table \
-  --url "${SHARD_URL:?}" \
-  --table trace_sessions
+  --url https://trajectdb:4318 \
+  --table trace_sessions \
+  --api-key "${TRAJECTDB_API_KEY}"
 ```
 
 ### Deep Storage Integrity Scrubber (`scrubber.rs`)
 
-Use `POST /api/v1/admin/scrub` on a live node to use its existing keys. The offline `trajectdb scrub` command opens a directory exclusively without a KeyRing. Use it only for a stopped, unencrypted directory. Checks depend on the storage mode and include the following artifacts.
+`scrub_directory_with_keyring` (invoked via `VERIFY INTEGRITY`, `POST /api/v1/admin/scrub`, `trajectdb scrub`, or the background scrubber daemon) verifies **every** on-disk and S3-primary artifact, decrypting with the active rotatable KMS `KeyRing` when encryption is enabled. A live node uses its existing keys; pass `--kms-key-file` or `--kms-key-env` to the offline `trajectdb scrub` command for an encrypted, stopped directory. Checks depend on the storage mode and include the following artifacts.
 
 | Storage Artifact | Verification Performed |
 | :--- | :--- |
@@ -252,17 +274,27 @@ Use `POST /api/v1/admin/scrub` on a live node to use its existing keys. The offl
 
 ### Configuring the Background Scrubber
 
-Set `--scrub-interval-secs` or `TRAJECTDB_SCRUB_INTERVAL_SECS` to a positive interval. See [Helm defaults](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/values.yaml) and route `trajectdb_scrub_corrupted_objects` alerts to [incident response](troubleshooting.md#43-crc32c-blake3-corruption-detected).
+Enable continuous background scrubbing on every storage node via `--scrub-interval-secs` (`TRAJECTDB_SCRUB_INTERVAL_SECS`, default `3600` in the CLI and in [Helm values](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/values.yaml); minimum enforced floor `5s`; `0` disables it):
+
+<!-- illustrative -->
+```bash
+trajectdb serve \
+  --data /var/lib/trajectdb \
+  --scrub-interval-secs 3600 \
+  ...
+```
+
+Every completed scrub updates the Prometheus gauge `trajectdb_scrub_corrupted_objects`. If any bit-rot is detected, the scrubber logs `[trajectdb-scrubber] CRITICAL` to stderr and sets `trajectdb_scrub_corrupted_objects > 0` to fire PagerDuty alerts immediately (see [Monitoring & Alerts](monitoring-and-alerts.md) and [Troubleshooting](troubleshooting.md#43-crc32c-blake3-corruption-detected)).
 
 On-demand scrub via CLI or HTTP:
 
 <!-- illustrative -->
 ```bash
 # Online node-wide scrub
-curl -sS -X POST "${SHARD_URL:?}"/api/v1/admin/scrub \
-  -H "@${ADMIN_HEADERS:?}" | jq .
+curl -sS -X POST https://trajectdb:4318/api/v1/admin/scrub \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
 
-# Separate offline alternative for a stopped, unencrypted directory
+# Offline scrub against a local data directory
 trajectdb scrub --data /var/lib/trajectdb
 ```
 
@@ -277,8 +309,8 @@ In object-store-primary (`--object-store-primary`) or stateless S3 (`--stateless
 <!-- illustrative -->
 ```bash
 trajectdb compactor \
-  --object-store "${BUCKET_URI:?}" \
-  --object-store-prefix cluster-v3/trajectdb-shard-0 \
+  --object-store s3://trajectdb-petabyte-prod \
+  --object-store-prefix cluster-v3/shard-0 \
   --worker-id compactor-0 \
   --scratch-dir /var/tmp/trajectdb-compactor \
   --kms-key-file /etc/trajectdb/kms/kms-keys \
@@ -316,12 +348,12 @@ Inspect and trigger tiering policies via HTTP:
 <!-- illustrative -->
 ```bash
 # View current segment tier placement (Hot / Warm / Cold / ArchiveTape)
-curl -sS "${SHARD_URL:?}"/api/v1/admin/tiers \
-  -H "@${ADMIN_HEADERS:?}" | jq .
+curl -sS https://trajectdb:4318/api/v1/admin/tiers \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
 
 # Evaluate retention policy and execute tier transitions / TTL expiration
-curl -sS -X POST "${SHARD_URL:?}"/api/v1/admin/retention \
-  -H "@${ADMIN_HEADERS:?}" | jq .
+curl -sS -X POST https://trajectdb:4318/api/v1/admin/retention \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
 ```
 
 !!! warning "Corrupt `TIER_MANIFEST.json` Fails Closed"
@@ -395,15 +427,15 @@ ORDER BY name;
 
 <!-- illustrative -->
 ```bash
-# Run against a live storage node
-trajectdb doctor --url "${SHARD_URL:?}"
+# Run against a live node or Coordinator
+trajectdb doctor --url https://trajectdb:4318 --api-key "${TRAJECTDB_API_KEY}"
 
-# Separate offline alternative for a stopped, unencrypted directory
+# Run offline against a stopped, unencrypted local data directory
 trajectdb doctor --data-dir /var/lib/trajectdb
 
 # Equivalent Admin HTTP endpoint
-curl -sS "${SHARD_URL:?}"/api/v1/admin/doctor \
-  -H "@${ADMIN_HEADERS:?}" | jq .
+curl -sS https://trajectdb:4318/api/v1/admin/doctor \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
 ```
 
 ---
@@ -418,13 +450,62 @@ Use the following baseline schedule for production NVMe and hybrid S3 clusters (
 | **Hourly (:15)** | `15 * * * *` | `trajectdb gc` (Helm `compactor.gcCronSchedule`) | Delete retired/orphaned S3 segments older than `gcGraceSecs` (3600s) |
 | **Hourly (:30)** | `30 * * * *` | Built-in `--scrub-interval-secs 3600` | Continuous CRC32C + BLAKE3 bit-rot detection (`trajectdb_scrub_corrupted_objects`) |
 | **Every 6 hours** | `0 */6 * * *` | `trajectdb compact --url ...` | Keep `.tseg` / `.ctseg` part counts bounded and reclaim `.tdv` deletions |
-| **Daily (02:00 UTC)** | `0 2 * * *` | `trajectdb backup` + `verify-backup` | Add a separate off-site copy and restore check (see [Backup, Restore & PITR](backup-restore-pitr.md)) |
+| **Daily (02:00 UTC)** | `0 2 * * *` | `trajectdb backup` + `verify-backup` | Automated BLAKE3-verified snapshot; add a separate off-site copy and restore check (see [Backup, Restore & PITR](backup-restore-pitr.md)) |
 | **Daily (03:00 UTC)** | `0 3 * * *` | `POST /api/v1/admin/retention` | Evaluate Hot -> Warm -> Cold -> `.ttape` -> Expire tier transitions |
 | **Weekly (Sun 04:00 UTC)** | `0 4 * * 0` | `trajectdb check-table` across all tables + `VACUUM` | Full part-by-part CRC32C audit and secondary index compaction |
 
-### Kubernetes maintenance jobs
+### Example Kubernetes Maintenance CronJob
 
-For storage checks, target each storage pod through the mesh using a dedicated client Secret. Mount a CA, client certificate, key and restricted admin credential, and allow the Job through NetworkPolicy. Use [the backup drill](backup-restore-pitr.md#kubernetes) as a reference for shared mounts and repeatable verification. Keep the retention Job separate.
+<!-- illustrative -->
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: trajectdb-nightly-maintenance
+  namespace: trajectdb
+spec:
+  schedule: "0 3 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: maintenance
+              image: ghcr.io/future-agi/trajectdb:latest
+              env:
+                - name: TRAJECTDB_URL
+                  value: "https://trajectdb-coordinator.trajectdb.svc.cluster.local:4318"
+                - name: TRAJECTDB_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: trajectdb-auth
+                      key: admin-api-key
+                - name: SSL_CERT_FILE
+                  value: "/etc/trajectdb/public-tls/ca.crt"
+              command: ["/bin/sh", "-eu", "-c"]
+              args:
+                - |
+                  # The CLI reads TRAJECTDB_API_KEY from the Secret-backed environment above.
+                  trajectdb doctor --url "${TRAJECTDB_URL}"
+                  trajectdb compact --url "${TRAJECTDB_URL}"
+                  # Run check-table against each storage node, not the Coordinator (see below).
+              volumeMounts:
+                - name: public-tls
+                  mountPath: /etc/trajectdb/public-tls
+                  readOnly: true
+          volumes:
+            - name: public-tls
+              secret:
+                secretName: trajectdb-public-tls
+```
+
+For per-node storage checks such as `trajectdb check-table --table spans`, target each storage pod through the mesh using a dedicated client Secret. Mount a CA, client certificate, key and restricted admin credential, and allow the Job through NetworkPolicy. The nightly Job above leaves `check-table` out because a Coordinator with more than one shard answers `CHECK TABLE` with HTTP 400: it is not one of the statements the Coordinator broadcasts, and scatter-gather accepts only read-only queries. Use [the backup drill](backup-restore-pitr.md#kubernetes) as a reference for shared mounts and repeatable verification. Keep the retention Job separate.
+
+---
 
 ## Related Documentation
 

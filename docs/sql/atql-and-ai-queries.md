@@ -1,6 +1,8 @@
 # ATQL & AI Trajectory Queries
 
-Agent Trajectory Query Language (ATQL) adds trace comparisons, search and diagnostic statements. Run these examples in order against a disposable loopback server. The shell blocks use `TDB_URL` when set.
+Beyond ANSI PostgreSQL and ClickHouse SQL, TrajectDB natively embeds **Agent Trajectory Query Language (ATQL)** — first-class SQL predicates, rollups, and diagnostic statements engineered for multi-step LLM/AI agents, prompt-cache debugging, full-text + vector retrieval, evaluation & RLVR mining, bi-temporal cognitive memory, voice agents, and embodied robotics.
+
+Run these examples in order against a disposable loopback server. The shell blocks use `TDB_URL` when set.
 
 ### Sample traces
 
@@ -129,9 +131,9 @@ TrajectDB integrates **`.tidx` Unicode FST full-text search**, **BM25 inverted i
 | :--- | :--- | :--- | :--- |
 | **`SEARCH_TEXT`** (`TEXT_SEARCH`) | `WHERE SEARCH_TEXT('needle')` | `.tidx` Unicode case-folded FST | Fast exact/substring search across prompts, completions, tool args/results, errors, and attributes (skips zero-hit segments with zero `.tseg`/Merkle reads). |
 | **`ANY_ATTR_CONTAINS`** (`SEARCH_ALL_ATTRS`) | `WHERE ANY_ATTR_CONTAINS('needle')` | `attr_trigram_bloom` + `.tidx` FST | Cross-attribute search across all keys and values inside `attributes`. |
-| **`MATCHES`** | `WHERE MATCHES '429 rate limit -cached error.code=429'` | Okapi BM25 inverted index | Token membership with negation (`-term`) and JSON path filters (`key=val`). Stateless readers evaluate the live, deduplicated spans from the manifest. |
+| **`MATCHES`** | `WHERE MATCHES '429 rate limit -cached error.code=429'` | Okapi BM25 inverted index | Full-text query supporting boolean negation (`-term`) and JSON path filters (`key=val`). In `WHERE` it is a token-membership filter; rank matches with `ORDER BY BM25_SCORE('...')`. Stateless readers evaluate the live, deduplicated spans from the manifest. |
 | **`SIMILAR_TO`** | `WHERE SIMILAR_TO 'postgres auth timeout' TOP 20` | HNSW vector index (SQ8 + RaBitQ) | Semantic nearest-neighbor span/trace retrieval (`TOP k` defaults to `20`, max `10000`). Stateless readers compute cosine similarity on the live remote rows and keep the top k candidates. |
-| **`cosineDistance`** | `ORDER BY cosineDistance(embedding, [0.12, -0.44, 0.89, 0.03])` | Vectorized dot-product | Exact cosine distance ($1 - \cos\theta$) over custom `Vector(N)` / `Array(Float64)` columns. |
+| **`cosineDistance`** | `ORDER BY cosineDistance(embedding, [0.1, ...])` | Vectorized dot-product | Exact cosine distance ($1 - \cos\theta$) over custom `Vector(N)` / `Array(Float64)` columns. |
 | **`HYBRID SEARCH`** | `HYBRID SEARCH '<query>' [LIMIT N];` | BM25 + HNSW RRF (`k=60`) | Combined lexical + semantic search returning `(trace_id, span_id, rrf_score, bm25_rank, vec_rank, preview)`. |
 | **`TRAJECTORY`** | `WHERE TRAJECTORY 'TOOL(bash, ERROR) >> TOOL(bash){>=3}'` | Structural sequence matcher | Matches multi-step agent execution patterns: `->` (immediate next step), `>>` (eventual follower), `{>=k}` / `{==k}` (repeat counts). |
 
@@ -287,7 +289,7 @@ MINE GRPO GROUPS MIN_STD 0.15;
 
 ### Exporting Clean SFT / DPO / GRPO Training Datasets
 
-Check the joined rows before export. For JSONL append `FORMAT JSONEachRow` when sending the statement to ClickHouse HTTP `POST /`. Omit the suffix on the JSON API.
+Use SQL joins with `FORMAT JSONEachRow` (over ClickHouse HTTP `POST /`) or `POST /api/v1/export/parquet` to stream training-ready JSONL/Parquet directly to your training cluster. Check the joined rows before export. Append the `FORMAT JSONEachRow` suffix only on ClickHouse HTTP; omit it on the JSON API, as in the example below.
 
 <!-- test -->
 ```sql
@@ -338,7 +340,7 @@ LIMIT 20;
 
 ### Voice Agent Diagnostics (`ANALYZE VOICE`)
 
-The session owns `pipeline_arch`. Join it to `voice_turns` by `session_id` to group turn latency and interruptions by pipeline.
+Analyzes turn-by-turn voice-to-voice latency waterfall (`VAD/EOU -> STT -> LLM TTFT -> TTS TTFB`), barge-in rate, dead air, MOS score, and audio anomalies. The session owns `pipeline_arch`. Join it to `voice_turns` by `session_id` to group turn latency and interruptions by pipeline.
 
 <!-- test -->
 ```bash
@@ -372,7 +374,7 @@ LIMIT 20;
 
 ### Embodied Robotics Telemetry & LeRobot Export (`EXPORT LEROBOT`)
 
-The HTTP frame field below maps to the SQL boolean `sensor_frames.safety_interlock`. The sample contains one synthetic stop, so the query should report one.
+Query high-frequency kinematics (`sensor_frames`) and export episodes directly to LeRobot / RLDS v3 format. The HTTP frame field below maps to the SQL boolean `sensor_frames.safety_interlock`. The sample contains one synthetic stop, so the query should report one.
 
 <!-- test -->
 ```bash
@@ -417,5 +419,5 @@ The voice-turn relation does not expose a pipeline architecture. Join to `voice_
 - [Scalar Functions Reference](functions-scalar.md)
 - [Aggregate & Window Functions Reference](functions-aggregate.md)
 - [Built-in Tables Reference](../reference/built-in-tables.md)
-- [Search & Indexing Architecture](../guides/vector-and-hybrid-search.md)
+- [Search & Indexing Architecture](../SEARCH_AND_INDEXING.md)
 - [ATQL Quick Overview](../ATQL_REFERENCE.md)

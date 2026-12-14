@@ -1,5 +1,7 @@
 # Data Types Reference
 
+TrajectDB supports the ClickHouse and ANSI SQL types below across user-defined custom tables (`.ctseg`), built-in `spans`/`scores` schema extensions (`ALTER TABLE ... ADD COLUMN`), Materialized View targets, Dictionaries, HTTP JSON/JSONCompact metadata, PGwire (`:5432`), Arrow Flight SQL (`:4317`), and ClickHouse Native TCP (`:9000`).
+
 A declared type, the custom-table value and its ClickHouse Native wire encoding can differ. The size and range tables describe nominal types and wire widths. For insert behavior, see the coercion notes below and [`CustomColType::coerce_value`](https://github.com/future-agi/trajectdb/blob/main/src/storage/custom_tables.rs).
 
 ---
@@ -11,7 +13,7 @@ A declared type, the custom-table value and its ClickHouse Native wire encoding 
 | **Signed Integers** | `Int8`, `Int16`, `Int32`, `Int64`, `Int128` | Exact little-endian fixed-width binary | Yes (`Int`) |
 | **Unsigned Integers** | `UInt8`, `UInt16`, `UInt32`, `UInt64`, `UInt128` | Exact little-endian fixed-width binary | Yes (`UInt`) |
 | **Floating Point** | `Float32`, `Float64` | IEEE-754 32-bit / 64-bit little-endian | Yes (`Float`) |
-| **Decimal** | `Decimal(P, S)`, `Decimal32(S)`, `Decimal64(S)`, `Decimal128(S)` | Scaled signed integer (`Int32`/`Int64`/`Int128`) | Yes (`Float`/`Int`) |
+| **Fixed-Point Decimal** | `Decimal(P, S)`, `Decimal32(S)`, `Decimal64(S)`, `Decimal128(S)` | Scaled signed integer (`Int32`/`Int64`/`Int128`) | Yes (`Float`/`Int`) |
 | **Boolean** | `Bool` (`Boolean`) | `UInt8` (`0` / `1`) | — |
 | **Strings** | `String`, `FixedString(N)` | Varint length-prefixed UTF-8 / fixed `N`-byte UTF-8 | Yes (`Str`) |
 | **Identifiers & Network** | `UUID`, `IPv4`, `IPv6` | 16B ClickHouse UUID / 4B IPv4 / 16B IPv6 | Yes (`Str`) |
@@ -39,9 +41,11 @@ A declared type, the custom-table value and its ClickHouse Native wire encoding 
 | **`UInt64`** | — | 8 | `0` | `18,446,744,073,709,551,615` | `UInt64` (8B LE) |
 | **`UInt128`** | — | 16 | `0` | `2^128 - 1` | `UInt128` (16B LE) |
 
-### Coercion on custom-table writes
+### Coercion & Overflow Rules (custom-table writes)
 
-- Booleans map to zero or one. Finite floats truncate toward zero. Narrow integer types clamp numeric inputs to the destination range. Invalid integer strings can survive unchanged.
+- String literals containing decimal integers (e.g. `"42"`) are automatically parsed when inserted into integer columns.
+- Booleans coerce to `1` (`true`) and `0` (`false`).
+- Finite floats truncate toward zero when coerced to integers. Narrow integer types clamp numeric inputs to the destination range. Invalid integer strings can survive unchanged.
 - Numeric negatives become zero in `UInt64`. A decimal string above `i64::MAX` that fits `UInt64` stays a string. A nonnumeric string or negative string can also pass through as text. Do not rely on the column type alone for validation.
 - IP columns normalize parsed addresses. An invalid IP can survive as trimmed text.
 
@@ -59,7 +63,7 @@ ORDER BY (org_id, shard_id);
 
 ---
 
-## 2. Floating-point values and decimals
+## 2. Floating-Point & Fixed-Point Decimals
 
 | Type | SQL Aliases | Size (Bytes) | Precision / Range | ClickHouse TCP Wire |
 | :--- | :--- | :---: | :--- | :--- |
@@ -131,6 +135,11 @@ ORDER BY request_id;
 | **`DateTime`** / **`DateTime('tz')`** | 4 | `1970-01-01 00:00:00` to `2106-02-07 06:28:15` (1-second precision, optional IANA timezone e.g. `'UTC'`) | `DateTime` (`UInt32`) |
 | **`DateTime64(P)`** / **`DateTime64(P, 'tz')`** | 8 | Sub-second precision `P ∈ 0..=9` (`3` = ms, `6` = µs, `9` = ns; default `9`), optional timezone `'UTC'` | `DateTime64(P)` (`Int64` ticks of `10^-P` s) |
 
+**Input Formats Accepted:**
+
+- ISO-8601 / RFC 3339 strings: `'2026-06-01T14:30:00.123456Z'`, `'2026-06-01 14:30:00.123456'`. A custom table stores them as text, and temporal filters, zone maps and TTL rules parse them when reading.
+- Unix integer timestamps, stored as supplied without rescaling (see below).
+
 A custom `Date` or `Date32` stores the supplied integer without automatic rescaling. Use epoch days for compatibility with the Native wire type. `toDate(ts)` returns UTC midnight in **epoch nanoseconds**. Storing that result directly in `Date` keeps the nanoseconds. Use `toRelativeDayNum` for epoch days or store midnight in `DateTime64(9)`.
 
 A zone name in a type declaration is metadata. Calendar operations use UTC. Some functions ignore an extra zone argument and the week functions reject it. `toStartOfWeek` starts on Sunday by default, with mode `1` for Monday. `date_trunc('week', ts)` uses Monday.
@@ -155,6 +164,9 @@ SELECT event_date, created_at FROM audit_events;
 | :--- | :---: | :---: | :--- |
 | **`Enum8('a' = 1, 'b' = 2, ...)`** | 1 | 256 | `-128` to `127` |
 | **`Enum16('a' = 1, 'b' = 2, ...)`** | 2 | 65,536 | `-32,768` to `32,767` |
+
+- Accepts either the string label (`'PENDING'`) or the numeric value (`1`) on insert.
+- Declared labels serialize as compact 1-byte (`Int8`) or 2-byte (`Int16`) integers over ClickHouse Native TCP `:9000`.
 
 Custom tables translate recognized numeric codes to labels. Enum membership is **not validated**. An undeclared label survives as text, as does an unrecognized numeric code converted to a string. Check labels before insertion, especially if exporting through a numeric enum wire type.
 
@@ -238,6 +250,7 @@ TrajectDB provides first-class semi-structured storage in `.ctseg` custom tables
 
 Used in `AggregatingMergeTree` and `SummingMergeTree` Materialized View target tables to store mergeable partial aggregate states:
 
+- Supported state functions: `count`, `countIf`, `sum`, `sumIf`, `avg`, `min`, `max`, `uniq`, `uniqExact`, `argMin`, `argMax`, `quantilesTDigest(...)`.
 - Find the [generated list of materialized view states](../sql/function-index.md#materialized-view-states) under `is_mv_state_function`. The validator does not provide `uniqCombinedState`, `groupArrayState` or `groupUniqArrayState`.
 - Review [state precision](../sql/functions-aggregate.md) before using persisted cardinality or quantile states for reconciliation.
 - Combine states at query time with the corresponding `*Merge` combinator (e.g. `sumMerge(total_cost_state)`, `quantilesTDigestMerge(0.5, 0.95, 0.99)(latency_state)`).
@@ -255,7 +268,16 @@ Fixed-dimension dense IEEE-754 `f32` embedding vector (e.g. `Vector(384)`, `Vect
 
 ## 10. Column Compression Codecs (`CODEC(...)`)
 
-Custom tables keep `CODEC(...)` as schema metadata in `SHOW CREATE TABLE` and `system.columns`. The storage engine selects the actual encoding. For example, `CODEC(ZSTD(3))` does not select a compression profile and `CODEC(NONE)` cannot disable compression. See [table engines](table-engines.md) for the difference between stored and applied clauses.
+TrajectDB parses and stores ClickHouse `CODEC(...)` column metadata in `CREATE TABLE` and `ALTER TABLE ... MODIFY COLUMN`, and exposes it in `SHOW CREATE TABLE` and `system.columns`. Custom tables keep `CODEC(...)` as schema metadata only. The storage engine selects the actual encoding. For example, `CODEC(ZSTD(3))` does not select a compression profile and `CODEC(NONE)` cannot disable compression. See [table engines](table-engines.md) for the difference between stored and applied clauses.
+
+| Codec Expression | Best For (ClickHouse intent) | TrajectDB Behavior |
+| :--- | :--- | :--- |
+| `CODEC(LZ4)` | General-purpose strings, JSON, low-CPU scans | Stored as column metadata |
+| `CODEC(ZSTD(1..=22))` | High-ratio prompts, transcripts, cold archival | Stored as column metadata |
+| `CODEC(Delta, LZ4)` / `CODEC(DoubleDelta, ZSTD)` | Monotonic timestamps (`DateTime64`, `start_ns`) | Stored as column metadata |
+| `CODEC(Gorilla, LZ4)` / `CODEC(FPC)` | IEEE-754 `Float32`/`Float64` metrics & telemetry | Stored as column metadata |
+| `CODEC(T64, ZSTD)` | Bounded-range integers (`input_tokens`, `step_index`) | Stored as column metadata |
+| `CODEC(NONE)` | Pre-compressed binary blobs | Stored as column metadata; does not disable compression |
 
 <!-- test -->
 ```sql
@@ -290,9 +312,11 @@ SELECT state, amount, flag, val, address, raw_midnight FROM conversion_sample WH
 SELECT val, flag FROM conversion_sample WHERE id = 2;
 ```
 
-## Limits
+---
 
-Recursive wrapper types (`Nullable`, `LowCardinality`, `Array`, `Map`, `Tuple`) enforce a hard maximum nesting depth (`MAX_TYPE_NESTING_DEPTH`) and reject malformed specs with ClickHouse exception code `36` (`BAD_ARGUMENTS`).
+## 11. Type Nesting Limits & Safety
+
+To defend against adversarial wire payloads, recursive wrapper types (`Nullable`, `LowCardinality`, `Array`, `Map`, `Tuple`) enforce a hard maximum nesting depth (`MAX_TYPE_NESTING_DEPTH`) and reject malformed specs with ClickHouse exception code `36` (`BAD_ARGUMENTS`).
 
 ---
 

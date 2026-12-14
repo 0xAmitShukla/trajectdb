@@ -1,6 +1,8 @@
 # Maintenance, Administration & Diagnostics Statements
 
-Run the examples in order on an empty, disposable local server. Compaction can delete expired rows, changes to merges affect the whole node and query cancellation takes effect even with `TEST`.
+TrajectDB provides first-class SQL maintenance commands covering segment compaction, `.tdv` deletion reclamation, CRC32C/BLAKE3 corruption verification, runtime `SYSTEM` controls, live query cancellation, unified atomic BLAKE3 backups, WAL Point-in-Time Recovery (PITR), cold tape archival, and query-plan inspection.
+
+Run the tested examples in order on an empty, disposable local server. Compaction can delete expired rows, changes to merges affect the whole node and query cancellation takes effect even with `TEST`.
 
 !!! warning "Administrative Privileges"
     Maintenance statements (`OPTIMIZE TABLE`, `VACUUM`, `CHECK TABLE`, `SYSTEM ...`, `KILL QUERY`, `BACKUP TO`, `RESTORE`, `FLUSH`, `COMPACT`, `VERIFY INTEGRITY`, `ARCHIVE TO TAPE`, `APPLY RETENTION`) require an admin/superuser role when authentication is enabled.
@@ -13,27 +15,42 @@ Run the examples in order on an empty, disposable local server. Compaction can d
 
 Merges memtables and multiple small segments into compacted, sorted segments, applies `ReplacingMergeTree`/`SummingMergeTree`/`CollapsingMergeTree` merges, physically reclaims dropped columns and `.tdv` deleted rows, and flushes attached Materialized View WAL checkpoints.
 
+#### Syntax
+
+<!-- illustrative -->
+```text
+OPTIMIZE TABLE [ <db>. ]<table_name> [ ON CLUSTER <cluster> ] [ PARTITION <p> ] [ FINAL ] [ DEDUPLICATE [ BY <cols> ] ] [ SETTINGS ... ];
+```
+
 !!! danger "Plan for the whole table"
-    Use `OPTIMIZE TABLE name [FINAL]`. The parser accepts `PARTITION` and `DEDUPLICATE BY` but discards the partition expression and the column list. Execution uses the table engine's merge rules. Matching [custom TTL rules](../reference/table-engines.md) can delete rows across partitions.
+    The parser accepts `PARTITION` and `DEDUPLICATE BY` but discards the partition expression and the column list, so `OPTIMIZE TABLE name [FINAL]` is the effective form. Execution uses the table engine's merge rules. Matching [custom TTL rules](../reference/table-engines.md) can delete rows across partitions.
 
 | Target | Action Performed |
 | :--- | :--- |
-| `spans` | Flushes active span memtable, runs `.tseg` segment compaction + `.tdv` deletion reclamation, compacts Eval LSM SSTables, and checkpoints MV states. This (without `FINAL`) is the routine form. With `FINAL`, while read-time LWW dedup is on, runs the blocking operator full LWW reconcile over every hot segment instead. It must be issued directly on each node, one node at a time: the Coordinator refuses it, and a Multi-Raft replicated apply runs the ordinary compaction instead (see [Read-Time LWW Dedup and the Full Reconcile](../operations/maintenance-and-compaction.md)). |
+| `spans` | Flushes active span memtable, runs `.tseg` segment compaction + `.tdv` deletion reclamation, compacts Eval LSM SSTables, and checkpoints MV states. This (without `FINAL`) is the routine form. With `FINAL`, while read-time LWW dedup is on, runs the blocking operator full LWW reconcile over every hot segment instead. It must be issued directly on each node, one node at a time: the Coordinator refuses it, and a Multi-Raft replicated apply runs the ordinary compaction instead (see [Read-Time LWW Dedup and the Full Reconcile](../operations/maintenance-and-compaction.md#read-time-lww-dedup-and-the-full-reconcile)). |
 | Custom `.ctseg` table | Flushes memtable to `.ctseg`, merges segments via `compact_table` (applying LWW dedup/tombstones when `FINAL` is specified), reclaims dropped column bytes, and checkpoints MV states. |
+
+<!-- illustrative -->
+```text
+-- Compact a custom ReplacingMergeTree table and collapse all LWW versions/tombstones
+OPTIMIZE TABLE customer_eval_runs FINAL;
+```
+
+The tested example below creates its own sample table, `maintenance_runs`, and uses it in place of `customer_eval_runs` throughout this page.
 
 <!-- test -->
 ```sql
 CREATE TABLE maintenance_runs (id Int64, revision UInt64)
 ENGINE = ReplacingMergeTree(revision) ORDER BY id;
 INSERT INTO maintenance_runs VALUES (1,1), (1,2);
--- Compact the sample table
+-- Compact a custom ReplacingMergeTree table and collapse all LWW versions/tombstones
 OPTIMIZE TABLE maintenance_runs FINAL;
 
 -- Compact built-in spans segments and flush Materialized View checkpoints
 OPTIMIZE TABLE spans;
 
 -- Operator only: full LWW reconcile while read-time LWW dedup is on. Blocks the node for the
--- whole pass, issue it directly on one node at a time (the Coordinator refuses it).
+-- whole pass; issue it directly on one node at a time (the Coordinator refuses it).
 OPTIMIZE TABLE spans FINAL;
 ```
 
@@ -42,6 +59,14 @@ OPTIMIZE TABLE spans FINAL;
 ### `VACUUM`
 
 Reclaims disk space across the entire database (or a single specified table): compacts `.tseg`/`.ctseg` segments, physically purges rows marked by `.tdv` Roaring deletion vectors, compacts Eval LSM tombstones, rebuilds auxiliary indexes, and triggers S3 orphan garbage collection in Stateless S3 mode.
+
+#### Syntax
+
+<!-- illustrative -->
+```text
+VACUUM;
+VACUUM [ TABLE ] [ <db>. ]<table_name>;
+```
 
 Plain `VACUUM` first runs the database-wide pass above, then compacts every custom table in turn. If any custom table fails to compact, for any reason (TTL-related or not), the other custom tables are still compacted, and the statement then returns an error naming each failed table (`VACUUM failed to compact custom table(s): ...`) instead of the result row. Compaction already done on spans and on the other tables is kept, not rolled back. `VACUUM TABLE <name>` compacts one table and returns that table's error directly.
 
@@ -68,7 +93,7 @@ On upgrade, a writable open also rebuilds span views if a legacy span MV checkpo
 
 <!-- test -->
 ```sql
--- Reclaim space after user erasure. For stateless stores, observe GC grace first.
+-- Full-database space reclamation after GDPR deletes. For stateless stores, observe GC grace first.
 DELETE USER 'user_gdpr_request_99';
 VACUUM;
 
@@ -98,6 +123,13 @@ COMPACT;
 ### `CHECK TABLE`
 
 Runs cryptographic integrity verification across every part of a table — checking CRC32C checksums and headers on every `.ctseg` segment, `.wal` frame, and `manifest.json` (for custom tables) or every `.tseg`, `.tidx`, and `.tdv` file (for `spans`).
+
+#### Syntax
+
+<!-- illustrative -->
+```text
+CHECK TABLE [ <db>. ]<table_name> [ ON CLUSTER <cluster> ];
+```
 
 #### Return Columns
 
@@ -137,8 +169,8 @@ ClickHouse-compatible runtime administration commands for controlling background
 | Statement | Behavior |
 | :--- | :--- |
 | **`SYSTEM FLUSH LOGS;`** | Flushes buffered query log entries, audit logs, and telemetry snapshots to disk immediately. |
-| **`SYSTEM STOP MERGES [table];`** | Pauses background merges on the entire node. The table argument is ignored. |
-| **`SYSTEM START MERGES [table];`** | Resumes background merges on the entire node. The table argument is ignored. |
+| **`SYSTEM STOP MERGES [table];`** | Pauses background compaction merges on the entire node (useful during heavy bulk imports or incident forensics). The table argument is ignored. |
+| **`SYSTEM START MERGES [table];`** | Resumes background compaction merges on the entire node. The table argument is ignored. |
 | **`SYSTEM RELOAD DICTIONARIES;`** (or `RELOAD DICTIONARIES;`) | Reloads **all** registered ClickHouse dictionaries from their backing tables/files immediately. |
 | **`SYSTEM RELOAD DICTIONARY <name>;`** | Reloads a single named dictionary (equivalent to `RELOAD DICTIONARY <name>;`). |
 | **`SYSTEM COMPACT [table];`** | Triggers immediate synchronous compaction (all tables or a single named table). Without a table, a custom-table failure is handled as for plain `VACUUM`: every custom table is attempted, then the statement fails with an error naming each failed table, and work done on the others is kept. |
@@ -152,6 +184,7 @@ SYSTEM STOP MERGES;
 -- Check the node-wide pause before resuming
 -- expect [{"name":"merges_paused","value":"true"}]
 SELECT name, value FROM system.settings WHERE name = 'merges_paused';
+-- ... run bulk ingestion ...
 SYSTEM START MERGES;
 -- expect [{"name":"merges_paused","value":"false"}]
 SELECT name, value FROM system.settings WHERE name = 'merges_paused';
@@ -168,12 +201,38 @@ SYSTEM SYNC REPLICA;
 
 ## Active Query Management (`SHOW PROCESSES` & `KILL QUERY`)
 
-Use `KILL QUERY [WHERE query_id =] 'id' [SYNC|ASYNC]` after looking up an active ID. The executor sets the cancellation flag without waiting for completion. It returns `CANCELLED` or `NOT_FOUND`.
+Monitor currently executing queries and cancel runaway or expensive queries cleanly via `query_id`. The executor sets the cancellation flag without waiting for completion. It returns `CANCELLED` or `NOT_FOUND`.
+
+### Syntax
+
+<!-- illustrative -->
+```text
+SHOW PROCESSES;
+
+SELECT query_id, user, elapsed, query
+FROM system.processes
+ORDER BY elapsed DESC;
+
+KILL QUERY [ ON CLUSTER <cluster> ] [ WHERE query_id = ] '<query_id>' [ SYNC | ASYNC | TEST ];
+```
 
 !!! danger "TEST is a real cancellation"
     `TEST` follows the asynchronous cancellation path. The parser ignores the left-hand column name in `WHERE` and uses the right-hand value as the query ID. Never use this statement for a dry run.
 
-The final statement targets a deliberately absent example ID. It should return `NOT_FOUND`.
+### Example
+
+<!-- illustrative -->
+```text
+-- 1. Identify long-running queries
+SELECT query_id, user, elapsed, query
+FROM system.processes
+WHERE elapsed > 10.0;
+
+-- 2. Cancel a runaway query immediately
+KILL QUERY WHERE query_id = 'q_9f3a8c12e4b01928';
+```
+
+The tested example targets a deliberately absent example ID. It should return `NOT_FOUND`.
 
 <!-- test -->
 ```sql
@@ -183,24 +242,58 @@ SELECT query_id, user, elapsed, query FROM system.processes ORDER BY elapsed DES
 KILL QUERY WHERE query_id = 'doc-example-absent' ASYNC;
 ```
 
-Cancellation is cooperative. An operator must check its cancellation token before it can stop. A successful cancellation request does not establish how quickly a running query will stop.
+!!! note "Graceful Cooperative Cancellation"
+    `KILL QUERY` trips the query's atomic cancellation token (`QueryExecutionContext`), so segment scans, aggregations, and joins abort at their next cancellation check without corrupting state or holding locks. An operator must check its cancellation token before it can stop, so a successful cancellation request does not establish how quickly a running query will stop.
 
 ---
 
 ## Backup, Restore, PITR & Cold Tape Archival
 
 !!! warning "Server-side file paths"
-    SQL backup, tape and PITR paths refer to the server's filesystem. Set `--copy-allowed-dir DIR` (or `TRAJECTDB_COPY_ALLOWED_DIR`) on `trajectdb serve` to confine paths inside that root; when `copy_allowed_dir` is unset, traversal (`..`), `storage_root`, and filesystem roots are rejected while other local paths are accepted. Restrict administrative access, run under a dedicated OS account and use fresh destinations outside live storage.
+    SQL backup, tape and PITR paths refer to the server's filesystem. Set `--copy-allowed-dir DIR` (or `TRAJECTDB_COPY_ALLOWED_DIR`) on `trajectdb serve` to confine paths inside that root. When `copy_allowed_dir` is unset, paths must resolve inside `<data_dir>/backups`. Traversal (`..`), hidden dotfile names and the active storage root as a destination are always rejected. The illustrative `/mnt/...` and `/var/lib/...` paths below assume an allowed root that covers them. Restrict administrative access, run under a dedicated OS account and use fresh destinations outside live storage.
 
-### Backup and CLI restore
+### Unified Atomic BLAKE3 `BACKUP TO` & CLI Restore
 
-`BACKUP TO` returns `backup_dir`, `files_copied` and `total_bytes`. Use a different empty destination for each backup. Verify the backup before restoring into a fresh directory. The CLI destination flag is `--data-dir`.
+`BACKUP TO` flushes all span memtables, custom `.ctseg` tables, and incremental Materialized View states before writing a single BLAKE3-verified snapshot covering WAL, `.tseg`/`.tdv`/`.tidx`, Merkle `chunks/`, `.thnsw` vector indexes, `eval_lsm`, RBAC/KMS `envelopes.json`, `custom_tables/`, `mv_states/`, `dictionaries/`, `builtin_schema_extensions.json`, `schema_migrations.json`, and `databases.json`. Use a different empty destination for each backup.
 
-### Point-in-time recovery
+To verify or restore a BLAKE3 directory backup safely without racing live writers, use `trajectdb verify-backup` and `trajectdb restore` (which verify every BLAKE3 file checksum **before** mutating the target directory and clean stale files atomically). Verify the backup before restoring into a fresh directory. The CLI destination flag is `--data-dir`.
 
-`RESTORE PITR` replays the main write-ahead log through a requested log sequence number (LSN). The retention settings are `TRAJECTDB_WAL_ARCHIVE_MAX_BYTES` and `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS`. Recovery can fail once history is pruned. Check the `notes` result because custom MergeTree tables have separate logs and need a full backup. See [the main WAL recovery tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra60_restore_pitr.rs).
+#### Syntax
 
-The example uses a single synthetic span in a new offline database. Verify that both the full restore and the recovery at LSN 1 return one row. The command prints the scratch directory so you can inspect the copies.
+<!-- illustrative -->
+```text
+-- Online hot consistent SQL backup
+BACKUP TO '<target_dir>';
+```
+
+<!-- illustrative -->
+```text
+# Offline BLAKE3 verification and atomic restore via CLI
+trajectdb verify-backup --backup /mnt/backups/trajectdb_2026_01_15
+trajectdb restore --backup /mnt/backups/trajectdb_2026_01_15 --data-dir /var/lib/trajectdb
+```
+
+#### `BACKUP TO` Return Columns
+
+`backup_dir` (`String`), `files_copied` (`Int64`), `total_bytes` (`Int64`).
+
+<!-- illustrative -->
+```text
+BACKUP TO '/mnt/backups/trajectdb_2026_01_15';
+```
+
+### Point-in-Time Recovery (`RESTORE PITR`)
+
+Replays archived WAL segments from a source backup/archive directory into a target recovery directory up to an exact Log Sequence Number (`LSN`):
+
+<!-- illustrative -->
+```text
+RESTORE PITR '/var/lib/trajectdb' TO '/var/lib/trajectdb_recovered' LSN 42000;
+```
+
+`RESTORE PITR` replays the main write-ahead log through the requested LSN. The archive limits are `TRAJECTDB_WAL_ARCHIVE_MAX_BYTES` and `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS`. Recovery can fail once history is pruned. Check the `notes` result because custom MergeTree tables have separate logs and need a full backup. See [the main WAL recovery tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra60_restore_pitr.rs).
+
+The tested example uses a single synthetic span in a new offline database. Verify that both the full restore and the recovery at LSN 1 return one row. The command prints the scratch directory so you can inspect the copies.
 
 <!-- test -->
 ```bash
@@ -224,7 +317,24 @@ test "$recovered_count" = 1
 
 ### Sequential Cold Tape Archival & Retention (`ARCHIVE TO TAPE`, `RESTORE FROM TAPE`, `APPLY RETENTION`)
 
-Use `ARCHIVE TO TAPE` with a new destination. The optional `BEFORE` argument takes a nanosecond timestamp. `OFFLOAD` removes hot copies, so this example omits it. Use a separate destination database when inspecting a restored tape.
+Offload aged segments into WORM `.ttape` archives with per-entry CRC32C + BLAKE3 verification, restore directly back to hot storage, or run configured lifecycle retention policies (`Hot -> Warm -> Cold -> Tape -> Expired`):
+
+<!-- illustrative -->
+```text
+-- Inspect current hot/warm/cold/tape tier placement
+SHOW TIERS;
+
+-- Archive segments older than a nanosecond timestamp and offload local hot copies
+ARCHIVE TO TAPE '/mnt/archive/2026_q1.ttape' BEFORE 1759276800000000000 OFFLOAD;
+
+-- Restore archived segments back to active storage
+RESTORE FROM TAPE '/mnt/archive/2026_q1.ttape';
+
+-- Enforce configured Hot -> Warm -> Cold -> Expired retention policy
+APPLY RETENTION;
+```
+
+Use `ARCHIVE TO TAPE` with a new destination. The optional `BEFORE` argument takes a nanosecond timestamp. `OFFLOAD` removes hot copies, so the tested example omits it. Use a separate destination database when inspecting a restored tape.
 
 <!-- test -->
 ```bash
@@ -288,7 +398,22 @@ WHERE project_id = 'acme_prod'
 GROUP BY attributes->'tenant.region';
 ```
 
-Inspect the returned segment counts and plan on your own workload. Pruning depends on the predicate and physical distribution of values.
+Example output (the counts and timing depend on your data):
+
+<!-- illustrative -->
+```text
+QueryPlan(table=spans)
+  Segments: total=48, pruned_by_zonemap_or_bloom=45, scanned=3
+  FastPath: columnar_projection=true, shredded_attr_subcolumns=true
+  Pushdown: bloom=true, zonemap=true, bm25=false, hnsw=false, trajectory=false, eval_lsm_overlay=false
+  Filter.model = 'claude-sonnet-4'
+  ActualExecution: elapsed_ms=2.418, rows_returned=4, segments_scanned=3, segments_pruned=45
+```
+
+Non-admin and RLS-scoped roles see `redacted` in place of the segment counts.
+
+!!! tip "Diagnosing Slow Queries"
+    Check `FastPath: columnar_projection=true` and `pruned_by_zonemap_or_bloom` in `EXPLAIN ANALYZE`. Queries that filter on `project_id`, `trace_id`, `user_id`, `model`, `tool_name`, `start_ns`, `duration_ms`, `cost_usd`, or `attributes->'key'` can prune cold segments without decoding payload bytes. Inspect the returned segment counts and plan on your own workload. Pruning depends on the predicate and physical distribution of values.
 
 ---
 

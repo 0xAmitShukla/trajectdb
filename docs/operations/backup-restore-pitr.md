@@ -1,4 +1,8 @@
-# Backup, restore and point-in-time recovery
+# Backup, Restore & Point-in-Time Recovery (PITR)
+
+TrajectDB delivers **unified, atomic, BLAKE3-256 verified hot backups** (`BACKUP TO` SQL and `trajectdb backup` / `verify-backup` / `restore` CLI), **deterministic WAL Point-in-Time Recovery (PITR)** to an exact Log Sequence Number (`LSN`), **sequential WORM `.ttape` cold archives**, **Cloud KMS envelope encryption with live rotation**, and **Stateless S3 disaster recovery with no durable state in the local data directory**.
+
+> For KMS provider setup (AWS KMS, GCP Cloud KMS, HashiCorp Vault Transit, Local KMS) and SIEM audit chain verification, see [Enterprise Security](enterprise-security.md) and [Key management](key-management.md).
 
 Treat a backup as a copy of **one local storage root**. Plan separately for remote objects, encryption keys, service configuration and consistency across nodes. A verified copy establishes file integrity. A recovery drill establishes whether the application can use that copy.
 
@@ -10,20 +14,165 @@ Treat a backup as a copy of **one local storage root**. Plan separately for remo
 | Offline `backup`, `doctor` or `scrub` | Machine running the CLI | Opens the data directory exclusively without a KeyRing. Use only on **stopped, unencrypted** directories. |
 | `RESTORE PITR` | SQL server | Replays the main WAL from the beginning into a separate target. After archive pruning it can instead start from the latest `pitr_base` copy and replay the WAL after it. Requires every local WAL record it replays. |
 
-[The engine](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) flushes and snapshots its storage root. [The backup implementation](https://github.com/future-agi/trajectdb/blob/main/src/storage/backup.rs) excludes transient locks and temporary files, including the `<file>.tmp.<pid>.<seq>` files that atomic writers rename onto `<file>`. It also excludes segment files (`.tseg`, `.tseg.tdv`, `.tidx`) and evaluation SSTs (`.tsst`) that `segments/MANIFEST` or `eval_lsm/LSM_MANIFEST` does not list, such as compaction inputs already replaced and merge outputs not yet published, along with VACUUM's private `indexes/.vacuum-*` staging. Concurrent compaction or `VACUUM` can delete those files at any time, and a restore never loads them. It syncs files and directories before publishing `BACKUP_MANIFEST.json` by rename. An unpublished or partial directory is unusable. Protect the manifest alongside the files and retain a trusted record of the backup independently.
+---
 
-## Take and retain a snapshot
+## 1. Unified Backup & Recovery Architecture
 
-For a live node use HTTPS. The example assumes a shell **on the storage host or a Job sharing the exact same mount**. Set `SHARD_URL` to the storage node's base URL and `ADMIN_KEY_FILE` to a mounted key file. For a mesh listener set `MESH_DIR` to a directory containing the issuing CA and a client certificate and key. Do not put keys on command lines. Adapt the certificate options for a standalone node without client authentication.
+<!-- illustrative -->
+```mermaid
+flowchart LR
+    Node["Live TrajectDB Node"] --> Flush["1. Atomic Pre-Snapshot Flush\ndb.flush() +\ncustom_tables.flush_all() +\nmv_catalog.flush()"]
+    Flush --> ReadLock["2. Acquire Read Lock\nConsistent Point-in-Time View"]
+    ReadLock --> Copy["3. Copy All Live Stores +\nCompute BLAKE3-256 per File\n(sync files + directories)"]
+    Copy --> Manifest["4. Commit BACKUP_MANIFEST.json\n(format: trajectdb_backup_v1)\nvia .tmp + sync + rename"]
+    Manifest --> Verify["5. trajectdb verify-backup\nRe-Hash Every File vs Manifest"]
+    Verify --> Offbox["Off-Box S3 / GCS / WORM .ttape"]
+    Offbox --> Restore["6. trajectdb restore\nPre-Mutation Full Verify ->\nStaged Copy -> Durable Install Intent ->\nRetire Previous Files"]
+    Restore --> PITR["Optional: RESTORE PITR\nReplay wal_archive/ + wal/\nUp to Exact target_lsn"]
+```
+
+---
+
+## 2. What Gets Snapshotted Atomically
+
+When `db.backup_to(dst)` runs (via SQL `BACKUP TO`, HTTP/CLI `trajectdb backup --url`, or offline `trajectdb backup --data-dir`), TrajectDB flushes `spans`/WAL, all custom `.ctseg` tables, and all incremental Materialized View checkpoints, acquires a consistent read guard, and recursively snapshots **every durable store** under `data_dir`:
+
+| Relative Path in Backup | Contents Captured |
+| :--- | :--- |
+| `segments/MANIFEST` | Active columnar segment catalog and `flushed_lsn` watermark |
+| `wal/*`, `wal_archive/*` | Active and archived CRC32C/AEAD-encrypted Write-Ahead Log segments |
+| `segments/*.tseg`, `*.tidx`, `*.tdv` | Immutable columnar span segments, FST full-text indexes, and Roaring deletion vectors listed in `segments/MANIFEST` |
+| `segments/tape_purges.ledger` | Tape erasure history (see [erasure history](#5-sequential-worm-ttape-cold-archives)) |
+| `chunks/*.pak`, `chunks/dag_nodes.log` | Content-addressed Merkle-DAG prompt/multimodal packfiles and DAG node log |
+| `indexes/fulltext.tidx`, `indexes/vectors.thnsw` | Secondary BM25 full-text and HNSW vector indexes |
+| `eval_lsm/*.tsst` | Eval scores, human annotations, bi-temporal memories, RBAC roles/policies, and triggers (files listed in `eval_lsm/LSM_MANIFEST`) |
+| `custom_tables/catalog.json`, `custom_tables/<table>/*.ctseg`, `manifest.json`, `*.snap`, `*.wal` | All user-created ClickHouse-compatible tables, evolved schemas, disk-paged `.ctseg` parts, and custom-table WAL/snapshots |
+| `mv_catalog.json`, `mv_states/*.bin`, `mv_states/*.wal` | Incremental `AggregatingMergeTree` Materialized View definitions, checkpoints, and delta WALs |
+| `dictionaries/*.json` | Persisted ClickHouse-compatible dictionary schemas and metadata |
+| `builtin_schema_extensions.json` | Online `ALTER TABLE spans\|scores` typed column extensions |
+| `schema_migrations.json` | Applied migration versions, BLAKE3 checksums, timestamps, and statement counts |
+| `databases.json` | Persisted database catalog (`default`, `system`, and user-created databases) |
+| `kms/envelopes.json` | Wrapped Cloud KMS DEK envelopes (never plaintext KEKs!) |
+| `media_acl.json`, `audit/siem_audit.jsonl` | Tenant media/blob ACLs and BLAKE3 hash-chained SIEM audit log |
+| `TIER_MANIFEST.json` | Hot/Warm/Cold/Tape segment placement records and retention policy |
+| `BACKUP_MANIFEST.json` | Canonical `trajectdb_backup_v1` JSON manifest listing `files_count`, `total_bytes`, `created_ns`, and per-file `{path, size, blake3}` |
+
+!!! note "Excluded Transient Files"
+    `create_backup` automatically skips transient lock and temporary files (`*.tmp`, `*.restore.tmp`, `*.lock`, the `<file>.tmp.<pid>.<seq>` files that atomic writers rename onto `<file>`, `.DS_Store`, and any nested destination directory if the backup path overlaps), the nested `backups/` directory, `kms/attestation.key`, and VACUUM's private `indexes/.vacuum-*` staging. [The backup implementation](https://github.com/future-agi/trajectdb/blob/main/src/storage/backup.rs) also skips segment files (`.tseg`, `.tseg.tdv`, `.tidx`) and evaluation SSTs (`.tsst`) that `segments/MANIFEST` or `eval_lsm/LSM_MANIFEST` does not list, such as compaction inputs already replaced and merge outputs not yet published. Concurrent compaction or `VACUUM` can delete those files at any time, and a restore never loads them.
+
+[The engine](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) syncs files and directories before publishing `BACKUP_MANIFEST.json` by rename. An unpublished or partial directory is unusable. Protect the manifest alongside the files and retain a trusted record of the backup independently.
+
+---
+
+## 3. Taking, Verifying & Restoring Backups
+
+### SQL Interface (`BACKUP TO`)
+
+`BACKUP TO` writes on the server. The path must be inside the server's copy root: `<data_dir>/backups/` by default, or the directory set with `--copy-allowed-dir` (the example assumes `--copy-allowed-dir /mnt/backups/trajectdb`). SQL has no statement that restores a backup directory; use `trajectdb restore` below.
+
+<!-- illustrative -->
+```sql
+-- Take a hot consistent BLAKE3-verified backup of the live node
+BACKUP TO '/mnt/backups/trajectdb/2026-12-01T0200Z';
+```
+
+### CLI Interface (`trajectdb backup` / `verify-backup` / `restore`)
+
+Online `backup --url` writes on the **server** under `<data_dir>/backups/<name>` (or the server's `--copy-allowed-dir`), so `--out` takes a plain backup name, not a path. It needs an admin key; a server started without authentication rejects online backup with `401`. `--api-key-file` or the `TRAJECTDB_API_KEY` environment variable keeps the key out of process listings.
 
 <!-- illustrative -->
 ```bash
-set -eu
-name="retained-$(date -u +%Y%m%dT%H%M%SZ)"
-trajectdb backup --url "${SHARD_URL:?}" --out "$name" \
-  --api-key-file "${ADMIN_KEY_FILE:?}" --ca-cert "${MESH_DIR:?}/ca.crt" \
-  --client-cert "$MESH_DIR/tls.crt" --client-key "$MESH_DIR/tls.key"
-trajectdb verify-backup --backup "${BACKUP_ROOT:?}/$name"
+# 1a. Online hot backup against a running server (flushes all stores atomically)
+trajectdb backup \
+  --url https://trajectdb.internal:4318 \
+  --out 2026-12-01T0200Z
+
+# 1b. Offline cold backup directly from a stopped, unencrypted NVMe data directory
+trajectdb backup \
+  --data-dir /var/lib/trajectdb \
+  --out /mnt/backups/trajectdb/2026-12-01T0200Z
+
+# 2. Independent cryptographic verification (re-hashes every file with BLAKE3-256)
+trajectdb verify-backup --backup /mnt/backups/trajectdb/2026-12-01T0200Z
+
+# 3. Restore into a fresh (or existing TrajectDB) target directory (stop target node first!)
+systemctl stop trajectdb
+trajectdb restore \
+  --backup /mnt/backups/trajectdb/2026-12-01T0200Z \
+  --data-dir /var/lib/trajectdb
+systemctl start trajectdb
+
+# 4. Post-restore smoke verification
+trajectdb doctor --url https://trajectdb.internal:4318
+```
+
+For a live node use HTTPS. Run the online backup from a shell **on the storage host or a Job sharing the exact same mount**, so `verify-backup` can read the directory the server wrote. For a mesh listener, pass `--ca-cert`, `--client-cert` and `--client-key`. Encrypted copies can be checked and installed as bytes; reopening them requires the original keys. Avoid overwriting the only surviving copy: restore into an isolated, unused target first when you can.
+
+### Pre-Mutation Verification & Stale-File Cleanup Guarantees
+
+`restore_backup` (`src/storage/backup.rs`) enforces strict safety invariants before retiring a single existing file in `target_dir`. Stop every writer and local reader before restoring. Mount the target volume at the usual data path, such as `/data`, and provide enough free space on that volume for the staged backup alongside the previous files. The restore process needs write permission inside the volume. It can run with a read-only container root filesystem.
+
+1. **Full Pre-Mutation BLAKE3 Verification:** Acquires the target's `.trajectdb.lock`, creates a private staging directory under the target, and verifies the whole manifest before any previous file is moved. Validates `BACKUP_MANIFEST.json` existence, `files_count` equality, duplicate-path absence, path-traversal safety (rejecting `..`, leading `/` or `\`, or `\0`), exact byte size, and exact 64-hex-char BLAKE3-256 digest for **every** file, then checks each digest again as it copies the file into staging. A single flipped bit or missing file aborts immediately with `ERR_CORRUPTION`, leaving the previous data in place. Restore refuses an unrelated non-empty target directory and a target that overlaps the backup.
+2. **Crash-Safe Staged Install:** TrajectDB syncs the staged tree and publishes a restore intent by renaming the staging directory. Under the same lock, it moves the previous top-level entries aside, installs the new entries, and removes the retired files. The target directory, its lock and the filesystem's `lost+found` stay in place. The next writable open or restore discards uncommitted preparation or completes the recorded installation before opening the database. A read-only open refuses a pending restore. Do not delete the `.trajectdb_restore_*` working directory.
+3. **Stale-File & Stale-Object Cleanup:** Because every previous top-level entry is retired, no file absent from the backup manifest survives the restore (including tables dropped after the backup under `custom_tables/`, deleted MVs under `mv_states/`, deleted dictionaries under `dictionaries/`, and newer WAL/segment files). Deleted objects never linger or resurrect after restore.
+
+Older releases created sibling directories named `.trajectdb_restore_old_<pid>_<time>` and `.trajectdb_restore_staging_<pid>_<time>`. If the data directory is missing and a pair exists, writable startup reports the old path instead of creating an empty database. Those names do not identify the original destination. Verify which database the pair belongs to and preserve both copies until recovery has been checked.
+
+### `BACKUP_MANIFEST.json` Schema (`trajectdb_backup_v1`)
+
+Every completed backup commits a canonical JSON manifest atomically via `BACKUP_MANIFEST.json.tmp` + `sync_data()` + `rename()`:
+
+<!-- illustrative -->
+```json
+{
+  "created_ns": 1764554400123456789,
+  "files": [
+    {
+      "blake3": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "path": "segments/MANIFEST",
+      "size": 48
+    },
+    {
+      "blake3": "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+      "path": "custom_tables/trace_sessions/seg_000001.ctseg",
+      "size": 1048576
+    },
+    {
+      "blake3": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "path": "schema_migrations.json",
+      "size": 6842
+    }
+  ],
+  "files_count": 3,
+  "format": "trajectdb_backup_v1",
+  "total_bytes": 1055466
+}
+```
+
+### Automated Nightly Off-Box Backup Pipeline
+
+Combine `trajectdb backup` + `trajectdb verify-backup` with encrypted upload to a separate AWS/GCP account or immutable bucket. Set `BACKUP_ROOT` to the server's backup root as mounted where the script runs (for example `/var/lib/trajectdb/backups`) and `TRAJECTDB_API_KEY_FILE` to a mounted admin key file:
+
+<!-- illustrative -->
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+NAME="trajectdb-${STAMP}"
+STAGE_DIR="${BACKUP_ROOT:?}/${NAME}"
+
+trajectdb backup \
+  --url "https://trajectdb.internal:4318" \
+  --api-key-file "${TRAJECTDB_API_KEY_FILE:?}" \
+  --out "${NAME}"
+
+# Fail immediately if any single byte fails BLAKE3-256 verification
+trajectdb verify-backup --backup "${STAGE_DIR}"
+
+# Sync verified snapshot off-box to a versioned DR bucket
+aws s3 sync "${STAGE_DIR}" "s3://trajectdb-dr-backups/prod/${STAMP}/" --only-show-errors
+rm -rf "${STAGE_DIR}"
 ```
 
 Upload the verified directory, including hidden files, to independent immutable storage under a unique per-shard path. Retain the manifest, node ID, image digest, source prefix, key versions and an ingestion cutoff. Download into a new directory and repeat verification. Monitor the age of the newest **retrievable** recovery point. Quiesce ingestion and background jobs or use a replayable upstream cutoff when coordinating multiple shards. Independent snapshots do not establish a single cluster transaction.
@@ -34,37 +183,55 @@ The Helm shard root filesystem is read-only. `/tmp` is ephemeral. With `backupVe
 
 **The CronJob is a drill. It deletes each successful snapshot and retains no backup.** It tests the backup request and checksum verification only. Failed attempts can leave scratch data. Use a separate scheduled Job for retention. Mount the same claim at the same path, authorize that Job to reach the shard HTTPS listener through NetworkPolicy, mount its mesh client identity and admin key, and use a distinct directory from the drill. Run verification and upload from that Job, then verify the independent copy before expiring staging data. Size the claim for concurrent runs. If disabling the chart drill, arrange the shard mount separately.
 
-## Object-store primary and stateless storage
+---
 
-With the Helm default `objectStore.primary=true`, segments and manifests can exist **only in the bucket**. The local backup may contain WAL, identity, keys wrapped by a provider, custom tables, metadata and local caches. It does not walk the remote prefix. Stateless S3 stores additional state remotely and its local scratch copy is insufficient. Enable object versioning and retain immutable copies or object locks where supported. Use independent cross-region or cross-account replication and verify it includes every referenced object. Protect against deletion propagation and account for replication lag. Preserve external [key access](key-management.md).
+## 4. WAL Point-in-Time Recovery (PITR)
 
-1. Stop new writes, compaction and GC. Capture a consistent object inventory and matching local snapshots. Preserve the original data and record the exact per-node prefixes.
-2. Recover a complete object version set into isolated storage. Restore referenced segment and state objects before exposing manifests. Verify the selected manifests reference existing versions. Keep destination writers stopped.
-3. Verify the downloaded local snapshot, restore it to an unused volume, and provide the matching node ID, original storage keys and restored prefix. For stateless mode use the matching remote state and a fresh scratch directory. Keep networking isolated from production.
-4. Start a single storage process with the recovery configuration. Use online `doctor`, `POST /api/v1/admin/scrub` and application read-back. Compare known traces, custom tables, deletes, permissions and object counts to the cutoff. Reconcile authoritative erasures and any later accepted writes. For replicated data see [quorum recovery](troubleshooting.md#46-multi-raft-quorum-loss-split-brain-recovery) before starting peers.
-5. Restore service only after verification. Record the observed recovery time and missing write interval. Neither local WAL nor a replica count guarantees a recovery-point objective after storage loss.
+When `--wal-fsync-every 1` (the durable `SyncMode::Always` default) is enabled, every committed write increments the monotonic Log Sequence Number (`trajectdb_wal_last_lsn`) in `wal/`, and flushed WAL segments automatically rotate into `<data_dir>/wal_archive/`.
 
-## Restore a local snapshot
+### How `RESTORE PITR` Works
 
-Set `SNAPSHOT` to the downloaded directory and `RECOVERY_DIR` to an isolated, unused target. Encrypted copies can be checked and installed as bytes. Reopening them requires the original keys. Avoid overwriting the only surviving copy.
+`TrajectDb::restore_pitr(source_dir, target_dir, target_lsn)` (and `restore_point_in_time_with_keyring` when KMS at-rest encryption is active; SQL `RESTORE PITR` passes the server's unlocked key ring):
+
+1. Verifies that WAL history has not been pruned past `target_lsn` (fails closed with `"PITR unavailable: WAL history pruned up to LSN ..."` if required segments were removed). When full replay from LSN 1 fails, for example after archive pruning, it starts instead from the latest `pitr_base/` copy if `pitr_base/base.lsn` is at or before `target_lsn` (see [after pruning](#point-in-time-recovery-limits)); otherwise it returns the full-replay error.
+2. Reads and verifies every CRC32C-framed (and optionally `TAE2` AEAD-decrypted) WAL record across `wal_archive/` and `wal/` where `entry.lsn <= target_lsn` (only records after `base.lsn` when a base is used; they must be continuous).
+3. Replays all state transitions cleanly into a fresh `target_dir`, stopping at the exact `target_lsn` boundary (e.g., immediately before an accidental `DELETE FROM spans` or faulty batch write). Custom MergeTree tables have independent WALs and are not part of PITR.
+
+### Step-by-Step Accidental Delete Recovery Runbook
+
+Suppose an operator accidentally executes an unfiltered `DELETE` at 14:32 UTC and notices immediately. The example works on a consistent copy of the data directory at `/srv/pitr/source` and runs the SQL on a separate admin server started with `--copy-allowed-dir /srv/pitr`, so both paths sit under its copy root:
 
 <!-- illustrative -->
 ```bash
-trajectdb verify-backup --backup "${SNAPSHOT:?}" &&
-  trajectdb restore --backup "$SNAPSHOT" --data-dir "${RECOVERY_DIR:?}"
+# Step 1: Identify the clean LSN just prior to the accidental mutation from Prometheus
+# or audit logs (e.g., trajectdb_wal_last_lsn at 14:31 UTC was 128500).
+curl -sS "http://prometheus:9090/api/v1/query?query=trajectdb_wal_last_lsn&time=2026-12-01T14:31:00Z" | jq .
+
+# Step 2: Execute deterministic PITR replay into a clean recovery directory
+# (the CLI reads the admin key from TRAJECTDB_API_KEY)
+trajectdb query --url https://trajectdb-pitr.internal:4318 \
+  "RESTORE PITR '/srv/pitr/source' TO '/srv/pitr/target_128500' LSN 128500"
 ```
 
-### Restoring a mounted data directory
+SQL returns `(target_dir, target_lsn, wal_replayed, notes, excluded)`. Next:
 
-Stop every writer and local reader before restoring. Mount the target volume at the usual data path, such as `/data`, and provide enough free space on that volume for the staged backup alongside the previous files. The restore process needs write permission inside the volume. It can run with a read-only container root filesystem.
+<!-- illustrative -->
+```bash
+# Step 3: Validate the recovered directory offline before cutover
+trajectdb scrub --data /srv/pitr/target_128500
+trajectdb doctor --data-dir /srv/pitr/target_128500
 
-1. **Lock and verify.** TrajectDB acquires the target's `.trajectdb.lock`, creates a private staging directory under the target, verifies the manifest, and checks the BLAKE3 digest again as it copies each file. Preparation failures leave the original data in place.
-2. **Install.** TrajectDB syncs the staged tree and publishes a restore intent by renaming the staging directory. Under the same lock, it moves the previous top-level entries aside, installs the new entries, and removes the retired files. The target directory, its lock and the filesystem's `lost+found` stay in place.
-3. **Recover after interruption.** The next writable open or restore discards uncommitted preparation or completes the recorded installation before opening the database. A read-only open refuses a pending restore. Do not delete the `.trajectdb_restore_*` working directory.
+# Step 4: Swap directories during a brief maintenance window and restart
+systemctl stop trajectdb
+mv /var/lib/trajectdb /var/lib/trajectdb_pre_pitr_$(date -u +%s)
+mv /srv/pitr/target_128500 /var/lib/trajectdb
+systemctl start trajectdb
+```
 
-Older releases created sibling directories named `.trajectdb_restore_old_<pid>_<time>` and `.trajectdb_restore_staging_<pid>_<time>`. If the data directory is missing and a pair exists, writable startup reports the old path instead of creating an empty database. Those names do not identify the original destination. Verify which database the pair belongs to and preserve both copies until recovery has been checked.
+!!! tip "Monitor `wal_archive/` Disk Usage"
+    `wal_archive/` is bounded by default (4,096 segments or 512 MiB, see [the limits below](#point-in-time-recovery-limits)); raising `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS` or `TRAJECTDB_WAL_ARCHIVE_MAX_BYTES` to keep more PITR history makes it grow with write volume. Archive daily snapshots off-box and monitor `wal_archive/` alongside `trajectdb_columnar_disk_bytes` so local NVMe volumes never approach capacity (see [Troubleshooting](troubleshooting.md#42-disk-full-wal-growth-segment-bloat)).
 
-## Point-in-time recovery limits
+### Point-in-time recovery limits
 
 The [WAL archive](https://github.com/future-agi/trajectdb/blob/main/src/storage/wal.rs) is local. Flushes rotate WAL segments. By default the archive prunes old segments above **4,096 segments or 512 MiB**, keeping at least the newest segment. Positive values of `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS` and `TRAJECTDB_WAL_ARCHIVE_MAX_BYTES` change those limits. A local archive is not off-host WAL shipping.
 
@@ -74,10 +241,12 @@ Estimate time to first pruning from the smaller of remaining bytes divided by ob
 
 1. Preserve the source and work on a consistent, isolated copy. Check `wal_archive/ARCHIVE_PRUNED_LSN`, `pitr_base/base.lsn`, the archive index and active WAL files. If the marker is positive, only targets at or after `base.lsn` can be replayed, and only while the WAL after it is complete. For an earlier target, or if history is incomplete, stop and use a verified snapshot and authoritative upstream replay instead.
 2. Identify the last known clean main-WAL LSN for **this shard** from retained telemetry and audit evidence. A sampled `trajectdb_wal_last_lsn` is only a bound. Check it against the source.
-3. On an isolated copy, submit `RESTORE PITR '/path/to/source' TO '/path/to/new-target' LSN 42` to a separate admin SQL process with access to both paths (the SQL statement returns `(target_dir, target_lsn, wal_replayed, notes, excluded)`; note that the default <data_dir>/backups rejects the source unless both paths reside under an allowed `--copy-allowed-dir` root). Substitute the verified LSN and paths. When a base is used, `wal_replayed` counts only the records replayed after it. The [SQL executor](https://github.com/future-agi/trajectdb/blob/main/src/query/executor.rs) passes that server's unlocked key ring and refuses to run while the key ring is locked, so an encrypted source needs a server that holds all relevant keys. The Rust API `TrajectDb::restore_point_in_time_with_keyring` takes an explicit key ring.
+3. On an isolated copy, submit `RESTORE PITR '/path/to/source' TO '/path/to/new-target' LSN 42` to a separate admin SQL process with access to both paths (the SQL statement returns `(target_dir, target_lsn, wal_replayed, notes, excluded)`; note that the default <data_dir>/backups rejects the source unless both paths reside under an allowed `--copy-allowed-dir` root). Substitute the verified LSN and paths. When a base is used, `wal_replayed` counts only the records replayed after it. The [SQL executor](https://github.com/future-agi/trajectdb/blob/main/src/query/executor.rs) passes that server's unlocked key ring and refuses to run while the key ring is locked, so an encrypted source needs a server that holds every relevant historical key. The Rust API `TrajectDb::restore_point_in_time_with_keyring` takes an explicit key ring.
 4. Verify the staged result before routing traffic. Replay includes logged span deletes but excludes independent custom MergeTree table WALs. Recover custom tables from full snapshots or a separate source. Reconcile later erasures before opening reads.
 
 **Erasure and the local archive.** `DELETE USER`, `PURGE TRACE`, `DELETE FROM spans` and `VACUUM` do not rewrite or prune `wal_archive/`. WAL segments that hold records written before an erasure keep those records once archived, until archive retention removes the segments. Without at-rest encryption, those records, including identifiers such as `user_id`, are readable as plain bytes. Apply the same access controls and retention to `wal_archive/` and its copies as to backups. Erasures do not rewrite `pitr_base/` either: it keeps the rows it copied until the next base replaces it. A replay to an LSN before the erasure brings the erased rows back.
+
+---
 
 ## 5. Sequential WORM `.ttape` Cold Archives
 
@@ -102,6 +271,102 @@ For long-term regulatory retention (180+ days, Glacier Deep Archive, or immutabl
 
 ---
 
-## Recovery drill checklist
+## 6. Envelope KMS Encryption & Zero-Downtime Key Rotation
 
-Record the backup identity, storage version set, key versions, elapsed recovery time, last confirmed write and any differences. Exercise the full path including retrieval to fresh storage, encrypted restart, a known trace and a custom table read, a test write, and reconciliation against the upstream record. Review [incident response](troubleshooting.md) if counts diverge. Keep recovery environments isolated until the discrepancy is understood.
+When at-rest encryption is enabled (`--kms-provider local|vault|aws|gcp` or `--kms-key-file`), every `.tseg`, `.tidx` (`TIXE`), `.pak`, `.wal`, and `.tsst` payload is encrypted with NIST **AES-256-GCM (`TAE2`)** using versioned Data Encryption Keys (DEKs) wrapped by your Cloud KMS Key Encryption Key (KEK).
+
+### Live Zero-Downtime DEK Rotation
+
+<!-- illustrative -->
+```bash
+# Rotate active KMS envelope DEK (old_kid -> new_kid) with zero downtime
+curl -sS -X POST https://trajectdb.internal:4318/api/v1/security/kms/rotate \
+  -H "Authorization: Bearer ${TRAJECTDB_API_KEY}" | jq .
+```
+
+What happens atomically on `POST /api/v1/security/kms/rotate`:
+
+1. TrajectDB generates a fresh 256-bit DEK, wraps it via the configured persistent KMS provider (fails closed if no persistent KMS provider is configured — never synthesizes an ephemeral RAM master key), and persists `<data_dir>/kms/envelopes.json` atomically.
+2. In `--stateless-s3` mode, TrajectDB immediately syncs `<prefix>/stateless_state/kms_envelopes.json` to object storage so sibling pods load the new key ID cleanly.
+3. All new writes encrypt under `new_kid`, while historical segments decrypt transparently via `old_kid` in the `KeyRing` (re-encrypting lazily during background compaction or `OPTIMIZE TABLE`).
+4. A tamper-evident `kms.rotate` event (`provider`, `key_id`, `old_kid -> new_kid`, `actor`) is appended to `audit/siem_audit.jsonl`.
+
+!!! danger "Backup Key Custody Requirement"
+    `BACKUP_MANIFEST.json` backs up wrapped `kms/envelopes.json`, **not** your cloud KEK or static `--kms-key-file`. Never destroy or revoke an old KMS KEK until all historical backups and `.ttape` archives encrypted with its wrapped DEKs have passed retention or been re-encrypted! Preserve external [key access](key-management.md) for every recovery point.
+
+---
+
+## 7. Stateless S3 Disaster Recovery (`--stateless-s3`)
+
+In `--stateless-s3` mode, compute pods hold **no durable state in the local data directory**; local WAL and segment scratch lives in an ephemeral temp directory, and its local scratch copy is insufficient for recovery. Memories, sensor frames, plans and voice turns written in this mode do not survive a restart. All durable data lives in your object store bucket under `<prefix>/`:
+
+| S3 Key Prefix | Contents |
+| :--- | :--- |
+| `<prefix>/stateless_manifests/v{ver:010}.json` + `CURRENT` | Immutable versioned full & delta manifests (full checkpoint every `64` versions by default) |
+| `<prefix>/stateless_segments/*.tseg`, `*.tidx` | KMS-encrypted columnar micro-segments and FST inverted indexes |
+| `<prefix>/stateless_state/kms_envelopes.json` | Cloud KMS wrapped DEK envelopes |
+| `<prefix>/stateless_state/rbac_state.json` | RBAC roles, grants, and RLS policies |
+| `<prefix>/stateless_state/scores_state.json` | Eval scores and human annotations |
+| `<prefix>/stateless_state/builtin_schema_extensions.json` | `ALTER TABLE spans\|scores` column extensions |
+| `<prefix>/stateless_state/catalog_bundle.json` | Custom `.ctseg` tables, Materialized Views, and Dictionaries |
+| `<prefix>/stateless_state/schema_migrations.json`, `databases.json` | Applied SQL migrations and database registry |
+
+### Recommended S3 Bucket DR Configuration
+
+1. **Enable S3 Versioning** on the TrajectDB bucket so accidental overwrites or deletes of `stateless_state/*.json` or `stateless_manifests/*` remain recoverable.
+2. **Enable Cross-Region Replication (CRR)** to a warm standby region bucket with matching KMS KEK access policies. Verify the replica includes every referenced object, protect against deletion propagation and account for replication lag.
+3. **Configure Object Lock / Lifecycle Rules** matching your `gcGraceSecs` (never set S3 lifecycle expiration shorter than `gcGraceSecs`, and keep noncurrent versions for at least 30 days).
+
+### Recovering a Stateless S3 Cluster in a Secondary Region
+
+1. Provision TrajectDB pods in the DR region pointing `--object-store` at the CRR replica bucket and the DR KMS key/IAM role (`IRSA`).
+2. Confirm pods boot cleanly and pass `/readyz` (compute pods hydrate directly from `stateless_manifests/CURRENT` and `stateless_state/*`).
+3. Run `trajectdb doctor --url ...` and `SELECT COUNT(*) FROM spans` / `SELECT COUNT(*) FROM system.migrations` to verify full hydration.
+4. To roll back to an earlier point in time in S3, restore the previous version of `stateless_manifests/CURRENT` (and matching `stateless_state/*.json` versions) via S3 Versioning before starting DR pods.
+
+### Object-store primary storage
+
+With the Helm default `objectStore.primary=true`, segments and manifests can exist **only in the bucket**. The local backup may contain WAL, identity, keys wrapped by a provider, custom tables, metadata and local caches. It does not walk the remote prefix. Enable object versioning and retain immutable copies or object locks where supported. Use independent cross-region or cross-account replication and verify it includes every referenced object.
+
+1. Stop new writes, compaction and GC. Capture a consistent object inventory and matching local snapshots. Preserve the original data and record the exact per-node prefixes.
+2. Recover a complete object version set into isolated storage. Restore referenced segment and state objects before exposing manifests. Verify the selected manifests reference existing versions. Keep destination writers stopped.
+3. Verify the downloaded local snapshot, restore it to an unused volume, and provide the matching node ID, original storage keys and restored prefix. For stateless mode use the matching remote state and a fresh scratch directory. Keep networking isolated from production.
+4. Start a single storage process with the recovery configuration. Use online `doctor`, `POST /api/v1/admin/scrub` and application read-back. Compare known traces, custom tables, deletes, permissions and object counts to the cutoff. Reconcile authoritative erasures and any later accepted writes. For replicated data see [quorum recovery](troubleshooting.md#46-multi-raft-quorum-loss-split-brain-recovery) before starting peers.
+5. Restore service only after verification. Record the observed recovery time and missing write interval.
+
+---
+
+## 8. RPO / RTO Targets & Quarterly DR Drill Checklist
+
+### Recovery Objectives by Deployment Topology
+
+Neither local WAL nor a replica count guarantees a recovery-point objective after storage loss. Measure both objectives in drills for your own topology and record them. The RTO figures below are typical planning targets to validate in those drills, not guarantees.
+
+| Topology | Typical RPO | Typical RTO | Primary Recovery Mechanism |
+| :--- | :--- | :--- | :--- |
+| **Single-Node NVMe + Daily Backup + WAL Archive** | Local WAL PITR while the archive is intact; otherwise writes since the newest retrievable off-box backup | `5 – 20 min` (time to retrieve, verify and restore the snapshot) | `trajectdb restore` + `RESTORE PITR ... LSN` |
+| **3-Replica Multi-Raft Cluster** | Writes acknowledged by the quorum survive the loss of a minority; region loss falls back to the newest off-box backup | `< 15 sec` (automatic leader failover) / `5 – 15 min` (full region loss, restore from off-box backups) | Automatic Raft failover; off-box BLAKE3 backup for region DR |
+| **Stateless S3 (`--stateless-s3-durability sync`) + CRR** | Same-region AZ loss keeps acknowledged writes; cross-region recovery loses whatever replication had not copied | `< 30 sec` (pod reschedule) / `2 – 5 min` (DR-region spin-up against the replica bucket) | Ephemeral pod boot directly from S3 manifests + `stateless_state/` |
+
+### Quarterly Disaster Recovery Drill Checklist
+
+Execute this checklist in an isolated staging environment (never production!) every quarter and archive the signed output. Record the backup identity, storage version set, key versions, elapsed recovery time, last confirmed write and any differences. Review [incident response](troubleshooting.md) if counts diverge. Keep recovery environments isolated until the discrepancy is understood.
+
+- [ ] **Snapshot Integrity:** Run `trajectdb verify-backup --backup <latest-offbox-snapshot>` and verify exit code `0` and expected `files_count`.
+- [ ] **Tamper-Detection Negative Test:** Copy a snapshot to `/tmp/dr-tamper-test`, flip 1 byte in any `.tseg` or `segments/MANIFEST`, and confirm `trajectdb verify-backup` and `trajectdb restore` both reject with `ERR_CORRUPTION`.
+- [ ] **Clean-Directory Restore:** Run `trajectdb restore --backup <snapshot> --data-dir /tmp/dr-restore-clean` and boot an isolated `trajectdb serve` instance on loopback ports.
+- [ ] **KMS Decrypt Verification:** Confirm encrypted segments, WAL, and Merkle chunks decrypt cleanly using the DR KMS role/key (including data written before the last `kms.rotate` event).
+- [ ] **Schema & Row Equality:** Verify `SELECT COUNT(*) FROM spans`, `SELECT COUNT(*) FROM scores`, `SELECT COUNT(*) FROM system.migrations`, and row counts across all custom `.ctseg` tables, Materialized Views, and Dictionaries. Read a known trace and a custom table, make a test write, and reconcile against the upstream record.
+- [ ] **PITR Replay Drill:** Execute `RESTORE PITR` to a historical LSN and verify records after `target_lsn` are cleanly absent while records at or before `target_lsn` are intact.
+- [ ] **Deep Scrub & Doctor:** Run `trajectdb scrub --data /tmp/dr-restore-clean` (`0` corruptions) and `trajectdb doctor` (`healthy: true`).
+- [ ] **Record Actual RTO:** Log total elapsed minutes from drill start to passing `/readyz` and query smoke tests.
+
+---
+
+## Related Documentation
+
+- [Maintenance & Compaction](maintenance-and-compaction.md) — Deep scrubbing, `.ttape` tiering, and `.tdv` reclamation
+- [Enterprise Security](enterprise-security.md) — Cloud KMS configuration, OIDC SSO, and SIEM audit chains
+- [Key management](key-management.md) — Key custody, rotation and recovery
+- [Production Deployment](production-deployment.md) — Multi-Raft and Stateless S3 production topologies
+- [Troubleshooting](troubleshooting.md) — Recovering from CRC32C/BLAKE3 corruption or Multi-Raft quorum loss

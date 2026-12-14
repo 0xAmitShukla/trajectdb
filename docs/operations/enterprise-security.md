@@ -1,17 +1,40 @@
-# Enterprise security and cryptography
+# Enterprise Security & Cryptography
+
+TrajectDB ships an **enterprise security and compliance suite** (`src/security/enterprise.rs`, `src/security/mod.rs`, `src/crypto/tls.rs`, `src/crypto/aead.rs`) covering:
+
+1. **OIDC / JWT Single Sign-On (RS256-2048+ & HS256)** with strict explicit role allowlists and automatic tenant Row-Level Security (RLS)
+2. **Indexed BLAKE3 Auth Cache, Per-Session `SET ROLE`, ClickHouse Native TCP Live Per-Query Re-Auth & Cross-Tenant `SpanLwwKey` / Write-Scope RLS** across native spans, OTLP, ClickHouse HTTP, ClickHouse Native TCP (`:9000`), MVs, Dictionaries, and Custom Tables
+3. **Cloud KMS Envelope Encryption** (AWS KMS SigV4, GCP Cloud KMS v1, HashiCorp Vault Transit, and `LocalKmsProvider`) with atomic zero-downtime key rotation and S3-persisted `kms_envelopes.json` in `--stateless-s3` mode
+4. **Tenant-Scoped Blob & Media ACLs** preserving cross-tenant FastCDC/image deduplication with fail-closed `403` isolation
+5. **Tamper-Evident BLAKE3 Hash-Chained SIEM Audit Logging** (JSONL + ArcSight/Splunk/Datadog CEF) with real caller `actor` attribution and cryptographic chain verification
+6. **Isolated Public TLS 1.3 (HTTP/gRPC/PGwire/ClickHouse TCP) & Inter-Shard / Multi-Raft mTLS** across public ingress, internal shard gather/shuffle mesh, and Raft consensus
 
 The [default full build](https://github.com/future-agi/trajectdb/blob/main/Cargo.toml) uses `aes-gcm`, `hkdf`, `sha2` and `rustls` with the `ring` provider. Consult the build manifest and lockfile for the dependency set. Keep API keys out of shell history and process arguments. See [key management](key-management.md) and [Helm trust domains](kubernetes.md#secret-inventory).
 
+<!-- illustrative -->
+```mermaid
+flowchart TB
+    Client["Client / BI Tool / Agent\nBearer OIDC JWT or API Key"] --> Auth["Fail-Closed Auth Layer\nRS256-2048+ / HS256 OIDC Verifier\nStrict admin_roles & write_roles Allowlists"]
+    Auth --> RBAC["RBAC + Auto-Tenant RLS (table='*')\n+ Tenant Media/Blob ACLs (media_acl.json)"]
+    RBAC --> Engine["TrajectDB Shard / Coordinator\nInter-Shard mTLS (Shuffle & Multi-Raft)"]
+    Engine --> KMS["Cloud KMS Envelope Manager\nAWS KMS SigV4 | GCP KMS | Vault Transit | LocalKms\nAtomic kms/envelopes.json + TAE2 AES-256-GCM"]
+    Auth --> Audit["Tamper-Evident SIEM Audit Log\nBLAKE3-256 Hash Chain (siem_audit.jsonl)\nGET /api/v1/audit/logs (JSON/CEF) | /audit/verify"]
+    Engine --> Audit
+```
+
+---
+
 ## 1. Pure-Rust OIDC / JWT Single Sign-On
 
-The [identity verifier](https://github.com/future-agi/trajectdb/blob/main/src/security/enterprise.rs) supports RS256 and HS256.
+TrajectDB validates RFC 7519 / RFC 7515 JWTs directly in pure Rust in the [identity verifier](https://github.com/future-agi/trajectdb/blob/main/src/security/enterprise.rs), which supports RS256 and HS256:
 
+- **Algorithms:** Constant-time **HS256** and real **RS256** (pure-Rust BigUint Montgomery CIOS modular exponentiation + constant-time full-length PKCS#1 v1.5 SHA-256 DigestInfo verification, cross-verified bit-identically against OpenSSL RSA-2048).
 - **RFC 7518 §3.3 Key Strength Enforcement:** RSA JWKs and signatures strictly require a **minimum 2048-bit modulus (`MIN_RSA_MODULUS_BYTES = 256`)** — weaker keys are hard-rejected.
 - **Fail-Closed Validation:** Always rejects `alg: "none"`, algorithm confusion, tampered signatures, expired `exp`, future `nbf` (beyond configurable clock skew), wrong `iss`, and wrong `aud`.
 - **Zero Implicit Privilege Escalation:**
   - Strict `role_claim` and `tenant_claim` lookup with **zero silent fallback** to alternate claim names.
   - If the JWT contains the claim named by `tenant_claim`, its value must be a non-blank JSON string, a signed 64-bit integer, or an array containing exactly one non-blank string. Strings are trimmed and integers use decimal notation, so `"1042"`, `1042` and `["1042"]` bind the same tenant. Other values, including `null`, `1042.0`, blank strings and multi-element arrays, are rejected (`403 Forbidden` over HTTP) even for allowlisted admins.
-  - The case-insensitive **`admin_roles`** allowlist defaults to **empty**. An allowlisted role gets unrestricted admin access only when the configured tenant claim is absent. With a valid tenant claim it gets a tenant-scoped writer role, not admin or superuser access.
+  - The case-insensitive **`admin_roles`** allowlist defaults to **empty** — no OIDC token can become admin/superuser unless explicitly allowlisted. An allowlisted role gets unrestricted admin access only when the configured tenant claim is absent. With a valid tenant claim it gets a tenant-scoped writer role, not admin or superuser access.
   - Explicit case-insensitive **`write_roles`** allowlist (default: **empty**). Tenant-scoped non-admin tokens with an unlisted OIDC role receive a dynamic read-only `oidc_*` role bound to their tenant RLS scope; any non-admin OIDC token **without** a tenant claim is rejected fail-closed (`403 Forbidden` on HTTP, ClickHouse `Code: 516` on Coordinator Native TCP, SQLSTATE `28P01` on Coordinator PGwire) even if its role name matches `write_roles` or a local RBAC role (OIDC tokens never inherit local RBAC roles by name).
   - Verified tenant claims automatically bind dynamic tenant RLS policies scoped to `table_name: "*"` (protecting both built-in telemetry tables and user-created SQL tables!).
 - **Auth Gate Enforcement:** Configuring OIDC immediately sets `requires_auth() == true` across HTTP, ClickHouse TCP, gRPC, and PGwire (preventing unauthenticated fallbacks on OIDC-only deployments). Browser `Origin`/`Sec-Fetch-Site` checks and non-wildcard CORS protections run in every auth mode (including no-auth local mode). `Host` validation runs on loopback listeners in every auth mode and, when authentication is off, on every listener except health and metrics probes; an authenticated non-loopback listener checks `Host` only when `--allowed-hosts` is set.
@@ -31,7 +54,42 @@ The [identity verifier](https://github.com/future-agi/trajectdb/blob/main/src/se
 | `--oidc-tenant-column COL` | `TRAJECTDB_OIDC_TENANT_COLUMN` | Column enforced by auto-provisioned RLS (default: `user_id`; set `project_id` or `org_id` for multi-tenant SaaS) |
 | `--oidc-clock-skew-secs N` | `TRAJECTDB_OIDC_CLOCK_SKEW_SECS` | Allowed `exp`/`nbf` clock skew in seconds (default: `60`) |
 
-### Live OIDC configuration
+### Live Admin OIDC Configuration API (`GET` / `POST /api/v1/security/oidc`) {#live-oidc-configuration}
+
+Configure or rotate JWKS and explicit `admin_roles` / `write_roles` allowlists live (superuser-only). The curl examples on this page set `ADMIN_HEADERS` to the path of a protected file (mode `0600`) containing the single line `Authorization: Bearer <admin-api-key>`, so the key stays out of shell history and process arguments:
+
+<!-- illustrative -->
+```bash
+curl -s -X POST https://trajectdb:4318/api/v1/security/oidc \
+  -H "@${ADMIN_HEADERS:?}" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "issuer": "https://sso.acme.com/oauth2/default",
+    "audience": "trajectdb-prod",
+    "allowed_algs": ["RS256"],
+    "clock_skew_secs": 60,
+    "role_claim": "role",
+    "tenant_claim": "project_id",
+    "tenant_rls_column": "project_id",
+    "default_role": "viewer",
+    "admin_roles": ["platform_admin"],
+    "write_roles": ["ingest_writer", "ml_engineer"],
+    "jwks": [
+      {
+        "kty": "RSA",
+        "kid": "acme-2026-rsa2048",
+        "alg": "RS256",
+        "use": "sig",
+        "n": "<base64url-2048bit-modulus>",
+        "e": "AQAB"
+      }
+    ]
+  }'
+
+# Inspect active OIDC configuration summary (redacts secret material)
+curl -s https://trajectdb:4318/api/v1/security/oidc \
+  -H "@${ADMIN_HEADERS:?}"
+```
 
 Superusers inspect the settings with `GET /api/v1/security/oidc` and replace them with `POST /api/v1/security/oidc`. GET returns the redacted settings (`hs256_secret` and `oct` key material are never returned), `configured`, and `source`: `saved` when a live override is in force, `startup` when the `--oidc-*` flags or `TRAJECTDB_OIDC_*` variables are in force, or `none`. Verify the issuer, audience, signing keys and explicit roles on each node.
 
@@ -53,6 +111,8 @@ Superusers inspect the settings with `GET /api/v1/security/oidc` and replace the
 - A POST sent to a coordinator is forwarded to every shard. When the coordinator was started with OIDC settings and every shard accepts the POST, the coordinator applies the same settings to the verifier that its ClickHouse Native TCP and PostgreSQL listeners use. It first saves them in `oidc_settings.bin` under `--state-dir` / `TRAJECTDB_STATE_DIR` (or `--raft-dir` / `TRAJECTDB_RAFT_DIR`), and that file takes precedence over its flags at the next start. Without one of those directories the coordinator keeps the change in memory only and uses its flags again after a restart. If the coordinator cannot save or apply its copy, it answers `500` (or `502` if it cannot parse a body the shards accepted) and keeps its previous settings while the shards keep the new ones; repeat the POST once the cause is fixed.
 - A coordinator started without OIDC settings does not take them on from a POST; restart it with OIDC flags. Each coordinator replica holds its own copy, so send the POST to every replica. GET through a coordinator returns the first shard's settings.
 
+---
+
 ## 2. Indexed Auth Cache, Per-Session `SET ROLE`, ClickHouse TCP Re-Auth & Tenant Isolation
 
 TrajectDB hardens multi-tenant authentication, ClickHouse Native TCP sessions, catalog objects, and write isolation under high concurrency (`src/security/mod.rs`, `src/server/clickhouse_tcp.rs`, `src/engine.rs`, `src/server/routes.rs`):
@@ -65,11 +125,13 @@ TrajectDB hardens multi-tenant authentication, ClickHouse Native TCP sessions, c
 - **Server-Stamped RLS `SpanLwwKey`, Internal-Attribute Anti-Spoof & Tenant-Scoped Scores:** LWW deduplication, read-time dedup, local/stateless compaction, and tombstone watermarks key spans by `SpanLwwKey(lww_tenant_scope, trace_id, span_id, raw_span_id)`, where `lww_tenant_scope` prefers the server-stamped reserved `__trajectdb_rls_scope` (sorted `;`-delimited `col=val` from enforced write RLS, preserved across Multi-Raft log & snapshots, WAL follower, shard rebalance export/import, and geo-replication hops). Rollup views and the `tenant_id` of CDC sink records assign a span to a tenant with `routing_tenant()`: on a stamped span, the first `project_id`, `tenant_id`, `org_id` or `workspace_id` value bound in the stamp, else the span's first non-empty `project_id` > `tenant_id` > `org_id` > `workspace_id` attribute, else a bound `user_id`; on an unstamped span, that first non-empty attribute. Live ingest also feeds every span with a non-empty `routing_tenant()` into global (`tenant_id = ''`) rollup views; WAL replay at open picks the spans for that global feed by a non-empty bare `tenant_scope()` instead. Geo residency checks still compare against bare `tenant_scope()`, the first non-empty `project_id` > `tenant_id` > `org_id` > `workspace_id` attribute. Public ingest paths strip/reject client-supplied `__trajectdb_raw_*` and `__trajectdb_rls_scope` markers.
 - **Custom Table, MV & Dictionary Security:** Enforces `owner_role`/`tenant_scope` access (`check_owner_access`), blocks shadowing reserved built-in tables, enforces per-dictionary & per-row tenant RLS on `dictGet*`/`dictHas`, and strictly gates `FILE` dictionary sources to **admins only** with canonicalized `allowed_file_dirs`, regular-file (`is_file()`) checks, and **`32 MiB` bounded off-lock reads**.
 - **Strict `CREATE ROLE` Duplicate Guard, `--api-keys-file` Restart Safety & Real SIEM Actor Attribution:** Duplicate SQL `CREATE ROLE <name>` fails fast with an explicit error (`sync_cli_api_key_roles` reconciles `--api-keys-file` / `TRAJECTDB_API_KEYS` on boot and on `reader` remote SST refreshes), and all SQL DDL / admin endpoints record the real authenticated `actor` in `AuditLogger` via `AuditActorGuard`.
-- **Atomic Tenant Write-Scope RLS Validation:** Enforced across `POST /api/v1/spans`, `POST /api/v1/spans/batch`, `POST /api/v1/scores`, OTLP `POST /v1/traces`, ClickHouse HTTP & Native TCP `INSERT`s, and the **Coordinator (`--api-keys-file`) pre-quorum** before Multi-Raft replication — rejecting cross-tenant writes with HTTP `403 PermissionDenied` (or ClickHouse `Code: 497`). For custom-table row ingestion, the stored value after column conversion must match an allowed policy value. Only omitted or `null` scope fields can be filled from a single allowed value. Blank strings are rejected, and roles with multiple allowed values must specify one.
+- **Atomic Tenant Write-Scope RLS Validation (Spans, Scores & Coordinator Pre-Quorum):** Enforced across `POST /api/v1/spans`, `POST /api/v1/spans/batch`, `POST /api/v1/scores`, OTLP `POST /v1/traces`, ClickHouse HTTP & Native TCP `INSERT`s, and the **Coordinator (`--api-keys-file`) pre-quorum** before Multi-Raft replication — rejecting cross-tenant spoofing with HTTP `403 PermissionDenied` (or ClickHouse `Code: 497`). For custom-table row ingestion, the stored value after column conversion must match an allowed policy value. Only omitted or `null` scope fields can be filled from a single allowed value. Blank strings are rejected, and roles with multiple allowed values must specify one.
 
 ---
 
-## Cloud KMS envelope encryption
+## 3. Cloud KMS Envelope Encryption & Atomic Rotation
+
+TrajectDB wraps 256-bit Data Encryption Keys (DEKs) via an external Cloud KMS (`KmsEnvelopeManager`), persists encrypted DEK envelopes atomically to `<data_dir>/kms/envelopes.json`, caches unwrapped DEKs in memory up to `--kms-cache-ttl-secs`, and seals WAL frames, `.tseg` segments, and Merkle chunks with **NIST SP 800-38D AES-256-GCM (`TAE2`)**.
 
 [Provider setup](key-management.md#cloud-envelope-keys) is separate from the Helm static ring. The CLI uses a **static** `TRAJECTDB_KMS_GCP_TOKEN` for GCP KMS and static access keys for AWS KMS. It does not refresh the GCP token or obtain AWS KMS keys through IRSA. A running process can continue using data keys already unwrapped at boot while an expired credential prevents restart or rotation. Helm has no `kms.provider` setting.
 
@@ -107,7 +169,26 @@ Additional KMS transport flags:
 - `--kms-cache-ttl-secs N` (`TRAJECTDB_KMS_CACHE_TTL_SECS`)
 - `--kms-ca-cert`, `--kms-client-cert`, `--kms-client-key` (`TRAJECTDB_KMS_CA_CERT` / `CLIENT_CERT` / `CLIENT_KEY`) for private CA / mTLS KMS endpoints.
 
-For a provider-backed node, `POST /api/v1/security/kms/rotate` requests a new data key. Before rotating, validate provider access, preserve wrapped envelopes and confirm all other processes can read the new key. For a static ring use [staged distribution](key-management.md#rotate-a-static-ring-in-two-stages) instead.
+> **KMS Transport Hardening:** All KMS HTTP clients enforce unified connect/read deadlines (`TcpStream::connect_timeout`), a strict `1 MiB` response/chunk cap (`PayloadTooLarge`), and reject CR/LF control characters and path traversal (`..`, `?`, `#`, `%`, `\`) in endpoints, headers, mounts, and key IDs.
+
+### Atomic Live KMS Key Rotation (`POST /api/v1/security/kms/rotate`)
+
+For a provider-backed node, rotate to a fresh DEK version live without restarting shards:
+
+<!-- illustrative -->
+```bash
+curl -s -X POST https://trajectdb:4318/api/v1/security/kms/rotate \
+  -H "@${ADMIN_HEADERS:?}"
+```
+
+Before rotating, validate provider access, preserve wrapped envelopes and confirm all other processes can read the new key. For a static ring use [staged distribution](key-management.md#rotate-a-static-ring-in-two-stages) instead.
+
+**Atomicity & Fail-Closed Guarantees:**
+1. If no `KmsEnvelopeManager` is attached, rotation **fails closed** (logs a `"deny"` audit event and returns an error — never synthesizes an ephemeral RAM key!).
+2. `rotate_active_key` wraps the new DEK via the configured KMS provider and **atomically persists `kms/envelopes.json` to disk BEFORE mutating in-memory `KeyRing`** — rolling back disk state automatically if in-memory activation fails.
+3. On restart, `bootstrap_keyring` validates `active_kid` exists and activates it last so `KeyRing::active_kid()` always matches the durable envelope manifest while older `kid` envelopes remain available to decrypt historical `.tseg`/WAL data.
+
+---
 
 ## 4. Tenant-Scoped Blob & Media ACLs (Cross-Tenant Dedup + 403 Isolation)
 
@@ -122,13 +203,40 @@ To prevent cross-tenant oracle leaks without sacrificing deduplication, `MediaAc
 
 ---
 
-## SIEM log growth and archival
+## 5. Tamper-Evident BLAKE3 Hash-Chained SIEM Audit Log
 
-The [audit logger](https://github.com/future-agi/trajectdb/blob/main/src/security/enterprise.rs) appends JSONL to `<data_dir>/audit/siem_audit.jsonl` by default. A `trajectdb reader` with one prefix uses `<data_dir>/audit/siem_audit.jsonl`. With several prefixes, each mounted shard keeps its own ledger at `<data_dir>/shard_<i>/audit/siem_audit.jsonl`, where `<i>` is the prefix's 0-based position in `--object-store-prefixes`. Without `--data`, `<data_dir>` is `trajectdb_reader_<node_id>` under the OS temporary directory, so the ledger lasts only as long as that directory (the Helm reader mounts `/tmp` as a pod `emptyDir`). With `--audit-log-path`, every shard in the reader process appends to one hash chain in that file. The ledger is locked to that process, and a second process opening it fails with an 'audit ledger ... is locked' error. There is **no automatic rotation or size cap**. Track bytes per day, free capacity and verification time. Normal startup uses an authenticated checkpoint and surfaces any anchor/MAC mismatch via `checkpoint_problem` on `GET /api/v1/audit/verify`; if a checkpoint is missing, opening can read the entire file and a non-empty unanchored log is suspect. With [`audit_fsync`](../reference/configuration.md) on (the default), mutating, auth, KMS, GDPR, and denied events synchronize and advance the checkpoint immediately; with it off, only [mutation intents](#audit-intent-outcome) do, and every other event follows the [read-outcome window](#audit-checkpoint-window). Successful read-only `SELECT` outcomes are buffered and synchronize at least every 256 buffered reads and on clean shutdown (`flush_checkpoint()`), so an ungraceful `SIGKILL` can leave up to 255 trailing read-only `SELECT` records unanchored (reopening rolls forward authenticated records, while offline truncation of that unsynced read tail is not caught without an external anchor). Anyone with read/write access to the data directory (including the local MAC key file, or companion files placed alongside a custom `--audit-log-path` whose parent directory is not `audit`) can rewrite history or delete both the ledger and anchor together to start at 0 entries; ship checkpoints to independent WORM/SIEM storage for external tamper resistance. Upgrading a legacy v1 ledger without a checkpoint blocks client mutations until you run `trajectdb audit-upgrade`. Verification walks the chain. Budget for both file growth and verification. The log is written as plaintext JSON even when TDE is on, and `SHOW ENCRYPTION STATUS` reports `audit_log` as not encrypted. Restrict access to it as you would to a backup.
+Every security-relevant action (authentication, RBAC/RLS enforcement, SQL queries, mutations, DDL, KMS rotations, OIDC updates, GDPR erasures, and denied requests) is recorded in a cryptographic hash-chained JSONL log (`<data_dir>/audit/siem_audit.jsonl`, configurable via `--audit-log-path` / `TRAJECTDB_AUDIT_LOG_PATH`):
 
-### Collect audit pages {#audit-export-pages}
+- **BLAKE3-256 Chain:** Each record `seq` hashes `(prev_hash || length-prefixed canonical fields)` starting from genesis `0000...0000` under a serialized mutex. Modifying, deleting, or reordering **even 1 byte** breaks every downstream hash. Removing trailing buffered reads past the last checkpoint is the exception (see the [checkpoint window](#audit-checkpoint-window)).
+- **Two-Tier Durability Without Sacrificing Read Speed:**
+  - **Synchronous `sync_data()` (`log_event`):** Used for mutations, DDL, RBAC/policy changes, auth events, KMS rotations, GDPR deletes, and denied operations while [`audit_fsync`](../reference/configuration.md) is on (the default). A mutation intent always synchronizes before the client mutation starts.
+  - **Buffered Atomic Flush (`log_event_buffered`):** Used exclusively for AST-verified read-only `SELECT`s (`is_pure_select_stmt`), maintaining the exact mutex-serialized BLAKE3 chain so sub-millisecond point/filter SQL reads do not wait on a per-query fsync. Buffered records synchronize at least every 256 entries.
+
+### Querying SIEM Audit Logs (JSON & ArcSight/Splunk/Datadog CEF) {#audit-export-pages}
+
+Admin-only endpoints:
+
+<!-- illustrative -->
+```bash
+# 1. Fetch recent audit events as structured JSON (filterable by ?action= prefix and ?limit=1..10000)
+curl -s "https://trajectdb:4318/api/v1/audit/logs?limit=50&action=kms.rotate" \
+  -H "@${ADMIN_HEADERS:?}"
+
+# 2. Export directly in ArcSight / Splunk / Datadog Common Event Format (CEF)
+curl -s "https://trajectdb:4318/api/v1/audit/logs?limit=200&format=cef" \
+  -H "@${ADMIN_HEADERS:?}"
+
+# 3. Cryptographically verify the entire BLAKE3 hash chain end-to-end
+curl -s "https://trajectdb:4318/api/v1/audit/verify" \
+  -H "@${ADMIN_HEADERS:?}"
+# -> {"append_failures_total":0,"first_corrupt_seq":null,"head_hash":"...","total_entries":1420,"valid":true}
+```
 
 Collect events through `GET /api/v1/audit/logs` and check `GET /api/v1/audit/verify`. Ship checkpoints independently to detect simultaneous rollback of the ledger and its local anchor.
+
+### SIEM log growth and archival {#siem-log-growth-and-archival}
+
+The [audit logger](https://github.com/future-agi/trajectdb/blob/main/src/security/enterprise.rs) appends JSONL to `<data_dir>/audit/siem_audit.jsonl` by default. A `trajectdb reader` with one prefix uses `<data_dir>/audit/siem_audit.jsonl`. With several prefixes, each mounted shard keeps its own ledger at `<data_dir>/shard_<i>/audit/siem_audit.jsonl`, where `<i>` is the prefix's 0-based position in `--object-store-prefixes`. Without `--data`, `<data_dir>` is `trajectdb_reader_<node_id>` under the OS temporary directory, so the ledger lasts only as long as that directory (the Helm reader mounts `/tmp` as a pod `emptyDir`). With `--audit-log-path`, every shard in the reader process appends to one hash chain in that file. The ledger is locked to that process, and a second process opening it fails with an 'audit ledger ... is locked' error. There is **no automatic rotation or size cap**. Track bytes per day, free capacity and verification time. Normal startup uses an authenticated checkpoint and surfaces any anchor/MAC mismatch via `checkpoint_problem` on `GET /api/v1/audit/verify`; if a checkpoint is missing, opening can read the entire file and a non-empty unanchored log is suspect. With [`audit_fsync`](../reference/configuration.md) on (the default), mutating, auth, KMS, GDPR, and denied events synchronize and advance the checkpoint immediately; with it off, only [mutation intents](#audit-intent-outcome) do, and every other event follows the [read-outcome window](#audit-checkpoint-window). Successful read-only `SELECT` outcomes are buffered and synchronize at least every 256 buffered reads and on clean shutdown (`flush_checkpoint()`), so an ungraceful `SIGKILL` can leave up to 255 trailing read-only `SELECT` records unanchored (reopening rolls forward authenticated records, while offline truncation of that unsynced read tail is not caught without an external anchor). Anyone with read/write access to the data directory (including the local MAC key file, or companion files placed alongside a custom `--audit-log-path` whose parent directory is not `audit`) can rewrite history or delete both the ledger and anchor together to start at 0 entries; ship checkpoints to independent WORM/SIEM storage for external tamper resistance. Upgrading a legacy v1 ledger without a checkpoint blocks client mutations until you run `trajectdb audit-upgrade`. Verification walks the chain. Budget for both file growth and verification. The log is written as plaintext JSON even when TDE is on, and `SHOW ENCRYPTION STATUS` reports `audit_log` as not encrypted. Restrict access to it as you would to a backup.
 
 ### Intent and outcome records {#audit-intent-outcome}
 
@@ -180,17 +288,29 @@ A compliance report (`VERIFY COMPLIANCE` or `GET /api/v1/security/compliance-rep
 1. For archival, stop the writer and copy the complete log and matching anchor as a unit. Preserve the MAC key or the required encryption keys separately. For the default path the companion files are `.siem_audit_anchor.json` and, when used, `.siem_audit_mac.key` in the data directory.
 2. Do not use copy-truncate, delete the anchor or rename only the active log. To start a new chain, archive and verify the complete old chain, record its final head externally and start with a distinct `--audit-log-path` **and filename stem**. Confirm the new anchor and successful verification after new events. Preserve the old history for independent checks. There is no automatic cryptographic link across chains.
 
-## Internal TLS
+---
 
-| Trust domain | Process and flags | Identity |
-| --- | --- | --- |
-| Public ingress | `coordinator --tls-cert --tls-key` | `tls.existingSecret` for external HTTPS and optional SQL ports |
-| Shard HTTP | `coordinator --shard-ca --shard-client-cert --shard-client-key` | `meshTls.coordinatorSecret` for the client, `meshTls.existingSecret` on the shards |
-| Data Multi-Raft | `serve --multi-raft-bind --multi-raft-peers --multi-raft-ca --multi-raft-client-cert --multi-raft-client-key` with server TLS and `--tls-client-ca` | Per-pod mesh identities with exact DNS SANs. `--multi-raft-allowed-peers` supports explicit node bindings. A shared `--raft-peer-token` alone does not identify individual peers. |
-| Topology Raft | `raft --peer-ca --peer-client-cert --peer-client-key --verify-peer-identity` with server TLS and `--tls-client-ca` | `raft.tls.existingSecret` for peer leaves |
-| Topology reader | `coordinator --raft-ca --raft-client-cert --raft-client-key` | `raft.tls.clientSecret` for the topology client |
+## 6. Inter-Shard, Gather/Shuffle & Multi-Raft mTLS Isolation
 
-## Verify compliance evidence
+TrajectDB supports strict mutual TLS (`TlsClientConfig::from_mtls_pem_files` / `connect_tls_client` in `src/crypto/tls.rs`) across all internal cluster hops:
+
+| Trust domain | Purpose | Process and flags | Identity |
+| --- | --- | --- | --- |
+| Public ingress | External HTTPS / OTLP / PGwire clients | `coordinator --tls-cert --tls-key` | `tls.existingSecret` for external HTTPS and optional SQL ports |
+| Shard HTTP | Coordinator ↔ Shard HTTP, Arrow IPC `ShuffleExchange` (`POST /api/v1/internal/shuffle`) | `coordinator --shard-ca --shard-client-cert --shard-client-key` | `meshTls.coordinatorSecret` for the client, `meshTls.existingSecret` on the shards |
+| Data Multi-Raft | Per-shard quorum `RequestVote` / `AppendEntries` / `InstallSnapshot` + exact DNS SAN verification | `serve --multi-raft-bind --multi-raft-peers --multi-raft-ca --multi-raft-client-cert --multi-raft-client-key` with server TLS and `--tls-client-ca` | Per-pod mesh identities with exact DNS SANs. `--multi-raft-allowed-peers` supports explicit node bindings. A shared `--raft-peer-token` alone does not identify individual peers. |
+| Topology Raft | Topology consensus between Raft peers | `raft --peer-ca --peer-client-cert --peer-client-key --verify-peer-identity` with server TLS and `--tls-client-ca` | `raft.tls.existingSecret` for peer leaves |
+| Topology reader | Read-only coordinator `/topology` polling (cannot forge Raft votes) | `coordinator --raft-ca --raft-client-cert --raft-client-key` | `raft.tls.clientSecret` for the topology client |
+
+---
+
+## 7. Startup Crypto Power-On Self-Tests (POST), Signed Compliance Evidence & Continuous Fuzzing
+
+- **Fail-Closed 11-Engine Crypto POST (`--run-crypto-post` / `src/security/compliance.rs`):** Runs deterministic KAT and negative-tamper self-tests across all 11 cryptographic engines (`ML-KEM-768`, `ML-DSA-65`, `Ed25519`, `X25519`, `AES-256-GCM`, `XChaCha20-Poly1305`, `BLAKE3`, `SHA-256/512`, `SHA3/SHAKE`, `P-256`, `P-384`) before opening WAL, segments or catalogs, and refuses to start if any check fails.
+- **Offline-Verifiable Post-Quantum Compliance Evidence Bundle:** SQL `VERIFY COMPLIANCE`, HTTP `GET /api/v1/security/compliance-report`, MCP `verify_compliance`, and CLI `trajectdb verify-compliance --bundle ... --public-key ...` generate and offline-verify a dual-signed (`ML-DSA-65 + Ed25519`) evidence bundle covering active cipher suites, POST status, SIEM audit chain integrity, and zero-secret offline attestation. A valid signature does not establish regulatory compliance, and the bundle does not verify a hardware quote (see [hardware attestation scope](#hardware-attestation)).
+- **Structured Fuzzing:** 10 standalone `libFuzzer` targets (`fuzz/fuzz_targets/`) covering SQL/ATQL, ClickHouse TCP, PGwire, `.tseg`/`.ctseg` codecs, KMIP TTLV, GOP video `fMP4`, TEE attestation, PQ proofs, JSON/protobuf decoding, and OTLP ingest, each run by the fuzz CI matrix.
+
+### Verify compliance evidence
 
 The CLI fetches signed evidence from a running node. Set `SHARD_URL` to its HTTPS base URL and `ADMIN_KEY_FILE` to a mounted admin key. Supply the issuing CA and client identity for an mTLS listener.
 

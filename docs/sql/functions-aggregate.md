@@ -1,5 +1,7 @@
 # Aggregate, Combinator & Window Functions Reference
 
+TrajectDB executes aggregations on a lock-free vectorized SIMD fast path locally and merges partial sketches (`HllSketch` + `DdSketch`) across distributed shards via Dremel V2 streaming aggregation. Every aggregate function, ClickHouse `*State` / `*Merge` combinator, and SQL window function is validated strictly prior to execution.
+
 Ordinary queries, persisted materialized views and streaming rollups can use different representations for the same metric. Check the [generated function index](function-index.md) for accepted spellings and aliases.
 
 ---
@@ -10,7 +12,7 @@ Ordinary queries, persisted materialized views and streaming rollups can use dif
 | :--- | :--- | :--- | :--- |
 | **`count(*)`** | `count()` | `Int64` | Exact row count in group (including rows with `NULL`s). |
 | **`count(expr)`** | — | `Int64` | Exact count of rows where `expr` is not `NULL`. |
-| **`count(DISTINCT expr)`** | `uniqExact(expr)`, `uniq_exact(expr)` | `Int64` | Exact count of unique non-null values. Shards send distinct keys for union. Memory grows with cardinality and queries can exceed the configured memory budget. |
+| **`count(DISTINCT expr)`** | `uniqExact(expr)`, `uniq_exact(expr)` | `Int64` | Exact count of unique non-null values on a single node. In distributed queries, shards send their exact distinct keys and the coordinator merges them exactly up to 500,000 distinct values per group, then switches that group to an approximate HyperLogLog++ count. Memory grows with cardinality and queries can exceed the configured memory budget. |
 | **`uniq(expr)`** | `uniqCombined(expr)`, `uniqHLL12(expr)` | `Int64` | Approximate count using sparse and dense HyperLogLog++ sketches, mergeable across shards. |
 | **`sum(expr)`** | `sumOrNull(expr)` | `Nullable(Float64)` | Numeric sum over non-`NULL` numeric values (`NULL` if no non-`NULL` values). |
 | **`sumKahan(expr)`** | `sumKahanIf(expr, cond)` | `Float64` | Neumaier/Kahan compensated floating-point sum minimizing rounding error over millions of tiny costs/scores; distributed mergeable. |
@@ -35,11 +37,11 @@ Ordinary queries, persisted materialized views and streaming rollups can use dif
 | --- | --- |
 | Row and custom-table queries | `COUNT(DISTINCT x)` and `uniqExact(x)` keep exact keys. `uniq` is an approximate function even if a particular plan computes the exact result. |
 | Vectorized span queries | Exact distinct counts keep keys, without a threshold for switching to a sketch. For approximate results choose `uniq`. |
-| Distributed queries | Exact counts merge the union of distinct keys, with memory and network use proportional to the data. A memory limit can stop a query. |
+| Distributed queries | Shards send exact distinct keys, with memory and network use proportional to the data. The coordinator keeps the merged keys exact up to 500,000 per group and converts to HyperLogLog above that, so very high-cardinality groups become approximate. A memory limit can stop a query. |
 | Incremental materialized views | `uniqExactState` shares the bounded `uniqState` implementation. Above [4,096 distinct keys per group](https://github.com/future-agi/trajectdb/blob/main/src/storage/materialized_views.rs) it converts to HyperLogLog. Incremental views reject `quantileExactState`, `quantilesExactState` and plain `quantileExact`/`quantilesExact` with an error, because their stored quantile state is approximate. Use `quantileState` or `quantileTDigestState`, a snapshot materialized view, or query raw observations when exact ranks are required. |
 | Streaming rollup views | `COUNT(DISTINCT field)` is a HyperLogLog metric. |
 
-The ordinary distinct-count paths are implemented in [`src/query/executor.rs`](https://github.com/future-agi/trajectdb/blob/main/src/query/executor.rs). For persisted views see `MvAggregateFunc`, `UNIQ_EXACT_CAP` and `QuantileState` in `src/storage/materialized_views.rs`. A derived subquery that immediately merges raw exact quantile samples uses a separate path.
+The ordinary distinct-count paths are implemented in [`src/query/executor.rs`](https://github.com/future-agi/trajectdb/blob/main/src/query/executor.rs). The distributed merge and its `DREMEL_EXACT_DISTINCT_CAP` threshold are in [`src/cluster/coordinator.rs`](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs). For persisted views see `MvAggregateFunc`, `UNIQ_EXACT_CAP` and `QuantileState` in `src/storage/materialized_views.rs`. A derived subquery that immediately merges raw exact quantile samples uses a separate path.
 
 `STDDEV`, `VAR` and `VARIANCE` use the population denominator here. PostgreSQL's `STDDEV` and `VARIANCE` use the sample denominator. Pick `stddevSamp` and `varSamp` for the sample versions.
 
@@ -142,7 +144,7 @@ ORDER BY pass_at_1 DESC;
 
 ## Conditional Aggregates (`*If` & ANSI `FILTER (WHERE ...)`)
 
-Filter rows inside individual aggregate expressions without splitting into multiple queries or subqueries. The table below shows the empty result for each function. `SUM(x) FILTER (WHERE c)` follows `sumIf` and returns zero. Use `sumOrNull(x) FILTER (WHERE c)` for a null result.
+Filter rows inside individual aggregate expressions without splitting into multiple queries or subqueries. Both ClickHouse `*If` functions and ANSI/PostgreSQL `FILTER (WHERE ...)` clauses are supported. The table below shows the empty result for each function. `SUM(x) FILTER (WHERE c)` follows `sumIf` and returns zero. Use `sumOrNull(x) FILTER (WHERE c)` for a null result.
 
 | ClickHouse `*If` Function | Alias | ANSI `FILTER` Equivalent | Return on 0 Matches |
 | :--- | :--- | :--- | :--- |
@@ -269,6 +271,16 @@ ORDER BY day DESC, total_usd DESC;
 ## Window Functions
 
 Window functions evaluate across partitions of rows defined by `OVER ([PARTITION BY ...] [ORDER BY ...])` without collapsing individual rows.
+
+### Syntax
+
+<!-- illustrative -->
+```text
+<window_function>( [args...] ) OVER (
+    [ PARTITION BY col1 [, col2 ...] ]
+    [ ORDER BY col1 [ ASC | DESC ] [, ...] ]
+)
+```
 
 ### Frames and ties
 
