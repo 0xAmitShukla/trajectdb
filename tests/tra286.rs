@@ -416,6 +416,90 @@ fn optimize_leaves_mv_catalog_unchanged_without_pending_records() -> Result {
     Ok(())
 }
 
+/// CREATE, DROP, RENAME and a ReplacingMergeTree UPDATE commit their catalog delta before the
+/// periodic checkpoint. While the checkpoint keeps failing, a statement applied from a replicated
+/// log must still succeed: its delta is durable, and the checkpoint runs on a later statement.
+/// Outside replicated apply the same checkpoint error is returned to the caller.
+#[test]
+fn replicated_ddl_succeeds_when_the_catalog_checkpoint_fails() -> Result {
+    let path = temp_path();
+    let open = || TrajectDb::open(DbConfig::new(&path.0));
+    let ct_dir = path.0.join("custom_tables");
+    let catalog = ct_dir.join("catalog.json");
+    {
+        let db = open()?;
+        for sql in [
+            "CREATE TABLE keep (id UInt64, v String) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE gone (id UInt64, v String) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE old (id UInt64, v String) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE r (id UInt64, v String) ENGINE = ReplacingMergeTree ORDER BY id",
+            "INSERT INTO old VALUES (1, 'o')",
+            "INSERT INTO r VALUES (1, 'a')",
+            "FLUSH",
+        ] {
+            db.query(sql)?;
+        }
+        let mut fill = 0usize;
+        while ddl_count(&ct_dir)? < 63 {
+            db.query(&format!("ALTER TABLE keep MODIFY COMMENT 'fill{fill}'"))?;
+            fill += 1;
+        }
+        assert_eq!(ddl_count(&ct_dir)?, 63, "pending deltas before the failing checkpoint");
+        // A directory at catalog.json makes the checkpoint's atomic rename fail.
+        let saved = fs::read(&catalog)?;
+        fs::remove_file(&catalog)?;
+        fs::create_dir_all(catalog.join("blocker"))?;
+
+        assert!(
+            db.query("ALTER TABLE keep MODIFY COMMENT 'direct'").is_err(),
+            "outside replicated apply the failed checkpoint must be returned"
+        );
+        for sql in [
+            "CREATE TABLE fresh (id UInt64) ENGINE = MergeTree ORDER BY id",
+            "DROP TABLE gone",
+            "RENAME TABLE old TO renamed",
+            "UPDATE r SET v = 'b' WHERE id = 1",
+        ] {
+            let before = ddl_count(&ct_dir)?;
+            db.query_as_role_replicated_apply(sql, None)
+                .unwrap_or_else(|e| panic!("replicated `{sql}` failed on the checkpoint: {e}"));
+            assert!(
+                ddl_count(&ct_dir)? > before,
+                "replicated `{sql}` must leave its catalog delta pending"
+            );
+        }
+        assert!(catalog.is_dir(), "no checkpoint may have replaced the blocker");
+
+        // Once the checkpoint can run again, the next statement folds every pending delta in.
+        fs::remove_dir_all(&catalog)?;
+        fs::write(&catalog, &saved)?;
+        let seq_before = catalog_seq(&path.0, None)?;
+        db.query("ALTER TABLE keep MODIFY COMMENT 'after'")?;
+        assert!(catalog_seq(&path.0, None)? > seq_before, "the checkpoint did not run");
+        assert_eq!(ddl_count(&ct_dir)?, 0, "the checkpoint left pending deltas");
+    }
+    let db = open()?;
+    let names: Vec<String> = db
+        .custom_tables()
+        .list_tables()?
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["fresh", "keep", "r", "renamed"]);
+    assert_eq!(
+        db.custom_tables().describe_table("keep")?.comment.as_deref(),
+        Some("after")
+    );
+    for (table, value) in [("renamed", "o"), ("r", "b")] {
+        assert_eq!(
+            db.query(&format!("SELECT v FROM {table}"))?.rows,
+            vec![vec![JsonValue::String(value.into())]],
+            "{table}"
+        );
+    }
+    Ok(())
+}
+
 fn copy_tree(from: &Path, to: &Path) -> Result {
     if from.is_dir() {
         fs::create_dir_all(to)?;

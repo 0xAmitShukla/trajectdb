@@ -4,7 +4,7 @@
 
 This page describes the development build. Check `trajectdb --version` and `trajectdb --help` on the installed binary. A package with a matching version string can have a different command set. The Unix-only `embedded-open` and `embedded-pack` actions are internal SDK helpers. The [dispatcher](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) also accepts `help` and `version`. Follow each command link for the parser’s flag table.
 
-The `trajectdb` single binary serves every runtime role — standalone storage node, stateless read-only replica (`reader`), distributed query coordinator, Raft control-plane peer, stateless S3 compactor, PostgreSQL logical CDC mirror (`pg-mirror`, `main` / upcoming `v1.13.0`), object-store garbage collector — as well as all operational, schema-migration, backup/restore, health diagnostic, and interactive SQL/ATQL commands.
+The `trajectdb` single binary serves every runtime role — standalone storage node, stateless read-only replica (`reader`), distributed query coordinator, Raft control-plane peer, stateless S3 compactor, PostgreSQL logical CDC mirror (`pg-mirror`), object-store garbage collector — as well as all operational, schema-migration, backup/restore, health diagnostic, and interactive SQL/ATQL commands.
 
 Every daemon flag enforces strict parsing (unknown flags fail fast with exit code `1`), and most support environment-variable overrides (`TRAJECTDB_*`) for clean Kubernetes, Docker, and systemd deployments.
 
@@ -57,7 +57,7 @@ trajectdb
 │   ├── coordinator                       Run a stateless distributed scatter-gather, read/write split & DDL broadcast coordinator
 │   ├── raft                              Run a Raft control-plane consensus & /topology catalog node
 │   ├── compactor                         Run a stateless object-store background compactor daemon (or --once)
-│   ├── pg-mirror                         Run native PostgreSQL logical replication (pgoutput) CDC mirror (main / upcoming v1.13.0)
+│   ├── pg-mirror                         Run native PostgreSQL logical replication (pgoutput) CDC mirror
 │   └── gc                                Run deferred object-store garbage collection & manifest pruning (KMS-aware)
 │
 ├── Schema Migrations & Backup / Restore
@@ -171,7 +171,7 @@ trajectdb shell --url http://127.0.0.1:4318 --api-key-file "$API_KEY_FILE"
 
 ## PostgreSQL mirror {#pg-mirror}
 
-The v1.12.0 release tag predates [pg-mirror](../guides/postgresql-cdc.md). Check `trajectdb pg-mirror --help` on your build for `--heartbeat-interval-secs`, `--max-slot-lag-hard-abort-mb` and `--allow-rebootstrap-on-missing-checkpoint`. Logical heartbeat emission, hard lag abort and missing-checkpoint rebootstrap are off by default.
+[pg-mirror](../guides/postgresql-cdc.md) is part of the 1.12.0 release. A package built before it was added can report the same version, so check `trajectdb pg-mirror --help` on your build for `--heartbeat-interval-secs`, `--max-slot-lag-hard-abort-mb` and `--allow-rebootstrap-on-missing-checkpoint`. Logical heartbeat emission, hard lag abort and missing-checkpoint rebootstrap are off by default.
 
 PostgreSQL 15–17 is the targeted source range. The defaults are `pgoutput` v1 and one snapshot worker. Protocols 2–4 and parallel initial snapshots are optional. Keyless `REPLICA IDENTITY FULL` tables are unsupported. `DROP COLUMN` drops the destination column and records the name as retired in the checkpoint. Adding that name back drops and re-adds the destination column empty.
 
@@ -193,8 +193,8 @@ Choose a separate checkpoint per slot. Checkpoint encryption is optional and per
 
 **Supported vs. unsupported matrix and operational caveats:**
 
-- **Primary Keys & Replica Identity:** Requires a `PRIMARY KEY` or unique `REPLICA IDENTITY USING INDEX` on every mirrored table. Keyless tables, `REPLICA IDENTITY FULL` without a PK, and TOASTed primary-key columns are **unsupported**.
-- **Schema Evolution:** Online `ADD COLUMN`, `DROP COLUMN` and non-key `RENAME COLUMN` are applied automatically. `ADD COLUMN` does not backfill historical `DEFAULT` values, and a dropped name is retired in the checkpoint while older destination data can still contain it. A reused column name, changed key, precision or scale change or incompatible type stops replication. `DROP TABLE`, `RENAME TABLE` and primary-key DDL changes are **not** automated and require manual migration or a [rebuild](../guides/postgresql-cdc.md#rebuild-with-a-replacement-slot). Tables added to the publication later can be backfilled.
+- **Primary Keys & Replica Identity:** Requires a `PRIMARY KEY` or unique `REPLICA IDENTITY USING INDEX` on every mirrored table. An explicit replica identity index sets the mirror key when a table also has a primary key. Keyless tables, `REPLICA IDENTITY FULL` without a PK, and TOASTed primary-key columns are **unsupported**.
+- **Schema Evolution:** Online `ADD COLUMN`, `DROP COLUMN` and non-key `RENAME COLUMN` are applied automatically. `ADD COLUMN` does not backfill historical `DEFAULT` values. `DROP COLUMN` drops the destination column and retires the name in the checkpoint; adding a retired name back, or a back-to-back drop and re-add of the same name, re-creates the destination column empty. `varchar` to `text` or to a longer `varchar` is recorded without touching the destination. Any other type or type-modifier change that keeps the destination type, such as `int4` to `int8` or a `numeric` precision or scale change, truncates the destination table and copies it again from a fresh snapshot; on a destination shared through `--table-route-override` it stops the mirror instead. A changed key or a change to a different destination type stops replication, as do the other cases in [Limits](../guides/postgresql-cdc.md#limits). `DROP TABLE`, `RENAME TABLE` and primary-key DDL changes are **not** automated and require manual migration or a [rebuild](../guides/postgresql-cdc.md#rebuild-with-a-replacement-slot). Tables added to the publication later are [backfilled automatically](../guides/postgresql-cdc.md#late-tables).
 - **Logical Replication Protocol:** Uses `pgoutput` v1 by default. `--pgoutput-proto-version` selects 2–4, and `--pgoutput-streaming` (v2+) and `--pgoutput-two-phase` (v3+) are optional. Uncommitted transactions are buffered in memory and spill to disk above `--tx-spill-threshold-mb`, up to `--max-tx-spill-mb`. With spill disabled (`--tx-spill-threshold-mb 0`), `--max-tx-buffer-mb` / `--max-tx-buffer-ops` are hard caps.
 - **Initial Snapshot:** Initial `COPY ... TO STDOUT` runs serially over a single PostgreSQL connection inside one `REPEATABLE READ` snapshot transaction unless `--snapshot-parallelism` is raised — monitor PostgreSQL `xmin` horizon and WAL retention when bootstrapping large tables.
 - **Exact PostgreSQL → TrajectDB Type Mapping:**

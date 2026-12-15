@@ -121,7 +121,7 @@ SELECT * FROM prompt_cache_stats ORDER BY cache_bust_count DESC LIMIT 20;
 
 ---
 
-## 3. Full-Text Search, Semantic Vector Search & Structural Trajectory Matching
+## 3. Full-Text Search, Vector Search & Structural Trajectory Matching
 
 TrajectDB integrates **`.tidx` Unicode FST full-text search**, **BM25 inverted indexing**, **SQ8 + 1-bit RaBitQ HNSW vector search**, **Reciprocal Rank Fusion (RRF)**, and a **structural trajectory pattern matcher** directly inside SQL.
 
@@ -134,7 +134,7 @@ TrajectDB integrates **`.tidx` Unicode FST full-text search**, **BM25 inverted i
 | **`MATCHES`** | `WHERE MATCHES '429 rate limit -cached error.code=429'` | Okapi BM25 inverted index | Full-text query supporting boolean negation (`-term`) and JSON path filters (`key=val`). In `WHERE` it is a token-membership filter; rank matches with `ORDER BY BM25_SCORE('...')`. Stateless readers evaluate the live, deduplicated spans from the manifest. |
 | **`SIMILAR_TO`** | `WHERE SIMILAR_TO 'postgres auth timeout' TOP 20` | Exact cosine distance over explicit span embeddings or on-demand text sketches | Selects the nearest eligible spans or traces after row policies and independent `AND` filters (`TOP k` defaults to `20`, max `10000`); see [candidate selection](#similar-to). Stateless readers compute cosine similarity on the live remote rows and keep the top k candidates. |
 | **`cosineDistance`** | `ORDER BY cosineDistance(embedding, [0.1, ...])` | Vectorized dot-product | Exact cosine distance ($1 - \cos\theta$) over custom `Vector(N)` / `Array(Float64)` columns. |
-| **`HYBRID SEARCH`** | `HYBRID SEARCH '<query>' [LIMIT N];` | BM25 + HNSW RRF (`k=60`) | Combined lexical + semantic search returning `(trace_id, span_id, rrf_score, bm25_rank, vec_rank, preview)`. |
+| **`HYBRID SEARCH`** | `HYBRID SEARCH '<query>' [LIMIT N];` | BM25 + HNSW RRF (`k=60`) | Admin only. Lexical BM25 combined with a hash-sketch vector of the query text (no language model) returning `(trace_id, span_id, rrf_score, bm25_rank, vec_rank, preview)`. See the [search limits](../guides/vector-and-hybrid-search.md#limits). |
 | **`TRAJECTORY`** | `WHERE TRAJECTORY 'TOOL(bash, ERROR) >> TOOL(bash){>=3}'` | Structural sequence matcher | Matches multi-step agent execution patterns: `->` (immediate next step), `>>` (eventual follower), `{>=k}` / `{==k}` (repeat counts). |
 
 ### `MATCHES` and BM25 query operands
@@ -176,7 +176,7 @@ WHERE project_id = 'acme_prod'
 ORDER BY start_ns DESC
 LIMIT 25;
 
--- 2. Hybrid BM25 + HNSW semantic search (Reciprocal Rank Fusion)
+-- 2. Hybrid lexical BM25 + hash-sketch vector search (Reciprocal Rank Fusion)
 HYBRID SEARCH 'rate limit retry storm on checkout webhook' LIMIT 10;
 
 -- 3. Find similar traces within a project and a structural retry pattern

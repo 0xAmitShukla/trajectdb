@@ -53,7 +53,7 @@ When `db.backup_to(dst)` runs (via SQL `BACKUP TO`, HTTP/CLI `trajectdb backup -
 | `schema_migrations.json` | Applied migration versions, BLAKE3 checksums, timestamps, and statement counts |
 | `databases.json` | Persisted database catalog (`default`, `system`, and user-created databases) |
 | `kms/envelopes.json` | Wrapped Cloud KMS DEK envelopes (never plaintext KEKs!) |
-| `media_acl.json`, `media_acl.grants.*`, `audit/siem_audit.jsonl` | Tenant media/blob ACL checkpoint and its grant journal, and BLAKE3 hash-chained SIEM audit log |
+| `media_acl.json`, `media_acl.grants.*`, `audit/siem_audit.jsonl` | Tenant media/blob ACL checkpoint and its grant journal, and HMAC-SHA256 hash-chained SIEM audit log |
 | `TIER_MANIFEST.json`, `tape_*.refs`, `tape_*.digest` | Hot/Warm/Cold/Tape segment placement records (with the `offload_hash` of each offloaded segment), retention policy, the payload inventories of offloaded segments, and the digest files that bind each inventory to its segment (see [tape inventories](#5-sequential-worm-ttape-cold-archives)) |
 | `BACKUP_MANIFEST.json` | Canonical `trajectdb_backup_v1` JSON manifest listing `files_count`, `total_bytes`, `created_ns`, and per-file `{path, size, blake3}` |
 
@@ -345,7 +345,7 @@ What happens atomically on `POST /api/v1/security/kms/rotate`:
 1. TrajectDB generates a fresh 256-bit DEK, wraps it via the configured persistent KMS provider (fails closed if no persistent KMS provider is configured — never synthesizes an ephemeral RAM master key), and persists `<data_dir>/kms/envelopes.json` atomically.
 2. In `--stateless-s3` mode, TrajectDB immediately syncs `<prefix>/stateless_state/kms_envelopes.json` to object storage so sibling pods load the new key ID cleanly.
 3. All new writes encrypt under `new_kid`, while historical segments decrypt transparently via `old_kid` in the `KeyRing` (re-encrypting lazily during background compaction or `OPTIMIZE TABLE`).
-4. A tamper-evident `kms.rotate` event (`provider`, `key_id`, `old_kid -> new_kid`, `actor`) is appended to `audit/siem_audit.jsonl`.
+4. A `kms.rotate` event (`provider`, `key_id`, `old_kid -> new_kid`, `actor`) is appended to the HMAC-SHA256 hash-chained ledger `audit/siem_audit.jsonl`, which detects edits made without its MAC key (see the [ledger's limits](enterprise-security.md#siem-log-growth-and-archival)).
 
 !!! danger "Backup Key Custody Requirement"
     `BACKUP_MANIFEST.json` backs up wrapped `kms/envelopes.json`, **not** your cloud KEK or static `--kms-key-file`. Never destroy or revoke an old KMS KEK until all historical backups and `.ttape` archives encrypted with its wrapped DEKs have passed retention or been re-encrypted! Preserve external [key access](key-management.md) for every recovery point.

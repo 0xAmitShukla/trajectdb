@@ -1,6 +1,6 @@
 # DML Statements & Ingestion (INSERT, UPDATE, DELETE)
 
-TrajectDB supports SQL `INSERT`, `UPDATE`, and `DELETE` across custom `.ctseg` tables, built-in AI telemetry tables (`spans`, `scores`), and dictionaries, alongside high-throughput ClickHouse `FORMAT JSONEachRow`, ClickHouse Native TCP binary `INSERT`, HTTP batch ingest, and OpenTelemetry OTLP ingestion. Every write path enforces RBAC `can_write` privileges, tenant Row-Level Security (RLS) policies, CRC32C WAL durability on a persistent local writer (see [durability](../architecture/durability.md) for `--stateless-s3` sync and async modes), and automatic incremental Materialized View updates.
+TrajectDB supports SQL `INSERT`, `UPDATE`, and `DELETE` across custom `.ctseg` tables, built-in AI telemetry tables (`spans`, `scores`), and dictionaries, alongside high-throughput ClickHouse `FORMAT JSONEachRow`, ClickHouse Native TCP binary `INSERT`, HTTP batch ingest, and OpenTelemetry OTLP ingestion. Every write path enforces RBAC `can_write` privileges, tenant Row-Level Security (RLS) policies and automatic incremental Materialized View updates. A persistent local writer adds CRC32C WAL durability; see [durability](../architecture/durability.md) for `--stateless-s3` sync and async modes.
 
 Run the examples in order on a fresh local server. The examples use custom tables for analytics and separate [relational tables](statements-ddl.md#two-table-kinds) for `COPY FROM` and session transactions.
 

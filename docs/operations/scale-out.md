@@ -20,6 +20,8 @@ Without a Raft control plane the migration state lives only in `--state-dir`. If
 | Pruning | The new ring is live. Preserve `active_migration.json` and let pending source pruning roll forward. Do not revert routing. |
 | Committed | Wait for persisted `Committed` and verify ownership before changing coordinator routing. Track source pruning separately. |
 
+With a Raft control plane and more than one coordinator, the dual-write and cutover fences wait a fixed `TRAJECTDB_REBALANCE_CUTOVER_FENCE_MS` (default 600 ms) for the other coordinators to pick up the committed change. They do not wait for an acknowledgement, and shards do not check a routing epoch, so a coordinator that syncs late can still route a write by the old ring. Send writes through the coordinator that runs the rebalance, or pause writes through the others, until the rebalance reports `COMMITTED`.
+
 Roll coordinators to a consistent view and compare the same trace lookups and aggregates through each endpoint. Check write-read behavior for keys on both sides of the moved boundary.
 
 ## Rollback {#rollback}

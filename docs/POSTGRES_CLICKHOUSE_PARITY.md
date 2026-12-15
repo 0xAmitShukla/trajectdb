@@ -5,7 +5,7 @@ This document maps **every major capability category offered by PostgreSQL and C
 Treat this map as a migration guide. Validate application queries on the intended protocol and topology. Availability depends on build features, server flags and deployment mode. The [function index](sql/function-index.md) is generated from the SQL validators.
 
 Legend:
-- **Implemented & Tested** — Built natively in pure Rust and verified by automated tests.
+- **Implemented & Tested** — Built natively in TrajectDB's own Rust code and verified by automated tests. Rows that need the default `full` build can also rely on its native dependencies: C `libzstd` through `zstd-sys`, and `rustls` with `ring`, which includes C and assembly.
 - **Partial / Scoped** — Implemented for primary use cases with documented scope boundaries.
 - **Intentionally Out of Scope** — Multi-decade RDBMS ecosystem extensions outside an AI telemetry/analytics engine's mission.
 
@@ -30,7 +30,7 @@ Legend:
 | Semi-structured JSON Extraction (`attributes->'path'`, `col.path.sub.:Type`, `JSONExtract*`, `simpleJSONExtract*`, `JSONLength`/`JSONType`, `toJSONString`) | Yes (`JSONB`) | Yes (`JSON` subcolumns) | **Implemented & Tested** | Shredded into up to 2,048 typed sparse subcolumns (`attr_store.rs`, `executor.rs`) |
 | `EXPLAIN`, `EXPLAIN ANALYZE` & `EXPLAIN ESTIMATE` | Yes | Yes | **Implemented & Tested** | `src/query/{planner,executor}.rs` |
 | Prepared Statements (`PREPARE`, `EXECUTE`, `DEALLOCATE`) | Yes | Partial | **Implemented & Tested** | `src/security/mod.rs`, `src/engine.rs` |
-| Recursive CTEs (`WITH RECURSIVE`), Lateral Joins, Correlated Subqueries | Yes | Partial | **Partial / Scoped** | Non-recursive CTEs implemented. Correlated scalar, `[NOT] IN` and `[NOT] EXISTS` subqueries work in `SELECT`; correlation in `UPDATE`/`DELETE` predicates or assignments is rejected. `WITH RECURSIVE` needs client iteration. |
+| Recursive CTEs (`WITH RECURSIVE`), Lateral Joins, Correlated Subqueries | Yes | Partial | **Partial / Scoped** | Non-recursive CTEs implemented. Correlated scalar, `[NOT] IN` and `[NOT] EXISTS` subqueries work in `SELECT`; correlation in `UPDATE`/`DELETE` predicates or assignments is rejected. On Multi-Raft shards, replicas apply `UPDATE`/`DELETE` without the checks for a JSON path (`t.col->'k'`), `attributes.<key>` or `alias.TRAJECTORY` that refers to the outer row, so such a statement is not rejected there and its subquery is computed once, without the outer row. `WITH RECURSIVE` needs client iteration. |
 
 ### Compatibility notes
 
@@ -39,7 +39,7 @@ Legend:
 | `SELECT`, CTEs, joins, grouping, windows, set operations | Use [SELECT](sql/statements-select.md) for grammar, ordering and `NULL` behavior. Recursive CTEs and arbitrary grouping sets need rewrites. |
 | Names and quoting | Use backticks. Double-quoted expressions are string literals. Missing fields can return `NULL`. Backslash behavior depends on the dialect. |
 | LIKE and ILIKE | `[NOT] LIKE` and `[NOT] ILIKE` accept an optional `ESCAPE 'c'`, on single nodes, cluster coordinators and PGwire catalog filters. The edge engine supports only `LIKE`, which ignores ASCII letter case. PostgreSQL wire treats a backslash literally by default, so name the escape explicitly for PostgreSQL patterns that rely on `\`. The ClickHouse dialect defaults to backslash escaping. See [pattern operators](sql/functions-scalar.md#pattern-operators-like-ilike). |
-| Casts and arithmetic | `CAST` and `::` accept DDL type aliases. Int64 addition, subtraction, multiplication and negation wrap. Integer division with `/` produces a float. |
+| Casts and arithmetic | `CAST` and `::` accept DDL type aliases. Int64 addition, subtraction, multiplication and negation wrap, with these exceptions. On custom tables, `SUM` and `AVG` over an Int64 expression add in 128-bit integers and do not wrap at Int64, and `MIN` and `MAX` over an Int64 expression compute in Float64. On a cluster coordinator, `+`, `-` and `*` in `HAVING` and in a `SELECT` over a derived table (`FROM (SELECT ...)`) compute in Float64 and return a float. Integer division with `/` produces a float. |
 | Aggregates | `COUNT(DISTINCT x)` is exact in ordinary queries. `uniq` and persisted incremental states have [different accuracy limits](sql/functions-aggregate.md). |
 | Date, JSON, array and hash functions | See [SQL differences](reference/sql-differences.md) for calendar arithmetic, timestamp units and compatibility names. |
 | `SETTINGS` and `FORMAT` | SELECT settings are ignored. ClickHouse HTTP rejects an unknown output format. |
@@ -64,7 +64,7 @@ If the scalar registry lacks `toYear`, `toMonth` or `date_part`, use `EXTRACT`. 
 | Incremental `AggregatingMergeTree` Materialized Views (`CREATE MATERIALIZED VIEW ... TO ... [POPULATE]`, delta `.wal` with periodic checkpoints, `*Merge`, LWW retraction) | Yes | Yes | **Implemented & Tested** | `src/storage/materialized_views.rs`, `src/engine.rs` |
 | ClickHouse In-Memory Dictionaries (`CREATE DICTIONARY`, `dictGet*`, `dictHas`, `RELOAD`, `LIFETIME`, tenant RLS, admin-only allowlisted `FILE`) | No | Yes | **Implemented & Tested** | `src/storage/dictionaries.rs`, `src/query/executor.rs` |
 | Generic `MergeTree` / `ReplacingMergeTree` / `ReplicatedReplacingMergeTree` User-Defined Tables (`AggregateFunction`, `.snap` v2, Cluster DDL & Multi-Raft) | Yes | Yes | **Implemented & Tested** | `src/storage/custom_tables.rs`, `src/cluster/coordinator.rs` |
-| Full-Text BM25 Search & SQ8 HNSW Semantic Vector Search + Hybrid RRF | Extensions (`pgvector`) | Experimental | **Implemented & Tested** | `src/storage/{fulltext,vector}.rs` |
+| Full-Text BM25 Search & SQ8 HNSW Vector Search + Hybrid RRF (text-only hybrid uses lexical BM25 + a hash-sketch vector, no language model) | Extensions (`pgvector`) | Experimental | **Implemented & Tested** | `src/storage/{fulltext,vector}.rs`; see the [search limits](guides/vector-and-hybrid-search.md#limits) |
 | Min-Max Zonemaps, Bloom Filters & Table Statistics (`ANALYZE TABLE` -> `pg_stats`) | BRIN | Skipping Indexes | **Implemented & Tested** | `columnar_seg.rs`, `relations.rs` |
 | User Secondary Indexes (`CREATE INDEX ... USING HASH/BTREE`) | B-Tree/GIN/BRIN | Skipping Indexes | **Metadata only** | `CREATE INDEX` records [catalog metadata](sql/statements-ddl.md) for `SHOW INDEXES` and `DROP INDEX`. It builds no index and does not change the query plan (`src/engine.rs`). |
 | Deep End-to-End Bit-Rot Scrubber (CRC32C + full BLAKE3 re-hash) | Page checksums | Part checksums | **Implemented & Tested** | `src/storage/scrubber.rs` |

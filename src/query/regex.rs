@@ -1,7 +1,7 @@
-//! Pure-Rust Linear-Time Thompson NFA Regex Engine (Russ Cox / RE2 lineage).
+//! Pure-Rust Thompson NFA regex engine (PikeVM simulation, Russ Cox / RE2 lineage).
 //!
-//! Guarantees strict `O(len(text) * len(states))` worst-case execution time — 100% immune to
-//! catastrophic backtracking (ReDoS) with zero third-party crate dependencies!
+//! It never backtracks, so it has no catastrophic-backtracking (ReDoS) case. One match call is
+//! `O(len * states * slots)`; a loop over all matches is `O(matches * len)` times that factor.
 //!
 //! Supported syntax:
 //! - Literals, `.` (any char), `^` / `\A` (start), `$` / `\z` (end)
@@ -142,7 +142,7 @@ enum Ast {
     },
 }
 
-/// Compiled linear-time NFA regex.
+/// Compiled Thompson NFA regex with no backtracking. `find_captures_from` documents its cost.
 #[derive(Debug, Clone)]
 pub struct LinearRegex {
     insts: Vec<Inst>,

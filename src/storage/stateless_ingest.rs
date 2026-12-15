@@ -5964,6 +5964,131 @@ mod tests {
         );
     }
 
+    /// Segment PUTs for the group-commit test below: the first blocks until the test releases
+    /// it (or 30 s pass), and every later one fails with `Corruption`. Everything else goes to
+    /// the in-memory store.
+    struct GatedSegmentStore {
+        inner: InMemoryObjectStore,
+        segment_puts: AtomicU64,
+        entered: Mutex<std::sync::mpsc::Sender<()>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ObjectStore for GatedSegmentStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            if key.ends_with(".tseg") {
+                if self.segment_puts.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Err(DbError::Corruption("injected segment PUT failure".into()));
+                }
+                let _ = self.entered.lock().unwrap_or_else(|e| e.into_inner()).send(());
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv_timeout(Duration::from_secs(30));
+            }
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_bounded(&self, key: &str, max_bytes: u64) -> Result<Vec<u8>> {
+            self.inner.get_bounded(key, max_bytes)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// `TRA-185`: the follower reply path of a sync group commit. The first caller's commit
+    /// blocks inside the store while two more callers form the next group, a leader and one
+    /// follower. That group's shared commit fails with `Corruption`, and both of its callers,
+    /// the follower included, must answer `ERR_CORRUPTION` (OTLP/gRPC 13), not a retryable
+    /// storage error.
+    #[test]
+    fn tra185_sync_group_follower_gets_the_shared_corruption() {
+        fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !ready() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(GatedSegmentStore {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        });
+        let cache_dir = std::env::temp_dir()
+            .join(format!("tdb-185-group-{}", SpanId::new_random().to_hex()));
+        let engine = StatelessS3ServerEngine::new(
+            store.clone(),
+            StatelessS3Config::new("tra185", &cache_dir),
+            None,
+        )
+        .unwrap();
+        let ts = 1_760_000_000_000_000_000u64;
+        // Rows queued behind the leader of the pending group: `None` while no group is pending.
+        let queued_followers = || {
+            engine
+                .sync_group
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|group| group.replies.len())
+        };
+        let (first, leader, follower) = thread::scope(|s| {
+            let first = s.spawn(|| engine.ingest_sync(vec![make_span(ts, "first")]));
+            // The first caller has detached its own group and holds the writer.
+            entered_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the first commit must reach the store");
+            let leader = s.spawn(|| engine.ingest_sync(vec![make_span(ts + 1, "leader")]));
+            wait_until("the next group's leader", || queued_followers() == Some(0));
+            let follower = s.spawn(|| engine.ingest_sync(vec![make_span(ts + 2, "follower")]));
+            wait_until("the follower to join the group", || queued_followers() == Some(1));
+            release_tx.send(()).unwrap();
+            (
+                first.join().unwrap(),
+                leader.join().unwrap(),
+                follower.join().unwrap(),
+            )
+        });
+        assert_eq!(first.expect("the first commit must succeed").spans_accepted, 1);
+        for (who, result) in [("leader", leader), ("follower", follower)] {
+            let err = result.expect_err("the shared commit must fail");
+            assert_eq!(err.error_code(), "ERR_CORRUPTION", "{who}: {err}");
+            assert!(err.to_string().contains("injected segment PUT failure"), "{who}: {err}");
+        }
+        assert_eq!(
+            store.segment_puts.load(Ordering::SeqCst),
+            2,
+            "the leader and the follower must share one commit"
+        );
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
     fn make_span(ts: u64, model: &str) -> Span {
         Span {
             trace_id: TraceId::new_random(),

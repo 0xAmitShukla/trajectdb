@@ -1,6 +1,6 @@
 # Replacing ClickHouse, External PeerDB Containers & Vector DBs with TrajectDB
 
-TrajectDB is **purpose-built and deeply optimized for LLM/AI agent trajectories, conversations, evaluations, embeddings, multimodal/voice telemetry, and robotics** — AND gives you **ClickHouse-style table creation, disk-paged `.ctseg` V2 custom tables (bounded write memtables & lazy segment reads), zero-rewrite online `ALTER TABLE` schema evolution (across both custom tables and built-in `spans`/`scores`), and semi-structured `JSON`/`Dynamic` flexibility**. You never have to choose between an AI-native trajectory engine and general-purpose ClickHouse agility: replace ClickHouse analytics/observability + standalone PeerDB/Debezium/Temporal CDC containers + Vector DB + Search Cluster + `trajectory_items` + media blob workers with a **single Rust binary** (the default `full` build has 12 direct dependencies, which pull in `ring` and `zstd-sys` transitively, links dynamically against `glibc` in `Dockerfile`, and is checked in CI with `cargo audit` / `cargo deny` (see [Limits](#limits)); only `--no-default-features --features edge` is a zero-dependency pure-Rust build) backed by S3/GCS/MinIO object storage and consuming from existing Kafka/NATS brokers, featuring **fuzz-hardened Native ClickHouse TCP (`:9000`) & HTTP (`:4318`) protocol parity**, **Incremental `AggregatingMergeTree` MVs**, **ClickHouse Dictionaries**, **native PostgreSQL logical replication (`trajectdb pg-mirror`, `main` / upcoming `v1.13.0`)**, **Lossless Arbitrary-String IDs**, and a **resumable SQLite-checkpointed migrator & `--shadow-diff` parity engine**.
+TrajectDB is **purpose-built and deeply optimized for LLM/AI agent trajectories, conversations, evaluations, embeddings, multimodal/voice telemetry, and robotics** — AND gives you **ClickHouse-style table creation, disk-paged `.ctseg` V2 custom tables (bounded write memtables & lazy segment reads), zero-rewrite online `ALTER TABLE` schema evolution (across both custom tables and built-in `spans`/`scores`), and semi-structured `JSON`/`Dynamic` flexibility**. You never have to choose between an AI-native trajectory engine and general-purpose ClickHouse agility: replace ClickHouse analytics/observability + standalone PeerDB/Debezium/Temporal CDC containers + Vector DB + Search Cluster + `trajectory_items` + media blob workers with a **single Rust binary** (the default `full` build has 12 direct dependencies, which pull in `ring` and `zstd-sys` transitively, links dynamically against `glibc` in `Dockerfile`, and is checked in CI with `cargo audit` / `cargo deny` (see [Limits](#limits)); only `--no-default-features --features edge` is a zero-dependency pure-Rust build) backed by S3/GCS/MinIO object storage and consuming from existing Kafka/NATS brokers, featuring **fuzz-hardened Native ClickHouse TCP (`:9000`) & HTTP (`:4318`) protocol parity**, **Incremental `AggregatingMergeTree` MVs**, **ClickHouse Dictionaries**, **native PostgreSQL logical replication (`trajectdb pg-mirror`, in the 1.12.0 release)**, **Lossless Arbitrary-String IDs**, and a **resumable SQLite-checkpointed migrator & `--shadow-diff` parity engine**.
 
 Use an isolated copy of your source to rehearse the migration. The [Python migrator](https://github.com/future-agi/trajectdb/blob/main/deploy/migration/clickhouse_to_trajectdb.py) reads ClickHouse over HTTP, transforms spans and scores, and sends other rows to matching custom tables. It does not create those tables, mirror live changes or switch your application.
 
@@ -22,7 +22,7 @@ Use an isolated copy of your source to rehearse the migration. The [Python migra
 | :--- | :--- | :--- |
 | **ClickHouse Observability & Custom Analytics Cluster** (`spans`, `observations`, `tracer_observation_span_v2`, `traces`, `trace_sessions`, `end_users`, Rollup MVs, Dictionaries, arbitrary logging/dataset/metadata/companion `MergeTree` & `ReplacingMergeTree` tables) | **YES (with documented caveats)** | Replaced by `.tseg` columnar segments (16 bit-exact lossless codecs, 11 Split-Block Bloom/trigram skip indexes, `.tidx` `TIX2` Unicode FST inverted index, O(1) `.tdv` Roaring Deletion Vectors), `SA02`/`TB64` shredded attributes, **disk-paged `.ctseg` V2 custom tables** (automatic `BP128`/`Delta-BP128`/`ALP`/`FDBP`+Zstd/`ZDF3` codecs, CRC32C, min/max zone maps, `ORDER BY` sort-on-compact, bounded write memtables & lazy segment reads), **zero-rewrite online `ALTER TABLE` schema evolution** on both custom tables and built-in `spans`/`scores`, **semi-structured `JSON`/`Dynamic` + extra-column promotion**, **Native ClickHouse TCP (`:9000`) + HTTP (`:4318`)**, **Incremental `AggregatingMergeTree` MVs**, and **ClickHouse Dictionaries**. *Caveats:* SQL `ASOF [LEFT] JOIN` and compaction-enforced custom-table `TTL` row eviction are supported; custom-table `CODEC(...)`, `ADD/MATERIALIZE INDEX`, and `ADD/MATERIALIZE PROJECTION` query rewrites remain metadata-only DDL; full-table `UPDATE`/`DELETE` and `ReplacingMergeTree` compaction currently materialize active rows in memory. |
 | **Trajectory / Multi-Turn Prompt Dedup** (`028_trajectory_items.sql` + `input_item_hashes`) | **YES — Superior** | Native BLAKE3 **Merkle-DAG** deduplicates multi-turn conversation prefixes (savings grow with repeated prefixes) backed by 64-partition `DiskHashIndex` + 64 MiB `.tpak` S3 packfiles AND provides automated `ANALYZE CACHE` prompt-cache-bust diagnostics. |
-| **External PeerDB / Debezium / Temporal CDC Stack** (`ReplacingMergeTree FINAL`, `_peerdb_version`, `_peerdb_is_deleted`) | **YES — Replaced by Direct Writes + Native `trajectdb pg-mirror` (`main` / upcoming `v1.13.0`)** | **Two honest paths:** (1) **Telemetry, spans, eval scores, annotations, and RL signals** write **directly** to TrajectDB (zero Postgres write + CDC round-trip). (2) **Postgres-owned OLTP tables** that still need relational joins/FKs in Postgres (e.g., datasets, cells, org/project metadata, billing/usage ledgers) **stay in PostgreSQL as source of truth** and mirror into TrajectDB `ReplacingMergeTree` `.ctseg` tables via the built-in **`trajectdb pg-mirror`** logical replication (`pgoutput`) daemon *(available on `main` / upcoming `v1.13.0`)* — zero PeerDB, Debezium, Temporal, or Kafka Connect containers, drop-in `_peerdb_version`/`_peerdb_is_deleted` or native columns, transactional `EXPORT_SNAPSHOT`, unchanged-TOAST hydration, online `ALTER TABLE ADD COLUMN`, and optional static-KMS `PGCD01` checkpoints. See [Section 4D](#native-postgresql-cdc) for exact supported/unsupported caveats. |
+| **External PeerDB / Debezium / Temporal CDC Stack** (`ReplacingMergeTree FINAL`, `_peerdb_version`, `_peerdb_is_deleted`) | **YES — Replaced by Direct Writes + Native `trajectdb pg-mirror` (1.12.0 release)** | **Two honest paths:** (1) **Telemetry, spans, eval scores, annotations, and RL signals** write **directly** to TrajectDB (zero Postgres write + CDC round-trip). (2) **Postgres-owned OLTP tables** that still need relational joins/FKs in Postgres (e.g., datasets, cells, org/project metadata, billing/usage ledgers) **stay in PostgreSQL as source of truth** and mirror into TrajectDB `ReplacingMergeTree` `.ctseg` tables via the built-in **`trajectdb pg-mirror`** logical replication (`pgoutput`) daemon *(in the 1.12.0 release; check `trajectdb pg-mirror --help` on your binary)* — zero PeerDB, Debezium, Temporal, or Kafka Connect containers, drop-in `_peerdb_version`/`_peerdb_is_deleted` or native columns, transactional `EXPORT_SNAPSHOT`, unchanged-TOAST hydration, online `ALTER TABLE ADD COLUMN`, and optional static-KMS `PGCD01` checkpoints. See [Section 4D](#native-postgresql-cdc) for exact supported/unsupported caveats. |
 | **Observed Attribute Catalog** (CH catalog tables for UI filter pickers) | **YES — Zero Extra Tables** | `SELECT * FROM attribute_catalog` (aliases: `observed_attribute_keys`, `property_definition_catalog`) and `GET /api/v1/autocomplete` read `SA02` zonemaps directly with strict RBAC/RLS isolation. |
 | **Vector DB & Full-Text Search** (`cluster_centroids`, `error_embeddings`, Tantivy/Elasticsearch) | **YES — Native for Telemetry & Agent Search** | Native **`.tidx` (`TIX2`) Unicode Case-Folded Row-ID-aligned FST inverted index** + **RaBitQ++ / SQ8 HNSW (`.thnsw` v3 / `TIV2`)** + SQL-native **`RRF(BM25_SCORE, COSINE_DISTANCE)`** hybrid search + `CLUSTER FAILURES/SPANS/TRACES/USERS/SESSIONS` (replaces separate search/vector sidecars for AI telemetry, evals, and RAG). |
 | **Voice / Multimodal / Robotics / RL Storage** | **YES — Superior** | First-class `voice_sessions`, `voice_turns`, `media_tracks`, `POST /api/v1/blobs` (`FM01` FastCDC), `POST /api/v1/media/image` (`TI01`/`FD01`), `sensor_frames`, `MINE DPO`/`GRPO`, `EXPORT LEROBOT`, Arrow Flight SQL & Apache Iceberg v2. |
@@ -152,6 +152,7 @@ From ClickHouse `system.query_log`, select successful read-only statements acros
 ### Unsupported and version-dependent SQL
 
 - Treat `toTimeZone` as unsupported (`date_part` also has [documented alternatives](reference/unsupported-sql.md)). Normalize timestamps to UTC before migration and handle display zones in the application. `toYear`, `toMonth`, `toDayOfWeek`, `toStartOfYear`, `dateAdd`, `log2`, `exp`, and `toTypeName` are implemented in the executor, and a multi-shard coordinator also applies them to merged aggregates (see [post-aggregate expressions](sql/functions-aggregate.md#post-aggregate-expressions-arrayjoin-expansion)); retest queries against your target binary and verify UTC and calendar semantics.
+- On built-in `spans` and `traces`, `attributes['k']`, `attrs_string['k']`, `attrs_number['k']` and `attrs_bool['k']` return `NULL` for a missing key, where ClickHouse returns the map's default value (`''` for a `String` map). `DESCRIBE` reports the `attributes` column as `Map(String, Nullable(String))`. Wrap the subscript in `ifNull(..., '')` where a query relies on the ClickHouse default.
 - A parsed `CODEC`, skip index or projection declaration does not guarantee the corresponding ClickHouse physical optimization. Review [table engines](reference/table-engines.md) and the [SQL reference](guides/sql-reference.md).
 - On the ClickHouse HTTP (`POST /`) and native TCP ports, a `\xHH` escape in a single-quoted string with `HH` from `80` to `FF` decodes to the Unicode character `U+0080`..`U+00FF`, stored as two UTF-8 bytes, where ClickHouse stores one raw byte. `length()` and `hex()` of such strings differ from ClickHouse.
 
@@ -273,12 +274,12 @@ JOIN billing_events FINAL b ON s.trace_id = b.trace_id;
 
 ### D. Native PostgreSQL CDC (`trajectdb pg-mirror`) {#native-postgresql-cdc}
 
-> **Version Availability:** `trajectdb pg-mirror` lives on `main` (upcoming `v1.13.0`) and is **not** present in `v1.12.0` binaries or `ghcr.io/future-agi/trajectdb:v1.12.0`. Check `trajectdb pg-mirror --help` on the installed binary, and see the [CLI Reference](interfaces/cli-reference.md#pg-mirror) for the complete flag table and [Mirror PostgreSQL](guides/postgresql-cdc.md) for setup, replication keys, slot recovery, schema changes and parity checks.
+> **Version Availability:** `trajectdb pg-mirror` is part of the 1.12.0 release ([changelog](releases/index.md)). A package built before the mirror was added can report the same version, so check `trajectdb pg-mirror --help` on the installed binary, and see the [CLI Reference](interfaces/cli-reference.md#pg-mirror) for the complete flag table and [Mirror PostgreSQL](guides/postgresql-cdc.md) for setup, replication keys, slot recovery, schema changes and parity checks.
 
 | Area | Supported | Unsupported / Operational Caveat |
 | :--- | :--- | :--- |
-| **Table Keys & Replica Identity** | Tables with a `PRIMARY KEY` or unique `REPLICA IDENTITY USING INDEX` (including PK-changing `UPDATE`s with automatic tombstone emission). | Keyless tables, `REPLICA IDENTITY FULL` without a PK, and TOASTed primary-key columns are **unsupported**. |
-| **Schema Evolution** | Live `ALTER TABLE ADD COLUMN` (propagated automatically without `DEFAULT` backfill). | `DROP COLUMN`, `RENAME COLUMN`, `ALTER COLUMN TYPE`, `DROP`/`RENAME TABLE`, PK DDL changes, and backfilling tables newly added to a publication require manual migration or re-bootstrap. |
+| **Table Keys & Replica Identity** | Tables with a `PRIMARY KEY` or unique `REPLICA IDENTITY USING INDEX` (including PK-changing `UPDATE`s with automatic tombstone emission). An explicit replica identity index sets the mirror key when a table also has a primary key. | Keyless tables, `REPLICA IDENTITY FULL` without a PK, and TOASTed primary-key columns are **unsupported**. |
+| **Schema Evolution** | Live `ALTER TABLE ADD COLUMN` (without `DEFAULT` backfill), `DROP COLUMN` and non-key `RENAME COLUMN`. Adding a dropped name back re-creates the destination column empty. `varchar` to `text` or to a longer `varchar` is recorded in place. Other type changes that keep the destination type, such as `int4` to `int8` or a `numeric` precision or scale change, copy the table again from a fresh snapshot. Tables added to the publication later are [copied automatically](guides/postgresql-cdc.md#late-tables). | A changed key or a change to a different destination type (such as `text` to `integer`) stops replication. For a destination shared with another `--table-route-override` source, restarting an interrupted late-table copy, or a type change that needs a new copy, stops the mirror instead and the destination must be rebuilt. `DROP`/`RENAME TABLE` and PK DDL changes require manual migration or re-bootstrap. See the [mirror limits](guides/postgresql-cdc.md#limits). |
 | **Logical Replication Protocol** | `pgoutput` v1 by default (`--pgoutput-proto-version` accepts 1–4) with atomic `EXPORT_SNAPSHOT` + Two-Phase Flush-Before-ACK + unchanged-TOAST hydration. | `pgoutput` streaming (`--pgoutput-streaming`, protocol v2+) and prepared transactions (`--pgoutput-two-phase`, protocol v3+) are off by default. Large uncommitted TXs spill to disk above `--tx-spill-threshold-mb` (bounded by `--max-tx-spill-mb`); with spill disabled they are bounded by `--max-tx-buffer-mb` / `--max-tx-buffer-ops`. |
 | **Initial Snapshot** | Single consistent `REPEATABLE READ READ ONLY` transaction (`SET TRANSACTION SNAPSHOT`) via `COPY ... TO STDOUT`. | Runs serially on one PostgreSQL connection by default (`--snapshot-parallelism 1`); monitor PG `xmin` horizon and WAL retention when bootstrapping large tables. |
 | **Type Mapping** | `BOOL` → `Bool`; `INT2`/`INT4`/`INT8`/`OID` → `Int64`; `FLOAT4`/`FLOAT8` → `Float64`; `NUMERIC`, `UUID`, `DATE`/`TIMESTAMP`/`TIMESTAMPTZ`, `JSON`/`JSONB`, `BYTEA`, text/enums, and PG arrays → `String` (`Nullable(...)` when nullable). | `NUMERIC`, `UUID`, date/timestamp, `JSON`/`JSONB`, `BYTEA`, and **PostgreSQL arrays** are stored verbatim as `String` — specifically, PG arrays are stored as raw PostgreSQL `{...}` literals, **not** JSON arrays. |
@@ -347,39 +348,47 @@ curl -s -X POST "http://127.0.0.1:4318/?query=INSERT%20INTO%20observations%20FOR
 TrajectDB ships a **zero-dependency Python 3 stdlib migration and parity verification engine** at `deploy/migration/clickhouse_to_trajectdb.py`. Create the target custom tables first; the migrator does not create them, mirror live changes or switch your application. For a cutoff backfill with overlap, follow the [cutover runbook](operations/production-cutover-runbook.md).
 
 - **Durable SQLite WAL Checkpoint Journal (`--checkpoint-db`):** Uses **`FINAL`**, **keyset pagination**, and **exact-nanosecond timestamps** to track partition and batch progress locally so interrupted migrations resume cleanly (`--resume`) without re-fetching completed partitions or duplicating spans (ingests via `/api/v1/spans/batch?dedup_span_id=1`, `/api/v1/scores`, `/api/v1/annotations` with deterministic `Idempotency-Key`s, LWW `_version`/`_peerdb_version`, and `is_deleted`/`_peerdb_is_deleted` tombstones).
-- **Production ClickHouse Safety Guardrails:** Enforces `readonly=1` plus `SETTINGS max_execution_time=<N>, max_bytes_to_read=<B>` on every ClickHouse query so live production clusters are never impacted.
+- **ClickHouse Query Guardrails:** Enforces `readonly=1` plus `SETTINGS max_execution_time=<N>, max_bytes_to_read=<B>` on every ClickHouse query (defaults 60 s and 500,000,000 bytes). These are per-query caps. Concurrent scans, `FINAL` and retries still load the source, so run against a read-only replica and size `--max-bytes-per-query` above the largest partition as described in [rehearse on a replica](operations/production-cutover-runbook.md#rehearse-on-a-replica).
 - **Paired `--shadow-diff` Parity Verification:** Compares ClickHouse vs. TrajectDB on total row counts, error counts, distinct traces, per-model counts/cost/tokens (within `--float-tolerance`), sample span point lookups (`--sample-size`), and scores counts — exiting **`0` when the compared counts, aggregates and sampled spans match** and **`2` on observed drift** (with optional `--output-json` report).
+
+The migrator reads `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD` and `TRAJECTDB_API_KEY` from the environment, so export them once from your secret manager instead of passing secrets as arguments. `--ch-password-file` and `--tdb-api-key-file` accept owner-readable files instead. Repeat the same connection flags, tables and batch size in every step, as the [cutover runbook](operations/production-cutover-runbook.md) does.
 
 <!-- illustrative -->
 ```bash
-# 1. Backfill historical spans & scores safely from ClickHouse (4 parallel partition workers)
+umask 077
+export CLICKHOUSE_USER="${CLICKHOUSE_USER:?set the read-only source user}"
+export CLICKHOUSE_PASSWORD="${CLICKHOUSE_PASSWORD:?set the source password}"
+export TRAJECTDB_API_KEY="${TRAJECTDB_API_KEY:?set a migration key}"
+
+# 1. Backfill historical spans & scores from a read-only replica (4 parallel partition workers)
 python3 deploy/migration/clickhouse_to_trajectdb.py \
   --ch-url http://clickhouse.internal:8123 \
   --ch-database default \
-  --ch-user readonly_migrator \
-  --ch-password "$CLICKHOUSE_PASSWORD" \
+  --ch-user "$CLICKHOUSE_USER" \
   --tdb-url https://trajectdb.internal:4318 \
-  --tdb-api-key "$TRAJECTDB_API_KEY" \
   --tables spans,scores \
   --batch-size 2000 \
   --workers 4 \
-  --max-bytes-per-query 50000000 \
-  --max-execution-time 10 \
   --checkpoint-db ./migration_checkpoint.sqlite
 
-# 2. Resume after any interruption (skips completed partitions, zero duplicates)
+# 2. Resume after any interruption with the same source, tables and batch size (skips completed partitions)
 python3 deploy/migration/clickhouse_to_trajectdb.py \
   --ch-url http://clickhouse.internal:8123 \
+  --ch-database default \
+  --ch-user "$CLICKHOUSE_USER" \
   --tdb-url https://trajectdb.internal:4318 \
-  --tdb-api-key "$TRAJECTDB_API_KEY" \
+  --tables spans,scores \
+  --batch-size 2000 \
+  --workers 4 \
   --checkpoint-db ./migration_checkpoint.sqlite \
   --resume
 
 # 3. Run the aggregate parity spot-check before production cutover (exit 0 = compared checks match, exit 2 = drift)
 python3 deploy/migration/clickhouse_to_trajectdb.py \
   --ch-url http://clickhouse.internal:8123 \
+  --ch-database default \
+  --ch-user "$CLICKHOUSE_USER" \
   --tdb-url https://trajectdb.internal:4318 \
-  --tdb-api-key "$TRAJECTDB_API_KEY" \
   --tables spans,scores \
   --shadow-diff \
   --sample-size 25 \
@@ -388,9 +397,9 @@ python3 deploy/migration/clickhouse_to_trajectdb.py \
 
 ---
 
-## 8. Safe Local `1× → 10× → 100×` Dry-Run Replay
+## 8. Synthetic Local `1× → 10× → 100×` Load Test
 
-Before migrating a full cluster, export a hard-capped read-only sample (max 3s wall time, max 50 MB read) and replay locally up to **5,000,000 spans**:
+[`dryrun_prod_clickhouse_10x_100x.py`](https://github.com/future-agi/trajectdb/blob/main/deploy/benchmarks/dryrun_prod_clickhouse_10x_100x.py) is a synthetic load test, not a replay of your data. It generates 50,000, 500,000 and 5,000,000 spans and queries them on a local release binary, so build from source first (`cargo build --locked --release`). An optional read-only sample only contributes up to six `attrs_string` entries to each generated span. Export the sample with hard caps (3 s wall time, 50 MB read):
 
 <!-- illustrative -->
 ```bash

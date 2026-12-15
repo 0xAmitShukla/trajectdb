@@ -1,12 +1,12 @@
 # Deploy TrajectDB Anywhere — Local, Embedded, Docker, Any Cloud
 
-TrajectDB ships as a **single static-style Rust binary** (`trajectdb`) with zero mandatory external services (no ZooKeeper, no Kafka, no Redis, no JVM). You can run it embedded inside a Rust process, try it on a laptop in 1 second, or scale to petabyte S3-primary Kubernetes clusters across AWS, GCP, Azure, or bare-metal GPU fleets.
+TrajectDB ships as a **single Rust binary** (`trajectdb`) with zero mandatory external services (no ZooKeeper, no Kafka, no Redis, no JVM). The default `full` build has 12 direct dependencies, compiles C code through the transitive `ring` and `zstd-sys` crates, and on Linux links `glibc` dynamically (see [installation](getting-started/installation.md)). You can run it embedded inside a Rust process, try it on a laptop, or run S3-primary Kubernetes clusters across AWS, GCP, Azure, or bare-metal GPU fleets. See [Limits](ARCHITECTURE.md#limits) for the tested scale.
 
 Before the first production write, read the [production deployment guide](operations/production-deployment.md) for server and container configuration, [Helm installation](operations/kubernetes.md) for cloud settings and [key management](operations/key-management.md).
 
 ---
 
-## 1. Try Locally in 1 Second (Zero Setup)
+## 1. Try Locally
 
 <!-- illustrative -->
 ```bash
@@ -133,15 +133,21 @@ kubectl -n trajectdb-dev port-forward svc/trajectdb 4318:4318
 
 ### Single-Container PaaS (Fly.io / Railway / Render / ECS Fargate)
 
+!!! danger "Never publish a plaintext container"
+    The image's default `CMD` binds `0.0.0.0:4318`, so a bare `docker run` exits at the non-loopback guard unless TLS and API keys are configured. Do not bypass the guard with `--allow-insecure-bind` or `TRAJECTDB_ALLOW_INSECURE_BIND=true` for a platform deployment or a production bucket. That setting is only for an isolated local container that publishes no ports.
+
+Place the TLS certificate and key, the API-key file and the KMS key ring in one directory as `server.crt`, `server.key`, `api-keys` and `kms-keys`, readable by container UID 10001, and set `TDB_MOUNTS` to its absolute path. Set `TDB_S3_URI` to a dedicated `s3://bucket/prefix`. Provide `AWS_REGION` and the S3 credentials through the platform's secret manager. Docker forwards the variables by name. This example publishes only to host loopback. Route platform traffic through a private endpoint with a matching certificate. [Docker and single-container platforms](operations/production-deployment.md#docker-and-single-container-platforms) covers the health check and the prebuilt image.
+
 <!-- illustrative -->
 ```bash
 docker build -t trajectdb:1.12.0 .
-docker run -p 4318:4318 -p 5432:5432 -v trajectdb_data:/data \
-  -e TRAJECTDB_OBJECT_STORE=s3://your-bucket \
-  -e TRAJECTDB_OBJECT_STORE_PRIMARY=true \
-  -e TRAJECTDB_S3_ENDPOINT=https://s3.us-east-1.amazonaws.com \
-  -e TRAJECTDB_ALLOW_INSECURE_BIND=true \
-  trajectdb:1.12.0 serve --data /data --bind 0.0.0.0:4318 --pg-bind 0.0.0.0:5432
+docker run --rm -p 127.0.0.1:4318:4318 \
+  -v trajectdb_data:/data -v "${TDB_MOUNTS:?}:/run/tdb:ro" \
+  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN -e AWS_REGION \
+  trajectdb:1.12.0 serve --data /data --node-id shard-0 \
+  --bind 0.0.0.0:4318 --tls-cert /run/tdb/server.crt --tls-key /run/tdb/server.key \
+  --api-keys-file /run/tdb/api-keys --kms-key-file /run/tdb/kms-keys \
+  --object-store "${TDB_S3_URI:?}" --object-store-primary
 ```
 
-*(In production behind TLS termination or direct public exposure, always configure `--tls-cert`, `--tls-key`, `--api-keys-file`, and `--kms-key-file` instead of `--allow-insecure-bind`.)* The image's default `CMD` binds `0.0.0.0:4318`, so a bare `docker run` exits at the non-loopback guard unless TLS + API keys or `--allow-insecure-bind` are supplied. For the hardened container example with TLS, API keys and object-store mounts, see [Docker and single-container platforms](operations/production-deployment.md#docker-and-single-container-platforms).
+The example passes a fixed `--node-id`. With `TRAJECTDB_OBJECT_STORE_PRIMARY=true` and no `TRAJECTDB_NODE_ID`, the first start saves the derived node ID (`POD_NAME`, `HOSTNAME`, then `node-0`) to `object_store_node_id` under `/data`, and that ID is the shard's storage identity on its object-store prefix, so keep the `trajectdb_data` volume across redeploys or pass a fixed `TRAJECTDB_NODE_ID` (see [data directory markers](reference/data-directory.md#markers)).

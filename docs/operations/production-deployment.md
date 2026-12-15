@@ -2,7 +2,7 @@
 
 This guide covers deploying and operating TrajectDB — **purpose-built for LLM/AI agent trajectories, evals, embeddings & robotics, and flexible like ClickHouse for arbitrary disk-paged tables and online schema evolution** — across **single-node NVMe servers**, **true end-to-end zero-disk stateless S3 pods (`--stateless-s3`)**, **fuzz-hardened Native ClickHouse TCP (`:9000`) + TLS 1.3**, **multi-shard Multi-Raft quorum clusters**, and **Kubernetes (Helm)** backed by **S3/GCS/MinIO object storage** — plus **unified atomic BLAKE3 `BACKUP`/`RESTORE`**, **Grafana observability**, a [local `SIGKILL` restart harness](#testing-local-recovery), and **rolling upgrades** (zero-downtime only with replicated Multi-Raft shards).
 
-> For OIDC RS256-2048+/HS256 SSO, Lock-Free BLAKE3 auth & live ClickHouse TCP per-query re-auth, Cross-Tenant `SpanLwwKey` isolation, AWS/GCP/Vault Cloud KMS envelope encryption & live rotation, Tenant-Scoped Media/Blob ACLs, and BLAKE3 hash-chained SIEM audit logs, see [Enterprise Security & Cryptography](enterprise-security.md).
+> For OIDC RS256-2048+/HS256 SSO, Lock-Free BLAKE3 auth & live ClickHouse TCP per-query re-auth, Cross-Tenant `SpanLwwKey` isolation, AWS/GCP/Vault Cloud KMS envelope encryption & live rotation, Tenant-Scoped Media/Blob ACLs, and HMAC-SHA256 hash-chained SIEM audit logs, see [Enterprise Security & Cryptography](enterprise-security.md).
 
 The [default Helm chart](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/values.yaml) runs a single pod per data shard. Each restart makes that shard unavailable and can interrupt the whole Service. Plan a maintenance window or provision replicated shards with `multiRaft.enabled=true` and `multiRaft.replicasPerShard >= 3`. See [rolling upgrades and rollback](#rolling-upgrades-and-rollback) before changing images.
 
@@ -61,7 +61,7 @@ Each flag below can be provided via CLI or its corresponding `TRAJECTDB_*` envir
 | `--bind ADDR` | `TRAJECTDB_BIND` | Primary HTTP/1.1 + OTLP/HTTP + ClickHouse HTTP + MCP bind address |
 | `--grpc-bind ADDR` | `TRAJECTDB_GRPC_BIND` | Native HTTP/2 OTLP/gRPC + Arrow Flight + `grpc.health.v1` bind (`:4317`) |
 | `--pg-bind ADDR` | `TRAJECTDB_PG_BIND` | PostgreSQL Wire v3.0 bind (`:5432`) |
-| `--clickhouse-tcp-port PORT` | `TRAJECTDB_CLICKHOUSE_TCP_PORT` | Pure-Rust ClickHouse Native TCP protocol port (`0` = disabled; e.g. `9000` or `9440`). Automatically wrapped in TLS 1.3 when `--tls-cert`/`--tls-key` are configured! Also supported on `trajectdb coordinator`. |
+| `--clickhouse-tcp-port PORT` | `TRAJECTDB_CLICKHOUSE_TCP_PORT` | ClickHouse Native TCP protocol port (TrajectDB's own Rust protocol code; TLS uses `rustls` with `ring` and ZSTD blocks use C `libzstd` in the default `full` build) (`0` = disabled; e.g. `9000` or `9440`). Automatically wrapped in TLS 1.3 when `--tls-cert`/`--tls-key` are configured! Also supported on `trajectdb coordinator`. |
 | `--health-bind ADDR` | `TRAJECTDB_HEALTH_BIND` | Plaintext probe/metrics listener (`/healthz`, `/readyz`, `/metrics`) even when `--bind` enforces mTLS |
 | `--workers N` | `TRAJECTDB_WORKERS` | Bounded HTTP worker pool size (default `16` on shards, `32` on coordinator) |
 | `--tls-cert` / `--tls-key` / `--tls-client-ca` | `TRAJECTDB_TLS_CERT` / `KEY` / `CLIENT_CA` | TLS 1.3 server cert/key (applies to HTTP, gRPC, PGwire, and ClickHouse Native TCP) and optional client mTLS CA |
@@ -69,7 +69,7 @@ Each flag below can be provided via CLI or its corresponding `TRAJECTDB_*` envir
 | `--kms-key-file PATH` | `TRAJECTDB_KMS_KEY_FILE` / `TRAJECTDB_KMS_KEYS` | Static AES-256-GCM (`TAE2`) KMS `KeyRing` spec |
 | `--kms-provider P` | `TRAJECTDB_KMS_PROVIDER` | Cloud KMS envelope provider (`local` \| `vault` \| `aws` \| `gcp`), paired with `--kms-key-id`, `--kms-endpoint`, `--kms-cache-ttl-secs` |
 | `--oidc-issuer URL` | `TRAJECTDB_OIDC_ISSUER` | Pure-Rust OIDC/JWT SSO issuer (paired with `--oidc-audience`, `--oidc-jwks-file` or live `--oidc-jwks-uri` TTL/unknown-`kid` auto-refresh, `--oidc-allowed-algs`, `--oidc-role-claim`, `--oidc-tenant-claim`, `--oidc-tenant-column`) |
-| `--audit-log-path PATH` | `TRAJECTDB_AUDIT_LOG_PATH` | Tamper-evident BLAKE3 hash-chained SIEM audit JSONL path (default `<data_dir>/audit/siem_audit.jsonl`) |
+| `--audit-log-path PATH` | `TRAJECTDB_AUDIT_LOG_PATH` | HMAC-SHA256 hash-chained SIEM audit JSONL path (default `<data_dir>/audit/siem_audit.jsonl`); see the [ledger's limits](enterprise-security.md#siem-log-growth-and-archival) |
 | `--block-cache-mb N` | `TRAJECTDB_BLOCK_CACHE_MB` | `LruBlockCache` RAM budget for S3/disk block ranges |
 | `--max-query-ms N` | `TRAJECTDB_MAX_QUERY_MS` | Per-query wall-clock timeout guardrail |
 | `--max-query-memory-mb N` | `TRAJECTDB_MAX_QUERY_MEMORY_MB` | Per-query memory ceiling guardrail |
@@ -144,7 +144,8 @@ With `multiRaft.enabled=true`, a shard redacts span ingest batches before it app
 
 <!-- illustrative -->
 ```bash
-# Run a 100% zero-local-disk stateless S3 server with ClickHouse Native TCP :9000
+# Stateless S3 server with ClickHouse Native TCP :9000. Spans go to object storage; the WAL and
+# evaluation store use per-process scratch space that is lost on restart.
 trajectdb serve \
   --data /tmp/trajectdb-ephemeral-cache \
   --bind 0.0.0.0:4318 \
@@ -255,9 +256,9 @@ trajectdb coordinator \
 
 > Pass `--clickhouse-tcp-port 9000` on `trajectdb coordinator` to serve `clickhouse_driver` and `clickhouse-client` connections cluster-wide (with automatic TLS 1.3 wrapping whenever `--tls-cert`/`--tls-key` are configured). Pass `--multi-raft-shards` (or `TRAJECTDB_MULTI_RAFT_SHARDS`) to attach `ShardLeaderRouter` automatic quorum commit & leader failover directly on the Coordinator, or `--shards` + `--raft-endpoints` for single-replica shards with an external 3-node topology Raft control plane.
 
-### Zero-Downtime Online Shard Scaling (`3 → 4+` Shards)
+### Online Shard Scaling (`3 → 4+` Shards)
 
-Add a new shard live without stopping writes or dropping spans via the 4-phase RCU rebalancer. Without the Raft control plane, the coordinator keeps rebalance state in `--state-dir` and refuses a rebalance without persistent storage; see [shard scale-out](scale-out.md).
+The 4-phase RCU rebalancer adds a new shard while the cluster keeps accepting writes. With a Raft control plane (`--raft-endpoints` or `--raft-id`) and sibling coordinators, the dual-write and cutover fences are a fixed wait for the siblings to pick up the committed change (`TRAJECTDB_REBALANCE_CUTOVER_FENCE_MS`, default 600 ms), not an acknowledgement from each sibling, and shards do not check a routing epoch. A sibling that has not picked up the new ring within that wait can still route a write by the old ring, so send writes through the coordinator that runs the rebalance, or pause writes through the other coordinators, until the rebalance reports `COMMITTED`. Without the Raft control plane, the coordinator keeps rebalance state in `--state-dir` and refuses a rebalance without persistent storage. See [shard scale-out](scale-out.md) for the phases, the checks and the supported topologies.
 
 <!-- illustrative -->
 ```bash
@@ -314,7 +315,7 @@ helm upgrade --install trajectdb ./deploy/helm/trajectdb \
   --set serviceMonitor.enabled=true
 ```
 
-> Set `--set statelessS3.enabled=true --set statelessS3.durability=sync --set statelessS3.snapshotEvery=64` to run zero-local-WAL stateless S3-direct micro-segment shards (`--stateless-s3`), `--set clickhouseTcp.enabled=true --set clickhouseTcp.port=9000` to expose Native ClickHouse TCP (`:9000`), or `--set multiRaft.enabled=true` for 3-replica per-shard Multi-Raft quorum over mesh mTLS on port `7200`.
+> Set `--set statelessS3.enabled=true --set statelessS3.durability=sync --set statelessS3.snapshotEvery=64` to run stateless S3-direct micro-segment shards (`--stateless-s3`; spans go to object storage, while the WAL and evaluation store use per-process scratch that is lost on restart), `--set clickhouseTcp.enabled=true --set clickhouseTcp.port=9000` to expose Native ClickHouse TCP (`:9000`), or `--set multiRaft.enabled=true` for 3-replica per-shard Multi-Raft quorum over mesh mTLS on port `7200`.
 
 ### Key Helm Secret Separation (`deploy/helm/trajectdb/values.yaml`)
 
@@ -434,7 +435,7 @@ Generate each key with `openssl rand -hex 32`. The hex values below are placehol
 - **Unified Atomic BLAKE3 `BACKUP` / `RESTORE` (`src/storage/backup.rs`, `src/engine.rs`):**
   - `BACKUP TO '<dir>'` (`TrajectDb::backup_to`) flushes the span memtable/WAL/indexes, all disk-backed custom tables (`custom_tables.flush_all()`), and incremental MVs (`mv_catalog.flush()`) first so every store is captured in a **single consistent snapshot** of one local storage root. The destination must be a new or empty directory writable by the server.
   - Recursively snapshots and manifests per-file **BLAKE3 checksums** across the entire storage root: WAL, `.tseg`/`.tdv`/`.tidx`, Merkle `chunks/`, `.thnsw` vectors, `eval_lsm`, RBAC/KMS `envelopes.json`, disk-backed `custom_tables/` (`.ctseg`/`.wal`/`catalog.json`), incremental `mv_states/` & `mv_catalog.json`, `dictionaries/`, and `builtin_schema_extensions.json`.
-  - `verify_backup` checks every file's BLAKE3 digest, byte size, and `files_count`; `restore_backup` verifies the full archive *before* mutating the target directory, writes each restored file atomically via `.restore.tmp` + `sync_data` + rename, and removes stale files and empty directories in target subdirectories (`custom_tables/`, `mv_states/`, `dictionaries/`, etc.) so deleted tables, MVs, or dictionaries never linger after restore!
+  - `verify_backup` checks every file's BLAKE3 digest, byte size, and `files_count`. `restore_backup` holds the target's lock, verifies the backup, copies it into a private staging directory under the target and checks each staged copy against the manifest before it moves any previous file. It then syncs the staged tree and publishes a durable move intent, moves the previous top-level entries aside, installs the staged entries and removes the retired ones. The target directory itself is never renamed. Files absent from the backup, such as tables, MVs or dictionaries dropped after it, do not survive the restore. A restore interrupted after the intent is published resumes on the next writable open or restore; see [Pre-Mutation Verification & Stale-File Cleanup Guarantees](backup-restore-pitr.md#pre-mutation-verification-stale-file-cleanup-guarantees).
 - **Continuous WAL Archiving:** Flushed WAL files automatically rotate into `<data_dir>/wal_archive/`. Monitor `trajectdb_wal_last_lsn` to record recovery checkpoints. Archive retention is bounded by `TRAJECTDB_WAL_ARCHIVE_MAX_BYTES` and `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS`, and recovery fails once needed history is pruned.
 - **Deterministic PITR Restore:** Replay `<source_dir>/wal_archive/` + `wal/` from the beginning up to an exact `target_lsn` into a clean target directory (new or empty, and not a mount point). This requires complete local WAL history, and custom MergeTree tables keep separate logs that need a full backup (see [maintenance statements](../sql/statements-maintenance.md) for target path rules):
   <!-- illustrative -->
@@ -518,7 +519,7 @@ Older binaries are not guaranteed to read files written by newer builds, so chec
 - Custom tables flush bounded memtables (`65,536` rows default) to disk-paged **`.ctseg` (`CTSG` v2, v1 read-compatible, CRC32C)** columnar segments with `manifest.json` + `flushed_through_seq` WAL reset while transparently reading and migrating legacy `.snap` v1/v2 + `.wal` files on open. Built-in `spans`/`scores` extensions persist cleanly in `builtin_schema_extensions.json`, and incremental MVs read `TMVS` checkpoints alongside `TMVW` incremental `.wal` files (versions in the matrix below).
 - `.thnsw` v3 (`THN3` + `TV01`) transparently loads legacy `THNS` v1/v2 vector files.
 - Merkle `.pak` files transparently read both legacy LZ4 chunks and `TC01` / `FM01` / `TI01` / `FD01` frames, and `MerkleDagStore` reads both 64 MiB `.tpak` S3 packs and legacy `.blk`/`.dag` objects while `VERIFY INTEGRITY` validates all formats cleanly.
-- Multi-Raft followers accept both legacy monolithic snapshots and **Streaming Multi-Raft Snapshots v2** (`>512 MiB` shards in constant `O(4 MiB)` memory), and apply replicated schema-evolution DDL (`MultiRaftCmd::ExecuteDdl`) idempotently during crash recovery and follower catch-up.
+- Multi-Raft followers accept both legacy monolithic snapshots and **Streaming Multi-Raft Snapshots v2** (chunks of about 1–2 MiB, each at most 96 MiB raw; the MV catalog and dictionaries travel as one chunk each, and memory use is not constant), and apply replicated schema-evolution DDL (`MultiRaftCmd::ExecuteDdl`) idempotently during crash recovery and follower catch-up.
 - Upgrade shards one replica at a time (rolling StatefulSet update), then coordinators, then stateless compactors. This keeps serving only with replicated Multi-Raft shards, as described below.
 
 With `multiRaft.enabled=false`, each [shard ID maps to one endpoint](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/_helpers.tpl). The separate Raft control plane does not replicate shard data. During a restart, a [coordinator](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs) can eject the only endpoint and fail [its readiness probe](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/coordinator.yaml). Kubernetes can then remove all coordinators from the Service. A graceful drain or a disruption budget cannot preserve availability here.

@@ -2318,6 +2318,73 @@ fn tra224_pgwire_portal_description_carries_the_executed_shape() {
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// TRA-224: `DESCRIBE spans` and `DESCRIBE` of a custom table with an encrypted column. Describe('S')
+/// announces two and three text columns, and the rows an Execute sends without Describe('P')
+/// decode with that shape and equal the engine's rows.
+#[test]
+fn tra224_pgwire_describe_shapes_for_spans_and_encrypted_columns() {
+    let dir = temp_dir("tra224_describe");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.key_ring = Some(trajectdb::crypto::aead::KeyRing::new(1, [0x29; 32]));
+    let db = TrajectDb::open(cfg).unwrap();
+    db.query("CREATE ENCRYPTION KEY 'tra224'").unwrap();
+    db.query(
+        "CREATE TABLE enc224 (id Int64, ssn String ENCRYPTED WITH KEY 'tra224') ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    let encrypted_rows = db.query("DESCRIBE TABLE enc224").unwrap().rows;
+    assert!(
+        encrypted_rows.iter().any(|row| row.len() == 3
+            && row[0].as_str() == Some("ssn")
+            && row[2].as_str().is_some_and(|e| e.starts_with("ENCRYPTED"))),
+        "the engine reports the encrypted column: {encrypted_rows:?}"
+    );
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let (mut s, _) = pg_connect_with_params(&pg.addr, &[("user", "trajectdb")]);
+    let types = |cols: &[(String, u32, i16)]| cols.iter().map(|c| c.1).collect::<Vec<_>>();
+    let names = |cols: &[(String, u32, i16)]| cols.iter().map(|c| c.0.clone()).collect::<Vec<_>>();
+    for (i, (sql, width)) in [("DESCRIBE spans", 2usize), ("DESCRIBE TABLE enc224", 3)]
+        .into_iter()
+        .enumerate()
+    {
+        // The engine's rows as PGwire text cells.
+        let expected: Vec<Vec<Option<Vec<u8>>>> = db
+            .query(sql)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.as_str().map(|v| v.as_bytes().to_vec()))
+                    .collect()
+            })
+            .collect();
+        assert!(!expected.is_empty(), "{sql}");
+        assert!(
+            expected.iter().all(|row| row.len() == width),
+            "{sql}: {expected:?}"
+        );
+        let name = format!("describe{i}");
+        let described = pg_describe_stmt(&mut s, &name, sql);
+        assert_eq!(types(&described), vec![25; width], "Describe(S) {sql}");
+        // Without Describe('P') the client decodes with Describe('S').
+        let direct = pg_execute_binary(&mut s, &name, false);
+        assert_eq!(direct.error_code, None, "Execute {sql}");
+        assert_eq!(direct.ready_status, b'I', "Execute {sql}");
+        assert_eq!(direct.rows, expected, "Execute {sql}");
+        let portal = pg_execute_binary(&mut s, &name, true);
+        assert_eq!(portal.error_code, None, "Describe(P) {sql}");
+        assert_eq!(names(&portal.cols), names(&described), "Describe(P) names {sql}");
+        assert_eq!(types(&portal.cols), types(&described), "Describe(P) {sql}");
+        assert_eq!(portal.rows, expected, "Describe(P) {sql}");
+        assert_eq!(types(&pg_simple(&mut s, sql).cols), vec![25; width], "Simple {sql}");
+    }
+    drop(s);
+    pg.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
 #[test]
 fn tra229_pgwire_sqlstate_is_independent_of_identifier_and_query_protocol() {
     let dir = temp_dir("tra229");

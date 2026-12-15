@@ -77,7 +77,7 @@ Endpoints that serialize typed `DbError` responses return structured JSON `{"err
 | `ERR_PERMISSION_DENIED` | `403` | No | `PermissionDenied` | RBAC, RLS, OIDC role allowlist, or tenant `media_acl.json` denied access ([Playbook 4.5](#45-rbac-api-key-oidc-tenant-isolation-403-access_denied)) |
 | `ERR_NOT_FOUND` | `404` | No | `NotFound` | Unknown table, missing `BACKUP_MANIFEST.json`, or nonexistent trace/media hash |
 | `ERR_PAYLOAD_TOO_LARGE` | `413` | No | `PayloadTooLarge` | Request or scatter fan-in exceeded configured byte/row guardrails; split into smaller batches |
-| `ERR_RESOURCE_EXHAUSTED` | `429` | **Yes** | `ResourceExhausted` | `--rate-limit-rps`, `--max-query-memory-mb`, or Stateless S3 async `DEFAULT_MAX_RETRY_BYTES` (32 MiB) backpressure; retry with exponential backoff + jitter. On OTLP/gRPC `Export`, maps to `UNAVAILABLE` (`14`). |
+| `ERR_RESOURCE_EXHAUSTED` | `429` | **Yes** | `ResourceExhausted` | `--rate-limit-rps`, `--max-query-memory-mb`, or Stateless S3 async `DEFAULT_MAX_RETRY_BYTES` (32 MiB) backpressure; retry with exponential backoff + jitter. On OTLP/gRPC `Export`, maps to `UNAVAILABLE` (`14`). With Stateless S3 async durability, a single batch whose estimated span bytes exceed a nonzero `TRAJECTDB_STATELESS_MAX_RETRY_BYTES` returns this error (`14` on OTLP/gRPC `Export`) on every attempt; split the batch instead of retrying it. |
 | `ERR_IO` | `500` (`503` on `/v1/traces`) | No (`Yes` on `/v1/traces`) | `Io` | Local disk full (`ENOSPC`), file descriptor exhaustion (`EMFILE`), or OS permission error ([Playbook 4.2](#42-disk-full-wal-growth-segment-bloat)). On OTLP `POST /v1/traces`, maps to retryable `503` + `Retry-After: 1` (and `UNAVAILABLE` on OTLP/gRPC) before durable commit. |
 | `ERR_CORRUPTION` | `500` | No | `Corruption` | CRC32C/BLAKE3 checksum failure, corrupt `TIER_MANIFEST.json`, or tampered backup ([Playbook 4.3](#43-crc32c-blake3-corruption-detected)) |
 | `ERR_CODEC` | `500` | No | `Codec` | Corrupt compressed block or incompatible encoding; run `CHECK TABLE` and `trajectdb scrub` |
@@ -241,7 +241,7 @@ In `--object-store-primary` mode, when the WAL still holds records between its l
 **Symptoms:** HTTP `403` `ERR_PERMISSION_DENIED`, ClickHouse `CH_ERR_ACCESS_DENIED` (`497`), `CH_ERR_AUTHENTICATION_FAILED` (`516`), or tenant queries returning `0` rows unexpectedly.
 
 **Diagnostics:**
-1. Query the tamper-evident, hash-chained SIEM audit log (admin key required) to inspect exact `actor`, `role`, `tenant`, `action`, and `deny` reason:
+1. Query the HMAC-SHA256 hash-chained SIEM audit log (admin key required; it detects edits made without its MAC key) to inspect exact `actor`, `role`, `tenant`, `action`, and `deny` reason:
    <!-- illustrative -->
    ```bash
    curl -sS "https://trajectdb.internal:4318/api/v1/audit/logs?limit=50" \

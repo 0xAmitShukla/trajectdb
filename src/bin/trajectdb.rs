@@ -10987,6 +10987,35 @@ fn http_admission_overrides(parsed: &ParsedArgs, mut cfg: HttpServerConfig) -> R
 mod tests {
     use super::*;
 
+    /// TRA-394 A-9: `serve` and `reader` pass these flags through `http_admission_overrides`
+    /// with `?`, so a malformed or zero value stops startup with InvalidArgument instead of
+    /// falling back to the derived default.
+    #[test]
+    fn http_admission_flags_reject_malformed_values() {
+        let flags = ["--http-max-queue", "--http-max-connections"];
+        for flag in flags {
+            for bad in ["2k", "0", "-1", "1.5"] {
+                let args = [flag.to_string(), bad.to_string()];
+                let parsed = ParsedArgs::parse(&args, &flags, &[]).unwrap();
+                let Err(err) =
+                    http_admission_overrides(&parsed, HttpServerConfig::new("127.0.0.1:0"))
+                else {
+                    panic!("{flag} {bad}: a malformed admission flag must be refused");
+                };
+                assert!(matches!(err, DbError::InvalidArgument(_)), "{flag} {bad}: {err:?}");
+                let expected = format!("invalid {flag} '{bad}' (expected a positive integer)");
+                assert!(err.to_string().contains(&expected), "{flag} {bad}: {err}");
+            }
+        }
+        let args: Vec<String> = ["--http-max-queue", "512", "--http-max-connections", "2048"]
+            .iter()
+            .map(|a| (*a).to_string())
+            .collect();
+        let parsed = ParsedArgs::parse(&args, &flags, &[]).unwrap();
+        let cfg = http_admission_overrides(&parsed, HttpServerConfig::new("127.0.0.1:0")).unwrap();
+        assert_eq!((cfg.max_queue_depth, cfg.max_connections), (Some(512), Some(2048)));
+    }
+
     #[test]
     fn generic_help_prints_only_the_requested_command_block() {
         let help = |cmd: &str, args: &[&str]| {

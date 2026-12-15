@@ -268,6 +268,17 @@ fn tra276_rejects_group_keys_and_aggregate_args_the_view_cannot_compute() {
             " and ",
         ),
         (
+            "mv_if_str_cmp",
+            "SELECT if(model > 'm', 'a', 'b') AS b, countState() AS c FROM spans GROUP BY b",
+            "numeric literal",
+        ),
+        (
+            "mv_if_col_cmp",
+            "SELECT if(input_tokens > output_tokens, 'a', 'b') AS b, countState() AS c \
+             FROM spans GROUP BY b",
+            "numeric literal",
+        ),
+        (
             "mv_gb_isnull",
             "SELECT countState() AS c FROM spans GROUP BY isNull(model)",
             "isnull",
@@ -368,5 +379,13 @@ fn tra276_rejects_group_keys_and_aggregate_args_the_view_cannot_compute() {
             vec![JsonValue::String("b".into()), JsonValue::Int(3)],
         ],
         "each span counts once per constant ARRAY JOIN value"
+    );
+    // The view must also match its own body run as a plain SELECT over the base table.
+    let base_aj = db
+        .query("SELECT k, count() FROM spans ARRAY JOIN ['a', 'b'] AS k GROUP BY k ORDER BY k")
+        .expect("query base constant ARRAY JOIN");
+    assert_eq!(
+        mv_aj.rows, base_aj.rows,
+        "constant ARRAY JOIN view must equal its base SELECT"
     );
 }

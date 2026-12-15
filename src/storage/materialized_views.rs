@@ -6853,7 +6853,7 @@ impl RowAccessor for ScoreAccessor<'_> {
             "value_cat" | "output_str" => sc.value_cat.clone().map(JsonValue::String),
             "source" => Some(JsonValue::String(sc.source.as_str().to_string())),
             "evaluator_version" => Some(JsonValue::String(sc.evaluator_version.clone())),
-            "rationale" => Some(JsonValue::String(sc.rationale.clone())),
+            "rationale" => Some(JsonValue::String(sc.display_rationale())),
             "experiment_id" => Some(JsonValue::String(sc.experiment_id.clone())),
             "dataset_item_id" => Some(JsonValue::String(sc.dataset_item_id.clone())),
             "created_at" | "created_ns" | "start_time" => {

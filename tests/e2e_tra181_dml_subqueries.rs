@@ -951,6 +951,64 @@ fn tra181_json_path_and_attributes_outer_refs_fail_closed() {
     );
 }
 
+/// Trace rows carry the merged span `attributes`, so a subquery over `traces` that reads
+/// `attributes->'k'` or `attributes.k` reads its own trace row. It is uncorrelated and must run
+/// for a custom-table target and for `spans`, not be rejected as correlated.
+#[test]
+fn tra181_traces_subquery_reading_attributes_is_not_rejected() {
+    let tmp = TempDirGuard::new("tra181_traces_attr");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+    let mut gone = mk_span("u1", "trace_attr_gone", 1_000);
+    gone.attributes
+        .insert("tag".into(), JsonValue::String("gone".into()));
+    let mut keep = mk_span("u2", "trace_attr_keep", 2_000);
+    keep.attributes
+        .insert("tag".into(), JsonValue::String("keep".into()));
+    let gone_tid = gone.trace_id.to_hex();
+    let keep_tid = keep.trace_id.to_hex();
+    db.ingest_spans(vec![gone, keep]).unwrap();
+    db.flush().unwrap();
+    db.query("CREATE TABLE lbl_tr (trace_id String, note String) ENGINE = MergeTree ORDER BY trace_id")
+        .unwrap();
+    db.query(&format!(
+        "INSERT INTO lbl_tr VALUES ('{gone_tid}', 'g'), ('{keep_tid}', 'k')"
+    ))
+    .unwrap();
+
+    // 1. `attributes->'tag'` over traces, custom-table target (which has no `attributes`).
+    db.query("DELETE FROM lbl_tr WHERE trace_id IN (SELECT trace_id FROM traces WHERE attributes->'tag' = 'gone')")
+        .unwrap_or_else(|e| panic!("traces subquery reading attributes->'tag' must run: {e}"));
+    assert_eq!(col_strings(&db, "SELECT note FROM lbl_tr ORDER BY note"), vec!["k"]);
+
+    // 2. `attributes.tag` over traces: not rejected, and it deletes exactly the rows whose trace
+    //    the same traces filter selects.
+    let count = |sql: &str| {
+        db.query(sql)
+            .unwrap_or_else(|e| panic!("SQL failed: {sql}: {e}"))
+            .rows[0][0]
+            .as_i64()
+            .unwrap_or_else(|| panic!("expected a count from {sql}"))
+    };
+    let selected = count("SELECT count() FROM traces WHERE attributes.tag = 'keep'");
+    let res = db
+        .query("DELETE FROM lbl_tr WHERE trace_id IN (SELECT trace_id FROM traces WHERE attributes.tag = 'keep')")
+        .unwrap_or_else(|e| panic!("traces subquery reading attributes.tag must run: {e}"));
+    assert_eq!(
+        res.rows[0][1].as_i64(),
+        Some(selected),
+        "affected rows must match the traces filter"
+    );
+    assert_eq!(count("SELECT count() FROM lbl_tr"), 1 - selected);
+
+    // 3. `attributes->'tag'` over traces with `spans` as the target.
+    db.query("DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM traces WHERE attributes->'tag' = 'gone')")
+        .unwrap_or_else(|e| panic!("traces subquery reading attributes->'tag' must run for spans: {e}"));
+    assert_eq!(
+        col_strings(&db, "SELECT name FROM spans ORDER BY name"),
+        vec!["trace_attr_keep"]
+    );
+}
+
 /// The live P0 shape: a self-referencing `DELETE FROM spans ... NOT IN (SELECT trace_id FROM
 /// spans WHERE user_id = 'u1')` deletes only the non-`u1` spans, memtable-only and flushed, in
 /// both the `NOT IN` and `NOT (... IN ...)` forms, and the deletion survives a reopen.

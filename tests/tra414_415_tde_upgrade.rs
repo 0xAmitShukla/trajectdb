@@ -7,11 +7,12 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use trajectdb::crypto::aead::{is_aead_envelope, KeyRing};
 use trajectdb::crypto::crc32c::crc32c;
 use trajectdb::engine::{DbConfig, TrajectDb};
-use trajectdb::error::Result;
+use trajectdb::error::{DbError, Result};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::Span;
 use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
@@ -249,5 +250,202 @@ fn tra414_upgrade_refused_while_cold_segments_are_detached() -> Result<()> {
     assert_eq!(cold_segment_keys(store.as_ref())?, plain_keys);
     let db = attached()?;
     assert_spans_readable(&db, &spans)?;
+    Ok(())
+}
+
+/// Every object in `store` with its bytes, in key order.
+fn object_snapshot(store: &dyn ObjectStore) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut keys = store.list("")?;
+    keys.sort();
+    keys.into_iter()
+        .map(|k| {
+            let bytes = store.get(&k)?;
+            Ok((k, bytes))
+        })
+        .collect()
+}
+
+/// TRA-414: on an `object_store_primary` node a flush publishes its segment to the shared
+/// object-store manifest and keeps it as a plaintext cold-remote segment. The upgrade does not
+/// update that manifest, so it is refused before anything changes: no key ring is installed,
+/// no object or local `MANIFEST` byte changes, and the node keeps serving reads and writes.
+#[test]
+fn tra414_upgrade_refused_on_object_store_primary_with_plaintext_cold_segment() -> Result<()> {
+    let scratch = Scratch::new("tra414_primary");
+    let data = scratch.0.join("data");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let mut cfg = config(&data);
+    cfg.cold_store = Some(store.clone());
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = "tra414-primary/shard-0".to_string();
+    let db = TrajectDb::open(cfg)?;
+    let spans: Vec<Span> = (1..=3).map(|i| span("alice", i)).collect();
+    db.ingest_spans(spans.clone())?;
+    db.flush()?;
+    let objects_before = object_snapshot(store.as_ref())?;
+    assert!(
+        objects_before.iter().any(|(k, _)| k.ends_with(".tseg")),
+        "precondition: the flush published a segment: {:?}",
+        objects_before.iter().map(|(k, _)| k).collect::<Vec<_>>()
+    );
+    let manifest_path = data.join("segments").join("MANIFEST");
+    let manifest_before = fs::read(&manifest_path)?;
+
+    let refused = db
+        .rotate_encryption_key(1, TDE_KEY)
+        .expect_err("the upgrade must be refused on an object_store_primary node");
+    assert!(
+        refused.to_string().contains("shared object-store manifest"),
+        "unexpected error: {refused}"
+    );
+    assert!(!db.has_key_ring(), "the refused upgrade must not install a key ring");
+    assert_eq!(
+        object_snapshot(store.as_ref())?,
+        objects_before,
+        "no object the shared manifest lists may be replaced or deleted"
+    );
+    assert_eq!(fs::read(&manifest_path)?, manifest_before, "the local MANIFEST changed");
+    assert_spans_readable(&db, &spans)?;
+    // The refusal happened before any store changed, so the node did not latch read-only.
+    db.ingest_spans(vec![span("bob", 4)])?;
+    Ok(())
+}
+
+/// In-memory object store whose `put` calls fail while `fail_puts` is set.
+struct FailingPutStore {
+    inner: InMemoryObjectStore,
+    fail_puts: AtomicBool,
+}
+
+impl FailingPutStore {
+    fn refuse(&self, key: &str) -> Result<()> {
+        if self.fail_puts.load(Ordering::Acquire) {
+            return Err(DbError::Storage(format!("injected put failure for '{key}'")));
+        }
+        Ok(())
+    }
+}
+
+impl ObjectStore for FailingPutStore {
+    fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+        self.refuse(key)?;
+        self.inner.put(key, data)
+    }
+    fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+        self.refuse(key)?;
+        self.inner.put_if_none_match(key, data)
+    }
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        self.inner.get(key)
+    }
+    fn head_size(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.head_size(key)
+    }
+    fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+        self.inner.last_modified_secs(key)
+    }
+    fn get_bounded(&self, key: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        self.inner.get_bounded(key, max_bytes)
+    }
+    fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+        self.inner.get_range(key, start, end_inclusive)
+    }
+    fn exists(&self, key: &str) -> Result<bool> {
+        self.inner.exists(key)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+}
+
+/// Open a plaintext store whose cold tier is a [`FailingPutStore`] and tier `spans` cold.
+fn open_with_failing_cold_store(
+    data: &Path,
+    spans: &[Span],
+) -> Result<(TrajectDb, Arc<FailingPutStore>)> {
+    let failing = Arc::new(FailingPutStore {
+        inner: InMemoryObjectStore::new(),
+        fail_puts: AtomicBool::new(false),
+    });
+    let store: Arc<dyn ObjectStore> = failing.clone();
+    let mut cfg = config(data);
+    cfg.cold_store = Some(store);
+    let db = TrajectDb::open(cfg)?;
+    tier_cold(&db, spans)?;
+    Ok((db, failing))
+}
+
+/// TRA-414: when the sealed copy of a cold segment cannot be uploaded, the upgrade fails before
+/// the local `MANIFEST` commit. The plaintext object keeps its key and bytes, no sealed object is
+/// left behind, `MANIFEST` is unchanged and every span stays readable.
+#[test]
+fn tra414_failed_cold_upload_keeps_plaintext_object_and_manifest() -> Result<()> {
+    let scratch = Scratch::new("tra414_failed_upload");
+    let data = scratch.0.join("data");
+    let spans: Vec<Span> = (1..=3).map(|i| span("alice", i)).collect();
+    let (db, failing) = open_with_failing_cold_store(&data, &spans)?;
+    let store: Arc<dyn ObjectStore> = failing.clone();
+    let plain_keys = cold_segment_keys(store.as_ref())?;
+    assert_eq!(plain_keys.len(), 1, "{plain_keys:?}");
+    let plain_bytes = store.get(&plain_keys[0])?;
+    let manifest_path = data.join("segments").join("MANIFEST");
+    let manifest_before = fs::read(&manifest_path)?;
+
+    failing.fail_puts.store(true, Ordering::Release);
+    let rotated = db.rotate_encryption_key(1, TDE_KEY);
+    failing.fail_puts.store(false, Ordering::Release);
+    let err = rotated.expect_err("the failed upload must fail the upgrade");
+    assert!(
+        err.to_string().contains("injected put failure for 'cold/"),
+        "the upgrade must fail on the sealed cold-segment upload: {err}"
+    );
+
+    assert_eq!(
+        cold_segment_keys(store.as_ref())?,
+        plain_keys,
+        "a failed upload must leave no sealed cold-segment object behind"
+    );
+    assert_eq!(
+        store.get(&plain_keys[0])?,
+        plain_bytes,
+        "the plaintext cold object must keep its bytes"
+    );
+    assert_eq!(fs::read(&manifest_path)?, manifest_before, "the local MANIFEST changed");
+    assert_spans_readable(&db, &spans)?;
+    Ok(())
+}
+
+/// TRA-414: a failure after the cold segment was re-encrypted and `MANIFEST` names the sealed
+/// copy (here an unreadable `ivf_exclusions.bin`, which the upgrade reseals near its end) must
+/// keep the plaintext object: a backup taken before the upgrade still names it.
+#[test]
+fn tra414_later_step_failure_keeps_plaintext_cold_object() -> Result<()> {
+    let scratch = Scratch::new("tra414_later_step");
+    let data = scratch.0.join("data");
+    let spans: Vec<Span> = (1..=3).map(|i| span("alice", i)).collect();
+    let (db, failing) = open_with_failing_cold_store(&data, &spans)?;
+    let store: Arc<dyn ObjectStore> = failing;
+    let plain_keys = cold_segment_keys(store.as_ref())?;
+    assert_eq!(plain_keys.len(), 1, "{plain_keys:?}");
+    let plain_bytes = store.get(&plain_keys[0])?;
+
+    fs::write(data.join("ivf_exclusions.bin"), b"not an exclusion journal")?;
+    let rotated = db.rotate_encryption_key(1, TDE_KEY);
+    assert!(rotated.is_err(), "the unreadable exclusion journal must fail the upgrade");
+
+    let keys_after = cold_segment_keys(store.as_ref())?;
+    assert_eq!(
+        keys_after.len(),
+        2,
+        "precondition: the sealed copy was uploaded before the failing step: {keys_after:?}"
+    );
+    assert!(
+        store.exists(&plain_keys[0])?,
+        "a failure after the re-encrypt must keep the plaintext cold object"
+    );
+    assert_eq!(store.get(&plain_keys[0])?, plain_bytes);
     Ok(())
 }

@@ -10121,7 +10121,10 @@ fn handle_get_annotations(
     }
 }
 
-fn parse_query_param(query: &str, key: &str) -> Option<String> {
+/// Value of the first `key` parameter in a raw query string. The name and the value are each
+/// percent-decoded once (`+` is a space) before the name is compared, case-sensitively. Every
+/// leader-side check of a request must find parameters this way, as the handler does (`TRA-364`).
+pub(crate) fn parse_query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
             && url_decode(k) == key
@@ -11642,6 +11645,13 @@ fn handle_admin_record_migration(
         return HttpResponse::json(200, JsonValue::Object(resp).to_canonical_string());
     }
 
+    // The statements below run as replicated apply, which skips the per-statement intent, so the
+    // whole migration takes one intent before anything runs (`TRA-88`). Applying a replicated
+    // copy of this request skips it, as any replicated apply does.
+    if let Err(e) = db.require_audit_intent(role, &format!("migration.record:{version}")) {
+        return HttpResponse::error_json(e.http_status(), &e.to_string());
+    }
+
     let started = std::time::Instant::now();
     let mut created_inverses: Vec<String> = Vec::new();
     let mut has_irreversible = false;
@@ -12076,6 +12086,10 @@ fn handle_admin_rollback_migration(
     let Ok(_mig_lock) = db.migration_exec_lock().lock() else {
         return HttpResponse::error_json(500, "migration execution lock poisoned");
     };
+    // One intent before any inverse statement runs or the record is removed (`TRA-88`).
+    if let Err(e) = db.require_audit_intent(role, &format!("migration.rollback:{version}")) {
+        return HttpResponse::error_json(e.http_status(), &e.to_string());
+    }
     let mut rolled_back_stmts = 0usize;
     let rb_session = format!(
         "__admin_mig_rb_{}_{}__",

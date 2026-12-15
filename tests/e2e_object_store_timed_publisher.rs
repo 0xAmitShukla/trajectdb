@@ -6,6 +6,7 @@
 //! timer: a small batch reaches a read-only replica on its own, an idle publisher publishes
 //! nothing, and the thread stops promptly when asked.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,6 +59,23 @@ fn quiet_spans(ids: std::ops::RangeInclusive<u64>) -> Vec<Span> {
     .collect()
 }
 
+/// Name and size of every entry in `dir`, without in-progress `.tmp.` staging files and the
+/// `ARCHIVE_INDEX.tmp` rewrite; empty when `dir` does not exist.
+fn dir_listing(dir: &Path) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".tmp.") || name.ends_with(".tmp") {
+                continue;
+            }
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            out.insert(name, len);
+        }
+    }
+    out
+}
+
 fn span_count(db: &TrajectDb) -> i64 {
     let res = db.query("SELECT COUNT(*) FROM spans").expect("count spans");
     match res.rows.first().and_then(|row| row.first()) {
@@ -104,6 +122,8 @@ fn quiet_object_store_writer_reaches_reader_without_manual_flush() {
         writer.has_unflushed_writes(),
         "spans in the active memtable are pending publication"
     );
+    let archive_dir = writer_dir.path().join("wal_archive");
+    let archive_before_publish = dir_listing(&archive_dir);
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let publisher =
@@ -118,12 +138,36 @@ fn quiet_object_store_writer_reaches_reader_without_manual_flush() {
     }
     let published = observed == 5;
 
-    // Once published, an idle publisher must not commit further manifests.
+    // Once published, an idle publisher must not commit further manifests or archive WAL.
     let mut idle_epoch_stable = true;
+    let mut idle_archive = None;
     if published {
+        // The timed flush archives its WAL segment after committing the manifest the reader
+        // saw. Wait for that archive write, then for the listing to settle, so the idle
+        // window below starts after the publishing flush has finished.
+        let settle_deadline = Instant::now() + Duration::from_secs(10);
+        // Appending to `ARCHIVE_INDEX` is the archive's last write, so wait for it to grow.
+        let index_before = archive_before_publish.get("ARCHIVE_INDEX").copied().unwrap_or(0);
+        let mut settled = dir_listing(&archive_dir);
+        while settled.get("ARCHIVE_INDEX").copied().unwrap_or(0) <= index_before
+            && Instant::now() < settle_deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            settled = dir_listing(&archive_dir);
+        }
+        loop {
+            std::thread::sleep(Duration::from_millis(150));
+            let next = dir_listing(&archive_dir);
+            let stable = next == settled;
+            settled = next;
+            if stable || Instant::now() >= settle_deadline {
+                break;
+            }
+        }
         let epoch = reader.reader_manifest_epoch();
         std::thread::sleep(Duration::from_millis(600));
         idle_epoch_stable = reader.reader_manifest_epoch() == epoch;
+        idle_archive = Some((settled, dir_listing(&archive_dir)));
     }
     let pending_after = writer.has_unflushed_writes();
 
@@ -143,6 +187,12 @@ fn quiet_object_store_writer_reaches_reader_without_manual_flush() {
         idle_epoch_stable,
         "an idle publisher must not publish new manifests"
     );
+    if let Some((before_idle, after_idle)) = idle_archive {
+        assert_eq!(
+            after_idle, before_idle,
+            "an idle publisher must not archive WAL segments (wal_archive names and sizes)"
+        );
+    }
 }
 
 #[test]

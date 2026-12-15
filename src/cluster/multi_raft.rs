@@ -2067,7 +2067,10 @@ impl ShardSnapshotPayload {
             )));
         }
         let applied_index = v.get("applied_index").and_then(|x| x.as_u64()).unwrap_or(0);
-        let fencing_term = v.get("fencing_term").and_then(|x| x.as_u64()).unwrap_or(0);
+        // Leaders write their own term here as a plain integer; anything else is refused like
+        // any other malformed Raft term (`TRA-65`).
+        let fencing_term =
+            parse_optional_strict_raft_term(&v, "fencing_term", "multi-raft snapshot")?;
         let fencing_leader_id = v
             .get("fencing_leader_id")
             .and_then(|x| x.as_u64())
@@ -2380,7 +2383,8 @@ impl SnapshotStreamChunk {
             .and_then(|x| x.as_u64())
             .unwrap_or(1) as usize;
         let applied_index = v.get("applied_index").and_then(|x| x.as_u64()).unwrap_or(0);
-        let fencing_term = v.get("fencing_term").and_then(|x| x.as_u64()).unwrap_or(0);
+        let fencing_term =
+            parse_optional_strict_raft_term(&v, "fencing_term", "stream snapshot chunk")?;
         let fencing_leader_id = v
             .get("fencing_leader_id")
             .and_then(|x| x.as_u64())
@@ -4002,11 +4006,10 @@ impl ShardRaftGroup {
                 req.last_included_index,
             )?;
             record_applied(req.last_included_index);
-            self.record_observed_term(
-                req.term.max(parsed.fencing_term),
-                req.leader_id,
-                req.last_included_index,
-            );
+            // Only the window-checked RPC term reaches the fencing guard. The payload's own
+            // `fencing_term` is the term its leader held when it built the snapshot, never above
+            // `req.term` for an honest leader, and it has no jump bound (`TRA-65`).
+            self.record_observed_term(req.term, req.leader_id, req.last_included_index);
             self.commit_cv.notify_all();
             drop(_apply_guard);
             // Apply any committed suffix entries after the snapshot!
@@ -4348,11 +4351,9 @@ impl ShardRaftGroup {
                 req.last_included_index,
             )?;
             record_applied(req.last_included_index);
-            self.record_observed_term(
-                req.term.max(session.fencing_term),
-                req.leader_id,
-                req.last_included_index,
-            );
+            // As on the single-shot path: the chunk's `fencing_term` stays out of the fencing
+            // guard, which records only the window-checked RPC term (`TRA-65`).
+            self.record_observed_term(req.term, req.leader_id, req.last_included_index);
             self.commit_cv.notify_all();
             drop(_apply_guard);
             let _ = self.apply_committed();
@@ -5421,14 +5422,8 @@ impl ShardRaftGroup {
                                 })
                                 .unwrap_or_default()
                         } else {
-                            let q_part = pending_query.split('&').find_map(|pair| {
-                                let (k, v) = pair.split_once('=')?;
-                                if k.eq_ignore_ascii_case("query") {
-                                    Some(crate::server::routes::url_decode(v))
-                                } else {
-                                    None
-                                }
-                            });
+                            let q_part =
+                                crate::server::routes::parse_query_param(&pending_query, "query");
                             let b_part = crate::codec::base64::base64_decode(&pending_body_b64)
                                 .ok()
                                 .and_then(|raw| String::from_utf8(raw).ok())
@@ -5740,10 +5735,7 @@ impl ShardRaftGroup {
         let is_clickhouse_sql = req.path == "/"
             && (method == "POST"
                 || (method == "GET"
-                    && req
-                        .query
-                        .split('&')
-                        .any(|pair| pair.starts_with("query="))));
+                    && crate::server::routes::parse_query_param(&req.query, "query").is_some()));
         if principal.resolved_role.is_some() && !principal.is_admin {
             let is_sql_or_allowed_read = is_clickhouse_sql
                 || path == "/api/v1/query"
@@ -5855,14 +5847,7 @@ impl ShardRaftGroup {
                     })
                     .unwrap_or_default()
             } else {
-                let qp = req.query.split('&').find_map(|pair| {
-                    let (k, v) = pair.split_once('=')?;
-                    if k.eq_ignore_ascii_case("query") {
-                        Some(crate::server::routes::url_decode(v))
-                    } else {
-                        None
-                    }
-                });
+                let qp = crate::server::routes::parse_query_param(&req.query, "query");
                 let body_txt = std::str::from_utf8(&req.body).unwrap_or("").trim();
                 match qp {
                     Some(q) if body_txt.is_empty() => q,
@@ -10693,31 +10678,6 @@ fn replicated_query_body_omitted_dynamic_defaults(
     omitted
 }
 
-fn decode_query_param_val(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-        } else if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            )
-        {
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Count how many statements in `sql_text` are `PROMOTE TRACES ... TO DATASET <target_name>`.
 fn count_sql_promotes_for_dataset(sql_text: &str, target_name: &str) -> usize {
     if !sql_text.to_ascii_lowercase().contains("promote") {
@@ -11093,17 +11053,8 @@ fn parse_ch_jsoneachrow_insert(
         };
         (Some(first_line.to_string()), rest)
     } else {
-        let q_decoded = query
-            .split('&')
-            .find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                if k.eq_ignore_ascii_case("query") {
-                    Some(decode_query_param_val(v))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default();
+        let q_decoded =
+            crate::server::routes::parse_query_param(query, "query").unwrap_or_default();
         if q_decoded
             .trim_start()
             .get(..6)
@@ -11119,17 +11070,7 @@ fn parse_ch_jsoneachrow_insert(
     let effective_header = if !header_src.is_empty() {
         header_src.to_string()
     } else {
-        query
-            .split('&')
-            .find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                if k.eq_ignore_ascii_case("query") {
-                    Some(decode_query_param_val(v))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default()
+        crate::server::routes::parse_query_param(query, "query").unwrap_or_default()
     };
     let upper = effective_header.to_ascii_uppercase();
     if !upper.contains("FORMAT JSONEACHROW") {
@@ -11188,14 +11129,7 @@ fn replicated_http_write_sql(path: &str, query: &str, body: &[u8]) -> Option<Str
             .map(str::to_string);
     }
     if path == "/" {
-        let from_param = query.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            if k.eq_ignore_ascii_case("query") {
-                Some(decode_query_param_val(v))
-            } else {
-                None
-            }
-        });
+        let from_param = crate::server::routes::parse_query_param(query, "query");
         return Some(from_param.unwrap_or_else(|| body_str.to_string()));
     }
     None
@@ -11222,6 +11156,9 @@ fn pre_check_http_write_container_text(
             .custom_tables()
             .reject_undecodable_container_rows(&table_name, &rows);
     }
+    if path == "/api/v1/admin/migrations/record" {
+        return pre_check_migration_container_text(db, body);
+    }
     let Some(sql) = replicated_http_write_sql(path, query, body) else {
         return Ok(());
     };
@@ -11236,6 +11173,70 @@ fn pre_check_http_write_container_text(
         }
         Err(_) => Ok(()),
     }
+}
+
+/// TRA-238: the leader-side `pre_check_container_text` for a migration recorded through the
+/// coordinator (`POST /api/v1/admin/migrations/record`). Its statements are logged as one
+/// replicated HTTP entry and applied with the permissive coercion, so they are checked before
+/// the proposal, read as the migration handler reads them: `statements: [...]`, else `sql` split
+/// into statements. The check reads the current schema, so it stops at the first statement
+/// other than `INSERT`, `UPDATE` or `ALTER TABLE ... UPDATE`, which may change that schema for
+/// the statements after it; those are left to the apply path. A body the handler answers
+/// without running any statement (no JSON, no version, a version already recorded, a statement
+/// that does not parse) is left to the handler unchanged.
+fn pre_check_migration_container_text(db: &TrajectDb, body: &[u8]) -> Result<()> {
+    use crate::query::ast::{AlterTableAction, Statement};
+    let Some(parsed) = std::str::from_utf8(body)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+    else {
+        return Ok(());
+    };
+    let Some(version) = parsed
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    if matches!(db.migrations().get_applied(version), Ok(Some(_))) {
+        return Ok(());
+    }
+    let sqls: Vec<String> = if let Some(arr) = parsed.get("statements").and_then(|v| v.as_array())
+    {
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else if let Some(sql) = parsed.get("sql").and_then(|v| v.as_str()) {
+        crate::storage::migrations::split_sql_statements(sql)
+    } else {
+        return Ok(());
+    };
+    let mut stmts = Vec::with_capacity(sqls.len());
+    for sql in &sqls {
+        match crate::query::parser::parse_query(sql) {
+            Ok(stmt) => stmts.push(stmt),
+            Err(_) => return Ok(()),
+        }
+    }
+    for stmt in &stmts {
+        let keeps_schema = match stmt {
+            Statement::InsertInto { .. } | Statement::UpdateTable { .. } => true,
+            Statement::AlterTable { actions, .. } => actions
+                .iter()
+                .all(|action| matches!(action, AlterTableAction::Update { .. })),
+            _ => false,
+        };
+        if !keeps_schema {
+            break;
+        }
+        crate::query::executor::pre_check_container_text(db, stmt)?;
+    }
+    Ok(())
 }
 
 fn parse_group_route(path: &str) -> Option<(u32, &str)> {
@@ -12373,6 +12374,36 @@ mod tests {
         ))
     }
 
+    /// TRA-364: the leader pre-checks find the ClickHouse `query` parameter the way the apply-time
+    /// handler does, by decoding the name once and comparing it case-sensitively.
+    #[test]
+    fn tra364_leader_finds_the_query_parameter_by_its_decoded_name() {
+        let encoded = "INSERT+INTO+t+VALUES+%281%29";
+        let sql = "INSERT INTO t VALUES (1)";
+        // `%71uery` decodes to `query`: the handler runs this SQL, so the leader must see it.
+        let name_encoded = format!("%71uery={encoded}");
+        assert_eq!(
+            crate::server::routes::parse_query_param(&name_encoded, "query").as_deref(),
+            Some(sql)
+        );
+        assert_eq!(
+            replicated_http_write_sql("/", &name_encoded, b""),
+            Some(sql.to_string())
+        );
+        // `QUERY` is not the handler's parameter: the handler reads the body, and so must the leader.
+        let upper = format!("QUERY={encoded}");
+        assert_eq!(crate::server::routes::parse_query_param(&upper, "query"), None);
+        assert_eq!(
+            replicated_http_write_sql("/", &upper, b"SELECT 1"),
+            Some("SELECT 1".to_string())
+        );
+        // Positive control: the plain name, with the value decoded once.
+        assert_eq!(
+            replicated_http_write_sql("/", "query=SELECT%20%2541", b""),
+            Some("SELECT %41".to_string())
+        );
+    }
+
     #[test]
     fn replicated_purges_use_the_logged_floor_for_filter_sql_and_http() -> Result<()> {
         let tid = TraceId::new_random();
@@ -12633,6 +12664,112 @@ mod tests {
         assert_eq!(follower.last_applied_index(), 1);
         assert!(!db.is_multi_raft_apply_halted());
         assert_eq!(count()?, Some(0), "the user's cold span must be erased after the store is attached");
+        drop(follower);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// TRA-207: the detached remote Eval SST blocker through the follower apply loop. A score
+    /// published to an object-store-primary prefix leaves only a `remote_sst` entry on local
+    /// disk. Reopened without the store, the replica cannot plan a user erasure: a committed
+    /// DELETE USER halts the shard with `applied_index` unchanged, and the same committed entry
+    /// applies once the operator attaches the store.
+    #[test]
+    fn follower_erasure_blocker_halts_shard_until_remote_eval_ssts_are_attached() -> Result<()> {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        let dir = temp_dir("gdpr_detached_eval_follower");
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let primary_cfg = |cold_store: Option<Arc<dyn ObjectStore>>| {
+            let mut cfg = DbConfig::new(dir.join("db"));
+            cfg.object_store_primary = true;
+            cfg.object_store_prefix = "tra207_eval".into();
+            cfg.cold_store = cold_store;
+            cfg
+        };
+        {
+            // Scores only: a span would also leave a detached cold segment, and that blocker
+            // fires first.
+            let db = TrajectDb::open(primary_cfg(Some(store.clone())))?;
+            let now = now_unix_nanos();
+            db.put_score(EvalScore {
+                score_id: "sc-tra207-eval".into(),
+                trace_id: TraceId::new_random(),
+                span_id: None,
+                name: "accuracy".into(),
+                value_num: Some(0.9),
+                value_bool: None,
+                value_cat: None,
+                source: crate::model::eval::ScoreSource::LlmJudge,
+                evaluator_version: "v1".into(),
+                rationale: String::new(),
+                experiment_id: String::new(),
+                dataset_item_id: String::new(),
+                created_ns: now,
+                version_ns: now,
+            })?;
+            db.flush()?;
+        }
+        let lsm_manifest = fs::read_to_string(dir.join("db").join("eval_lsm").join("LSM_MANIFEST"))?;
+        assert!(
+            lsm_manifest.contains("remote_sst="),
+            "the flush must publish the score SST and keep only its remote entry: {lsm_manifest}"
+        );
+        // Reopen without the store: the Eval SSTs are now detached on this node only.
+        let db = Arc::new(TrajectDb::open(primary_cfg(None))?);
+        // A direct caller sees the Eval SST blocker, not the cold-segment one.
+        assert!(matches!(
+            db.delete_user_data("u-eval"),
+            Err(DbError::Storage(ref m)) if m.contains("remote Eval SSTs")
+        ));
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_string());
+        let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            peers,
+            dir.join("follower_raft"),
+            db.clone(),
+        ))?;
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::DeleteByFilter {
+                    fencing_term: 1,
+                    trace_id: None,
+                    user_id: Some("u-eval".into()),
+                }
+                .to_bytes(),
+            }],
+            leader_commit: 1,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae)?;
+        assert!(resp.success && should_apply);
+        for attempt in 0..2 {
+            let err = follower
+                .apply_committed()
+                .expect_err("detached remote Eval SSTs must halt follower apply");
+            assert!(
+                matches!(err, DbError::Storage(ref m) if m.contains("remote Eval SSTs")),
+                "attempt {attempt}: {err:?}"
+            );
+            assert_eq!(
+                follower.last_applied_index(),
+                0,
+                "attempt {attempt}: applied_index must not move past the erasure"
+            );
+            assert!(db.is_multi_raft_apply_halted(), "attempt {attempt}: the shard must report halted");
+        }
+        db.attach_cold_object_store(store.clone())?;
+        follower.apply_committed()?;
+        assert_eq!(follower.last_applied_index(), 1);
+        assert!(!db.is_multi_raft_apply_halted());
         drop(follower);
         drop(db);
         let _ = fs::remove_dir_all(dir);
@@ -13937,6 +14074,84 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// TRA-65: a snapshot payload carries its own `fencing_term`. A single-shot or streamed
+    /// install with an in-window RPC term records only that RPC term in the fencing guard, even
+    /// when the payload says `MAX_RAFT_TERM`, and a payload term that is not a plain JSON integer
+    /// is refused before anything is installed.
+    #[test]
+    fn test_tra65_snapshot_payload_fencing_term_never_reaches_the_fencing_guard() -> Result<()> {
+        for streamed in [false, true] {
+            let dir = temp_dir("tra65_payload_fencing_term");
+            let group = purge_test_group(&dir)?;
+            let term = group.runtime.lock().unwrap().node.current_term + 1;
+            let fence_before = group.fencing_guard.highest_term(7);
+            assert!(fence_before < term, "streamed={streamed}: fixture guard {fence_before}");
+            let data = if streamed {
+                SnapshotStreamChunk {
+                    snapshot_format_version: 2,
+                    shard_id: 7, chunk_seq: 0, total_chunks: 1, applied_index: 2,
+                    fencing_term: MAX_RAFT_TERM, fencing_leader_id: 2,
+                    spans: Vec::new(), scores: Vec::new(),
+                    custom_tables_json: None, custom_tables_chunk_json: None,
+                    keyed_tables_json: None, builtin_schema_extensions_json: None,
+                    databases_json: None, mv_catalog_json: None, dictionaries_json: None,
+                }
+                .to_bytes()
+            } else {
+                ShardSnapshotPayload {
+                    shard_id: 7, applied_index: 2,
+                    fencing_term: MAX_RAFT_TERM, fencing_leader_id: 2,
+                    spans: Vec::new(), scores: Vec::new(),
+                    custom_tables_json: None, keyed_tables_json: None,
+                    builtin_schema_extensions_json: None, databases_json: None,
+                    mv_catalog_json: None, dictionaries_json: None,
+                }
+                .to_bytes()
+            };
+            // A stream chunk names its position and count; a single-shot payload its byte length.
+            let total_len = if streamed { 1 } else { data.len() };
+            let req = InstallSnapshotReq {
+                term, leader_id: 2, last_included_index: 2, last_included_term: term, data,
+            };
+            let resp = group.handle_install_snapshot_chunk(&req, 0, total_len, true)?;
+            assert!(resp.success, "streamed={streamed}: the install itself is valid");
+            assert_eq!(group.status()?.snapshot_index, 2, "streamed={streamed}: installed");
+            assert_eq!(group.runtime.lock().unwrap().node.current_term, term);
+            assert_eq!(
+                group.fencing_guard.highest_term(7),
+                term,
+                "streamed={streamed}: only the RPC term may reach the fencing guard, never the \
+                 payload's fencing_term"
+            );
+            drop(group);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // A payload term sent as a string is not a Raft term: both forms are refused.
+        for streamed in [false, true] {
+            let dir = temp_dir("tra65_payload_fencing_term_string");
+            let group = purge_test_group(&dir)?;
+            let term = group.runtime.lock().unwrap().node.current_term + 1;
+            let fence_before = group.fencing_guard.highest_term(7);
+            let tag = if streamed { SNAPSHOT_STREAM_CHUNK_TAG } else { SNAPSHOT_FORMAT_TAG };
+            let data = format!(
+                r#"{{"format":"{tag}","snapshot_format_version":2,"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":2,"fencing_term":"{MAX_RAFT_TERM}","fencing_leader_id":2,"spans":[]}}"#
+            )
+            .into_bytes();
+            let total_len = if streamed { 1 } else { data.len() };
+            let req = InstallSnapshotReq {
+                term, leader_id: 2, last_included_index: 2, last_included_term: term, data,
+            };
+            let resp = group.handle_install_snapshot_chunk(&req, 0, total_len, true)?;
+            assert!(!resp.success, "streamed={streamed}: a string fencing_term must be refused");
+            assert_eq!(group.status()?.snapshot_index, 0, "streamed={streamed}: nothing installed");
+            assert_eq!(group.fencing_guard.highest_term(7), fence_before);
+            drop(group);
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_tra325_unknown_committed_op_halts_apply_without_advancing_index() {
         let dir = temp_dir("tra325_unknown_op_halt");
@@ -15128,6 +15343,39 @@ mod tests {
             ),
             "proposed HTTP SQL update",
         );
+        // A migration recorded through the coordinator is logged as a replicated HTTP entry, so
+        // its statements get the same check in either body form (`statements` or `sql`).
+        let migrate = |body: &str| {
+            pre_check_http_write_container_text(
+                &db,
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "",
+                body.as_bytes(),
+            )
+        };
+        expect_dimension_error(
+            migrate(
+                r#"{"version":"238a","statements":["UPDATE t238 SET note = 'b' WHERE id = 1","UPDATE t238 SET embedding = [1, 2, 3] WHERE id = 1"]}"#,
+            ),
+            "proposed migration statements",
+        );
+        expect_dimension_error(
+            migrate(
+                r#"{"version":"238b","sql":"UPDATE t238 SET note = 'b' WHERE id = 1; ALTER TABLE t238 UPDATE embedding = [1, -2, 3] WHERE id = 1"}"#,
+            ),
+            "proposed migration sql",
+        );
+        migrate(
+            r#"{"version":"238c","statements":["UPDATE t238 SET embedding = [1, -2, 3.5, 4] WHERE id = 1"]}"#,
+        )
+        .expect("a 4-element vector passes the migration check");
+        // A statement that can change the schema ends the check: later statements are not
+        // judged against the schema it replaces, and are left to the apply path.
+        migrate(
+            r#"{"version":"238d","statements":["ALTER TABLE t238 MODIFY COLUMN embedding Vector(3)","UPDATE t238 SET embedding = [1, 2, 3] WHERE id = 1"]}"#,
+        )
+        .expect("statements after a schema change are left to the apply path");
         for sql in [
             "UPDATE t238 SET embedding = [1, -2, 3.5, 4] WHERE id = 1",
             "ALTER TABLE t238 UPDATE embedding = [0.5, 0.5, 0.5, 0.5] WHERE id = 1",

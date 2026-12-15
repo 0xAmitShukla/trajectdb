@@ -9,7 +9,7 @@
 
 TrajectDB is **purpose-built and deeply optimized for LLM/AI agent trajectories, multi-turn conversations, evaluations, embeddings, cognitive memory, voice AI, robotics streams, and RLVR** — while giving you **ClickHouse-style table engines, 28+ SQL data types, versioned migrations, `system.*` introspection, and zero-rewrite online schema flexibility** so you are never locked into a fixed telemetry stream.
 
-Engineered in Rust (default `full` build uses 12 audited crates including `ring` and `zstd-sys`, links dynamically against `glibc` in `Dockerfile`, and is verified in CI for `0` known RustSec advisories via `cargo audit` / `cargo deny`; only `--no-default-features --features edge` is a zero-dependency pure-Rust build) for frontier AI labs, multi-tenant enterprise platforms, ClickHouse Native TCP (`:9000`) & HTTP cutovers, and zero-local-segment stateless S3 deployments, TrajectDB replaces **ClickHouse analytics/observability + standalone PeerDB/Debezium/Temporal CDC workers + Vector DB + Search Cluster + Trajectory Dedup Store + Media Blob Workers + Spark/Iceberg ETL glue** in a single binary **backed by** NVMe and disaggregated S3/GCS/MinIO object storage (it does not replace object storage itself) and consuming from existing Kafka/NATS brokers — writing telemetry/evals directly with zero CDC while keeping PostgreSQL as OLTP source of truth and mirroring Postgres-owned tables natively via **`trajectdb pg-mirror`** *(available on `main` / upcoming `v1.13.0`)*. See [Migration Guide](MIGRATION_CLICKHOUSE.md) and [Table Engines](reference/table-engines.md) for documented ClickHouse parity (first-class `ASOF [LEFT] JOIN` and enforced custom-table `.ctseg` `TTL` delete rules, applied on compaction, are supported; custom-table `PROJECTION` DDL remains metadata-only).
+Engineered in Rust (default `full` build has 12 direct dependencies, compiles C code through the transitive `ring` and `zstd-sys` crates, links `glibc` dynamically on Linux, and is verified in CI for `0` known RustSec advisories via `cargo audit` / `cargo deny`; only `--no-default-features --features edge` is a zero-dependency pure-Rust build) for frontier AI labs, multi-tenant enterprise platforms, ClickHouse Native TCP (`:9000`) & HTTP cutovers, and zero-local-segment stateless S3 deployments, TrajectDB replaces **ClickHouse analytics/observability + standalone PeerDB/Debezium/Temporal CDC workers + Vector DB + Search Cluster + Trajectory Dedup Store + Media Blob Workers + Spark/Iceberg ETL glue** in a single binary **backed by** NVMe and disaggregated S3/GCS/MinIO object storage (it does not replace object storage itself) and consuming from existing Kafka/NATS brokers — writing telemetry/evals directly with zero CDC while keeping PostgreSQL as OLTP source of truth and mirroring Postgres-owned tables natively via **`trajectdb pg-mirror`** *(in the 1.12.0 release)*. See [Migration Guide](MIGRATION_CLICKHOUSE.md) and [Table Engines](reference/table-engines.md) for documented ClickHouse parity (first-class `ASOF [LEFT] JOIN` and enforced custom-table `.ctseg` `TTL` delete rules, applied on compaction, are supported; custom-table `PROJECTION` DDL remains metadata-only).
 
 !!! note "Development documentation"
     Check the [release notes](releases/index.md) against your installed binary. These pages describe the current source tree, including changes that may be absent from a release package.
@@ -30,12 +30,12 @@ flowchart TB
     Clients["Clients & Protocols\nClickHouse Native TCP (:9000, TLS 1.3, LZ4+CityHash128) | ClickHouse HTTP (:4318/, ?param_*, JSONCompact)\nOTLP & Arrow Flight SQL gRPC (:4317) | PGwire v3.0 (:5432, psql/Grafana/Superset/DBeaver) | MCP (:4318/mcp) | Py/TS/Go SDKs"]
 
     subgraph Security["Enterprise Security & Governance (Rust + Audited Crypto Crates)"]
-        Sec["OIDC RS256-2048+/HS256 SSO | Lock-Free O(1) BLAKE3 Auth & Live Per-Query TCP Re-Auth\nCross-Tenant SpanLwwKey & Tenant Write RLS | Cloud KMS (AWS/GCP/Vault/Local) | BLAKE3 SIEM Audit (JSONL/CEF)"]
+        Sec["OIDC RS256-2048+/HS256 SSO | Lock-Free O(1) BLAKE3 Auth & Live Per-Query TCP Re-Auth\nCross-Tenant SpanLwwKey & Tenant Write RLS | Cloud KMS (AWS/GCP/Vault/Local) | HMAC-SHA256 SIEM Audit (JSONL/CEF)"]
     end
 
     subgraph Control["Distributed Serving & Multi-Raft Consensus"]
         Coord["Distributed Coordinator (mTLS + ClickHouse TCP :9000)\nSingle-Shard Trace Routing | Cluster DDL & Migration Broadcast | Arrow IPC Gather/Merge\nDremel V2 HLL++/DDSketch | ClickHouse POST / Routing | ShardLeaderRouter"]
-        Raft["Multi-Raft Per-Shard Quorum & Control Plane (mTLS)\nStreaming Snapshots v2 (>512 MiB, ~1–2 MiB batches) | Schema-Evolution, Custom Table, MV & Dict Replication | FencingGuard"]
+        Raft["Multi-Raft Per-Shard Quorum & Control Plane (mTLS)\nStreaming Snapshots v2 (~1–2 MiB batches, 96 MiB raw cap per chunk) | Schema-Evolution, Custom Table, MV & Dict Replication | FencingGuard"]
     end
 
     subgraph Engine["Storage Shard Engine (Single Rust Binary)"]
@@ -69,12 +69,12 @@ flowchart TB
 | Guide | What You Will Learn |
 | :--- | :--- |
 | [Installation & System Tuning](getting-started/installation.md) | Source build (`cargo`), prebuilt checksummed binaries, Docker, Docker Compose, Kubernetes Helm, network ports, and Linux/macOS `sysctl`/`ulimit` tuning. |
-| [5-Minute Quickstart](getting-started/quickstart.md) | End-to-end walkthrough: ingest LLM spans via JSON/OTLP/ClickHouse HTTP & TCP (`:9000`), create custom `.ctseg` tables, open **TrajectDB Studio**, evolve schemas with `ALTER TABLE`, run `trajectdb migrate`, inspect `system.*`, and execute atomic BLAKE3 `BACKUP`/`RESTORE`. |
+| [Quickstart](getting-started/quickstart.md) | End-to-end walkthrough: ingest LLM spans via JSON/OTLP/ClickHouse HTTP & TCP (`:9000`), create custom `.ctseg` tables, open **TrajectDB Studio**, evolve schemas with `ALTER TABLE`, run `trajectdb migrate`, inspect `system.*`, and execute atomic BLAKE3 `BACKUP`/`RESTORE`. |
 | [TrajectDB Studio (Browser IDE)](guides/trajectdb-studio.md) | Independent 1-command pgAdmin-style browser IDE: multi-server connection manager, Object Explorer, multi-tab SQL workbench with autocomplete & `EXPLAIN`, visual table designer, CSV/NDJSON importer, SVG charts, Parquet export, and hybrid vector/BM25 playground. |
 | [Developer Cookbook & Cheat Sheet](guides/developer-cheatsheet.md) | Single-page copy-paste reference for CLI, Studio, HTTP SQL, `psql`, `clickhouse-client`, JSON shredding, hybrid vector/BM25 `RRF`, Parquet export, and storage inspection. |
 | [Core Concepts](getting-started/concepts.md) | Traces/Spans/Trajectories, Merkle-DAG prefix dedup, dual `.tseg` + `.ctseg` storage, zero-rewrite `col_id` evolution, `ReplacingMergeTree` LWW & tombstones, MVs, Dictionaries, and Single-Node vs. Multi-Raft vs. Stateless S3. |
 | [SDKs & Ingestion Pipelines](getting-started/sdks-and-ingestion.md) | Copy-paste integrations for Python, TypeScript, Go, `clickhouse_driver`, `clickhouse-client`, `psql`, OTLP/OpenInference, LiveKit voice, LeRobot v3 robotics, multimodal blobs/images, Arrow Flight SQL, and Grafana. |
-| [Zero-SDK Quickstart](getting-started/connect.md) | Protocol-first workflows (`clickhouse-client`, `curl`, `psql`, OTLP, Arrow, MCP) with zero client libraries. |
+| [Connect a Client](getting-started/connect.md) | Protocol-first workflows (`clickhouse-client`, `curl`, `psql`, OTLP, Arrow, MCP) with zero client libraries. |
 | [ClickHouse Migration Guide](MIGRATION_CLICKHOUSE.md) | 1:1 drop-in cutover from ClickHouse + PostgreSQL stacks using Native TCP `:9000`, `clickhouse_to_trajectdb.py`, and dual-write validation. |
 
 ---
@@ -110,7 +110,7 @@ flowchart TB
 
 | Reference | What You Will Learn |
 | :--- | :--- |
-| [CLI Reference (`trajectdb`)](interfaces/cli-reference.md) | Every subcommand (`serve`, `reader`, `coordinator`, `pg-mirror` *(main / upcoming `v1.13.0`)*, `migrate {up\|status\|validate\|plan}`, `backup`, `restore`, `verify-backup`, `doctor`, `query`, `shell`, `compact`, `check-table`, `gc`), flag, default, and `TRAJECTDB_*` environment variable. |
+| [CLI Reference (`trajectdb`)](interfaces/cli-reference.md) | Every subcommand (`serve`, `reader`, `coordinator`, `pg-mirror`, `migrate {up\|status\|validate\|plan}`, `backup`, `restore`, `verify-backup`, `doctor`, `query`, `shell`, `compact`, `check-table`, `gc`), flag, default, and `TRAJECTDB_*` environment variable. |
 | [HTTP & REST API Reference](interfaces/http-rest-api.md) | Complete REST API & ClickHouse HTTP (`/`) reference: auth headers, RBAC, output formats (`JSON`, `JSONCompact`, `JSONEachRow`, `TSV`, `CSV`, `Pretty`), query params, admin/migration endpoints, MCP JSON-RPC, and status codes. |
 | [ClickHouse Native TCP (`:9000`)](interfaces/clickhouse-native-tcp.md) | Wire protocol guide, TLS 1.3, CityHash128 + LZ4 framing, Python `clickhouse-driver` & `clickhouse-client` recipes, Coordinator distributed TCP, wire type mapping, and complete `CH_ERR_*` exception table. |
 | [PGwire, Arrow Flight SQL & OTLP](interfaces/pgwire-and-flight-sql.md) | PostgreSQL wire `:5432` (`psql`, Grafana, Superset, DBeaver), Arrow Flight SQL `:4317` (PyArrow, ADBC, DuckDB), and OTLP gRPC/HTTP with Collector config. |
@@ -128,8 +128,8 @@ flowchart TB
 | [Sandbox & Shadow Validation](operations/sandbox-and-shadow-validation.md) | Automated 7-gate local sandbox (`deploy/sandbox/run_full_sandbox_validation.py`, Gates A–G incl. Gate G live production query-builder parity over Native TCP `:9000`), isolated Kubernetes staging bundle (`deploy/k8s-sandbox/`), ClickHouse ↔ TrajectDB `--shadow-diff`, and staged production cutover. |
 | [Monitoring & Alerts](operations/monitoring-and-alerts.md) | Complete `/metrics` Prometheus catalog, 20-panel Grafana dashboard breakdown, Prometheus alert rules YAML with exact SLO thresholds, and Kubernetes probes. |
 | [Troubleshooting Playbooks](operations/troubleshooting.md) | Complete ClickHouse & HTTP error code table plus incident runbooks for OOM, disk full, CRC corruption, TLS/mTLS, RBAC/403, Raft quorum loss, Stateless S3 lag, and slow queries. |
-| [Production Deployment & Operations](operations/production-deployment.md) | Single-node NVMe, Multi-Raft clusters, Stateless S3, Helm deployment, rolling upgrades, and live shard rebalancing. |
-| [Enterprise Security & Cryptography](operations/enterprise-security.md) | OIDC RS256/HS256 SSO, TLS 1.3 & mTLS CA isolation, RBAC & RLS, Cloud KMS envelope encryption, Tenant Media ACLs, and BLAKE3 SIEM audit logs. |
+| [Production Deployment & Operations](operations/production-deployment.md) | Single-node NVMe, Multi-Raft clusters, Stateless S3, Helm deployment, rolling upgrades, and online shard rebalancing, whose fence for sibling coordinators is a fixed wait (see [shard scale-out](operations/scale-out.md)). |
+| [Enterprise Security & Cryptography](operations/enterprise-security.md) | OIDC RS256/HS256 SSO, TLS 1.3 & mTLS CA isolation, RBAC & RLS, Cloud KMS envelope encryption, Tenant Media ACLs, and HMAC-SHA256 hash-chained SIEM audit logs. |
 | [Deploy Any Cloud](DEPLOY_ANY_CLOUD.md) | Cloud-specific patterns for AWS EKS IRSA, GCP GKE Workload Identity, Azure AKS, and bare-metal GPU hosts. |
 
 ---
@@ -144,7 +144,7 @@ flowchart TB
 | [Architecture Overview](ARCHITECTURE.md), [Memory & Storage](MEMORY_AND_STORAGE.md), [Search & Indexing](SEARCH_AND_INDEXING.md) | Focused architectural deep dives on bounded memory, skip indexes, BM25, HNSW/RaBitQ, and `/api/v1/autocomplete`. |
 | [Production Best Practices](guides/best-practices.md) | Schema design for multi-tenant platforms, RBAC/RLS, segment pruning, and TB → PB cost optimization. |
 | [Robotics, Voice & Multimodal](guides/robotics-and-multimodal.md) & [Modalities Reference](MODALITIES_VOICE_ROBOTICS.md) | LeRobot v3 / DROID kinematics, LiveKit voice waterfalls & barge-in, and lossless camera frames. |
-| [Native PostgreSQL CDC V2](guides/postgresql-cdc.md) | Built-in zero-PeerDB PostgreSQL logical replication (`pgoutput` v1–v4, PG 14–17 large transactions, 2PC on PG 15+, parallel `CTID` snapshots, encrypted spill-to-disk, `ToastRowCache`, online schema evolution, DLQ, and 256-bit cryptographic deep parity + auto-heal). |
+| [Native PostgreSQL CDC V2](guides/postgresql-cdc.md) | Built-in zero-PeerDB PostgreSQL logical replication (`pgoutput` v1–v4, PG 15–17 large transactions, 2PC on PG 15+, parallel `CTID` snapshots, encrypted spill-to-disk, `ToastRowCache`, online schema evolution, DLQ, and 256-bit cryptographic deep parity with operator-run repair via `--verify-parity-deep --heal-drift`). |
 | [Vector, BM25, JSON & Hybrid Search](guides/vector-and-hybrid-search.md) | Unified `.tivf` Block-256 FWHT vector ANN, `.ctidx` BM25 full-text search, Reciprocal Rank Fusion (`RRF`), ACORN pre-filtered bitmaps, RLS/LWW/GDPR safety, and recursive `.ctseg` JSON shredding. |
 | [5-Benchmark Scorecards](benchmarks/grand-slam-scorecards.md) | Live, verified 16-vCPU ARM64 (`c4a-standard-16`) head-to-head results across SearchBench 1B, ClickBench 100M, TPC-H SF10, JSONBench 100M, and VectorDBBench Cohere 1M, plus standalone 64-client live concurrent mixed P99 soak and multi-process cluster runs. |
 | [Benchmark Results Summary](benchmarks/results-summary.md) | Verified same-VM `n2d-standard-32` head-to-head results (ClickBench 100M, TPC-H SF10, Multi-Agent 1M) plus standalone 64-client live concurrent mixed P99 soak and multi-process cluster runs, and historical `c4a-standard-16` comparison groups. |

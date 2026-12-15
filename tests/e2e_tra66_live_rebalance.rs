@@ -23,6 +23,9 @@
 //!    `COMMITTED` every target replica holds the same moved spans, and after the target leader
 //!    (also the first registered replica) stops, the coordinator still reads every span and new
 //!    writes commit on the re-elected group.
+//! 10. Test 1 over a mutual-TLS Raft control plane: the coordinators reach `/topology` and
+//!     `POST /propose` only with a client certificate (`--raft-ca`, `--raft-client-cert`,
+//!     `--raft-client-key`), the rebalance commits through that path and the sibling converges.
 //!
 //! Uses only CLI flags present on the pre-fix baseline so it compiles and proves failure there
 //! and passes after the TRA-66 fix.
@@ -35,7 +38,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
 use trajectdb::codec::json;
+use trajectdb::crypto::tls::TlsClientConfig;
 
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
@@ -1728,5 +1733,245 @@ fn test_tra66_9_new_multi_raft_group_serves_reads_and_writes_after_target_leader
     drop(coord);
     drop(target);
     drop(source);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A self-signed CA (`ca == None`) or a leaf it signs, valid for `localhost` and `127.0.0.1`.
+fn make_tls_identity(
+    cn: &str,
+    ca: Option<(&rcgen::Certificate, &KeyPair)>,
+) -> (rcgen::Certificate, KeyPair) {
+    let mut params =
+        CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+    params.distinguished_name.push(DnType::CommonName, cn);
+    let key = KeyPair::generate().unwrap();
+    let cert = match ca {
+        Some((ca_cert, ca_key)) => params.signed_by(&key, ca_cert, ca_key).unwrap(),
+        None => {
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.self_signed(&key).unwrap()
+        }
+    };
+    (cert, key)
+}
+
+/// `GET path` over TLS. A refused handshake or a connection closed without a reply returns
+/// `Err` or status 0.
+fn tls_get(addr: &str, tls: &TlsClientConfig, path: &str) -> Result<(u16, String), String> {
+    let tcp = TcpStream::connect(addr).map_err(|e| format!("connect: {e}"))?;
+    let mut s = tls
+        .connect_with_deadline("localhost", tcp, Instant::now() + Duration::from_secs(5))
+        .map_err(|e| format!("tls: {e}"))?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    s.flush().map_err(|e| e.to_string())?;
+    let mut resp = Vec::new();
+    let _ = s.read_to_end(&mut resp);
+    let text = String::from_utf8_lossy(&resp).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    Ok((status, body))
+}
+
+/// TRA-66: test 1 with a mutual-TLS Raft control plane. With TLS on, the `raft` node serves
+/// `/topology` and `POST /propose` only on its `--topology-bind` listener, which requires a
+/// client certificate signed by `--tls-client-ca`. Both coordinators reach it with `--raft-ca`,
+/// `--raft-client-cert` and `--raft-client-key`. The rebalance commits its metadata and
+/// `RegisterShard` through that mTLS `/propose`, the sibling converges through mTLS `/topology`,
+/// both survive a restart with exact counts, and a client without a certificate is not served.
+#[test]
+fn test_tra66_10_external_raft_mtls_propose_commits_and_siblings_converge() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("ext_raft_mtls");
+
+    let (ca_cert, ca_key) = make_tls_identity("TRA66 Raft CA", None);
+    let (srv_cert, srv_key) = make_tls_identity("raft-1", Some((&ca_cert, &ca_key)));
+    let (coord_cert, coord_key) = make_tls_identity("coordinator", Some((&ca_cert, &ca_key)));
+    let write_pem = |name: &str, pem: String| -> String {
+        let p = dir.join(name);
+        fs::write(&p, pem).unwrap();
+        p.to_str().unwrap().to_string()
+    };
+    let ca_p = write_pem("ca.crt", ca_cert.pem());
+    let srv_cert_p = write_pem("raft.crt", srv_cert.pem());
+    let srv_key_p = write_pem("raft.key", srv_key.serialize_pem());
+    let coord_cert_p = write_pem("coord.crt", coord_cert.pem());
+    let coord_key_p = write_pem("coord.key", coord_key.serialize_pem());
+
+    let raft_rpc_addr = format!("127.0.0.1:{}", free_port());
+    let raft_health_addr = format!("127.0.0.1:{}", free_port());
+    let raft_topo_addr = format!("127.0.0.1:{}", free_port());
+    let _raft = ChildGuard(
+        Command::new(bin)
+            .args([
+                "raft",
+                "--id",
+                "1",
+                "--bind",
+                &raft_rpc_addr,
+                "--health-bind",
+                &raft_health_addr,
+                "--topology-bind",
+                &raft_topo_addr,
+                "--data",
+                dir.join("raft1").to_str().unwrap(),
+                "--tls-cert",
+                &srv_cert_p,
+                "--tls-key",
+                &srv_key_p,
+                "--tls-client-ca",
+                &ca_p,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mTLS raft"),
+    );
+    wait_ready(&raft_health_addr, "/readyz", Duration::from_secs(15));
+
+    let ca_pem = ca_cert.pem().into_bytes();
+    let tls_no_cert = TlsClientConfig::from_pem_bytes(&ca_pem, None).unwrap();
+    let tls_coord = TlsClientConfig::from_pem_bytes(
+        &ca_pem,
+        Some((coord_cert.pem().as_bytes(), coord_key.serialize_pem().as_bytes())),
+    )
+    .unwrap();
+    // Positive control: the listener serves a client with a certificate.
+    let (st, body) = tls_get(&raft_topo_addr, &tls_coord, "/topology").expect("mTLS /topology");
+    assert_eq!(st, 200, "mTLS GET /topology with a client certificate: {body}");
+    let no_cert = tls_get(&raft_topo_addr, &tls_no_cert, "/topology");
+    assert!(
+        !matches!(no_cert, Ok((200, _))),
+        "the TLS control listener must not serve a client without a certificate: {no_cert:?}"
+    );
+
+    let mut shard_guards = Vec::new();
+    let mut shard_urls = Vec::new();
+    for s in 0..4 {
+        let addr = format!("127.0.0.1:{}", free_port());
+        shard_guards.push(ChildGuard(
+            Command::new(bin)
+                .args([
+                    "serve",
+                    "--bind",
+                    &addr,
+                    "--data",
+                    dir.join(format!("shard_{s}")).to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn shard"),
+        ));
+        wait_ready(&addr, "/health", Duration::from_secs(15));
+        shard_urls.push(format!("http://{addr}"));
+    }
+
+    let initial_shards_arg = format!("{},{},{}", shard_urls[0], shard_urls[1], shard_urls[2]);
+    let raft_ep_url = format!("https://{raft_topo_addr}");
+    let coord_a_addr = format!("127.0.0.1:{}", free_port());
+    let coord_b_addr = format!("127.0.0.1:{}", free_port());
+    let spawn_coord = |bind: &str| {
+        let g = ChildGuard(
+            Command::new(bin)
+                .args([
+                    "coordinator",
+                    "--bind",
+                    bind,
+                    "--shards",
+                    &initial_shards_arg,
+                    "--raft-endpoints",
+                    &raft_ep_url,
+                    "--raft-ca",
+                    &ca_p,
+                    "--raft-client-cert",
+                    &coord_cert_p,
+                    "--raft-client-key",
+                    &coord_key_p,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn mTLS coordinator"),
+        );
+        wait_ready(bind, "/health", Duration::from_secs(15));
+        g
+    };
+    let coord_a = spawn_coord(&coord_a_addr);
+    let coord_b = spawn_coord(&coord_b_addr);
+
+    ingest_n_spans(&coord_a_addr, 50, "tra66_mtls");
+    assert_eq!(query_span_count(&coord_a_addr), 50);
+    assert_eq!(query_span_count(&coord_b_addr), 50);
+
+    let rebal_body = format!(r#"{{"shard_id":3,"endpoints":["{}"]}}"#, shard_urls[3]);
+    let (st, body) = http_request(
+        &coord_a_addr,
+        "POST",
+        "/api/v1/cluster/rebalance",
+        &rebal_body,
+    );
+    assert_eq!(
+        st, 200,
+        "TRA-66 rebalance through an mTLS Raft /propose failed with HTTP {st}: {body}"
+    );
+    assert!(
+        body.to_ascii_lowercase().contains("\"committed\""),
+        "expected committed rebalance response, got: {body}"
+    );
+
+    // The new shard is in the Raft catalog, read back over mTLS.
+    let (st, topo) = tls_get(&raft_topo_addr, &tls_coord, "/topology").expect("mTLS /topology");
+    assert_eq!(st, 200, "mTLS GET /topology after the rebalance: {topo}");
+    let topo_doc = json::parse(&topo).unwrap_or_else(|e| panic!("invalid JSON ({e}): {topo}"));
+    assert!(
+        topo_doc
+            .get("shards")
+            .and_then(|s| s.as_object())
+            .is_some_and(|m| m.contains_key("3")),
+        "RegisterShard for shard 3 must be committed through mTLS /propose: {topo}"
+    );
+
+    // Sibling coordinator B converges through mTLS /topology.
+    let conv_deadline = Instant::now() + Duration::from_secs(8);
+    while !topology_has_shard(&coord_b_addr, 3) {
+        assert!(
+            Instant::now() < conv_deadline,
+            "coordinator B did not converge to include shard 3 over mTLS"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(query_span_count(&coord_a_addr), 50);
+    assert_eq!(query_span_count(&coord_b_addr), 50);
+
+    // Restart both coordinators with identical flags.
+    drop(coord_a);
+    drop(coord_b);
+    std::thread::sleep(Duration::from_millis(150));
+    let _coord_a2 = spawn_coord(&coord_a_addr);
+    let _coord_b2 = spawn_coord(&coord_b_addr);
+    let restart_deadline = Instant::now() + Duration::from_secs(8);
+    while !topology_has_shard(&coord_a_addr, 3) || !topology_has_shard(&coord_b_addr, 3) {
+        assert!(
+            Instant::now() < restart_deadline,
+            "restarted coordinators did not restore shard 3 from the mTLS Raft control plane"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(query_span_count(&coord_a_addr), 50);
+    assert_eq!(query_span_count(&coord_b_addr), 50);
+
+    drop(_coord_a2);
+    drop(_coord_b2);
+    drop(shard_guards);
+    drop(_raft);
     let _ = fs::remove_dir_all(&dir);
 }

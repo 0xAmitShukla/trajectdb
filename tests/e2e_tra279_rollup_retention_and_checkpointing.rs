@@ -266,6 +266,82 @@ fn tra279_failed_rollup_save_on_auto_flush_keeps_wal_for_replay() {
     assert!((total_sum - 80.0).abs() < 1e-6, "expected sum 80.0, got {total_sum}");
 }
 
+/// Crash safety on the background auto-flush branch, at the default flush threshold: a memtable
+/// of 1,024 rows or more is written by a background thread, which saves rollups after writing
+/// its segment. When that save fails, the branch must keep the WAL, and the next open must feed
+/// every retained span back into the rollup, including the ones already in the segment.
+#[test]
+fn tra279_failed_rollup_save_on_background_auto_flush_keeps_wal_for_replay() {
+    let dir = TempDirGuard::new("tdb_tra279_bg_autoflush");
+    let timv_path = dir.0.join("streaming").join("incremental_mvs.timv");
+    let base_ns = 1_760_000_040_000_000_000u64;
+    let batch = 1_024u64;
+    let threshold = DbConfig::new(&dir.0).span_memtable_flush_rows as u64;
+    assert!(
+        threshold >= batch,
+        "the default threshold must take the background branch"
+    );
+    // Whole batches past the threshold, fewer than the 64-batch save cadence.
+    let batches = threshold.div_ceil(batch) + 1;
+    assert!(batches < 64, "{batches} batches would reach the save cadence");
+    let total = batches * batch;
+    let saved = {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
+            .expect("create per_min");
+        let saved = fs::read(&timv_path).expect("timv exists");
+        // A directory at the snapshot path makes every rollup save fail.
+        fs::remove_file(&timv_path).expect("remove timv");
+        fs::create_dir_all(timv_path.join("blocker")).expect("block timv");
+        for b in 0..batches {
+            let spans = (b * batch..(b + 1) * batch)
+                .map(|i| make_span(i, None, "gpt-x", base_ns + 1_000, 2.0))
+                .collect();
+            db.ingest_spans(spans).expect("ingest");
+        }
+        // The background thread commits its segment and makes its prune decision under one
+        // lock, so a visible segment means the decision is made.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while db.stats().expect("stats").columnar_segments == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background auto-flush never committed a segment"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        saved
+        // Dropped without FLUSH, as after kill -9.
+    };
+    fs::remove_dir_all(&timv_path).expect("unblock timv");
+    fs::write(&timv_path, saved).expect("restore timv");
+
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen");
+    assert_eq!(
+        db.query("SELECT count() FROM spans").expect("count").rows[0][0].as_u64(),
+        Some(total)
+    );
+    let res = db
+        .query_rollup_view("per_min", "", None, None)
+        .expect("query per_min after reopen");
+    let cnt_col = res.columns.iter().position(|c| c == "count").expect("count col");
+    let sum_col = res
+        .columns
+        .iter()
+        .position(|c| c == "sum_cost_usd")
+        .expect("sum_cost_usd col");
+    let total_cnt: u64 = res.rows.iter().filter_map(|r| r[cnt_col].as_u64()).sum();
+    let total_sum: f64 = res.rows.iter().filter_map(|r| r[sum_col].as_f64()).sum();
+    assert_eq!(
+        total_cnt, total,
+        "replay must restore the spans the background flush wrote without a rollup save"
+    );
+    assert!(
+        (total_sum - 2.0 * total as f64).abs() < 1e-6,
+        "expected sum {}, got {total_sum}",
+        2.0 * total as f64
+    );
+}
+
 /// In a full view, a span that would open a new group in a bucket older than every retained
 /// bucket is dropped: it is not counted, evicts nothing and does not mark the view
 /// incomplete, so reads of the retained buckets keep working (documented behaviour).

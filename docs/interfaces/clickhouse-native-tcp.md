@@ -1,6 +1,6 @@
 # ClickHouse Native TCP Protocol (`:9000` / `:9440`)
 
-TrajectDB implements a pure-Rust **ClickHouse Native Binary TCP** wire protocol server on `--clickhouse-tcp-port` (conventionally `9000` plaintext or `9440` with TLS 1.3). Native ClickHouse drivers — including Python `clickhouse-driver`, `clickhouse-client`, Go `clickhouse-go`, and Java/Rust TCP clients — connect directly to either a standalone `trajectdb serve` node or a distributed `trajectdb coordinator` without code changes.
+TrajectDB implements a **ClickHouse Native Binary TCP** wire protocol server in its own Rust code on `--clickhouse-tcp-port` (conventionally `9000` plaintext or `9440` with TLS 1.3). In the default `full` build, TLS uses `rustls` with `ring` and ZSTD-compressed blocks use C `libzstd` through `zstd-sys`. Native ClickHouse drivers — including Python `clickhouse-driver`, `clickhouse-client`, Go `clickhouse-go`, and Java/Rust TCP clients — connect directly to either a standalone `trajectdb serve` node or a distributed `trajectdb coordinator` without code changes.
 
 The [native TCP listener](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) is disabled by default. Set `--clickhouse-tcp-port` on `serve` or `coordinator` to listen on the **host of `--bind`**. The examples use port 9000 on loopback and 9440 for TLS. See the [protocol constants and handshake](https://github.com/future-agi/trajectdb/blob/main/src/server/clickhouse_tcp.rs) for the revision, limits and exception codes below.
 

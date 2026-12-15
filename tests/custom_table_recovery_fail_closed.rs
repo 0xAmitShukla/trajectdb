@@ -593,6 +593,30 @@ fn test_tra40_unavailable_table_blocks_queries_rename_export_and_import() {
         db.query("SELECT count() FROM x").unwrap().rows[0][0].as_i64(),
         Some(1)
     );
+    // On the replicated-apply path (Multi-Raft log entries and migration statements) the
+    // unavailable table keeps the not-found error of an absent table, so a committed entry
+    // fails the same way on every replica. The apply path writes nothing to t.wal.
+    for sql in ["SELECT count() FROM t", "INSERT INTO t VALUES (3)"] {
+        let apply_err = db
+            .query_in_session_replicated_apply(sql, None, "tra40_apply")
+            .expect_err("apply-path statement on an unavailable table must error");
+        assert!(
+            matches!(apply_err, trajectdb::error::DbError::NotFound(_)),
+            "{sql}: expected the not-found error on the apply path, got: {apply_err}"
+        );
+        assert!(
+            !apply_err.to_string().contains("unavailable"),
+            "{sql}: the apply path must not report the table unavailable, got: {apply_err}"
+        );
+    }
+    // Leaving the apply path restores the unavailable-table error.
+    let sel_after = db
+        .query("SELECT count() FROM t")
+        .expect_err("SELECT on unavailable table must still error after an apply");
+    assert!(
+        sel_after.to_string().contains("unavailable"),
+        "expected the unavailable-table error after the apply-path statements, got: {sel_after}"
+    );
     let chk_err = db
         .query("CHECK TABLE t")
         .expect_err("CHECK TABLE on unavailable table must error");

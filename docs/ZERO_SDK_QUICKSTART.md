@@ -1,4 +1,6 @@
-# Zero-SDK Quickstart (and Thin Multi-Language SDKs)
+# Protocols Without an SDK (and Thin Multi-Language SDKs)
+
+Start with the [quickstart](getting-started/quickstart.md). This page lists the wire protocols you can use after it.
 
 You do **not** need to install any TrajectDB SDK to ingest, query, visualize, or train RL models on TrajectDB. Every capability is exposed over standard, open wire protocols—and thin, zero-dependency SDKs are provided for Python, TypeScript, and Go when you want typed ergonomics.
 

@@ -1,17 +1,20 @@
 //! TRA-380 acceptance checks: PROVE TRACE commits to the spans that are live when it runs.
 //! After a GDPR trace purge, a rebalance prune or a retention expiry, the next proof drops the
 //! removed trace and matches the proof the reopened database builds from storage. A follower
-//! that applied the leader's WAL returns the leader's root before and after a purge. A cached
-//! proof tree that these mutations do not invalidate fails these checks.
+//! that applied the leader's WAL, and an object-store reader that refreshed the writer's
+//! manifest, return the writer's root before and after a purge. A cached proof tree that these
+//! mutations do not invalidate fails these checks.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::error::DbError;
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
 use trajectdb::storage::tiering::RetentionPolicy;
 
 const TENANT: &str = "tra380_tenant";
@@ -170,4 +173,51 @@ fn tra380_follower_proof_root_matches_the_leader_before_and_after_a_purge() {
     let leader_root = proof_root(&leader, t1);
     assert_eq!(leader_root.1, 1);
     assert_eq!(proof_root(&follower, t1), leader_root, "follower root after the purge");
+}
+
+/// Acceptance (2), reader half: a read-only object-store reader (configured like
+/// `trajectdb reader`) proves the writer's root after `refresh_object_store_manifest`, before and
+/// after a purge on the writer.
+#[test]
+fn tra380_object_store_reader_proof_root_matches_the_writer_before_and_after_a_purge() {
+    const PREFIX: &str = "tra380-reader";
+    let writer_dir = temp_dir("os_writer");
+    let reader_dir = temp_dir("os_reader");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let now = now_ns();
+    let (t1, t2) = (TraceId::new_random(), TraceId::new_random());
+
+    let mut w_cfg = DbConfig::new(writer_dir.0.as_path());
+    w_cfg.cold_store = Some(Arc::clone(&store));
+    w_cfg.object_store_primary = true;
+    w_cfg.object_store_prefix = PREFIX.into();
+    let writer = TrajectDb::open(w_cfg).unwrap();
+    writer
+        .ingest_spans(vec![span(t1, "a", now), span(t2, "b", now + 1_000)])
+        .unwrap();
+    writer.flush().unwrap();
+
+    let mut r_cfg = DbConfig::new(reader_dir.0.as_path()).with_read_only(true);
+    r_cfg.cold_store = Some(Arc::clone(&store));
+    r_cfg.object_store_primary = true;
+    r_cfg.object_store_prefix = PREFIX.into();
+    let reader = TrajectDb::open(r_cfg).unwrap();
+    assert!(reader.is_read_only());
+    reader.refresh_object_store_manifest().unwrap();
+    let writer_root = proof_root(&writer, t1);
+    assert_eq!(writer_root.1, 2);
+    assert_eq!(proof_root(&reader, t1), writer_root, "reader root before the purge");
+
+    let epoch_before = reader.reader_manifest_epoch();
+    writer.purge_trace(&t2).unwrap();
+    writer.flush().unwrap();
+    let epoch_after = reader.refresh_object_store_manifest().unwrap();
+    assert!(
+        epoch_after > epoch_before,
+        "the purge must publish a newer manifest epoch ({epoch_before} -> {epoch_after})"
+    );
+    assert_not_provable(&reader, t2, "a purge_trace on the writer and a reader refresh");
+    let writer_root = proof_root(&writer, t1);
+    assert_eq!(writer_root.1, 1);
+    assert_eq!(proof_root(&reader, t1), writer_root, "reader root after the purge");
 }

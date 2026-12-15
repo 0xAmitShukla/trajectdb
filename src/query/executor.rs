@@ -8634,9 +8634,10 @@ pub(crate) fn execute_statement_inner(
             }
         }
         Statement::MineDpo { min_margin } => {
-            let pairs = db.mine_dpo_pairs_with_filter(
+            let pairs = db.mine_dpo_pairs_with_ctx(
                 min_margin,
                 qctx.exclude_migrated_ring.as_deref(),
+                Some(qctx),
             )?;
             let rows = pairs
                 .iter()
@@ -8669,9 +8670,10 @@ pub(crate) fn execute_statement_inner(
             })
         }
         Statement::MineGrpo { min_std } => {
-            let groups = db.mine_grpo_groups_with_filter(
+            let groups = db.mine_grpo_groups_with_ctx(
                 min_std,
                 qctx.exclude_migrated_ring.as_deref(),
+                Some(qctx),
             )?;
             let rows = groups
                 .iter()
@@ -8935,7 +8937,8 @@ pub(crate) fn execute_statement_inner(
             if let Some(lim) = limit {
                 cfg.max_cliffs = lim;
             }
-            let report = db.analyze_kv_cache_with_role(pid.as_deref(), &cfg, active_role)?;
+            let report =
+                db.analyze_kv_cache_with_ctx(pid.as_deref(), &cfg, active_role, Some(qctx))?;
             let (cols, rows) = report.to_sql_rows();
             let extra = report.to_json();
             Ok(QueryResult {
@@ -8959,7 +8962,8 @@ pub(crate) fn execute_statement_inner(
                 limit,
                 ..Default::default()
             };
-            let report = db.detect_agent_loops_with_role(pid.as_deref(), &cfg, active_role)?;
+            let report =
+                db.detect_agent_loops_with_ctx(pid.as_deref(), &cfg, active_role, Some(qctx))?;
             let (cols, rows) = report.to_sql_rows();
             let extra = report.to_json();
             Ok(QueryResult {
@@ -14920,10 +14924,23 @@ fn mv_condition_unsupported(cond: &Expr, depth: usize) -> Option<String> {
     match cond {
         Expr::Binary {
             left,
-            op: BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+            op: op @ (BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
             right,
-        } => mv_value_unsupported(left, depth + 1)
-            .or_else(|| mv_value_unsupported(right, depth + 1)),
+        } => {
+            // The evaluator orders numbers only, so `model > 'm'` would take the else branch
+            // for every row. As in a view's WHERE, an ordering test needs a numeric literal.
+            if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                && mv_expr_lit_f64(left).is_none()
+                && mv_expr_lit_f64(right).is_none()
+            {
+                return Some(format!(
+                    "if() condition '{}' (an ordering comparison needs a numeric literal operand)",
+                    expr_to_sql(cond)
+                ));
+            }
+            mv_value_unsupported(left, depth + 1)
+                .or_else(|| mv_value_unsupported(right, depth + 1))
+        }
         other => mv_value_unsupported(other, depth + 1),
     }
 }
@@ -17750,6 +17767,13 @@ fn resolve_table_ref_known_cols_dml(
             .iter()
             .map(|c| (*c).to_string())
             .collect();
+        // Trace rows carry the merged span `attributes` (`TRA-181`), so `attributes.<key>` and
+        // `attributes->'key'` in a traces subquery bind to the trace row. Statements applied
+        // from a replicated log keep the older column list, so a committed entry applies the
+        // same way everywhere.
+        if !crate::engine::in_replicated_apply() {
+            cols.push("attributes".to_string());
+        }
         for ext in db.builtin_table_extensions("traces") {
             cols.push(ext.name);
         }
@@ -69753,6 +69777,19 @@ fn evaluate_trajectory_patterns_over_spans(
     Ok(())
 }
 
+/// Budget charged for the `MATCHES` / `SIMILAR TO` hit-set copy a `VecPred` makes (`TRA-337`):
+/// the query context in `extras.qctx`. `None` while a replicated log entry is applied, so one
+/// node's memory budget cannot fail a committed entry on some replicas only.
+fn vec_pred_hit_set_budget(ctx: Option<&EvalContext>) -> Option<&QueryExecutionContext> {
+    if crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+    {
+        return None;
+    }
+    ctx.and_then(|c| c.extras.as_deref())
+        .and_then(|e| e.qctx.as_ref())
+}
+
 fn compile_vec_pred(
     expr: &Expr,
     needed_attrs: &mut Vec<String>,
@@ -69835,7 +69872,7 @@ fn compile_vec_pred(
         }
         Expr::SimilarTo { text, .. } => {
             let src = ctx?.vector_hits.get(text)?;
-            if let Some(qctx) = ctx.and_then(|c| c.extras.as_deref()).and_then(|e| e.qctx.as_ref())
+            if let Some(qctx) = vec_pred_hit_set_budget(ctx)
                 && let Err(err) = qctx.reserve_memory(src.len().saturating_mul(64))
             {
                 if let Some(c) = ctx {
@@ -69847,7 +69884,7 @@ fn compile_vec_pred(
         }
         Expr::Matches(q) => {
             let src = ctx?.fulltext_hits.get(q)?;
-            if let Some(qctx) = ctx.and_then(|c| c.extras.as_deref()).and_then(|e| e.qctx.as_ref())
+            if let Some(qctx) = vec_pred_hit_set_budget(ctx)
                 && let Err(err) = qctx.reserve_memory(src.len().saturating_mul(64))
             {
                 if let Some(c) = ctx {
@@ -96652,8 +96689,9 @@ fn span_bm25_column_text<'a>(
 
 /// Stream ALL untruncated searchable text chunks and flattened attribute JSON paths from a
 /// hydrated [`Span`] (including EVERY `input_messages` entry, full `output_text`/`tool_args`/
-/// `tool_result`/`status_message`, all user attributes — skipping internal RLS scope marker —
-/// and any linked media/computer/voice searchable text) directly into `parsed.accumulate_document`.
+/// `tool_result`/`status_message`, all user attributes — skipping the internal RLS scope and
+/// raw-ID keys — and any linked media/computer/voice searchable text) directly into
+/// `parsed.accumulate_document`.
 type LinkedSpanText = (Vec<String>, Vec<(String, String)>);
 
 #[inline]
@@ -98812,6 +98850,105 @@ mod tests {
         assert_eq!(eval(&null_day), (JsonValue::Int(DAY_NS), false));
         assert_eq!(eval(&bad_second), (JsonValue::Int(1_000_000_000), false));
         assert_eq!(eval(&null_month), (JsonValue::Null, true));
+    }
+
+    /// TRA-268: a fractional multiplier scales a fixed-unit interval exactly and refuses a
+    /// calendar interval, except under `ReplicatedApplyGuard` (a replicated log entry or a
+    /// migration statement), which keeps the earlier whole-number scaling.
+    #[test]
+    fn tra268_fractional_interval_multiplier_keeps_whole_scaling_in_replicated_apply() {
+        const HOUR_NS: i64 = 3_600_000_000_000;
+        let hour = CalendarInterval {
+            months: 0,
+            nanos: HOUR_NS,
+        };
+        let month = CalendarInterval {
+            months: 1,
+            nanos: 0,
+        };
+        let k = JsonValue::Float(1.5);
+
+        assert_eq!(
+            scale_calendar_interval_runtime(hour, &k),
+            Some(CalendarInterval {
+                months: 0,
+                nanos: 5_400_000_000_000,
+            }),
+            "1.5 * INTERVAL 1 HOUR outside an apply"
+        );
+        assert_eq!(
+            scale_calendar_interval_runtime(month, &k),
+            None,
+            "1.5 * INTERVAL 1 MONTH outside an apply"
+        );
+        // Control: an integral multiplier scales both exactly.
+        assert_eq!(
+            scale_calendar_interval_runtime(month, &JsonValue::Int(2)),
+            Some(CalendarInterval {
+                months: 2,
+                nanos: 0,
+            })
+        );
+
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                scale_calendar_interval_runtime(hour, &k),
+                Some(hour),
+                "1.5 * INTERVAL 1 HOUR under the apply guard"
+            );
+            assert_eq!(
+                scale_calendar_interval_runtime(month, &k),
+                Some(month),
+                "1.5 * INTERVAL 1 MONTH under the apply guard"
+            );
+        }
+
+        // Leaving the guard restores the exact scaling.
+        assert_eq!(scale_calendar_interval_runtime(month, &k), None);
+    }
+
+    /// TRA-337: the `VecPred` copy of a `MATCHES` / `SIMILAR TO` hit set is charged to the query
+    /// memory budget, except while a replicated log entry is applied.
+    #[test]
+    fn tra337_vec_pred_hit_set_copy_is_charged_except_in_replicated_apply() {
+        let hits: HashSet<(TraceId, SpanId)> = (1..=4u64)
+            .map(|i| (TraceId((i as u128).to_be_bytes()), SpanId(i.to_be_bytes())))
+            .collect();
+        // (compiled, recorded evaluation error) under a `budget`-byte query context.
+        let compile = |expr: &Expr, budget: usize| {
+            let mut ctx = EvalContext::default();
+            ctx.fulltext_hits.insert("needle".into(), hits.clone());
+            ctx.vector_hits.insert("needle".into(), hits.clone());
+            ctx.extras = Some(Box::new(EvalContextExtras {
+                qctx: Some(QueryExecutionContext::new(None, budget, None)),
+                ..Default::default()
+            }));
+            let pred = compile_vec_pred(expr, &mut Vec::new(), Some(&ctx));
+            (pred.is_some(), ctx.take_eval_error())
+        };
+        let matches_expr = Expr::Matches("needle".into());
+        let similar_expr = Expr::SimilarTo {
+            text: "needle".into(),
+            top_k: 10,
+        };
+        for expr in [&matches_expr, &similar_expr] {
+            // Four hits are charged 64 bytes each: a 64-byte budget refuses the copy.
+            let (compiled, err) = compile(expr, 64);
+            assert!(!compiled, "{expr:?}");
+            assert!(
+                matches!(err, Some(DbError::ResourceExhausted(ref m)) if m.contains("max_query_memory_bytes")),
+                "{expr:?}: {err:?}"
+            );
+            let (compiled, err) = compile(expr, 1 << 20);
+            assert!(compiled && err.is_none(), "{expr:?}: {err:?}");
+        }
+        // A replicated apply compiles the same predicates without charging them.
+        let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+        for expr in [&matches_expr, &similar_expr] {
+            let (compiled, err) = compile(expr, 64);
+            assert!(compiled && err.is_none(), "{expr:?}: {err:?}");
+        }
     }
 
     fn make_test_span(

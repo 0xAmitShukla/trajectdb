@@ -41,6 +41,8 @@ mod e2e_tra379_builtin_insert_tenant_scope;
 mod e2e_tra380_prove_trace_after_mutation;
 #[path = "e2e_tra386_reader_refresh_roles_rls.rs"]
 mod e2e_tra386_reader_refresh_roles_rls;
+#[path = "e2e_tra393_ingest_auth_success_durable.rs"]
+mod e2e_tra393_ingest_auth_success_durable;
 #[path = "e2e_tra50_grpc_preauth_exhaustion.rs"]
 mod e2e_tra50_grpc_preauth_exhaustion;
 #[path = "e2e_tra72_siem_audit_anchoring.rs"]

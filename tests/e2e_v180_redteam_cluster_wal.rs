@@ -2624,7 +2624,8 @@ fn test_tra199_keyed_snapshot_import_refreshes_api_key_auth_cache() {
 
 // TRA-199: a role (with API key and grant), an RLS policy and a view created while follower F is
 // partitioned reach F through InstallSnapshot, and F authenticates the new role's API key without
-// a restart. Drops while F lags are not checked here: install still merges these keyed namespaces.
+// a restart. A role, policy and view that F already holds and that are dropped while it lags are
+// removed by the same install, and F then refuses the dropped role's API key.
 #[test]
 fn test_tra199_snapshot_catchup_delivers_roles_policies_and_views_created_while_lagging() {
     fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
@@ -2697,6 +2698,28 @@ fn test_tra199_snapshot_catchup_delivers_roles_policies_and_views_created_while_
         })
     });
 
+    // Created before the partition and dropped while F lags (below).
+    for sql in [
+        "CREATE ROLE doomed_reader API_KEY 'k-tra199-doomed'",
+        "CREATE POLICY doomed_pol ON spans FOR doomed_reader USING (user_id = 'bob')",
+        "CREATE VIEW doomed_view AS SELECT name FROM spans",
+    ] {
+        ddl(sql);
+    }
+    let has_doomed_role = |db: &TrajectDb| -> bool {
+        db.resolve_api_key_role(Some("k-tra199-doomed")).as_deref() == Some("doomed_reader")
+    };
+    let has_doomed_policy = |db: &TrajectDb| -> bool {
+        db.list_policies()
+            .is_ok_and(|ps| ps.iter().any(|p| p.policy_name.eq_ignore_ascii_case("doomed_pol")))
+    };
+    let has_doomed_view =
+        |db: &TrajectDb| -> bool { db.query("SELECT name FROM doomed_view").is_ok() };
+    wait_for("doomed role, policy and view on every replica", || {
+        dbs.iter()
+            .all(|db| has_doomed_role(db) && has_doomed_policy(db) && has_doomed_view(db))
+    });
+
     nodes[lag_idx].set_partitioned(true);
     for sql in [
         "CREATE ROLE late_reader API_KEY 'k-tra199-late'",
@@ -2713,6 +2736,14 @@ fn test_tra199_snapshot_catchup_delivers_roles_policies_and_views_created_while_
             Duration::from_secs(5),
         )
         .expect("insert span while F lags");
+    // The policy goes before the role it names.
+    for sql in [
+        "DROP POLICY doomed_pol",
+        "DROP ROLE doomed_reader",
+        "DROP VIEW doomed_view",
+    ] {
+        ddl(sql);
+    }
 
     let has_late_state = |db: &TrajectDb| -> bool {
         db.resolve_api_key_role(Some("k-tra199-late")).as_deref() == Some("late_reader")
@@ -2741,6 +2772,18 @@ fn test_tra199_snapshot_catchup_delivers_roles_policies_and_views_created_while_
     });
     // F saw none of it, and its populated cache does not know the new key.
     assert!(!has_late_state(&dbs[lag_idx]));
+    wait_for("the drops on both active replicas", || {
+        (0..3).filter(|&i| i != lag_idx).all(|i| {
+            !has_doomed_role(&dbs[i]) && !has_doomed_policy(&dbs[i]) && !has_doomed_view(&dbs[i])
+        })
+    });
+    // F missed the drops too and still holds all three.
+    assert!(
+        has_doomed_role(&dbs[lag_idx])
+            && has_doomed_policy(&dbs[lag_idx])
+            && has_doomed_view(&dbs[lag_idx]),
+        "F must still hold the doomed role, policy and view before the install"
+    );
 
     let mut snap_idx = u64::MAX;
     for (i, node) in nodes.iter().enumerate() {
@@ -2765,6 +2808,20 @@ fn test_tra199_snapshot_catchup_delivers_roles_policies_and_views_created_while_
             .resolve_api_key_role(Some("k-tra199-early"))
             .as_deref(),
         Some("early_reader")
+    );
+    // The install replaces these keyed namespaces: what was dropped while F lagged is gone.
+    assert_eq!(
+        dbs[lag_idx].resolve_api_key_role(Some("k-tra199-doomed")),
+        None,
+        "F must refuse the API key of a role dropped while it lagged"
+    );
+    assert!(
+        !has_doomed_policy(&dbs[lag_idx]),
+        "F must not keep an RLS policy dropped while it lagged"
+    );
+    assert!(
+        !has_doomed_view(&dbs[lag_idx]),
+        "F must not keep a view dropped while it lagged"
     );
 
     for n in &nodes {

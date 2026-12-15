@@ -13,7 +13,7 @@ Every benchmark in this handbook is **reproducible** with a committed harness. T
 | **Hardware & OS** | Record your own host. The runners print the machine architecture and CPU count at start-up. |
 | **Binary** | `target/release/trajectdb` (`cargo build --locked --release`) |
 | **Durability Mode** | Default durable WAL (`--wal-fsync-every 1`, `fsync` per write batch) |
-| **Compression Profile** | `profile=balanced`, the server default (pure-Rust lossless codecs + BLAKE3 Merkle-DAG active) |
+| **Compression Profile** | `profile=balanced`, the server default (in-tree Rust lossless codecs plus conditional `Zstd` through C `libzstd` / `zstd-sys`, with the BLAKE3 Merkle-DAG active) |
 | **Query Caching** | Explicitly bypassed on every iteration (`query_cache_hits_delta == 0`) |
 | **Transport** | Live HTTP/1.1 + JSON sockets (cold-start + warm steady-state P50 / P99) |
 
@@ -245,7 +245,7 @@ The synthetic inputs in `deploy/benchmarks/bench_lossless_codecs.py` produced th
 | 256x256 RGBA8 +2% Frame (Delta 4) | `fd01_td01_lz4_fast` | `262,144 B` | `1,468 B` | `178.57×` |
 | 256x256 RGB8 Camera Frame (TI01) | `ti01_zstd` | `196,608 B` | `3,425 B` | `57.40×` |
 | 256x256 Gray16 Depth Map (TI01) | `ti01_zstd` | `131,072 B` | `2,273 B` | `57.66×` |
-| 256 × 128-dim `f32` Vectors (`.thnsw` v3, bit-exact IEEE-754) | `THN3` + `TV01` | `131,072 B` | `113,354 B` | `1.16×` |
+| 256 × 128-dim `f32` Vectors (`.thnsw` v3, `/api/v1/stats` after flush) | `THN3` + `TV01` | `131,072 B` | `113,354 B` | `1.16×` |
 
 - **Live `/api/v1/stats` telemetry:** `compression_profile = "balanced"`, all 16 `supported_codecs` active, `merkle_dedup_ratio = 6.749×`, `vector_raw_bytes = 131072`, `vector_compressed_bytes = 113354`.
 - **Cold Server Restart + `VERIFY INTEGRITY`:** `5/5` blobs + `7/7` images (including the 4-hop `FD01`/`TD01` delta chain) recovered SHA-256 bit-exact after a full server restart; `VERIFY INTEGRITY` returned `healthy = true, corruptions = 0, chunks_blake3 = 34, segments = 1` in `193.08 ms`.

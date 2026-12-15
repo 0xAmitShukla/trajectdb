@@ -312,8 +312,9 @@ backupVerify:
 # Postgres-owned OLTP tables while keeping Postgres as OLTP source of truth.
 # Always single-replica with `Recreate` strategy so two pods never contend on the same PG slot.
 #
-# The v1.12.0 release tag predates pg-mirror. Before enabling it, select a compatible image
-# with `image.tag` or `image.digest` and check `pg-mirror --help`. The checkpoint in
+# pg-mirror is part of the 1.12.0 release, but a package built before it was added can report the
+# same version. Before enabling it, check `pg-mirror --help` on the image selected with
+# `image.tag` or `image.digest`. The checkpoint in
 # `/var/run/trajectdb` lives on `emptyDir`, so a replacement Pod loses it. Set `objectStore.uri`
 # in production so the mirror can restore the remote copy. That copy can lag the acknowledged
 # LSN. Compare its position with the slot's `confirmed_flush_lsn` before resuming.

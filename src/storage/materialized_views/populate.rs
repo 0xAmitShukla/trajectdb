@@ -1096,6 +1096,132 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Acceptance 1 for the scores source: a score writer whose store write has landed but
+    /// whose MV feed has not run yet still holds the Scores gate, so the cut waits for it and
+    /// the snapshot counts that score once. A score stored after the snapshot is queued and
+    /// replayed at publish.
+    #[test]
+    fn tra281_scores_cut_waits_for_a_writer_between_store_and_feed() {
+        let dir =
+            std::env::temp_dir().join(format!("tra281-sfeed-{}", SpanId::new_random().to_hex()));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let score = |n: u8| {
+            json::parse(&format!(r#"{{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","score_id":"s{n}","name":"grade","version_ns":1,"value":1}}"#)).unwrap()
+        };
+        for n in 1..=2 {
+            db.ingest_score_json_as_role(&[score(n)], None).unwrap();
+        }
+        // A third score, stored below the way a writer stores it, before its view feed.
+        let mut held = db
+            .inner
+            .read()
+            .unwrap()
+            .eval_lsm
+            .all_scores()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.score_id == "s1")
+            .unwrap();
+        held.score_id = "s3".into();
+        let sql = "CREATE MATERIALIZED VIEW m TO m_t POPULATE AS SELECT name, countState() AS c FROM scores GROUP BY name";
+        let (folded, fold_seen) = mpsc::channel();
+        let (release, resume) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            let db = &db;
+            let gate = db.mv_catalog().source_write(&MvSourceTable::Scores).unwrap();
+            db.inner.write().unwrap().eval_lsm.put_score(&held).unwrap();
+            let worker = scope.spawn(move || {
+                FOLD_HOOK.with(|slot| {
+                    slot.replace(Some(Box::new(move |_| {
+                        folded.send(()).unwrap();
+                        let _ = resume.recv_timeout(Duration::from_secs(30));
+                    })))
+                });
+                db.query(sql)
+            });
+            assert!(
+                fold_seen.recv_timeout(Duration::from_millis(300)).is_err(),
+                "the cut must wait for the score writer that holds the gate"
+            );
+            db.mv_catalog()
+                .on_scores_ingested(std::slice::from_ref(&held))
+                .unwrap();
+            drop(gate);
+            fold_seen.recv_timeout(Duration::from_secs(30)).unwrap();
+            db.ingest_score_json_as_role(&[score(4)], None).unwrap();
+            release.send(()).unwrap();
+            worker.join().unwrap().unwrap();
+        });
+        for sql in ["SELECT countMerge(c) FROM m_t", "SELECT count() FROM scores"] {
+            assert_eq!(db.query(sql).unwrap().rows[0][0].as_u64(), Some(4), "{sql}");
+        }
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A scores POPULATE paused in its fold holds the erasure gate (read). A user erasure
+    /// queued behind it holds `s3_publish_lock`, and a rebalance score purge queues behind
+    /// the erasure. The purge must not hold the Scores gate while it waits, or the POPULATE
+    /// publish (which needs that gate exclusively) would wait for it until the deadline while
+    /// the erasure waits for the POPULATE. All three must finish well inside the deadline.
+    #[test]
+    fn tra281_scores_populate_purge_and_erasure_do_not_wait_on_each_other() {
+        let dir =
+            std::env::temp_dir().join(format!("tra281-cycle-{}", SpanId::new_random().to_hex()));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for n in 1..=3u8 {
+            let score = json::parse(&format!(
+                r#"{{"trace_id":"{}","score_id":"s{n}","name":"grade","version_ns":1,"value":1}}"#,
+                TraceId([n; 16]).to_hex()
+            ))
+            .unwrap();
+            db.ingest_score_json_as_role(&[score], None).unwrap();
+        }
+        let sql = "CREATE MATERIALIZED VIEW m TO m_t POPULATE AS SELECT name, countState() AS c FROM scores GROUP BY name";
+        let (paused, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            let db = &db;
+            let worker = scope.spawn(move || {
+                FOLD_HOOK.with(|slot| {
+                    slot.replace(Some(Box::new(move |_| {
+                        paused.send(()).unwrap();
+                        let _ = resume.recv_timeout(Duration::from_secs(30));
+                    })))
+                });
+                db.query(sql)
+            });
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+            // The erasure takes `s3_publish_lock`, then waits for the erasure gate.
+            let erasure = scope.spawn(move || db.delete_user_data("nobody"));
+            thread::sleep(Duration::from_millis(200));
+            // The purge queues behind the erasure.
+            let purge = scope.spawn(move || db.purge_trace_scores_batch(&[TraceId([1; 16])]));
+            thread::sleep(Duration::from_millis(200));
+            let released = std::time::Instant::now();
+            release.send(()).unwrap();
+            let populated = worker.join().unwrap();
+            let populate_took = released.elapsed();
+            populated.expect("POPULATE must publish, not time out behind the purge");
+            assert!(
+                populate_took < Duration::from_secs(10),
+                "POPULATE took {populate_took:?} to publish after it resumed"
+            );
+            erasure.join().unwrap().expect("user erasure");
+            purge.join().unwrap().expect("score purge");
+            assert!(
+                released.elapsed() < Duration::from_secs(10),
+                "erasure and purge took {:?} after the POPULATE resumed",
+                released.elapsed()
+            );
+        });
+        for sql in ["SELECT countMerge(c) FROM m_t", "SELECT count() FROM scores"] {
+            assert_eq!(db.query(sql).unwrap().rows[0][0].as_u64(), Some(2), "{sql}");
+        }
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Acceptance 4: a span history that decodes well above a 16 MiB budget backfills
     /// with a non-zero reservation that stays inside the budget and is fully released.
     #[test]

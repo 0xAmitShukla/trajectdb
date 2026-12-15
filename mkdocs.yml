@@ -18,6 +18,7 @@ validation:
     unrecognized_links: warn
 exclude_docs: |
   overrides/
+  ops/
 
 theme:
   name: material
@@ -111,7 +112,6 @@ nav:
       - Authentication and TLS: getting-started/authentication.md
       - Release artifacts and SDKs: getting-started/access.md
       - Connect a client: getting-started/connect.md
-      - Zero-SDK Quickstart: ZERO_SDK_QUICKSTART.md
       - Embedded mode: getting-started/embedded.md
       - Studio:
           - Overview: guides/trajectdb-studio.md
@@ -129,6 +129,7 @@ nav:
       - Glossary: reference/glossary.md
   - How-to:
       - Ingest: getting-started/sdks-and-ingestion.md
+      - Protocols without an SDK: ZERO_SDK_QUICKSTART.md
       - OTel Collector recipes: guides/otel-recipes.md
       - Query: guides/vector-and-hybrid-search.md
       - Schema migrations: operations/schema-migrations.md
@@ -136,7 +137,6 @@ nav:
           - Overview: MIGRATION_CLICKHOUSE.md
           - Source schema and mapping: operations/clickhouse-source-schema.md
           - Cutover and rollback: operations/production-cutover-runbook.md
-          - Production Zero-Downtime GCS Cutover Runbook: ops/production-cutover-runbook.md
           - Verification beyond counts: operations/clickhouse-verification.md
           - Tuning after migration: operations/clickhouse-tuning.md
       - Mirror PostgreSQL: guides/postgresql-cdc.md

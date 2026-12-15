@@ -69,7 +69,7 @@ Query `sensor_frames` directly with SQL:
 ```sql
 SELECT episode_id, embodiment_id, COUNT(*) AS frames,
        MAX(vla_latency_ms) AS max_vla_ms,
-       SUM(CASE WHEN safety_interlock_triggered THEN 1 ELSE 0 END) AS interlocks
+       SUM(CASE WHEN safety_interlock THEN 1 ELSE 0 END) AS interlocks
 FROM sensor_frames
 GROUP BY episode_id, embodiment_id
 ORDER BY frames DESC;
@@ -236,7 +236,7 @@ FROM voice_turns GROUP BY session_id;
 
 TrajectDB stores visual, depth, and binary artifacts **100% bit-exact losslessly** without JPEG/MP4 re-encoding degradation — wired directly into RBAC-protected, `Idempotency-Key`-deduped HTTP APIs:
 
-- **Raw Lossless Images (`POST /api/v1/media/image` & `GET /api/v1/media/image/{hash}`):** Supports `gray8`, `gray16` (16-bit depth maps), `rgb8`, and `rgba8` (up to `16 MP` / `32 MiB` per upload). Encodes **`TI01`** keyframes with the bit-exact **`YCoCg-R` Reversible Color Transform** + per-row adaptive **PNG Spatial Predictors (`None`/`Sub`/`Up`/`Average`/`Paeth`)** + **`compress_adaptive` (`LzRans`/`Rans`/`Lz4Hc`)**.
+- **Raw Lossless Images (`POST /api/v1/media/image` & `GET /api/v1/media/image/{hash}`):** Supports `gray8`, `gray16` (16-bit depth maps), `rgb8`, and `rgba8` (up to `16 MP` / `32 MiB` per upload). Encodes **`TI01`** keyframes with the bit-exact **`YCoCg-R` Reversible Color Transform** + per-row adaptive **PNG Spatial Predictors (`None`/`Sub`/`Up`/`Average`/`Paeth`)** + **`compress_adaptive`** with the store's compression profile (`Raw`/`Rle`/`Lz4Fast`/`Zstd` level 3 under the default `Balanced`; see the [lossless compression profiles](../architecture/lossless-compression.md)).
 - **Lossless Temporal Frame-Delta Chains (`FD01` / `TD01`, max chain depth `32`):** Pass `"prev_frame_hash"` from the prior robot camera frame or browser screenshot. TrajectDB compares byte-subtraction vs. XOR residuals against a fresh `TI01` keyframe, stores the strictly smaller representation, and reconstructs bit-exact pixels iteratively (cycle-proof, max depth `32`) on `GET /api/v1/media/image/{hash}`. Retain the referenced frames when exporting a chain.
 - **FastCDC Deduplicated Multimodal Blobs (`POST /api/v1/blobs` & `GET /api/v1/blobs/{hash}[?raw=1]`):** Chunks uploads (`<= 32 MiB`, read cap `<= 64 MiB`) into shift-invariant `FM01` manifests (`4 KiB`–`64 KiB` FastCDC chunks) deduplicated via BLAKE3, with **magic-byte passthrough** (`Raw` + CRC32C) for already-compressed JPEG/PNG/WebP/MP4/FLAC/Opus/PDF/Zstd/Parquet payloads.
 
@@ -244,7 +244,7 @@ TrajectDB stores visual, depth, and binary artifacts **100% bit-exact losslessly
 
 <!-- illustrative -->
 ```bash
-# 1. Store keyframe (256x256 RGBA raw pixels -> TI01 YCoCg-R + Paeth + LzRans)
+# 1. Store keyframe (256x256 RGBA raw pixels -> TI01 YCoCg-R + per-row PNG predictor + compress_adaptive; Balanced: Raw/Rle/Lz4Fast/Zstd-3)
 FRAME0_B64=$(base64 < wrist_frame_000.rgba | tr -d '\n')
 RESP0=$(curl -s -X POST http://127.0.0.1:4318/api/v1/media/image \
   -H 'Content-Type: application/json' \
@@ -322,7 +322,7 @@ The eight-camera `bench_v110_video_spatial_4d` example times only the in-memory 
 
 ---
 
-## 4. Vector Embeddings & Hybrid Semantic Search
+## 4. Vector Embeddings & Hybrid Search
 
 TrajectDB separates **fast approximate search** from **exact lossless vector persistence**:
 

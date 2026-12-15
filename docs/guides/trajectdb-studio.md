@@ -65,8 +65,8 @@ docker run --rm -p 127.0.0.1:5050:5050 \
   trajectdb-studio
 ```
 
-!!! tip "Safe Production Browsing (`--read-only`)"
-    Start Studio with `--read-only` when exploring production clusters. The local proxy then forwards only an allowlist of read routes (anything else gets HTTP `403`) and stamps `X-TrajectDB-Read-Only: 1` on every request, so the server rejects write or DDL SQL (`CREATE`, `DROP`, `INSERT`, `ALTER`, `DELETE`) while `SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN`, and `WITH` still run. If the server does not advertise read-only support, the proxy refuses SQL with `403`. See [browse with fewer accidental writes](#browse-with-fewer-accidental-writes).
+!!! tip "Reduce accidental writes (`--read-only`)"
+    `--read-only` guards against accidental writes from the editor. It is not a security boundary: database authorization is, so browse with a [read-only database key](studio-troubleshooting.md#use-a-read-only-database-key). With the flag, the local proxy forwards only an allowlist of read routes (anything else gets HTTP `403`) and stamps `X-TrajectDB-Read-Only: 1` on every request, so the server rejects write or DDL SQL (`CREATE`, `DROP`, `INSERT`, `ALTER`, `DELETE`) while `SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN`, and `WITH` still run. If the server does not advertise read-only support, the proxy refuses SQL with `403`. See [browse with fewer accidental writes](#browse-with-fewer-accidental-writes).
 
 ## Check the connection
 
@@ -86,7 +86,7 @@ On a fresh server the [example test](https://github.com/future-agi/trajectdb/blo
 
 ### Multi-Server Connection Manager
 
-Click **Servers** in the top bar to save multiple TrajectDB targets (Local, Staging, Production), pick an authentication mode (**None**, **X-API-Key**, or **Bearer Token (JWT / OIDC)**), set a default database, and click **Test Connection** to measure live `/health` round-trip latency before connecting. Saved tokens stay on the Studio host and are injected server-side by the proxy.
+Click **Servers** in the top bar to save multiple TrajectDB targets (Local, Staging, Production), pick an authentication mode (**None**, **X-API-Key**, or **Bearer Token** to paste a JWT; Studio does not sign in to an identity provider or refresh the token), set a default database, and click **Test Connection** to measure live `/health` round-trip latency before connecting. Saved tokens stay on the Studio host and are injected server-side by the proxy.
 
 ### pgAdmin-Style Object Explorer
 

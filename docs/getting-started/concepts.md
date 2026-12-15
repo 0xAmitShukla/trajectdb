@@ -157,7 +157,7 @@ without deleting the span.
 
 ## 6. Incremental Materialized Views & ClickHouse Dictionaries
 
-- **Materialized Views (`CREATE MATERIALIZED VIEW ... TO target`):** Updated incrementally in **`O(batch)`** on every insert into `spans`, `scores`, or custom tables. Aggregate states (`countState`, `sumState`, `minState`, `maxState`, `uniqState`, `quantilesTDigestState`, `argMinState`, `argMaxState`, `*IfState`) are durably persisted via CRC32C `.wal` frames + periodic `.bin` checkpoints, with `POPULATE` support and idempotent LWW retractions.
+- **Materialized Views (`CREATE MATERIALIZED VIEW ... TO target`):** Updated incrementally on every insert into `spans`, `scores`, or custom tables. The per-batch aggregate update and its `.wal` delta cost `O(batch)`. The seen-identity history used for LWW retraction is checkpointed as sorted runs: each identity is rewritten `O(log N)` times over the view's life, and the occasional checkpoint that merges every run costs time proportional to the view's whole seen-span history (see Seen-Identity Checkpoint Cost in [maintenance and compaction](../operations/maintenance-and-compaction.md)). Aggregate states (`countState`, `sumState`, `minState`, `maxState`, `uniqState`, `quantilesTDigestState`, `argMinState`, `argMaxState`, `*IfState`) are durably persisted via CRC32C `.wal` frames + periodic `.bin` checkpoints, with `POPULATE` support and idempotent LWW retractions.
 - **Dictionaries (`CREATE DICTIONARY ...`):** In-memory hash-indexed lookup tables (`FLAT`, `HASHED`, `COMPLEX_KEY_HASHED`) populated from `CLICKHOUSE(...)` source tables or allowlisted admin-only `FILE` sources, refreshed automatically by `LIFETIME(MIN ... MAX ...)` or on demand via `SYSTEM RELOAD DICTIONARIES`, and queried at sub-microsecond latency via `dictGet*` / `dictHas`.
 
 ---
@@ -187,7 +187,7 @@ flowchart TB
 | Topology | Local Disk Required? | Failover / HA | Ideal Use Case |
 | :--- | :--- | :--- | :--- |
 | **Single-Node NVMe** | Yes (`.wal`, `.tseg`, `.ctseg`) | Point-in-time `BACKUP` + optional S3 tiering | Startups, dev/staging, single-server analytics up to multi-TB NVMe (the local `100×` [dry run](https://github.com/future-agi/trajectdb/blob/main/deploy/benchmarks/dryrun_prod_clickhouse_10x_100x.py) replays up to `1,000` projects / `100k` end-users; see [real-world benchmarks](../benchmarks/real-world-benchmarks.md)) |
-| **Distributed Multi-Raft + Coordinator** | Yes (NVMe per shard replica) | Automatic Raft leader failover, zero committed data loss (`RPO = 0`), cluster DDL replication (`MultiRaftCmd::ExecuteDdl`), Streaming Snapshots v2 (`O(4 MiB)` RAM) | Ultra-low-latency high-write-rate production clusters (multi-tenant enterprise platforms) |
+| **Distributed Multi-Raft + Coordinator** | Yes (NVMe per shard replica) | Automatic Raft leader failover, zero committed data loss (`RPO = 0`), cluster DDL replication (`MultiRaftCmd::ExecuteDdl`), chunked Streaming Snapshots v2 (96 MiB raw cap per chunk) | Ultra-low-latency high-write-rate production clusters (multi-tenant enterprise platforms) |
 | **Zero-Disk Stateless S3 (`--stateless-s3`)** | **None** (zero `.wal`/`.tseg` on local disk) | Any pod can crash or autoscale instantaneously; `Sync` durability persists spans to S3 before ACK. Keyed tables such as memories, plans, sensor frames and voice turns do not survive a restart in this mode; see the [durability contract](../architecture/durability.md). | Elastic Kubernetes / serverless deployments where object storage is the sole source of truth |
 
 ### Sharding and tenant scope

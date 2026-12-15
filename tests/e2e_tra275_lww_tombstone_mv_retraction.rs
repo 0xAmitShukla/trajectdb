@@ -264,6 +264,7 @@ fn tra275_lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
             ])
             .expect("ingest v1 s3");
         assert_eq!(query_mv_count_sum(&pod_a), vec![("gpt-4o".into(), 2, 3.0)]);
+        assert_eq!(query_base_count_sum(&pod_a), vec![("gpt-4o".into(), 2, 3.0)]);
 
         pod_a
             .ingest_spans_lww(vec![make_repro_span("00f067aa0ba902b7", 0.0, 2, true)])
@@ -272,6 +273,11 @@ fn tra275_lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
             query_mv_count_sum(&pod_a),
             vec![("gpt-4o".into(), 1, 2.0)],
             "TRA-275 stateless S3 Pod A must retract b7"
+        );
+        assert_eq!(
+            query_base_count_sum(&pod_a),
+            vec![("gpt-4o".into(), 1, 2.0)],
+            "TRA-275 stateless S3 Pod A base table must match the MV after the b7 tombstone"
         );
     }
 
@@ -284,6 +290,11 @@ fn tra275_lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
             query_mv_count_sum(&pod_b),
             vec![("gpt-4o".into(), 1, 2.0)],
             "TRA-275 stateless S3 Pod B must see retracted MV state"
+        );
+        assert_eq!(
+            query_base_count_sum(&pod_b),
+            vec![("gpt-4o".into(), 1, 2.0)],
+            "TRA-275 stateless S3 Pod B base table must match the MV"
         );
     }
 
@@ -298,12 +309,21 @@ fn tra275_lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
             vec![("gpt-4o".into(), 1, 2.0)],
             "TRA-275 stateless S3 Pod A must keep the b7 retraction across its own restart"
         );
+        assert_eq!(
+            query_base_count_sum(&pod_a),
+            vec![("gpt-4o".into(), 1, 2.0)],
+            "TRA-275 stateless S3 Pod A base table must match the MV across its own restart"
+        );
         pod_a
             .ingest_spans_lww(vec![make_repro_span("00f067aa0ba902b8", 0.0, 2, true)])
             .expect("tombstone b8 s3");
         assert!(
             query_mv_count_sum(&pod_a).is_empty(),
             "TRA-275 stateless S3: the gpt-4o group must disappear when b8 is tombstoned too"
+        );
+        assert!(
+            query_base_count_sum(&pod_a).is_empty(),
+            "TRA-275 stateless S3: the base gpt-4o group must disappear when b8 is tombstoned too"
         );
     }
 
@@ -316,6 +336,10 @@ fn tra275_lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
             query_mv_count_sum(&pod_a).is_empty(),
             "TRA-275 stateless S3 Pod A must keep the empty MV across a restart"
         );
+        assert!(
+            query_base_count_sum(&pod_a).is_empty(),
+            "TRA-275 stateless S3 Pod A base table must stay empty across a restart"
+        );
     }
     {
         let cfg_b = DbConfig::new(&pod_b_dir.0).with_stateless_s3(Arc::clone(&store), s3_cfg);
@@ -323,6 +347,10 @@ fn tra275_lww_tombstones_retract_span_mv_stateless_s3_across_pods() {
         assert!(
             query_mv_count_sum(&pod_b).is_empty(),
             "TRA-275 stateless S3 Pod B must see the empty MV written by Pod A"
+        );
+        assert!(
+            query_base_count_sum(&pod_b).is_empty(),
+            "TRA-275 stateless S3 Pod B must see the empty base table written by Pod A"
         );
     }
 }

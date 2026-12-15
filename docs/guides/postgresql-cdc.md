@@ -4,12 +4,12 @@ TrajectDB ships a **built-in, enterprise-hardened PostgreSQL CDC engine (`src/st
 
 Keep **PostgreSQL as your transactional OLTP source of truth** (joins, foreign keys, ACID transactions) while TrajectDB maintains a **queryable columnar OLAP mirror** (`ReplacingMergeTree` with LWW deduplication) with cryptographic drift verification. The mirror copies a PostgreSQL snapshot, follows the write-ahead log (WAL) with `pgoutput`, and writes versioned rows to TrajectDB. Query the destination with `FINAL` to resolve updates and deletes.
 
-The v1.12.0 release tag predates `pg-mirror`, and builds from later sources can still report that version, so check the CLI help on the binary you deploy. The Helm chart disables the mirror by default. Before setting `pgMirror.enabled=true`, choose a compatible image with `image.tag` or `image.digest` and supply `pgMirror.credentialsSecret`. The chart's default image tag is v1.12.0, and the image settings apply to every workload in the chart.
+`pg-mirror` is part of the 1.12.0 release ([changelog](../releases/index.md)). A package built before the mirror was added can report the same version, so check the CLI help on the binary you deploy. The Helm chart disables the mirror by default. Before setting `pgMirror.enabled=true`, confirm that the image selected with `image.tag` or `image.digest` includes the mirror and supply `pgMirror.credentialsSecret`. The chart's default image tag is v1.12.0, and the image settings apply to every workload in the chart.
 
 <!-- illustrative -->
 ```mermaid
 flowchart LR
-  PG["PostgreSQL 14–17 (wal_level=logical)"] -->|"EXPORT_SNAPSHOT Parallel CTID Workers"| Init["Consistent Initial Copy"]
+  PG["PostgreSQL 15–17 (wal_level=logical)"] -->|"EXPORT_SNAPSHOT Parallel CTID Workers"| Init["Consistent Initial Copy"]
   PG -->|"pgoutput WAL stream (2PC requires PostgreSQL 15+)"| Dec["In-Process CDC Engine"]
   Dec -->|"Spill-to-Disk + KMS-AEAD Buffer"| Sink["TrajectDB ReplacingMergeTree Mirror"]
   Init --> Sink
@@ -59,138 +59,17 @@ PostgreSQL 15–17 is the targeted source range. The mirror needs a login with r
 
 | Capability | How TrajectDB CDC Handles It |
 |---|---|
-| **`pgoutput` v1 / v2 / v3 / v4** | Full binary decoder for PG 14–17 including **streaming large transactions** (`S`/`E`/`c`/`A`, PG16+ extended `StreamAbort`, in-stream `subxid` prefixing & savepoint rollback) and **Two-Phase Commit (2PC)** (`b`/`P`/`K`/`r`/`p`). Streaming needs protocol v2 or later and 2PC needs v3 or later (PostgreSQL 15+); both are off by default ([CLI vs Rust API](#cli-vs-rust-api)). |
-| **Zero-OOM Large TX Buffering** | Transactions exceeding `tx_spill_threshold_bytes` spill transparently to CRC32C-verified (and optionally KMS-AEAD-encrypted) RAII temp files up to `max_tx_spill_bytes` — 10M-row `UPDATE` migrations never OOM the worker. The CLI spills above 32 MiB by default; the Rust API leaves spill off, and without spill the buffer limits stop the transaction ([Large transactions](#large-transactions)). |
+| **`pgoutput` v1 / v2 / v3 / v4** | Full binary decoder for PG 15–17 including **streaming large transactions** (`S`/`E`/`c`/`A`, PG16+ extended `StreamAbort`, in-stream `subxid` prefixing & savepoint rollback) and **Two-Phase Commit (2PC)** (`b`/`P`/`K`/`r`/`p`). Streaming needs protocol v2 or later and 2PC needs v3 or later (PostgreSQL 15+); both are off by default ([CLI vs Rust API](#cli-vs-rust-api)). |
+| **Large TX Spill to Disk** | Transactions exceeding `tx_spill_threshold_bytes` spill to CRC32C-verified (and optionally KMS-AEAD-encrypted) RAII temp files up to `max_tx_spill_bytes`, which bounds each transaction's buffered rows on disk instead of in memory. Spill does not cap total memory: concurrent transactions, large rows and the keys tracked for a spilled transaction's deletes still use memory. The CLI spills above 32 MiB by default; the Rust API leaves spill off, and without spill the buffer limits stop the transaction ([Large transactions](#large-transactions)). |
 | **Parallel `CTID` Snapshots** | Opens one `EXPORT_SNAPSHOT` MVCC transaction and partitions initial table copies across `snapshot_parallelism` workers (default `1`) by PostgreSQL physical page (`ctid`) ranges with zero gap or overlap before seamlessly switching to WAL streaming at the exact snapshot LSN. |
 | **O(1) Unchanged-TOAST Cache** | Bounded `ToastRowCache` resolves `'u'` unchanged-TOAST markers in memory (invalidated on `DELETE`/`TRUNCATE`), eliminating N+1 sink queries during wide-JSON/text update storms. |
 | **Online Schema Evolution** | Automatically tracks `ADD COLUMN`, `DROP COLUMN`, non-key `RENAME COLUMN`, safe numeric widening (`int4 -> int8`, `float4 -> float8`, checked against a fresh snapshot), partitioned-root routing (`publish_via_partition_root`), and custom `table_route_overrides`. Fail-closed rejection on destructive incompatible retypes ([Limits](#limits)). |
 | **WAL Slot Safety & DLQ** | Optional periodic `pg_logical_emit_message` heartbeats advance `confirmed_flush_lsn` even on idle databases; an optional hard slot-lag circuit breaker (`max_slot_lag_hard_abort_bytes`) stops the consumer when slot lag passes the threshold (it does not free retained WAL, so [watch slot lag](#check-slot-lag)); `PgCdcErrorPolicy::DeadLetter` isolates poison-pill rows without halting replication. |
-| **256-Bit Deep Parity & Auto-Heal** | `verify_parity_deep` computes an order-independent 256-bit cryptographic row-set digest (`PgRowSetDigest`) across PostgreSQL and TrajectDB — catching even a 1-bit silent value divergence when `COUNT(*)` matches — and `heal_table_drift` surgically repairs only drifted tables. |
+| **256-Bit Deep Parity & Operator-Run Repair** | `verify_parity_deep` computes an order-independent 256-bit cryptographic row-set digest (`PgRowSetDigest`) across PostgreSQL and TrajectDB — catching even a 1-bit silent value divergence when `COUNT(*)` matches. Repair runs only when an operator asks for it: `--verify-parity-deep --heal-drift` (`heal_table_drift`) repairs only drifted tables ([Stop, verify and resume](#stop-verify-and-resume)). |
 
 ---
 
-## 3. Configuring & Running CDC in Rust
-
-### CLI vs Rust API {#cli-vs-rust-api}
-
-These are the [CLI defaults](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) and [library defaults](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs). Check local help before relying on a flag.
-
-| Feature | CLI | Rust `PgMirrorConfig` |
-| --- | --- | --- |
-| Protocol | `--pgoutput-proto-version 1`, supported values 1–4 | `pgoutput_proto_version = 1` |
-| Streaming, two-phase commit | Off. `--pgoutput-streaming` raises the protocol to at least v2 and `--pgoutput-two-phase` to at least v3 | `pgoutput_streaming` and `pgoutput_two_phase` default to false |
-| Snapshot workers | `--snapshot-parallelism 1` | `snapshot_parallelism = 1` |
-| Spill per transaction | `--tx-spill-threshold-mb 32` MiB, 0 disables spill | `tx_spill_threshold_bytes = None` |
-| Spill ceiling | `--max-tx-spill-mb 4096` MiB | `max_tx_spill_bytes` defaults to 4 GiB |
-| Buffer without spill | `--max-tx-buffer-ops 250000`, `--max-tx-buffer-mb 64` MiB | `max_tx_buffer_ops`, `max_tx_buffer_bytes` use the same limits |
-| Logical heartbeat | `--heartbeat-interval-secs` off | `heartbeat_interval = None` |
-| Lag warning and hard abort | `--max-slot-lag-mb 4096` MiB, `--max-slot-lag-hard-abort-mb` off | `max_slot_lag_bytes` defaults to 4 GiB, `max_slot_lag_hard_abort_bytes = None` |
-| Row errors | `--error-policy fail-closed`, opt in to `dead-letter` | `PgCdcErrorPolicy::FailClosed` |
-
-Protocol version 4 requires PostgreSQL 16 or later. With streaming enabled the client requests `streaming 'on'`, not parallel apply. Snapshot parallelism is independent of the protocol version. With `--snapshot-parallelism` above 1, an initial copy of a plain table is split into `ctid` page ranges, while small tables, partitioned roots and late-table copies are still copied serially. Two-phase decoding needs a slot with two-phase support, and the mirror creates its slot that way only when `--pgoutput-two-phase` is set at creation. PostgreSQL must also allow prepared transactions (`max_prepared_transactions` above zero).
-
-Each `--table-route-override` entry, such as `public.orders=order_copy`, sends one source table to the named destination. Separate several entries with commas. Two sources that map to the same destination fail with a name collision unless both have an override. Overridden sources can share a destination only when their key columns, column names and mapped types match, under the conditions in [Limits](#limits). To combine the partitions of one table, publish via the partition root instead.
-
-With `--error-policy dead-letter`, an eligible row error writes a diagnostic record to `_trajectdb_cdc_dlq`, or to the table named by `--dlq-table`. The Helm chart passes `pg_cdc_dlq` unless you change `pgMirror.dlqTable`. The record holds the slot, LSN, transaction ID, source table, operation and error message, not the row itself. The failed change is not applied. Investigate and reconcile it before relying on parity.
-
-### Large transactions {#large-transactions}
-
-The CLI and Helm chart start spilling a transaction to disk once its estimated buffered size would pass 32 MiB or once it already holds 250,000 operations. A key-changing update counts as two operations: a delete of the old key and an upsert of the new one. Set `--tx-spill-threshold-mb 0` to disable spill. Without spill, exceeding 250,000 operations or roughly 64 MiB stops the transaction.
-
-Spill files live beside the checkpoint. The per-transaction disk ceiling includes frame headers as well as row data. When the mirror starts, it removes spill files that earlier processes left for the same checkpoint. Spill limits do not cap total memory. Concurrent transactions, large individual rows and the keys tracked while a spilled transaction with deletes is applied all need additional memory. Reserve disk space for concurrent transactions and monitor WAL lag. Readers can see part of one source commit while it is being applied.
-
-Exceeding the buffer limits with spill disabled, or the disk ceiling with spill enabled, stops the mirror with a nonzero exit status. The runner does not reconnect after that error, and a supervisor that restarts the mirror replays the same failing transaction. Inspect the transaction, provide disk space or raise the relevant limit, and resume from the preserved checkpoint.
-
-Set `--max-slot-lag-hard-abort-mb` or Helm `pgMirror.maxSlotLagHardAbortMb` to stop the consumer when observed WAL lag passes a threshold. A hard abort does not free retained WAL. Monitor disk space on PostgreSQL and plan recovery before setting a limit.
-
-### Late tables and interrupted copies {#late-tables}
-
-A table enters the selection when the mirror restarts, when a Relation message for it arrives while streaming, or when the periodic publication check of an idle mirror finds it. Adding a table to a publication produces no Relation message on its own. Restart the mirror if a quiet table is not copied. Each copy runs in its own repeatable-read snapshot. The mirror records the incomplete copy in the checkpoint first and later skips WAL changes already visible in that snapshot.
-
-Each copy starts by truncating its destination, unless it shares that destination with another `--table-route-override` source. Use an unused destination for each new table. If the copy is interrupted, the next attempt **truncates that incomplete destination** and starts a new snapshot. For a shared destination, the next attempt stops the mirror with an error naming the table instead ([Limits](#limits)). Keep readers away during recovery. Wait for catch-up and verify parity before serving the table. Preserve checkpoint entries, including those for removed tables.
-
-### Rust example
-
-The example builds a runner for an application that supplies a DSN and a destination sink, spilling huge transactions to disk above 32 MiB, stopping at a 4 GiB hard slot-lag threshold and isolating bad rows in a dead-letter table. Call `run_until_shutdown` for replication. The separate check uses a previously initialized destination and leaves repairs disabled unless the caller opts in.
-
-<!-- test -->
-```rust
-use std::sync::Arc;
-use trajectdb::streaming::pg_cdc::{
-    PgCdcErrorPolicy, PgCdcSink, PgMirrorConfig, PgMirrorRunner,
-    DEFAULT_PG_CDC_DLQ_TABLE,
-};
-
-fn runner(dsn: &str, sink: Arc<dyn PgCdcSink>) -> trajectdb::Result<PgMirrorRunner> {
-    let mut cfg = PgMirrorConfig::from_dsn(
-        dsn, "demo_slot", "demo_pub", "./demo.pgcd"
-    )?;
-    cfg.tables = vec!["public.orders".into()];
-    cfg.tx_spill_threshold_bytes = Some(32 * 1024 * 1024);
-    cfg.max_slot_lag_hard_abort_bytes = Some(4 * 1024 * 1024 * 1024);
-    cfg.error_policy = PgCdcErrorPolicy::DeadLetter {
-        table_name: DEFAULT_PG_CDC_DLQ_TABLE.into(),
-    };
-    PgMirrorRunner::new(cfg, sink)
-}
-
-fn verify(runner: &PgMirrorRunner, repair: bool) -> trajectdb::Result<()> {
-    for report in runner.verify_parity_deep()? {
-        if !report.matched {
-            eprintln!("Drift on {}.{}", report.schema, report.pg_table);
-            if repair {
-                runner.heal_table_drift(&report)?;
-            }
-        }
-    }
-    Ok(())
-}
-```
-
-### Verifying Deep Parity & Healing Drift
-
-`verify` above checks every mirrored table: `verify_parity_deep` combines a row count with the 256-bit cryptographic row-set digest across every mirrored column, and `heal_table_drift` repairs only a table whose report does not match. Inspect the reports and back up the destination before you pass `repair = true`.
-
----
-
-## 4. Querying Mirrored Tables in TrajectDB
-
-Mirrored tables use `ReplacingMergeTree` keyed by the PostgreSQL primary key and versioned by LSN, so analytics queries with `FINAL` see deduplicated live state. PostgreSQL `numeric` and `date` columns arrive as `String` (see the [type map](#type-map)), so cast them before arithmetic or date comparison:
-
-<!-- illustrative -->
-```sql
--- OLAP aggregation over live PostgreSQL-mirrored orders (with FINAL LWW dedup):
-SELECT
-  status,
-  COUNT(*) AS order_count,
-  SUM(toInt64(total_cents)) / 100.0 AS gross_revenue_usd
-FROM orders FINAL
-WHERE toDateTime(created_at) >= toDateTime('2026-01-01')
-GROUP BY status
-ORDER BY gross_revenue_usd DESC;
-```
-
-### Type map {#type-map}
-
-[PostgreSQL type conversion](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs) wraps nullable columns in `Nullable`.
-
-| PostgreSQL | TrajectDB |
-| --- | --- |
-| Boolean | `Bool` |
-| Smallint, integer, bigint, OID | `Int64` |
-| Real, double precision | `Float64` |
-| Numeric, UUID, date, timestamp, timestamptz | `String` |
-| JSON, JSONB, bytea, text, enums and other types | `String` |
-| Arrays | `String` in PostgreSQL array syntax |
-
-!!! note "Zero-Drift Guarantees & Honest Caveats"
-    - Always ensure replicated tables have a **PRIMARY KEY** (or a unique `REPLICA IDENTITY USING INDEX`) so `UPDATE` and `DELETE` events map deterministically to TrajectDB rows. `REPLICA IDENTITY FULL` alone is not enough.
-    - Incompatible column retypes (e.g., `TEXT -> INT8`) are intentionally **fail-closed** so corrupt data is never silently coerced; after an incompatible migration, [rebuild the mirror](#rebuild-with-a-replacement-slot) with a replacement slot and a clean destination.
-    - The CDC capabilities above are regression-tested in `tests/e2e_v120_pg_cdc_alien_hardening.rs` and `tests/e2e_v111_redteam_fix_streaming_cdc.rs`.
-
----
-
-## 5. Running the Mirror from the CLI
+## 3. Running the Mirror from the CLI
 
 ### Prepare a local test database
 
@@ -292,6 +171,129 @@ Restart with the identical command. Test an update on PostgreSQL and verify it a
 ```bash
 "${mirror[@]}"
 ```
+
+---
+
+## 4. Configuring CDC and the Rust API
+
+### CLI vs Rust API {#cli-vs-rust-api}
+
+These are the [CLI defaults](https://github.com/future-agi/trajectdb/blob/main/src/bin/trajectdb.rs) and [library defaults](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs). Check local help before relying on a flag.
+
+| Feature | CLI | Rust `PgMirrorConfig` |
+| --- | --- | --- |
+| Protocol | `--pgoutput-proto-version 1`, supported values 1–4 | `pgoutput_proto_version = 1` |
+| Streaming, two-phase commit | Off. `--pgoutput-streaming` raises the protocol to at least v2 and `--pgoutput-two-phase` to at least v3 | `pgoutput_streaming` and `pgoutput_two_phase` default to false |
+| Snapshot workers | `--snapshot-parallelism 1` | `snapshot_parallelism = 1` |
+| Spill per transaction | `--tx-spill-threshold-mb 32` MiB, 0 disables spill | `tx_spill_threshold_bytes = None` |
+| Spill ceiling | `--max-tx-spill-mb 4096` MiB | `max_tx_spill_bytes` defaults to 4 GiB |
+| Buffer without spill | `--max-tx-buffer-ops 250000`, `--max-tx-buffer-mb 64` MiB | `max_tx_buffer_ops`, `max_tx_buffer_bytes` use the same limits |
+| Logical heartbeat | `--heartbeat-interval-secs` off | `heartbeat_interval = None` |
+| Lag warning and hard abort | `--max-slot-lag-mb 4096` MiB, `--max-slot-lag-hard-abort-mb` off | `max_slot_lag_bytes` defaults to 4 GiB, `max_slot_lag_hard_abort_bytes = None` |
+| Row errors | `--error-policy fail-closed`, opt in to `dead-letter` | `PgCdcErrorPolicy::FailClosed` |
+
+Protocol version 4 requires PostgreSQL 16 or later. With streaming enabled the client requests `streaming 'on'`, not parallel apply. Snapshot parallelism is independent of the protocol version. With `--snapshot-parallelism` above 1, an initial copy of a plain table is split into `ctid` page ranges, while small tables, partitioned roots and late-table copies are still copied serially. Two-phase decoding needs a slot with two-phase support, and the mirror creates its slot that way only when `--pgoutput-two-phase` is set at creation. PostgreSQL must also allow prepared transactions (`max_prepared_transactions` above zero).
+
+Each `--table-route-override` entry, such as `public.orders=order_copy`, sends one source table to the named destination. Separate several entries with commas. Two sources that map to the same destination fail with a name collision unless both have an override. Overridden sources can share a destination only when their key columns, column names and mapped types match, under the conditions in [Limits](#limits). To combine the partitions of one table, publish via the partition root instead.
+
+With `--error-policy dead-letter`, an eligible row error writes a diagnostic record to `_trajectdb_cdc_dlq`, or to the table named by `--dlq-table`. The Helm chart passes `pg_cdc_dlq` unless you change `pgMirror.dlqTable`. The record holds the slot, LSN, transaction ID, source table, operation and error message, not the row itself. The failed change is not applied. Investigate and reconcile it before relying on parity.
+
+### Large transactions {#large-transactions}
+
+The CLI and Helm chart start spilling a transaction to disk once its estimated buffered size would pass 32 MiB or once it already holds 250,000 operations. A key-changing update counts as two operations: a delete of the old key and an upsert of the new one. Set `--tx-spill-threshold-mb 0` to disable spill. Without spill, exceeding 250,000 operations or roughly 64 MiB stops the transaction.
+
+Spill files live beside the checkpoint. The per-transaction disk ceiling includes frame headers as well as row data. When the mirror starts, it removes spill files that earlier processes left for the same checkpoint. Spill limits do not cap total memory. Concurrent transactions, large individual rows and the keys tracked while a spilled transaction with deletes is applied all need additional memory. Reserve disk space for concurrent transactions and monitor WAL lag. Readers can see part of one source commit while it is being applied.
+
+Exceeding the buffer limits with spill disabled, or the disk ceiling with spill enabled, stops the mirror with a nonzero exit status. The runner does not reconnect after that error, and a supervisor that restarts the mirror replays the same failing transaction. Inspect the transaction, provide disk space or raise the relevant limit, and resume from the preserved checkpoint.
+
+Set `--max-slot-lag-hard-abort-mb` or Helm `pgMirror.maxSlotLagHardAbortMb` to stop the consumer when observed WAL lag passes a threshold. A hard abort does not free retained WAL. Monitor disk space on PostgreSQL and plan recovery before setting a limit.
+
+### Late tables and interrupted copies {#late-tables}
+
+A table enters the selection when the mirror restarts, when a Relation message for it arrives while streaming, or when the periodic publication check of an idle mirror finds it. Adding a table to a publication produces no Relation message on its own. Restart the mirror if a quiet table is not copied. Each copy runs in its own repeatable-read snapshot. The mirror records the incomplete copy in the checkpoint first and later skips WAL changes already visible in that snapshot.
+
+Each copy starts by truncating its destination, unless it shares that destination with another `--table-route-override` source. Use an unused destination for each new table. If the copy is interrupted, the next attempt **truncates that incomplete destination** and starts a new snapshot. For a shared destination, the next attempt stops the mirror with an error naming the table instead ([Limits](#limits)). Keep readers away during recovery. Wait for catch-up and verify parity before serving the table. Preserve checkpoint entries, including those for removed tables.
+
+### Rust example
+
+The example builds a runner for an application that supplies a DSN and a destination sink, spilling huge transactions to disk above 32 MiB, stopping at a 4 GiB hard slot-lag threshold and isolating bad rows in a dead-letter table. Call `run_until_shutdown` for replication. The separate check uses a previously initialized destination and leaves repairs disabled unless the caller opts in.
+
+<!-- test -->
+```rust
+use std::sync::Arc;
+use trajectdb::streaming::pg_cdc::{
+    PgCdcErrorPolicy, PgCdcSink, PgMirrorConfig, PgMirrorRunner,
+    DEFAULT_PG_CDC_DLQ_TABLE,
+};
+
+fn runner(dsn: &str, sink: Arc<dyn PgCdcSink>) -> trajectdb::Result<PgMirrorRunner> {
+    let mut cfg = PgMirrorConfig::from_dsn(
+        dsn, "demo_slot", "demo_pub", "./demo.pgcd"
+    )?;
+    cfg.tables = vec!["public.orders".into()];
+    cfg.tx_spill_threshold_bytes = Some(32 * 1024 * 1024);
+    cfg.max_slot_lag_hard_abort_bytes = Some(4 * 1024 * 1024 * 1024);
+    cfg.error_policy = PgCdcErrorPolicy::DeadLetter {
+        table_name: DEFAULT_PG_CDC_DLQ_TABLE.into(),
+    };
+    PgMirrorRunner::new(cfg, sink)
+}
+
+fn verify(runner: &PgMirrorRunner, repair: bool) -> trajectdb::Result<()> {
+    for report in runner.verify_parity_deep()? {
+        if !report.matched {
+            eprintln!("Drift on {}.{}", report.schema, report.pg_table);
+            if repair {
+                runner.heal_table_drift(&report)?;
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+### Verifying Deep Parity & Healing Drift
+
+`verify` above checks every mirrored table: `verify_parity_deep` combines a row count with the 256-bit cryptographic row-set digest across every mirrored column, and `heal_table_drift` repairs only a table whose report does not match. Inspect the reports and back up the destination before you pass `repair = true`.
+
+---
+
+## 5. Querying Mirrored Tables in TrajectDB
+
+Mirrored tables use `ReplacingMergeTree` keyed by the PostgreSQL primary key and versioned by LSN, so analytics queries with `FINAL` see deduplicated live state. PostgreSQL `numeric` and `date` columns arrive as `String` (see the [type map](#type-map)), so cast them before arithmetic or date comparison:
+
+<!-- illustrative -->
+```sql
+-- OLAP aggregation over live PostgreSQL-mirrored orders (with FINAL LWW dedup):
+SELECT
+  status,
+  COUNT(*) AS order_count,
+  SUM(toInt64(total_cents)) / 100.0 AS gross_revenue_usd
+FROM orders FINAL
+WHERE toDateTime(created_at) >= toDateTime('2026-01-01')
+GROUP BY status
+ORDER BY gross_revenue_usd DESC;
+```
+
+### Type map {#type-map}
+
+[PostgreSQL type conversion](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs) wraps nullable columns in `Nullable`.
+
+| PostgreSQL | TrajectDB |
+| --- | --- |
+| Boolean | `Bool` |
+| Smallint, integer, bigint, OID | `Int64` |
+| Real, double precision | `Float64` |
+| Numeric, UUID, date, timestamp, timestamptz | `String` |
+| JSON, JSONB, bytea, text, enums and other types | `String` |
+| Arrays | `String` in PostgreSQL array syntax |
+
+!!! note "Zero-Drift Guarantees & Honest Caveats"
+    - Always ensure replicated tables have a **PRIMARY KEY** (or a unique `REPLICA IDENTITY USING INDEX`) so `UPDATE` and `DELETE` events map deterministically to TrajectDB rows. `REPLICA IDENTITY FULL` alone is not enough.
+    - Incompatible column retypes (e.g., `TEXT -> INT8`) are intentionally **fail-closed** so corrupt data is never silently coerced; after an incompatible migration, [rebuild the mirror](#rebuild-with-a-replacement-slot) with a replacement slot and a clean destination.
+    - Most cases in `tests/e2e_v120_pg_cdc_alien_hardening.rs` replay scripted protocol traffic from a mock PostgreSQL server; a few start a local PostgreSQL. Live-server tests are in `tests/e2e_tra95_live_pg_v2_suite.rs`, which runs the V2 options against a real server, and in the `tests/e2e_cdc_live_tra*.rs` files.
+
+---
 
 ## Drop or replace a retired slot {#rebuild-with-a-replacement-slot}
 

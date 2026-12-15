@@ -398,6 +398,75 @@ fn http_named_key_creation_waits_for_the_ledger() {
     assert_verify_endpoint_valid(&db);
 }
 
+/// `POST /api/v1/admin/migrations/record` and `/rollback` with the audit sink broken: each is
+/// refused before any statement runs, so the refused record creates no table and records nothing,
+/// and the refused rollback keeps the table and the record. With a healthy sink the same requests
+/// succeed, each after one `mutation.intent` record, and the chain verifies.
+#[test]
+fn http_migration_record_and_rollback_wait_for_the_ledger() {
+    const RECORD: &str = "/api/v1/admin/migrations/record";
+    const ROLLBACK: &str = "/api/v1/admin/migrations/rollback";
+    let root = Temp::new();
+    let mut config = DbConfig::new(root.0.join("db"));
+    config.api_keys = vec![SINK_ADMIN_KEY.into()];
+    let db = TrajectDb::open(config).unwrap();
+    let has_table = || {
+        db.custom_tables()
+            .list_tables()
+            .unwrap()
+            .iter()
+            .any(|t| t.name.ends_with("mig_probe"))
+    };
+    let recorded = || db.migrations().get_applied("0001").unwrap().is_some();
+    let record = r#"{"version":"0001","name":"probe","statements":["CREATE TABLE mig_probe (id Int64) ENGINE = MergeTree ORDER BY id"]}"#;
+    let rollback = r#"{"version":"0001","inverse_sqls":["DROP TABLE mig_probe"]}"#;
+    let saved = root.0.join("ledger.keep");
+
+    let path = break_sink(&db, &saved);
+    let (status, reply) = admin_request(&db, "POST", RECORD, record);
+    assert_refused_by_sink(status, &reply, &format!("POST {RECORD} {record}"));
+    restore_sink(&path, &saved);
+    assert!(!has_table(), "refused migration must not create the table");
+    assert!(!recorded(), "refused migration must not be recorded");
+
+    let (status, reply) = admin_request(&db, "POST", RECORD, record);
+    assert!(
+        (200..300).contains(&status),
+        "POST {RECORD} with a healthy sink: HTTP {status} {reply}"
+    );
+    assert!(has_table());
+    assert!(recorded());
+
+    let path = break_sink(&db, &saved);
+    let (status, reply) = admin_request(&db, "POST", ROLLBACK, rollback);
+    assert_refused_by_sink(status, &reply, &format!("POST {ROLLBACK} {rollback}"));
+    restore_sink(&path, &saved);
+    assert!(has_table(), "refused rollback must not run its inverse statements");
+    assert!(recorded(), "refused rollback must keep the migration record");
+
+    let (status, reply) = admin_request(&db, "POST", ROLLBACK, rollback);
+    assert!(
+        (200..300).contains(&status),
+        "POST {ROLLBACK} with a healthy sink: HTTP {status} {reply}"
+    );
+    assert!(!has_table());
+    assert!(!recorded());
+
+    let intents = db
+        .audit_logger()
+        .query_logs(10_000, Some("mutation.intent"))
+        .unwrap();
+    for resource in ["migration.record:0001", "migration.rollback:0001"] {
+        assert!(
+            intents
+                .iter()
+                .any(|e| e.resource == resource && e.outcome == "requested"),
+            "missing mutation.intent for {resource}: {intents:?}"
+        );
+    }
+    assert_verify_endpoint_valid(&db);
+}
+
 /// With PII redaction on, the SQL previews in the audit ledger, `query_log` and `SHOW PROCESSES`
 /// are filtered before the 256-character cut, including addresses inside `LIKE` and `ILIKE`
 /// wildcards and Luhn-valid timestamps. Execution, cache hits and returned values keep the

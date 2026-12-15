@@ -569,6 +569,10 @@ class DocsGithubUrlLintTests(unittest.TestCase):
             "owner-only link": f"[org](https://{GH}/{OTHER_OWNER})",
             "gist host": f"https://gist.{GH}/{OTHER_OWNER}/0123456789abcdef",
             "trajectdb.git under a third owner": f"git clone https://{GH}/someone-else/trajectdb.git",
+            "repo before a closing backtick": f"`https://{GH}/{OTHER_OWNER}/trajectdb`",
+            "repo before a closing bracket": f"[x](https://{GH}/{OTHER_OWNER}/trajectdb]",
+            "third owner before a closing backtick": f"`https://{GH}/someone-else/trajectdb`",
+            "third owner before a closing bracket": f"[x](https://{GH}/someone-else/trajectdb]",
         }
         for label, line in bad_lines.items():
             with self.subTest(label):

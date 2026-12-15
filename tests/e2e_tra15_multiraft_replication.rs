@@ -2465,3 +2465,284 @@ fn test_07_tra15_partial_migration_rollback_across_two_shards() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// TRA-383: a score the coordinator forwards for the Multi-Raft group to replay as an HTTP body
+/// (an OIDC caller, which does not take the direct quorum propose) must store one `created_ns`
+/// on every replica. A body with no timestamp used to let each voter stamp its own clock.
+#[test]
+fn test_08_tra383_replayed_score_body_has_one_created_ns_on_every_replica() {
+    fn first_cell_text(addr: &str, headers: &[(&str, &str)], sql: &str) -> String {
+        let mut m = BTreeMap::new();
+        m.insert("query".into(), JsonValue::String(sql.into()));
+        let body = JsonValue::Object(m).to_canonical_string();
+        let (st, resp) = http_req(addr, "POST", "/api/v1/query", headers, Some(body.as_bytes()))
+            .unwrap_or_else(|e| panic!("{sql} on {addr}: {e}"));
+        assert_eq!(st, 200, "{sql} on {addr}: {resp}");
+        let val = json::parse(&resp).unwrap_or_else(|e| panic!("bad JSON ({e}): {resp}"));
+        let rows = val
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .unwrap_or_else(|| panic!("missing rows: {resp}"));
+        assert_eq!(rows.len(), 1, "{sql} on {addr} must return exactly one row: {resp}");
+        let cell = match &rows[0] {
+            JsonValue::Array(a) => a.first(),
+            JsonValue::Object(map) => map.values().next(),
+            _ => None,
+        }
+        .unwrap_or_else(|| panic!("missing cell: {resp}"));
+        cell.to_canonical_string()
+    }
+
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("tra383_score_created_ns");
+
+    let http_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let raft_addrs: Vec<String> = (0..3).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+    let mr_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+    );
+
+    let oidc_secret = "tra383-oidc-hs256-super-secret-32-bytes!";
+    let oidc_issuer = "https://idp.tra383.local";
+    let oidc_aud = "trajectdb-tra383";
+    let oidc_flags = [
+        "--oidc-issuer",
+        oidc_issuer,
+        "--oidc-audience",
+        oidc_aud,
+        "--oidc-hs256-secret",
+        oidc_secret,
+        "--oidc-admin-roles",
+        "platform_admin",
+        "--oidc-write-roles",
+        "writer",
+    ];
+
+    let mut shards = Vec::new();
+    for (i, (http_addr, raft_addr)) in http_addrs.iter().zip(&raft_addrs).enumerate() {
+        let nid = i + 1;
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                dir.join(format!("s{nid}")).to_str().unwrap(),
+                "--bind",
+                http_addr,
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid.to_string(),
+                "--multi-raft-bind",
+                raft_addr,
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "30",
+                "--multi-raft-election-timeout-ms",
+                "180",
+            ])
+            .args(oidc_flags)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn OIDC replica");
+        shards.push(ChildGuard::new(child));
+    }
+    let _coord = ChildGuard::new(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--workers",
+                "8",
+                "--drain-secs",
+                "0",
+                "--multi-raft-shards",
+                &mr_spec,
+            ])
+            .args(oidc_flags)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn OIDC coordinator"),
+    );
+
+    wait_until(Duration::from_secs(12), "3 OIDC replicas + coordinator healthy", || {
+        http_addrs
+            .iter()
+            .all(|a| http_req(a, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200))
+            && http_req(&coord_addr, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+    });
+    wait_until(Duration::from_secs(12), "Multi-Raft leader elected", || {
+        raft_addrs.iter().any(|a| {
+            raft_commit_index(a, 0)
+                .is_some_and(|(r, ci, _)| r.eq_ignore_ascii_case("LEADER") && ci >= 1)
+        })
+    });
+
+    let jwt = build_hs256_jwt(
+        oidc_secret,
+        oidc_issuer,
+        oidc_aud,
+        "alice@tra383.local",
+        &["platform_admin", "writer"],
+    );
+    let auth = format!("Bearer {jwt}");
+    let hdrs = [("Authorization", auth.as_str())];
+
+    // No created_ns, created_at, version_ns or other timestamp: the time comes from a clock.
+    let body = br#"{"trace_id":"00000000000000000000000000003831","name":"tra383_clock","value":0.5}"#;
+    let ci_before = max_raft_commit_index(&raft_addrs, 0);
+    let (st, resp) = http_req(&coord_addr, "POST", "/api/v1/scores", &hdrs, Some(body))
+        .expect("POST /api/v1/scores");
+    assert!(
+        (200..300).contains(&st),
+        "TRA-383 POST /api/v1/scores through the coordinator failed HTTP {st}: {resp}"
+    );
+    let ci_after = max_raft_commit_index(&raft_addrs, 0);
+    assert!(
+        ci_after > ci_before,
+        "the score must commit through the Raft log ({ci_before} -> {ci_after})"
+    );
+    wait_all_replicas_applied(&raft_addrs, 0, ci_after);
+
+    let sql = "SELECT created_ns FROM scores WHERE name = 'tra383_clock'";
+    let created: Vec<String> = http_addrs
+        .iter()
+        .map(|addr| first_cell_text(addr, &hdrs, sql))
+        .collect();
+    assert!(
+        !matches!(created[0].as_str(), "0" | "null" | "\"\"" | "\"0\""),
+        "created_ns must be set: {created:?}"
+    );
+    assert!(
+        created.iter().all(|c| c == &created[0]),
+        "TRA-383: every replica must store the coordinator's created_ns, not its own clock: {created:?}"
+    );
+
+    drop(shards);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// TRA-229: SQL errors reach a PGwire client of a Multi-Raft coordinator with the SQLSTATE of
+/// the error, not the generic 42000: a DDL statement that does not parse (refused by the shard
+/// leader before it is proposed) and a routed INSERT whose VALUES row does not match its column
+/// list both return 42601 over Simple Query.
+#[test]
+fn test_08_tra229_multiraft_coordinator_pgwire_sqlstates() {
+    let _guard = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("tra229_mr_coord_pg");
+
+    let http_ports = [free_port(), free_port(), free_port()];
+    let raft_ports = [free_port(), free_port(), free_port()];
+    let coord_port = free_port();
+    let coord_pg_port = free_port();
+    let http_addrs: Vec<String> = http_ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+    let raft_addrs: Vec<String> = raft_ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+    let coord_addr = format!("127.0.0.1:{coord_port}");
+    let coord_pg_addr = format!("127.0.0.1:{coord_pg_port}");
+
+    let peers_spec = format!("1={},2={},3={}", raft_addrs[0], raft_addrs[1], raft_addrs[2]);
+    let mr_spec = format!(
+        "0=1@http://{}|{}+2@http://{}|{}+3@http://{}|{}",
+        http_addrs[0], raft_addrs[0], http_addrs[1], raft_addrs[1], http_addrs[2], raft_addrs[2]
+    );
+
+    let mut shards = Vec::new();
+    for i in 0..3usize {
+        let nid = i + 1;
+        let child = Command::new(bin)
+            .args([
+                "serve",
+                "--data",
+                dir.join(format!("s{nid}")).to_str().unwrap(),
+                "--bind",
+                &http_addrs[i],
+                "--workers",
+                "4",
+                "--drain-secs",
+                "0",
+                "--scrub-interval-secs",
+                "0",
+                "--multi-raft-shard-id",
+                "0",
+                "--multi-raft-node-id",
+                &nid.to_string(),
+                "--multi-raft-bind",
+                &raft_addrs[i],
+                "--multi-raft-peers",
+                &peers_spec,
+                "--multi-raft-heartbeat-ms",
+                "30",
+                "--multi-raft-election-timeout-ms",
+                "180",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn open shard");
+        shards.push(ChildGuard::new(child));
+    }
+
+    let coord = Command::new(bin)
+        .args([
+            "coordinator",
+            "--bind",
+            &coord_addr,
+            "--pg-bind",
+            &coord_pg_addr,
+            "--multi-raft-shards",
+            &mr_spec,
+            "--workers",
+            "8",
+            "--drain-secs",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn coord with PGwire");
+    let _cg = ChildGuard::new(coord);
+
+    for addr in &http_addrs {
+        wait_until(Duration::from_secs(10), "open shard healthy", || {
+            http_req(addr, "GET", "/health", &[], None).is_ok_and(|(c, _)| c == 200)
+        });
+    }
+    wait_until(Duration::from_secs(10), "coord ready + PGwire listening", || {
+        http_req(&coord_addr, "GET", "/readyz", &[], None).is_ok_and(|(c, _)| c == 200)
+            && TcpStream::connect(&coord_pg_addr).is_ok()
+    });
+    wait_until(Duration::from_secs(10), "raft leader elected", || {
+        raft_addrs
+            .iter()
+            .any(|a| raft_commit_index(a, 0).is_some_and(|(r, _, _)| r.eq_ignore_ascii_case("LEADER")))
+    });
+
+    for sql in [
+        "CREATE TABLE !!!",
+        "INSERT INTO t_tra229_cols (id, label) VALUES (1)",
+    ] {
+        let err_txt = pg_simple_query_expect_error(&coord_pg_addr, "postgres", sql);
+        assert!(
+            err_txt.contains("C42601"),
+            "TRA-229 Multi-Raft coordinator PGwire `{sql}` must return SQLSTATE 42601, got {err_txt:?}"
+        );
+    }
+    // Positive control: a read on the same listener still succeeds.
+    pg_simple_query_expect_ok(&coord_pg_addr, "postgres", "SELECT 1");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

@@ -134,8 +134,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--grpc-bind` | value | `TRAJECTDB_GRPC_BIND` | Unset |
 | `--health-bind` | value | `TRAJECTDB_HEALTH_BIND` | Unset |
 | `--help` | switch | — | Off |
-| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit |
-| `--http-max-queue` | value | `TRAJECTDB_HTTP_MAX_QUEUE` | RAM / 128 KiB, clamped to 4,096–32,768 |
+| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
+| `--http-max-queue` | value | `TRAJECTDB_HTTP_MAX_QUEUE` | RAM / 128 KiB, clamped to 4,096–32,768 (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--kms-ca-cert` | value | `TRAJECTDB_KMS_CA_CERT` | Unset |
 | `--kms-cache-ttl-secs` | value | `TRAJECTDB_KMS_CACHE_TTL_SECS` | 300 s |
 | `--kms-client-cert` | value | `TRAJECTDB_KMS_CLIENT_CERT` | Unset |
@@ -249,8 +249,8 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--gcs-use-gcloud-auth` | switch | `GCS_USE_GCLOUD_AUTH` | Off |
 | `--health-bind` | value | `TRAJECTDB_HEALTH_BIND` | Unset |
 | `--help` | switch | — | Off |
-| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit |
-| `--http-max-queue` | value | `TRAJECTDB_HTTP_MAX_QUEUE` | RAM / 128 KiB, clamped to 4,096–32,768 |
+| `--http-max-connections` | value | `TRAJECTDB_HTTP_MAX_CONNECTIONS` | RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit (RAM is host memory, or a quarter of a lower cgroup memory limit) |
+| `--http-max-queue` | value | `TRAJECTDB_HTTP_MAX_QUEUE` | RAM / 128 KiB, clamped to 4,096–32,768 (RAM is host memory, or a quarter of a lower cgroup memory limit) |
 | `--kms-ca-cert` | value | `TRAJECTDB_KMS_CA_CERT` | Unset |
 | `--kms-cache-ttl-secs` | value | `TRAJECTDB_KMS_CACHE_TTL_SECS` | 300 s |
 | `--kms-client-cert` | value | `TRAJECTDB_KMS_CLIENT_CERT` | Unset |

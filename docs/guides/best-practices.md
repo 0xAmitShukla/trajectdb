@@ -32,7 +32,11 @@ The [attribute index](https://github.com/future-agi/trajectdb/blob/main/src/stor
 
 ### Least-Privilege Tenant Isolation Checklist
 
-1. **Always bind explicit `allowed_tables` per role:** Non-superuser roles without explicit `GRANT SELECT ON <table>` receive HTTP `403 Forbidden` across `/api/v1/query`, `/api/v1/cluster`, `/api/v1/failures/cluster`, `/api/v1/autocomplete`, `/api/v1/attributes/values`, and `/api/v1/annotations`.
+1. **Always bind explicit `allowed_tables` per role:** A non-superuser role reads only the tables granted to it with `GRANT SELECT ON <table>`. Without the grant, each endpoint answers as follows:
+   - `/api/v1/query` returns HTTP `403 Forbidden`.
+   - `/api/v1/cluster`, `/api/v1/failures/cluster` and `/api/v1/attributes/values` return `403` without a grant on `spans`. `/api/v1/cluster` with a `traces`, `users` or `conversations` entity also needs a grant on that table.
+   - `/api/v1/autocomplete` returns `200` and leaves out the tables and columns the role cannot read.
+   - `GET /api/v1/annotations` returns `400` with a `permission denied for role '<role>'` error.
 2. **Attach RLS policies on tenant keys (`project_id`, `org_id`, `workspace_id`, `environment`):**
    - `project_id` / `org_id` / `workspace_id` RLS predicates prune segments in `O(1)` via `project_bloom`.
    - `environment` RLS predicates prune via `attr_val_bloom` (`may_match_attr_value`).

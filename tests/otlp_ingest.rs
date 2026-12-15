@@ -1210,12 +1210,14 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
                 "{mode}: search '{pred}' must return 0 hits"
             );
         }
-        assert!(db.search_fulltext("alice.smith", 50).unwrap().is_empty());
-        assert!(db.search_fulltext("123-45-6789", 50).unwrap().is_empty());
         if !stateless_s3 {
+            // Stateless mode builds no local index and `search_fulltext` reads only local
+            // segments and memtables there, so these searches would be empty in that mode
+            // whatever was stored. Only the local mode checks them.
+            assert!(db.search_fulltext("alice.smith", 50).unwrap().is_empty());
+            assert!(db.search_fulltext("123-45-6789", 50).unwrap().is_empty());
             // In-run control: the local index holds the redacted text, so the empty PII
-            // searches above are not vacuous. Stateless mode builds no local index and
-            // `search_fulltext` reads only local segments and memtables there.
+            // searches above are not vacuous.
             assert!(
                 !db.search_fulltext("REDACTED_EMAIL", 50).unwrap().is_empty(),
                 "{mode}: fulltext search must find the redaction marker"
@@ -1282,6 +1284,244 @@ fn test_tra59_pii_redaction_disabled_positive_control_stateless_s3() {
     run_tra59_pii_redaction_suite(true, false);
 }
 
+/// One ingest path for the per-path TRA-59 tests below.
+#[derive(Clone, Copy, Debug)]
+enum Tra59Path {
+    NativeJson,
+    ClickHouseJsonEachRow,
+    ClickHouseJsonEachRowVersioned,
+    OtlpJson,
+    OtlpProtobuf,
+    Dedup,
+    Grpc,
+    KafkaNats,
+}
+
+/// TRA-59 per ingest path: plant the email and the SSN through `path` alone with redaction on,
+/// flush, then check that SELECT returns the one span with only the redaction markers, that the
+/// LIKE searches find nothing, and that a byte grep of the data dir (and of the bucket in
+/// stateless S3 mode) finds no raw value. A path that skips redaction fails its own test.
+fn run_tra59_single_path(path: Tra59Path, stateless_s3: bool) {
+    use std::sync::Arc;
+    use trajectdb::engine::DbConfig;
+    use trajectdb::server::grpc::{spawn_grpc_server, GrpcServerConfig};
+    use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+    use trajectdb::storage::stateless_ingest::StatelessS3Config;
+
+    let mode = format!("{path:?}_{}", if stateless_s3 { "stateless_s3" } else { "local" });
+    let base_dir = std::env::temp_dir().join(format!(
+        "trajectdb_tra59_path_{mode}_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let data_dir = base_dir.join("data");
+    let bucket_dir = base_dir.join("s3_bucket");
+    let scratch_dir = base_dir.join("s3_scratch");
+    fs::create_dir_all(&data_dir).unwrap();
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.enable_pii_redaction = true;
+    if stateless_s3 {
+        fs::create_dir_all(&bucket_dir).unwrap();
+        fs::create_dir_all(&scratch_dir).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&bucket_dir).unwrap());
+        let s3_cfg = StatelessS3Config::new("tra59/pii", &scratch_dir).with_manifest_poll_ttl_ms(0);
+        cfg = cfg.with_stateless_s3(store, s3_cfg);
+    }
+    let db = TrajectDb::open(cfg).unwrap();
+    let handle = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
+    let grpc = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0")).unwrap();
+    let pii = "alice.smith@example.com SSN 123-45-6789";
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    // A native, ClickHouse or Kafka/NATS JSON row; `extra` adds fields after `status_message`.
+    let json_row = |extra: &str| {
+        format!(
+            r#"{{"trace_id":"{}","span_id":"{}","kind":"LLM","input":"in {pii}","output":"out {pii}","status_message":"status {pii}"{extra}}}"#,
+            tid.to_hex(),
+            sid.to_hex()
+        )
+    };
+
+    match path {
+        Tra59Path::NativeJson | Tra59Path::Dedup => {
+            let url = if matches!(path, Tra59Path::Dedup) {
+                "/api/v1/spans?dedup_span_id=1"
+            } else {
+                "/api/v1/spans"
+            };
+            let body = json_row(&format!(
+                r#","attributes":{{"nested":{{"contact":"attr {pii}"}}}},"events":[{{"name":"ev {pii}","timestamp_ns":1700000001000000000,"attributes":{{"detail":"ev attr {pii}"}}}}]"#
+            ));
+            let r = http_post(&handle.addr, url, "application/json", body.as_bytes());
+            assert!(r.contains("201 ") || r.contains("200 "), "{mode}: {r}");
+        }
+        Tra59Path::ClickHouseJsonEachRow | Tra59Path::ClickHouseJsonEachRowVersioned => {
+            let extra = if matches!(path, Tra59Path::ClickHouseJsonEachRowVersioned) {
+                format!(r#","_version":2,"attributes":{{"custom_lww":"lww attr {pii}"}}"#)
+            } else {
+                String::new()
+            };
+            let r = http_post(
+                &handle.addr,
+                "/?query=INSERT%20INTO%20spans%20FORMAT%20JSONEachRow",
+                "application/x-ndjson",
+                json_row(&extra).as_bytes(),
+            );
+            assert!(r.contains("200 OK"), "{mode}: {r}");
+        }
+        Tra59Path::OtlpJson => {
+            let body = format!(
+                r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{
+                  "traceId":"{}","spanId":"{}","name":"otlp_json_pii",
+                  "startTimeUnixNano":"1700000005000000000","endTimeUnixNano":"1700000005100000000",
+                  "status":{{"code":2,"message":"otlp status {pii}"}},
+                  "attributes":[
+                    {{"key":"input.value","value":{{"stringValue":"oj input {pii}"}}}},
+                    {{"key":"output.value","value":{{"stringValue":"oj output {pii}"}}}}
+                  ],
+                  "events":[{{"timeUnixNano":"1700000005050000000","name":"oj event {pii}",
+                    "attributes":[{{"key":"ev.key","value":{{"stringValue":"oj ev attr {pii}"}}}}]}}]
+                }}]}}]}}]}}"#,
+                base64_encode(&tid.0),
+                base64_encode(&sid.0)
+            );
+            let r = http_post(&handle.addr, "/v1/traces", "application/json", body.as_bytes());
+            assert!(r.contains("200 OK") && r.contains("\"acceptedSpans\":1"), "{mode}: {r}");
+        }
+        Tra59Path::OtlpProtobuf | Tra59Path::Grpc => {
+            let mut sp = ProtoWriter::new();
+            sp.write_bytes(1, &tid.0);
+            sp.write_bytes(2, &sid.0);
+            sp.write_string(5, "proto_pii");
+            sp.write_fixed64(7, 1_700_000_006_000_000_000);
+            sp.write_fixed64(8, 1_700_000_006_100_000_000);
+            sp.write_message(9, &encode_kv_str("input.value", &format!("proto input {pii}")));
+            sp.write_message(9, &encode_kv_str("output.value", &format!("proto output {pii}")));
+            let mut st = ProtoWriter::new();
+            st.write_string(2, &format!("proto status {pii}"));
+            st.write_varint(3, 2);
+            sp.write_message(15, &st.buf);
+            let mut ss = ProtoWriter::new();
+            ss.write_message(2, &sp.buf);
+            let mut rs = ProtoWriter::new();
+            rs.write_message(2, &ss.buf);
+            let mut req = ProtoWriter::new();
+            req.write_message(1, &rs.buf);
+            if matches!(path, Tra59Path::Grpc) {
+                send_otlp_grpc_export(&grpc.addr, &req.buf);
+            } else {
+                let r = http_post(&handle.addr, "/v1/traces", "application/x-protobuf", &req.buf);
+                assert_otlp_protobuf_success(&r);
+            }
+        }
+        Tra59Path::KafkaNats => {
+            let spans = trajectdb::streaming::kafka_nats::decode_stream_payload_to_spans(
+                json_row("").as_bytes(),
+                trajectdb::streaming::kafka_nats::PayloadFormat::TrajectJson,
+                "acme",
+                None,
+            )
+            .unwrap();
+            db.ingest_spans_lww(spans).unwrap();
+        }
+    }
+    db.flush().unwrap();
+
+    let sel = db
+        .query("SELECT input_text, output_text, attributes, events, status_message, name FROM spans")
+        .unwrap();
+    assert_eq!(sel.rows.len(), 1, "{mode}: expected the one planted span");
+    let sel_json = sel.to_json().to_canonical_string();
+    assert!(!sel_json.contains("alice.smith@example.com"), "{mode}: SELECT leaked email: {sel_json}");
+    assert!(!sel_json.contains("123-45-6789"), "{mode}: SELECT leaked SSN: {sel_json}");
+    assert!(
+        sel_json.contains("[REDACTED_EMAIL]") && sel_json.contains("[REDACTED_SSN]"),
+        "{mode}: expected redaction markers in SELECT output: {sel_json}"
+    );
+    for pred in [
+        "input_text LIKE '%alice.smith%'",
+        "input_text LIKE '%123-45-6789%'",
+        "output_text LIKE '%alice.smith%'",
+        "output_text LIKE '%123-45-6789%'",
+        "status_message LIKE '%alice.smith%'",
+        "status_message LIKE '%123-45-6789%'",
+    ] {
+        let q = db.query(&format!("SELECT count() FROM spans WHERE {pred}")).unwrap();
+        assert_eq!(
+            q.rows,
+            vec![vec![JsonValue::Int(0)]],
+            "{mode}: search '{pred}' must return 0 hits"
+        );
+    }
+    if stateless_s3 {
+        assert_dir_has_no_raw_pii(&bucket_dir, &mode, true);
+        assert_dir_has_no_raw_pii(&scratch_dir, &mode, false);
+        assert_dir_has_no_raw_pii(&data_dir, &mode, false);
+    } else {
+        assert_dir_has_no_raw_pii(&data_dir, &mode, true);
+    }
+
+    grpc.stop();
+    handle.stop();
+    drop(db);
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_native_json() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::NativeJson, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_clickhouse_json_each_row() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::ClickHouseJsonEachRow, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_clickhouse_json_each_row_with_version() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::ClickHouseJsonEachRowVersioned, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_otlp_json() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::OtlpJson, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_otlp_protobuf() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::OtlpProtobuf, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_dedup() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::Dedup, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_grpc() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::Grpc, stateless_s3);
+    }
+}
+
+#[test]
+fn test_tra59_pii_redaction_path_kafka_nats() {
+    for stateless_s3 in [false, true] {
+        run_tra59_single_path(Tra59Path::KafkaNats, stateless_s3);
+    }
+}
+
 #[test]
 fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     use std::collections::HashMap;
@@ -1305,11 +1545,15 @@ fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     cfg.enable_pii_redaction = true;
     let db = TrajectDb::open(cfg).unwrap();
     db.set_geo_default_deny_unregistered(true).unwrap();
-    // Use an SSN-shaped tenant ID ("123-45-6789") allowed in eu-west-1 so geo-residency
-    // MUST evaluate BEFORE redaction (otherwise it would see "[REDACTED_SSN]" and deny!).
+    // Use an SSN-shaped tenant ID allowed in eu-west-1 so geo-residency MUST evaluate BEFORE
+    // redaction (otherwise it would see "[REDACTED_SSN]" and deny!). It differs from the SSN
+    // planted in a payload below, so the planted SSN can be grepped across the whole data dir
+    // while the admin policy records this tenant ID in `cluster/geo_residency.tgeo` and the
+    // audit log.
+    let geo_tenant = "234-56-7890";
     db.set_geo_residency_policy(
         GeoResidencyPolicy::strict_pinned(
-            "123-45-6789",
+            geo_tenant,
             RegionId::new("eu-west-1").unwrap(),
             vec![RegionId::new("eu-west-1").unwrap()],
         )
@@ -1345,7 +1589,7 @@ fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
         &server.addr,
         "/api/v1/spans?dedup_span_id=1",
         "application/json",
-        r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902c1","_version":"1765555200000000001","output":"old_v1","attributes":{"tenant_id":"123-45-6789"}}"#.as_bytes(),
+        format!(r#"{{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902c1","_version":"1765555200000000001","output":"old_v1","attributes":{{"tenant_id":"{geo_tenant}"}}}}"#).as_bytes(),
     );
     assert!(v1.contains("201 ") || v1.contains("200 "), "v1: {v1}");
 
@@ -1377,11 +1621,11 @@ fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
               "mcp_resource_uri": "uri {email}",
               "output_text": "winner_v2 {email}",
               "tool_args": "ta {email}",
-              "tool_result": "tr {email}",
+              "tool_result": "tr {email} 123-45-6789",
               "experiment_id": "exp {email}",
               "dataset_item_id": "ds {email}",
               "tags": ["tag {email}"],
-              "attributes": {{"tenant_id": "123-45-6789"}}
+              "attributes": {{"tenant_id": "{geo_tenant}"}}
             }}"#
         )
         .as_bytes(),
@@ -1396,7 +1640,8 @@ fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     assert_eq!(winners[0].lww_version(), 1_765_555_200_000_000_002);
     let win_json = winners[0].to_json().to_canonical_string();
     assert!(!win_json.contains(email), "promoted field leaked email: {win_json}");
-    assert!(!win_json.contains("123-45-6789"), "tenant_id attr leaked SSN: {win_json}");
+    assert!(!win_json.contains("123-45-6789"), "tool_result leaked SSN: {win_json}");
+    assert!(!win_json.contains(geo_tenant), "tenant_id attr leaked SSN-shaped tenant: {win_json}");
 
     // SQL preview PII filtering: run SELECT with email in literal & LIKE wildcard (twice for cache hit)
     let q_body = format!(r#"{{"sql":"SELECT '{email}' AS echoed FROM spans WHERE output_text LIKE '%{email}%' OR output_text LIKE 'winner_v2%'"}}"#);
@@ -1434,15 +1679,19 @@ fn test_tra59_promoted_fields_version_geo_raft_follower_and_sql_audit() {
     assert!(recent.iter().any(|e| e.sql.contains("[REDACTED_EMAIL]")));
     db.flush().unwrap();
     // Entire `db_dir` (including `audit/siem_audit.jsonl`, `wal/`, `segments/`, `chunks/`) must
-    // contain zero raw email; `wal/`, `segments/`, and `chunks/` must also contain zero raw SSN
-    // (`cluster/geo_residency.tgeo` and `audit/siem_audit.jsonl` record the configured admin
-    // geo-residency policy tenant ID `123-45-6789` from `set_geo_residency_policy`).
+    // contain zero raw email and zero raw SSN planted in `tool_result`. `wal/`, `segments/`, and
+    // `chunks/` must also contain zero raw SSN-shaped tenant ID (`cluster/geo_residency.tgeo`
+    // and `audit/siem_audit.jsonl` record the configured admin geo-residency policy tenant ID
+    // from `set_geo_residency_policy`).
     let (all_files, any_email) = dir_contains_subslice(&db_dir, email.as_bytes());
     assert!(all_files > 0 && !any_email, "main_db_with_audit leaked raw email");
+    assert_dir_has_no_raw_pii(&db_dir, "main_db", true);
     for sub in ["wal", "segments", "chunks"] {
         let p = db_dir.join(sub);
         if p.exists() {
             assert_dir_has_no_raw_pii(&p, &format!("main_db/{sub}"), false);
+            let (_, has_tenant) = dir_contains_subslice(&p, geo_tenant.as_bytes());
+            assert!(!has_tenant, "main_db/{sub} leaked the SSN-shaped tenant ID");
         }
     }
     server.stop();

@@ -55,15 +55,17 @@ fn send_request(addr: &str, method: &str, path: &str, body: &str) -> (u16, Strin
 fn idle_sockets_take_no_admission_slot_and_concurrent_ingest_succeeds() {
     let dir = temp_dir("idle");
     let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+    // The ready queue (128) holds all 64 writers at once but not the 300 silent sockets, so a
+    // silent socket that took a queue slot would fill it and the writers would get `503`.
     let mut cfg = HttpServerConfig::new("127.0.0.1:0")
-        .with_max_queue_depth(512)
+        .with_max_queue_depth(128)
         .with_max_connections(1024);
     cfg.workers = 8;
     let srv = spawn_server_with_config(db.clone(), cfg).expect("spawn server");
 
     // 300 silent sockets plus 64 writers on 8 workers. If a silent socket took a worker, eight of
     // them would hold every worker for the 10 s header deadline and the writers would get `503`
-    // (admission timeout); the old fixed queue of 256 connections would also have refused them.
+    // (admission timeout); if silent sockets took queue slots, they would fill the 128-slot queue.
     let idle: Vec<TcpStream> = (0..300)
         .map(|_| TcpStream::connect(&srv.addr).expect("idle connect"))
         .collect();

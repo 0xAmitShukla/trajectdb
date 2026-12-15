@@ -1224,3 +1224,66 @@ fn live_rebalance_case(col: &str) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A `user_id` policy stamps a span that carries no project or tenant attribute. Such a span
+/// routes by its bound `user_id`, so live ingest counts it in a global (`tenant_id == ""`)
+/// rollup view. WAL replay at open must feed the global view the same way, or the span drops
+/// out of the view after a restart without a flush.
+#[test]
+fn test_tra13_user_id_stamped_span_counts_in_global_rollup_live_and_after_wal_replay() {
+    let dir = make_temp_dir("tra13_global_rollup_replay");
+    let global_rollup = |db: &TrajectDb| -> Vec<(String, i64, f64)> {
+        db.query("SELECT model, count, sum_cost_usd FROM rollup('tra13_global')")
+            .expect("query global rollup")
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r[0].as_str().unwrap_or("").to_string(),
+                    r[1].as_i64().unwrap_or(0),
+                    r[2].as_f64().unwrap_or(0.0),
+                )
+            })
+            .collect()
+    };
+    let expected = vec![("m1".to_string(), 1, 2.5)];
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+        db.query("CREATE ROLE ta").unwrap();
+        db.query("GRANT WRITE ON spans TO ta").unwrap();
+        db.query("CREATE POLICY ta_pol ON spans FOR ta USING (user_id = 'A')")
+            .unwrap();
+        db.query(
+            "CREATE ROLLUP VIEW tra13_global BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)",
+        )
+        .unwrap();
+        let mut span = make_span_scoped(
+            &format!("{:032x}", 0x7A13_0000_0000_0001u128),
+            &format!("{:016x}", 0x7A13_0001u64),
+            "user_bound_rollup",
+            "user_id",
+            "A",
+            1_760_000_000_000_000_000,
+            None,
+            None,
+            false,
+        );
+        span.model = "m1".into();
+        span.cost_usd = 2.5;
+        assert!(
+            span.tenant_scope().is_empty(),
+            "the span must be bound by its user_id only"
+        );
+        db.ingest_spans_as_role(vec![span], Some("ta")).unwrap();
+        assert_eq!(global_rollup(&db), expected, "live ingest must feed the global view");
+        // Dropped with no FLUSH, as after a kill, so the reopen replays the span from the WAL.
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir)).expect("reopen without flush");
+    assert_eq!(
+        global_rollup(&db),
+        expected,
+        "WAL replay must feed the user_id-bound span into the global view"
+    );
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -2975,7 +2975,7 @@ pub fn spawn_coordinator_with_config(
                 // restart the catalog may not be readable yet (no quorum lease, or the topology
                 // endpoint still starting), so retry for a bounded time before deciding.
                 if has_raft_control_plane(&st_clean) {
-                    let deadline = Instant::now() + Duration::from_secs(30);
+                    let deadline = Instant::now() + RESTART_CATALOG_RETRY;
                     let catalog = loop {
                         match fetch_raft_catalog_shard_ids(&st_clean) {
                             Some(sids) => break Some(sids),
@@ -4805,6 +4805,19 @@ fn describe_insert_sql(target: &str) -> Result<String> {
     }
 }
 
+/// The routed `INSERT` refusal for a `VALUES` row whose length differs from the column list. It
+/// is tagged as a parse error, as PostgreSQL reports this with SQLSTATE 42601, so the SQL front
+/// ends decode the `{"error": ...}` body (PGwire 42601) instead of a bare 42000 (TRA-229).
+fn insert_values_count_mismatch(columns: usize, values: usize) -> HttpResponse {
+    HttpResponse::error_json(
+        400,
+        &DbError::QueryParse(format!(
+            "INSERT column count ({columns}) does not match VALUES count ({values})"
+        ))
+        .to_string(),
+    )
+}
+
 fn try_route_sql_insert(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -4866,14 +4879,7 @@ fn try_route_sql_insert(
     let mut rows_ndjson = String::new();
     for val_row in &values {
         if val_row.len() != col_names.len() {
-            return Some(HttpResponse::error_json(
-                400,
-                &format!(
-                    "INSERT column count ({}) does not match VALUES count ({})",
-                    col_names.len(),
-                    val_row.len()
-                ),
-            ));
+            return Some(insert_values_count_mismatch(col_names.len(), val_row.len()));
         }
         let mut obj = BTreeMap::new();
         for (col, expr) in col_names.iter().zip(val_row.iter()) {
@@ -6591,7 +6597,13 @@ fn assign_deterministic_score_id(
     }
 }
 
-fn inject_score_id_into_json(raw: &JsonValue, score_id: &str) -> JsonValue {
+/// Pin the coordinator's score id and timestamps into the JSON a shard receives. A Multi-Raft
+/// group that replays this body runs `EvalScore::from_json` on every voter, and a voter left to
+/// fill a missing `created_ns` / `version_ns` takes its own clock, so replicas would disagree
+/// (`TRA-383`). The values written are the ones `from_json` already derived here from the same
+/// body, so times the body names itself (`created_at`, `_version`, `updated_at`, ...) are kept;
+/// only a missing time now comes from the coordinator's clock.
+fn inject_score_id_into_json(raw: &JsonValue, sc: &EvalScore) -> JsonValue {
     if let JsonValue::Object(map) = raw {
         let mut cloned = map.clone();
         let has_explicit = ["score_id", "id"].iter().any(|k| {
@@ -6602,7 +6614,14 @@ fn inject_score_id_into_json(raw: &JsonValue, score_id: &str) -> JsonValue {
                 .is_some_and(|s| !s.is_empty() && s.bytes().any(|b| b != b'0' && b != b'-'))
         });
         if !has_explicit {
-            cloned.insert("score_id".into(), JsonValue::String(score_id.to_string()));
+            cloned.insert("score_id".into(), JsonValue::String(sc.score_id.clone()));
+        }
+        for (key, value) in [("created_ns", sc.created_ns), ("version_ns", sc.version_ns)] {
+            if cloned.get(key).and_then(JsonValue::as_u64).is_none()
+                && let Ok(v) = i64::try_from(value)
+            {
+                cloned.insert(key.into(), JsonValue::Int(v));
+            }
         }
         JsonValue::Object(cloned)
     } else {
@@ -6743,7 +6762,7 @@ fn route_keyed_write(
                 idx,
                 caller_tenant_scope.as_deref(),
             );
-            let enriched_json = inject_score_id_into_json(it, &sc.score_id);
+            let enriched_json = inject_score_id_into_json(it, &sc);
             let shard_key = canonical_shard_key(&sc.trace_id.to_hex());
             let primary_sg = match ring.route(&shard_key) {
                 Some(sg) => sg,
@@ -13083,7 +13102,7 @@ fn route_clickhouse_jsoneachrow_insert(
             row_idx,
             caller_tenant_scope.as_deref(),
         );
-        let enriched_json = inject_score_id_into_json(v, &sc.score_id);
+        let enriched_json = inject_score_id_into_json(v, &sc);
         let key = canonical_shard_key(&sc.trace_id.to_hex());
         let primary_sg = match ring.route(&key) {
             Some(sg) => sg,
@@ -15385,6 +15404,44 @@ fn reserve_fanin(shared: Option<(&AtomicU64, u64)>, add: usize) -> std::result::
 fn release_fanin(counter: &AtomicU64, body: Vec<u8>) {
     let n = body.len() as u64;
     drop(body);
+    release_fanin_bytes(counter, n);
+}
+
+/// Fan-in bytes that one response read has charged to the shared budget. Dropping it before
+/// [`Self::keep`] gives them back, so a reply that fails mid-body (early EOF, reset, timeout,
+/// bad chunk framing) or goes over a cap does not hold its partial reservation while the
+/// caller tries the next reader or the writer.
+struct FaninReservation<'a> {
+    shared: Option<(&'a AtomicU64, u64)>,
+    reserved: u64,
+}
+
+impl FaninReservation<'_> {
+    fn reserve(&mut self, add: usize) -> std::result::Result<(), StreamIoErr> {
+        if self.shared.is_some() {
+            // `reserve_fanin` charges the bytes even when it then reports the cap as exceeded.
+            self.reserved = self.reserved.saturating_add(add as u64);
+        }
+        reserve_fanin(self.shared, add)
+    }
+
+    /// The reply was read completely; its bytes stay charged until the caller releases them.
+    fn keep(mut self) {
+        self.reserved = 0;
+    }
+}
+
+impl Drop for FaninReservation<'_> {
+    fn drop(&mut self) {
+        if let Some((counter, _)) = self.shared
+            && self.reserved > 0
+        {
+            release_fanin_bytes(counter, self.reserved);
+        }
+    }
+}
+
+fn release_fanin_bytes(counter: &AtomicU64, n: u64) {
     let mut cur = counter.load(Ordering::Relaxed);
     while let Err(actual) = counter.compare_exchange_weak(
         cur,
@@ -15676,6 +15733,12 @@ fn read_http_response_from_stream_budgeted(
         .get("connection")
         .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
 
+    // Declared before `body` so an error return drops the partial body before giving its
+    // reservation back.
+    let mut fanin = FaninReservation {
+        shared: shared_fanin,
+        reserved: 0,
+    };
     let mut body = Vec::new();
     let can_reuse;
 
@@ -15706,7 +15769,7 @@ fn read_http_response_from_stream_budgeted(
                     max_resp_bytes
                 ))));
             }
-            reserve_fanin(shared_fanin, sz)?;
+            fanin.reserve(sz)?;
             let start_pos = body.len();
             body.resize(start_pos + sz, 0);
             let mut pos = 0;
@@ -15736,7 +15799,7 @@ fn read_http_response_from_stream_budgeted(
                 "413 shard response Content-Length {cl} exceeds {max_resp_bytes} byte cap"
             ))));
         }
-        reserve_fanin(shared_fanin, cl)?;
+        fanin.reserve(cl)?;
         body.resize(cl, 0);
         let mut pos = 0;
         while pos < cl {
@@ -15762,7 +15825,7 @@ fn read_http_response_from_stream_budgeted(
                             "413 shard response exceeded {max_resp_bytes} byte cap"
                         ))));
                     }
-                    reserve_fanin(shared_fanin, n)?;
+                    fanin.reserve(n)?;
                     body.extend_from_slice(&buf[..n]);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -15772,6 +15835,7 @@ fn read_http_response_from_stream_budgeted(
         can_reuse = false;
     }
 
+    fanin.keep();
     Ok((status, headers, body, can_reuse))
 }
 
@@ -26484,6 +26548,14 @@ fn has_raft_control_plane(state: &CoordinatorState) -> bool {
     state.control_plane.is_some() || !state.raft_http_endpoints.is_empty()
 }
 
+/// How long a restart keeps retrying an unreadable Raft catalog before it keeps a pre-cutover
+/// rebalance target without wiping it (`TRA-18`). Unit tests use a short window so they can
+/// wait until the cleanup has decided.
+#[cfg(not(test))]
+const RESTART_CATALOG_RETRY: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const RESTART_CATALOG_RETRY: Duration = Duration::from_secs(2);
+
 /// Commit a [`ClusterCatalogCommand`] to the Raft control plane — either directly through
 /// an embedded [`NetworkedRaftNode`] (`state.control_plane`) or via `POST /propose` against
 /// the external Raft StatefulSet endpoints (`state.raft_http_endpoints`, `TRA-66`).
@@ -29636,6 +29708,20 @@ mod tests {
     }
 
     #[test]
+    fn tra229_routed_insert_values_count_mismatch_keeps_parse_sqlstate() {
+        use crate::server::pgwire::pg_sqlstate;
+        let resp = insert_values_count_mismatch(2, 1);
+        assert_eq!(resp.status, 400);
+        let body = String::from_utf8(resp.body).unwrap();
+        assert!(
+            body.contains("INSERT column count (2) does not match VALUES count (1)"),
+            "{body}"
+        );
+        // `execute_in_database` hands a routed 400 body to the SQL front ends unchanged.
+        assert_eq!(pg_sqlstate(&DbError::InvalidArgument(body), false), "42601");
+    }
+
+    #[test]
     fn tra21_derived_subquery_extraction_follows_sql_dialect() {
         use crate::query::lexer::SqlDialect;
         // Standard: a plain '...' literal treats backslash as an ordinary character.
@@ -31858,7 +31944,7 @@ mod tests {
     /// TRA-18: a restart that finds a pre-cutover migration on disk wipes the partial target copy
     /// only when the Raft catalog was read and does not list the target. A catalog that lists the
     /// target (the cutover committed before the local state was saved) or that cannot be read
-    /// keeps it.
+    /// keeps it. The unreadable case is checked only after its retry window has run out.
     #[test]
     fn test_tra18_restart_wipes_pre_cutover_target_only_when_catalog_omits_it() {
         let base = std::env::temp_dir().join(format!(
@@ -31915,6 +32001,8 @@ mod tests {
             target_b.as_str(),
             format!("http://127.0.0.1:{dead_port}"),
         );
+        // The cleanup thread is spawned before `restart` returns.
+        let b_spawned = Instant::now();
 
         // C. Positive control: the catalog was read and omits shard 3, so the partial copy is
         // wiped. This also shows the cleanup thread had time to run in cases A and B.
@@ -31929,7 +32017,15 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(25));
         }
-        thread::sleep(Duration::from_millis(1500));
+        // B's cleanup retries the unreadable catalog for `RESTART_CATALOG_RETRY`, reading it every
+        // 500 ms, and then gives up. Wait until it has decided, so the check below covers that
+        // decision and not a cleanup that is still retrying.
+        let b_decided = b_spawned + RESTART_CATALOG_RETRY + Duration::from_millis(2_000);
+        thread::sleep(
+            b_decided
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1500)),
+        );
         assert!(
             !wiped(&seen_a),
             "a restart must not wipe a target that the Raft catalog lists"
@@ -32411,5 +32507,136 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// TRA-15: a Multi-Raft write that committed but whose stored response status was evicted
+    /// before readback comes back as a receipt without `http_status`. The coordinator answers 500
+    /// with `committed: true` and `retryable: false`, never a success and never a retryable error.
+    #[test]
+    fn test_tra15_committed_write_with_evicted_status_is_500_committed_not_retryable() {
+        let propose_via_stub_leader = |receipt: &str| {
+            // Stand-in Raft leader: every propose commits with the given receipt.
+            let (raft_addr, seen) = spawn_recording_json_http(receipt.to_string());
+            let mut replicas = HashMap::new();
+            replicas.insert(
+                0u32,
+                vec![ShardReplicaEndpoint::new(1, 0, raft_addr.clone(), raft_addr.clone())],
+            );
+            let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+            // The stand-in has no `/status`, so record its op support instead of probing.
+            router.tracker().update_replica_supported_ops(
+                0,
+                &raft_addr,
+                vec!["apply_local_http_write".to_string()],
+            );
+            let (status, body) = propose_http_write_via_multiraft(
+                &router,
+                0,
+                "POST",
+                "/api/v1/datasets",
+                br#"{"name":"tra15_evicted","items":[]}"#,
+                &[],
+            )
+            .expect("a committed proposal maps to an HTTP reply");
+            let requests = seen.lock().unwrap().clone();
+            assert_eq!(requests.len(), 1, "exactly one propose RPC: {requests:?}");
+            assert!(
+                requests[0].starts_with("POST /raft/group/0/propose "),
+                "{}",
+                requests[0]
+            );
+            (status, String::from_utf8_lossy(&body).into_owned())
+        };
+
+        let (status, text) = propose_via_stub_leader(
+            r#"{"committed":true,"shard_id":0,"index":7,"term":2,"leader_id":1}"#,
+        );
+        assert_eq!(status, 500, "an evicted status must not read as success: {text}");
+        let v = json::parse(&text).expect("the reply is JSON");
+        assert_eq!(v.get("committed").and_then(|x| x.as_bool()), Some(true), "{text}");
+        assert_eq!(v.get("retryable").and_then(|x| x.as_bool()), Some(false), "{text}");
+        assert_eq!(v.get("raft_index").and_then(|x| x.as_u64()), Some(7), "{text}");
+        assert_eq!(v.get("raft_term").and_then(|x| x.as_u64()), Some(2), "{text}");
+
+        // Positive control: the same receipt with its stored status returns that status.
+        let (status, text) = propose_via_stub_leader(
+            r#"{"committed":true,"shard_id":0,"index":8,"term":2,"leader_id":1,"http_status":201}"#,
+        );
+        assert_eq!(status, 201, "{text}");
+        assert!(!text.contains("retryable"), "{text}");
+    }
+
+    /// TRA-18: when `RegisterShard` reports an error and the catalog cannot be read, the
+    /// migration stays in VERIFYING. If the entry did commit, the catalog sync must move it to
+    /// Pruning once the catalog lists the target and `rebalance.pruning` is active, so the
+    /// roll-forward worker can finish it. While the catalog omits the target, nothing changes.
+    #[test]
+    fn test_tra18_catalog_sync_moves_verifying_migration_to_pruning_once_target_is_listed() {
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let coord =
+            spawn_coordinator_with_config(ring.clone(), CoordinatorConfig::new("127.0.0.1:0"))
+                .unwrap();
+        let st: &CoordinatorState = coord.state();
+        let target_ep = "http://127.0.0.1:12".to_string();
+        let mut target_ring = ring.clone();
+        target_ring.add_shard(3, vec![target_ep.clone()]);
+        let mut verifying = ActiveMigration::new(3, vec![target_ep.clone()], target_ring.clone());
+        verifying.phase = RebalancePhase::Verifying;
+        verifying.dual_write_active = true;
+        let sources: Vec<(u32, Vec<String>)> = ring
+            .all_shards()
+            .iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect();
+        let pending = [sources[0].clone()];
+        let pruning = build_raft_pruning_metadata_json(
+            true,
+            &verifying.migration_id,
+            3,
+            std::slice::from_ref(&target_ep),
+            &sources,
+            &pending,
+            true,
+        );
+        let sync = |catalog: &[u32],
+                    ring_w: &ConsistentHashRing,
+                    mig: &mut Option<ActiveMigration>| {
+            let mut retained = Vec::new();
+            let mut ring_w = ring_w.clone();
+            apply_rebalance_catalog_metadata(
+                st,
+                None,
+                Some(pruning.as_str()),
+                None,
+                &catalog.iter().copied().collect::<HashSet<u32>>(),
+                &mut retained,
+                mig,
+                &mut ring_w,
+                false,
+            );
+        };
+
+        // The entry has not committed: the catalog omits shard 3, so the migration is unchanged.
+        let mut mig = Some(verifying.clone());
+        sync(&[0, 1], &ring, &mut mig);
+        let m = mig.as_ref().expect("migration kept");
+        assert_eq!(m.phase, RebalancePhase::Verifying);
+        assert!(m.dual_write_active);
+
+        // The entry committed: the catalog lists shard 3, so the sync rolls the migration forward.
+        sync(&[0, 1, 3], &target_ring, &mut mig);
+        let m = mig.as_ref().expect("migration kept");
+        assert_eq!(m.phase, RebalancePhase::Pruning);
+        assert_eq!(m.migration_id, verifying.migration_id);
+        assert!(!m.dual_write_active);
+        assert_eq!(
+            m.pending_prune_sources
+                .iter()
+                .map(|(sid, _)| *sid)
+                .collect::<Vec<_>>(),
+            vec![pending[0].0]
+        );
+        assert!(m.target_ring.all_shards().iter().any(|s| s.shard_id == 3));
+        drop(coord);
     }
 }

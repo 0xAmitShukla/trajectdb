@@ -9,15 +9,14 @@ use trajectdb::model::span::Span;
 use trajectdb::server::http::HttpRequest;
 use trajectdb::server::routes::handle_request;
 use trajectdb::storage::eval_lsm::{
-    reset_score_entries_buffered_on_this_thread, reset_score_rows_decoded_or_cloned,
-    score_entries_buffered_on_this_thread, score_rows_decoded_or_cloned_total,
+    reset_score_entries_buffered_on_this_thread,
+    reset_score_rows_decoded_or_cloned_on_this_thread, score_entries_buffered_on_this_thread,
+    score_rows_decoded_or_cloned_on_this_thread,
 };
 use trajectdb::{DbConfig, TrajectDb};
 
-/// `score_rows_decoded_or_cloned_total()` is process-global; the tests in this file reset and read
-/// it, so they must not interleave when run as threads of one test binary. The per-thread
-/// `score_entries_buffered_on_this_thread()` needs no lock.
-static SCORE_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Both read counters are per thread: reads by other tests running in the same process, in this
+// file or any other, never add to them, so the bounds below hold under any test runner.
 
 fn make_score(score_id: String, tid: TraceId, name: &str, exp: &str, val: f64, at: u64) -> EvalScore {
     EvalScore {
@@ -73,9 +72,6 @@ fn make_span(tid: TraceId, sid: u64, exp: &str) -> Span {
 
 #[test]
 fn tra311_list_annotations_and_diff_do_not_scan_all_scores() -> Result<()> {
-    let _serial = SCORE_COUNTER_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = TempDir::new("ann_diff_bounded");
     let db = TrajectDb::open(DbConfig::new(&dir.0))?;
 
@@ -118,11 +114,17 @@ fn tra311_list_annotations_and_diff_do_not_scan_all_scores() -> Result<()> {
     db.flush()?;
 
     // Check 1 & 2: list_annotations(Some(target_tid)) and repeat after a write invalidates hot cache.
-    reset_score_rows_decoded_or_cloned();
+    reset_score_rows_decoded_or_cloned_on_this_thread();
     let res1 = db.list_annotations(Some(target_tid), None, 10, None)?;
-    let decoded1 = score_rows_decoded_or_cloned_total();
+    let decoded1 = score_rows_decoded_or_cloned_on_this_thread();
     assert_eq!(res1.len(), 1);
     assert_eq!(res1[0].name, "helpful");
+    // The returned annotation itself was decoded or cloned on this thread, so the per-thread
+    // counter sees the read it bounds.
+    assert!(
+        decoded1 >= 1,
+        "list_annotations(Some(T)) read was not counted on the calling thread"
+    );
     assert!(
         decoded1 <= 4,
         "list_annotations(Some(T)) decoded/cloned {decoded1} score rows, expected <= 4"
@@ -146,10 +148,14 @@ fn tra311_list_annotations_and_diff_do_not_scan_all_scores() -> Result<()> {
         version_ns: base_ns + 999_999,
     })?;
 
-    reset_score_rows_decoded_or_cloned();
+    reset_score_rows_decoded_or_cloned_on_this_thread();
     let res2 = db.list_annotations(Some(target_tid), Some("alice"), 10, None)?;
-    let decoded2 = score_rows_decoded_or_cloned_total();
+    let decoded2 = score_rows_decoded_or_cloned_on_this_thread();
     assert_eq!(res2.len(), 1);
+    assert!(
+        decoded2 >= 1,
+        "second list_annotations(Some(T)) read was not counted on the calling thread"
+    );
     assert!(
         decoded2 <= 4,
         "second list_annotations(Some(T)) after cache invalidation decoded/cloned {decoded2} rows, expected <= 4"
@@ -216,10 +222,10 @@ fn tra311_list_annotations_and_diff_do_not_scan_all_scores() -> Result<()> {
     db.put_scores(exp_scores)?;
     db.flush()?;
 
-    reset_score_rows_decoded_or_cloned();
+    reset_score_rows_decoded_or_cloned_on_this_thread();
     reset_score_entries_buffered_on_this_thread();
     let rep = db.diff_experiments("exp_a", "exp_b", "correctness")?;
-    let decoded_diff = score_rows_decoded_or_cloned_total();
+    let decoded_diff = score_rows_decoded_or_cloned_on_this_thread();
     let buffered_diff = score_entries_buffered_on_this_thread();
     assert_eq!(rep.exp_a.trace_count, 10);
     assert_eq!(rep.exp_b.trace_count, 10);
@@ -252,10 +258,10 @@ fn tra311_list_annotations_and_diff_do_not_scan_all_scores() -> Result<()> {
         .collect();
     db.put_scores(unflushed)?;
 
-    reset_score_rows_decoded_or_cloned();
+    reset_score_rows_decoded_or_cloned_on_this_thread();
     reset_score_entries_buffered_on_this_thread();
     let rep_mem = db.diff_experiments("exp_a", "exp_b", "correctness")?;
-    let decoded_mem = score_rows_decoded_or_cloned_total();
+    let decoded_mem = score_rows_decoded_or_cloned_on_this_thread();
     let buffered_mem = score_entries_buffered_on_this_thread();
     assert_eq!(rep_mem.exp_a.trace_count, 10);
     assert_eq!(rep_mem.exp_b.trace_count, 10);
@@ -291,9 +297,6 @@ fn tra311_list_annotations_and_diff_do_not_scan_all_scores() -> Result<()> {
 
 #[test]
 fn tra311_pareto_skips_unrelated_spans_under_1mib_budget_and_enforces_budget_on_huge_exp() -> Result<()> {
-    let _serial = SCORE_COUNTER_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = TempDir::new("pareto_1mib");
     let mut cfg = DbConfig::new(&dir.0);
     cfg.max_query_memory_bytes = 1024 * 1024; // 1 MiB (~2,048 spans max)

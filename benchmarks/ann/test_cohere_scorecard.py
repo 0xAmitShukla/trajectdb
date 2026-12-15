@@ -3,7 +3,8 @@
 TRA-82: the Qdrant and LanceDB blocks in the archived JSON come from harnesses that are not in this
 repository, so no Markdown page may publish them or a speedup ratio over them. Every figure on a
 README or docs line that cites the Cohere scorecard or artifact, and every figure on the Cohere
-docs page, must be a TrajectDB value from the artifact.
+docs page, must be a TrajectDB value from the artifact. No README or docs line may say 'Sub-ms
+Hybrid', and no docs line may pair the embedded 9,738 QPS figure with a SQL, RLS, LWW or GDPR claim.
 
 CI runs this file from tests/e2e_tra82_cohere_scorecard.rs. Run it by hand with
 `python3 benchmarks/ann/test_cohere_scorecard.py`.
@@ -28,6 +29,11 @@ LINK_TARGET = re.compile(r"\]\([^)]*\)")
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 # The owner's scorecard page names the engines it was run beside; it publishes no ratio over them.
 NAMES_REFERENCE_ENGINES = Path("docs/benchmarks/grand-slam-scorecards.md")
+# Acceptance items 1 and 3: the 9,738 QPS sweep calls the `.tivf` index directly, with no SQL, RLS,
+# LWW or GDPR path, and the artifact's SQL hybrid median is 40.95 ms, not sub-millisecond.
+EMBEDDED_QPS = re.compile(r"9,?738")
+SQL_PATH_CLAIM = re.compile(r"SQL-Native|\bRLS\b|\bLWW\b|\bGDPR\b|Sub-ms", re.I)
+SUB_MS_HYBRID = re.compile(r"Sub-ms Hybrid", re.I)
 
 
 def markdown_pages():
@@ -126,6 +132,24 @@ class Scorecard(unittest.TestCase):
                 self.assertNotIn(needle, text, f"{name} still compares against a reference engine: {needle}")
         self.assertNotIn("19.4x", self.scorecard)
         self.assertNotIn("9.41x", self.scorecard)
+
+    def test_embedded_throughput_is_not_sold_as_sql(self):
+        # README.md:77 still pairs the figure with 'SQL-Native + RLS/LWW/GDPR' and waits on the
+        # owner's ruling, so the pairing check covers docs/ only until then; the 'Sub-ms Hybrid'
+        # check covers README.md too.
+        for page in [REPO_ROOT / "README.md", *sorted((REPO_ROOT / "docs").rglob("*.md"))]:
+            rel = page.relative_to(REPO_ROOT)
+            for lineno, line in enumerate(page.read_text(encoding="utf-8").splitlines(), 1):
+                self.assertIsNone(
+                    SUB_MS_HYBRID.search(line),
+                    f"{rel}:{lineno}: the artifact's SQL hybrid median is not sub-millisecond",
+                )
+                if rel.parts[0] == "docs" and EMBEDDED_QPS.search(line):
+                    self.assertIsNone(
+                        SQL_PATH_CLAIM.search(line),
+                        f"{rel}:{lineno}: pairs the embedded index throughput with a SQL, RLS, LWW, "
+                        "GDPR or Sub-ms claim",
+                    )
 
     def test_reference_blocks_stay_marked_unreproducible(self):
         self.assertIn("TrajectDB-only", self.scorecard)

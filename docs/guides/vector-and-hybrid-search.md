@@ -44,7 +44,6 @@ TrajectDB's native `.tivf` vector engine delivers **9,738 QPS @ 0.958 Recall@10*
 - **Block-256 Fast Walsh-Hadamard Transform (FWHT)** orthonormal rotation + **4-bit RaBitQ / SQ4 quantization** (zero floating-point distance math during coarse candidate scan).
 - **Hardware-accelerated `vdotq_s32` / AVX2** inner-product kernels via the universal portable vector HAL (`src/codec/simd_hal.rs`).
 - **ACORN-style dense pre-filtered bitmaps** (`IdPrefilter::DenseBitmap`) for selective metadata-filtered ANN, such as restricting candidates to one tenant and category. Only direct Rust callers of `IvfVectorIndex` pass the bitmap.
-- **Strict Enterprise Security:** Every vector and hybrid query honors **Row-Level Security (RLS)**, **LWW deduplication**, **GDPR tombstones**, and **unflushed memtable freshness** — deleted or unauthorized rows never leak through the index.
 
 ### Vector search endpoint {#vector-http}
 
@@ -60,7 +59,7 @@ SELECT
   span_id,
   name,
   output_text,
-  COSINE_DISTANCE(embedding, [0.012, -0.044, 0.118, ...]) AS dist
+  COSINE_DISTANCE(embedding, [1, 0, 0]) AS dist
 FROM spans
 WHERE project_id = 'prod-assistant'
 ORDER BY dist ASC
@@ -131,13 +130,15 @@ SELECT
   output_text,
   RRF(
     BM25_SCORE('rate limit exceeded 429 retry'),
-    COSINE_DISTANCE(embedding, [0.081, -0.214, 0.055, ...])
+    COSINE_DISTANCE(embedding, [1, 0, 0])
   ) AS hybrid_score
 FROM spans
-WHERE status = 'error'
+WHERE status = 'ERROR'
 ORDER BY hybrid_score DESC
 LIMIT 15;
 ```
+
+SQL vector and hybrid queries such as this one honor **Row-Level Security (RLS)**, **LWW deduplication**, **GDPR tombstones** and **unflushed memtable freshness**, so deleted or unauthorized rows are not returned. The embedded `.tivf` throughput in section 1 calls the index directly and does not exercise these checks.
 
 ---
 
@@ -210,7 +211,7 @@ The [in-memory span indexes](https://github.com/future-agi/trajectdb/blob/main/s
 - A span has text the index cuts, such as a text field over 2 KiB, more than one input message, or attributes beyond the per-span index limits.
 - The store reopens with a non-empty persisted `indexes/fulltext.tidx`. That file does not record whether its spans were indexed in full.
 
-Rebuilds happen, for example, on SQL `VACUUM` (unless writes keep arriving while it rebuilds) and when deleting spans, purging a trace or deleting a user's data removes rows. The rebuilt index covers every span again only if every live span fits these limits and no span segment has moved to cold object storage. A query also scans while last-write-wins read deduplication is active, or while the number of span documents in the index differs from the number of stored span rows. Top-k `ORDER BY BM25_SCORE(...) ... LIMIT k` queries scan as well while the index holds any document without an indexed span body. Such a document holds text from a media track chunk, or from a media asset, computer action or voice turn that names no span or names a span the index does not hold. The scan behind `HYBRID SEARCH` and `search_fulltext` fails with an error when it passes 30 seconds or its 256 MiB memory budget.
+Rebuilds happen, for example, on SQL `VACUUM` (unless writes keep arriving while it rebuilds) and when deleting spans, purging a trace or deleting a user's data removes rows. The rebuilt index covers every span again only if every live span fits these limits and no span segment has moved to cold object storage. A query also scans while last-write-wins read deduplication is active, or while the number of span documents in the index differs from the number of stored span rows. Top-k `ORDER BY BM25_SCORE(...) ... LIMIT k` queries scan as well while the index holds any document without an indexed span body. Such a document holds text from a media track chunk, or from a media asset, computer action or voice turn that names no span or names a span the index does not hold. The scan behind `HYBRID SEARCH` and `search_fulltext` fails with an error when it passes the store's query deadline (`max_query_ms`, `--max-query-ms`, 30,000 ms by default in both the CLI and `DbConfig::new`; no deadline when `max_query_ms` is set to `None`) or its query memory budget (`max_query_memory_bytes`, `--max-query-memory-mb`, default 256 MiB).
 
 A media asset, computer action or voice turn can name a span ID that has no stored span. The BM25 leg of `HYBRID SEARCH` and `search_fulltext` match its text under that span ID while the index covers every span. A scan does not, because it adds only records that name no span.
 

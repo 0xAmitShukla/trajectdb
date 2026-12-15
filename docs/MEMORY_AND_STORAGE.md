@@ -1,6 +1,6 @@
-# Memory Management, Storage Engine & Petabyte Scale Design
+# Memory Management & Storage Engine Design
 
-TrajectDB is engineered so that **local RAM and NVMe size never bound total dataset size**. A stateless compute pod can boot without a persistent volume, mount a petabyte S3 bucket from a `_latest` hint plus one GET per manifest partition (no O(N) `LIST`), and execute bounded-memory analytical queries without OOMing. It still needs local scratch space for a temporary WAL, the evaluation store and a bounded segment cache. Memories, sensor frames, plans and voice turns kept there do not survive a restart (see [record durability](architecture/durability.md#records)).
+TrajectDB is engineered so that **local RAM and NVMe size never bound total dataset size**. See [Limits](ARCHITECTURE.md#limits) for the tested scale. A stateless compute pod can boot without a persistent volume, mount an S3 bucket from a `_latest` hint plus one GET per manifest partition (no O(N) `LIST`), and execute bounded-memory analytical queries without OOMing. Finding the segments is cheap, but the mount then opens every listed segment that is not already open before `/readyz` returns 200: at least 4 dependent ranged reads per segment (the trailer, the footer, the zonemap block and the `.tidx` header), with at most 16 segment opens in flight per prefix. Mount time therefore grows with the number of segments and the object-store latency. The probe port opens before the mount starts and `/healthz` answers 200 throughout, so the chart's startup probe (`shards.startupProbe` and `readers.startupProbe`, default period 5 s and failure threshold 60) and liveness probe pass while the pod stays not ready; see [Kubernetes health probes](operations/monitoring-and-alerts.md). The pod still needs local scratch space for a temporary WAL, the evaluation store and a bounded segment cache. Memories, sensor frames, plans and voice turns kept there do not survive a restart (see [record durability](architecture/durability.md#records)).
 
 ---
 
@@ -33,17 +33,24 @@ In a 50-turn coding or voice agent trace, turn $k$ resends turns $1 \dots k-1$ i
 
 ### E. Mutable Eval & Metadata LSM Overlay (`src/storage/eval_lsm.rs`)
 Evaluations, human labels, RL rewards, voice diagnostics, and GDPR tombstones arrive **hours or days after** spans become immutable.
-- Instead of rewriting petabytes of columnar `.tseg` segments, mutable metadata lands in an LSM tree flushed into immutable `.tsst` sorted string tables with LWW timestamps and Bloom filters.
+- Instead of rewriting immutable columnar `.tseg` segments, mutable metadata lands in an LSM tree flushed into immutable `.tsst` sorted string tables with LWW timestamps and Bloom filters.
 - Stateless pods mount remote `.tsst` tables from the S3 manifest and perform **range-GET block lookups** directly against S3 without downloading whole SSTables.
 
 ---
 
 ## 2. How Memory Is Bounded & Protected
 
-TrajectDB prevents OOM crashes across every layer:
+Each limit below applies to one component. None of them caps resident process memory, so size the process for their sum plus concurrent queries and result buffers. The [budget table](architecture/storage.md#budget) links each default to its source.
 
 | Layer | Bound / Mechanism | Default | Configuration |
 |---|---|---|---|
+| **Span Memtable** | Flush trigger (can be exceeded while batches are processed; allow room for a concurrent flush) | `32,768 rows or 128 MiB` | `DbConfig::span_memtable_flush_rows` / `span_memtable_flush_bytes` |
+| **Custom-Table Memtables & Column Cache** | Per-table write memtable plus a compressed column cache | `65,536 rows` per memtable; `128 MiB` cache | Internal |
+| **Decoded Column Pool** | Built-in CLOCK eviction, split into shards | `256 MiB` | No server flag |
+| **In-RAM BM25 & HNSW Indexes** | Document and automatic sketch caps; explicit embeddings can use more | `250,000` documents / `25,000` sketch nodes | Built-in ([search limits](guides/vector-and-hybrid-search.md#limits)) |
+| **Merkle Index & Solid-Block Cache** | In-memory index entries before spill, plus a block cache | `262,144` entries; `512 MiB` | `DbConfig::max_ram_index_entries` / `solid_block_cache_bytes` |
+| **Local NVMe Cache** | Disk budget when a cache directory is set | Off; `4,096 MiB` when enabled | `--nvme-cache-dir` / `--nvme-cache-mb` |
+| **Stateless Read Caches** | Applied separately to RAM and disk | `256 MiB` each | `TRAJECTDB_STATELESS_MAX_CACHE_BYTES` / `TRAJECTDB_STATELESS_CACHE_DIR` |
 | **S3 Block Cache** | `LruBlockCache` byte-capped LRU over `(key, offset, len)` | `64 MiB` | `--block-cache-mb` / `TRAJECTDB_BLOCK_CACHE_MB` |
 | **Per-Query Memory Budget** | `QueryExecutionContext::reserve_memory()` checked on every row group & accumulation step | `256 MiB` | `--max-query-memory-mb` / `TRAJECTDB_MAX_QUERY_MEMORY_MB` |
 | **Per-Query Wall-Clock Deadline** | `QueryExecutionContext::check()` + cooperative `AtomicBool` cancel (wired to PGwire `CancelRequest`) | `30,000 ms` | `--max-query-ms` / `TRAJECTDB_MAX_QUERY_MS` |
@@ -51,13 +58,13 @@ TrajectDB prevents OOM crashes across every layer:
 | **Streaming Execution** | Row-group streaming scan with pushed-down `WHERE`, early-stop `LIMIT`, bounded Top-K truncation, and deferred payload hydration | `≤ 512 rows or 1 MiB per RG` | Automatic |
 | **HTTP Streaming Responses** | `ChannelChunkWriter` backpressured `sync_channel(4)` (~256 KiB peak encoding buffer) for Arrow IPC & Zstd Parquet v2 (result rows are materialized before encoding) | `64 KiB chunks` | Automatic (zero 64 MiB buffer cap) |
 | **Coordinator Fan-In Cap** | Aggregate byte cap across all shards + Top-K `LIMIT (offset + limit)` pushdown | `64 MiB` (`HTTP 413`) | `--max-fanin-mb` |
-| **HTTP Admission & Rate Limit** | Fixed worker pool + TLS-aware 503 overflow pool + per-API-key token bucket (`429 + Retry-After`) | `16` (shard) / `32` (coord) | `--workers`, `--rate-limit-rps` |
+| **HTTP Admission & Rate Limit** | Fixed worker pool + TLS-aware 503 overflow pool + optional per-API-key token bucket (`429 + Retry-After`) | `16` workers (shard) / `32` (coord); rate limit off | `--workers`; `--rate-limit-rps` (a positive value enables the limit) |
 
 ---
 
-## 3. Petabyte S3 Catalog, Compaction & Zero-Downtime Key Rotation
+## 3. S3 Catalog, Compaction & Zero-Downtime Key Rotation
 
-1. **O(1) Manifest Discovery (`src/storage/compactor.rs`):**
+1. **Manifest Discovery (`src/storage/compactor.rs`):**
    - Manifest commits use S3 conditional `PUT ... If-None-Match: *` (CAS on epoch `v0000000000000001.json`).
    - Writers update a small `_latest` hint pointer; readers load `_latest` in **1 GET** and probe forward with exponential + binary `HEAD` probes (falling back to `LIST` only when the hint is missing or stale beyond the probe window, never as the normal path over millions of historical manifests!).
    - Once inline segments exceed `256`, older entries are frozen into immutable **Iceberg-style manifest list partitions** (`segment_list_refs`) so the root manifest stays kilobytes even at 100,000+ segments.

@@ -1,5 +1,5 @@
-//! Synthetic, already verified claims exercise the metadata resolver without
-//! relying on an identity service, credentials, network timing or token parsing.
+//! Most tests pass synthetic, already verified claims to the metadata resolver. The `signed_`
+//! test signs HS256 tokens and goes through `authenticate_http_bearer` with OIDC configured.
 use super::*;
 use std::cell::Cell;
 use std::sync::Barrier;
@@ -306,6 +306,7 @@ fn query_latency_during_onboarding() {
     let count = if small { 20 } else { 200 };
     let mut next = 0;
     let mut total_builds = 0;
+    let mut worst = Vec::new();
     for threshold in thresholds {
         while next < threshold {
             resolve(&db, next);
@@ -338,16 +339,30 @@ fn query_latency_during_onboarding() {
             worker.join().unwrap()
         });
         samples.sort();
+        let max = *samples.last().unwrap();
         eprintln!(
-            "at {threshold}, {count} new tenants: {} queries; p95={}us max={}us; builds={}",
+            "at {threshold}, {count} new tenants: {} queries; p95={}us max={max}us; builds={}",
             samples.len(),
             samples[samples.len() * 95 / 100],
-            samples.last().unwrap(),
             BUILDS.get()
         );
+        worst.push(max);
         total_builds += BUILDS.get();
     }
     assert_eq!(total_builds, 0);
+    // Check 2: the worst query latency while new tenants sign in must not grow with the tenants
+    // already known (no first sign-in holds a lock for work proportional to them). Timing is
+    // diagnostic on shared debug builders; optimized runs enforce the bound. The 2 ms floor
+    // absorbs scheduler noise in microsecond-scale maxima.
+    if !cfg!(debug_assertions) {
+        let base = worst[0].max(2_000);
+        assert!(
+            worst[1] <= base * 4,
+            "worst query latency grew from {}us to {}us",
+            worst[0],
+            worst[1]
+        );
+    }
 }
 
 #[test]
@@ -387,5 +402,105 @@ fn policies_loaded_before_the_role_join_the_new_scope() {
     let info = db.lookup_cached_role_by_name(&name).unwrap().unwrap();
     assert_eq!(info.tenant_scopes, ["rls:project_id=org-77&region=west"]);
     assert_eq!(info.rls_policies.len(), 2);
+    assert_eq!(BUILDS.get(), 0);
+}
+
+const OIDC_ISSUER: &str = "https://idp.tra369.example";
+const OIDC_AUDIENCE: &str = "trajectdb-tra369";
+const OIDC_SECRET: &str = "tra369-hs256-test-secret-of-at-least-32-bytes";
+
+/// HS256 OIDC whose tenant claim and RLS column are both `project_id`, like `claims` above.
+fn configure_signed_oidc(db: &TrajectDb) {
+    let mut cfg = OidcConfig::new(OIDC_ISSUER, OIDC_AUDIENCE);
+    cfg.allowed_algs = vec!["HS256".into()];
+    cfg.hs256_secret = Some(OIDC_SECRET.into());
+    cfg.tenant_claim = "project_id".into();
+    cfg.tenant_rls_column = "project_id".into();
+    db.configure_oidc(cfg).unwrap();
+}
+
+fn signed_token(tenant: usize) -> String {
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let mut claims = BTreeMap::new();
+    claims.insert("iss".to_string(), JsonValue::String(OIDC_ISSUER.into()));
+    claims.insert("aud".to_string(), JsonValue::String(OIDC_AUDIENCE.into()));
+    claims.insert("sub".to_string(), JsonValue::String(format!("user-{tenant}")));
+    claims.insert("exp".to_string(), JsonValue::Int(exp as i64));
+    claims.insert("role".to_string(), JsonValue::String("viewer".into()));
+    claims.insert(
+        "project_id".to_string(),
+        JsonValue::String(format!("org-{tenant}")),
+    );
+    crate::security::sign_jwt_hs256(None, &claims, OIDC_SECRET.as_bytes())
+}
+
+fn authenticate_signed(db: &TrajectDb, tenant: usize) -> String {
+    let principal = db
+        .authenticate_http_bearer(Some(&signed_token(tenant)))
+        .unwrap_or_else(|e| panic!("signed token for tenant {tenant} rejected: {e:?}"));
+    assert_eq!(principal.auth_method, "oidc_jwt");
+    assert_eq!(
+        principal.tenant_scopes,
+        [format!("rls:project_id=org-{tenant}")]
+    );
+    principal.resolved_role.unwrap()
+}
+
+/// Checks 1 and 3 with real HS256 tokens through `authenticate_http_bearer`: sixteen concurrent
+/// first sign-ins of one tenant write one role/policy pair, and an onboarding block adds pairs
+/// to the cache without a rebuild.
+#[test]
+fn signed_tokens_first_use_and_onboarding_through_bearer_auth() {
+    let dir = Directory::new();
+    let db = dir.open();
+    configure_signed_oidc(&db);
+    let before = db.wal_last_lsn();
+    let gate = Barrier::new(17);
+    thread::scope(|scope| {
+        let lock = db.inner.write().unwrap();
+        let mut callers = Vec::new();
+        for _ in 0..16 {
+            callers.push(scope.spawn(|| {
+                gate.wait();
+                authenticate_signed(&db, 17)
+            }));
+        }
+        gate.wait();
+        // Queue all misses behind the writer lock.
+        thread::sleep(std::time::Duration::from_millis(75));
+        drop(lock);
+        let expected = callers.pop().unwrap().join().unwrap();
+        for caller in callers {
+            assert_eq!(caller.join().unwrap(), expected);
+        }
+    });
+    let records = db.wal_entries_since(before, 128).unwrap();
+    let count = |kind| records.iter().filter(|e| e.record_type == kind).count();
+    let pairs = (
+        count(WalRecordType::RolePut),
+        count(WalRecordType::PolicyPut),
+    );
+    assert_eq!(pairs, (1, 1));
+
+    // `configure_oidc` rebuilt the cache above; signed first sign-ins must not rebuild it.
+    reset_counts();
+    let block = 64;
+    for tenant in 1000..1000 + block {
+        let name = authenticate_signed(&db, tenant);
+        let info = db.lookup_cached_role_by_name(&name).unwrap().unwrap();
+        assert_eq!(info.tenant_scopes, [format!("rls:project_id=org-{tenant}")]);
+    }
+    assert_eq!(BUILDS.get(), 0);
+    assert_eq!(db.list_roles().unwrap().len(), block + 1);
+    // A repeat sign-in, signed or with the same synthetic claims, binds to the stored role and
+    // writes nothing.
+    let lsn = db.wal_last_lsn();
+    let again = authenticate_signed(&db, 1000);
+    assert_eq!(again, resolve(&db, 1000));
+    assert_eq!(db.wal_last_lsn(), lsn);
     assert_eq!(BUILDS.get(), 0);
 }

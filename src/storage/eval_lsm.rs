@@ -42,21 +42,29 @@ const MAX_EXACT_ZM_CARDINALITY: usize = 2_048;
 const MAX_HOT_SCORE_CACHE_ENTRIES: usize = 500_000;
 const HOUR_NS: u64 = 3_600_000_000_000;
 
-static SCORE_ROWS_DECODED_OR_CLONED: AtomicU64 = AtomicU64::new(0);
-
-/// Total score rows decoded from storage or cloned out of the hot score cache (for diagnostics/tests).
-pub fn score_rows_decoded_or_cloned_total() -> u64 {
-    SCORE_ROWS_DECODED_OR_CLONED.load(Ordering::Relaxed)
-}
-
-/// Reset the score row decode/clone diagnostic counter.
-pub fn reset_score_rows_decoded_or_cloned() {
-    SCORE_ROWS_DECODED_OR_CLONED.store(0, Ordering::Relaxed);
-}
-
 std::thread_local! {
+    static SCORE_ROWS_DECODED_OR_CLONED_THIS_THREAD: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
     static SCORE_ENTRIES_BUFFERED_THIS_THREAD: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+}
+
+/// Score rows decoded from storage or cloned out of the hot score cache on the calling thread,
+/// for diagnostics/tests (`TRA-311`). Counted per thread, so reads on other threads, such as
+/// other tests in the same process, never add to it.
+pub fn score_rows_decoded_or_cloned_on_this_thread() -> u64 {
+    SCORE_ROWS_DECODED_OR_CLONED_THIS_THREAD.with(|c| c.get())
+}
+
+/// Reset [`score_rows_decoded_or_cloned_on_this_thread`] for the calling thread.
+pub fn reset_score_rows_decoded_or_cloned_on_this_thread() {
+    SCORE_ROWS_DECODED_OR_CLONED_THIS_THREAD.with(|c| c.set(0));
+}
+
+fn note_score_rows_decoded_or_cloned(n: u64) {
+    if n > 0 {
+        SCORE_ROWS_DECODED_OR_CLONED_THIS_THREAD.with(|c| c.set(c.get().saturating_add(n)));
+    }
 }
 
 /// Distinct score keys that the filtered disk score visitor buffered in memory on the calling
@@ -1069,7 +1077,8 @@ impl LinkedTextSnapshot {
 
 /// Budgeted merge-and-visit of one namespace over a captured memtable slice and `.tsst`
 /// descriptors: `.tsst` blocks are streamed off-lock, `qctx.check()` runs per row and every
-/// merged row is charged to `qctx` while it is held. Shared by [`LinkedTextSnapshot`] and
+/// merged row is charged to `qctx` while it is held (not while a replicated log entry is
+/// applied). Shared by [`LinkedTextSnapshot`] and
 /// [`EvalLsmLinkedSnapshot`] (`TRA-337`).
 fn visit_linked_rows_budgeted(
     mem: &BTreeMap<String, LsmEntry>,
@@ -1082,6 +1091,11 @@ fn visit_linked_rows_budgeted(
     let prefix = EvalLsmStore::composite_key(ns, "");
     let mut rows = BTreeMap::<String, LsmEntry>::new();
     let mut reserved = 0usize;
+    // While a replicated log entry is applied, merged rows are not charged, like the snapshot
+    // they come from (`EvalLsmStore::linked_search_text_snapshot`): one node's memory budget
+    // must not fail a committed entry on some replicas only (`TRA-337`).
+    let charge_rows = !(crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
     // Release the merge reservation on every path, so a caller that retries after a
     // concurrent `.tsst` unlink (or fails on its budget) is not left charged (`TRA-337`).
     let result = (|| -> Result<()> {
@@ -1093,10 +1107,14 @@ fn visit_linked_rows_budgeted(
                     .is_none_or(|prior| prior.version_ns <= v.version_ns)
             {
                 let bytes = 128 + k.len() + v.payload.len();
-                qctx.reserve_memory(bytes)?;
-                reserved += bytes;
+                if charge_rows {
+                    qctx.reserve_memory(bytes)?;
+                    reserved += bytes;
+                }
                 let klen = k.len();
-                if let Some(old) = rows.insert(k, v) {
+                if let Some(old) = rows.insert(k, v)
+                    && charge_rows
+                {
                     let bytes = 128 + klen + old.payload.len();
                     qctx.release_memory(bytes);
                     reserved -= bytes;
@@ -2515,11 +2533,11 @@ impl EvalLsmStore {
 
     pub fn all_scores(&self) -> Result<Vec<EvalScore>> {
         if let Some(hot) = self.get_or_build_hot_score_index()? {
-            SCORE_ROWS_DECODED_OR_CLONED.fetch_add(hot.scores.len() as u64, Ordering::Relaxed);
+            note_score_rows_decoded_or_cloned(hot.scores.len() as u64);
             return Ok(hot.scores.clone());
         }
         let rows = self.scan_prefix(LsmNamespace::Score, "")?;
-        SCORE_ROWS_DECODED_OR_CLONED.fetch_add(rows.len() as u64, Ordering::Relaxed);
+        note_score_rows_decoded_or_cloned(rows.len() as u64);
         rows.into_iter()
             .map(|(_, bytes)| EvalScore::decode_bin(&bytes))
             .collect()
@@ -3110,7 +3128,7 @@ impl EvalLsmStore {
             if !raw_score_payload_may_match_filter(&entry.payload, filter) {
                 continue;
             }
-            SCORE_ROWS_DECODED_OR_CLONED.fetch_add(1, Ordering::Relaxed);
+            note_score_rows_decoded_or_cloned(1);
             let sc = EvalScore::decode_bin(&entry.payload)?;
             if score_matches_filter(&sc, filter) {
                 out.push(sc);
@@ -3178,7 +3196,7 @@ impl EvalLsmStore {
                         if !raw_score_payload_may_match_filter(&entry.payload, filter) {
                             return Ok(true);
                         }
-                        SCORE_ROWS_DECODED_OR_CLONED.fetch_add(1, Ordering::Relaxed);
+                        note_score_rows_decoded_or_cloned(1);
                         let sc = EvalScore::decode_bin(&entry.payload)?;
                         if score_matches_filter(&sc, filter) {
                             f(&sc);
@@ -3254,7 +3272,7 @@ impl EvalLsmStore {
                 if winner.deleted || !raw_score_payload_may_match_filter(&winner.payload, filter) {
                     continue;
                 }
-                SCORE_ROWS_DECODED_OR_CLONED.fetch_add(1, Ordering::Relaxed);
+                note_score_rows_decoded_or_cloned(1);
                 let sc = EvalScore::decode_bin(&winner.payload)?;
                 if score_matches_filter(&sc, filter) {
                     f(&sc);
@@ -3320,7 +3338,7 @@ impl EvalLsmStore {
             if !raw_score_payload_may_match_filter(&entry.payload, filter) {
                 continue;
             }
-            SCORE_ROWS_DECODED_OR_CLONED.fetch_add(1, Ordering::Relaxed);
+            note_score_rows_decoded_or_cloned(1);
             let sc = EvalScore::decode_bin(&entry.payload)?;
             if score_matches_filter(&sc, filter) {
                 f(&sc);
@@ -8529,7 +8547,7 @@ impl ScoreHotIndex {
                     for &idx_u32 in slice {
                         let idx = idx_u32 as usize;
                         if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
-                            SCORE_ROWS_DECODED_OR_CLONED.fetch_add(1, Ordering::Relaxed);
+                            note_score_rows_decoded_or_cloned(1);
                             out.push(self.scores[idx].clone());
                             if lim == Some(out.len()) {
                                 break;
@@ -8540,7 +8558,7 @@ impl ScoreHotIndex {
                 HotCandidateIter::All(n) => {
                     for idx in 0..n {
                         if self.matches_idx(idx, filter, target_pid, target_name, target_cfg) {
-                            SCORE_ROWS_DECODED_OR_CLONED.fetch_add(1, Ordering::Relaxed);
+                            note_score_rows_decoded_or_cloned(1);
                             out.push(self.scores[idx].clone());
                             if lim == Some(out.len()) {
                                 break;
@@ -8588,7 +8606,7 @@ impl ScoreHotIndex {
             matched.truncate(lim);
         }
         matched.sort_unstable_by(cmp_desc);
-        SCORE_ROWS_DECODED_OR_CLONED.fetch_add(matched.len() as u64, Ordering::Relaxed);
+        note_score_rows_decoded_or_cloned(matched.len() as u64);
         matched
             .into_iter()
             .map(|(_, idx)| self.scores[idx as usize].clone())
@@ -8715,6 +8733,50 @@ impl ScoreHotIndex {
 mod tests {
     use super::*;
     use crate::model::eval::ScoreSource;
+
+    /// TRA-337: the budgeted linked-text reader charges every merged row to the query budget,
+    /// except while a replicated log entry is applied, so a node-local budget cannot fail a
+    /// committed entry on some replicas only.
+    #[test]
+    fn tra337_linked_row_charge_is_skipped_in_replicated_apply() {
+        let ns = LsmNamespace::MediaAsset;
+        let mut mem = BTreeMap::new();
+        for (version_ns, key) in [(1u64, "a"), (2, "b")] {
+            mem.insert(
+                EvalLsmStore::composite_key(ns, key),
+                LsmEntry {
+                    version_ns,
+                    deleted: false,
+                    payload: vec![7; 64],
+                },
+            );
+        }
+        // Each row is charged 128 bytes plus its key and payload, so a 128-byte budget
+        // refuses the first one.
+        let read = |budget: usize| {
+            let qctx = crate::query::executor::QueryExecutionContext::new(None, budget, None);
+            let mut rows = 0usize;
+            let res = visit_linked_rows_budgeted(&mem, &[], None, ns, &qctx, |_, _| {
+                rows += 1;
+                Ok(())
+            });
+            (res, rows)
+        };
+        let (res, rows) = read(128);
+        assert!(
+            matches!(res, Err(DbError::ResourceExhausted(ref m)) if m.contains("max_query_memory_bytes")),
+            "{res:?}"
+        );
+        assert_eq!(rows, 0);
+        let (res, rows) = read(1 << 20);
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(rows, 2);
+
+        let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+        let (res, rows) = read(128);
+        assert!(res.is_ok(), "a replicated apply must not be refused by the budget: {res:?}");
+        assert_eq!(rows, 2);
+    }
 
     #[test]
     fn tra285_pending_value_cannot_outlive_newer_delete_during_eval_merge() {

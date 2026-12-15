@@ -12393,7 +12393,7 @@ impl CustomTableStore {
         self.persist_entry(&state, None)?;
         ddl.insert(name, state)?;
         drop(ddl);
-        self.maybe_checkpoint_catalog()?;
+        self.checkpoint_catalog_after_delta()?;
         Ok(())
     }
 
@@ -12442,7 +12442,7 @@ impl CustomTableStore {
         remove_dir_if_exists(&self.table_dir(table))?;
         drop(_writer);
         drop(ddl);
-        self.maybe_checkpoint_catalog()?;
+        self.checkpoint_catalog_after_delta()?;
         Ok(true)
     }
 
@@ -25591,7 +25591,7 @@ impl CustomTableStore {
         drop(guard);
         drop(lease);
         if updated_count > 0 {
-            self.maybe_checkpoint_catalog()?;
+            self.checkpoint_catalog_after_delta()?;
         }
         Ok(updated_count)
     }
@@ -25933,7 +25933,7 @@ impl CustomTableStore {
         }
         drop(_writer);
         drop(ddl);
-        self.maybe_checkpoint_catalog()?;
+        self.checkpoint_catalog_after_delta()?;
         Ok(())
     }
 

@@ -458,6 +458,49 @@ fn tra334_multiraft_cluster_replicates_new_routes_to_all_replicas() {
         assert!((200..300).contains(&st), "MR POST chunk {idx}: {st} {resp}");
     }
 
+    // The media asset, the dictionary rows and the robotics plan of checks 3, 5 and 6 must
+    // reach every replica too.
+    let media_req = format!(
+        r#"{{"trace_id":"0123456789abcdef0123456789abcdef","modality":"audio","mime_type":"audio/wav","data_base64":"{}"}}"#,
+        b64_encode(b"MR-RIFFWAVE")
+    );
+    let (st, resp) = http_request(&coord_addr, "POST", "/api/v1/media", &media_req);
+    assert!((200..300).contains(&st), "MR POST /api/v1/media: {st} {resp}");
+    let media_doc = json::parse(&resp).unwrap();
+    let mr_media_hash = media_doc
+        .get("blob_hash")
+        .or_else(|| media_doc.get("media_hash"))
+        .or_else(|| media_doc.get("hash"))
+        .or_else(|| media_doc.get("blake3_hex"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_else(|| panic!("missing media hash in {resp}"))
+        .to_string();
+    let (st, resp) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        r#"{"query":"CREATE DICTIONARY tra334_mr_dict (key String, value String) PRIMARY KEY key SOURCE(TRAJECTDB()) LAYOUT(HASHED())"}"#,
+    );
+    assert_eq!(st, 200, "MR CREATE DICTIONARY: {resp}");
+    let (st, resp) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/dictionaries/tra334_mr_dict/rows",
+        r#"{"rows":[{"key":"k_alpha","value":"v_alpha"},{"key":"k_beta","value":"v_beta"}]}"#,
+    );
+    assert!((200..300).contains(&st), "MR POST dict rows: {st} {resp}");
+    let (st, resp) = http_request(
+        &coord_addr,
+        "POST",
+        "/api/v1/robotics/plans",
+        r#"{"trace_id":"0123456789abcdef0123456789abcdef","plan_id":"plan_mr_tra334","steps":["pick","place"]}"#,
+    );
+    assert!((200..300).contains(&st), "MR POST /api/v1/robotics/plans: {st} {resp}");
+    let dict_sql = r#"{"query":"SELECT dictGet('tra334_mr_dict', 'value', 'k_alpha') AS a, dictGet('tra334_mr_dict', 'value', 'k_beta') AS b"}"#;
+    let plan_sql = r#"{"query":"SELECT count() AS c FROM plans WHERE plan_id = 'plan_mr_tra334'"}"#;
+    let want_dict = vec![vec!["v_alpha".to_string(), "v_beta".to_string()]];
+    let want_plan = vec![vec!["1".to_string()]];
+
     // Multi-Raft acknowledges once the leader has applied the entry; followers apply it
     // asynchronously (docs/interfaces/http-rest-api.md:531). Poll each replica until both
     // entries are visible. Only 404 (not applied yet) is retried; any other status fails at once.
@@ -521,6 +564,32 @@ fn tra334_multiraft_cluster_replicates_new_routes_to_all_replicas() {
             slice_chunks, 2,
             "replica {rep_addr} must hold both chunks of the track: {body_s}"
         );
+
+        // Media asset bytes, both dictionary rows through dictGet, and the plan: poll until the
+        // follower has applied them, then require exact content.
+        let (st_m, bytes_m, dict_rows, body_q, plan_rows, body_p) = loop {
+            let (st_m, _, bytes_m) =
+                http_raw(rep_addr, "GET", &format!("/api/v1/media/{mr_media_hash}"), &[], &[]);
+            let (st_q, body_q) = http_request(rep_addr, "POST", "/api/v1/query", dict_sql);
+            let dict_rows = if st_q == 200 { query_rows(&body_q) } else { Vec::new() };
+            let (st_p, body_p) = http_request(rep_addr, "POST", "/api/v1/query", plan_sql);
+            let plan_rows = if st_p == 200 { query_rows(&body_p) } else { Vec::new() };
+            let applied = st_m == 200 && dict_rows == want_dict && plan_rows == want_plan;
+            if applied || std::time::Instant::now() >= repl_deadline {
+                break (st_m, bytes_m, dict_rows, body_q, plan_rows, body_p);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert_eq!(st_m, 200, "replica {rep_addr} missing media asset");
+        assert_eq!(bytes_m, b"MR-RIFFWAVE", "replica {rep_addr} media asset bytes differ");
+        assert_eq!(
+            dict_rows, want_dict,
+            "replica {rep_addr} must hold both dictionary rows: {body_q}"
+        );
+        assert_eq!(
+            plan_rows, want_plan,
+            "replica {rep_addr} must hold the robotics plan: {body_p}"
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -567,6 +636,41 @@ fn tra334_list_reads_gather_all_shards_and_promote_follows_dataset_name() {
         media_track_count(&coord),
         n,
         "the coordinator must list the tracks of every shard"
+    );
+
+    // Promote real traces: each trace ID promoted below gets a span through the coordinator
+    // first, so no promotion names a trace that no shard holds.
+    let mut promoted = vec!["0123456789abcdef0123456789abcdef".to_string()];
+    promoted.extend((0..8u64).map(|i| format!("{:032x}", 0x7000 + i)));
+    let span_rows = promoted
+        .iter()
+        .enumerate()
+        .map(|(k, tid)| {
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{:016x}","name":"tra334_promote_{k}","kind":"llm"}}"#,
+                0x3340 + k
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let (st, resp) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/spans/batch",
+        &format!(r#"{{"spans":[{span_rows}]}}"#),
+    );
+    assert!((200..300).contains(&st), "ingest the traces to promote: {st} {resp}");
+    let (st, resp) = http_request(
+        &coord,
+        "POST",
+        "/api/v1/query",
+        r#"{"query":"SELECT count() AS c FROM spans"}"#,
+    );
+    assert_eq!(st, 200, "count the traces to promote: {resp}");
+    assert_eq!(
+        query_rows(&resp),
+        vec![vec![promoted.len().to_string()]],
+        "every trace to promote must be stored before the promotions"
     );
 
     // Several names so that some are owned by a shard other than the first one.

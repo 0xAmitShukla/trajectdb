@@ -1,8 +1,8 @@
 # TrajectDB Architecture Guide
 
-TrajectDB is a specialized, petabyte-scale, Rust-native database engineered exclusively for **AI agent telemetry, multi-turn trajectories, voice/multimodal/robotics streams, wide-attribute spans (1,000–10,000+ attributes), evaluations, and RLVR/GRPO/DPO training data**.
+TrajectDB is a specialized, Rust-native database engineered exclusively for **AI agent telemetry, multi-turn trajectories, voice/multimodal/robotics streams, wide-attribute spans (1,000–10,000+ attributes), evaluations, and RLVR/GRPO/DPO training data**. See [Limits](#limits) for the tested scale.
 
-It intentionally avoids unrelated general-purpose OLTP bloat (arbitrary multi-table banking joins, stored procedures, triggers for ERP) while delivering frontier-lab operational reliability, zero-SDK interoperability, and compute/storage separation.
+It intentionally avoids unrelated general-purpose OLTP bloat (arbitrary multi-table banking joins, stored procedures, triggers for ERP) while providing zero-SDK interoperability and compute/storage separation.
 
 Start with a local data directory on persistent storage. Select a [deployment mode](architecture/deployment-modes.md) by deciding which records must survive losing a process, a disk or a replica.
 
@@ -34,7 +34,7 @@ flowchart LR
         S0["Shard 0..N (trajectdb serve)\nWAL + Memtable + LRU Cache +\nRow-Group .tseg + Merkle-DAG + Eval LSM"]
     end
 
-    subgraph ObjectStore["Petabyte Durable Storage (S3 / GCS / MinIO)"]
+    subgraph ObjectStore["Durable Object Storage (S3 / GCS / MinIO)"]
         S3["Immutable .tseg / .tpak / .tsst /\nPartitioned Manifests + _latest Hint\n(If-None-Match CAS + KMS KeyRing)"]
         COMP["trajectdb compactor / gc\n(Stateless Streaming K-Way Merge +\nDeferred GC + Manifest Pruning)"]
     end
@@ -131,7 +131,7 @@ trajectdb/
 ├── docs/                              # Architecture, Memory & Storage, Voice/Robotics Modalities, Zero-SDK Quickstart
 ├── sdk/
 │   ├── python/trajectdb.py            # Zero-dep Python 3 SDK (Keep-Alive, TLS/mTLS, retries, Arrow/Parquet, Keyset Torch dataset)
-│   ├── typescript/trajectdb.ts        # Zero-dep Node 18+ TypeScript SDK
+│   ├── typescript/trajectdb.ts        # Zero-dep TypeScript SDK (Node 20+ compiled dist/, Node 22.6+ for the .ts source)
 │   └── go/trajectdb.go                # Zero-dep Go net/http SDK
 └── src/
     ├── lib.rs                         # Clean public API re-exports
@@ -143,7 +143,7 @@ trajectdb/
     ├── codec/                         # Varint/Bitpack, LZ4, Columnar encodings, JSON, Protobuf, Zstd Parquet v2 & Chunked Arrow IPC
     ├── storage/
     │   ├── wal.rs                     # CRC32C + KeyRing-encrypted WAL with torn-tail recovery & PITR replay
-    │   ├── columnar_seg.rs            # Row-Group `.tseg` format (4096-row groups, range-GETs, zonemaps, SegmentDropGuard)
+    │   ├── columnar_seg.rs            # Row-Group `.tseg` format (row groups of 512 rows or 1 MiB, range-GETs, zonemaps, SegmentDropGuard)
     │   ├── attr_store.rs              # Shredded typed columnar storage for 1,000–10,000+ dynamic attributes per span
     │   ├── merkle_dag.rs              # Content-addressed BLAKE3 prompt/payload Merkle-DAG (multi-turn dedup + S3 offload)
     │   ├── eval_lsm.rs                # Mutable LWW LSM overlay for scores, RL signals, voice turns & datasets + remote range-GET `.tsst`
@@ -166,7 +166,7 @@ trajectdb/
 
 ## 5. BigQuery / Dremel Multi-Level Serving Tree & Native MCP Brain
 
-To scale beyond single-coordinator fan-in limits (from petabytes to exabyte/zettabyte disaggregated object-store clusters), TrajectDB's Coordinator supports **arbitrary-depth Dremel / MapReduce serving trees** (`Root Coordinator -> Mixer Coordinators -> Leaf Storage Shards`):
+To scale beyond single-coordinator fan-in limits (see [Limits](#limits) for the tested envelope), TrajectDB's Coordinator supports **arbitrary-depth Dremel / MapReduce serving trees** (`Root Coordinator -> Mixer Coordinators -> Leaf Storage Shards`):
 
 - **Associative MapReduce Rewrite (`AVG` + `HAVING`):** Queries containing `AVG(col)` or `HAVING` are rewritten at the Root into purely associative Map SQL (`SUM(col) AS __tdb_avg_sum_i, COUNT(col) AS __tdb_avg_cnt_i`, stripping `HAVING`/`LIMIT`/`OFFSET`). Every Mixer Coordinator reduces its own shards/children cleanly and passes exact partial aggregates upward so the Root computes exact global `AVG = global_sum / global_count`, evaluates `HAVING`, and applies global `ORDER BY` + `LIMIT`.
 - **Native Model Context Protocol (`POST /mcp`):** Both single-node shards and distributed Coordinators expose a RBAC/RLS-enforced JSON-RPC 2.0 MCP server (`initialize`, `tools/list`, `tools/call`) with built-in tools (`trajectdb_query_sql`, `trajectdb_recall_memory`, `trajectdb_store_memory`, `trajectdb_mcp_tool_analytics`, `trajectdb_mine_rl`), turning TrajectDB into a live self-improvement memory & analytics backend for coding agents, Mem-Agents, and robotics fleets. See the [MCP reference](reference/mcp.md) for per-tool permissions.

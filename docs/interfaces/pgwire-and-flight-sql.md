@@ -195,7 +195,7 @@ postgresql+psycopg2://analyst:<TRAJECTDB_ANALYST_API_KEY>@trajectdb-prod.interna
 
 ## Part 2: Apache Arrow Flight SQL (`--grpc-bind :4317`) {#apache-arrow-flight-sql}
 
-TrajectDB's native HTTP/2 gRPC server (`--grpc-bind 0.0.0.0:4317`) implements **Apache Arrow Flight & Arrow Flight SQL** for zero-copy, columnar RecordBatch streaming directly into Python PyArrow, ADBC, DuckDB, Apache Spark, Ray, and BI tools — eliminating JSON serialization overhead.
+TrajectDB's native HTTP/2 gRPC server (`--grpc-bind 0.0.0.0:4317`) implements **Apache Arrow Flight & Arrow Flight SQL**, which sends a columnar Arrow RecordBatch stream of a materialized result to Python PyArrow, ADBC, DuckDB, Apache Spark, Ray, and BI tools without JSON serialization.
 
 The [server](https://github.com/future-agi/trajectdb/blob/main/src/server/grpc.rs) **materializes the SQL result** before transmission, including when planning FlightInfo. A query over **500,000 rows** or a single encoded FlightData message over **64 MiB** fails with `RESOURCE_EXHAUSTED`. Narrow queries by a stable key to bound server memory.
 
@@ -215,7 +215,7 @@ For `DoPut` bulk ingest, use a qualified target for a non-default table: a path 
 | `/arrow.flight.protocol.FlightService/GetFlightInfo` | Plan & ticket generation | Accepts `google.protobuf.Any`-wrapped Flight SQL commands (`CommandStatementQuery`, `CommandGetCatalogs`, `CommandGetDbSchemas`, `CommandGetTables`, `CommandGetTableTypes`, `CommandGetSqlInfo`), `PATH` descriptors, and raw SQL bytes. Returns Arrow IPC schema + HMAC-SHA256-signed role-bound ticket (`TFS1`). |
 | `/arrow.flight.protocol.FlightService/GetSchema` | Schema discovery | Returns Arrow IPC `SchemaResult` for any Flight SQL command or table descriptor without transferring rows. |
 | `/arrow.flight.protocol.FlightService/ListFlights` | Catalog enumeration | Streams `FlightInfo` entries for all tables visible to the caller's RBAC role (supports optional substring filter in `Criteria`). |
-| `/arrow.flight.protocol.FlightService/DoGet` | Zero-copy data stream | Verifies the HMAC-SHA256 ticket signature and caller role binding, then streams `4,096`-row Arrow IPC `FlightData` RecordBatches (`data_header` + `data_body`, split into HTTP/2 `DATA` frames no larger than the client's `SETTINGS_MAX_FRAME_SIZE` and the flow-control window). Strictly read-only (rejects mutating SQL). |
+| `/arrow.flight.protocol.FlightService/DoGet` | Columnar data stream of a materialized result | Verifies the HMAC-SHA256 ticket signature and caller role binding, then streams `4,096`-row Arrow IPC `FlightData` RecordBatches (`data_header` + `data_body`, split into HTTP/2 `DATA` frames no larger than the client's `SETTINGS_MAX_FRAME_SIZE` and the flow-control window). Strictly read-only (rejects mutating SQL). |
 | `/arrow.flight.protocol.FlightService/DoPut` | Upload | Bulk ingest is capped at 250,000 rows and 32 MiB. Also used for prepared statement bindings and updates. |
 | `/arrow.flight.protocol.FlightService/DoAction` | Control | Create/close prepared statements, cancel a query, begin/end a transaction. Transaction support depends on the target table. |
 | `/arrow.flight.protocol.FlightService/ListActions` | Discover actions | Returns action names and descriptions. |
@@ -225,7 +225,7 @@ For `DoPut` bulk ingest, use a qualified target for a non-default table: a path 
 
 > **Ticket Security:** Every Flight ticket issued by `GetFlightInfo` is envelope-signed with a per-server 256-bit HMAC-SHA256 secret and cryptographically bound to the caller's RBAC role. Presenting a tampered ticket or replaying a ticket under a different role fails with `PERMISSION_DENIED` (`7`).
 
-### Python `pyarrow.flight` Example (Zero-Copy Arrow Table / Pandas / Polars)
+### Python `pyarrow.flight` Example (Arrow Table / Pandas / Polars)
 
 <!-- illustrative -->
 ```bash
@@ -246,7 +246,7 @@ options = flight.FlightCallOptions(
 for info in client.list_flights(options=options):
     print("Table:", info.descriptor.path)
 
-# 2. Plan & stream a SQL query as zero-copy Arrow RecordBatches
+# 2. Plan a SQL query and stream its materialized result as Arrow RecordBatches
 sql = b"SELECT trace_id, model, input_tokens, output_tokens, cost_usd FROM spans WHERE kind = 'LLM'"
 descriptor = flight.FlightDescriptor.for_command(sql)
 info = client.get_flight_info(descriptor, options=options)
@@ -279,7 +279,7 @@ with flight_sql.connect(
         )
         arrow_tbl = cur.fetch_arrow_table()
 
-# Query the zero-copy Arrow table directly inside DuckDB (zero serialization!)
+# Query the fetched Arrow table inside DuckDB
 print(duckdb.sql("SELECT model, calls, round(cost, 4) AS cost FROM arrow_tbl ORDER BY cost DESC"))
 ```
 
@@ -371,7 +371,7 @@ The [database error mapper](https://github.com/future-agi/trajectdb/blob/main/sr
 | `10` | `ABORTED` | Expired or evicted snapshot or aborted transaction. Replan from a fresh snapshot. On OTLP `Export`, a conflict error. |
 | `12` | `UNIMPLEMENTED` | Unknown gRPC service or method path. |
 | `13` | `INTERNAL` | Arrow IPC encoding or internal execution failure. On OTLP `Export`, corruption, codec, query-execution and not-found errors, except in the commit cases listed under `14`. |
-| `14` | `UNAVAILABLE` | Node is draining for graceful shutdown, fail-closed RBAC role store is unavailable, or OTLP `Export` hit a storage, I/O, upstream HTTP, lock or backpressure (`ResourceExhausted`) failure. Retry with backoff. `Export` also returns `14` in these cases, whatever the underlying error: a node that latched itself read-only after an internal failure (the error text ends `restart required`), until it restarts; without `--stateless-s3`, any failure of the local WAL group commit; with `--stateless-s3-durability async`, a flush failure that the retry buffer cannot hold; with `--stateless-s3-durability sync` (the default), a failure of a group commit shared by concurrent requests, for every request except the one that started the group, unless the error is a corruption, codec or timeout error. |
+| `14` | `UNAVAILABLE` | Node is draining for graceful shutdown, fail-closed RBAC role store is unavailable, or OTLP `Export` hit a storage, I/O, upstream HTTP, lock or backpressure (`ResourceExhausted`) failure. Retry with backoff. `Export` also returns `14` in these cases, whatever the underlying error: a node that latched itself read-only after an internal failure (the error text ends `restart required`), until it restarts; without `--stateless-s3`, any failure of the local WAL group commit; with `--stateless-s3-durability async`, a flush failure that the retry buffer cannot hold; with `--stateless-s3-durability sync` (the default), a failure of a group commit shared by concurrent requests, for every request except the one that started the group, unless the error is a corruption, codec or timeout error. With `--stateless-s3-durability async`, a single batch whose estimated span bytes exceed a nonzero `TRAJECTDB_STATELESS_MAX_RETRY_BYTES` (by default the larger of 32 MiB and twice the batch byte limit) returns `14` on every attempt, so split the batch instead of retrying it. |
 | `16` | `UNAUTHENTICATED` | Missing or invalid `authorization` / `x-api-key` gRPC metadata header. |
 
 ---

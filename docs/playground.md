@@ -73,12 +73,12 @@ The snippets use the [WASM SDK](https://github.com/future-agi/trajectdb/tree/mai
     <!-- illustrative -->
     ```javascript
     import { readFile } from "node:fs/promises";
+    import { createRequire } from "node:module";
     import { TrajectEdgeWasm } from "@future-agi/trajectdb-edge";
 
-    const wasmBytes = await readFile(
-      new URL("./node_modules/@future-agi/trajectdb-edge/trajectdb.wasm", import.meta.url)
-    );
-    const runtime = await TrajectEdgeWasm.init(wasmBytes);
+    // Resolve the WASM file through the package export, wherever npm installed it.
+    const wasmPath = createRequire(import.meta.url).resolve("@future-agi/trajectdb-edge/trajectdb.wasm");
+    const runtime = await TrajectEdgeWasm.init(await readFile(wasmPath));
     const db = runtime.open();
     db.enableWal(true);
 

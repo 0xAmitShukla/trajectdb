@@ -195,6 +195,30 @@ fn mine_scenarios_scan_obeys_the_statement_cancel_flag() {
     }
 }
 
+/// `MINE DPO`, `MINE GRPO`, `ANALYZE KV_CACHE` and `DETECT AGENT_LOOPS` read the whole bucket
+/// through the shared bounded span scan on a stateless server. That scan must run under the
+/// statement's own context, so KILL QUERY (the cancel flag) stops it part way instead of after
+/// every segment is fetched.
+#[test]
+fn whole_bucket_analytics_scans_obey_the_statement_cancel_flag() {
+    for sql in [
+        "MINE DPO PAIRS",
+        "MINE GRPO GROUPS",
+        "ANALYZE KV_CACHE",
+        "DETECT AGENT_LOOPS",
+    ] {
+        run(3, 20, 128, |db, store| {
+            let e = db
+                .query_with_cancel(sql, None, "scan-cancel", Some(store.cancel.clone()))
+                .unwrap_err();
+            assert!(e.to_string().contains("cancel"), "{sql}: {e}");
+            let touched = store.seen.lock().unwrap().len();
+            eprintln!("{sql}: cancel on third segment touched {touched} segments");
+            assert!((3..=4).contains(&touched), "{sql} touched {touched} segments");
+        });
+    }
+}
+
 fn names(db: &TrajectDb, sql: &str) -> Vec<String> {
     db.query(sql)
         .unwrap_or_else(|e| panic!("{sql}: {e}"))

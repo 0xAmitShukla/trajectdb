@@ -16,6 +16,8 @@ TrajectDB maintains **6 built-in indexing and search engines plus catalog-only u
 | **2-Stage Rare-Trigram FST & Split-Block Bloom Skip Indexes** | `src/storage/{fst_index,bloom}.rs` (`TIX2`/`TIXE` FST with rare-trigram-first 2-stage probing & online dense-trigram eviction + `SBB1` 256-bit Blooms: `trace_bloom`, `user_bloom`, `project_bloom`, `trigram_bloom`, `attr_val_bloom`, `attr_trigram_bloom` up to 196k trigrams, `payload_trigram_bloom`) | `O(1)` segment skipping and sub-100 ms fleet-wide `SEARCH_TEXT`, `ANY_ATTR_CONTAINS`, `ILIKE`, and `CONTAINS` lookups across 10M+ spans | Automatic on `SEARCH_TEXT`, `ANY_ATTR_CONTAINS`, `WHERE trace_id = '...'`, `ILIKE`, and `GET /api/v1/traces/<id>/tree` |
 | **User-Defined SQL Secondary Indexes** | `src/storage/relations.rs` & `src/engine.rs` (`BTREE`, `HASH`, `BLOOM`, `FULLTEXT`, `VECTOR`, `INVERTED`) | Index definitions recorded as catalog metadata on user-created SQL tables and telemetry columns; no physical index is built and query plans are unchanged | `CREATE INDEX idx_env ON spans (environment) USING HASH; SHOW INDEXES; DROP INDEX idx_env;` |
 
+**Admin only.** `HYBRID SEARCH`, `RECALL MEMORY`, `ANALYZE TABLE` and `ANALYZE CACHE`, and the REST routes `POST /api/v1/search/hybrid` and `POST /api/v1/memories/recall`, require administrator access. Tenants under row-level security use `SELECT` through `/api/v1/query` instead. See [privileges and discovery](guides/vector-and-hybrid-search.md#discovery).
+
 ---
 
 ## 2. Understanding Columns & Live Schema Discovery
@@ -38,7 +40,7 @@ SELECT attr_key, value_type, non_null_rows, min_num, max_num
 FROM attribute_catalog
 ORDER BY non_null_rows DESC;
 
--- 4. Column cardinality, null counts & min/max profiling
+-- 4. Column cardinality, null counts & min/max profiling (ANALYZE TABLE requires an administrator)
 ANALYZE TABLE spans;
 SELECT table_name, column_name, row_count, null_count, distinct_count, min_val, max_val
 FROM table_stats;

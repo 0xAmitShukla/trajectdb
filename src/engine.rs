@@ -1722,6 +1722,12 @@ mod role_cache_tests;
 #[cfg(test)]
 mod media_track_tests;
 
+#[cfg(test)]
+mod rollup_save_fault_tests;
+
+#[cfg(test)]
+mod scrub_parity_tests;
+
 impl AuthLookupCache {
     fn build(
         static_api_keys: &[String],
@@ -4436,12 +4442,16 @@ impl TrajectDb {
         }
         // A rebuild below replaces every rollup from the final snapshot. Replayed
         // inserts can precede a later erasure, so never feed or checkpoint them first.
+        // When the save after replay fails, the replayed batches exist only in memory: the
+        // rollups start dirty so no flush prunes the WAL they need before a save succeeds
+        // (`TRA-279`).
+        let mut rollup_replay_unsaved = false;
         if has_rollups_at_open && !rebuild_views && !rollup_replay_spans.is_empty() {
             let mut matched = rollup_engine.ingest_batch_counted(&rollup_replay_spans)?;
             if has_global_rollup_views.load(Ordering::Acquire) {
                 let tagged: Vec<Span> = rollup_replay_spans
                     .iter()
-                    .filter(|s| !s.tenant_scope().is_empty())
+                    .filter(|s| !s.routing_tenant().is_empty())
                     .cloned()
                     .collect();
                 if !tagged.is_empty() {
@@ -4451,6 +4461,7 @@ impl TrajectDb {
             if matched > 0 {
                 if let Err(e) = rollup_engine.save_snapshot(&rollup_path, key_ring.as_ref()) {
                     eprintln!("[trajectdb] rollup WAL-replay checkpoint warning: {e}");
+                    rollup_replay_unsaved = true;
                 } else {
                     let _ = write_watermark_atomic(
                         &rollup_watermark_path,
@@ -5021,7 +5032,9 @@ impl TrajectDb {
             has_rollup_views,
             has_global_rollup_views,
             rollup_watermark_path,
-            rollup_batches_since_checkpoint: Arc::new(AtomicUsize::new(0)),
+            rollup_batches_since_checkpoint: Arc::new(AtomicUsize::new(usize::from(
+                rollup_replay_unsaved,
+            ))),
             rollup_save_lock: Arc::new(Mutex::new(())),
             stream_sources,
             allow_private_stream_brokers: Arc::new(AtomicBool::new(false)),
@@ -5183,6 +5196,9 @@ impl TrajectDb {
             if self.migrations.is_applied(&mig.version)? {
                 continue;
             }
+            // The statements run as replicated apply, which skips the per-statement intent, so
+            // each migration takes one intent before its first statement (`TRA-88`).
+            self.require_audit_intent(role, &format!("migration.apply:{}", mig.version))?;
             let t0 = Instant::now();
             let stmts = split_sql_statements(&mig.sql);
             let mig_session = MIGRATION_TX_SESSION;
@@ -8600,6 +8616,18 @@ impl TrajectDb {
         cfg: &crate::query::kv_telemetry::KvCacheAnalysisConfig,
         active_role: Option<&str>,
     ) -> Result<crate::query::kv_telemetry::KvCacheTelemetryReport> {
+        self.analyze_kv_cache_with_ctx(project_id, cfg, active_role, None)
+    }
+
+    /// [`Self::analyze_kv_cache_with_role`] whose span scan runs under the calling statement's
+    /// context (deadline, `KILL QUERY` and memory budget) when one is given (`TRA-218`).
+    pub(crate) fn analyze_kv_cache_with_ctx(
+        &self,
+        project_id: Option<&str>,
+        cfg: &crate::query::kv_telemetry::KvCacheAnalysisConfig,
+        active_role: Option<&str>,
+        qctx: Option<&QueryExecutionContext>,
+    ) -> Result<crate::query::kv_telemetry::KvCacheTelemetryReport> {
         let (span_pols, mut merkle_handle) = self.resolve_span_rbac_and_rls(active_role)?;
         let scan_filter = SpanScanFilter {
             rls_policies: if span_pols.is_empty() {
@@ -8607,6 +8635,7 @@ impl TrajectDb {
             } else {
                 Some(span_pols.as_slice())
             },
+            qctx,
             ..Default::default()
         };
         let mut spans = self.scan_spans_bounded(&scan_filter)?;
@@ -8633,6 +8662,18 @@ impl TrajectDb {
         cfg: &crate::query::kv_telemetry::AgentLoopConfig,
         active_role: Option<&str>,
     ) -> Result<crate::query::kv_telemetry::AgentLoopReport> {
+        self.detect_agent_loops_with_ctx(project_id, cfg, active_role, None)
+    }
+
+    /// [`Self::detect_agent_loops_with_role`] whose span scan runs under the calling statement's
+    /// context (deadline, `KILL QUERY` and memory budget) when one is given (`TRA-218`).
+    pub(crate) fn detect_agent_loops_with_ctx(
+        &self,
+        project_id: Option<&str>,
+        cfg: &crate::query::kv_telemetry::AgentLoopConfig,
+        active_role: Option<&str>,
+        qctx: Option<&QueryExecutionContext>,
+    ) -> Result<crate::query::kv_telemetry::AgentLoopReport> {
         let (span_pols, _merkle_handle) = self.resolve_span_rbac_and_rls(active_role)?;
         let scan_filter = SpanScanFilter {
             rls_policies: if span_pols.is_empty() {
@@ -8640,6 +8681,7 @@ impl TrajectDb {
             } else {
                 Some(span_pols.as_slice())
             },
+            qctx,
             ..Default::default()
         };
         let mut spans = self.scan_spans_bounded(&scan_filter)?;
@@ -11240,7 +11282,21 @@ impl TrajectDb {
         min_margin: f64,
         exclude: Option<&crate::query::executor::RebalanceExcludeFilter>,
     ) -> Result<Vec<DpoPair>> {
-        let mut spans = self.scan_spans_bounded(&SpanScanFilter::default())?;
+        self.mine_dpo_pairs_with_ctx(min_margin, exclude, None)
+    }
+
+    /// [`Self::mine_dpo_pairs_with_filter`] whose span scan runs under the calling statement's
+    /// context (deadline, `KILL QUERY` and memory budget) when one is given (`TRA-218`).
+    pub(crate) fn mine_dpo_pairs_with_ctx(
+        &self,
+        min_margin: f64,
+        exclude: Option<&crate::query::executor::RebalanceExcludeFilter>,
+        qctx: Option<&QueryExecutionContext>,
+    ) -> Result<Vec<DpoPair>> {
+        let mut spans = self.scan_spans_bounded(&SpanScanFilter {
+            qctx,
+            ..Default::default()
+        })?;
         if let Some(ex) = exclude {
             spans.retain(|s| !ex.should_exclude_span(s));
         }
@@ -11267,7 +11323,21 @@ impl TrajectDb {
         min_std: f64,
         exclude: Option<&crate::query::executor::RebalanceExcludeFilter>,
     ) -> Result<Vec<GrpoGroup>> {
-        let mut spans = self.scan_spans_bounded(&SpanScanFilter::default())?;
+        self.mine_grpo_groups_with_ctx(min_std, exclude, None)
+    }
+
+    /// [`Self::mine_grpo_groups_with_filter`] whose span scan runs under the calling statement's
+    /// context (deadline, `KILL QUERY` and memory budget) when one is given (`TRA-218`).
+    pub(crate) fn mine_grpo_groups_with_ctx(
+        &self,
+        min_std: f64,
+        exclude: Option<&crate::query::executor::RebalanceExcludeFilter>,
+        qctx: Option<&QueryExecutionContext>,
+    ) -> Result<Vec<GrpoGroup>> {
+        let mut spans = self.scan_spans_bounded(&SpanScanFilter {
+            qctx,
+            ..Default::default()
+        })?;
         if let Some(ex) = exclude {
             spans.retain(|s| !ex.should_exclude_span(s));
         }
@@ -14995,15 +15065,19 @@ impl TrajectDb {
             return Ok(0);
         }
         let target_set: HashSet<TraceId> = trace_ids.iter().copied().collect();
+        // Take `s3_publish_lock` first, as erasures do. Holding the source gate while waiting
+        // for it would close a cycle: a scores POPULATE holds the erasure gate (read) and waits
+        // for its cut or publish behind this gate, while an erasure holds `s3_publish_lock`
+        // and waits for the erasure gate (TRA-281).
+        let _s3_pub = self
+            .s3_publish_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         // Like every other score writer, hold the source gate across the store delete and
         // the MV retraction, before any flush or inner lock. A POPULATE cut or publish then
         // sees this purge either entirely before its snapshot or in its catch-up queue
         // (TRA-281).
         let _cut = self.mv_catalog.source_write(&MvSourceTable::Scores)?;
-        let _s3_pub = self
-            .s3_publish_lock
-            .lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let (_flush_write_guard, mut db) = self.quiesce_bg_flush_and_lock_write()?;
         let version = PurgeVersion::Erase(purge_floor_ns());
         let mut keys = Vec::new();
@@ -21957,8 +22031,9 @@ impl TrajectDb {
         {
             match self.persist_rollup_state_locked(&guard) {
                 Ok(()) => {}
-                // Rollups stay dirty, so the local-mode checkpoint below keeps the WAL that
-                // open-time replay needs to rebuild them (`TRA-279`).
+                // Rollups stay dirty, so the WAL checkpoint below, local or object-store
+                // primary, keeps the WAL that open-time replay needs to rebuild them
+                // (`TRA-279`, `TRA-282`).
                 Err(DbError::PayloadTooLarge(msg)) => {
                     eprintln!("[trajectdb] rollup checkpoint skipped during FLUSH (payload limit): {msg}");
                 }
@@ -21977,6 +22052,7 @@ impl TrajectDb {
             merkle_batch: Option<crate::storage::merkle_dag::PendingRemoteMerkleBatch>,
             columnar_plan: crate::storage::columnar_seg::OffLockColumnarPublishPlan,
             local_sst_uploads: Vec<(u64, u8, String, PathBuf)>,
+            rollups_clean: bool,
         }
 
         // Snapshot the applied floor before staging any files, never after the off-lock uploads.
@@ -21991,6 +22067,13 @@ impl TrajectDb {
                         return Err(e);
                     }
                 };
+            // Under the flush gate every committed span has been fed to rollups. A zero
+            // dirty count means the saved snapshot holds them all, so the WAL up to
+            // `target_lsn` may go and replay may start there. Otherwise a batch fed
+            // after the save above, or a failed save, still needs the WAL (`TRA-279`).
+            // Object-store primary mode prunes in phase 3 on the same condition (`TRA-282`).
+            let rollups_clean = !rollups_present
+                || self.rollup_batches_since_checkpoint.load(Ordering::Acquire) == 0;
 
             if db.config.object_store_primary
                 && let Some(store) = db.cold_store.clone()
@@ -22029,14 +22112,9 @@ impl TrajectDb {
                     merkle_batch,
                     columnar_plan,
                     local_sst_uploads,
+                    rollups_clean,
                 })
             } else {
-                // Under the flush gate every committed span has been fed to rollups. A zero
-                // dirty count means the saved snapshot holds them all, so the WAL up to
-                // `target_lsn` may go and replay may start there. Otherwise a batch fed
-                // after the save above, or a failed save, still needs the WAL (`TRA-279`).
-                let rollups_clean = !rollups_present
-                    || self.rollup_batches_since_checkpoint.load(Ordering::Acquire) == 0;
                 // Non-S3-primary local mode: checkpoint WAL immediately while holding lock!
                 if target_lsn > 0 && (db.columnar.flushed_lsn > 0 || lsm_flushed) && rollups_clean {
                     if has_mvs_before_flush {
@@ -22234,7 +22312,12 @@ impl TrajectDb {
             db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
-        if ctx.target_lsn > 0 && (db.columnar.flushed_lsn > 0 || ctx.lsm_flushed) {
+        // Keep the WAL while rollups hold batches the saved snapshot lacks, as local mode does:
+        // open-time replay feeds them back into the rollups (`TRA-282`).
+        if ctx.target_lsn > 0
+            && (db.columnar.flushed_lsn > 0 || ctx.lsm_flushed)
+            && ctx.rollups_clean
+        {
             // No `pitr_base` here (`TRA-60`): `commit_offlock_publish` has just unlinked the
             // uploaded local segment files, so a copy of `segments/` would not hold their rows.
             // After this prune, RESTORE PITR fails closed unless an older base and the WAL
@@ -28132,6 +28215,10 @@ pub(crate) struct SpanScanFilter<'a> {
     pub max_start_ns: Option<u64>,
     pub rls_policies: Option<&'a [RlsPolicy]>,
     pub limit: Option<usize>,
+    /// The calling statement's context. With it, the statement's deadline, cancel flag
+    /// (`KILL QUERY`) and memory budget govern the scan instead of a fresh default context
+    /// (`TRA-218`).
+    pub qctx: Option<&'a QueryExecutionContext>,
 }
 
 impl TrajectDb {
@@ -28139,7 +28226,7 @@ impl TrajectDb {
     /// snapshots `Arc<ColumnarSegment>` handles + memtable, releases the global `DbInner` read lock
     /// BEFORE disk/S3 I/O, streams independent row groups one at a time, and enforces `QueryExecutionContext`!
     pub(crate) fn scan_spans_bounded(&self, filter: &SpanScanFilter<'_>) -> Result<Vec<Span>> {
-        let (segments, memtable, qctx) = {
+        let (segments, memtable, default_limits) = {
             let db = self
                 .inner
                 .read()
@@ -28198,13 +28285,23 @@ impl TrajectDb {
                 })
                 .cloned()
                 .collect();
-            let qctx = QueryExecutionContext::new(
-                db.config.max_query_ms,
-                db.config.max_query_memory_bytes,
-                None,
-            );
-            (segs, db.snapshot_all_memtable(), qctx)
+            (
+                segs,
+                db.snapshot_all_memtable(),
+                (db.config.max_query_ms, db.config.max_query_memory_bytes),
+            )
         };
+        let owned_ctx;
+        let qctx = match filter.qctx {
+            Some(ctx) => ctx,
+            None => {
+                owned_ctx = QueryExecutionContext::new(default_limits.0, default_limits.1, None);
+                &owned_ctx
+            }
+        };
+        // The scan's charge is released when it returns, as it was with a private context, so a
+        // statement that scans twice is not billed twice.
+        let mut retained = crate::query::executor::QueryScratch::new(qctx);
 
         let mut map: HashMap<SpanLwwKey, Span> = HashMap::new();
         let row_matches = |sp: &Span| -> bool {
@@ -28242,10 +28339,10 @@ impl TrajectDb {
             qctx.check()?;
             let segments = s3_eng.list_active_segments()?;
             if filter.limit != Some(0) {
-                s3_eng.visit_query_spans(&segments, (min_i64, max_i64), &qctx, |sp| {
+                s3_eng.visit_query_spans(&segments, (min_i64, max_i64), qctx, |sp| {
                     if row_matches(&sp) {
                         let bytes = crate::storage::stateless_ingest::span_memory_bytes(&sp);
-                        qctx.reserve_memory(bytes.saturating_add(160))?;
+                        retained.reserve(bytes.saturating_add(160))?;
                         map.insert(sp.lww_key(), sp);
                     }
                     Ok(filter.limit.is_none_or(|lim| map.len() < lim))
@@ -28267,7 +28364,7 @@ impl TrajectDb {
                     if !row_matches(&sp) {
                         continue;
                     }
-                    qctx.reserve_memory(512 + sp.output_text.len())?;
+                    retained.reserve(512 + sp.output_text.len())?;
                     map.insert(sp.lww_key(), sp);
                     if let Some(lim) = filter.limit
                         && map.len() >= lim
@@ -28287,7 +28384,7 @@ impl TrajectDb {
                 if !row_matches(&sp) {
                     continue;
                 }
-                qctx.reserve_memory(512 + sp.output_text.len())?;
+                retained.reserve(512 + sp.output_text.len())?;
                 map.insert(sp.lww_key(), (*sp).clone());
                 if let Some(lim) = filter.limit
                     && map.len() >= lim
@@ -31109,10 +31206,13 @@ impl TrajectDb {
     }
 
     /// Generate a cryptographically signed GDPR/HIPAA destruction receipt (`PROVE ERASURE`) for a
-    /// shredded named KMS encryption key, binding to the immutable `kms.crypto_erasure` BLAKE3 SIEM
-    /// audit chain tip recorded at shred time.
+    /// shredded named KMS encryption key, binding to the HMAC-SHA256 SIEM audit chain tip captured
+    /// when the `kms.crypto_erasure` record was logged at shred time.
     ///
-    /// Refuses fail-closed if the vault is locked, the key is still active, or the audit chain is invalid!
+    /// Refuses fail-closed if the vault is locked, the key is still active, the audit chain does not
+    /// verify against its MAC'd checkpoint, or the recorded tip is no longer in the verified chain.
+    /// The check covers edits made without the ledger's MAC key only: whoever holds that key can
+    /// rewrite the chain and checkpoint consistently.
     pub fn prove_erasure(&self, key_name: &str) -> Result<CryptoErasureProof> {
         let _ = self.require_unlocked_tde_keyring()?;
         let clean = crate::crypto::aead::validate_named_key_name(key_name)?;
@@ -34285,7 +34385,7 @@ impl TrajectDb {
 
     /// Route tenant-tagged spans into global (`tenant_id == ""`) rollup views WITHOUT mutating
     /// or stripping `org_id`/`project_id`/`tenant_id`/`workspace_id` attributes (`[RT5-P1-5]`).
-    /// Untagged spans (`tenant_scope().is_empty()`) were already routed into `""` views by
+    /// Untagged spans (`routing_tenant().is_empty()`) were already routed into `""` views by
     /// `self.rollup_engine.ingest_batch_counted(spans)`.
     fn feed_global_rollup_views(&self, spans: &[Span]) -> Result<usize> {
         let tagged: Vec<Span> = spans

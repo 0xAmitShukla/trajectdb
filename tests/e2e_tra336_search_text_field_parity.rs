@@ -358,10 +358,30 @@ fn test_tra336_table_driven_all_searchable_fields_limit_and_unbounded() {
     });
     cases.push(("tok_toolcall_fn_uniq", s12));
 
-    let expected: Vec<(&str, String)> = cases
+    let parent = SpanId([0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89]);
+    assert_eq!(parent.to_hex(), "abcdef0123456789");
+    let mut s13 = make_base_span(23, "f13", "body");
+    s13.parent_span_id = Some(parent);
+    cases.push(("abcdef0123456789", s13));
+
+    let mut expected: Vec<(&str, String)> = cases
         .iter()
         .map(|(tok, sp)| (*tok, sp.span_id.to_hex()))
         .collect();
+    // Every other message field planted on the tool-call span is searchable on its own.
+    let tool_call_sid = expected
+        .iter()
+        .find(|(tok, _)| *tok == "tok_toolcall_fn_uniq")
+        .map(|(_, sid)| sid.clone())
+        .unwrap();
+    for tok in [
+        "tok_msgname_uniq",
+        "tok_tcid_uniq",
+        "tok_callid_uniq",
+        "tok_toolcall_arg_uniq",
+    ] {
+        expected.push((tok, tool_call_sid.clone()));
+    }
     db.ingest_spans(cases.into_iter().map(|(_, sp)| sp).collect())
         .unwrap();
 

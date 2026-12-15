@@ -9,7 +9,8 @@
 //! 3. A restart recovers the ring from the `shard-split.trbl` journal, and the journal refuses
 //!    a restart without the spare or with a different one.
 //!
-//! `tests/support/automatic_split.py` drives the shipped binary, including a kill mid-backfill.
+//! `tests/support/automatic_split.py` drives the shipped binary, including a kill mid-backfill;
+//! the last test in this file runs it.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -319,4 +320,30 @@ fn test_tra27_automatic_split_moves_spans_to_spare_and_recovers_from_journal() {
     for server in servers {
         server.stop();
     }
+}
+
+/// Shipped binary: `tests/support/automatic_split.py` starts four `trajectdb serve` shards and a
+/// `trajectdb coordinator`, lets it split without a rebalance request, then throttles a second
+/// split, kills the coordinator mid-backfill and checks that a restart from the journal commits
+/// with every span counted once. A non-zero exit fails the test.
+#[test]
+fn test_tra27_shipped_binary_split_recovers_after_coordinator_kill() {
+    let support = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/automatic_split.py");
+    let out = std::process::Command::new("python3")
+        .arg(script)
+        .env("TRAJECTDB_BIN", env!("CARGO_BIN_EXE_trajectdb"))
+        .env("PYTHONPATH", support)
+        .env_remove("PYTHONOPTIMIZE")
+        .output()
+        .expect("spawn python3 for tests/support/automatic_split.py");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    print!("{stdout}");
+    eprint!("{stderr}");
+    assert!(
+        out.status.success(),
+        "tests/support/automatic_split.py failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status.code()
+    );
 }

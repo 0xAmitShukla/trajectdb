@@ -106,92 +106,120 @@ fn tra309_comment_preserves_project_id_and_lsm_key_across_flush_and_reopen() -> 
     Ok(())
 }
 
+/// Checks 2 and 3 hold in the memtable, after a reopen that replays the WAL with no prior flush,
+/// after a flush to SST and after a reopen from SST (check 5).
 #[test]
 fn tra309_reverse_order_all_rationale_aliases_and_dashed_uuid() -> Result<()> {
+    const ALIASES: [&str; 5] = ["comment", "rationale", "reason", "eval_explanation", "notes"];
     let dir = TempDir::new("reverse_and_aliases");
-    let db = TrajectDb::open(DbConfig::new(&dir.0))?;
 
-    // Reverse order: comment first, then uncommented re-grade.
-    post_scores(
-        &db,
-        r#"{"score_id":"rev1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.3,"project_id":"acme","comment":"initial note"}"#,
-    );
-    post_scores(
-        &db,
-        r#"{"score_id":"rev1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.85,"project_id":"acme"}"#,
-    );
-    let rev = db
-        .query("SELECT value_num, project_id FROM scores WHERE score_id = 'rev1'")?
-        .rows;
-    assert_eq!(
-        rev,
-        vec![vec![JsonValue::Float(0.85), JsonValue::String("acme".into())]]
-    );
-
-    // Every rationale alias + dashed-UUID trace_id (non-canonical path in EvalScore::from_json).
-    for (idx, field) in ["comment", "rationale", "reason", "eval_explanation", "notes"]
-        .iter()
-        .enumerate()
-    {
-        let sid = format!("alias_{idx}");
-        let tid = format!("4bf92f35-77b3-4da6-a3ce-929d0e0e473{idx}");
-        let body1 = format!(
-            r#"{{"score_id":"{sid}","trace_id":"{tid}","name":"metric_{idx}","value":0.1,"project_id":"acme"}}"#
-        );
-        let body2 = format!(
-            r#"{{"score_id":"{sid}","trace_id":"{tid}","name":"metric_{idx}","value":0.95,"project_id":"acme","{field}":"text via {field}"}}"#
-        );
-        post_scores(&db, &body1);
-        post_scores(&db, &body2);
-
-        let rows = db
-            .query(&format!(
-                "SELECT value_num, project_id, rationale FROM scores WHERE score_id = '{sid}'"
-            ))?
+    let check = |db: &TrajectDb, phase: &str| -> Result<()> {
+        // Reverse order: the uncommented re-grade wins and keeps the project.
+        let rev = db
+            .query("SELECT value_num, project_id FROM scores WHERE score_id = 'rev1'")?
             .rows;
-        assert_eq!(rows.len(), 1, "field={field}: got {rows:?}");
-        assert_eq!(rows[0][0], JsonValue::Float(0.95), "field={field}");
-        assert_eq!(rows[0][1], JsonValue::String("acme".into()), "field={field}");
         assert_eq!(
-            rows[0][2],
-            JsonValue::String(format!("text via {field}")),
-            "field={field}"
+            rev,
+            vec![vec![JsonValue::Float(0.85), JsonValue::String("acme".into())]],
+            "{phase}"
         );
+
+        // Every rationale alias + dashed-UUID trace_id (non-canonical path in EvalScore::from_json).
+        for (idx, field) in ALIASES.iter().enumerate() {
+            let sid = format!("alias_{idx}");
+            let rows = db
+                .query(&format!(
+                    "SELECT value_num, project_id, rationale FROM scores WHERE score_id = '{sid}'"
+                ))?
+                .rows;
+            assert_eq!(rows.len(), 1, "{phase}: field={field}: got {rows:?}");
+            assert_eq!(rows[0][0], JsonValue::Float(0.95), "{phase}: field={field}");
+            assert_eq!(
+                rows[0][1],
+                JsonValue::String("acme".into()),
+                "{phase}: field={field}"
+            );
+            assert_eq!(
+                rows[0][2],
+                JsonValue::String(format!("text via {field}")),
+                "{phase}: field={field}"
+            );
+        }
+
+        // Positive controls: multi-tenant isolation + JSON-object rationale.
+        let iso_all = db
+            .query("SELECT project_id, value_num FROM scores WHERE score_id = 'shared_id' ORDER BY project_id")?
+            .rows;
+        assert_eq!(iso_all.len(), 2, "{phase}");
+        assert_eq!(
+            db.query("SELECT value_num FROM scores WHERE score_id = 'shared_id' AND project_id = 'acme'")?
+                .rows,
+            vec![vec![JsonValue::Float(0.4)]],
+            "{phase}"
+        );
+        assert_eq!(
+            db.query("SELECT value_num FROM scores WHERE score_id = 'shared_id' AND project_id = 'globex'")?
+                .rows,
+            vec![vec![JsonValue::Float(0.8)]],
+            "{phase}"
+        );
+        let jrows = db
+            .query("SELECT project_id FROM scores WHERE score_id = 'json_rat_1'")?
+            .rows;
+        assert_eq!(jrows, vec![vec![JsonValue::String("acme".into())]], "{phase}");
+        Ok(())
+    };
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0))?;
+
+        // Reverse order: comment first, then uncommented re-grade.
+        post_scores(
+            &db,
+            r#"{"score_id":"rev1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.3,"project_id":"acme","comment":"initial note"}"#,
+        );
+        post_scores(
+            &db,
+            r#"{"score_id":"rev1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.85,"project_id":"acme"}"#,
+        );
+
+        for (idx, field) in ALIASES.iter().enumerate() {
+            let sid = format!("alias_{idx}");
+            let tid = format!("4bf92f35-77b3-4da6-a3ce-929d0e0e473{idx}");
+            let body1 = format!(
+                r#"{{"score_id":"{sid}","trace_id":"{tid}","name":"metric_{idx}","value":0.1,"project_id":"acme"}}"#
+            );
+            let body2 = format!(
+                r#"{{"score_id":"{sid}","trace_id":"{tid}","name":"metric_{idx}","value":0.95,"project_id":"acme","{field}":"text via {field}"}}"#
+            );
+            post_scores(&db, &body1);
+            post_scores(&db, &body2);
+        }
+
+        post_scores(
+            &db,
+            r#"{"score_id":"shared_id","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"iso","value":0.4,"project_id":"acme"}"#,
+        );
+        post_scores(
+            &db,
+            r#"{"score_id":"shared_id","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"iso","value":0.8,"project_id":"globex"}"#,
+        );
+        let json_rat = json::parse(
+            r#"{"score_id":"json_rat_1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"jrat","value":0.6,"rationale":"{\"project_id\":\"acme\",\"note\":\"x\"}"}"#,
+        )?;
+        db.ingest_score_json_as_role(&[json_rat], None)?;
+
+        check(&db, "memtable")?;
+        // Dropped without FLUSH, as after kill -9.
     }
-
-    // Positive controls: multi-tenant isolation + JSON-object rationale.
-    post_scores(
-        &db,
-        r#"{"score_id":"shared_id","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"iso","value":0.4,"project_id":"acme"}"#,
-    );
-    post_scores(
-        &db,
-        r#"{"score_id":"shared_id","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"iso","value":0.8,"project_id":"globex"}"#,
-    );
-    let iso_all = db
-        .query("SELECT project_id, value_num FROM scores WHERE score_id = 'shared_id' ORDER BY project_id")?
-        .rows;
-    assert_eq!(iso_all.len(), 2);
-    assert_eq!(
-        db.query("SELECT value_num FROM scores WHERE score_id = 'shared_id' AND project_id = 'acme'")?
-            .rows,
-        vec![vec![JsonValue::Float(0.4)]]
-    );
-    assert_eq!(
-        db.query("SELECT value_num FROM scores WHERE score_id = 'shared_id' AND project_id = 'globex'")?
-            .rows,
-        vec![vec![JsonValue::Float(0.8)]]
-    );
-
-    let json_rat = json::parse(
-        r#"{"score_id":"json_rat_1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"jrat","value":0.6,"rationale":"{\"project_id\":\"acme\",\"note\":\"x\"}"}"#,
-    )?;
-    db.ingest_score_json_as_role(&[json_rat], None)?;
-    let jrows = db
-        .query("SELECT project_id FROM scores WHERE score_id = 'json_rat_1'")?
-        .rows;
-    assert_eq!(jrows, vec![vec![JsonValue::String("acme".into())]]);
-    Ok(())
+    {
+        // Every commented score above is rebuilt from the WAL alone.
+        let db = TrajectDb::open(DbConfig::new(&dir.0))?;
+        check(&db, "wal_replay")?;
+        db.flush()?;
+        check(&db, "after_flush")?;
+    }
+    check(&TrajectDb::open(DbConfig::new(&dir.0))?, "after_reopen")
 }
 
 #[test]
@@ -496,4 +524,41 @@ fn tra309_scoped_regrade_retires_unscoped_legacy_rows() -> Result<()> {
         check(&db, "after_flush")?;
     }
     check(&TrajectDb::open(DbConfig::new(&dir.0))?, "after_reopen")
+}
+
+/// A score materialized view reads the comment as `SELECT rationale FROM scores` shows it, not
+/// the stored text with the `\n__meta__:{...}` suffix that keeps the score's scope. Two scores
+/// with the same comment under different projects fall into one group.
+#[test]
+fn tra309_score_mv_over_rationale_sees_the_plain_comment() -> Result<()> {
+    let dir = TempDir::new("mv_rationale");
+    let db = TrajectDb::open(DbConfig::new(&dir.0))?;
+    db.query(
+        "CREATE MATERIALIZED VIEW rat_mv ENGINE = AggregatingMergeTree() ORDER BY rationale \
+         AS SELECT rationale, countState() AS c FROM scores GROUP BY rationale",
+    )?;
+    post_scores(
+        &db,
+        r#"{"score_id":"m1","trace_id":"6bf92f3577b34da6a3ce929d0e0e4736","name":"helpfulness","value":0.7,"project_id":"acme","annotator_id":"u7","comment":"looks right"}"#,
+    );
+    post_scores(
+        &db,
+        r#"{"score_id":"m2","trace_id":"7bf92f3577b34da6a3ce929d0e0e4736","name":"helpfulness","value":0.4,"project_id":"globex","comment":"looks right"}"#,
+    );
+    // Control: the base table shows each comment without its scope suffix.
+    assert_eq!(
+        db.query("SELECT rationale FROM scores WHERE name = 'helpfulness' ORDER BY score_id")?
+            .rows,
+        vec![
+            vec![JsonValue::String("looks right".into())],
+            vec![JsonValue::String("looks right".into())],
+        ]
+    );
+    let rows = db
+        .query("SELECT rationale, countMerge(c) FROM rat_mv GROUP BY rationale")?
+        .rows;
+    assert_eq!(rows.len(), 1, "one group for one comment: {rows:?}");
+    assert_eq!(rows[0][0], JsonValue::String("looks right".into()), "{rows:?}");
+    assert_eq!(rows[0][1].as_i64(), Some(2), "{rows:?}");
+    Ok(())
 }

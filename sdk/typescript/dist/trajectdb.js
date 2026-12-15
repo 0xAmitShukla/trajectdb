@@ -1110,10 +1110,22 @@ export class EmbeddedTrajectDb {
                 const detail = reply.startsWith("ERR:") ? reply.slice(4) : reply;
                 throw new Error(`trajectdb ${label} failed: ${detail}`);
             }
-            if (this.sessionChild && this.sessionChild.exitCode !== null) {
+            // `exitCode` changes only on the event loop, which this synchronous wait never yields to,
+            // so also probe the process: ESRCH means a session that died or an older CLI that exited.
+            let gone = this.sessionChild !== undefined && this.sessionChild.exitCode !== null;
+            const pid = this.sessionChild?.pid;
+            if (!gone && pid !== undefined) {
+                try {
+                    process.kill(pid, 0);
+                }
+                catch (err) {
+                    gone = err.code === "ESRCH";
+                }
+            }
+            if (gone) {
                 if (fs.existsSync(resPath))
                     continue;
-                throw new Error(`trajectdb ${label} failed: session exited with code ${this.sessionChild.exitCode}`);
+                throw new Error(`trajectdb ${label} failed: embedded session exited before replying`);
             }
             this.sleepSync(5);
         }

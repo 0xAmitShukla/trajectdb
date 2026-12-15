@@ -1818,15 +1818,16 @@
     if (!tbl) return toast('Select a target table first', 'warn');
     const targetProf = Object.assign({}, activeProfile());
     const targetDb = state.activeDb || 'default';
+    let rows = [];
+    let done = 0;
     try {
-      const rows = parseImportRows($('imp-text').value);
+      rows = parseImportRows($('imp-text').value);
       if (!rows.length) return toast('No rows found to import', 'warn');
       const tableCols = await ensureColumns(tbl);
       const typeByCol = new Map((tableCols || []).map((c) => [c.name, c.type]));
       const cols = Object.keys(rows[0]);
       const sqlLit = (v, colName) => sqlLitForType(v, typeByCol.get(colName) || '');
       const chunkSz = 250;
-      let done = 0;
       for (let i = 0; i < rows.length; i += chunkSz) {
         if (i > 0) {
           const curProf = activeProfile();
@@ -1853,8 +1854,10 @@
       toast(`Imported ${fmtNum(done)} rows into ${tbl} on ${targetProf.name} (db=${targetDb})`, 'ok');
       await refreshCatalog();
     } catch (e) {
-      $('imp-status').textContent = 'Import error: ' + e.message;
-      toast('Import failed: ' + e.message, 'err');
+      const reason = String(e && e.message || e).replace(/[.\s]+$/, '');
+      const wrote = `Wrote ${fmtNum(done)} / ${fmtNum(rows.length)} rows into ${tbl} on ${targetProf.name} (db=${targetDb}) before the error.`;
+      $('imp-status').textContent = `Import error: ${reason}. ${wrote}`;
+      toast(`Import failed: ${reason}. ${wrote}`, 'err');
     }
   };
 

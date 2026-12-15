@@ -17,8 +17,12 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+use arrow_array::{RecordBatch, StringArray};
+use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
+use arrow_schema::{DataType, Field, Schema};
 use trajectdb::codec::protobuf::{ProtoReader, ProtoWriter, WireType};
 use trajectdb::engine::{AuthenticatedPrincipal, DbConfig, TrajectDb};
 use trajectdb::model::ids::{SpanId, TraceId};
@@ -435,10 +439,24 @@ fn grpc_unary(
     msg: &[u8],
     read_timeout: Duration,
 ) -> (u32, String, Vec<Vec<u8>>) {
-    let mut framed = Vec::with_capacity(5 + msg.len());
-    framed.push(0);
-    framed.extend_from_slice(&(msg.len() as u32).to_be_bytes());
-    framed.extend_from_slice(msg);
+    grpc_call(addr, path, &[msg.to_vec()], read_timeout)
+}
+
+/// One gRPC call on a fresh connection that sends `msgs` as one request stream (all in one DATA
+/// frame). Returns (grpc-status, grpc-message, response messages); grpc-status 99 means no
+/// status arrived before `read_timeout`.
+fn grpc_call(
+    addr: &str,
+    path: &str,
+    msgs: &[Vec<u8>],
+    read_timeout: Duration,
+) -> (u32, String, Vec<Vec<u8>>) {
+    let mut framed = Vec::new();
+    for msg in msgs {
+        framed.push(0);
+        framed.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+        framed.extend_from_slice(msg);
+    }
 
     let mut s = TcpStream::connect(addr).expect("connect grpc");
     s.set_read_timeout(Some(read_timeout)).unwrap();
@@ -552,6 +570,44 @@ fn flight_create_prepared_statement(addr: &str, sql: &str) -> Vec<u8> {
     let handle = proto_bytes_field(&value, 1);
     assert!(!handle.is_empty(), "CreatePreparedStatement returned no handle");
     handle
+}
+
+/// Flight `DoPut` request messages that send `batch` for the Flight SQL command
+/// `Any { type_url, value: cmd }`, framed as stock Arrow Flight clients frame them: the
+/// descriptor and IPC schema first, then the record batch with `data_body` on field 1000 and
+/// buffers aligned to 8 bytes.
+fn flight_doput_messages(
+    type_url: &str,
+    cmd: &[u8],
+    schema: &Schema,
+    batch: &RecordBatch,
+) -> Vec<Vec<u8>> {
+    let mut any = ProtoWriter::new();
+    any.write_string(1, type_url);
+    any.write_bytes(2, cmd);
+    let mut desc = ProtoWriter::new();
+    desc.write_varint(1, 2); // FlightDescriptor.DescriptorType::CMD
+    desc.write_bytes(2, &any.into_bytes());
+
+    let ipc_gen = IpcDataGenerator::default();
+    let mut tracker = DictionaryTracker::new(false);
+    let opts = IpcWriteOptions::try_new(8, false, arrow_ipc::MetadataVersion::V5).unwrap();
+    let schema_enc = ipc_gen.schema_to_bytes_with_dictionary_tracker(schema, &mut tracker, &opts);
+    let mut first = ProtoWriter::new();
+    first.write_message(1, &desc.into_bytes());
+    first.write_bytes(2, &schema_enc.ipc_message);
+    let mut out = vec![first.into_bytes()];
+
+    let mut write_ctx = Default::default();
+    let (dicts, batch_enc) = ipc_gen
+        .encode(batch, &mut tracker, &opts, &mut write_ctx)
+        .unwrap();
+    assert!(dicts.is_empty(), "a Utf8 parameter batch has no dictionaries");
+    let mut data = ProtoWriter::new();
+    data.write_bytes(2, &batch_enc.ipc_message);
+    data.write_bytes(1000, &batch_enc.arrow_data);
+    out.push(data.into_bytes());
+    out
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────────────────────
@@ -765,8 +821,9 @@ fn test_tra229_pgwire_cancel_during_engine_scan_returns_57014() {
 }
 
 /// Checks 1 and 2 on the paths the first test does not cover: a PGwire extended-protocol
-/// statement (Parse/Bind/Execute) and a Flight SQL prepared statement whose SQL contains ILIKE
-/// each take exactly one permit, on the lane of the SQL that runs, when executed.
+/// statement (Parse/Bind/Execute), a Flight SQL prepared statement whose SQL contains ILIKE, and
+/// one whose ILIKE pattern is a parameter bound through DoPut each take exactly one permit, on
+/// the lane of the SQL that runs, when executed.
 #[test]
 fn test_tra221_extended_protocol_and_flight_prepared_statement_take_one_permit() {
     let _gov_guard = super::e2e_tra216_http_keepalive_governor_fairness::GOV_TEST_LOCK
@@ -804,6 +861,48 @@ fn test_tra221_extended_protocol_and_flight_prepared_statement_take_one_permit()
     );
     assert_eq!(status, 0, "Flight SQL prepared GetFlightInfo failed: {msg}");
     assert_one_permit(&before, &gov.snapshot(), QueryLane::Heavy, "Flight SQL prepared statement");
+
+    // A prepared statement whose ILIKE pattern is a parameter bound through DoPut: executing the
+    // bound SQL takes exactly one heavy permit.
+    let param_handle = flight_create_prepared_statement(
+        &grpc.addr,
+        "SELECT count(*) FROM spans WHERE input_text ILIKE ?",
+    );
+    let mut param_cmd = ProtoWriter::new();
+    param_cmd.write_bytes(1, &param_handle);
+    let param_cmd = param_cmd.into_bytes();
+    let param_schema = Schema::new(vec![Field::new("p1", DataType::Utf8, false)]);
+    let param_batch = RecordBatch::try_new(
+        Arc::new(param_schema.clone()),
+        vec![Arc::new(StringArray::from(vec!["%x%"]))],
+    )
+    .unwrap();
+    let (status, msg, _) = grpc_call(
+        &grpc.addr,
+        "/arrow.flight.protocol.FlightService/DoPut",
+        &flight_doput_messages(
+            FLIGHT_SQL_CMD_PREPARED_STATEMENT_QUERY,
+            &param_cmd,
+            &param_schema,
+            &param_batch,
+        ),
+        Duration::from_secs(10),
+    );
+    assert_eq!(status, 0, "Flight SQL DoPut parameter bind failed: {msg}");
+    let before = gov.snapshot();
+    let (status, msg) = flight_get_info(
+        &grpc.addr,
+        FLIGHT_SQL_CMD_PREPARED_STATEMENT_QUERY,
+        &param_cmd,
+        Duration::from_secs(10),
+    );
+    assert_eq!(status, 0, "Flight SQL prepared GetFlightInfo with a bound ILIKE failed: {msg}");
+    assert_one_permit(
+        &before,
+        &gov.snapshot(),
+        QueryLane::Heavy,
+        "Flight SQL prepared statement with a DoPut-bound ILIKE pattern",
+    );
 
     drop(session);
     pg.stop();

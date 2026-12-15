@@ -620,3 +620,170 @@ fn test_tra337_matches_rows_equal_brute_force_on_complete_incomplete_and_lww_sto
     ];
     assert_matches_equal_brute_force(&db, &docs, &all_terms, "after reopen");
 }
+
+/// Acceptance check 4, 250k-cap stage: once the in-memory BM25 index holds its 250,000
+/// documents, later spans are not indexed and `WHERE MATCHES` takes the exact fallback without a
+/// reopen. A term that occurs only in spans ingested past the cap must give the brute-force row
+/// set, alone and with project and time filters.
+#[test]
+fn test_tra337_matches_term_only_past_the_250k_index_cap_equals_brute_force() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tmp = TempDir::new("past_cap");
+    let mut cfg = DbConfig::new(&tmp.0);
+    cfg.auto_sketch_embeddings = false;
+    cfg.enable_query_cache = false;
+    // The unfiltered queries scan the whole fixture; the default deadline and memory budget are
+    // not what this stage checks.
+    cfg.max_query_ms = None;
+    cfg.max_query_memory_bytes = 1 << 30;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    // Fill the in-memory index to its 250,000-document cap with `p1` spans that never hold the
+    // term, flushed into segments.
+    const INDEX_CAP: u64 = 250_000;
+    const BATCH: u64 = 25_000;
+    for b in 0..INDEX_CAP / BATCH {
+        let spans: Vec<Span> = (0..BATCH)
+            .map(|i| make_project_span("p1", b * BATCH + i, "fillerrow"))
+            .collect();
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
+    }
+
+    // Past the cap: `p2` spans on both sides of the time-filter window, and one `p3` span.
+    let mut docs: Vec<BruteDoc> = Vec::new();
+    let mut late = Vec::new();
+    for (proj, idx, text) in [
+        ("p2", 100, "pastcapzebra early"),
+        ("p2", 2_100, "pastcapzebra late"),
+        ("p3", 2_200, "pastcapzebra"),
+        ("p2", 2_300, "no term here"),
+    ] {
+        let sp = make_project_span(proj, idx, text);
+        docs.push(BruteDoc::of(&sp, proj, text.to_string()));
+        late.push(sp);
+    }
+    db.ingest_spans(late).unwrap();
+
+    reset_exact_matches_spans_decoded();
+    assert_matches_equal_brute_force(&db, &docs, &["pastcapzebra"], "past the 250k index cap");
+    assert!(
+        exact_matches_spans_decoded() > 0,
+        "spans past the in-memory index cap must send MATCHES to the exact fallback"
+    );
+}
+
+/// Acceptance check 4, read-time LWW dedup stage: a plain `ingest_spans` batch written into a
+/// store that holds LWW rows turns read-time dedup on (the durable `lww_unreconciled` marker), so
+/// `WHERE MATCHES` runs the exact fallback's dedup branch. Its row sets, alone and with project
+/// and time filters, must equal the brute-force scan of the live winners.
+#[test]
+fn test_tra337_matches_rows_equal_brute_force_with_read_time_lww_dedup_on() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tmp = TempDir::new("read_dedup");
+    let mut cfg = DbConfig::new(&tmp.0);
+    cfg.auto_sketch_embeddings = false;
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let mut docs: Vec<BruteDoc> = Vec::new();
+
+    // Version 2 of a span through the LWW path, flushed into a segment.
+    let (tid, sid) = (TraceId::new_random(), SpanId::new_random());
+    let winner = lww_span(tid, sid, 2, "dedupwinzebra", false);
+    docs.push(BruteDoc::of(&winner, "p2", "dedupwinzebra".into()));
+    db.ingest_spans_lww(vec![winner]).unwrap();
+    db.flush().unwrap();
+
+    // A stale plain copy of the same span (no `_version`, so version 0) written directly, and
+    // plain spans in `p2` before the time window and in `p3`.
+    let mut stale = lww_span(tid, sid, 0, "dedupstalezebra", false);
+    stale.attributes.remove("_version");
+    docs.push(BruteDoc {
+        live: false,
+        ..BruteDoc::of(&stale, "p2", "dedupstalezebra".into())
+    });
+    let early = make_project_span("p2", 100, "dedupwinzebra early");
+    docs.push(BruteDoc::of(&early, "p2", "dedupwinzebra early".into()));
+    let other_project = make_project_span("p3", 2_700, "dedupwinzebra");
+    docs.push(BruteDoc::of(&other_project, "p3", "dedupwinzebra".into()));
+    db.ingest_spans(vec![stale, early, other_project]).unwrap();
+    assert!(
+        tmp.0.join("lww_unreconciled").exists(),
+        "a plain write into a store with LWW rows must turn read-time LWW dedup on"
+    );
+
+    assert_matches_equal_brute_force(
+        &db,
+        &docs,
+        &["dedupwinzebra", "dedupstalezebra"],
+        "read-time LWW dedup on",
+    );
+}
+
+/// An eval-LSM merge that unlinks a `.tsst` file captured by an exact `WHERE MATCHES` snapshot,
+/// while the linked media text is being read, must not fail the query: the read retries on a
+/// fresh snapshot and returns the same rows.
+#[test]
+fn test_tra337_matches_linked_text_read_retries_after_a_concurrent_eval_merge() {
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let tmp = TempDir::new("eval_merge_retry");
+    let mut cfg = DbConfig::new(&tmp.0);
+    cfg.auto_sketch_embeddings = false;
+    cfg.enable_query_cache = false;
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+    // An output over the 2 KiB in-memory field cap marks the index incomplete, so MATCHES takes
+    // the exact fallback, which reads linked media text from the eval LSM.
+    let long = make_project_span("p1", 1, &"pad ".repeat(700));
+    let anchor = make_project_span("p1", 2, "media anchor");
+    let other = make_project_span("p1", 3, "other anchor");
+    let (anchor_tid, anchor_sid) = (anchor.trace_id, anchor.span_id);
+    let (other_tid, other_sid) = (other.trace_id, other.span_id);
+    db.ingest_spans(vec![long, anchor, other]).unwrap();
+    // Two assets flushed to one `.tsst`; the asset written during the query falls between their
+    // keys, so the merge below rewrites that file and unlinks it.
+    db.put_media_blob(
+        b"retry1",
+        media_asset("m_retry_a1", anchor_tid, Some(anchor_sid), "retryzebra"),
+    )
+    .unwrap();
+    db.put_media_blob(
+        b"retry9",
+        media_asset("m_retry_a9", other_tid, Some(other_sid), "unrelated words"),
+    )
+    .unwrap();
+    db.flush().unwrap();
+
+    fn span_ids(db: &TrajectDb) -> Result<BTreeSet<String>, String> {
+        db.query("SELECT span_id FROM spans WHERE MATCHES 'retryzebra'")
+            .map(|res| {
+                res.rows
+                    .iter()
+                    .filter_map(|r| r[0].as_str().map(str::to_string))
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
+    let want: BTreeSet<String> = [anchor_sid.to_hex()].into_iter().collect();
+    assert_eq!(span_ids(&db), Ok(want.clone()), "control before the merge");
+
+    // Pause the query after its linked-text snapshot is taken, then merge the eval LSM.
+    set_exact_linked_text_test_pause_ms(1_500);
+    let db_q = Arc::clone(&db);
+    let handle = std::thread::spawn(move || span_ids(&db_q));
+    std::thread::sleep(Duration::from_millis(300));
+    let put = db.put_media_blob(
+        b"retry5",
+        media_asset("m_retry_a5", other_tid, Some(other_sid), "unrelated words"),
+    );
+    let merged = db.compact_eval_lsm();
+    set_exact_linked_text_test_pause_ms(0);
+    let got = handle.join().unwrap();
+    put.unwrap();
+    assert!(merged.unwrap() > 0, "the eval merge must run while the query is paused");
+    assert_eq!(
+        got,
+        Ok(want),
+        "MATCHES must retry its linked-text read after a concurrent eval merge"
+    );
+}

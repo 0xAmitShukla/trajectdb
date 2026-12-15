@@ -89,7 +89,7 @@ Project, organization and workspace aliases such as `fi.project.id` are promoted
 
 Native span JSON accepts integers in `user_id` / `end_user_id`, `session_id` / `trace_session_id` and `conversation_id`. Native user and session aliases prefer nonempty trimmed strings. A missing or unsupported `conversation_id` falls back to the session ID; an explicit empty string stays empty. See the [upgrade notes on erasure and tenant scope](sql/statements-dml.md#engine-specific-delete-semantics).
 
-All unmapped attributes are preserved intact in `span.attributes`, flattened into the inverted JSON-path index, and queryable via `attributes->'nested.key'`. At ingest the inverted JSON-path index holds at most 32 attribute keys per span: a serially prepared batch adds at most 16,384 paths in total, a batch of 128 or more spans prepared in parallel gets 8 to 32 keys per span, leaf values are cut to 256 bytes, indexing of a span stops after 4 KiB of path text, and stateless S3 mode adds no JSON-path entries at ingest. Rebuilding the index at open, WAL replay and replica apply index up to 64 keys per span.
+All unmapped attributes are preserved intact in `span.attributes` and queryable via `attributes->'nested.key'`. At ingest the inverted JSON-path index holds at most 32 attribute keys per span: a serially prepared batch adds at most 16,384 paths in total, a batch of 128 or more spans prepared in parallel gets 8 to 32 keys per span, leaf values are cut to 256 bytes, indexing of a span stops after 4 KiB of path text, and stateless S3 mode adds no JSON-path entries at ingest. Rebuilding the index at open, WAL replay and replica apply index up to 64 keys per span.
 
 ### GenAI message parts {#genai-message-parts}
 
