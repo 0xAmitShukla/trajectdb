@@ -7,9 +7,11 @@
 //! 2. REAL transient S3 503 errors + ambiguous post-commit `put_if_none_match` lost-response faults
 //!    (proving `commit_nonce` recovery never deletes live committed segments!), seed-ordered sequential
 //!    compactor invocations under ambiguous CAS, deferred grace-period GC, and fail-closed bit-rot detection!
-//! 3. Randomized WAL torn-tail garbage appends + decoded `.tseg` `col_user`, every LZ4-decoded `.tseg`
-//!    row section (`rg_N` / legacy `rows`, soft-deleted rows included), WAL, `wal_archive/`, and audit
-//!    verification of GDPR non-resurrection!
+//! 3. Randomized WAL torn-tail appends (raw garbage, a full header with a torn body, and a complete
+//!    final frame with a bad CRC, drawn from a fault PRNG separate from the workload PRNG) + decoded
+//!    `.tseg` `col_user`, every LZ4-decoded `.tseg` row section (`rg_N` / legacy `rows`,
+//!    soft-deleted rows included), WAL, `wal_archive/`, and audit verification of GDPR
+//!    non-resurrection!
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -785,6 +787,8 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
 
     for seed in 1..=25u64 {
         let mut rng = SimRng::new(seed * 9973 + 42);
+        // Keep workload choices independent of how many random fault bytes are drawn.
+        let mut faults = SimRng::new(seed * 7919 + 17);
         let dir = base.join(format!("seed_{seed}"));
         let mut alive_spans: HashMap<SpanId, String> = HashMap::new();
         let mut purged_users: HashSet<String> = HashSet::new();
@@ -885,8 +889,10 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
             }
             drop(db);
 
-            // Inject randomized torn-tail garbage bytes onto active WAL segment using the engine's
-            // `list_wal_segments` (`wal_<u64>.log`, written as `wal_{id:08}.log`) helper.
+            // Inject a randomized torn tail onto the active WAL segment found with the engine's
+            // `list_wal_segments` (`wal_<u64>.log`, written as `wal_{id:08}.log`) helper: raw
+            // garbage on cycle 0, a full frame header with a torn body on cycle 1, and a complete
+            // final frame with a bad CRC on cycle 2.
             let wal_dir = dir.join("wal");
             let wals = trajectdb::storage::wal::list_wal_segments(&wal_dir).unwrap();
             let (_, last_wal) = wals.last().unwrap_or_else(|| {
@@ -898,8 +904,24 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
             {
                 use std::io::Write;
                 let mut f = OpenOptions::new().append(true).open(last_wal).unwrap();
-                let junk_len = 1 + (rng.gen_range(19) as usize);
-                let junk: Vec<u8> = (0..junk_len).map(|_| rng.next_u64() as u8).collect();
+                let bytes = 1 + faults.gen_range(19) as usize;
+                let mut junk: Vec<u8> = (0..bytes).map(|_| faults.next_u64() as u8).collect();
+                if cycle > 0 {
+                    // Exercise both a full header with a torn body and a complete
+                    // final frame with a bad CRC, in addition to raw garbage.
+                    let mut body = (1 + faults.gen_range(10_000)).to_le_bytes().to_vec();
+                    body.push(trajectdb::storage::wal::WalRecordType::Span as u8);
+                    body.append(&mut junk);
+                    junk.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                    junk.extend_from_slice(
+                        &(!trajectdb::crypto::crc32c::crc32c(&body)).to_le_bytes(),
+                    );
+                    if cycle == 1 {
+                        body.truncate(1 + faults.gen_range((body.len() - 1) as u64) as usize);
+                    }
+                    junk.extend_from_slice(&body);
+                }
+                let junk_len = junk.len();
                 f.write_all(&junk).unwrap();
                 f.sync_data().unwrap();
                 pending_junk_len = junk_len as u64;
@@ -988,6 +1010,9 @@ fn test_dst_crash_at_every_write_and_gdpr_no_resurrection() {
         );
     }
 
+    eprintln!(
+        "DST repairs: {total_torn_tail_injections} injections, {total_injected_junk_bytes} bytes written, {total_repaired_tail_bytes} bytes repaired"
+    );
     assert!(
         total_torn_tail_injections >= 75,
         "DST must actually inject torn-tail WAL bytes on every cycle of every seed (got {total_torn_tail_injections})"

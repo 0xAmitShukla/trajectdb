@@ -606,3 +606,80 @@ fn test_tra81_property_upper_fold_safe_chars_before_and_after_flush() {
     let _ = fs::remove_dir_all(&dir_mem);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tra81_rare_upper_prunes_without_confusing_candidates_with_matches() {
+    // One segment per row. Rows 3, 5 and 6 hold case-expanding text (`ı`, `ﬅ`, `ß`, `ſ`), so
+    // their segments set `has_upper_case_expansion`: `UPPER()` needles there narrow to a required
+    // ASCII fragment (`KRYPTONITE` -> `RYP`) or scan when none survives (`STRASSE`, `MISSION`).
+    let dir = temp_dir("selective");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.enable_query_cache = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let texts = [
+        "ordinary request",
+        "abc xyz",
+        "kryptonite",
+        "kryptonıte",
+        "cryptic",
+        "ﬅraße miſſion",
+        "ſtraße β",
+        "🦀",
+    ];
+    for (i, text) in texts.iter().enumerate() {
+        let mut span = make_span(i as u32 + 1, &format!("row_{i}"), text, "ordinary");
+        span.user_id = if i == 2 {
+            "quartz-vip-01"
+        } else {
+            "regular-user"
+        }
+        .into();
+        db.ingest_span(span).unwrap();
+        db.flush().unwrap();
+    }
+    for (predicate, expected, min_pruned) in [
+        ("UPPER(output_text) LIKE '%KRYPTONITE%'", 2, 5),
+        ("UPPER(output) LIKE '%KRYPTONITE%'", 2, 5),
+        ("UPPERUTF8(output_text) ILIKE '%kryptonite%'", 2, 5),
+        ("CONTAINS(UPPER(output_text),'KRYPTONITE')", 2, 5),
+        ("position(UPPER(output_text),'KRYPTONITE')>0", 2, 5),
+        (
+            "positionCaseInsensitive(UPPER(output_text),'kryptonite')>0",
+            2,
+            5,
+        ),
+        ("UPPER(user_id) LIKE '%QUARTZ-VIP%'", 1, 7),
+        ("UPPER(output_text) LIKE '%STRASSE%'", 2, 0),
+        ("UPPER(output_text) LIKE '%MISSION%'", 1, 0),
+        (
+            "UPPER(output_text) LIKE '%KRYPTONITE%' OR UPPER(output_text) LIKE '%STRASSE%'",
+            4,
+            0,
+        ),
+        (
+            "UPPER(output_text) LIKE '%KRYPTONITE%' OR name='row_0'",
+            3,
+            0,
+        ),
+        ("UPPER(output_text) NOT LIKE '%KRYPTONITE%'", 6, 0),
+    ] {
+        let sql = format!("SELECT count() FROM spans WHERE {predicate}");
+        let (count, pruned) = query_count_pruned(&db, &sql);
+        assert_eq!(count, expected, "{sql}");
+        assert!(
+            pruned >= min_pruned,
+            "{sql}: pruned {pruned} segments, expected at least {min_pruned}"
+        );
+    }
+    drop(db);
+
+    let flags = segment_upper_fold_flags(&dir);
+    assert_eq!(flags.len(), texts.len(), "expected one segment per row, got {flags:?}");
+    assert_eq!(
+        flags.iter().filter(|&&safe| !safe).count(),
+        3,
+        "only the rows with `ı`, `ﬅ`/`ß`/`ſ` and `ſ`/`ß` may be flagged: {flags:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

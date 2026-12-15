@@ -2,8 +2,9 @@
 //! Library-API Shard Split (`ShardSplitController`) / Epoch-Fenced Online Rebalancer & K8s Operational Readiness.
 //!
 //! `ShardSplitController`, `SkewDetector` and the `TRBL01` journal are library types that these tests
-//! construct directly. The server binary never builds or calls them: `trajectdb coordinator` offers
-//! only the manual `POST /api/v1/cluster/rebalance` endpoint and never splits a shard by itself.
+//! construct directly. By default `trajectdb coordinator` offers only the manual
+//! `POST /api/v1/cluster/rebalance` endpoint; it builds them only in the opt-in
+//! `--auto-split-target` mode covered by `e2e_tra27_automatic_span_split.rs`.
 //!
 //! Covers:
 //! 1. `SkewDetector` accuracy (hot shard skew > 1.6x, capacity caps, min-bytes guard, oscillation cooldown, balanced cluster).

@@ -42,7 +42,7 @@ Column lists for every built-in table are in [built-in tables](reference/built-i
 - **Aggregates:** `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `UNIQ(col)`, `SUM`, `AVG`, `MIN`, `MAX`, `P50`, `P95`, `P99`, `STDDEV`, `VAR`, `PASS_AT_K(col, k)`, `PASS_POW_K(col, k)`.
 - **Agent-Native Predicates:**
   - `MATCHES '429 rate limit -cached error.code=429'` (BM25 full-text + JSON-path)
-  - `SIMILAR_TO 'postgres auth timeout' TOP 10` (SQ8 HNSW semantic vector search)
+  - `SIMILAR_TO 'postgres auth timeout' TOP 10` (nearest eligible spans or traces after row policies and independent `AND` filters; see [candidate selection and sketch limits](sql/atql-and-ai-queries.md#similar-to))
   - `TRAJECTORY 'TOOL(bash, ERROR) >> TOOL(bash){>=3}'` (supports `->`, `>>`, `{>=k}`, `{==k}`)
 
 The full list of accepted function names is the [generated function index](sql/function-index.md).

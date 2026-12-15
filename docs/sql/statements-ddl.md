@@ -150,6 +150,12 @@ See [Table Engines](../reference/table-engines.md) and [Data Types](../reference
 | `allow_extra_columns` | `1` (`true`) | Undeclared JSON fields on insert, including misspellings, are preserved inside a dedicated `__extra` column and can be queried via dot-path or promoted zero-rewrite by a future `ALTER TABLE ADD COLUMN`. Set `allow_extra_columns = 0` to keep only declared keys; the row loader then discards extra keys silently, so validate upstream to reject typos. |
 | `index_granularity` | Metadata | Preserved for ClickHouse migration parity in `system.tables` and `SHOW CREATE TABLE`. |
 
+### Retrying custom table creation
+
+`CREATE TABLE IF NOT EXISTS` keeps the original schema and rows when the database, owner role and tenant scope match. The column list of the retry is not compared. A caller with a different owner role or tenant scope gets a permission error, even if the caller is an administrator. A retry in another database gets a name conflict. A writer with an explicit table grant or a wildcard grant can retry the creation of an unowned table in its original database without taking ownership.
+
+A physical `traces` table follows the custom-table ownership rules. The local mirror and `bulk-convert` create unowned tables in `default`. When reusing output shards, check the companion tables on each one. A table with a different owner or database stops the conversion, possibly after earlier batches have been written.
+
 ### Built-In Table `IF NOT EXISTS` Compatibility
 
 TrajectDB protects built-in telemetry tables (`spans`, `scores`, `annotations`, `users`, `conversations`, `experiments`, `attribute_catalog`, `observations`, `tracer_observation_span`) from accidental shadowing. `traces` is the exception described under [two table kinds](#two-table-kinds).
@@ -326,6 +332,7 @@ DROP [ MATERIALIZED ] VIEW [ IF EXISTS ] [ <db>. ]<mv_name> [ ON CLUSTER <cluste
 ### Key Behaviors
 
 - **`TO <target_table>`**: Writes incremental partial aggregate states into an existing `AggregatingMergeTree` or `SummingMergeTree` target table.
+- **`IF NOT EXISTS`**: Requires the original owner role and tenant scope for incremental views. Live views record only an owner role. Another role, or an administrator retrying a role-owned view, gets a permission error. A matching retry leaves the existing view intact and publishes no additional backfill. When several such `POPULATE` statements for a new view run at once, one creates and backfills the view and the others report a `row_count` of 0.
 - **`POPULATE`**: Backfills existing historical rows from the source table (`spans`, `scores`, or a custom table) immediately upon view creation. Writes to that source, including LWW tombstones and score deletes, wait while `POPULATE` takes its source snapshot (for a custom table, the whole table scan) and while it publishes the view. Before each of those two steps `POPULATE` waits for writes already in progress on the source; under steady overlapping writes that wait can last until the statement's deadline, and a timed-out or cancelled `POPULATE` leaves no new view.
 - **LWW Retraction**: Incremental MVs track ingested spans by LWW key and version (persisted across restarts) so duplicate retries never double-count, and higher-version updates or tombstones retract reversible contributions (`count`, `sum`, `avg`). They do not recompute non-invertible states. Rollup views keep their own per-span LWW records; see [streaming rollup views](#streaming-rollup-views). Explicit span erasure statements rebuild both types of view from surviving spans.
 - **Checkpointing**: Delta WAL frames (`mv_states/<mv>.wal`) automatically checkpoint to atomic `.bin` snapshots every 64 batches or on `FLUSH` / `OPTIMIZE TABLE`. Use `FLUSH` before moving data between processes.
@@ -387,6 +394,8 @@ DROP VIEW IF EXISTS mv_hourly_spend;
 ## Dictionaries (`CREATE`, `RELOAD`, `DROP`, `SHOW`)
 
 In-memory ClickHouse dictionaries provide $O(1)$ key-value enrichment inside `SELECT` queries via `dictGet*` and `dictHas`, persisted atomically to `<data_dir>/dictionaries/<name>.json` with automatic `LIFETIME` refresh and tenant RLS enforcement. Declare a primary key, source and layout. Use `RELOAD DICTIONARY` to reload a named dictionary or `SYSTEM RELOAD DICTIONARIES` for all dictionaries.
+
+`CREATE DICTIONARY IF NOT EXISTS` requires the original owner role and tenant scope, as for custom tables. If another creator in the same scope installs the dictionary first, the retry keeps the winning definition and skips the source reload.
 
 ### Syntax
 
@@ -483,6 +492,76 @@ WHERE e.score >= 0.85;
 DROP EXTERNAL TABLE IF EXISTS lake_evals;
 ```
 
+The `ENGINE =` registrations in this sketch use a separate registry. Registration and reads of local files through that registry use `<data_dir>/exports/` by default or [`--copy-allowed-dir`](../reference/configuration.md#paths) when configured, not the lake roots. The runnable examples below use `FORMAT ... LOCATION`, which reads through the lake roots and mounts.
+
+### Register and query a Parquet file {#parquet-example}
+
+Start with a disposable loopback server as in the [SQL guide](../guides/sql-reference.md). This Bash example exports synthetic rows from that server and runs the lake reads in a separate local database, so the lake settings go on the local `trajectdb query` process.
+
+Hive-style directories such as `dt=2026-12-01` supply a partition column even when the file contains no `dt` field. The [Parquet scanner](https://github.com/future-agi/trajectdb/blob/main/src/storage/external_lake.rs) can skip files in partitions excluded by the predicate. The example checks both days, selects one day and joins local spans to the registered external table by `user_id`. Only the span for user `42` should match.
+
+<!-- test -->
+```bash
+set -eo pipefail
+lake=$(mktemp -d)
+url="${TDB_URL:-http://127.0.0.1:4318}"
+mkdir "$lake/files"
+curl -fsS "$url/api/v1/export/parquet" -H 'Content-Type: application/json' \
+  -d '{"query":"SELECT 42 AS run_id, toString(42) AS user_id"}' -o "$lake/files/evals.parquet"
+lake_query() {
+  trajectdb query --data-dir "$lake/db" --format tsv \
+    --lake-local-root "$lake/files" \
+    --lake-mount "s3://eval-bucket=file://$lake/files" "$1"
+}
+lake_query "CREATE EXTERNAL TABLE lake_evals FORMAT PARQUET LOCATION 'evals.parquet'"
+lake_query "SHOW EXTERNAL TABLES"
+test "$(lake_query 'SELECT run_id FROM lake_evals' | tail -n 1)" = 42
+test "$(lake_query "SELECT run_id FROM parquet('s3://eval-bucket/evals.parquet')" | tail -n 1)" = 42
+mkdir -p "$lake/files/daily/dt=2026-12-01" "$lake/files/daily/dt=2026-12-02"
+cp "$lake/files/evals.parquet" "$lake/files/daily/dt=2026-12-01/part.parquet"
+curl -fsS "$url/api/v1/export/parquet" -H 'Content-Type: application/json' \
+  -d '{"query":"SELECT 83 AS run_id, toString(83) AS user_id"}' \
+  -o "$lake/files/daily/dt=2026-12-02/part.parquet"
+test "$(lake_query "SELECT count(*) FROM parquet('daily/')" | tail -n 1)" = 2
+day=$(lake_query "SELECT run_id FROM parquet('daily/') WHERE dt = '2026-12-02'" | tail -n +2)
+test "$day" = 83
+
+cat > "$lake/span.jsonl" <<'JSON'
+{"trace_id":"11111111111111111111111111111111","span_id":"2222222222222222","name":"demo","user_id":"42"}
+{"trace_id":"33333333333333333333333333333333","span_id":"4444444444444444","name":"other","user_id":"83"}
+JSON
+trajectdb ingest --data "$lake/db" --file "$lake/span.jsonl"
+test "$(lake_query 'SELECT count(*) FROM spans' | tail -n 1)" = 2
+joined=$(lake_query "SELECT s.name, e.run_id FROM spans s INNER JOIN lake_evals e ON s.user_id = e.user_id" | tail -n +2)
+test "$joined" = "$(printf 'demo\t42')"
+lake_query "DROP EXTERNAL TABLE lake_evals"
+```
+
+Registration checks the configured root or mount. A registration survives a restart, but each new process must receive the policy again. See the [lake tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra271_local_lake.rs) for both formats and [HTTP and MCP setup](../interfaces/http-rest-api.md#local-parquet-and-iceberg-queries) for service access.
+
+### Query an Iceberg export {#local-iceberg}
+
+Use a disposable loopback server started with `--data ./data` and the default export directory. Run this example from the same working directory with a fresh `data/exports/runs` destination. The server writes the table, then a separate local process reads it through the registered external table `lake_runs` and through `iceberg('runs')` on the directory. Both queries should return one row with ID `42`.
+
+<!-- test -->
+```bash
+set -eo pipefail
+url="${TDB_URL:-http://127.0.0.1:4318}"
+iceberg_db=$(mktemp -d)
+curl -fsS "$url/api/v1/iceberg/export" -H 'Content-Type: application/json' \
+  -d '{"query":"SELECT 42 AS run_id, 0.9 AS score","table_name":"runs","path":"runs"}'
+iceberg_query() {
+  trajectdb query --data-dir "$iceberg_db" --format tsv \
+    --lake-local-root "$PWD/data/exports" "$1"
+}
+iceberg_query "CREATE EXTERNAL TABLE lake_runs FORMAT ICEBERG LOCATION 'runs'"
+test "$(iceberg_query 'SELECT run_id FROM lake_runs' | tail -n +2)" = 42
+test "$(iceberg_query "SELECT run_id FROM iceberg('runs') WHERE score >= 0.85" | tail -n +2)" = 42
+iceberg_query "DROP EXTERNAL TABLE lake_runs"
+```
+
+For a table rooted at `/data/warehouse/runs`, grant `--lake-local-root /data/warehouse` and query `SELECT * FROM iceberg('runs')`. The table’s referenced metadata and data files must also be accessible.
+
 ## Streaming Rollup Views, Geo-Residency & Cryptographic Compliance SQL {#streaming-rollup-views}
 
 ### True O(1) incremental streaming rollup views
@@ -504,7 +583,7 @@ A rollup view applies last-write-wins (LWW) updates and deletes per span. The sp
 
 The per-span records are bounded. When a span without a record opens a new bucket or group in a view that already holds 250,000 records, the view first drops the records that carry no contribution (deleted spans, and spans an update moved outside the view's `WHERE` filter) and the records of buckets it no longer keeps. If 250,000 or more records remain, it drops one eighth of them in no particular order. Evicting a bucket also drops the records that carry no contribution. A saved snapshot keeps only the records that fit the view's share of the 64 MiB snapshot limit. Once a span's record is gone, a later version of that span is counted as a new span and a later delete of it changes nothing. The view is not marked stale when this happens.
 
-Each view holds at most `MAX_GROUPS` (bucket, group) pairs: 100,000 when the clause is omitted, and never more than 1,000,000. A span that updates an existing pair is always applied. When a span would open a new pair in a full view that spans more than one bucket, the view evicts its oldest buckets until it has room and moves its retained start (`retained_from`) to the start of the bucket after the last one evicted. A span for a bucket before `retained_from` is dropped. In a full view, a span that would open a new pair in a bucket older than every retained bucket is dropped, and one for the oldest retained bucket evicts that bucket and is dropped too; neither is counted anywhere. If a single bucket alone holds `MAX_GROUPS` pairs, the new pair is dropped and the view's `cardinality_overflow_drops` counter, shown by `SHOW ROLLUP VIEWS`, goes up. From then on every read of the view fails with an `incomplete` error until you drop it and recreate it with a higher `MAX_GROUPS`. A read without a start time returns only the retained buckets, and no rows if it ends before `retained_from`. A read that starts before `retained_from` fails with an error that names `retained_from`.
+Each view holds at most `MAX_GROUPS` (bucket, group) pairs: 100,000 when the clause is omitted, and never more than 1,000,000. A span that updates an existing pair is always applied. When a span would open a new pair in a full view that spans more than one bucket, the view evicts its oldest buckets until it has room and moves its retained start (`retained_from`) to the start of the bucket after the last one evicted. A span for a bucket before `retained_from` is dropped. In a full view, a span that would open a new pair in a bucket older than every retained bucket is dropped, and one for the oldest retained bucket evicts that bucket and is dropped too; neither is counted anywhere. If a single bucket alone holds `MAX_GROUPS` pairs, the new pair is dropped and the view's `cardinality_overflow_drops` counter, shown by `SHOW ROLLUP VIEWS`, goes up. From then on every read of the view fails with an `incomplete` error until you drop it and recreate it with a higher `MAX_GROUPS`. A read without a start time returns only the retained buckets, and no rows if it ends before `retained_from`. A read that starts before `retained_from` fails with an error that names `retained_from`. The rollup view list (`GET /api/v1/streaming/rollups` and the MCP `manage_rollup_view` tool with action `list`) reports each view's `retained_from` in nanoseconds, or `null` while the view has evicted nothing.
 
 Rollup state lives in memory and in `streaming/incremental_mvs.timv` under the data directory, which each save rewrites whole. In local mode a save runs on `CREATE ROLLUP VIEW` and `DROP ROLLUP VIEW`, after every 64th ingest batch that updates a rollup view, and on `FLUSH` or a memtable flush when a batch has updated a view since the last save. Only a memtable flush, `FLUSH` or open-time replay can move `streaming/rollup_watermark.lsn`. On open, every span still in the WAL above that watermark is fed to the rollup views again, and a span a view already holds at the same version changes nothing. With local storage, a flush prunes the WAL only once every span it removes is in a saved snapshot. If a save fails, for example because the snapshot is over the 64 MiB limit, the WAL is kept until a later save succeeds, so it keeps growing while the snapshot stays too large. `FLUSH` logs an over-limit snapshot and still succeeds; any other save error fails `FLUSH`. With an object-store primary, a flush prunes the WAL even when a save failed or a batch updated a view after the save, so a crash before the next save can lose those rollup updates.
 

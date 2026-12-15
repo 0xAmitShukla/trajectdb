@@ -2562,3 +2562,27 @@ fn tra227_pgwire_numeric_describe_and_binary_results() {
     pg.stop();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn tra118_pgwire_catalog_like_escape() {
+    // TRA-118: an ESCAPE clause on a catalog filter reaches the matcher over the wire, so `#_`
+    // is a literal underscore and `axb` is not returned.
+    let dir = temp_dir("tra118_catalog");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    for table in ["a_b", "axb"] {
+        db.query(&format!("CREATE TABLE {table} (id Int64) ENGINE = MergeTree ORDER BY id"))
+            .unwrap();
+    }
+    let pg = spawn_pgwire_server_with_config(db, PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let (mut s, _) = pg_connect_with_params(&pg.addr, &[("user", "trajectdb")]);
+    for filter in ["LIKE 'a#_b' ESCAPE '#'", "ILIKE 'A#_B' ESCAPE '#'"] {
+        let sql = format!("SELECT relname FROM pg_catalog.pg_class WHERE relname {filter}");
+        let r = pg_simple(&mut s, &sql);
+        assert_eq!(r.error_code, None, "{sql}");
+        let names: Vec<String> = r.rows.iter().filter_map(|row| cell_str(&row[0])).collect();
+        assert_eq!(names, vec!["a_b"], "{sql}");
+    }
+    drop(s);
+    pg.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -12,6 +12,8 @@ mod crash_recovery;
 mod custom_table_recovery_fail_closed;
 #[path = "e2e_backup_tape_and_query_regressions.rs"]
 mod e2e_backup_tape_and_query_regressions;
+#[path = "e2e_object_store_timed_publisher.rs"]
+mod e2e_object_store_timed_publisher;
 #[path = "e2e_tra09_custom_table_ttl.rs"]
 mod e2e_tra09_custom_table_ttl;
 #[path = "e2e_tra125_fsync_power_loss.rs"]
@@ -24,6 +26,12 @@ mod e2e_tra17_wal_lsn_fast_forward;
 mod e2e_tra19_restore_from_tape;
 #[path = "e2e_tra201_score_lww_version_export.rs"]
 mod e2e_tra201_score_lww_version_export;
+#[path = "e2e_tra203_hidden_revisions.rs"]
+mod e2e_tra203_hidden_revisions;
+#[path = "e2e_tra204_archive_backup.rs"]
+mod e2e_tra204_archive_backup;
+#[path = "e2e_tra204_reclaim_dependencies.rs"]
+mod e2e_tra204_reclaim_dependencies;
 #[path = "e2e_tra20_stateless_gc_grace.rs"]
 mod e2e_tra20_stateless_gc_grace;
 #[path = "e2e_tra20_vacuum_gc_old_repro.rs"]
@@ -89,8 +97,12 @@ mod e2e_tra381_custom_table_compact_continues;
 mod e2e_tra37_columnar_ingest_crash;
 #[path = "e2e_tra38_compactor_tombstone_no_resurrection.rs"]
 mod e2e_tra38_compactor_tombstone_no_resurrection;
+#[path = "e2e_tra60_pitr.rs"]
+mod e2e_tra60_pitr;
 #[path = "e2e_tra60_restore_pitr.rs"]
 mod e2e_tra60_restore_pitr;
+#[path = "e2e_tra60_span_delete_wal.rs"]
+mod e2e_tra60_span_delete_wal;
 #[path = "e2e_tra64_streaming_custom_table_snapshot.rs"]
 mod e2e_tra64_streaming_custom_table_snapshot;
 #[path = "e2e_tra75_sync_autoflush_bg_race.rs"]
@@ -170,3 +182,5 @@ mod tra317_sync_multimodal_track_clock;
 mod tra326;
 #[path = "tra359_media_slice_cap_and_lock.rs"]
 mod tra359_media_slice_cap_and_lock;
+#[path = "tra53_replay.rs"]
+mod tra53_replay;

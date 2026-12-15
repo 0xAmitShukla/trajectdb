@@ -12,6 +12,7 @@ pub mod compress;
 #[cfg(feature = "full")]
 pub mod fsst;
 pub mod json;
+pub(crate) mod like;
 pub mod lz4;
 #[cfg(feature = "full")]
 pub mod media;

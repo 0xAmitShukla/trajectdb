@@ -9,6 +9,7 @@ use crate::storage::relations::ColumnDef;
 
 const MAX_PARSE_DEPTH: usize = 64;
 const MAX_BINARY_CHAIN_DEPTH: usize = 128;
+const MAX_BOOLEAN_TERMS: usize = 128;
 
 pub fn parse_query(sql: &str) -> Result<Statement> {
     parse_query_with_dialect(sql, SqlDialect::Standard)
@@ -6313,45 +6314,44 @@ impl Parser<'_> {
     }
 
     fn parse_or(&mut self) -> Result<Expr> {
-        let mut left = self.parse_and()?;
-        let mut chain_len = 0usize;
-        while self.eat_kw("OR") {
-            chain_len += 1;
-            if self.depth + chain_len > MAX_BINARY_CHAIN_DEPTH {
-                return Err(DbError::QueryParse(format!(
-                    "query expression nesting depth exceeded (max {MAX_BINARY_CHAIN_DEPTH})"
-                )));
-            }
-            self.bump_expr_node()?;
-            let right = self.parse_and()?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op: BinOp::Or,
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
+        self.parse_boolean_chain("OR", BinOp::Or, Self::parse_and)
     }
 
     fn parse_and(&mut self) -> Result<Expr> {
-        let mut left = self.parse_not()?;
-        let mut chain_len = 0usize;
-        while self.eat_kw("AND") {
-            chain_len += 1;
-            if self.depth + chain_len > MAX_BINARY_CHAIN_DEPTH {
+        self.parse_boolean_chain("AND", BinOp::And, Self::parse_not)
+    }
+
+    /// Parse one flat run of `AND` or `OR` operands into a balanced tree.
+    ///
+    /// The run adds logarithmic tree depth, so its width is bounded separately
+    /// from parser recursion. Every operator is still charged to the AST node
+    /// budget. Only `parse_expr` reaches this, one depth level in, so the
+    /// former depth-plus-chain check never accepted more than 128 operands.
+    fn parse_boolean_chain(
+        &mut self,
+        keyword: &str,
+        op: BinOp,
+        operand: fn(&mut Self) -> Result<Expr>,
+    ) -> Result<Expr> {
+        let first = operand(self)?;
+        if !self.eat_kw(keyword) {
+            return Ok(first);
+        }
+        let mut terms = vec![first];
+        loop {
+            if terms.len() >= MAX_BOOLEAN_TERMS {
                 return Err(DbError::QueryParse(format!(
-                    "query expression nesting depth exceeded (max {MAX_BINARY_CHAIN_DEPTH})"
+                    "too many {keyword} operands (max {MAX_BOOLEAN_TERMS})"
                 )));
             }
             self.bump_expr_node()?;
-            let right = self.parse_not()?;
-            left = Expr::Binary {
-                left: Box::new(left),
-                op: BinOp::And,
-                right: Box::new(right),
-            };
+            terms.push(operand(self)?);
+            if !self.eat_kw(keyword) {
+                break;
+            }
         }
-        Ok(left)
+        combine_predicates(op, terms)
+            .ok_or_else(|| DbError::QueryParse(format!("empty {keyword} expression")))
     }
 
     fn parse_not(&mut self) -> Result<Expr> {

@@ -1,4 +1,5 @@
-"""Unit tests for the benchmark table checks in check_docs_site.py (TRA-178, TRA-412).
+"""Unit tests for the benchmark table and ClickHouse multiplier checks in check_docs_site.py
+(TRA-178, TRA-412).
 
 They need only the standard library and the committed benchmark artifacts. The tables below are
 copies of pages as published at 4da7aedb6bca and 4be763b166c1; each check must report them.
@@ -7,6 +8,8 @@ tests/tra178_412_bench_table_checks.rs runs this file under cargo nextest.
 
 import os
 from pathlib import Path
+import re
+import tempfile
 import unittest
 
 import check_docs_site as site
@@ -120,6 +123,63 @@ class SameVmFigureTests(unittest.TestCase):
 
     def test_current_pages_pass(self):
         self.assertEqual(list(site.check_same_vm_benchmarks()), [])
+
+
+MULTIPLIER_ERROR = "state what the ClickHouse multiplier measures and link its artifact"
+
+
+class ClickHouseMultiplierTests(unittest.TestCase):
+    def test_bare_multiplier_is_reported(self):
+        for prose in ("TrajectDB is 10x faster than ClickHouse.",
+                      "**138.6× faster cold P95 than ClickHouse**",
+                      "about 2.5 X Faster Than clickhouse on A1"):
+            with self.subTest(prose=prose):
+                self.assertEqual(list(site.bare_multiplier_errors("page.md:4", prose)),
+                                 [f"page.md:4: {MULTIPLIER_ERROR}"])
+
+    def test_scoped_figures_pass(self):
+        for prose in ("a 1.94× per-query cold median speedup over ClickHouse across all 24 queries",
+                      "lower first-run latency than ClickHouse on 18 of 24 queries",
+                      "ClickHouse answered 10x more queries"):
+            with self.subTest(prose=prose):
+                self.assertEqual(list(site.bare_multiplier_errors("page.md:4", prose)), [])
+
+    def test_docs_prose_is_reported_but_not_code_or_readme(self):
+        # Inline code and tagged examples may quote the phrase; the README keeps its own wording.
+        text = ("TrajectDB is 10x faster than ClickHouse.\n"
+                "Do not write `10x faster than ClickHouse`.\n"
+                "<!-- illustrative -->\n"
+                "```text\n"
+                "10x faster than ClickHouse\n"
+                "```\n")
+        page = Path("docs/page.md")
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            try:
+                page.parent.mkdir()
+                page.write_text(text)
+                README.write_text(text)
+                page_errors = list(site.check_page(page))
+                readme_errors = list(site.check_page(README))
+            finally:
+                os.chdir(ROOT)
+        self.assertEqual(page_errors, [f"{page}:1: {MULTIPLIER_ERROR}"])
+        self.assertEqual(readme_errors, [])
+
+    def test_current_docs_pages_pass(self):
+        # Walk every page as check_page does: skip fenced examples, inline code and link targets.
+        for page in sorted(Path("docs").rglob("*.md")):
+            fence = None
+            for lineno, line in enumerate(page.read_text().splitlines(), 1):
+                if fence:
+                    if line.strip() == fence:
+                        fence = None
+                    continue
+                if opening := site.FENCE.match(line):
+                    fence = opening[1]
+                    continue
+                prose = re.sub(r"`[^`]*`|\]\([^)]+\)", "", line)
+                self.assertEqual(list(site.bare_multiplier_errors(f"{page}:{lineno}", prose)), [])
 
 
 if __name__ == "__main__":

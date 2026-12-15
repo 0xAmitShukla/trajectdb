@@ -132,7 +132,7 @@ TrajectDB integrates **`.tidx` Unicode FST full-text search**, **BM25 inverted i
 | **`SEARCH_TEXT`** (`TEXT_SEARCH`) | `WHERE SEARCH_TEXT('needle')` | `.tidx` Unicode case-folded FST | Fast exact/substring search across prompts, completions, tool args/results, errors, and attributes (skips zero-hit segments with zero `.tseg`/Merkle reads). |
 | **`ANY_ATTR_CONTAINS`** (`SEARCH_ALL_ATTRS`) | `WHERE ANY_ATTR_CONTAINS('needle')` | `attr_trigram_bloom` + `.tidx` FST | Cross-attribute search across all keys and values inside `attributes`. |
 | **`MATCHES`** | `WHERE MATCHES '429 rate limit -cached error.code=429'` | Okapi BM25 inverted index | Full-text query supporting boolean negation (`-term`) and JSON path filters (`key=val`). In `WHERE` it is a token-membership filter; rank matches with `ORDER BY BM25_SCORE('...')`. Stateless readers evaluate the live, deduplicated spans from the manifest. |
-| **`SIMILAR_TO`** | `WHERE SIMILAR_TO 'postgres auth timeout' TOP 20` | HNSW vector index (SQ8 + RaBitQ) | Semantic nearest-neighbor span/trace retrieval (`TOP k` defaults to `20`, max `10000`). Stateless readers compute cosine similarity on the live remote rows and keep the top k candidates. |
+| **`SIMILAR_TO`** | `WHERE SIMILAR_TO 'postgres auth timeout' TOP 20` | Exact cosine distance over explicit span embeddings or on-demand text sketches | Selects the nearest eligible spans or traces after row policies and independent `AND` filters (`TOP k` defaults to `20`, max `10000`); see [candidate selection](#similar-to). Stateless readers compute cosine similarity on the live remote rows and keep the top k candidates. |
 | **`cosineDistance`** | `ORDER BY cosineDistance(embedding, [0.1, ...])` | Vectorized dot-product | Exact cosine distance ($1 - \cos\theta$) over custom `Vector(N)` / `Array(Float64)` columns. |
 | **`HYBRID SEARCH`** | `HYBRID SEARCH '<query>' [LIMIT N];` | BM25 + HNSW RRF (`k=60`) | Combined lexical + semantic search returning `(trace_id, span_id, rrf_score, bm25_rank, vec_rank, preview)`. |
 | **`TRAJECTORY`** | `WHERE TRAJECTORY 'TOOL(bash, ERROR) >> TOOL(bash){>=3}'` | Structural sequence matcher | Matches multi-step agent execution patterns: `->` (immediate next step), `>>` (eventual follower), `{>=k}` / `{==k}` (repeat counts). |
@@ -147,6 +147,22 @@ TrajectDB integrates **`.tidx` Unicode FST full-text search**, **BM25 inverted i
 - `word*` is a prefix: every word before the last must be present exactly and the last is prefix-matched against whole identifiers, so `gpt-4*` matches `gpt-4o`, `rate_lim*` matches `rate_limit` and `StripeCard*` matches `StripeCardError`.
 - `-word*` excludes spans that hold the exact words before the last and a word starting with the last, so `-time*` also excludes `timeout`.
 - An operand with nothing to match (a bare `-`, `*` or `-*`, or one made only of punctuation such as `!!!` or `-!!`) is rejected with an `Invalid argument` error instead of being ignored.
+
+### `SIMILAR_TO` candidate selection and sketches {#similar-to}
+
+`SIMILAR_TO` on spans, traces and named experiment tables ranks the rows that pass row policies and independent `AND` filters. Other sources, including conversations, users and custom tables, still take the in-memory vector index's top `k` hits before applying filters and row policies.
+
+On spans, traces and named experiment tables, each `SIMILAR_TO` ranks separately. An `AND` condition narrows its candidates if that condition can be evaluated without another `SIMILAR_TO`. For example, in `SIMILAR_TO 'a' TOP 5 AND (project_id = 'p' OR SIMILAR_TO 'b' TOP 2)`, the project test does not restrict the first ranking. Ranking runs after joins and `SAMPLE` have selected their input rows. The full `WHERE` expression is applied to the resulting memberships before `ORDER BY` and `LIMIT`.
+
+On spans, `TOP` counts distinct `(trace_id, span_id)` keys. Duplicate rows for a selected key can still appear in the result. On traces, each trace counts once, using its closest visible span. Ranked trace rows expose referenced promoted attributes such as `project_id` from the merged span attributes. In a scatter query each shard selects its own `TOP` set, so the combined result can contain more than `k` keys. Ranking identifies a span by its trace and span IDs, so spans in different projects that share both IDs count as one key. Projects sharing the same pair should assign distinct IDs.
+
+A span with an explicit embedding is ranked by that embedding. An embedding whose length differs from the index dimension is not ranked and is not replaced by a sketch. When [`auto_sketch_embeddings`](../reference/configuration.md) is on (the default), a span with no explicit embedding is ranked by a sketch of its text if it is an LLM, tool, agent or guardrail span or has error status, and it also has a status message, prompt, output, tool arguments or tool result.
+
+Sketches use at most 2 KiB per field and 4 KiB of field data per span. Inline fields are truncated. The sketch omits offloaded output, tool arguments, tool results and the final serialized prompt message when that blob exceeds 2 KiB, and does not read it. A span with no remaining text has no sketch. Each offloaded field the sketch does read is charged to the query memory budget before the read. An unreadable sketch input skips the candidate and increments `trajectdb_sketch_input_errors_total`. Index rebuilds instead check the size of the whole offloaded prompt chain and can keep other fields if one read fails. A query memory limit, deadline or cancellation still stops the query. Payloads required by a filter or projection follow normal read-error handling.
+
+On a plain span scan with a required `SIMILAR_TO` condition and metadata-only filters, the executor fetches output payloads only for the selected keys, also under read-time last-write-wins. Queries with payload filters, `BM25_SCORE` calls, joins, `ARRAY JOIN`, sampling, correlated subqueries, column renaming, row policies that only the row path can evaluate, or rankings only under `OR` or `NOT` can still fetch and charge payloads for every candidate before ranking.
+
+The columnar span path keeps the vectors it reads or sketches for eligible segment and memtable rows in a separate 64 MiB process-wide cache (up to 1,024 dimensions) and reuses them across filters and query texts. It does not cache membership or bypass row policies. Because ranking can read payloads, the SQL query governor assigns `SIMILAR_TO` to its heavy lane.
 
 ### Examples
 
@@ -163,7 +179,7 @@ LIMIT 25;
 -- 2. Hybrid BM25 + HNSW semantic search (Reciprocal Rank Fusion)
 HYBRID SEARCH 'rate limit retry storm on checkout webhook' LIMIT 10;
 
--- 3. Combine BM25, HNSW semantic similarity, and structural retry-loop detection in SQL
+-- 3. Find similar traces within a project and a structural retry pattern
 SELECT trace_id, agent_name, span_count, cost_usd, error_count
 FROM traces
 WHERE project_id = 'acme_prod'

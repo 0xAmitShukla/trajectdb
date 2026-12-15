@@ -515,6 +515,8 @@ The Auth / Role column summarizes the [route index](#route-index), which is gene
 
 ### 4. Cognitive Memory, Multimodal Media/Blobs, Voice & Robotics Endpoints {#memory-media-voice-and-robotics}
 
+**Edge chunk retention:** `POST /api/v1/edge/sync` stores pushed chunks independently of spans and memories, including those sent in the same request, and records no user or trace for each chunk. The chunks can hold the same conversation text. `DELETE USER`, `PURGE TRACE` and `VACUUM` keep these chunks and their direct grants, so authorized callers, including admins, can still fetch them with `GET /api/v1/media/<blake3_hex>`. See [`VACUUM`](../sql/statements-maintenance.md).
+
 | Method | Path | Auth / Role | Idemp | Description |
 | :--- | :--- | :--- | :---: | :--- |
 | `POST` | `/api/v1/memories` | `can_write` | Yes | Store or supersede a bi-temporal cognitive memory record. |
@@ -525,7 +527,7 @@ The Auth / Role column summarizes the [route index](#route-index), which is gene
 | `GET` | `/api/v1/media/<blake3_hex>` | Any valid role + tenant ACL | — | Stream raw binary media bytes, up to 64 MiB (`application/octet-stream`), including live track chunks, keyframes and standalone blobs. Denied requests are audited and return `403` regardless of existence. Authorized reads of erased content return `404`, including for admins. |
 | `POST` | `/api/v1/media/image` | `can_write` | Yes | Store a bit-exact lossless raw image (`gray8`, `gray16`, `rgb8`, `rgba8`, max `16M` pixels, see [limits](#limits)). |
 | `GET` | `/api/v1/media/image/<blake3_hex>` | Any valid role + tenant ACL | — | Retrieve bit-exact lossless raw image. |
-| `POST` | `/api/v1/media/tracks` | `can_write` | Yes | Create a chunked time-indexed media track (audio/video) or update its metadata. The server manages chunk lists, keyframe state and counters. Sending these read-only fields returns `400`. If the track is created or its ownership metadata changes during the update, refresh the metadata and retry after `409`. See [track metadata](../guides/robotics-and-multimodal.md#media-track-metadata). |
+| `POST` | `/api/v1/media/tracks` | `can_write` | Yes | Create a chunked time-indexed media track (audio/video) or update its metadata. The server manages chunk lists, keyframe state and counters, and an update keeps them. A non-empty `chunks` list or a keyframe field returns `403`, and client counter values are ignored. If the track is created or its ownership metadata changes during the update, refresh the metadata and retry after `409`. See [track metadata](../guides/robotics-and-multimodal.md#media-track-metadata). |
 | `GET` | `/api/v1/media/tracks` | Admin | — | List media tracks. |
 | `POST` | `/api/v1/media/tracks/<track_id>/chunks` | `can_write` | Yes | Append a time-indexed chunk to `<track_id>`. |
 | `GET` | `/api/v1/media/tracks/<track_id>/slice` | Admin | — | Slice a track by `?start_ms=0&end_ms=5000&format=wav\|json`. Percent-encode the track ID once. Chunks play in timestamp order. The 64 MiB limit counts base64 expansion for JSON, or decoded PCM plus a WAV header. Narrow the interval after HTTP 413. See [quiet PCM16](../guides/robotics-and-multimodal.md#quiet-pcm16-recordings) for sample preservation. |
@@ -939,7 +941,7 @@ See [error codes and retry decisions](../reference/error-codes.md) across protoc
 | `401` | Unauthorized | Missing or invalid API key / OIDC JWT. |
 | `403` | Forbidden | Valid credentials, but caller role lacks write, admin, table, media ACL, or tenant RLS permission. |
 | `404` | Not Found | Unknown route, trace ID, dataset, media hash, or episode ID. |
-| `408` | Request Timeout | Client exceeded header (`10s`) or body upload throughput deadline. |
+| `408` | Request Timeout | Client exceeded header (`10s`) or body upload throughput deadline. On Unix, a connection that sends no request bytes within `10s` is closed without a response. |
 | `409` | Conflict | Another request with the same `Idempotency-Key` is currently in flight (`Retry-After: 1`). |
 | `410` | Gone | `GET /api/v1/stream` cannot serve `since_seq` without loss (`ERR_STREAM_CURSOR_GAP` or `ERR_STREAM_CURSOR_RESET`). See [resuming a CDC poll](#resuming-a-cdc-poll). |
 | `413` | Payload Too Large | Exceeded a [request, decoding or endpoint limit](#limits) or export size limit. Split into smaller batches. |
@@ -948,7 +950,7 @@ See [error codes and retry decisions](../reference/error-codes.md) across protoc
 | `500` | Internal Server Error | Unexpected storage or I/O failure. Inspect node logs and `trajectdb doctor`. |
 | `503` | Service Unavailable | Transient storage/IO/lock failure (or coordinator shard `5xx`) on OTLP `/v1/traces` before durable commit (`Retry-After: 1`; exporters should retry). |
 | `503` | Service Unavailable | `query concurrency limit reached`. Honor `Retry-After: 1` and reduce parallelism. |
-| `503` | Service Unavailable | `/readyz` during startup or drain, while Multi-Raft apply is halted, or while the audit ledger is degraded (`not ready: audit ledger degraded: ...`); admission queue full or a 2 s admission wait for a worker (`admission queue full` / `admission queue timeout`, `Retry-After: 1`); or fail-closed RBAC role store unavailable. Retry with backoff. |
+| `503` | Service Unavailable | `/readyz` during startup or drain, while Multi-Raft apply is halted, or while the audit ledger is degraded (`not ready: audit ledger degraded: ...`); admission queue full or a 2 s admission wait for a worker (`admission queue full` / `admission queue timeout`, `Retry-After: 1`; on `serve` and `reader` the queue holds `--http-max-queue` ready requests and `--http-max-connections` caps open connections); or fail-closed RBAC role store unavailable. Retry with backoff. |
 | `504` | Gateway Timeout | Query exceeded `--max-query-ms` timeout. Optimize query or add partition/time filters. |
 
 ---

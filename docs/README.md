@@ -144,7 +144,7 @@ flowchart TB
 | [Architecture Overview](ARCHITECTURE.md), [Memory & Storage](MEMORY_AND_STORAGE.md), [Search & Indexing](SEARCH_AND_INDEXING.md) | Focused architectural deep dives on bounded memory, skip indexes, BM25, HNSW/RaBitQ, and `/api/v1/autocomplete`. |
 | [Production Best Practices](guides/best-practices.md) | Schema design for multi-tenant platforms, RBAC/RLS, segment pruning, and TB → PB cost optimization. |
 | [Robotics, Voice & Multimodal](guides/robotics-and-multimodal.md) & [Modalities Reference](MODALITIES_VOICE_ROBOTICS.md) | LeRobot v3 / DROID kinematics, LiveKit voice waterfalls & barge-in, and lossless camera frames. |
-| [Native PostgreSQL CDC V2](guides/postgresql-cdc.md) | Built-in zero-PeerDB PostgreSQL logical replication (`pgoutput` v1–v4, PG 14–17 large TX & 2PC, parallel `CTID` snapshots, encrypted spill-to-disk, `ToastRowCache`, online schema evolution, DLQ, and 256-bit cryptographic deep parity + auto-heal). |
+| [Native PostgreSQL CDC V2](guides/postgresql-cdc.md) | Built-in zero-PeerDB PostgreSQL logical replication (`pgoutput` v1–v4, PG 14–17 large transactions, 2PC on PG 15+, parallel `CTID` snapshots, encrypted spill-to-disk, `ToastRowCache`, online schema evolution, DLQ, and 256-bit cryptographic deep parity + auto-heal). |
 | [Vector, BM25, JSON & Hybrid Search](guides/vector-and-hybrid-search.md) | Unified `.tivf` Block-256 FWHT vector ANN, `.ctidx` BM25 full-text search, Reciprocal Rank Fusion (`RRF`), ACORN pre-filtered bitmaps, RLS/LWW/GDPR safety, and recursive `.ctseg` JSON shredding. |
 | [5-Benchmark Scorecards](benchmarks/grand-slam-scorecards.md) | Live, verified 16-vCPU ARM64 (`c4a-standard-16`) head-to-head results across SearchBench 1B, ClickBench 100M, TPC-H SF10, JSONBench 100M, and VectorDBBench Cohere 1M, plus standalone 64-client live concurrent mixed P99 soak and multi-process cluster runs. |
 | [Benchmark Results Summary](benchmarks/results-summary.md) | Verified same-VM `n2d-standard-32` head-to-head results (ClickBench 100M, TPC-H SF10, Multi-Agent 1M) plus standalone 64-client live concurrent mixed P99 soak and multi-process cluster runs, and historical `c4a-standard-16` comparison groups. |
@@ -159,7 +159,7 @@ flowchart TB
 | Send telemetry from an application | [Ingest data](getting-started/sdks-and-ingestion.md) and [OTel Collector recipes](guides/otel-recipes.md) |
 | Understand duplicate spans | [Data model and identity](getting-started/concepts.md) |
 | Search text and vectors | [Query guide](guides/vector-and-hybrid-search.md) and [SQL reference](guides/sql-reference.md) |
-| Move a workload | [ClickHouse migration](MIGRATION_CLICKHOUSE.md) or [PostgreSQL replication](guides/postgresql-cdc.md) |
+| Move a workload | [ClickHouse migration](MIGRATION_CLICKHOUSE.md) or [PostgreSQL 15–17 replication](guides/postgresql-cdc.md) with `pgoutput` v1 by default and opt-in streaming and two-phase decoding |
 | Choose a deployment | [Deployment modes](architecture/deployment-modes.md) and [durability](architecture/durability.md) |
 | Prepare for production | [Checklist](operations/checklist.md), [limits](reference/limits.md) and [failure recovery](architecture/failure-model.md) |
 | Check a client, SQL feature or flag | [Compatibility](reference/compatibility.md), [SQL limitations](reference/unsupported-sql.md) and [configuration](reference/configuration.md) |

@@ -263,6 +263,18 @@ node sdk/wasm/test_wasm_e2e.mjs
 
 ---
 
+## Eight-camera slice benchmark {#video-slice}
+
+`examples/bench_v110_video_spatial_4d.rs` times the in-memory `MultiCamRigIndex::slice_all_fmp4` call on synthetic `H.264`, `H.265` and `AV1` streams from eight cameras. It bypasses the engine, HTTP and disk. After timing, it parses the MP4 boxes of every clip and checks dimensions, sample counts and keyframes. No result is quoted here, because no report for this example is committed under `benchmarks/`. See [video track storage](../guides/robotics-and-multimodal.md#video-track-storage) for the memory the video store uses.
+
+---
+
+## DLPack transport measurements
+
+Earlier revisions quoted DLPack feeder rates and ratios from runs in which the ring path used two threads with ring CRC32C disabled, while Arrow IPC, Parquet and NDJSON each ran serially on one thread. Those rates and ratios are withdrawn. The updated `examples/bench_dlpack_feeder.rs` times a push and a pop on one thread with the default ring CRC32C enabled, and each baseline also makes a serial round trip. Every path separately computes a digest over its decoded tensors, and the ratios use unrounded throughput in decimal GB/s. No result from the updated benchmark is committed under `benchmarks/`, so this page quotes no DLPack figures.
+
+---
+
 ## Limits {#limits}
 
 - The data is synthetic and uses compact payloads. Storage ratios on this data do not predict ratios on real payloads.

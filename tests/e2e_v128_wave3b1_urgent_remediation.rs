@@ -38,16 +38,22 @@ use trajectdb::{DbConfig, TrajectDb};
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
+        // Tests in this module run concurrently and two of them can read the
+        // same clock value. A per-process counter keeps every name distinct,
+        // and `create_dir` fails instead of silently sharing a directory if a
+        // stale one with the same name is still present.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "tdb_w3b1_{tag}_{}_{}",
+            "tdb_w3b1_{tag}_{}_{}_{}",
             std::process::id(),
-            nanos
+            nanos,
+            NEXT.fetch_add(1, Ordering::Relaxed),
         ));
-        fs::create_dir_all(&p).unwrap();
+        fs::create_dir(&p).unwrap();
         Self(p)
     }
 }
@@ -2370,6 +2376,12 @@ fn test_tra5_live_postgres_2pc_three_gids_two_tables_all_restarts() {
     child3.kill().expect("send OS SIGKILL to 3-gid 2-table worker");
     let kill_st = child3.wait().expect("wait SIGKILLed child");
     assert!(!kill_st.success(), "child must terminate by SIGKILL, got {kill_st}");
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&kill_st),
+        Some(9),
+        "3-gid worker must die by SIGKILL (signal 9), got {kill_st}"
+    );
 
     // Phase 3: Fresh restart directly to PG, then COMMIT PREPARED g1 & g2 and ROLLBACK PREPARED g3!
     let db3 = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
@@ -2477,6 +2489,11 @@ fn test_tra5_sigkill_worker_helper() {
         .unwrap_or_else(|_| "0".into())
         .parse()
         .unwrap();
+    // Prepares that must arrive as pgoutput StreamPrepare, not as an ordinary Prepare.
+    let min_stream_prepared: u64 = std::env::var("TRA5_WORKER_MIN_STREAM_PREPARED")
+        .unwrap_or_else(|_| "0".into())
+        .parse()
+        .unwrap();
 
     let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir)).unwrap());
     let mut cfg = PgMirrorConfig::new(
@@ -2517,15 +2534,19 @@ fn test_tra5_sigkill_worker_helper() {
         let ins = runner.metrics().rows_inserted_total.load(Ordering::Relaxed);
         let c2pc = runner.metrics().two_phase_committed_total.load(Ordering::Relaxed);
         let truncs = runner.metrics().truncates_total.load(Ordering::Relaxed);
+        let streamed = runner.metrics().stream_prepared_total.load(Ordering::Relaxed);
         if ready
             && preps >= min_prepared
             && ins >= min_inserted
             && c2pc >= min_committed_2pc
             && truncs >= min_truncates
+            && streamed >= min_stream_prepared
         {
             let _ = fs::write(
                 &ready_file,
-                format!("ready preps={preps} ins={ins} c2pc={c2pc} truncs={truncs}\n"),
+                format!(
+                    "ready preps={preps} streamed={streamed} ins={ins} c2pc={c2pc} truncs={truncs}\n"
+                ),
             );
             break;
         }
@@ -2566,6 +2587,7 @@ fn test_tra5_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() 
         .env("TRA5_WORKER_STREAMING", "1")
         .env("TRA5_WORKER_READY_FILE", ready_file.to_str().unwrap())
         .env("TRA5_WORKER_MIN_PREPARED", "2")
+        .env("TRA5_WORKER_MIN_STREAM_PREPARED", "1")
         .env("TRA5_WORKER_MIN_INSERTED", "2")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2711,10 +2733,14 @@ fn test_tra5_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() 
 
     let wait_dl = Instant::now() + Duration::from_secs(25);
     while !ready_file.exists() {
-        assert!(
-            Instant::now() < wait_dl,
-            "TRA-5 child worker did not observe 2 prepares + 2 ordinary inserts"
-        );
+        if Instant::now() >= wait_dl || child.try_wait().unwrap().is_some() {
+            let _ = child.kill();
+            let result = child.wait_with_output().unwrap();
+            panic!(
+                "TRA-5 child worker did not observe 2 prepares (1 via StreamPrepare) + 2 ordinary inserts: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
         sample_slot_lsn(&mut lsn_samples);
         thread::sleep(Duration::from_millis(40));
     }
@@ -2781,11 +2807,16 @@ fn test_tra5_live_postgres_real_sigkill_streamprepare_and_monotonic_flush_lsn() 
     let s2_bg = Arc::clone(&shut2);
     let t2 = thread::spawn(move || r2_bg.run_until_shutdown(s2_bg));
 
+    // The replay must carry gid_stream as a StreamPrepare, not just ordinary Prepares.
     let rep_dl = Instant::now() + Duration::from_secs(15);
-    while runner2.metrics().two_phase_prepared_total.load(Ordering::Relaxed) < 2 {
+    while runner2.metrics().two_phase_prepared_total.load(Ordering::Relaxed) < 2
+        || runner2.metrics().stream_prepared_total.load(Ordering::Relaxed) < 1
+    {
         assert!(
             Instant::now() < rep_dl,
-            "post-SIGKILL runner did not replay both gid_norm and gid_stream"
+            "post-SIGKILL runner did not replay both gid_norm and gid_stream with gid_stream via StreamPrepare (preps={}, stream_preps={})",
+            runner2.metrics().two_phase_prepared_total.load(Ordering::Relaxed),
+            runner2.metrics().stream_prepared_total.load(Ordering::Relaxed)
         );
         sample_slot_lsn(&mut lsn_samples);
         thread::sleep(Duration::from_millis(25));

@@ -100,7 +100,7 @@ Click **Servers** in the top bar to save multiple TrajectDB targets (Local, Stag
 - **Execution Telemetry Strip:** Shows server execution latency (`ms`), row count, and **`segments_scanned` vs `segments_pruned` (%)** so you can verify PGM / zone-map pruning on every query.
 - **4 Result Views & 1-Click Exports:**
     - **Data Grid:** Click headers to sort, instant client-side row filter, click any row to open the **JSON / Vector Row Inspector**.
-    - **SVG Charts:** Pick X/Y columns to chart aggregations right inside the result pane.
+    - **SVG Charts:** Pick X/Y columns to chart aggregations right inside the result pane. Rows whose Y value is `NULL` or not a finite number are left out of the chart rather than drawn as `0`, and a `NULL` X value is labelled `NULL`.
     - **JSON View:** Pretty-printed raw JSON output.
     - **Exports:** Download **CSV**, **JSON**, or native **Apache Parquet** (via `/api/v1/export/parquet`), or copy a **Markdown Table** to the clipboard.
 

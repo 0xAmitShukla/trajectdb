@@ -1349,6 +1349,9 @@ pub struct RollupViewStats {
     pub max_groups_per_view: usize,
     pub ingested_spans: u64,
     pub cardinality_overflow_drops: u64,
+    /// Lowest bucket timestamp (inclusive) still retained after oldest-bucket eviction, or
+    /// `None` while the view has evicted nothing. A read that starts before it is rejected.
+    pub retained_from: Option<u64>,
 }
 
 /// Metric requirement passed to [`IncrementalRollupEngine::can_accelerate_query`].
@@ -1469,6 +1472,32 @@ impl CompiledRollupView {
             scratch.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             scratch.extend_from_slice(bytes);
         }
+    }
+
+    /// Whether a group key, filter or metric of this view reads attribute `key` by name.
+    /// Scope attributes such as `tenant_id` are checked separately by the caller.
+    fn reads_attribute(&self, key: &str) -> bool {
+        let dim = |field: &DimField| matches!(field, DimField::Attr(k) if k == key);
+        let num = |field: &NumField| matches!(field, NumField::Attr(k) if k == key);
+        self.dim_extractors.iter().any(dim)
+            || self.filters.iter().any(|filter| match filter {
+                CompiledFilter::Eq(d, _) | CompiledFilter::NotEq(d, _) | CompiledFilter::In(d, _) => {
+                    dim(d)
+                }
+                CompiledFilter::Gt(n, _)
+                | CompiledFilter::Gte(n, _)
+                | CompiledFilter::Lt(n, _)
+                | CompiledFilter::Lte(n, _) => num(n),
+            })
+            || self.metrics.iter().any(|metric| match metric {
+                CompiledMetric::Sum(n)
+                | CompiledMetric::Min(n)
+                | CompiledMetric::Max(n)
+                | CompiledMetric::Avg(n)
+                | CompiledMetric::QuantileDDSketch { field: n, .. } => num(n),
+                CompiledMetric::UniqHll(HllField::Dim(d)) => dim(d),
+                _ => false,
+            })
     }
 
     #[inline(always)]
@@ -1778,9 +1807,10 @@ impl IncrementalRollupEngine {
 
     /// Recompute even non-invertible sketches from surviving rows. Replace the
     /// registry as a unit, preserving the original filters, tenant scope and caps.
+    /// `scan` also receives a predicate reporting whether any view reads an attribute.
     pub(crate) fn rebuild_from_spans(
         &self,
-        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>) -> Result<()>,
+        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>, &dyn Fn(&str) -> bool) -> Result<()>,
     ) -> Result<()> {
         let mut reg = self
             .registry
@@ -1808,7 +1838,7 @@ impl IncrementalRollupEngine {
                 }
             }
             Ok(())
-        })?;
+        }, &|key: &str| fresh.views.values().any(|view| view.reads_attribute(key)))?;
         *reg = fresh;
         Ok(())
     }
@@ -1884,6 +1914,7 @@ impl IncrementalRollupEngine {
             max_groups_per_view: view.def.max_groups_per_view,
             ingested_spans: st.ingested_spans,
             cardinality_overflow_drops: st.cardinality_overflow_drops,
+            retained_from: st.retained_from_bucket_ns,
         })
     }
 

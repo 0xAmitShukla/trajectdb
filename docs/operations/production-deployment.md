@@ -1,6 +1,6 @@
 # Production Deployment & Operations
 
-This guide covers deploying and operating TrajectDB — **purpose-built for LLM/AI agent trajectories, evals, embeddings & robotics, and flexible like ClickHouse for arbitrary disk-paged tables and online schema evolution** — across **single-node NVMe servers**, **true end-to-end zero-disk stateless S3 pods (`--stateless-s3`)**, **fuzz-hardened Native ClickHouse TCP (`:9000`) + TLS 1.3**, **multi-shard Multi-Raft quorum clusters**, and **Kubernetes (Helm)** backed by **S3/GCS/MinIO object storage** — plus **unified atomic BLAKE3 `BACKUP`/`RESTORE`**, **Grafana observability**, our **custom multi-node `SIGKILL` chaos/soak oracle harness**, and **rolling upgrades** (zero-downtime only with replicated Multi-Raft shards).
+This guide covers deploying and operating TrajectDB — **purpose-built for LLM/AI agent trajectories, evals, embeddings & robotics, and flexible like ClickHouse for arbitrary disk-paged tables and online schema evolution** — across **single-node NVMe servers**, **true end-to-end zero-disk stateless S3 pods (`--stateless-s3`)**, **fuzz-hardened Native ClickHouse TCP (`:9000`) + TLS 1.3**, **multi-shard Multi-Raft quorum clusters**, and **Kubernetes (Helm)** backed by **S3/GCS/MinIO object storage** — plus **unified atomic BLAKE3 `BACKUP`/`RESTORE`**, **Grafana observability**, a [local `SIGKILL` restart harness](#testing-local-recovery), and **rolling upgrades** (zero-downtime only with replicated Multi-Raft shards).
 
 > For OIDC RS256-2048+/HS256 SSO, Lock-Free BLAKE3 auth & live ClickHouse TCP per-query re-auth, Cross-Tenant `SpanLwwKey` isolation, AWS/GCP/Vault Cloud KMS envelope encryption & live rotation, Tenant-Scoped Media/Blob ACLs, and BLAKE3 hash-chained SIEM audit logs, see [Enterprise Security & Cryptography](enterprise-security.md).
 
@@ -77,7 +77,7 @@ Each flag below can be provided via CLI or its corresponding `TRAJECTDB_*` envir
 | `--scrub-interval-secs N` | `TRAJECTDB_SCRUB_INTERVAL_SECS` | Background CRC32C + BLAKE3 bit-rot scrubber interval |
 | `--wal-fsync-every N` | `TRAJECTDB_WAL_FSYNC_EVERY` | WAL fsync cadence: **`1` = always (durable default)**, `0` = buffered, `N` = every `N` commits |
 | `--compression-profile P` | `TRAJECTDB_COMPRESSION_PROFILE` | Lossless compression profile (`fast` \| `balanced` \| `max_ratio`; default `balanced`) |
-| `--pii-redact` | `TRAJECTDB_PII_REDACT` | Enable automatic PII redaction on ingest (see [span PII redaction](#span-redaction)) |
+| `--pii-redact` | `TRAJECTDB_PII_REDACT` | Enable automatic PII redaction on ingest and in SQL previews (see [span PII redaction](#span-redaction)) |
 | `--object-store URI` | `TRAJECTDB_OBJECT_STORE` | S3/MinIO/local object store URI (e.g. `s3://bucket/prefix`) |
 | `--object-store-primary` | `TRAJECTDB_OBJECT_STORE_PRIMARY` | Object-store-first mode (NVMe cache, zero-copy S3 mount): segments and manifests live in the object store, while the local `--data` directory still carries WAL and node identity |
 | `--stateless-s3` | `TRAJECTDB_STATELESS_S3` | **True End-to-End Stateless S3 Server Mode:** wires `trajectdb serve` directly to S3 with **ZERO local `.wal`/`.tseg` files**, incremental delta manifests + compaction, inline TraceId Bloom pruning, S3-persisted state objects (`kms_envelopes.json`, `rbac_state.json`, `scores_state.json`, `catalog_bundle.json`, `builtin_schema_extensions.json`), and S3 tombstones. |
@@ -122,6 +122,8 @@ Spans that the server ingests and queues for WAN geo-replication are redacted th
 With `multiRaft.enabled=true`, a shard redacts span ingest batches before it appends them to its Raft log. A write that a shard replicates as a whole HTTP request is stored in the Raft log as received, with the body base64-encoded, and is redacted only when each replica applies it. This covers keyed writes, OIDC-authenticated SQL and OTLP requests, trace deletes, migrations, and rebalance imports and prunes. It also covers the coordinator's span writes when the caller may not propose directly to the quorum: native span batches (including the `dedup_span_id=1` batches sent to a rebalancing target), OTLP requests and ClickHouse `INSERT INTO spans` requests. A caller may propose directly only if its API key matches a coordinator role policy, it authenticates as a coordinator admin, or the coordinator has no authentication configured and the request carries no credential. OIDC callers and callers with a plain API key therefore take the whole-request route. The Raft log on such a shard can hold unredacted request bodies. Configure a [storage key](key-management.md) so the log is encrypted at rest, and restrict access to the shard's data volume.
 
 **Upgrading from a build that card-redacted identifiers.** A build that applied card-number detection to `user_id`, or to any attribute key in the table, stored a Luhn-valid ID there as `[REDACTED_CARD]`. Those spans keep `[REDACTED_CARD]` after an upgrade. Where `user_id` was collapsed, `DELETE USER '<id>'` does not match the span, and `DELETE USER '[REDACTED_CARD]'` matches the spans of every user whose ID was collapsed. Each node with redaction enabled also redacts span writes again, with its own build, when it applies them from a Multi-Raft log (span batches and replicated HTTP requests) or from WAL shipping. A replica therefore keeps the ID only if it runs a build with this behaviour and, for writes redacted before replication (Multi-Raft span batches and WAL-shipped spans), so does the node that redacted them. During a rolling upgrade, replicas of one span can store different values. See the [compatibility matrix](#compatibility-matrix).
+
+**SQL previews.** `--pii-redact` also filters the SQL text that the server records: the `resource` of `sql.query` and `mutation.intent` events in the [SIEM audit ledger](enterprise-security.md), the `sql` and `query` columns of `system.query_log`, and the `query` column of `SHOW PROCESSES` and `system.processes`. The server replaces credential literals, applies the PII filter to the whole statement, and then cuts the preview to 256 characters, so an address that crosses the cut is masked rather than left partly visible. In these previews an email address is masked inside `LIKE` and `ILIKE` patterns, including next to `%` and `_` wildcards, when the domain is a partial pattern such as `'alice.smith@%'`, and when its separators are escaped. Luhn-valid numbers of 13 to 19 digits, including some nanosecond timestamps, appear as `[REDACTED_CARD]`. ClickHouse `INSERT ... FORMAT Native` and `FORMAT JSONEachRow` requests are recorded by table and format only, without row data. SQL execution, query cache keys and returned values still use the original statement.
 
 ### True End-to-End Stateless S3 Server Mode (`--stateless-s3`)
 
@@ -269,6 +271,8 @@ curl -s -X POST https://trajectdb-coord:4318/api/v1/cluster/rebalance \
   }'
 ```
 
+Check `GET /api/v1/cluster/rebalance/status` after a timeout or failed request. A migration in `PRUNING` has already cut over. Keep the new shard available while the coordinator retries the final transfer, flush and source cleanup. During this phase, query through the coordinator. A direct sum of local shard counts can include copies awaiting removal. With `prune_source: false`, source copies remain after commit.
+
 ---
 
 ## 3. Kubernetes Deployment (Helm Chart)
@@ -322,6 +326,7 @@ helm upgrade --install trajectdb ./deploy/helm/trajectdb \
 | `raft.tls.clientSecret` (`trajectdb-raft-client-tls`) | Read-only coordinator client cert for `/topology:7001` | Coordinators cannot forge Raft peer votes |
 | `auth.existingSecret` (`trajectdb-auth`) | API keys file | RBAC authentication |
 | `kms.existingSecret` (`trajectdb-kms`) | AES-256-GCM `KeyRing` JSON | At-rest envelope encryption |
+| `objectStore.caSecret` (unset) | Optional `ca.crt` for a private object-store CA, mounted where pods read the bucket | Object-store TLS trust |
 
 Verify your values strictly before rollout:
 
@@ -331,6 +336,31 @@ helm lint ./deploy/helm/trajectdb --strict -f my-prod-values.yaml
 ```
 
 For Grafana set `pgwire.enabled=true`. Use the coordinator Service, for example `trajectdb.trajectdb.svc.cluster.local:5432`, with an analyst role and `verify-full` against the public CA. The [datasource example](https://github.com/future-agi/trajectdb/blob/main/deploy/grafana/provisioning/datasources/trajectdb-pgwire.yaml) assumes the default port. Direct shard connections need separate mesh access and can show only part of the dataset.
+
+### Multi-Raft reader rollout and recovery {#multi-raft-reader-rollout-and-recovery}
+
+Use object-store primary manifests for cold readers. Each writer publishes its Raft checkpoint (logical shard ID and applied index) in its object-store manifest, and readers select replicas by that checkpoint. The separate `statelessS3` micro-segments carry no such checkpoint. With `readers.enabled=true` and `multiRaft.enabled=true`, the [chart](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/_helpers.tpl) assigns the same logical shard IDs to the coordinator and readers. For six pods and three replicas per shard, pods 0–2 belong to shard 0 and pods 3–5 belong to shard 1.
+
+For a manual reader, set `--object-store-prefixes` or `TRAJECTDB_OBJECT_STORE_PREFIXES` to `0=pod-0,0=pod-1,0=pod-2,1=pod-3,1=pod-4,1=pod-5` using the actual writer prefixes. Use a unique prefix per replica and repeat its group ID. If one entry has a numeric ID, supply one for every entry. Independent shards still accept plain prefixes numbered from zero by position.
+
+Compaction and GC need the complete list of plain physical prefixes. Never pass a grouped list to the maintenance commands.
+
+1. Set `readers.readRoutingPolicy=writers_only` during migration. The chart default is `prefer_readers`. Upgrade the writers and maintenance binaries before enabling reader routing. Keep older compactors stopped while upgrading because they can discard checkpoints.
+2. Wait until every replica has applied the committed log: in `GET /raft/status`, each group shows `last_applied` equal to `commit_index`. Then send `POST /api/v1/admin/flush` to each writer directly. Flush idle groups too. A coordinator flush can reach only one replica per group.
+3. Upgrade readers and coordinators. Wait for reader refresh. Query each logical ID on a reader with `X-TrajectDB-Target-Shard`. Check that `X-TrajectDB-Served-Shard` names the requested group and that `X-TrajectDB-Raft-Index` is present. A Multi-Raft coordinator discards a reader reply that lacks either header.
+4. Start one canary coordinator with `--read-routing-policy prefer_readers`. Run the same query twice using `X-TrajectDB-Read-Preference: primary` and then `X-TrajectDB-Read-Preference: readers`. Compare all trace and span ID pairs over a stable window. On that coordinator, `trajectdb_reader_routed_queries_total` counts each shard request a reader answers. Confirm that it rises during the reader queries and that `trajectdb_reader_fallback_total` stays flat (see [coordinator metrics](monitoring-and-alerts.md)). Then roll out `prefer_readers` or `readers_only` to the other coordinators.
+
+Each reader chooses the matching replica with the highest published applied index it has mounted. `X-TrajectDB-Raft-Index` reports that checkpoint. Index zero is valid. Neither the index nor a successful readiness probe guarantees freshness.
+
+Writes can remain invisible until flush and refresh. Route distributed reads through the coordinator. Direct reader PostgreSQL and ClickHouse TCP listeners use one startup mount and do not follow replica selection.
+
+An unconfigured shard ID returns HTTP 404, and so does a configured group with no eligible publication. A query without a target header on a reader serving several groups returns 400.
+
+A newer manifest that removes the checkpoint, changes the group or lowers the index takes that mount out of selection until a valid successor arrives. If a group has no eligible publication, `prefer_readers` can fall back to its writer. `readers_only` returns 503 for a query requiring that group, including when the caller asks for primary reads.
+
+A tagged prefix requires the same logical group and a nondecreasing applied index for subsequent writer publications. Before a rollback or grouping change, switch to `writers_only`. For an accidental reassignment restore the original mapping and compatible binaries, catch up and flush again.
+
+For intentional changes or incompatible downgrades use [a separate deployment and fresh storage](kubernetes.md#scale-out-without-changing-the-live-ring). Preserve the old data and verify the new writer results before enabling reader traffic.
 
 ---
 
@@ -406,7 +436,7 @@ Generate each key with `openssl rand -hex 32`. The hex values below are placehol
   - Recursively snapshots and manifests per-file **BLAKE3 checksums** across the entire storage root: WAL, `.tseg`/`.tdv`/`.tidx`, Merkle `chunks/`, `.thnsw` vectors, `eval_lsm`, RBAC/KMS `envelopes.json`, disk-backed `custom_tables/` (`.ctseg`/`.wal`/`catalog.json`), incremental `mv_states/` & `mv_catalog.json`, `dictionaries/`, and `builtin_schema_extensions.json`.
   - `verify_backup` checks every file's BLAKE3 digest, byte size, and `files_count`; `restore_backup` verifies the full archive *before* mutating the target directory, writes each restored file atomically via `.restore.tmp` + `sync_data` + rename, and removes stale files and empty directories in target subdirectories (`custom_tables/`, `mv_states/`, `dictionaries/`, etc.) so deleted tables, MVs, or dictionaries never linger after restore!
 - **Continuous WAL Archiving:** Flushed WAL files automatically rotate into `<data_dir>/wal_archive/`. Monitor `trajectdb_wal_last_lsn` to record recovery checkpoints. Archive retention is bounded by `TRAJECTDB_WAL_ARCHIVE_MAX_BYTES` and `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS`, and recovery fails once needed history is pruned.
-- **Deterministic PITR Restore:** Replay `<source_dir>/wal_archive/` + `wal/` from the beginning up to an exact `target_lsn` into a clean target directory. This requires complete local WAL history, and custom MergeTree tables keep separate logs that need a full backup (see [maintenance statements](../sql/statements-maintenance.md) for target path rules):
+- **Deterministic PITR Restore:** Replay `<source_dir>/wal_archive/` + `wal/` from the beginning up to an exact `target_lsn` into a clean target directory (new or empty, and not a mount point). This requires complete local WAL history, and custom MergeTree tables keep separate logs that need a full backup (see [maintenance statements](../sql/statements-maintenance.md) for target path rules):
   <!-- illustrative -->
   ```sql
   RESTORE PITR '/var/lib/trajectdb' TO '/var/lib/trajectdb_pitr_recovery' LSN 128500;
@@ -436,7 +466,7 @@ Key metrics exported natively in Prometheus exposition format (`src/engine.rs`):
 | `trajectdb_ingests_total` / `trajectdb_queries_total` | `counter` | Ingest and query request rates |
 | `trajectdb_group_commit_batches_total` / `trajectdb_group_commit_writers_coalesced_total` | `counter` | WAL group-commit efficiency (`writers / batches`) |
 | `trajectdb_column_cache_hits_total` / `misses_total` / `bytes` | `counter`/`gauge` | 256 MiB CLOCK-LRU decoded-column pool hit rate |
-| `trajectdb_wal_last_lsn` | `gauge` | Highest durable WAL sequence number (for PITR) |
+| `trajectdb_wal_last_lsn` | `gauge` | Latest main WAL sequence number (for PITR); can include unsynced records unless `--wal-fsync-every` is `1` |
 | `trajectdb_wal_errors_total` / `trajectdb_flush_errors_total` / `trajectdb_s3_errors_total` | `counter` | **Page immediately if `> 0`** |
 | `trajectdb_scrub_corrupted_objects` | `gauge` | **Page immediately if `> 0`** (on-disk bit-rot detected!) |
 | `trajectdb_kernel_hw_crc32c` / `trajectdb_kernel_io_uring_available` / `trajectdb_kernel_mmap_active_segments` | `gauge` | Hardware acceleration & kernel I/O status |
@@ -455,26 +485,21 @@ Mount `deploy/grafana/provisioning` into `/etc/grafana/provisioning` (or load vi
 
 ---
 
-## 9. Custom Multi-Node `SIGKILL` Chaos & 72-Hour Soak Oracle Harness (`deploy/chaos/`)
+## 9. Testing local recovery {#testing-local-recovery}
 
-Validate durability, zero lost acknowledged writes, bounded RSS, and bit-rot integrity in your own staging or cloud environment using TrajectDB's custom zero-dependency multi-node `SIGKILL` chaos/soak oracle harness (`deploy/chaos/chaos_soak_runner.py`):
+The [restart harness](https://github.com/future-agi/trajectdb/blob/main/deploy/chaos/chaos_soak_runner.py) runs concurrent JSON writers, eight rotating SQL queries, flushes and compactions while it sends `SIGKILL` to unreplicated shards and restarts them. It compares acknowledged IDs in a SQLite ledger with rows recovered from local WAL and segments, runs `VERIFY INTEGRITY` on every shard and checks aggregate RSS against `--max-rss-mb`. A `PASS` covers missing IDs, integrity and memory only. Check the report for transient errors and extra rows as well as missing IDs. This exercise cannot establish availability or replicated consistency.
 
-- Tracks every acknowledged write in an indexed external **SQLite write oracle** (`idx_obs_trace` / `idx_acked_trace` indexes keep the per-trace audit fast).
-- Drives concurrent writers, representative analytical SQL readers (`spans` aggregations with P50/P95/P99, `traces`/`users`/`conversations` rollups, time buckets and JSON attribute filters), live `FLUSH`/`COMPACT` cycles, and a **`SIGKILL` Chaos Monkey** killing and restarting shards on a configurable interval.
-- Runs deep `VERIFY INTEGRITY` on every shard, validates post-warmup RSS ceilings (`--max-rss-mb`), exposes live soak Prometheus metrics, and emits a structured JSON report (`--report`).
+For a 60-second local run, start from the repository root with the release binary built and Python 3.10 or newer installed.
 
 <!-- illustrative -->
 ```bash
-# Local 60-second 3-shard SIGKILL chaos soak
 python3 deploy/chaos/chaos_soak_runner.py \
   --binary target/release/trajectdb \
-  --duration-secs 60 \
-  --shards 3 \
-  --kill-interval-secs 12 \
+  --duration-secs 60 --shards 3 --kill-interval-secs 12 \
   --report /tmp/trajectdb_chaos_60s.json
 ```
 
-For production EKS / GKE 72-hour continuous validation (`--duration-secs 259200` on 200 GiB NVMe PVC with ServiceMonitor and S3 report upload):
+The optional [72-hour Kubernetes Job](https://github.com/future-agi/trajectdb/blob/main/deploy/chaos/k8s-72h-soak-job.yaml) requires a separate test image. Build and publish your own image with `/usr/local/bin/trajectdb`, Python 3.10 or newer, Bash and the AWS CLI. Replace the example image reference, configure storage and the service account, and create the runner ConfigMap as described in the manifest. CI neither publishes this image nor runs this Job. Check the final Job log and confirm the report upload separately.
 
 <!-- illustrative -->
 ```bash
@@ -510,8 +535,9 @@ Kubernetes rejects changes to `podManagementPolicy` on an existing StatefulSet. 
 | [Vector graphs](https://github.com/future-agi/trajectdb/blob/main/src/storage/vector.rs) | Legacy THNS and THN3 | Test the old reader against new graphs before relying on rollback. |
 | [Materialized views](https://github.com/future-agi/trajectdb/blob/main/src/storage/materialized_views.rs) | `TMVS` v1–v3 checkpoints, `TMVW` v1 JSON deltas and interim `MWD2` frames from pre-release builds. Writes `TMVS` v2 checkpoints and `TMVW` v1 JSON deltas, converting interim files on writable open. | Pre-release readers only understand v1/v2 checkpoints and JSON deltas. Before testing that reader on a copy, pause writers and run `VACUUM` on the current build to checkpoint the MV catalog and state, then verify the counts. Older binaries ignore on-disk seen-span indexes and score membership, so keep them read-only and avoid replaying updates on them. Future checkpoint or WAL header versions stop this reader without quarantining the files. |
 | [WAL](https://github.com/future-agi/trajectdb/blob/main/src/storage/wal.rs), catalog, manifests and snapshots | Test the exact source and candidate builds with the actual keys and data formats. | Treat cross-release writes and downgrades as unverified. |
-| [GenAI message parts](https://github.com/future-agi/trajectdb/blob/main/src/model/span.rs) | `parts` arrays in span `input_messages` and OTLP `gen_ai.input.messages`. Parts are included in each message's hashed bytes, so they change the `context_dag_head`. | A build without `parts` support drops them when it applies a Multi-Raft span entry or replays a replicated HTTP write. That replica then stores empty text for parts-only messages and a different `context_dag_head` from the other replicas for the same entry. The Multi-Raft mixed-version gate checks command names only and does not detect `parts`. Upgrade every replica of a shard before clients send messages with `parts`. Do not roll a replica back to such a build while it can still apply or replay those entries. |
+| [GenAI message parts](https://github.com/future-agi/trajectdb/blob/main/src/model/span.rs) | `parts` arrays in span `input_messages` and OTLP `gen_ai.input.messages`. Parts are included in each message's hashed bytes, so they change the `context_dag_head`. | A build without `parts` support drops them when it applies a Multi-Raft span entry or replays a replicated HTTP write. That replica then stores empty text for parts-only messages and a different `context_dag_head` from the other replicas for the same entry. Coordinators, readers and compactors on such a build can omit `parts` as well. The rebalance verification digest of a span covers its `parts`, so source and target shards on different builds can report different digests for the same span. The Multi-Raft mixed-version gate checks command names only and does not detect `parts`. Upgrade every shard replica, coordinator, reader and compactor before clients send [messages with `parts`](../OTLP_COMPATIBILITY.md#genai-message-parts) and before a rebalance moves them. Messages without `parts` keep the same bytes, heads and digests. Do not roll a replica back to such a build while it can still apply or replay those entries. |
 | [Span PII redaction](https://github.com/future-agi/trajectdb/blob/main/src/model/pii.rs) | With `--pii-redact`, keeps numeric IDs that pass the Luhn check in `user_id` and the other [identifier fields](#span-redaction). | A build that card-redacts these fields stores such an ID as `[REDACTED_CARD]` when it ingests a span, applies a Multi-Raft span batch, replays a replicated HTTP write or applies WAL-shipped spans. Replicas of one span can then store different values in these fields. Spans already stored that way keep `[REDACTED_CARD]` after an upgrade. Upgrade every replica and WAL follower before relying on numeric IDs in these fields, for example for `DELETE USER`. Do not roll a node back to such a build while it can still ingest or apply spans. |
+| [Span cost estimation](https://github.com/future-agi/trajectdb/blob/main/src/model/pricing.rs) | Preserves a supplied nonzero `cost_usd` and estimates a missing or zero cost from the model and token counts (see [span cost estimation](../OTLP_COMPATIBILITY.md#span-cost-estimation)). | Each replica estimates the cost when it applies a Multi-Raft span batch or replays a replicated HTTP write, so builds with different pricing rules store different `cost_usd` values for the same entry. Pause writes that rely on automatic estimates, and wait for every voter's `last_applied` to reach its leader's `commit_index` in `GET /raft/status` before upgrading the first replica. Hold those writes until all replicas run the same version, and apply the same drain before a rollback that crosses a pricing change. `PROVE TRACE` and shard digests include `cost_usd`, so postpone dual-write rebalancing while pricing rules differ. Reconcile any rows written during the transition before comparing proofs or digests. |
 
 1. Record the old image digests, chart revision, values, topology, keys and recovery point. Rehearse restoration in isolation. Test both RPC directions, replay and new writes with the exact mixed versions on a staging copy. Without that evidence, allow no version skew. Buffer ingestion, stop writers and background jobs and upgrade offline.
 2. For a rehearsed rolling change, pause compaction and GC. Stage image changes by component and use StatefulSet partitions to admit a single pod change per step. A chart-wide image change can update several workloads together. Keep both Raft quorums healthy. Start with a follower, wait for log catch-up and verify leadership before proceeding. Then update coordinators and readers in batches that preserve capacity and resume background jobs last.

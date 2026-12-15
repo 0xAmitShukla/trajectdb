@@ -94,6 +94,8 @@ fn test_tra151_count_distinct_exact_100k_vectorized_matches_row_path() {
     cfg.auto_cost_estimation = false;
     cfg.auto_sketch_embeddings = false;
     cfg.async_secondary_indexing = false;
+    // The SELECT DISTINCT row-plan twins retain 200k row maps and reserve every distinct key.
+    cfg.max_query_memory_bytes = 2 * 1024 * 1024 * 1024;
     let db = TrajectDb::open(cfg).unwrap();
 
     const K: usize = 100_000;
@@ -158,6 +160,10 @@ fn test_tra151_count_distinct_exact_100k_vectorized_matches_row_path() {
         "grouped vectorized COUNT(DISTINCT) must be exact {K} per group"
     );
     assert_eq!(row_grp.rows, fast_grp.rows);
+    let uex_grp = db
+        .query("SELECT name, uniqExact(session_id) AS c FROM spans GROUP BY name ORDER BY name ASC")
+        .unwrap();
+    assert_eq!(uex_grp.rows, fast_grp.rows, "grouped uniqExact must match COUNT(DISTINCT)");
 
     // 3. WHERE name = 'a'
     let fast_where = db
@@ -168,6 +174,10 @@ fn test_tra151_count_distinct_exact_100k_vectorized_matches_row_path() {
         .unwrap();
     assert_eq!(fast_where.rows, vec![vec![JsonValue::Int(K as i64)]]);
     assert_eq!(row_where.rows, fast_where.rows);
+    let uex_where = db
+        .query("SELECT uniqExact(session_id) AS c FROM spans WHERE name = 'a'")
+        .unwrap();
+    assert_eq!(uex_where.rows, fast_where.rows, "filtered uniqExact must match COUNT(DISTINCT)");
 
     // 4. Positive control: uniq(session_id) still runs via HLL++ (within 3% of K)
     let hll = db.query("SELECT uniq(session_id) AS c FROM spans").unwrap();
@@ -234,6 +244,66 @@ fn llm_span(trace_id: TraceId, id_num: u64, name: &str, session_id: String) -> S
         end_ns: ts + 1_000,
         ..Span::default()
     }
+}
+
+/// Exact distinct counts agree across flushed segments and the unflushed memtable on the
+/// vectorized plan, its `SELECT DISTINCT` row-plan twin and `uniqExact`. Spans `1..=K` are named
+/// `a` and `K+1..=2K` are named `b`; both halves cycle through the same `K` session_ids, and the
+/// last part stays in the memtable. `K` is well past the 512 values an HLL sketch keeps exactly.
+#[test]
+fn test_tra151_exact_distinct_across_segments_and_memtable() {
+    const K: u64 = 6_000;
+    const PARTS: u64 = 6;
+    const PER_PART: u64 = 2 * K / PARTS;
+    let dir = TempDir::new("memtable");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    cfg.auto_cost_estimation = false;
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let tid = TraceId::from_hex("0102030405060708090a0b0c0d0e0f12").unwrap();
+    for part in 0..PARTS {
+        let batch = (part * PER_PART + 1..=(part + 1) * PER_PART)
+            .map(|i| {
+                let name = if i <= K { "a" } else { "b" };
+                llm_span(tid, i, name, format!("s{:06}", (i - 1) % K))
+            })
+            .collect();
+        db.ingest_spans(batch).unwrap();
+        if part + 1 < PARTS {
+            db.flush().unwrap();
+        }
+    }
+
+    let k = K as i64;
+    let mut mismatches = Vec::new();
+    for (select, rest, want) in [
+        ("", "", vec![vec![JsonValue::Int(k)]]),
+        (
+            "name, ",
+            " GROUP BY name ORDER BY name ASC",
+            vec![
+                vec![JsonValue::String("a".into()), JsonValue::Int(k)],
+                vec![JsonValue::String("b".into()), JsonValue::Int(k)],
+            ],
+        ),
+        ("", " WHERE name = 'b'", vec![vec![JsonValue::Int(k)]]),
+    ] {
+        for (distinct, agg) in [
+            ("", "count(DISTINCT session_id)"),
+            ("DISTINCT ", "count(DISTINCT session_id)"),
+            ("", "uniqExact(session_id)"),
+            ("DISTINCT ", "uniqExact(session_id)"),
+        ] {
+            let sql = format!("SELECT {distinct}{select}{agg} AS c FROM spans{rest}");
+            let rows = db.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}")).rows;
+            if rows != want {
+                mismatches.push((sql, rows));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
 }
 
 /// Transparent MV rewrite never answers `COUNT(DISTINCT)` from an MV `uniq` state. The MV is an
@@ -368,5 +438,64 @@ fn test_tra151_count_distinct_exact_across_two_shards() {
         .map(JsonValue::as_i64)
         .collect();
     assert_eq!(got, vec![Some(UNION), Some(UNION)], "{grouped} must be exact per group");
+    coord.stop();
+}
+
+/// Exact shard union and opt-in HLL in one coordinator query. Each shard holds 1,024 distinct
+/// session_ids (above the 512-item HLL sparse limit) and 512 of them are on both shards, so
+/// `COUNT(DISTINCT)` and `uniqExact` must return exactly 1,536 (summing the shards would return
+/// 2,048), while `uniq` in the same SELECT stays an HLL estimate near 1,536.
+#[test]
+fn tra151_exact_shard_union_and_opt_in_hll() {
+    const PER_SHARD: usize = 1_024;
+    const OVERLAP: usize = 512;
+    const UNION: i64 = (2 * PER_SHARD - OVERLAP) as i64;
+
+    let dir = TempDir::new("union_hll");
+    let mut ring = ConsistentHashRing::new(64);
+    let mut _dbs = Vec::new();
+    let mut _srvs = Vec::new();
+    for sid in 0..2u32 {
+        let mut cfg = DbConfig::new(dir.0.join(format!("shard_{sid}")));
+        cfg.node_id = format!("tra151-hll-shard-{sid}");
+        cfg.enable_query_cache = false;
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        let tid = TraceId::new_random();
+        let first = sid as usize * (PER_SHARD - OVERLAP);
+        let batch: Vec<Span> = (first..first + PER_SHARD)
+            .map(|i| {
+                let id_num = u64::from(sid) * 1_000_000 + i as u64 + 1;
+                llm_span(tid, id_num, "a", format!("s{i:06}"))
+            })
+            .collect();
+        db.ingest_spans(batch).unwrap();
+        db.flush().unwrap();
+        let srv = spawn_server((*db).clone(), "127.0.0.1:0", 4).unwrap();
+        ring.add_shard(sid, vec![format!("http://{}", srv.addr)]);
+        _dbs.push(db);
+        _srvs.push(srv);
+    }
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let addr = coord.addr.to_string();
+
+    let sql = "SELECT count(DISTINCT session_id) AS c, uniqExact(session_id) AS e, \
+               uniq(session_id) AS u FROM spans";
+    for (col_idx, col) in [(0, "c"), (1, "e")] {
+        let got: Vec<Option<i64>> = coord_column(&addr, sql, col_idx, col)
+            .iter()
+            .map(JsonValue::as_i64)
+            .collect();
+        assert_eq!(got, vec![Some(UNION)], "{sql}: {col} must be the exact union across shards");
+    }
+    let approx: Vec<Option<i64>> = coord_column(&addr, sql, 2, "u")
+        .iter()
+        .map(JsonValue::as_i64)
+        .collect();
+    assert_eq!(approx.len(), 1, "{sql}: one row expected, got {approx:?}");
+    let u = approx[0].unwrap_or_else(|| panic!("{sql}: uniq returned no integer: {approx:?}"));
+    assert!(
+        (1_400..=1_650).contains(&u),
+        "{sql}: uniq must stay an HLL estimate near {UNION}, got {u}"
+    );
     coord.stop();
 }

@@ -332,6 +332,17 @@ fn vacuum_reclaims_media_bytes_but_preserves_shared_assets() {
     verify_media_reclaim(true);
 }
 
+// After a local reclaim, the integrity scrub and the signed compliance report
+// must both verify the new Merkle generation.
+fn verify_reclaimed_generation(db: &TrajectDb) {
+    let report = db.verify_integrity().unwrap();
+    assert!(report.is_healthy(), "{report:?}");
+    assert!(report.chunks_blake3_verified > 0, "{report:?}");
+    let bundle = db.verify_compliance().unwrap();
+    let key = db.attestation_verifying_key().unwrap();
+    trajectdb::security::compliance::verify_compliance_bundle_strict(&bundle, &key).unwrap();
+}
+
 fn verify_media_reclaim(fast: bool) {
     use trajectdb::model::span::ChatMessage;
     use trajectdb::query::compaction::RehydrateMode;
@@ -382,8 +393,10 @@ fn verify_media_reclaim(fast: bool) {
         fs::write(dir.join("chunks").join(name), b"interrupted write").unwrap();
     }
     fs::create_dir(dir.join("chunks/merkle_idx.restore_bak.42")).unwrap();
-    db.query("VACUUM").unwrap();
+    let vacuum = db.query("VACUUM").unwrap();
+    assert_eq!(vacuum.rows[0][3].as_str(), Some("reclaimed_local"));
     assert!(!dir.join("chunks/purge.pending").exists());
+    verify_reclaimed_generation(&db);
     let verify = |db: &TrajectDb, addr: &str| {
         assert_eq!(get(addr, deleted).0, 404);
         assert!(db.read_multimodal_blob(deleted).is_err());
@@ -500,7 +513,9 @@ fn purge_reclaims_interned_spans_and_recorded_heads_across_restart() {
     srv.stop();
     drop(db);
     let db = TrajectDb::open(cfg.clone()).unwrap();
-    db.query("VACUUM").unwrap();
+    let vacuum = db.query("VACUUM").unwrap();
+    assert_eq!(vacuum.rows[0][3].as_str(), Some("reclaimed_local"));
+    verify_reclaimed_generation(&db);
     drop(db);
     {
         let store = MerkleDagStore::open(dir.join("chunks")).unwrap();

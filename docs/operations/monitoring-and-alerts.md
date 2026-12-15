@@ -67,7 +67,7 @@ Every `trajectdb serve` instance exports the following metrics at `GET /metrics`
 | `trajectdb_ingests_total` | `counter` | Cumulative span ingest operations (`rate(...[5m])` = ingests/sec) |
 | `trajectdb_queries_total` | `counter` | Cumulative SQL/ATQL queries executed (`rate(...[5m])` = QPS) |
 | `trajectdb_query_cache_hits_total` | `counter` | Cumulative query result cache hits |
-| `trajectdb_wal_last_lsn` | `gauge` | Highest durable WAL Log Sequence Number (record for PITR checkpoints) |
+| `trajectdb_wal_last_lsn` | `gauge` | Latest main WAL Log Sequence Number (record for PITR targets). With `--wal-fsync-every` other than `1` it can include records not yet synced. Before relying on PITR, check that the WAL is retained from LSN 1 (or from `pitr_base` after pruning) and that `chunks/` still holds the payloads. |
 | `trajectdb_group_commit_batches_total` | `counter` | Cumulative leader-follower WAL group-commit batches flushed |
 | `trajectdb_group_commit_writers_coalesced_total` | `counter` | Cumulative concurrent writers coalesced into group-commit batches (divide rate by `batches_total` for fan-in ratio) |
 
@@ -181,7 +181,7 @@ Thresholds in `monitoring.prometheusRule.thresholds` default to `shardSkewRatio:
 | `TrajectDbWalOrFlushErrors` | `critical` | `increase(trajectdb_wal_errors_total[5m]) > 0` or `increase(trajectdb_flush_errors_total[5m]) > 0` | `1m` | [WAL or flush errors](alerts/wal-flush-errors.md) |
 | `TrajectDbObjectStoreErrors` | `critical` | `increase(trajectdb_s3_errors_total[5m]) > 0` | `2m` | [Object-store errors](alerts/object-store-errors.md) |
 | `TrajectDbShardEndpointsEjected` | `critical` | `sum(trajectdb_coordinator_ejected_endpoints) > 0` | `1m` | [Shard endpoint ejected](alerts/shard-endpoint-ejected.md) |
-| `TrajectDbRaftQuorumDegraded` | `critical` | Fewer than `2` ready Raft peers (`trajectdb_component_ready{role="raft"}`) while at least one reports | `1m` | [Raft quorum degraded](alerts/raft-quorum-degraded.md) |
+| `TrajectDbRaftQuorumDegraded` | `critical` | Fewer ready Raft pods (`trajectdb_component_ready{role="raft"}`) than a majority of `raft.replicas`, `2` of the default `3`. Rendered only with `raft.enabled=true` | `1m` | [Raft quorum degraded](alerts/raft-quorum-degraded.md) |
 | `TrajectDbComponentNotReady` | `critical` | `trajectdb_component_ready == 0` for any role except `pg_mirror` | `2m` | [Component not ready](alerts/component-not-ready.md) |
 | `TrajectDbBackupVerifyJobFailed` | `critical` | `kube_job_status_failed > 0` for a `<release>-backup-verify-*` Job | `5m` | [Backup verification failed](alerts/backup-verify-failed.md) |
 | `TrajectDbPgMirrorNotReady` | `critical` | Snapshot complete and `trajectdb_pg_mirror_ready == 0` | `2m` | [PostgreSQL mirror not ready](alerts/pg-mirror-not-ready.md) |
@@ -193,7 +193,7 @@ Thresholds in `monitoring.prometheusRule.thresholds` default to `shardSkewRatio:
 | `TrajectDbQueryGovernorRejections` | `warning` | `increase(trajectdb_query_governor_rejected_total[5m]) > 0` | `5m` | [Query governor rejections](alerts/query-governor-rejections.md) |
 | `TrajectDbRebalancerSplitsAborted` | `warning` | `increase(trajectdb_rebalancer_splits_aborted_total[15m]) > 0` | `1m` | [Rebalancer split aborted](alerts/rebalancer-split-aborted.md) |
 
-The Raft readiness rule fires when at least one `trajectdb_component_ready{role="raft"}` series exists and fewer than `2` of them report ready. It sums the scraped series as they are; it does not deduplicate by pod or read the configured peer count. Because of its `count(...) > 0` guard, the rule goes silent when **all Raft targets disappear**, and `TrajectDbComponentNotReady` is silent then too, so pair it with an `absent(trajectdb_component_ready{role="raft"})` or `up`-based alert on the Raft targets. Missing scrapes can look like quorum loss. Confirm discovery and inspect the peers before acting. A readiness count alone cannot establish consensus. The backup alert checks a [temporary integrity drill](backup-restore-pitr.md#kubernetes). Monitor retained copies independently.
+The Raft readiness rule is rendered only with `raft.enabled=true`. It takes the highest `trajectdb_component_ready{role="raft"}` value for each `<release>-raft-<i>` pod, so duplicate scrapes count once, sums them and fires when the total is below `floor(raft.replicas / 2) + 1`. A pod without a series counts as not ready, so the rule also fires when **all Raft targets disappear**, while `TrajectDbComponentNotReady` stays silent. Missing scrapes can look like quorum loss. Confirm discovery and inspect the peers before acting. A readiness count alone cannot establish consensus. The backup alert checks a [temporary integrity drill](backup-restore-pitr.md#kubernetes). Monitor retained copies independently.
 
 ### Capacity alerts
 
@@ -398,6 +398,10 @@ The audit ledger becomes degraded when an audit append fails or when opening the
 Coordinator readiness also checks the control-plane lease where applicable and whether a shard has lost all healthy endpoints. After a restart, check errors and perform an end-to-end ingest and query as described in [Runbook A](production-deployment.md#runbook-a-restart-after-a-crash). See [shard probes and shutdown hooks](https://github.com/future-agi/trajectdb/blob/main/deploy/helm/trajectdb/templates/shards.yaml) for actual periods and mounted identities.
 
 A reader that mounts several prefixes labels each mount's engine series on `:8081/metrics` with `shard="<id>"`, the ID that `X-TrajectDB-Target-Shard` uses. When one logical shard has several replica mounts (a repeated `ID=PREFIX` in `--object-store-prefixes`), every replica is exported with an extra `replica="<n>"` label, its position among that shard's mounts, and `trajectdb_reader_replica_selected` marks the replica that serves reads. Process-wide families appear once. A reader with a single mount keeps unlabelled series.
+
+An untargeted `GET /metrics` on the reader's main listener returns the same per-mount series. With `X-TrajectDB-Target-Shard`, the main listener returns only the replica that serves that shard. The untargeted output keeps every mount, including a lagging replica or one whose latest manifest was rejected. The `replica` label counts from zero. Compare `trajectdb_reader_refresh_errors_total` across the `shard` and `replica` labels to find the mount whose manifest refresh fails. Do not add row counts across replicas, because each replica holds the same data.
+
+`trajectdb_reader_mounted_shards` counts configured logical shards, not replica mounts. The reader's `:8081/readyz` body lists `shard_manifest_epochs` in ascending shard ID order. Each value is the manifest epoch of the replica serving that shard, or 0 when no eligible publication is mounted. The probe still returns 200 in that case, so readiness alone does not show that every group is available. On the coordinator, compare `trajectdb_reader_routed_queries_total` and `trajectdb_reader_fallback_total` with [the rollout checks](production-deployment.md#multi-raft-reader-rollout-and-recovery).
 
 The compactor's `/readyz` returns 503 when a prefix's worker exited, failed 3 cycles in a row, or finished no error-free cycle within the stall window. The window defaults to 10 daemon intervals and at least 600 seconds; `TRAJECTDB_COMPACTOR_STALL_SECS` overrides it. Its `/metrics` adds per-prefix error, cycle, consecutive-failure, stall, last-success and start series. See [compactor errors](alerts/compactor-errors.md).
 

@@ -234,6 +234,7 @@ pub(crate) struct Population<'a> {
     catalog: &'a MaterializedViewCatalog,
     _serial: MutexGuard<'a, ()>,
     previous: Option<u64>,
+    if_not_exists: bool,
     staging: PathBuf,
     mv: Option<LoadedMv>,
     ctx: &'a QueryExecutionContext,
@@ -245,13 +246,16 @@ impl MaterializedViewCatalog {
     pub(crate) fn source_write(&self, source: &MvSourceTable) -> Result<SourceWriteGuard<'_>> {
         self.populations.acquire_read(source)
     }
+    /// Outside a replicated apply, return `None` for a same-scope `IF NOT EXISTS` retry.
+    /// A preceding POPULATE can publish the name while this one waits for the serial lock.
     pub(crate) fn begin_population_at_step<'a>(
         &'a self,
         def: MaterializedViewDef,
         replace: bool,
+        if_not_exists: bool,
         ctx: &'a QueryExecutionContext,
         raft_step: Option<(u32, u64, u32)>,
-    ) -> Result<Population<'a>> {
+    ) -> Result<Option<Population<'a>>> {
         Self::validate_definition(&def)?;
         let serial = self
             .populations
@@ -259,19 +263,38 @@ impl MaterializedViewCatalog {
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         ctx.check()?;
-        let previous = self
-            .mvs
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-            .views
-            .get(&def.name)
-            .map(|m| m.generation);
-        if previous.is_some() && !replace {
-            return Err(DbError::InvalidArgument(format!(
-                "materialized view '{}' already exists",
-                def.name
-            )));
-        }
+        // A replicated apply keeps the outcome its entry was proposed against.
+        let local = !crate::engine::in_replicated_apply()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none();
+        let if_not_exists = if_not_exists && !replace && local;
+        let previous = {
+            let guard = self
+                .mvs
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let existing = guard.views.get(&def.name);
+            if let Some(existing) = existing
+                && !replace
+            {
+                if local {
+                    check_create_owner(
+                        &def.name,
+                        existing.def.owner_role.as_deref(),
+                        existing.def.tenant_scope.as_deref(),
+                        def.owner_role.as_deref(),
+                        def.tenant_scope.as_deref(),
+                    )?;
+                }
+                if if_not_exists {
+                    return Ok(None);
+                }
+                return Err(DbError::InvalidArgument(format!(
+                    "materialized view '{}' already exists",
+                    def.name
+                )));
+            }
+            existing.map(|m| m.generation)
+        };
         let staging = self
             .states_dir
             .join(format!(".populate-{}.tmp", SpanId::new_random().to_hex()));
@@ -281,16 +304,17 @@ impl MaterializedViewCatalog {
             mv.record_raft_step(sid, ridx, step);
         }
         mv.wal_seq = now_unix_nanos();
-        Ok(Population {
+        Ok(Some(Population {
             catalog: self,
             _serial: serial,
             previous,
+            if_not_exists,
             staging,
             mv: Some(mv),
             ctx,
             kr: self.active_master_key_ring(),
             buffer_bytes: 0,
-        })
+        }))
     }
 }
 
@@ -476,7 +500,8 @@ impl<'a> Population<'a> {
         Ok(count)
     }
 
-    pub(crate) fn publish(mut self) -> Result<()> {
+    /// Return false when an ordinary `CREATE ... IF NOT EXISTS` won the name during staging.
+    pub(crate) fn publish(mut self) -> Result<bool> {
         self.spill()?;
         let catalog = self.catalog;
         let p = &catalog.populations;
@@ -523,6 +548,16 @@ impl<'a> Population<'a> {
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             match (self.previous.as_ref(), guard.views.get(&name)) {
                 (None, None) => {}
+                (None, Some(current)) if self.if_not_exists => {
+                    check_create_owner(
+                        &name,
+                        current.def.owner_role.as_deref(),
+                        current.def.tenant_scope.as_deref(),
+                        mv.def.owner_role.as_deref(),
+                        mv.def.tenant_scope.as_deref(),
+                    )?;
+                    return Ok(false);
+                }
                 (Some(old), Some(current)) if *old == current.generation => {
                     mv.wal_seq = mv.wal_seq.max(current.wal_seq.saturating_add(1));
                 }
@@ -582,7 +617,7 @@ impl<'a> Population<'a> {
         }
         guard.insert(mv);
         catalog.update_source_counts(&guard);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1120,7 +1155,10 @@ mod tests {
         );
         let ctx = QueryExecutionContext::default();
         let total = SEEN_MEM_SPILL_THRESHOLD + 4_464;
-        let mut build = catalog.begin_population_at_step(def, false, &ctx, None).unwrap();
+        let mut build = catalog
+            .begin_population_at_step(def, false, false, &ctx, None)
+            .unwrap()
+            .expect("a new view starts a population");
         drop(build.cut().unwrap());
         let mut peak = 0;
         for start in (0..total).step_by(1_000) {
@@ -1140,7 +1178,7 @@ mod tests {
             !build.mv.as_ref().unwrap().seen_store.runs.is_empty(),
             "the backfill must spill seen records into runs"
         );
-        build.publish().unwrap();
+        assert!(build.publish().unwrap());
         assert_eq!(
             catalog.query_mv_rows("big").unwrap()[0].values["c"].as_u64(),
             Some(total as u64)

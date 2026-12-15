@@ -5287,7 +5287,7 @@ enum PgLikeTok {
 /// `escape` is the `ESCAPE '<c>'` character (`TRA-118`). `None` means no escape character, so
 /// `\` stays an ordinary character as on every Standard-SQL path. The escape is resolved before
 /// ASCII case folding, so `ILIKE ... ESCAPE 'X'` still works; an escape character at the very end
-/// of the pattern is a literal, as in `executor::compile_like_tokens_escaped`.
+/// of the pattern is a literal, as in the shared `codec::like` matcher.
 fn pg_like_match(val: &str, pat: &str, case_insensitive: bool, escape: Option<char>) -> bool {
     if pat.chars().count() > MAX_PG_LIKE_PATTERN_CHARS
         || val.chars().count() > MAX_PG_LIKE_VALUE_CHARS

@@ -279,8 +279,8 @@ flowchart LR
     P1 --> P2["Phase 2: Backfill & Parity\nclickhouse_to_trajectdb.py --resume\n+ 72h Continuous --shadow-diff"]
     P2 --> P3["Phase 3: Read Canary\n5% -> 25% -> 50% -> 100%\nDashboard & API Reads"]
     P3 --> P4["Phase 4: Primary Cutover\nTrajectDB = Primary Writer\nClickHouse = Warm Standby (7d)"]
-    P3 -. "SLO Regression" .-> RB["Instant Rollback\nFlip Feature Flag to ClickHouse\n(Zero Data Loss)"]
-    P4 -. "Critical Incident\n(backfill gap first)" .-> RB
+    P3 -. "SLO regression" .-> RB["Confirm dual-write parity,\nthen route reads to ClickHouse"]
+    P4 -. "Critical incident" .-> REC["Backfill missed writes and verify\nClickHouse parity before rollback"]
 ```
 
 ### Phase-by-Phase Execution Checklist
@@ -301,7 +301,7 @@ flowchart LR
    - Promote TrajectDB to primary write target and disable ClickHouse writes once `100%` of reads have served cleanly for 48+ hours.
    - Keep ClickHouse read-only in warm standby for 7 days, take a verified BLAKE3 backup of TrajectDB, and then decommission ClickHouse.
 
-### Instant Rollback Triggers & Procedure
+### Rollback Triggers & Procedure
 
 Immediately revert the read/write routing feature flag back to ClickHouse if **any** of the following triggers fire during Phases 1–3:
 
@@ -310,7 +310,9 @@ Immediately revert the read/write routing feature flag back to ClickHouse if **a
 - Sustained `5xx` error rate `> 0.5%` for 5 minutes or query P99 exceeding 2x ClickHouse baseline for 10 minutes
 - `trajectdb_coordinator_ejected_endpoints > 0` or Multi-Raft quorum degradation
 
-Because ClickHouse receives every write throughout Phases 1–3, rolling back is a single feature-flag toggle with **zero data loss** and `< 30 second` recovery time. Once Phase 4 disables ClickHouse writes, the standby misses new records: backfill and verify that gap before routing reads back, as described in the [cutover guide](production-cutover-runbook.md#phase-4-rollback-history).
+During Phases 1–3, confirm ClickHouse has received the latest writes before switching reads back. The target recovery time is under 30 seconds.
+
+After Phase 4 disables dual-write, ClickHouse misses subsequent writes. Backfill the gap and verify parity before restoring ClickHouse routing. Keep the original cutover `--out-dir` so the CLI can detect `trajectdb-only` execution. Rollback then requires `--allow-post-trajectdb-only-rollback`. See the [cutover guide](production-cutover-runbook.md#phase-4-rollback-history) for the recovery procedure.
 
 ---
 

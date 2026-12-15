@@ -322,6 +322,11 @@ pub struct PgMirrorConfig {
     /// mirrored target tables when no durable `PGCD01` checkpoint file is found (default: `false`,
     /// fail-closed so a missing checkpoint never drops a live or externally created slot).
     pub allow_rebootstrap_on_missing_checkpoint: bool,
+    /// `slot_name` is an unused replacement slot (`pg-mirror --rebootstrap NEW_SLOT`): when no
+    /// `PGCD01` checkpoint exists, create the slot first, then truncate every resolved destination
+    /// and re-snapshot. A slot that already exists without a checkpoint still fails closed, and
+    /// the previous slot is never touched (default: `false`).
+    pub rebootstrap: bool,
     /// Optional KMS KeyRing used to encrypt `checkpoint_path` at rest.
     pub key_ring: Option<Arc<KeyRing>>,
     /// Optional Object Store mirror of the checkpoint, as `(store, object key)`. The runner's
@@ -409,6 +414,7 @@ impl PgMirrorConfig {
             error_policy: PgCdcErrorPolicy::FailClosed,
             checkpoint_path: checkpoint_path.into(),
             allow_rebootstrap_on_missing_checkpoint: false,
+            rebootstrap: false,
             key_ring: None,
             checkpoint_object_store: None,
         }
@@ -521,6 +527,11 @@ impl PgMirrorConfig {
         if let PgCdcErrorPolicy::DeadLetter { ref table_name } = self.error_policy {
             validate_pg_ident(table_name, "dlq_table")?;
         }
+        if self.rebootstrap && self.allow_rebootstrap_on_missing_checkpoint {
+            return Err(DbError::InvalidArgument(
+                "--rebootstrap (unused replacement slot) and --allow-rebootstrap-on-missing-checkpoint (drop the existing slot) are conflicting rebootstrap modes; pass only one".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -573,6 +584,8 @@ pub struct PgMirrorMetrics {
     pub streamed_tx_committed_total: AtomicU64,
     pub streamed_tx_aborted_total: AtomicU64,
     pub two_phase_prepared_total: AtomicU64,
+    /// Subset of `two_phase_prepared_total` received as pgoutput `StreamPrepare` messages.
+    pub stream_prepared_total: AtomicU64,
     pub two_phase_committed_total: AtomicU64,
     pub two_phase_rolled_back_total: AtomicU64,
     pub tx_spills_total: AtomicU64,
@@ -703,6 +716,7 @@ impl PgMirrorMetrics {
         let stx_c = self.streamed_tx_committed_total.load(Ordering::Relaxed);
         let stx_a = self.streamed_tx_aborted_total.load(Ordering::Relaxed);
         let tp_p = self.two_phase_prepared_total.load(Ordering::Relaxed);
+        let stream_prepared = self.stream_prepared_total.load(Ordering::Relaxed);
         let tp_c = self.two_phase_committed_total.load(Ordering::Relaxed);
         let tp_r = self.two_phase_rolled_back_total.load(Ordering::Relaxed);
         let spills = self.tx_spills_total.load(Ordering::Relaxed);
@@ -782,6 +796,9 @@ impl PgMirrorMetrics {
                 "# HELP trajectdb_pg_mirror_two_phase_prepared_total pgoutput v3+ 2PC transactions prepared\n",
                 "# TYPE trajectdb_pg_mirror_two_phase_prepared_total counter\n",
                 "trajectdb_pg_mirror_two_phase_prepared_total{{slot=\"{slot}\"}} {tp_p}\n",
+                "# HELP trajectdb_pg_mirror_stream_prepared_total Prepared transactions received via pgoutput StreamPrepare\n",
+                "# TYPE trajectdb_pg_mirror_stream_prepared_total counter\n",
+                "trajectdb_pg_mirror_stream_prepared_total{{slot=\"{slot}\"}} {stream_prepared}\n",
                 "# HELP trajectdb_pg_mirror_two_phase_committed_total pgoutput v3+ 2PC transactions committed\n",
                 "# TYPE trajectdb_pg_mirror_two_phase_committed_total counter\n",
                 "trajectdb_pg_mirror_two_phase_committed_total{{slot=\"{slot}\"}} {tp_c}\n",
@@ -830,6 +847,7 @@ impl PgMirrorMetrics {
             stx_c = stx_c,
             stx_a = stx_a,
             tp_p = tp_p,
+            stream_prepared = stream_prepared,
             tp_c = tp_c,
             tp_r = tp_r,
             spills = spills,
@@ -929,6 +947,10 @@ impl PgMirrorMetrics {
         m.insert(
             "two_phase_prepared_total".into(),
             JsonValue::Int(self.two_phase_prepared_total.load(Ordering::Relaxed) as i64),
+        );
+        m.insert(
+            "stream_prepared_total".into(),
+            JsonValue::Int(self.stream_prepared_total.load(Ordering::Relaxed) as i64),
         );
         m.insert(
             "two_phase_committed_total".into(),
@@ -6499,12 +6521,23 @@ impl PgMirrorRunner {
             {
                 sql_conn.terminate();
                 repl_conn.terminate();
+                if self.cfg.rebootstrap {
+                    return Err(DbError::InvalidArgument(format!(
+                        "--rebootstrap needs an unused replication slot, but PostgreSQL replication slot '{}' already exists and no PGCD01 checkpoint was found at '{}'; refusing to touch the slot or truncate mirrored tables (choose another unused NEW_SLOT, or restore this slot's checkpoint)",
+                        self.cfg.slot_name,
+                        self.cfg.checkpoint_path.display()
+                    )));
+                }
                 return Err(DbError::InvalidArgument(format!(
                     "PostgreSQL replication slot '{}' already exists, but no PGCD01 checkpoint was found at '{}'; refusing to drop an unowned or live slot (restore the checkpoint or pass --allow-rebootstrap-on-missing-checkpoint to drop the slot, truncate mirrored tables, and re-snapshot)",
                     self.cfg.slot_name,
                     self.cfg.checkpoint_path.display()
                 )));
             }
+            // `--rebootstrap NEW_SLOT` with no checkpoint and no such slot yet: reset every resolved
+            // destination, but only after the CREATE below succeeds and the checkpoint records the
+            // new slot. Decided before any save below marks the checkpoint as owned.
+            let fresh_replacement = self.cfg.rebootstrap && !has_owned_checkpoint && !slot_exists;
             // Decide reset from persisted checkpoint (`!ck.tables.is_empty()`) OR stale slot
             // (`slot_exists`) — never skip target truncation if the slot was already dropped
             // before an earlier crash or failed TRUNCATE (`TRA-93`).
@@ -6588,6 +6621,39 @@ impl PgMirrorRunner {
                 .confirmed_flush_lsn
                 .store(consistent_lsn, Ordering::Release);
             self.save_checkpoint_opts(&ck, true)?;
+            if fresh_replacement {
+                // The replacement slot now exists and the saved checkpoint owns it, so a failed
+                // or interrupted TRUNCATE here is redone by the mid-snapshot reset above
+                // (`slot_exists`) on the next attempt. A refused or concurrent CREATE returned
+                // before any destination was touched.
+                let mut targets: BTreeSet<String> = table_specs
+                    .iter()
+                    .map(|(schema, pg_table)| self.cfg.destination_table_name(schema, pg_table))
+                    .collect();
+                targets.extend(ck.tables.values().map(|meta| meta.target_table.clone()));
+                for target_table in &targets {
+                    validate_pg_ident(target_table, "target_table")?;
+                }
+                eprintln!(
+                    "[WARN] pg-mirror: --rebootstrap created replacement slot '{}' (no checkpoint at '{}'); truncating {} mirror target table(s) and re-snapshotting; the previous slot is not touched",
+                    self.cfg.slot_name,
+                    self.cfg.checkpoint_path.display(),
+                    targets.len()
+                );
+                for target_table in &targets {
+                    match self
+                        .sink
+                        .execute_ddl(&format!("TRUNCATE TABLE IF EXISTS `{target_table}`"))
+                    {
+                        Ok(()) | Err(DbError::NotFound(_)) => {}
+                        Err(e) => {
+                            sql_conn.terminate();
+                            repl_conn.terminate();
+                            return Err(e);
+                        }
+                    }
+                }
+            }
 
             let pre_snap_membership = self.fetch_publication_membership(&mut sql_conn)?;
             self.with_copy_lag_sampler(consistent_lsn, shutdown, |eff_shutdown| {
@@ -8434,6 +8500,9 @@ impl PgMirrorRunner {
                             prep.commit_ts_pg_us = prepare_ts_pg_us;
                             prep.gid = Some(gid.clone());
                             prepared_txs.insert(gid, prep);
+                            self.metrics
+                                .stream_prepared_total
+                                .fetch_add(1, Ordering::Relaxed);
                             self.metrics
                                 .two_phase_prepared_total
                                 .fetch_add(1, Ordering::Relaxed);
@@ -12660,9 +12729,23 @@ mod tests {
         m.toast_hydrations_total.store(7, Ordering::Relaxed);
         m.pk_changes_total.store(2, Ordering::Relaxed);
         m.keepalives_sent_total.store(11, Ordering::Relaxed);
+        m.two_phase_prepared_total.store(5, Ordering::Relaxed);
+        m.stream_prepared_total.store(4, Ordering::Relaxed);
 
         let parsed = json::parse(&m.to_status_json("slot_q", "pub_q")).unwrap();
         assert_eq!(parsed.get("truncates_total").and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(
+            parsed.get("stream_prepared_total").and_then(|v| v.as_i64()),
+            Some(4)
+        );
+        assert_eq!(
+            parsed.get("two_phase_prepared_total").and_then(|v| v.as_i64()),
+            Some(5)
+        );
+        let prom = m.render_prometheus("slot_q");
+        assert!(prom.contains("# TYPE trajectdb_pg_mirror_stream_prepared_total counter\n"));
+        assert!(prom.contains("trajectdb_pg_mirror_stream_prepared_total{slot=\"slot_q\"} 4\n"));
+        assert!(prom.contains("trajectdb_pg_mirror_two_phase_prepared_total{slot=\"slot_q\"} 5\n"));
         assert_eq!(
             parsed.get("toast_hydrations_total").and_then(|v| v.as_i64()),
             Some(7)
@@ -13493,6 +13576,33 @@ mod tests {
         assert!(err2.to_string().contains("pub_beta"), "got: {err2}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tra31_replacement_slot_rebootstrap_rejects_conflicting_mode() {
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_replacement",
+            "pub_alpha",
+            "unused_tra31_replacement.pgcd",
+        );
+        assert!(!cfg.rebootstrap, "replacement-slot mode must be off by default");
+        cfg.rebootstrap = true;
+        cfg.validate().unwrap();
+        // Dropping the existing slot and preserving it are mutually exclusive.
+        cfg.allow_rebootstrap_on_missing_checkpoint = true;
+        let err = cfg.validate().unwrap_err();
+        assert!(matches!(err, DbError::InvalidArgument(_)), "got: {err}");
+        assert!(err.to_string().contains("--rebootstrap"), "got: {err}");
+        assert!(
+            err.to_string()
+                .contains("--allow-rebootstrap-on-missing-checkpoint"),
+            "got: {err}"
+        );
     }
 
     #[test]

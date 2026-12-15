@@ -3,7 +3,9 @@
 //! 1. External Raft StatefulSet (`--raft-endpoints`, default Helm topology): rebalance reaches
 //!    `committed`, sibling coordinators converge, and both survive restart with exact `COUNT(*)`.
 //! 2. Single coordinator with `--shards`: after `committed` and restart with identical flags,
-//!    topology still lists shard 3 and `COUNT(*)` equals `N`.
+//!    topology still lists shard 3 and `COUNT(*)` equals `N`. A different cluster that then
+//!    reuses the port (same `--bind`, other `--shards`, no `--state-dir`) does not inherit that
+//!    migration, and the original cluster still recovers it afterwards.
 //! 3. Two coordinators without Raft (`TRAJECTDB_COORDINATOR_REPLICAS=2`): rebalance is refused
 //!    with HTTP 400 and zero source pruning.
 //! 4. `--multi-raft-shards` with a Raft control plane (`--raft-endpoints`): rebalance is refused
@@ -17,14 +19,19 @@
 //!    persisted, rebalance aborts before cutover (no new shard, no prune, also after a restart).
 //! 8. External Raft with `prune_source: false`: the sources keep their copies, and both
 //!    coordinators count every span once, before and after a restart.
+//! 9. Standalone `--multi-raft-shards` onto a new three-replica Multi-Raft group: after
+//!    `COMMITTED` every target replica holds the same moved spans, and after the target leader
+//!    (also the first registered replica) stops, the coordinator still reads every span and new
+//!    writes commit on the re-elected group.
 //!
 //! Uses only CLI flags present on the pre-fix baseline so it compiles and proves failure there
 //! and passes after the TRA-66 fix.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -325,15 +332,19 @@ fn test_tra66_2_single_coordinator_shards_restart_preserves_ring_and_count() {
     let initial_shards_arg = format!("{},{},{}", shard_urls[0], shard_urls[1], shard_urls[2]);
     let coord_addr = format!("127.0.0.1:{}", free_port());
 
-    let spawn_coord = || {
+    // No --state-dir: the journal lands in the temp-dir fallback, which TMPDIR keeps inside
+    // this test's own directory.
+    let spawn_coord = |spec: &str| {
         let g = ChildGuard(
             Command::new(bin)
+                .env("TMPDIR", &dir)
+                .env_remove("TRAJECTDB_STATE_DIR")
                 .args([
                     "coordinator",
                     "--bind",
                     &coord_addr,
                     "--shards",
-                    &initial_shards_arg,
+                    spec,
                 ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -344,7 +355,7 @@ fn test_tra66_2_single_coordinator_shards_restart_preserves_ring_and_count() {
         g
     };
 
-    let coord = spawn_coord();
+    let coord = spawn_coord(&initial_shards_arg);
     ingest_n_spans(&coord_addr, 50, "tra66_single");
     assert_eq!(query_span_count(&coord_addr), 50);
 
@@ -357,7 +368,7 @@ fn test_tra66_2_single_coordinator_shards_restart_preserves_ring_and_count() {
     // Restart with the EXACT same flags (`--bind` + `--shards` of 3 shards)
     drop(coord);
     std::thread::sleep(Duration::from_millis(150));
-    let _coord2 = spawn_coord();
+    let _coord2 = spawn_coord(&initial_shards_arg);
 
     assert!(
         topology_has_shard(&coord_addr, 3),
@@ -370,6 +381,27 @@ fn test_tra66_2_single_coordinator_shards_restart_preserves_ring_and_count() {
     );
 
     drop(_coord2);
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Reusing the port for a second cluster must not redirect its requests to the first
+    // cluster's shards. The first cluster's recovery state must also remain intact.
+    let different = format!("2={}", shard_urls[2]);
+    let other = spawn_coord(&different);
+    assert!(
+        !topology_has_shard(&coord_addr, 3),
+        "TRA-66(2) violation: a different cluster on the same port inherited a different cluster's migration"
+    );
+    assert!(!topology_has_shard(&coord_addr, 0));
+    assert!(topology_has_shard(&coord_addr, 2));
+    drop(other);
+    std::thread::sleep(Duration::from_millis(150));
+    let original = spawn_coord(&initial_shards_arg);
+    assert!(
+        topology_has_shard(&coord_addr, 3),
+        "TRA-66(2) violation: the original cluster lost shard 3 after another cluster used its port"
+    );
+    assert_eq!(query_span_count(&coord_addr), 50);
+    drop(original);
     drop(shard_guards);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1247,5 +1279,454 @@ fn test_tra66_8_external_raft_prune_source_false_counts_once_on_siblings_and_aft
     drop(_coord_b2);
     drop(shard_guards);
     drop(_raft);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// TRA-18: the first rebalance under `--raft-endpoints` seeds the CLI source shards into the Raft
+/// catalog with one `RegisterShard` each, after `rebalance.dual_write` is already active. A
+/// coordinator that syncs between two of those commands sees a catalog with only some sources and
+/// must not drop the rest from its ring. This reproduces the gap after the first source
+/// `RegisterShard` deterministically, without racing a coordinator poll against a backfill.
+#[test]
+fn source_ring_survives_partial_raft_seed_during_dual_write() {
+    use trajectdb::cluster::raft_net::ClusterCatalogCommand;
+
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("partial_seed");
+    let raft_http_addr = format!("127.0.0.1:{}", free_port());
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let raft_process = ChildGuard(
+        Command::new(bin)
+            .args([
+                "raft",
+                "--id",
+                "1",
+                "--bind",
+                &format!("127.0.0.1:{}", free_port()),
+                "--health-bind",
+                &raft_http_addr,
+                "--data",
+                dir.join("raft").to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn raft"),
+    );
+    wait_ready(&raft_http_addr, "/readyz", Duration::from_secs(30));
+
+    // No shard processes are needed: the test only inspects the coordinator's ring.
+    let urls: Vec<String> = (0..4)
+        .map(|_| format!("http://127.0.0.1:{}", free_port()))
+        .collect();
+    let coordinator = ChildGuard(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--shards",
+                &urls[..3].join(","),
+                "--raft-endpoints",
+                &format!("http://{raft_http_addr}"),
+                "--state-dir",
+                dir.join("coord").to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn coordinator"),
+    );
+    wait_ready(&coord_addr, "/health", Duration::from_secs(30));
+    for sid in 0..3 {
+        assert!(
+            topology_has_shard(&coord_addr, sid),
+            "coordinator did not start with source {sid}"
+        );
+    }
+
+    let propose = |cmd: ClusterCatalogCommand| {
+        let data = String::from_utf8(cmd.to_bytes()).unwrap();
+        let (status, body) = http_request(&raft_http_addr, "POST", "/propose", &data);
+        assert_eq!(status, 200, "Raft propose failed: {body}");
+    };
+    // The cutover order: dual-write metadata first, then the first source seed.
+    propose(ClusterCatalogCommand::SetMetadata {
+        key: "rebalance.dual_write".into(),
+        value: format!(
+            r#"{{"active":true,"shard_id":3,"endpoints":["{}"]}}"#,
+            urls[3]
+        ),
+    });
+    propose(ClusterCatalogCommand::RegisterShard {
+        shard_id: 0,
+        endpoints: vec![urls[0].clone()],
+    });
+
+    // The gauge flips in the same ring-swap critical section, so once it reads 1 the coordinator
+    // has applied the partial catalog.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !http_request(&coord_addr, "GET", "/metrics", "")
+        .1
+        .contains("trajectdb_rebalancer_dual_write_active 1")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "coordinator did not observe the partial Raft catalog"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    for sid in 0..3 {
+        assert!(
+            topology_has_shard(&coord_addr, sid),
+            "TRA-18 violation: partial Raft seed dropped source {sid} from the coordinator ring"
+        );
+    }
+    assert!(
+        !topology_has_shard(&coord_addr, 3),
+        "target shard 3 must not be routable before its RegisterShard"
+    );
+
+    drop(coordinator);
+    drop(raft_process);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `GET /raft/group/{shard_id}/status` on a Multi-Raft listener. Returns `None` while the replica
+/// is unreachable, starting or not serving the group, so a stopped replica can be polled safely.
+fn raft_group_status(raft_addr: &str, shard_id: u32) -> Option<json::JsonValue> {
+    let mut stream = TcpStream::connect(raft_addr).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let req = format!(
+        "GET /raft/group/{shard_id}/status HTTP/1.1\r\nHost: {raft_addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).ok()?;
+    let (head, body) = resp.split_once("\r\n\r\n")?;
+    if head.split_whitespace().nth(1) != Some("200") {
+        return None;
+    }
+    json::parse(body).ok()
+}
+
+/// Numbers `N` of the `{prefix}_N` spans (written by `ingest_spans_range`) that `addr` returns for
+/// `SELECT name FROM spans`. Fails if any span is returned twice.
+fn span_numbers(addr: &str, prefix: &str) -> BTreeSet<u64> {
+    let (st, body) = http_request(
+        addr,
+        "POST",
+        "/api/v1/query",
+        r#"{"query":"SELECT name FROM spans"}"#,
+    );
+    assert_eq!(st, 200, "span query on {addr} failed: {body}");
+    let v = json::parse(&body).unwrap_or_else(|e| panic!("invalid JSON ({e}): {body}"));
+    let rows = v
+        .get("rows")
+        .and_then(|r| r.as_array())
+        .unwrap_or_else(|| panic!("missing rows in {body}"));
+    let numbers: BTreeSet<u64> = rows
+        .iter()
+        .map(|row| {
+            row.get("name")
+                .or_else(|| row.as_array().and_then(|cells| cells.first()))
+                .and_then(|name| name.as_str())
+                .and_then(|name| name.strip_prefix(prefix))
+                .and_then(|rest| rest.strip_prefix('_'))
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("unexpected span row {row:?} from {addr}"))
+        })
+        .collect();
+    assert_eq!(
+        numbers.len(),
+        rows.len(),
+        "duplicate spans from {addr}: {body}"
+    );
+    numbers
+}
+
+/// One Multi-Raft shard group of three `trajectdb serve` replicas on loopback. No peer token is
+/// configured (loopback binds allow that), so the status probe needs no credentials. Node IDs,
+/// ports and data directories stay fixed; a stopped replica keeps its slot as `None`.
+struct MultiRaftGroup {
+    shard_id: u32,
+    http: Vec<String>,
+    raft: Vec<String>,
+    replicas: Vec<Option<ChildGuard>>,
+}
+
+impl MultiRaftGroup {
+    fn start(bin: &str, dir: &Path, shard_id: u32) -> Self {
+        let http: Vec<String> = (0..3)
+            .map(|_| format!("127.0.0.1:{}", free_port()))
+            .collect();
+        let raft: Vec<String> = (0..3)
+            .map(|_| format!("127.0.0.1:{}", free_port()))
+            .collect();
+        let peers = format!("1={},2={},3={}", raft[0], raft[1], raft[2]);
+        let replicas: Vec<Option<ChildGuard>> = (0..3)
+            .map(|i| {
+                let data = dir.join(format!("mr_s{shard_id}_n{}", i + 1));
+                Some(ChildGuard(
+                    Command::new(bin)
+                        .env_remove("TRAJECTDB_RAFT_PEER_TOKEN")
+                        .args([
+                            "serve",
+                            "--data",
+                            data.to_str().unwrap(),
+                            "--bind",
+                            &http[i],
+                            "--multi-raft-shard-id",
+                            &shard_id.to_string(),
+                            "--multi-raft-node-id",
+                            &(i + 1).to_string(),
+                            "--multi-raft-bind",
+                            &raft[i],
+                            "--multi-raft-peers",
+                            &peers,
+                            "--multi-raft-heartbeat-ms",
+                            "50",
+                            "--multi-raft-election-timeout-ms",
+                            "500",
+                            "--workers",
+                            "4",
+                            "--drain-secs",
+                            "0",
+                            "--scrub-interval-secs",
+                            "0",
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .expect("spawn multi-raft replica"),
+                ))
+            })
+            .collect();
+        for addr in &http {
+            wait_ready(addr, "/health", Duration::from_secs(15));
+        }
+        let group = Self {
+            shard_id,
+            http,
+            raft,
+            replicas,
+        };
+        group.wait_for_leader("initial leader");
+        group
+    }
+
+    /// `node_id@http://host:port|raft_host:port` for replica `i`.
+    fn replica_spec(&self, i: usize) -> String {
+        format!("{}@http://{}|{}", i + 1, self.http[i], self.raft[i])
+    }
+
+    fn running(&self) -> Vec<usize> {
+        self.replicas
+            .iter()
+            .enumerate()
+            .filter_map(|(i, replica)| replica.is_some().then_some(i))
+            .collect()
+    }
+
+    /// Kill replica `i` (SIGKILL through `ChildGuard`).
+    fn stop(&mut self, i: usize) {
+        self.replicas[i] = None;
+    }
+
+    /// The running replica that reports itself `LEADER` in the highest term.
+    fn leader(&self) -> Option<usize> {
+        self.running()
+            .into_iter()
+            .filter_map(|i| {
+                let status = raft_group_status(&self.raft[i], self.shard_id)?;
+                let leads = status
+                    .get("role")
+                    .and_then(|r| r.as_str())
+                    .is_some_and(|r| r.eq_ignore_ascii_case("LEADER"));
+                let term = status.get("current_term").and_then(|t| t.as_u64())?;
+                leads.then_some((term, i))
+            })
+            .max()
+            .map(|(_, i)| i)
+    }
+
+    fn wait_for_leader(&self, label: &str) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(i) = self.leader() {
+                return i;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shard {}: timed out waiting for {label}",
+                self.shard_id
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Wait until every running replica has applied the highest commit index any of them reports.
+    fn synchronize(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut high: Option<u64> = None;
+        loop {
+            let progress: Option<Vec<(u64, u64)>> = self
+                .running()
+                .into_iter()
+                .map(|i| {
+                    let status = raft_group_status(&self.raft[i], self.shard_id)?;
+                    let commit = status.get("commit_index").and_then(|v| v.as_u64())?;
+                    let applied = status.get("last_applied").and_then(|v| v.as_u64())?;
+                    Some((commit, applied))
+                })
+                .collect();
+            if let Some(progress) = progress {
+                let target = *high.get_or_insert_with(|| {
+                    progress
+                        .iter()
+                        .map(|&(commit, _)| commit)
+                        .max()
+                        .unwrap_or(0)
+                });
+                if progress.iter().all(|&(_, applied)| applied >= target) {
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "shard {}: replicas did not apply index {high:?}",
+                self.shard_id
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// TRA-66 acceptance 4 with a replicated target: rebalance onto a new three-replica Multi-Raft
+/// group, then stop that group's leader. The leader is registered first, so stopping it also
+/// removes the coordinator's first candidate replica. Every target replica must hold the same
+/// moved spans, the coordinator must keep reading every span exactly once after the leader stops,
+/// and new writes routed to the new shard must commit on the re-elected group.
+#[test]
+fn test_tra66_9_new_multi_raft_group_serves_reads_and_writes_after_target_leader_loss() {
+    const PREFIX: &str = "tra66_mr_leader_loss";
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("mr_target_leader_loss");
+
+    let source = MultiRaftGroup::start(bin, &dir, 0);
+    let mut target = MultiRaftGroup::start(bin, &dir, 1);
+
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let source_replicas: Vec<String> = (0..3).map(|i| source.replica_spec(i)).collect();
+    let mr_spec = format!("0={}", source_replicas.join("+"));
+    let coord = ChildGuard(
+        Command::new(bin)
+            .env_remove("TRAJECTDB_STATE_DIR")
+            .env_remove("TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR")
+            .env_remove("TRAJECTDB_RAFT_PEER_TOKEN")
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--multi-raft-shards",
+                &mr_spec,
+                "--state-dir",
+                dir.join("coord_state").to_str().unwrap(),
+                "--workers",
+                "8",
+                "--drain-secs",
+                "0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn multi-raft coordinator"),
+    );
+    wait_ready(&coord_addr, "/readyz", Duration::from_secs(15));
+
+    ingest_spans_range(&coord_addr, 1, 96, PREFIX);
+    source.synchronize();
+    let initial: BTreeSet<u64> = (1..=96).collect();
+    assert_eq!(span_numbers(&coord_addr, PREFIX), initial);
+
+    // Register the current leader first so stopping it also removes the first candidate.
+    let leader = target.wait_for_leader("target leader before rebalance");
+    let order: Vec<usize> = std::iter::once(leader)
+        .chain((0..3).filter(|&i| i != leader))
+        .collect();
+    let endpoints: Vec<String> = order
+        .iter()
+        .map(|&i| format!("\"http://{}\"", target.http[i]))
+        .collect();
+    let replicas: Vec<String> = order
+        .iter()
+        .map(|&i| format!("\"{}\"", target.replica_spec(i)))
+        .collect();
+    let rebal_body = format!(
+        r#"{{"shard_id":1,"endpoints":[{}],"multi_raft_replicas":[{}]}}"#,
+        endpoints.join(","),
+        replicas.join(",")
+    );
+    let (st, body) = http_request(&coord_addr, "POST", "/api/v1/cluster/rebalance", &rebal_body);
+    assert_eq!(
+        st, 200,
+        "rebalance onto a three-replica Multi-Raft group failed: {body}"
+    );
+    assert!(
+        body.contains("\"phase\":\"COMMITTED\""),
+        "expected COMMITTED: {body}"
+    );
+
+    source.synchronize();
+    target.synchronize();
+    let moved = span_numbers(&target.http[leader], PREFIX);
+    assert!(
+        !moved.is_empty() && moved.is_subset(&initial) && moved.len() < initial.len(),
+        "shard 1 must hold some but not all spans after the rebalance: {moved:?}"
+    );
+    for addr in &target.http {
+        assert_eq!(
+            span_numbers(addr, PREFIX),
+            moved,
+            "target replica {addr} diverged after the backfill"
+        );
+    }
+    assert_eq!(span_numbers(&coord_addr, PREFIX), initial);
+
+    target.stop(leader);
+    target.wait_for_leader("target re-election after leader loss");
+    assert_eq!(
+        span_numbers(&coord_addr, PREFIX),
+        initial,
+        "coordinator lost or duplicated spans after the target leader stopped"
+    );
+
+    // New writes routed to shard 1 must commit on the re-elected group.
+    ingest_spans_range(&coord_addr, 97, 96, PREFIX);
+    source.synchronize();
+    target.synchronize();
+    let all: BTreeSet<u64> = (1..=192).collect();
+    assert_eq!(
+        span_numbers(&coord_addr, PREFIX),
+        all,
+        "coordinator must read every span written before and after the target leader stopped"
+    );
+    let surviving: Vec<BTreeSet<u64>> = target
+        .running()
+        .into_iter()
+        .map(|i| span_numbers(&target.http[i], PREFIX))
+        .collect();
+    assert_eq!(surviving.len(), 2);
+    assert_eq!(surviving[0], surviving[1], "surviving target replicas diverged");
+    assert!(
+        moved.is_subset(&surviving[0]) && surviving[0].len() > moved.len(),
+        "shard 1 must keep its {} moved spans and accept new ones: {:?}",
+        moved.len(),
+        surviving[0]
+    );
+
+    drop(coord);
+    drop(target);
+    drop(source);
     let _ = fs::remove_dir_all(&dir);
 }

@@ -357,3 +357,78 @@ fn tra279_late_key_on_oldest_bucket_does_not_poison_and_retained_window_reads() 
         assert!(db.query_rollup_view("win_v", "", Some(base_ns), None).is_err());
     }
 }
+
+/// Operators can see the eviction watermark without issuing a read: `view_stats` and the
+/// rollup view listing report `retained_from`, which stays unset until the view evicts a
+/// bucket and survives a reopen.
+#[test]
+fn tra279_retained_from_is_reported_by_view_stats_and_listing() {
+    use trajectdb::streaming::incremental_mv::{
+        IncrementalRollupEngine, RollupMetricSpec, RollupViewDef,
+    };
+
+    let base_ns = 1_760_000_040_000_000_000u64;
+    let min_ns = 60_000_000_000u64;
+    let fill = [
+        make_span(1, None, "m0", base_ns + 1_000, 1.0),
+        make_span(2, None, "m1", base_ns + min_ns + 1_000, 1.0),
+    ];
+    // A new key in the oldest bucket of a full two-bucket view evicts that bucket.
+    let late = make_span(3, None, "m0-late", base_ns + 2_000, 1.0);
+
+    // 1. The engine stats expose the watermark as a typed field.
+    let engine = IncrementalRollupEngine::new();
+    engine
+        .create_view(RollupViewDef {
+            name: "wm_v".into(),
+            tenant_id: String::new(),
+            time_bucket_ns: min_ns,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::count()],
+            max_groups_per_view: 2,
+            created_ns: 1,
+        })
+        .expect("create wm_v");
+    for sp in &fill {
+        engine.ingest_span(sp).expect("ingest fill span");
+    }
+    assert_eq!(
+        engine.view_stats("wm_v", "").expect("stats").retained_from,
+        None,
+        "no bucket evicted yet"
+    );
+    engine.ingest_span(&late).expect("ingest late key");
+    let stats = engine.view_stats("wm_v", "").expect("stats after eviction");
+    assert_eq!(stats.retained_from, Some(base_ns + min_ns));
+    assert_eq!(stats.bucket_count, 1);
+
+    // 2. The listing behind the REST and MCP rollup list reports the same watermark.
+    let listed = |db: &TrajectDb| -> JsonValue {
+        let views = db.list_rollup_views(None).expect("list rollup views");
+        let view = views
+            .iter()
+            .find(|v| v.get("name").and_then(JsonValue::as_str) == Some("wm_v"))
+            .expect("wm_v is listed");
+        view.get("retained_from")
+            .cloned()
+            .expect("listing always carries retained_from")
+    };
+    let dir = TempDirGuard::new("tdb_tra279_retained_from");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW wm_v BUCKET 60s GROUP BY model METRICS COUNT MAX_GROUPS 2")
+            .expect("create wm_v");
+        db.ingest_spans(fill.to_vec()).expect("fill 2 buckets");
+        assert_eq!(listed(&db), JsonValue::Null, "unset before any eviction");
+        db.ingest_spans(vec![late]).expect("late key on oldest bucket");
+        assert_eq!(listed(&db), JsonValue::Int((base_ns + min_ns) as i64));
+        db.flush().expect("flush");
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen");
+    assert_eq!(
+        listed(&db),
+        JsonValue::Int((base_ns + min_ns) as i64),
+        "retained_from survives a reopen"
+    );
+}

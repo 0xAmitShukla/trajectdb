@@ -1,6 +1,6 @@
 # Production Zero-Downtime GCS Cutoff & Cutover Runbook
 
-This runbook defines the operator procedure for migrating a ClickHouse observability workload that uses the FutureAGI v2 schema to a distributed **TrajectDB** Multi-Raft + Google Cloud Storage (GCS) cluster with **zero downtime**, **zero data gaps**, **0-diff parity verification**, and **instant `< 30s` rollback**.
+Use this runbook to migrate a ClickHouse observability workload that uses the FutureAGI v2 schema to a distributed **TrajectDB** Multi-Raft cluster on Google Cloud Storage (GCS). Phase 3 checks parity using the application's shadow traffic. The rollback target of less than 30 seconds applies only while ClickHouse is still receiving and serving current data.
 
 > [!CAUTION]
 > **Production Safety Rule:** Never execute export queries against a live primary read/write ClickHouse instance (e.g., `prod-primary` or equivalent). Phase 1 MUST target an offline backup snapshot or an isolated read-only replica with `readonly = 1`, `max_threads <= 4`, and strict network bandwidth throttling. All mutating commands in `benchmarks/prod_10k_suite/cutover_pipeline.py` default to **DRY-RUN**.
@@ -185,7 +185,7 @@ python3 benchmarks/prod_10k_suite/cutover_pipeline.py phase3-shadow \
 
 ### Phase 4: Progressive Tenant Cutover (`5%` → `25%` → `100%` → `TRAJECTDB_ONLY`)
 
-Promote traffic in four controlled stages, holding each stage for a minimum observation soak while ClickHouse dual-write remains active as an instant safety net through `100%`:
+Promote traffic through four stages, holding each for a minimum observation soak. Keep dual-write enabled through `100pct`. Use the same persistent `--out-dir` for all operations on this deployment, including rollback. The CLI checks local stage plans and cannot detect changes made elsewhere.
 
 1. **Stage 1 — Canary `5%` (`TRAJECTDB_PRIMARY`, small/medium tenants, hold 12–24h):**
 
@@ -241,7 +241,7 @@ python3 benchmarks/prod_10k_suite/cutover_pipeline.py phase4-cutover \
 
 ---
 
-## 4. Instant Rollback Playbook (RTO `< 30s`)
+## 4. Rollback while dual-write is active (target under 30 seconds)
 
 Trigger an immediate rollback if ANY of the following occur during Phase 3 or Phase 4 (`5pct` / `25pct` / `100pct`):
 
@@ -262,23 +262,27 @@ python3 benchmarks/prod_10k_suite/cutover_pipeline.py phase4-cutover \
   --execute
 ```
 
-After an executed `trajectdb-only` stage (Stage 4) recorded in the same `--out-dir`, rollback refuses to run unless you add `--allow-post-trajectdb-only-rollback`. That stage disabled ClickHouse dual-write, so ClickHouse lacks every write made since; backfill it before routing reads back.
+Through Stages `5pct`, `25pct` and `100pct`, `TRAJECTDB_DUAL_WRITE_ENABLED="true"` keeps ClickHouse receiving writes. Confirm it has the latest writes before switching reads back. Rollback clears TrajectDB read routing without backfilling ClickHouse and keeps TrajectDB dual-write enabled for diagnosis.
 
-**Equivalent direct `kubectl` emergency command:**
+### Recovery after `trajectdb-only`
+
+Once dual-write stops, ClickHouse misses new writes. Switching reads back would hide those records. Freeze or capture new writes, restore ClickHouse write access, backfill the gap and verify parity up to a common cutoff before changing routing. Restarting dual-write alone does not repair the gap.
+
+The CLI checks `phase4_cutover_trajectdb-only.json` in the `--out-dir` before planning or executing rollback. An `EXECUTE` record blocks both by default, including an interrupted attempt, because the plan is written before the Kubernetes update. A preview writes `phase4_cutover_<stage>.dry-run.json` instead, so it never replaces an `EXECUTE` record. Legacy `DRY_RUN` records do not block rollback. A record the CLI cannot read, or one without a `DRY_RUN` or `EXECUTE` mode, also blocks rollback, with or without the acknowledgement below; inspect and repair it first.
+
+After reconciling the data, use the explicit acknowledgement below. It bypasses the history check for an executed stage and does not perform a backfill. The CLI rejects the flag on any other stage and does not accept abbreviations of it. The rollback plan records the acknowledgement in `allow_post_trajectdb_only_rollback`.
 
 <!-- illustrative -->
 ```bash
-kubectl -n "<app-namespace>" set env "deployment/<app-deployment>" \
-  QUERY_TYPES_TRAJECTDB_SHADOW="" \
-  QUERY_TYPES_TRAJECTDB_PRIMARY="" \
-  QUERY_TYPES_TRAJECTDB_ONLY="" \
-  TRAJECTDB_TENANT_RAMP_PCT="0" \
-  TRAJECTDB_DUAL_WRITE_ENABLED="true"
+python3 benchmarks/prod_10k_suite/cutover_pipeline.py phase4-cutover \
+  --stage rollback --allow-post-trajectdb-only-rollback \
+  --k8s-namespace "<app-namespace>" \
+  --k8s-deployment "<app-deployment>" \
+  --out-dir ./cutover_artifacts \
+  --execute
 ```
 
-### Why Rollback Loses Zero Data
-
-Because `TRAJECTDB_DUAL_WRITE_ENABLED="true"` stays active through Stages `5pct`, `25pct`, and `100pct`, ClickHouse continues receiving every span, trace, session, user, and eval write continuously. Rolling back clears TrajectDB read routing immediately without backfilling ClickHouse, while keeping TrajectDB dual-write enabled for post-mortem diagnosis. This holds only up to Stage 3: once Stage 4 (`trajectdb-only`) has run, ClickHouse has missed writes and needs a backfill before it serves reads again.
+A direct `kubectl set env` patch of the Deployment skips this history check, so use the CLI for rollback.
 
 ---
 

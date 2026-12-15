@@ -289,9 +289,36 @@ In the Python SDK, `client.slice_audio_wav(track_id, start_ms=12000, end_ms=1850
 
 [Media routes](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs) accept track metadata, chunks, images and blobs. A temporal image delta references an earlier frame. Retain that reference when exporting a chain. See [compression formats](../architecture/lossless-compression.md#formats) and [search](vector-and-hybrid-search.md).
 
+Use `POST /api/v1/media/tracks` to create a track or to update its metadata. To update a track, send the same `track_id` with only the fields you want to change: `trace_id`, `session_id`, `user_id`, `track_name`, `modality`, `codec`, `sample_rate_hz`, `channels`, `width`, `height`, `fps`, `start_ns` or `attributes`. Fields you leave out keep their stored values. When you write through a coordinator, include the original `trace_id` and `start_ns`. The coordinator routes by `trace_id` and fills in missing values, so an update without them can reach a different shard or change the track's time origin.
+
+Append recordings with `POST /api/v1/media/tracks/<track_id>/chunks`. The server maintains the chunk list, the keyframe state and the counters:
+
+- A non-empty `chunks` list, or a `last_keyframe_hash` or `last_keyframe_dhash` value, returns HTTP 403 on both create and update. The server records an audit denial event.
+- The server ignores client values for `total_duration_ms`, `raw_bytes_total`, `stored_bytes_total`, `compression_ratio`, `dedup_chunks`, `silence_chunks` and `delta_chunks`. A new track starts at zero.
+
+A metadata update keeps the recorded chunks, the keyframe that the next append compares against, and the counters. This includes appends that run at the same time as the update. Replies to non-admin callers carry the metadata, report the counters as zero and omit the keyframe fields. Admins see the stored values, and `GET /api/v1/media/tracks` (admin only) lists tracks with their chunk references.
+
 #### Quiet PCM16 recordings {#quiet-pcm16-recordings}
 
 Track slices (`GET /api/v1/media/tracks/<track_id>/slice`) preserve quiet PCM16 audio samples and return decoded PCM with a WAV header (or base64 JSON chunks) up to the 64 MiB response limit.
+
+Voice activity detection labels each chunk independently of storage. A chunk can have `is_silence=true` and still carry nonzero samples, which the writer stores in full. The track's `silence_chunks` counter counts only all-zero chunks.
+
+| Input to the [media writer](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs) | Stored encoding |
+| --- | --- |
+| Every byte is zero, including any trailing byte | `SILENCE_DTX` with no stored blob |
+| Nonzero audio made of complete little-endian samples | `PCM16_DELTA_DTX`. Only all-zero 20 ms frames use silence runs. |
+| Nonzero data with an incomplete final sample | `RAW_LZ4` keeps the trailing byte for raw reads. |
+
+The [round-trip tests](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra56_pcm16_lossless.rs) cover quiet chunks, quiet frames inside active audio, all-zero chunks and partial samples. Samples that an earlier writer replaced with zeros cannot be reconstructed from the stored track.
+
+### Video track storage {#video-track-storage}
+
+The video GOP store behind `POST /api/v1/robotics/video/ingest` keeps each complete encoded stream in RAM. At startup the database reads each persisted `.vgop` file in full, decrypts it when encryption at rest is enabled, and rebuilds the in-memory tracks and rig indexes. Plan for the resident streams and for the temporary read and decryption buffers used while each file loads.
+
+The byte caps in [Limits](#limits) count raw stream bytes only. GOP indexes, rig indexes and slice working buffers use memory beyond those caps.
+
+The eight-camera `bench_v110_video_spatial_4d` example times only the in-memory `MultiCamRigIndex::slice_all_fmp4` call on synthetic streams. It excludes engine ingestion, HTTP transport, disk reads and reopening a database. The harness validates the MP4 structure of each clip outside the timed call.
 
 ---
 

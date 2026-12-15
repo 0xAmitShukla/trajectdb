@@ -28,6 +28,8 @@ A flush takes a snapshot so later writes can continue. Readers include both the 
 
 With object-store-primary publication, sealed files upload before a new manifest references them. In [stateless mode](deployment-modes.md#publication), spans instead enter remote micro-segments and carry their ordered input messages inline. Older compactors that do not preserve this suffix can discard those messages. Upgrade readers and compactors before enabling such writers.
 
+The stateless writer applies configured PII redaction before storing messages in the `MSG1` row suffix. The optional `PRT1` extension retains ordered multipart data. Trace reads, dataset prompt resolution, replay plans and timelines use the remote winning span versions. A replay plan returns the messages directly. Its checkpoint has no stored `context_dag_head` for an inline prompt, and replay checkpoints remain local to the writer. [Prefix analysis](storage.md#budget) builds a temporary index for the query. Existing rows written without messages cannot recover them from the suffix. Do not downgrade compactors while these rows are present.
+
 **Stateless mode still uses local disk.** The temporary WAL and evaluation store for memories, sensor frames, plans and voice turns do not survive restart. Review [record durability](durability.md#records), [async loss windows](durability.md#stateless) and [recovery limits](failure-model.md#pitr).
 
 ---
@@ -110,7 +112,7 @@ A deletion vector (`.tdv`) can hide physical rows before compaction removes them
 
 ### E. Evaluation Storage (`src/storage/eval_lsm.rs`)
 
-[Evaluation storage](https://github.com/future-agi/trajectdb/blob/main/src/storage/eval_lsm.rs) buffers changes to scores and other mutable records, then writes sorted `.tsst` files. Its persistence depends on the selected write path.
+[Evaluation storage](https://github.com/future-agi/trajectdb/blob/main/src/storage/eval_lsm.rs) buffers changes to scores and other mutable records, then writes sorted `.tsst` files. Its persistence depends on the selected write path. On a Multi-Raft replica, compaction keeps the delete markers of keyed records such as memories. A follower that installs a snapshot then removes the deleted keys and stores each record at the leader's version. Storage grows with the number of distinct deleted keys. A snapshot from a release without these versions still installs, and its records take the follower's clock.
 
 ---
 

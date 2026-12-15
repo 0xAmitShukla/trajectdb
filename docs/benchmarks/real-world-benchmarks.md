@@ -207,12 +207,16 @@ python3 deploy/chaos/chaos_soak_runner.py \
 | :--- | :--- |
 | **Overall Verdict & Wall-Clock Time** | `PASS` only with an empty `failures` list, after the post-soak flush, SQLite audit and per-shard `VERIFY INTEGRITY` |
 | **Zero-Loss Durability (External SQLite Oracle)** | Every acknowledged `(span_id, trace_id)` is present across the shards: zero lost spans, zero lost traces |
-| **Active `SIGKILL` Crashes & Live Compactions** | Shards are killed mid-ingest and mid-compaction, restarted from disk, and WAL + `.tseg` recovery is timed while `FLUSH` + `COMPACT` cycles continue |
+| **Active `SIGKILL` Crashes & Live Compactions** | Shards are killed while writes continue, shortly after a compaction request, restarted from disk, and WAL + `.tseg` recovery is timed while `FLUSH` + `COMPACT` cycles continue. Whether a kill overlaps a compaction depends on timing |
 | **Deep Integrity Scrub (`VERIFY INTEGRITY`)** | `all_shards_healthy = true` and zero corruptions on every shard |
 | **Concurrent Analytical SQL During Active `SIGKILL`s** | Successful SQL query count and P50 / P95 / P99 latency alongside acknowledged write batches |
 | **Bounded RSS Across All Processes** | Aggregate RSS stays under `--max-rss-mb` and within `--max-rss-growth-factor` of the post-warm-up baseline |
 
 The structured JSON report is written to `--report`.
+
+### Separate restart test
+
+This [local restart test](../operations/production-deployment.md#testing-local-recovery) is separate from the dataset and query benchmarks on this page. It uses concurrent JSON writers and eight rotating SQL queries against unreplicated shards. Its SQLite ledger checks acknowledged IDs after recovery from local storage. Process timing and the number of requests vary between runs, so its counts and latencies are not benchmark results.
 
 ---
 

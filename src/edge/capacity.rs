@@ -177,8 +177,12 @@ impl TrajectEdgeDb {
 
     pub(super) fn effective_threshold(&self) -> usize {
         let configured = self.wal_checkpoint_threshold_bytes;
+        // Zero disables automatic checkpoints. Skip the snapshot bound on that path.
+        if configured == 0 {
+            return 0;
+        }
         let size = self.snapshot_bound() as usize;
-        if configured == 0 || size < DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES {
+        if size < DEFAULT_WAL_CHECKPOINT_THRESHOLD_BYTES {
             return configured;
         }
         configured.max(size / 4)

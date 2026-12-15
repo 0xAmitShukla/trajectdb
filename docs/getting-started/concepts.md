@@ -197,12 +197,35 @@ prefers a normalized nonzero trace ID so related spans reach the same shard.
 A missing or zero ID can fall back to project identity. Generate a stable
 trace ID before sending a batch.
 
-For writes subject to row-level security, the server's policy scope takes
-precedence in span conflict resolution. For unscoped or legacy spans, the
-fallback uses the first populated value in `project_id`, `tenant_id`,
-`org_id`, `workspace_id` order. Sharing a shard or setting a project field
-does not enforce access control. Configure [authentication](quickstart.md#enable-authentication)
-and the required role and row policies separately.
+### Scoped and unscoped span identity {#span-identity}
+
+For writes subject to row-level security, the server stamps the sorted policy
+columns and values, such as `user_id=A`. That stamp alone scopes the
+[version key](../architecture/consistency.md#identity), so a project change
+does not create a new key while the enforced scope stays the same. Opening a
+database does not backfill stamps on older records.
+
+For unscoped and legacy rows, the [fallback](https://github.com/future-agi/trajectdb/blob/main/src/model/span.rs)
+checks `project_id`, `tenant_id`, `org_id` and `workspace_id` in order. The
+first nonempty trimmed string or signed integer wins. Integers use decimal
+text, so `42` and `"42"` represent the same scope. A string such as `"042"`
+keeps its leading zero.
+
+[Rollups and sinks](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra13_identity_consumers.rs)
+route by a bare tenant value. For a stamped row they prefer a bound project,
+tenant, organization or workspace value over the corresponding metadata. A
+bound user ID is the fallback when neither is available. Sharing a shard,
+setting a project field or routing a record does not enforce access control.
+Configure [authentication](quickstart.md#enable-authentication) and the
+required role and row policies separately.
+
+### Replicated writes {#replication}
+
+Helm defaults to `multiRaft.enabled: false`. For replicated writes, configure
+`coordinator --multi-raft-shards` and give each replica its own persistent
+storage. A routed proposal waits for quorum commit and leader apply. Followers
+can still be applying entries, so check their progress before reading from a
+replica. See [when data becomes visible](../architecture/consistency.md#visibility).
 
 ---
 

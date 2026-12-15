@@ -4179,7 +4179,12 @@ enum CompiledRegexpReplace {
     },
 }
 
+/// Per-dictionary-entry results of a `Linear` replacement on one dictionary-encoded block:
+/// slot `code` holds `None` when the entry is unchanged. Each slot is filled on first use.
+type RegexpDictMemo = Vec<std::sync::OnceLock<Option<Box<[u8]>>>>;
+
 impl CompiledRegexpReplace {
+    /// `None` only for patterns the row evaluator must handle: empty or not compilable.
     fn compile(pattern: &str, replacement: &str) -> Option<Self> {
         if crate::query::regex::is_url_domain_extract_pattern(pattern, replacement, false) {
             return Some(Self::ClickBenchUrlDomain);
@@ -4192,6 +4197,27 @@ impl CompiledRegexpReplace {
             full_re,
             replacement: replacement.to_string(),
         })
+    }
+
+    /// Lazy per-dictionary-code memo for a dictionary-encoded block (`TRA-67`), or `None` when
+    /// the view has no dictionary, the zero-copy URL-domain shortcut applies, or the dictionary
+    /// exceeds 4096 entries or a 4 MiB worst-case bound on retained results.
+    fn dict_memo(&self, view: &CtBlockView<'_>) -> Option<RegexpDictMemo> {
+        let Self::Linear { replacement, .. } = self else {
+            return None;
+        };
+        let entries = view.dict_entries()?;
+        if entries.is_empty() || entries.len() > 4096 {
+            return None;
+        }
+        // Bound retained results per group key. Each replacement byte can
+        // expand to at most the whole input; unmatched bytes are copied once.
+        let mut budget = 4 * 1024 * 1024usize;
+        for b in entries {
+            let upper = b.len().max(1).saturating_mul(replacement.len().saturating_add(1));
+            budget = budget.checked_sub(upper)?;
+        }
+        Some((0..entries.len()).map(|_| std::sync::OnceLock::new()).collect())
     }
 
     /// Apply replacement to `b`, returning either a zero-copy slice of `b` or a slice of `scratch`.
@@ -4217,6 +4243,13 @@ impl CompiledRegexpReplace {
                 }
             }
         }
+    }
+
+    /// The memo slot value for dictionary entry `b`: `None` when the result is `b` itself.
+    fn replace_owned(&self, b: &[u8]) -> Option<Box<[u8]>> {
+        let mut out = Vec::new();
+        let r = self.apply_bytes(b, &mut out);
+        (r != b).then(|| r.into())
     }
 }
 
@@ -7467,7 +7500,9 @@ pub enum CustomGroupKey {
         else_val: String,
     },
     /// Regex replacement on a string column (`Q28`: `REGEXP_REPLACE(Referer, pat, repl)`),
-    /// compiled ONCE per query/segment with an O(N) zero-alloc URL-domain fast path.
+    /// compiled ONCE per query/segment with an O(N) zero-alloc URL-domain fast path; other
+    /// literal patterns get the row evaluator's results, computed once per dictionary entry
+    /// on dictionary-encoded blocks.
     RegexpReplace {
         col: String,
         pattern: String,
@@ -20028,6 +20063,16 @@ impl CustomTableStore {
 
         let mut needed_names: Vec<&str> = Vec::new();
         for gk in group_keys {
+            // Decline unsupported replacements before loading blocks for any scan strategy.
+            if let CustomGroupKey::RegexpReplace {
+                pattern,
+                replacement,
+                ..
+            } = gk
+                && CompiledRegexpReplace::compile(pattern, replacement).is_none()
+            {
+                return Ok(None);
+            }
             gk.collect_col_names(&mut needed_names);
         }
         for agg in aggs {
@@ -28485,23 +28530,29 @@ impl CustomTableStore {
         if is_reset {
             type ImportedSchemaState = (CustomTableSchema, u64, Vec<(String, usize)>);
             let mut new_schemas: Vec<ImportedSchemaState> = Vec::new();
-            if let Some(arr) = parsed.get("schemas").and_then(|x| x.as_array()) {
-                for item in arr {
-                    let schema_val = item.get("schema").ok_or_else(|| {
-                        DbError::Corruption("snapshot chunk schema entry missing schema".into())
-                    })?;
-                    let mut schema = CustomTableSchema::from_json(schema_val)?;
-                    validate_identifier(&schema.name)?;
-                    schema.ensure_col_ids();
-                    schema.table_uuid = generate_table_uuid();
-                    let next_seq = item
-                        .get("next_seq")
-                        .and_then(|x| x.as_u64())
-                        .unwrap_or(1)
-                        .max(1);
-                    let applied_op_ids = Self::decode_applied_op_ids_json(item);
-                    new_schemas.push((schema, next_seq, applied_op_ids));
-                }
+            // Every exporter writes the `schemas` array, empty when no table is left. A reset
+            // without it is malformed and must not wipe the local catalog (`TRA-199`).
+            let arr = parsed
+                .get("schemas")
+                .and_then(|x| x.as_array())
+                .ok_or_else(|| {
+                    DbError::Corruption("snapshot reset chunk missing schemas array".into())
+                })?;
+            for item in arr {
+                let schema_val = item.get("schema").ok_or_else(|| {
+                    DbError::Corruption("snapshot chunk schema entry missing schema".into())
+                })?;
+                let mut schema = CustomTableSchema::from_json(schema_val)?;
+                validate_identifier(&schema.name)?;
+                schema.ensure_col_ids();
+                schema.table_uuid = generate_table_uuid();
+                let next_seq = item
+                    .get("next_seq")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(1)
+                    .max(1);
+                let applied_op_ids = Self::decode_applied_op_ids_json(item);
+                new_schemas.push((schema, next_seq, applied_op_ids));
             }
             let mut guard = self
                 .tables
@@ -65407,6 +65458,8 @@ enum BoundGroupKey<'a> {
     RegexpReplace {
         view_idx: usize,
         compiled: CompiledRegexpReplace,
+        /// Set when `view_idx` is dictionary-encoded and `compiled` is not zero-copy.
+        dict_memo: Option<RegexpDictMemo>,
     },
 }
 
@@ -65563,7 +65616,8 @@ fn eval_view_extract_hour_micro<'a>(
 
 /// Evaluate a single string-producing `BoundGroupKey` (`RegexpReplace`, `CaseWhen*`) at `row`,
 /// returning either `Ok(None)` (SQL NULL) or `Ok(Some(bytes))` borrowed from the view/cursor/else/scratch
-/// with ZERO heap allocation per row!
+/// or a `RegexpReplace` dictionary memo, with ZERO heap allocation per row (a memo slot allocates
+/// once per distinct dictionary entry)!
 #[inline]
 fn eval_bound_str_key_at<'c, 'v: 'c>(
     bk: &'c BoundGroupKey<'_>,
@@ -65573,8 +65627,25 @@ fn eval_bound_str_key_at<'c, 'v: 'c>(
     scratch: &'c mut Vec<u8>,
 ) -> Result<Option<&'c [u8]>> {
     match bk {
-        BoundGroupKey::RegexpReplace { view_idx, compiled } => {
-            let Some(b) = read_view_bytes_at(&views[*view_idx], &mut curs[*view_idx], row)? else {
+        BoundGroupKey::RegexpReplace {
+            view_idx,
+            compiled,
+            dict_memo,
+        } => {
+            let view = &views[*view_idx];
+            // Dictionary block: replace each distinct entry once, then map row codes to results.
+            if let Some(memo) = dict_memo
+                && let Some(dict) = view.dict_entries()
+            {
+                let Some(code) = view.dict_code_at(row) else {
+                    return Ok(None);
+                };
+                if let (Some(slot), Some(&entry)) = (memo.get(code), dict.get(code)) {
+                    let out = slot.get_or_init(|| compiled.replace_owned(entry));
+                    return Ok(Some(out.as_deref().unwrap_or(entry)));
+                }
+            }
+            let Some(b) = read_view_bytes_at(view, &mut curs[*view_idx], row)? else {
                 return Ok(None);
             };
             Ok(Some(compiled.apply_bytes(b, scratch)))
@@ -66279,9 +66350,11 @@ fn execute_segment_time_bucket_agg(
                 let Some(compiled) = CompiledRegexpReplace::compile(pattern, replacement) else {
                     return Ok(None);
                 };
+                let dict_memo = compiled.dict_memo(&views[gv]);
                 BoundGroupKey::RegexpReplace {
                     view_idx: gv,
                     compiled,
+                    dict_memo,
                 }
             }
         };
@@ -68928,9 +69001,11 @@ fn bind_custom_group_keys_on_views<'g>(
                     return None;
                 }
                 let compiled = CompiledRegexpReplace::compile(pattern, replacement)?;
+                let dict_memo = compiled.dict_memo(&views[gv]);
                 BoundGroupKey::RegexpReplace {
                     view_idx: gv,
                     compiled,
+                    dict_memo,
                 }
             }
         };

@@ -186,6 +186,8 @@ For row-level security (RLS), run a regular `SELECT` through `/api/v1/query` wit
 | `mode` | `all` for general completion, `terms` for search terms. |
 | `limit` | Integer per section. [Default 20, clamped to 1–100](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs). |
 
+The [attribute catalog](../reference/built-in-tables.md#7-attribute_catalog) is built before `prefix` or `limit` is applied, so neither reduces the memory the catalog needs. Role-scope and catalog errors propagate to the caller. The [HTTP error mapping](https://github.com/future-agi/trajectdb/blob/main/src/error.rs) returns 429 for an exceeded memory budget and 504 for a query timeout. The MCP tool reports `result.isError` with the reason in `result.content[0].text`. Optional column descriptions and distinct-value suggestions are best effort: a failed distinct-value lookup leaves `values` empty.
+
 ## Index files and SQL definitions {#files}
 
 | File | Format | Purpose |

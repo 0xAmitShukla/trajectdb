@@ -60,7 +60,7 @@ This document maps:
 | **Morsel-Driven Parallelism** (2014) | V. Leis et al. (*SIGMOD* 2014) | `src/query/morsel.rs`, `src/query/expr_vm.rs` | Work-stealing 4,096-row morsels for parallel hash join and group-by + vectorized register-based bytecode expression VM over 1,024-row batches |
 | **Raft & Multi-Raft Per-Shard Quorum + Streaming Snapshots v2** (2014) | D. Ongaro & J. Ousterhout (*USENIX ATC* 2014) | `src/cluster/raft.rs`, [`src/cluster/multi_raft.rs`](https://github.com/future-agi/trajectdb/blob/main/src/cluster/multi_raft.rs) | Control-plane mTLS Raft + optional shard-scoped Multi-Raft quorum (`owned_traces.state`, Streaming Snapshots v2 `>512 MiB` in `O(4 MiB)` RAM, score/custom-table/MV/dict replication, `FencingGuard`, `ShardLeaderRouter`). See [deployment modes](deployment-modes.md). |
 | **HNSW** (2018) & **RaBitQ 1-Bit Quantization** (2024) | Y. Malkov & D. Yashunin (*TPAMI* 2018); J. Gao & C. Long (*SIGMOD* 2024) | [`src/storage/vector.rs`](https://github.com/future-agi/trajectdb/blob/main/src/storage/vector.rs), `src/storage/ivf_vector.rs` | Multi-layer HNSW with 32× Walsh-Hadamard 1-bit RaBitQ shortlist + SQ8 SIMD rerank + `.thnsw` v3 `TV01` exact vectors; IVF-RaBitQ `.tivf` index with disk or object-store paging |
-| **Deterministic Simulation Testing & Multi-Node Chaos** (2021) | J. Zhou et al. (*SIGMOD* 2021 — FoundationDB) | `tests/dst_fault_injection.rs`, `deploy/chaos/` | 120-seed Raft/S3-CAS/WAL DST + custom multi-node `SIGKILL` chaos/soak oracle harness (SQLite write oracle + 72h K8s Job) |
+| **Deterministic Simulation Testing & Multi-Node Chaos** (2021) | J. Zhou et al. (*SIGMOD* 2021 — FoundationDB) | `tests/dst_fault_injection.rs`, `deploy/chaos/` | 120-seed Raft simulation plus 25-seed S3-CAS and WAL fault tests ([coverage](#simulation-coverage)) + custom multi-node `SIGKILL` chaos/soak oracle harness (SQLite write oracle + 72h K8s Job) |
 
 ---
 
@@ -113,6 +113,10 @@ flowchart LR
 | **8** | **Persistent `io_uring` (`SQPOLL` + Fixed Buffers + `O_DIRECT`) & Pipelined S3 Express** | LeanStore (ICDE'18), CIDR'22, Haas & Leis (VLDB'23) | **Partially Shipped (Wave 2):** batched `io_uring` reads on a reusable ring with `pread` fallback (`src/storage/io_uring_io.rs`). Remaining: `SQPOLL`, fixed buffers, `O_DIRECT` and pipelined S3 Express to saturate Gen5 NVMe (`14+ GB/s`). |
 | **9** | **Lance-Style `O(1)` Tensor Segments & WiscKey 64 MiB S3 `.tpak` Packs** | WiscKey (FAST'16), Lance v2 (2024–2025), BigQuery Vortex (SIGMOD'24) | **64 MiB `.tpak` Shipped:** batched S3 PUTs on Merkle packfiles! Remaining: Lance-style fixed-stride robotics tensor segments. |
 | **10** | **Distributed Arrow Shuffle Exchange, Elastic S3 Work-Stealing & Chaos Oracle Harness** | Dremel Decade (VLDB'20), Snowflake Elastic (SIGMOD'16), FoundationDB DST | **Partially Shipped:** Coordinator Arrow IPC gather/merge (`POST /api/v1/internal/shuffle`), end-to-end `--stateless-s3`, and custom multi-node `SIGKILL` chaos/soak oracle harness shipped. Remaining: spilled multi-stage inter-shard shuffle & full-stack VOPR DST. |
+
+## Simulation coverage {#simulation-coverage}
+
+The [fault-injection suite](https://github.com/future-agi/trajectdb/blob/main/tests/dst_fault_injection.rs) runs 120 seeded Raft schedules on five nodes. Seeds 1 through 20 restart crashed nodes from disk. The process state is dropped, but the operating-system page cache survives, so [power loss](https://github.com/future-agi/trajectdb/blob/main/tests/e2e_tra125_fsync_power_loss.rs) is tested separately. The remaining schedules simulate pauses or partitions with in-memory state. The separate object-store and WAL tests (25 seeds each) also depend on wall-clock time or operating-system randomness, for example compactor timestamps and nonces, so a seed alone cannot reproduce their full execution order. The [local restart harness](../operations/production-deployment.md#testing-local-recovery) is not seeded.
 
 ## Limits {#limits}
 

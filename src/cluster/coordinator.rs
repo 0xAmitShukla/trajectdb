@@ -60,6 +60,9 @@ use crate::server::http::{
     MAX_DECOMPRESSED_HTTP_BODY_BYTES,
 };
 
+mod automatic;
+use automatic::AutomaticSplit;
+
 const MAX_KEEPALIVE_REQUESTS: usize = 1000;
 const SHARD_POOL_IDLE_TTL: Duration = Duration::from_secs(10);
 const MAX_FANOUT_WORKERS: usize = 32;
@@ -633,6 +636,9 @@ pub struct CoordinatorConfig {
     pub allowed_origins: Vec<String>,
     /// Explicit extra allowed `Host` header values (DNS-rebinding defense, `TRA-52`).
     pub allowed_hosts: Vec<String>,
+    /// Opt-in automatic span split onto one spare shard, set only by
+    /// [`CoordinatorConfig::configure_automatic_split`] (`TRA-27`).
+    automatic_split: Option<Arc<AutomaticSplit>>,
 }
 
 impl CoordinatorConfig {
@@ -674,6 +680,7 @@ impl CoordinatorConfig {
             coordinator_replicas: 1,
             allowed_origins: Vec::new(),
             allowed_hosts: Vec::new(),
+            automatic_split: None,
         }
     }
 
@@ -1144,6 +1151,7 @@ pub struct CoordinatorState {
     pub reader_fallback_queries: AtomicU64,
     broadcast_dimension_tables: HashSet<String>,
     rebalancer_metrics: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    automatic_split: Option<Arc<AutomaticSplit>>,
     oidc_settings_apply: Option<CoordinatorOidcApply>,
     splits_committed: AtomicU64,
     splits_aborted: AtomicU64,
@@ -2356,6 +2364,13 @@ impl CoordinatorState {
     }
 
     fn check_readiness(&self) -> std::result::Result<(), String> {
+        if self
+            .automatic_split
+            .as_ref()
+            .is_some_and(|s| s.paused.load(Ordering::Acquire))
+        {
+            return Err("shard split in progress".into());
+        }
         if self.draining.load(Ordering::Acquire) {
             return Err("coordinator draining for graceful shutdown".into());
         }
@@ -2402,6 +2417,7 @@ pub struct CoordinatorHandle {
     keepalive_join: Option<thread::JoinHandle<()>>,
     health_join: Option<thread::JoinHandle<()>>,
     prober_join: Option<thread::JoinHandle<()>>,
+    split_join: Option<thread::JoinHandle<()>>,
     roll_forward_join: Option<thread::JoinHandle<()>>,
     reader_dns_join: Option<thread::JoinHandle<()>>,
     raft_sync_join: Option<thread::JoinHandle<()>>,
@@ -2555,6 +2571,7 @@ impl CoordinatorHandle {
     /// When `multi_raft_router` is attached, routes each shard batch through
     /// `ShardLeaderRouter::propose_span_batch_quorum` with automatic leader discovery & failover!
     pub fn ingest_spans(&self, spans: Vec<Span>) -> Result<usize> {
+        let _operation = self.state.admit_operation()?;
         ingest_spans_direct(&self.state, spans, &[])
     }
 
@@ -2588,6 +2605,10 @@ impl CoordinatorHandle {
         }
         self.work_queue.close();
         if let Some(j) = self.health_join.take() {
+            let _ = j.join();
+        }
+        if let Some(j) = self.split_join.take() {
+            j.thread().unpark();
             let _ = j.join();
         }
         if let Some(j) = self.prober_join.take() {
@@ -2629,6 +2650,9 @@ impl Drop for CoordinatorHandle {
         }
         if let Some(j) = self.health_join.take() {
             let _ = j.join();
+        }
+        if let Some(j) = self.split_join.as_ref() {
+            j.thread().unpark();
         }
     }
 }
@@ -2918,6 +2942,7 @@ pub fn spawn_coordinator_with_config(
         reader_fallback_queries: AtomicU64::new(0),
         broadcast_dimension_tables: cfg.broadcast_dimension_tables,
         rebalancer_metrics: cfg.rebalancer_metrics,
+        automatic_split: cfg.automatic_split,
         oidc_settings_apply: cfg.oidc_settings_apply,
         splits_committed: AtomicU64::new(0),
         splits_aborted: AtomicU64::new(0),
@@ -2984,7 +3009,8 @@ pub fn spawn_coordinator_with_config(
             });
     }
 
-    // Main worker pool + non-blocking keep-alive multiplexer
+    // Main worker pool + readiness reactor for idle keep-alive sockets (new sockets are queued
+    // directly by the accept loop; the reactor re-queues keep-alive sockets without a cap).
     let queue_cap = (workers * 8).max(256);
     let work_queue = Arc::new(WorkQueue::new(queue_cap));
     #[cfg(unix)]
@@ -2998,7 +3024,7 @@ pub fn spawn_coordinator_with_config(
         let kj = thread::Builder::new()
             .name("trajectdb-coord-keepalive".into())
             .spawn(move || {
-                run_keepalive_mux(mux_t, wake_rx, wq_t, sd_t, dr_t);
+                run_keepalive_mux(mux_t, wake_rx, wq_t, None, sd_t, dr_t);
             })?;
         (mux, Some(kj))
     };
@@ -3326,6 +3352,9 @@ pub fn spawn_coordinator_with_config(
             drop(ov_tx);
         })?;
 
+    // Opt-in automatic span split worker (`TRA-27`), evaluated at the health probe interval.
+    let split_join = AutomaticSplit::spawn(state.clone(), shutdown.clone(), probe_interval)?;
+
     Ok(CoordinatorHandle {
         addr: local_addr,
         health_addr,
@@ -3339,6 +3368,7 @@ pub fn spawn_coordinator_with_config(
         keepalive_join,
         health_join,
         prober_join: Some(prober_join),
+        split_join,
         roll_forward_join,
         reader_dns_join,
         raft_sync_join,
@@ -3493,6 +3523,48 @@ fn render_coordinator_metrics(state: &CoordinatorState) -> HttpResponse {
     HttpResponse::bytes(200, "text/plain; version=0.0.4", body.into_bytes())
 }
 
+/// During the first rebalance under a Raft control plane, the cutover seeds the CLI-configured
+/// source shards into the catalog with one `RegisterShard` command each, after
+/// `rebalance.dual_write` is already active. Until the destination shard itself is registered, a
+/// source missing from one of these intermediate epochs has not been removed; it just has not been
+/// seeded yet. Keep such sources from `current` in `incoming` so they stay routable (`TRA-18`).
+fn retain_sources_during_raft_seed(
+    incoming: &mut ConsistentHashRing,
+    current: &ConsistentHashRing,
+    dual_write: Option<&str>,
+) {
+    let Some(meta) = dual_write.and_then(|raw| json::parse(raw).ok()) else {
+        return;
+    };
+    if meta.get("active").and_then(|v| v.as_bool()) != Some(true) {
+        return;
+    }
+    let Some(target) = meta
+        .get("shard_id")
+        .and_then(|v| v.as_u64())
+        .and_then(|sid| u32::try_from(sid).ok())
+    else {
+        return;
+    };
+    let registered: HashSet<u32> = incoming.all_shards().iter().map(|s| s.shard_id).collect();
+    if registered.contains(&target) {
+        return;
+    }
+    for source in current.all_shards() {
+        if !registered.contains(&source.shard_id) {
+            incoming.add_shard(source.shard_id, source.endpoints.clone());
+        }
+    }
+}
+
+/// The route epoch after one more ring change. Exhaustion is an error, never a wrapped or
+/// repeated epoch that would let a drain barrier miss writers (`TRA-65`).
+fn next_route_epoch(current: u64) -> Result<u64> {
+    current
+        .checked_add(1)
+        .ok_or_else(|| DbError::Storage("coordinator route epoch exhausted".into()))
+}
+
 /// Poll external Raft control-plane HTTPS/mTLS `/topology` endpoints for stateless HPA Coordinators!
 fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
     let mut last_err = DbError::Http("no Raft topology endpoints configured".into());
@@ -3527,7 +3599,9 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
             Ok((200, body)) => {
                 let txt = String::from_utf8_lossy(&body);
                 let val = json::parse(&txt)?;
-                let epoch = val.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+                // A negative or fractional epoch is an error, not a silent 0 (`TRA-65`).
+                let epoch =
+                    crate::cluster::raft::optional_lossless_u64(&val, "epoch")?.unwrap_or(0);
                 if epoch > state.synced_catalog_epoch.load(Ordering::Acquire)
                     && let Some(shards_obj) = val.get("shards").and_then(|v| v.as_object())
                 {
@@ -3586,6 +3660,14 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
                         && let Ok(mut ring_w) = state.ring.write()
                         && epoch > state.synced_catalog_epoch.load(Ordering::Acquire)
                     {
+                        let next_epoch = next_route_epoch(*ep_w)?;
+                        retain_sources_during_raft_seed(
+                            &mut new_ring,
+                            &ring_w,
+                            val.get("metadata")
+                                .and_then(|m| m.get("rebalance.dual_write"))
+                                .and_then(|v| v.as_str()),
+                        );
                         *ring_w = new_ring;
                         let catalog_sids: HashSet<u32> = shards_obj
                             .keys()
@@ -3608,7 +3690,7 @@ fn sync_ring_from_raft_http(state: &CoordinatorState) -> Result<u64> {
                         }
                         state.synced_catalog_epoch.store(epoch, Ordering::Release);
                         state.cache_epoch.fetch_add(1, Ordering::AcqRel);
-                        *ep_w += 1;
+                        *ep_w = next_epoch;
                     }
                 }
                 return Ok(epoch);
@@ -3680,7 +3762,13 @@ fn sync_ring_from_control_plane(state: &CoordinatorState) -> Result<u64> {
             && let Ok(mut ring_w) = state.ring.write()
             && cat.epoch > state.synced_catalog_epoch.load(Ordering::Acquire)
         {
+            let next_epoch = next_route_epoch(*ep_w)?;
             if new_ring.shard_count() > 0 {
+                retain_sources_during_raft_seed(
+                    &mut new_ring,
+                    &ring_w,
+                    cat.metadata.get("rebalance.dual_write").map(|s| s.as_str()),
+                );
                 *ring_w = new_ring;
             }
             let catalog_sids: HashSet<u32> = cat.shards.keys().copied().collect();
@@ -3697,7 +3785,7 @@ fn sync_ring_from_control_plane(state: &CoordinatorState) -> Result<u64> {
                 &mut ring_w,
                 require_https_shards,
             );
-            *ep_w = ep_w.saturating_add(1);
+            *ep_w = next_epoch;
             state.cache_epoch.fetch_add(1, Ordering::AcqRel);
             state
                 .synced_catalog_epoch
@@ -4756,7 +4844,7 @@ fn try_route_sql_insert(
     if values.is_empty() {
         return Some(HttpResponse::json(
             200,
-            r#"{"columns":["status","affected_rows"],"row_count":1,"rows":[["INSERT",0]]}"#
+            r#"{"columns":["status","affected_rows"],"row_count":1,"rows":[{"status":"INSERT","affected_rows":0}]}"#
                 .into(),
         ));
     }
@@ -4940,10 +5028,10 @@ fn try_route_sql_insert(
         out.insert("row_count".into(), JsonValue::Int(1));
         out.insert(
             "rows".into(),
-            JsonValue::Array(vec![JsonValue::Array(vec![
-                JsonValue::String("INSERT".into()),
-                JsonValue::Int(values.len() as i64),
-            ])]),
+            JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([
+                ("status".into(), JsonValue::String("INSERT".into())),
+                ("affected_rows".into(), JsonValue::Int(values.len() as i64)),
+            ]))]),
         );
         Some(HttpResponse::json(
             200,
@@ -5390,6 +5478,25 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         (req.method.as_str(), req.path.as_str()),
         ("GET", "/ping") | ("GET", "/health") | ("GET", "/healthz") | ("GET", "/readyz") | ("GET", "/metrics")
     );
+    // Automatic split mode (`TRA-27`) fences every data request while a split runs. Probes, the
+    // topology and the rebalance endpoints stay available so operators can follow progress.
+    let _operation = if is_probe
+        || matches!(
+            req.path.as_str(),
+            "/api/v1/cluster/topology"
+                | "/api/v1/cluster/rebalance/status"
+                | "/api/v1/cluster/rebalance"
+        ) {
+        None
+    } else {
+        match state.admit_operation() {
+            Ok(guard) => guard,
+            Err(e) => {
+                return HttpResponse::error_json(503, &e.to_string())
+                    .with_header("Retry-After", "1");
+            }
+        }
+    };
     let has_raft = state.control_plane.is_some() || !state.raft_http_endpoints.is_empty();
     if !is_probe && has_raft {
         let is_write = is_write_request(req);
@@ -5475,6 +5582,9 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                     401,
                     "unauthorized: valid API key required for /api/v1/cluster/rebalance/status",
                 );
+            }
+            if let Some(split) = &state.automatic_split {
+                return split.status();
             }
             let Ok(guard) = state.active_migration.read() else {
                 return HttpResponse::error_json(500, "rebalance lock poisoned");
@@ -9296,6 +9406,7 @@ impl CoordinatorClickHouseHandler {
         if cancelled.load(Ordering::Acquire) {
             return Err(DbError::QueryExec("Query was cancelled".into()));
         }
+        let _operation = self.state.admit_operation()?;
         let (synthetic_req, fwd_hdrs) =
             self.build_req_and_headers_in_database(principal, database)?;
         if is_cluster_broadcast_ddl(sql) {
@@ -9757,6 +9868,7 @@ impl crate::server::clickhouse_tcp::ClickHouseTcpHandler for CoordinatorClickHou
         if rows.is_empty() {
             return Ok(0);
         }
+        let _operation = self.state.admit_operation()?;
         let (synthetic_req, fwd_hdrs) = self.build_req_and_headers(principal)?;
         let header_part = format!("INSERT INTO {table} FORMAT JSONEachRow");
         let ndjson: String = rows
@@ -10355,7 +10467,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
 
     // BigQuery / Dremel multi-level MapReduce planner:
     // Rewrites AVG -> (SUM, COUNT), STDDEV/VAR -> Chan's (COUNT, SUM, VARPOP),
-    // COUNT(DISTINCT)/UNIQ -> HLL_SKETCH, P25..P99/QUANTILE -> DDSKETCH,
+    // COUNT(DISTINCT) -> exact key union, UNIQ -> HLL_SKETCH, P25..P99/QUANTILE -> DDSKETCH,
     // COUNT_IF/SUM_IF/AVG_IF, post-aggregate CASE WHEN / arithmetic / scalar functions, and HAVING!
     let dremel_plan = if shards.len() > 1
         && !colocated_trace_gb_topk
@@ -11886,9 +11998,10 @@ fn scatter_gather_query(
                 out.insert("row_count".into(), JsonValue::Int(1));
                 out.insert(
                     "rows".into(),
-                    JsonValue::Array(vec![JsonValue::Array(vec![JsonValue::String(format!(
-                        "OK ({applied_shards}/{total_shards} shards)"
-                    ))])]),
+                    JsonValue::Array(vec![JsonValue::Object(BTreeMap::from([(
+                        "status".into(),
+                        JsonValue::String(format!("OK ({applied_shards}/{total_shards} shards)")),
+                    )]))]),
                 );
                 out.insert("shards_queried".into(), JsonValue::Int(total_shards as i64));
                 HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
@@ -13793,7 +13906,7 @@ fn scatter_gather_admin_get_all_shards(
     path: &str,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    let shards: Vec<(u32, Vec<String>)> = {
+    let mut shards: Vec<(u32, Vec<String>)> = {
         let Ok(ring) = state.ring.read() else {
             return HttpResponse::error_json(500, "shard ring lock poisoned");
         };
@@ -13812,6 +13925,24 @@ fn scatter_gather_admin_get_all_shards(
     // Migration history is written to every replica endpoint of every shard, so its drift
     // diagnostic must read every endpoint too (not only the first one that answers).
     let per_replica = path.starts_with("/api/v1/admin/migrations");
+    // A read ring (`--shards`) may list a single HTTP endpoint for a Multi-Raft group, while the
+    // migration is applied on every voter. Read the group's registered replicas as well,
+    // including followers that may still be catching up. Configured endpoints keep their order.
+    if per_replica && let Some(router) = &state.multi_raft_router {
+        for (sid, eps) in &mut shards {
+            let mut known: HashSet<String> = eps
+                .iter()
+                .map(|ep| normalize_valid_endpoint(ep, false).unwrap_or_else(|| ep.clone()))
+                .collect();
+            for replica in router.tracker().replicas(*sid) {
+                let ep = normalize_valid_endpoint(&replica.http_addr, false)
+                    .unwrap_or(replica.http_addr);
+                if known.insert(ep.clone()) {
+                    eps.push(ep);
+                }
+            }
+        }
+    }
     type ShardAdminResponse = (u32, Result<(u16, Vec<u8>)>, Vec<ReplicaAdminView>);
     let raw_results: Vec<ShardAdminResponse> = thread::scope(|scope| {
         let handles: Vec<_> = shards
@@ -13896,6 +14027,8 @@ fn scatter_gather_admin_get_all_shards(
     let mut any_shard_err: Option<u16> = None;
     let mut drifted_shards: Vec<JsonValue> = Vec::new();
     let mut per_shard: Vec<JsonValue> = Vec::with_capacity(parsed_by_shard.len());
+    // Histories behind `per_shard`: one per replica entry, or one for a shard read as a whole.
+    let mut replicas_checked = 0usize;
 
     for (idx, (sid, status_code, val_opt, err_opt)) in parsed_by_shard.iter().enumerate() {
         let mut entry = BTreeMap::new();
@@ -13932,7 +14065,10 @@ fn scatter_gather_admin_get_all_shards(
             entry.insert("payload".into(), val.clone());
         }
         let mut replicas_diverge = false;
+        // A replica whose history could not be read cannot be shown to have converged.
+        let mut replica_unread = false;
         if let Some(replicas) = replicas_by_shard.get(sid) {
+            replicas_checked += replicas.len();
             let mut first_sig: Option<JsonValue> = None;
             let mut rep_json = Vec::with_capacity(replicas.len());
             for rep in replicas {
@@ -13950,6 +14086,7 @@ fn scatter_gather_admin_get_all_shards(
                         r.insert("payload".into(), val.clone());
                     }
                     Err(e) => {
+                        replica_unread = true;
                         r.insert("ok".into(), JsonValue::Bool(false));
                         r.insert("error".into(), JsonValue::String(e.clone()));
                     }
@@ -13961,9 +14098,11 @@ fn scatter_gather_admin_get_all_shards(
                 "replicas_consistent".into(),
                 JsonValue::Bool(!replicas_diverge),
             );
+        } else {
+            replicas_checked += 1;
         }
         entry.insert("matches_shard0".into(), JsonValue::Bool(matches_baseline));
-        if !ok || (idx > 0 && !matches_baseline) || replicas_diverge {
+        if !ok || (idx > 0 && !matches_baseline) || replicas_diverge || replica_unread {
             drift_detected = true;
             drifted_shards.push(JsonValue::Int(*sid as i64));
         }
@@ -13989,6 +14128,12 @@ fn scatter_gather_admin_get_all_shards(
         "shards_checked".into(),
         JsonValue::Int(parsed_by_shard.len() as i64),
     );
+    if per_replica {
+        root_obj.insert(
+            "replicas_checked".into(),
+            JsonValue::Int(replicas_checked as i64),
+        );
+    }
     root_obj.insert("drifted_shards".into(), JsonValue::Array(drifted_shards));
     root_obj.insert("per_shard".into(), JsonValue::Array(per_shard));
 
@@ -15126,6 +15271,11 @@ fn http_call_pooled_with_headers(
     allow_stale_read_retry: bool,
     tls_override: Option<&TlsClientConfig>,
 ) -> std::result::Result<ShardHttpResponse, ShardCallError> {
+    if path.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err(ShardCallError::ConnectFailed(DbError::InvalidArgument(
+            "request path contains control characters".into(),
+        )));
+    }
     let (_, host_port, _) = parse_endpoint_url(endpoint).ok_or_else(|| {
         ShardCallError::ConnectFailed(DbError::InvalidArgument(format!(
             "invalid endpoint URL: '{endpoint}'"
@@ -16133,7 +16283,13 @@ fn is_dremel_leaf_agg_name(name: &str) -> bool {
 fn is_dremel_post_scalar_fn(name: &str) -> bool {
     matches!(
         name,
-        "COALESCE"
+        // `x [NOT] [I]LIKE p ESCAPE 'c'` over group keys and finalized aggregates (`TRA-118`);
+        // evaluated by `eval_dremel_scalar_fn`.
+        "__LIKE_ESCAPE__"
+            | "__ILIKE_ESCAPE__"
+            | "__NOT_LIKE_ESCAPE__"
+            | "__NOT_ILIKE_ESCAPE__"
+            | "COALESCE"
             | "IFNULL"
             | "NVL"
             | "NULLIF"
@@ -16151,6 +16307,15 @@ fn is_dremel_post_scalar_fn(name: &str) -> bool {
             | "EXP"
             | "POW"
             | "POWER"
+            | "TOYEAR"
+            | "TOMONTH"
+            | "TODAYOFMONTH"
+            | "TODAYOFWEEK"
+            | "TOSTARTOFYEAR"
+            | "TOSTARTOFQUARTER"
+            | "DATEADD"
+            | "DATE_ADD"
+            | "TOTYPENAME"
             | "GREATEST"
             | "LEAST"
             | "TOFLOAT64"
@@ -16190,7 +16355,17 @@ fn is_dremel_post_scalar_fn(name: &str) -> bool {
             | "ARRAY_SLICE"
             | "ARRAYLENGTH"
             | "ARRAY_LENGTH"
+            | "DATE_LIT"
+            | "TIMESTAMP_LIT"
     )
+}
+
+/// `dateAdd(unit, n, ts)` takes its unit from the AST. Over merged aggregates the coordinator
+/// accepts only a constant unit that the single-node evaluator knows, so an unknown unit is
+/// refused with the other unsupported shapes instead of yielding `NULL`.
+fn post_scalar_args_supported(name: &str, args: &[crate::query::ast::Expr]) -> bool {
+    !matches!(name, "DATEADD" | "DATE_ADD")
+        || (args.len() == 3 && crate::query::executor::is_date_add_unit(&args[0]))
 }
 
 fn having_expr_supported(e: &crate::query::ast::Expr) -> bool {
@@ -16209,9 +16384,14 @@ fn having_expr_supported_strict(e: &crate::query::ast::Expr) -> bool {
             } else {
                 is_dremel_post_scalar_fn(name.as_str())
                     && args.iter().all(having_expr_supported_strict)
+                    && post_scalar_args_supported(name.as_str(), args)
             }
         }
-        Expr::Binary { left, right, .. } => {
+        Expr::Binary { left, op, right } => {
+            // `max(d) + INTERVAL 1 MONTH`: the interval is shifted after the merge (`TRA-87`).
+            if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
+                return shift.operands().into_iter().all(having_expr_supported_strict);
+            }
             having_expr_supported_strict(left) && having_expr_supported_strict(right)
         }
         Expr::UnaryNeg(x)
@@ -16580,12 +16760,19 @@ fn dremel_expr_supported(e: &crate::query::ast::Expr) -> bool {
                 args.iter()
                     .all(|a| !expr_contains_any_agg(a) && format_expr_sql(a).is_some())
             } else if expr_contains_any_agg(e) {
-                is_dremel_post_scalar_fn(name.as_str()) && args.iter().all(dremel_expr_supported)
+                is_dremel_post_scalar_fn(name.as_str())
+                    && args.iter().all(dremel_expr_supported)
+                    && post_scalar_args_supported(name.as_str(), args)
             } else {
                 format_expr_sql(e).is_some()
             }
         }
         Expr::Binary { left, op, right } => {
+            // A date shift resolves its date and interval operands after the merge, so an
+            // aggregate count (`INTERVAL(max(k), 'month')`) is supported (`TRA-87`).
+            if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
+                return shift.operands().into_iter().all(dremel_expr_supported);
+            }
             matches!(
                 op,
                 BinOp::Add
@@ -16822,12 +17009,11 @@ fn strip_trailing_order_limit_offset_with_dialect(
 // ── BigQuery / Dremel Multi-Level Distributed MapReduce Engine V3 ──────────────────────────────
 // Supports associative COUNT/SUM/MIN/MAX/COUNT_IF/SUM_IF, two-phase AVG/AVG_IF,
 // Chan's parallel variance/stddev merge (STDDEV/VAR/STDDEVPOP/STDDEVSAMP/VARPOP/VARSAMP),
-// HyperLogLog++ COUNT(DISTINCT)/UNIQ, DdSketch P25..P99/MEDIAN/QUANTILE/QUANTILES,
+// Exact COUNT(DISTINCT), HyperLogLog++ UNIQ, DdSketch P25..P99/MEDIAN/QUANTILE/QUANTILES,
 // PASS_AT_K/PASS_POW_K, general post-aggregate CASE WHEN / Cast / Between / scalar expressions,
 // leaf map-expression deduplication, and post-reduce HAVING!
 
 const DREMEL_MAX_ARRAY_ELEMS: usize = 100_000;
-const DREMEL_EXACT_DISTINCT_CAP: usize = 500_000;
 
 #[derive(Clone, Copy)]
 enum BivarKind {
@@ -16855,7 +17041,7 @@ enum DremelAggKind {
     AnyVal,
     AnyLastVal,
     Hll,
-    /// Exact distinct merge up to 500_000 unique values per group (spilling to HLL only past cap).
+    /// Exact union of shard key sets. HLL decoding is reserved for legacy shard responses.
     ExactDistinct,
     DdSketch,
     /// Exact weighted `(value, weight)` histogram merge for `quantileExactWeighted*`.
@@ -20376,13 +20562,6 @@ fn merge_row_into_dremel_acc_cells(
                                     sk.insert_bytes(key.as_bytes());
                                 } else if !set.contains(key.as_ref()) {
                                     set.insert(key.into_owned());
-                                    if set.len() > DREMEL_EXACT_DISTINCT_CAP {
-                                        let mut sk = HllSketch::new();
-                                        for k_s in set.drain() {
-                                            sk.insert_bytes(k_s.as_bytes());
-                                        }
-                                        *hll = Some(Box::new(sk));
-                                    }
                                 }
                             }
                         }
@@ -23141,8 +23320,19 @@ fn eval_dremel_cast(v: JsonValue, target_type: &str) -> JsonValue {
     crate::query::executor::eval_cast_value(v, target_type).unwrap_or(JsonValue::Null)
 }
 
-fn eval_dremel_scalar_fn(name: &str, args: Vec<JsonValue>) -> JsonValue {
+/// `exprs` are the call's AST arguments and `args` their values. Most functions only read the
+/// values. `dateAdd` reads a bare unit keyword and `toTypeName` reads the argument expression.
+fn eval_dremel_scalar_fn(
+    name: &str,
+    exprs: &[crate::query::ast::Expr],
+    args: Vec<JsonValue>,
+) -> JsonValue {
     match name {
+        "TOYEAR" | "TOMONTH" | "TODAYOFMONTH" | "TODAYOFWEEK" | "TOSTARTOFYEAR"
+        | "TOSTARTOFQUARTER" | "DATEADD" | "DATE_ADD" | "TOTYPENAME" => {
+            crate::query::executor::eval_clickhouse_merged_scalar(name, exprs, &args)
+                .unwrap_or(JsonValue::Null)
+        }
         "__LIKE_ESCAPE__"
         | "__ILIKE_ESCAPE__"
         | "__NOT_LIKE_ESCAPE__"
@@ -23444,6 +23634,12 @@ fn eval_dremel_scalar_fn(name: &str, args: Vec<JsonValue>) -> JsonValue {
                 JsonValue::String(chars[start..end].iter().collect())
             }
         }
+        // Typed `DATE '...'` / `TIMESTAMP '...'` literals keep their single-node value (`TRA-87`).
+        "DATE_LIT" | "TIMESTAMP_LIT" => args
+            .into_iter()
+            .next()
+            .map(|v| crate::query::executor::eval_time_literal(name, v))
+            .unwrap_or(JsonValue::Null),
         _ => JsonValue::Null,
     }
 }
@@ -23567,7 +23763,7 @@ fn eval_having_val_guarded(
                 .iter()
                 .map(|a| eval_having_val_guarded(a, acc, plan, active_specs, depth + 1))
                 .collect();
-            eval_dremel_scalar_fn(&name.to_ascii_uppercase(), eval_args)
+            eval_dremel_scalar_fn(&name.to_ascii_uppercase(), args, eval_args)
         }
         Expr::Case {
             operand,
@@ -23687,19 +23883,18 @@ fn eval_having_val_guarded(
             JsonValue::Bool(if *negated { !is_n } else { is_n })
         }
         Expr::Binary { left, op, right } => {
+            // `max(d) + INTERVAL 1 MONTH` shifts the merged date on the calendar (`TRA-87`). The
+            // interval has no standalone value here, so the ordinary path would give NULL.
+            if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
+                return shift
+                    .eval(|arg| eval_having_val_guarded(arg, acc, plan, active_specs, depth + 1))
+                    .unwrap_or(JsonValue::Null);
+            }
             let lv = eval_having_val_guarded(left, acc, plan, active_specs, depth + 1);
             let rv = eval_having_val_guarded(right, acc, plan, active_specs, depth + 1);
             match op {
                 BinOp::And => crate::query::executor::eval_3vl_and(&lv, &rv),
-                BinOp::Or => {
-                    if matches!(lv, JsonValue::Bool(true)) || matches!(rv, JsonValue::Bool(true)) {
-                        JsonValue::Bool(true)
-                    } else if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
-                        JsonValue::Null
-                    } else {
-                        JsonValue::Bool(false)
-                    }
-                }
+                BinOp::Or => crate::query::executor::sql_or(lv, || rv),
                 BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                         return JsonValue::Null;
@@ -24459,15 +24654,7 @@ fn eval_derived_binop(
     use crate::query::ast::BinOp;
     match op {
         BinOp::And => crate::query::executor::eval_3vl_and(&lv, &rv),
-        BinOp::Or => {
-            if matches!(lv, JsonValue::Bool(true)) || matches!(rv, JsonValue::Bool(true)) {
-                JsonValue::Bool(true)
-            } else if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
-                JsonValue::Null
-            } else {
-                JsonValue::Bool(false)
-            }
-        }
+        BinOp::Or => crate::query::executor::sql_or(lv, || rv),
         BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                 return JsonValue::Null;
@@ -24592,7 +24779,7 @@ fn eval_derived_row_expr(
                 .iter()
                 .map(|a| eval_derived_row_expr(a, row, ctx, depth + 1))
                 .collect();
-            eval_dremel_scalar_fn(&name.to_ascii_uppercase(), eval_args)
+            eval_dremel_scalar_fn(&name.to_ascii_uppercase(), args, eval_args)
         }
         Expr::Case {
             operand,
@@ -24694,6 +24881,12 @@ fn eval_derived_row_expr(
             JsonValue::Bool(if *negated { !is_n } else { is_n })
         }
         Expr::Binary { left, op, right } => {
+            // Calendar date shifts over derived rows (`TRA-87`); see `eval_having_val_guarded`.
+            if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
+                return shift
+                    .eval(|arg| eval_derived_row_expr(arg, row, ctx, depth + 1))
+                    .unwrap_or(JsonValue::Null);
+            }
             let lv = eval_derived_row_expr(left, row, ctx, depth + 1);
             let rv = eval_derived_row_expr(right, row, ctx, depth + 1);
             eval_derived_binop(*op, lv, rv, numeric, (left, right), ctx.like_escape)
@@ -25262,7 +25455,7 @@ fn eval_derived_group_expr(
                 .iter()
                 .map(|a| eval_derived_group_expr(a, group, ctx, active_projs, depth + 1))
                 .collect();
-            eval_dremel_scalar_fn(&name.to_ascii_uppercase(), eval_args)
+            eval_dremel_scalar_fn(&name.to_ascii_uppercase(), args, eval_args)
         }
         Expr::Case {
             operand,
@@ -25371,6 +25564,12 @@ fn eval_derived_group_expr(
             JsonValue::Bool(if *negated { !is_n } else { is_n })
         }
         Expr::Binary { left, op, right } => {
+            // Calendar date shifts over derived groups (`TRA-87`); see `eval_having_val_guarded`.
+            if let Some(shift) = crate::query::executor::interval_shift(left, *op, right) {
+                return shift
+                    .eval(|arg| eval_derived_group_expr(arg, group, ctx, active_projs, depth + 1))
+                    .unwrap_or(JsonValue::Null);
+            }
             let lv = eval_derived_group_expr(left, group, ctx, active_projs, depth + 1);
             let rv = eval_derived_group_expr(right, group, ctx, active_projs, depth + 1);
             eval_derived_binop(*op, lv, rv, numeric, (left, right), ctx.like_escape)
@@ -26329,11 +26528,16 @@ fn propose_catalog_command_via_raft(
                 raft_tls,
             ) {
                 Ok((200, resp_body)) => {
+                    // The entry committed, but a reply without a valid epoch leaves the outcome
+                    // unconfirmed: report it to the caller instead of epoch 0 (`TRA-65`).
                     let txt = String::from_utf8_lossy(&resp_body);
-                    let ep_num = json::parse(&txt)
-                        .ok()
-                        .and_then(|v| v.get("epoch").and_then(|x| x.as_u64()))
-                        .unwrap_or(0);
+                    let reply = json::parse(&txt).map_err(|e| {
+                        format!("Raft endpoint {ep} /propose returned an unreadable reply: {e}")
+                    })?;
+                    let ep_num = crate::cluster::raft::required_lossless_u64(&reply, "epoch")
+                        .map_err(|e| {
+                            format!("Raft endpoint {ep} /propose returned no usable epoch: {e}")
+                        })?;
                     return Ok((ep_num, state.raft_http_endpoints.len()));
                 }
                 Ok((code, resp_body)) => {
@@ -26462,6 +26666,12 @@ fn handle_cluster_rebalance(
     }
     if norm_eps.is_empty() {
         return HttpResponse::error_json(400, "'endpoints' array must not be empty");
+    }
+
+    // Automatic split mode (`TRA-27`) shares one migration lock with the background worker and
+    // accepts only its configured spare.
+    if let Some(split) = &state.automatic_split {
+        return split.manual(state, new_shard_id, &norm_eps, prune_source);
     }
 
     // Optional Multi-Raft replica registration (`multi_raft_replicas`) for `--multi-raft-shards`
@@ -26820,6 +27030,11 @@ fn handle_cluster_rebalance(
             .collect();
         let mut t_ring = ring.clone();
         t_ring.add_shard(new_shard_id, norm_eps.clone());
+        // The migration takes a route epoch now and one more at cutover or abort: reserve both
+        // before persisting or publishing any dual-write state (`TRA-65`).
+        if ep_w.checked_add(2).is_none() {
+            return HttpResponse::error_json(503, "coordinator route epoch exhausted");
+        }
         let mut new_mig = ActiveMigration::new(new_shard_id, norm_eps.clone(), t_ring.clone());
         new_mig.source_shards = sources.clone();
         new_mig.prune_source = prune_source;
@@ -28111,7 +28326,10 @@ fn persist_active_migration_atomic(dir: &Path, mig: Option<&ActiveMigration>) ->
         encode_pairs(&m.pending_prune_sources),
     );
     root.insert("prune_source".into(), JsonValue::Bool(m.prune_source));
-    root.insert("cutover_epoch".into(), JsonValue::Int(m.cutover_epoch as i64));
+    root.insert(
+        "cutover_epoch".into(),
+        crate::cluster::raft::encode_lossless_u64_json(m.cutover_epoch),
+    );
     root.insert("spans_migrated".into(), JsonValue::Int(m.spans_migrated as i64));
     root.insert("traces_migrated".into(), JsonValue::Int(m.traces_migrated as i64));
     root.insert(
@@ -28214,6 +28432,62 @@ fn persist_multi_raft_replicas_entry(
     Ok(())
 }
 
+/// Rebalance state directory of a standalone coordinator started without `--state-dir`
+/// (`TRA-66`): `<temp>/trajectdb-coord-state-<bind>/<SHA-256 of the seed ring>`. Scoping by
+/// the seed topology as well as the bind address keeps an independent cluster that later
+/// reuses the same port from recovering this cluster's journal and cut-over ring.
+pub fn standalone_migration_dir(bind: &str, seeds: &ConsistentHashRing) -> Result<PathBuf> {
+    standalone_migration_dir_in(&std::env::temp_dir(), bind, seeds)
+}
+
+fn standalone_migration_dir_in(
+    temp_root: &Path,
+    bind: &str,
+    seeds: &ConsistentHashRing,
+) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    let safe_bind: String = bind
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
+        .collect();
+    let base = temp_root.join(format!("trajectdb-coord-state-{safe_bind}"));
+    // The bind-only parent lives in a shared temp dir. When it is not trusted (a symlink,
+    // another owner, or group/world-writable), return it unchanged: startup then ignores it
+    // for recovery as before, and nothing here reads from it.
+    if !validate_or_init_coord_state_dir(&base, true)? {
+        return Ok(base);
+    }
+    let mut hash = Sha256::new();
+    hash.update(seeds.vnodes_per_shard().to_le_bytes());
+    let shards = seeds.all_shards();
+    for shard in &shards {
+        hash.update(shard.shard_id.to_le_bytes());
+        hash.update((shard.endpoints.len() as u64).to_le_bytes());
+        for endpoint in &shard.endpoints {
+            hash.update((endpoint.len() as u64).to_le_bytes());
+            hash.update(endpoint.as_bytes());
+        }
+    }
+    let scoped = base.join(crate::codec::base64::hex_encode(&hash.finalize()));
+    // A legacy journal keyed by bind alone can be reused only when its pre-cutover shard IDs
+    // and endpoint lists match this configuration.
+    if !scoped.join("active_migration.json").try_exists()?
+        && let Some(previous) = load_active_migration_from_dir(&base)?
+        && !shards.is_empty()
+        && previous.source_shards.len() == shards.len()
+        && shards.iter().all(|shard| {
+            previous
+                .source_shards
+                .iter()
+                .any(|(id, urls)| *id == shard.shard_id && *urls == shard.endpoints)
+        })
+    {
+        return Ok(base);
+    }
+    Ok(scoped)
+}
+
 /// Recover persisted `ActiveMigration` state from `<state_dir>/active_migration.json` on startup.
 fn load_active_migration_from_dir(dir: &Path) -> Result<Option<ActiveMigration>> {
     let path = dir.join("active_migration.json");
@@ -28296,10 +28570,10 @@ fn load_active_migration_from_dir(dir: &Path) -> Result<Option<ActiveMigration>>
         .get("prune_source")
         .and_then(|x| x.as_bool())
         .unwrap_or(true);
-    let cutover_epoch = v
-        .get("cutover_epoch")
-        .and_then(|x| x.as_u64())
-        .unwrap_or(0);
+    // Written losslessly (a decimal string above `i64::MAX`). A negative or fractional value is
+    // corrupt: reading it as 0 would skip the pre-cutover drain (`TRA-65`).
+    let cutover_epoch =
+        crate::cluster::raft::optional_lossless_u64(&v, "cutover_epoch")?.unwrap_or(0);
     let last_error = v
         .get("last_error")
         .and_then(|x| x.as_str())
@@ -29227,6 +29501,49 @@ fn strip_trailing_clickhouse_format(sql: &str) -> (String, Option<String>) {
 mod tests {
     use super::*;
 
+    /// TRA-65: `cutover_epoch` survives a persist/load round trip above `i64::MAX` instead of
+    /// wrapping negative and reloading as 0, and a corrupt stored value is refused.
+    #[test]
+    fn tra65_cutover_epoch_survives_metadata_restart() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_raft_cutover_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("active_migration.json");
+        fs::write(
+            &path,
+            r#"{"migration_id":"test","new_shard_id":1,"phase":"COMMITTED"}"#,
+        )?;
+        let mut migration = load_active_migration_from_dir(&dir)?.expect("migration");
+        assert_eq!(migration.cutover_epoch, 0);
+        for epoch in [1, i64::MAX as u64, (1 << 63) + 1, u64::MAX] {
+            migration.cutover_epoch = epoch;
+            persist_active_migration_atomic(&dir, Some(&migration))?;
+            let reloaded = load_active_migration_from_dir(&dir)?.expect("migration");
+            assert_eq!(reloaded.cutover_epoch, epoch);
+        }
+        for bad in ["-1", "1.5", r#""x""#] {
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"migration_id":"test","new_shard_id":1,"phase":"COMMITTED","cutover_epoch":{bad}}}"#
+                ),
+            )?;
+            assert!(load_active_migration_from_dir(&dir).is_err(), "{bad}");
+        }
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// TRA-65: the coordinator route epoch never wraps or repeats at the end of its range.
+    #[test]
+    fn tra65_route_epoch_exhaustion_is_an_error() {
+        assert_eq!(next_route_epoch(1).unwrap(), 2);
+        assert_eq!(next_route_epoch(u64::MAX - 1).unwrap(), u64::MAX);
+        assert!(matches!(next_route_epoch(u64::MAX), Err(DbError::Storage(_))));
+    }
+
     #[test]
     fn tra15_failing_shard_rollback_plan_skips_inverses_the_shard_ran() {
         let drop_a = "DROP TABLE IF EXISTS `a`";
@@ -29428,6 +29745,44 @@ mod tests {
     }
 
     #[test]
+    fn tra151_dremel_exact_distinct_union_stays_exact_past_500k_keys() {
+        // Two shards each send 400,000 exact keys and share 200,000 of them. Summing would give
+        // 800,000 and a HyperLogLog estimate would be approximate; only an exact union is 600,000.
+        const PER_SHARD: usize = 400_000;
+        const OVERLAP: usize = 200_000;
+        let kinds = [DremelAggKind::ExactDistinct];
+        let mut acc = [DremelAcc::zero_for_kind(DremelAggKind::ExactDistinct)];
+        for shard in 0..2usize {
+            let first = shard * (PER_SHARD - OVERLAP);
+            let keys = (first..first + PER_SHARD)
+                .map(|i| JsonValue::String(format!("k{i:07}")))
+                .collect();
+            let row = [DremelCell::Json(JsonValue::Array(keys))];
+            merge_row_into_dremel_acc_cells(&mut acc, &row, &kinds);
+        }
+        assert_eq!(
+            acc[0].to_final_json(),
+            JsonValue::Int((2 * PER_SHARD - OVERLAP) as i64),
+            "the coordinator must keep the merged distinct keys exact past 500,000"
+        );
+
+        // A shard that still answers with a base64 HLL sketch is merged through the sketch.
+        let mut legacy = HllSketch::new();
+        for i in 0..100u32 {
+            legacy.insert_bytes(format!("legacy{i}").as_bytes());
+        }
+        let mut acc = [DremelAcc::zero_for_kind(DremelAggKind::ExactDistinct)];
+        let exact_row = [DremelCell::Json(JsonValue::Array(vec![
+            JsonValue::String("a".into()),
+            JsonValue::String("b".into()),
+        ]))];
+        merge_row_into_dremel_acc_cells(&mut acc, &exact_row, &kinds);
+        let legacy_row = [DremelCell::Json(JsonValue::String(legacy.to_wire_b64()))];
+        merge_row_into_dremel_acc_cells(&mut acc, &legacy_row, &kinds);
+        assert_eq!(acc[0].to_final_json(), JsonValue::Int(102));
+    }
+
+    #[test]
     fn derived_filters_compare_numbers_after_shard_merge() {
         let cols = vec!["n".to_string()];
         let rows = vec![vec![JsonValue::Int(60)], vec![JsonValue::Int(1200)]];
@@ -29445,6 +29800,205 @@ mod tests {
             assert_eq!(filtered, vec![vec![JsonValue::Int(1200)]], "{condition}");
         }
         assert!(evaluate("n > 'bad'").is_err());
+    }
+
+    /// TRA-123: ClickHouse calendar and type functions that wrap aggregates run on the
+    /// coordinator over the merged shard values instead of being refused as unmergeable. The
+    /// derived-table path evaluates the same functions.
+    #[test]
+    fn tra123_clickhouse_calendar_and_type_wrappers_over_merged_aggregates() {
+        use crate::query::ast::{Expr, Literal};
+        const DAY_NS: i64 = 86_400_000_000_000;
+        // 2024-11-17 12:00:00 UTC, a Sunday, and the next day.
+        const MIN_TS: i64 = 1_731_844_800_000_000_000;
+        const MAX_TS: i64 = MIN_TS + DAY_NS;
+        let sql = "SELECT toYear(min(start_ns)) AS y, toMonth(max(start_ns)) AS m, \
+                   toDayOfMonth(max(start_ns)) AS d, toDayOfWeek(min(start_ns)) AS w, \
+                   toStartOfYear(min(start_ns)) AS sy, toStartOfQuarter(max(start_ns)) AS sq, \
+                   toDayOfMonth(dateAdd(day, 1, max(start_ns))) AS nd, \
+                   date_add('month', 1, max(start_ns)) AS nm, \
+                   toTypeName(count()) AS t FROM spans";
+        assert!(matches!(
+            validate_coordinator_multi_shard_sql(sql),
+            Ok(CoordinatorQueryPlanKind::DremelMapReduce { .. })
+        ));
+        // An unknown constant unit is still refused instead of yielding NULL, also in HAVING.
+        for refused in [
+            "SELECT dateAdd(fortnight, 1, max(start_ns)) AS d FROM spans",
+            "SELECT name, count() AS n FROM spans GROUP BY name \
+             HAVING dateAdd(fortnight, 1, name) IS NULL",
+        ] {
+            assert!(validate_coordinator_multi_shard_sql(refused).is_err(), "{refused}");
+        }
+
+        let crate::query::ast::Statement::Select(sel) =
+            crate::query::parser::parse_query(sql).expect("parse")
+        else {
+            panic!("expected select");
+        };
+        let plan = build_dremel_plan(sql, &sel).expect("dremel plan");
+        // One partial row per shard, each holding one span, in the plan's own map columns.
+        let shard_row = |ts: i64| -> Vec<DremelCell> {
+            plan.map_kinds
+                .iter()
+                .map(|kind| {
+                    DremelCell::Json(JsonValue::Int(match kind {
+                        DremelAggKind::Min | DremelAggKind::Max => ts,
+                        DremelAggKind::Count => 1,
+                        _ => panic!("unexpected map column in {}", plan.map_sql),
+                    }))
+                })
+                .collect()
+        };
+        assert_eq!(
+            reduce_and_finalize_dremel_plan(vec![shard_row(MAX_TS), shard_row(MIN_TS)], &plan),
+            vec![vec![
+                JsonValue::Int(2024),
+                JsonValue::Int(11),
+                JsonValue::Int(18),
+                JsonValue::Int(7),
+                // 2024-01-01 and 2024-10-01 at UTC midnight.
+                JsonValue::Int(1_704_067_200_000_000_000),
+                JsonValue::Int(1_727_740_800_000_000_000),
+                JsonValue::Int(19),
+                // November has 30 days: 2024-12-18 12:00:00 UTC.
+                JsonValue::Int(MAX_TS + 30 * DAY_NS),
+                JsonValue::String("UInt64".into()),
+            ]]
+        );
+
+        // A bare unit keyword is a unit even when a column or alias of that name has a value.
+        let date_add_args = [
+            Expr::Column("day".into()),
+            Expr::Literal(Literal::Int(1)),
+            Expr::Column("ts".into()),
+        ];
+        assert_eq!(
+            eval_dremel_scalar_fn(
+                "DATEADD",
+                &date_add_args,
+                vec![JsonValue::Int(40), JsonValue::Int(1), JsonValue::Int(MIN_TS)]
+            ),
+            JsonValue::Int(MAX_TS)
+        );
+        assert_eq!(
+            eval_dremel_scalar_fn(
+                "DATEADD",
+                &date_add_args,
+                vec![JsonValue::Null, JsonValue::Int(1), JsonValue::Null]
+            ),
+            JsonValue::Null
+        );
+        assert_eq!(
+            eval_dremel_scalar_fn("TOYEAR", &[Expr::Column("ts".into())], vec![JsonValue::Null]),
+            JsonValue::Null
+        );
+        assert_eq!(
+            eval_dremel_scalar_fn(
+                "TOTYPENAME",
+                &[Expr::Literal(Literal::Int(256))],
+                vec![JsonValue::Int(256)]
+            ),
+            JsonValue::String("UInt16".into())
+        );
+
+        let derived = "SELECT toMonth(ts) AS m, toDayOfMonth(dateAdd(day, 1, ts)) AS d, \
+                       toTypeName(1) AS t FROM (SELECT * FROM t) AS s";
+        let crate::query::ast::Statement::Select(sel) =
+            crate::query::parser::parse_query(derived).expect("parse derived select")
+        else {
+            panic!("expected select");
+        };
+        let cols = ["ts".to_string(), "day".to_string()];
+        let (_, rows) = eval_select_over_derived_table(
+            &sel,
+            &cols,
+            &[vec![JsonValue::Int(MIN_TS), JsonValue::Int(40)]],
+        )
+        .expect("evaluate derived select");
+        assert_eq!(
+            rows,
+            vec![vec![
+                JsonValue::Int(11),
+                JsonValue::Int(18),
+                JsonValue::String("UInt8".into()),
+            ]]
+        );
+    }
+
+    #[test]
+    fn tra87_derived_and_merged_date_intervals_keep_calendar_math() {
+        // TRA-87: a calendar interval has no standalone value on the coordinator, so
+        // `date ± INTERVAL` must shift the resolved date instead of adding NULL.
+        let parse = |sql: &str| {
+            let crate::query::ast::Statement::Select(sel) =
+                crate::query::parser::parse_query(sql).expect("parse select")
+            else {
+                panic!("expected select");
+            };
+            sel
+        };
+        let s = |v: &str| JsonValue::String(v.to_string());
+        let cols: Vec<String> = ["id", "d", "ts", "k"].iter().map(|c| c.to_string()).collect();
+        let rows = vec![
+            vec![JsonValue::Int(1), s("2024-01-31"), JsonValue::Int(7_200_000_000_123), JsonValue::Int(1)],
+            vec![JsonValue::Int(2), s("2024-02-29"), JsonValue::Int(0), JsonValue::Int(2)],
+        ];
+        let evaluate = |outer: &str| {
+            let sql = format!("SELECT {outer}");
+            eval_select_over_derived_table(&parse(&sql), &cols, &rows)
+                .unwrap_or_else(|e| panic!("evaluate `{sql}`: {e:?}"))
+                .1
+        };
+
+        // Row path: month-end clamping, Int64 nanosecond timestamps, a per-row count, and a
+        // leading interval.
+        assert_eq!(
+            evaluate(
+                "id, d + INTERVAL 1 MONTH AS m, ts - INTERVAL 1 HOUR AS h, \
+                 d + INTERVAL(k, 'month') AS by_count, INTERVAL 1 DAY + d AS nxt \
+                 FROM (SELECT id, d, ts, k FROM t) AS s"
+            ),
+            vec![
+                vec![
+                    JsonValue::Int(1),
+                    s("2024-02-29"),
+                    JsonValue::Int(3_600_000_000_123),
+                    s("2024-02-29"),
+                    s("2024-02-01"),
+                ],
+                vec![
+                    JsonValue::Int(2),
+                    s("2024-03-29"),
+                    JsonValue::Int(-3_600_000_000_000),
+                    s("2024-04-29"),
+                    s("2024-03-01"),
+                ],
+            ]
+        );
+        // Typed DATE literals compare with the shifted date.
+        assert_eq!(
+            evaluate("id FROM (SELECT id, d FROM t) AS s WHERE d + INTERVAL 1 MONTH = DATE '2024-02-29'"),
+            vec![vec![JsonValue::Int(1)]]
+        );
+
+        // Group path and HAVING: the aggregate date and an aggregate count are resolved first.
+        let grouped = "max(d) + INTERVAL 1 MONTH AS leap, \
+                       max(d) + INTERVAL(max(k), 'month') AS by_count, \
+                       max(ts) - INTERVAL 1 HOUR AS h FROM (SELECT d, ts, k FROM t) AS s";
+        assert_eq!(
+            evaluate(&format!("{grouped} HAVING max(d) + INTERVAL 1 DAY = '2024-03-01'")),
+            vec![vec![s("2024-03-29"), s("2024-04-29"), JsonValue::Int(3_600_000_000_123)]]
+        );
+        assert!(evaluate(&format!("{grouped} HAVING max(d) + INTERVAL 1 DAY = '2024-03-02'")).is_empty());
+
+        // The distributed planner accepts shifts whose interval count is itself an aggregate.
+        let sel = parse(
+            "SELECT id, max(d) + INTERVAL(max(k), 'month') AS nxt FROM iv GROUP BY id \
+             HAVING max(d) + INTERVAL 1 MONTH = DATE '2024-02-29'",
+        );
+        assert!(having_expr_supported(sel.having.as_ref().expect("having")));
+        assert!(!select_has_unmergeable_cross_shard_ops(&sel));
     }
 
     #[test]
@@ -30275,7 +30829,7 @@ mod tests {
         assert_eq!(norm_c7(got_c7), norm_c7(ref_c7));
 
         // 2. C8/C4 Dremel plan with HllSketch + DdSketch pre-decoded AND pre-partitioned directly from TDBR!
-        let sql = "SELECT trace_session_id, COUNT(*) AS cnt, COUNT(DISTINCT trace_id) AS uniq_t, P95(duration_ms) AS p95 FROM spans GROUP BY trace_session_id";
+        let sql = "SELECT trace_session_id, COUNT(*) AS cnt, uniq(trace_id) AS uniq_t, P95(duration_ms) AS p95 FROM spans GROUP BY trace_session_id";
         let stmt = crate::query::parser::parse_query(sql).expect("parse C8 SQL");
         let crate::query::ast::Statement::Select(sel) = stmt else {
             panic!("expected Select");
@@ -31246,6 +31800,61 @@ mod tests {
         drop(coord);
     }
 
+    /// Every coordinator-to-shard HTTP request leaves through `http_call_pooled_with_headers`. A
+    /// path that carries CR or LF would split the request line and let a caller add headers or a
+    /// second request on the shard connection, so the path is refused before any byte is sent.
+    #[test]
+    fn test_shard_call_rejects_cr_lf_in_request_path() {
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 200;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+        let (shard_addr, seen) = spawn_recording_json_http("{}".to_string());
+        let shard_ep = format!("http://{shard_addr}");
+        let call = |path: &str| {
+            http_call_pooled_with_headers(
+                st,
+                &shard_ep,
+                "POST",
+                path,
+                b"{}",
+                &[],
+                1024 * 1024,
+                None,
+                true,
+                None,
+            )
+        };
+
+        for path in [
+            "/api/v1/query\r",
+            "/api/v1/query\nX-Injected: 1",
+            "/api/v1/datasets/a\r\nX-Injected: 1",
+            "/api/v1/datasets?name=a\r\n\r\nGET /admin HTTP/1.1",
+        ] {
+            let res = call(path);
+            assert!(
+                matches!(
+                    &res,
+                    Err(ShardCallError::ConnectFailed(DbError::InvalidArgument(m)))
+                        if m.contains("control characters")
+                ),
+                "a path with CR or LF must be refused before it is sent: {path:?}"
+            );
+        }
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a refused path must not put any bytes on the shard connection"
+        );
+
+        // Positive control: a clean path still reaches the shard.
+        let res = call("/api/v1/query?x=1");
+        assert!(matches!(&res, Ok((200, _, _))), "a clean path must reach the shard");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        drop(coord);
+    }
+
     /// TRA-18: a restart that finds a pre-cutover migration on disk wipes the partial target copy
     /// only when the Raft catalog was read and does not list the target. A catalog that lists the
     /// target (the cutover committed before the local state was saved) or that cannot be read
@@ -31736,5 +32345,71 @@ mod tests {
         let loaded = load_multi_raft_replicas_from_dir(&dir).unwrap();
         assert_eq!(loaded.get(&2).map(Vec::as_slice), Some(reps.as_slice()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-66: without `--state-dir`, a standalone coordinator's rebalance journal is scoped by
+    /// the bind address and the seed topology, so another cluster that reuses the port never
+    /// recovers it. A journal an older build left in the bind-only directory is reused only
+    /// when its pre-cutover shards equal the configured seeds.
+    #[test]
+    fn tra66_standalone_migration_dir_is_scoped_by_seed_topology() {
+        let root = std::env::temp_dir().join(format!(
+            "trajectdb_tra66_standalone_dir_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let bind = "127.0.0.1:4318";
+        let base = root.join("trajectdb-coord-state-127.0.0.1_4318");
+        let seeds = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let other = parse_shard_spec("1=http://127.0.0.1:10").unwrap();
+
+        let scoped = standalone_migration_dir_in(&root, bind, &seeds).unwrap();
+        let other_scoped = standalone_migration_dir_in(&root, bind, &other).unwrap();
+        assert_eq!(scoped.parent(), Some(base.as_path()));
+        assert_eq!(other_scoped.parent(), Some(base.as_path()));
+        assert_ne!(scoped, other_scoped, "different seeds must not share a journal");
+        assert_eq!(standalone_migration_dir_in(&root, bind, &seeds).unwrap(), scoped);
+        let moved = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:11").unwrap();
+        assert_ne!(standalone_migration_dir_in(&root, bind, &moved).unwrap(), scoped);
+        let other_bind = standalone_migration_dir_in(&root, "127.0.0.1:4319", &seeds).unwrap();
+        assert_ne!(other_bind.parent(), Some(base.as_path()));
+
+        // A journal in the bind-only directory, as written before the scoping.
+        let new_ep = "http://127.0.0.1:12".to_string();
+        let mut target = seeds.clone();
+        target.add_shard(3, vec![new_ep.clone()]);
+        let mut legacy = ActiveMigration::new(3, vec![new_ep], target);
+        legacy.phase = RebalancePhase::Committed;
+        legacy.dual_write_active = false;
+        legacy.source_shards = seeds
+            .all_shards()
+            .iter()
+            .map(|s| (s.shard_id, s.endpoints.clone()))
+            .collect();
+        persist_active_migration_atomic(&base, Some(&legacy)).unwrap();
+        // Its own cluster keeps using it ...
+        assert_eq!(standalone_migration_dir_in(&root, bind, &seeds).unwrap(), base);
+        // ... but a cluster whose seeds are only a subset of its sources does not.
+        assert_eq!(standalone_migration_dir_in(&root, bind, &other).unwrap(), other_scoped);
+        // Once the scoped directory holds a journal, that one wins.
+        persist_active_migration_atomic(&scoped, Some(&legacy)).unwrap();
+        assert_eq!(standalone_migration_dir_in(&root, bind, &seeds).unwrap(), scoped);
+
+        // An untrusted bind-only directory is returned as is without reading its journal, so
+        // startup ignores it for recovery as before instead of failing on a planted file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let shared = root.join("trajectdb-coord-state-127.0.0.1_4320");
+            std::fs::create_dir_all(&shared).unwrap();
+            std::fs::write(shared.join("active_migration.json"), b"{not json").unwrap();
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(
+                standalone_migration_dir_in(&root, "127.0.0.1:4320", &seeds).unwrap(),
+                shared
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

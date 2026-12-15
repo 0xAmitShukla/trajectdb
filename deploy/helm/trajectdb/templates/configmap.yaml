@@ -22,6 +22,9 @@ data:
   {{- if .Values.objectStore.endpoint }}
   TRAJECTDB_S3_ENDPOINT: {{ .Values.objectStore.endpoint | quote }}
   {{- end }}
+  {{- if .Values.objectStore.caSecret }}
+  TRAJECTDB_S3_CA_CERT: "/etc/trajectdb/object-store-ca/ca.crt"
+  {{- end }}
   TRAJECTDB_S3_REGION: {{ .Values.objectStore.region | quote }}
   TRAJECTDB_COMPACT_INTERVAL_SECS: {{ .Values.engine.compactIntervalSecs | quote }}
   TRAJECTDB_SCRUB_INTERVAL_SECS: {{ .Values.engine.scrubIntervalSecs | quote }}

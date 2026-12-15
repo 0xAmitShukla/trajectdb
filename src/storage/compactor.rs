@@ -1969,37 +1969,6 @@ impl StatelessCompactor {
             }
         }
         #[inline]
-        fn json_val_is_deleted(val: &JsonValue) -> bool {
-            match val {
-                JsonValue::Bool(b) => *b,
-                JsonValue::Int(i) => *i != 0,
-                JsonValue::Float(f) => *f != 0.0,
-                JsonValue::String(s) => {
-                    let t = s.trim();
-                    t.eq_ignore_ascii_case("true") || t == "1"
-                }
-                _ => false,
-            }
-        }
-
-        #[inline]
-        fn span_lww_version(sp: &crate::model::span::Span) -> u64 {
-            sp.attributes
-                .get("_version")
-                .and_then(|v| v.as_u64())
-                .or_else(|| sp.attributes.get("_peerdb_version").and_then(|v| v.as_u64()))
-                .unwrap_or(0)
-        }
-
-        #[inline]
-        fn span_is_deleted(sp: &crate::model::span::Span) -> bool {
-            sp.attributes
-                .get("is_deleted")
-                .or_else(|| sp.attributes.get("_peerdb_is_deleted"))
-                .is_some_and(json_val_is_deleted)
-        }
-
-        #[inline]
         fn extract_attr_scope_from_cols(
             row_id: u32,
             col_rls_scope: Option<&crate::storage::attr_store::DecodedAttrColumn>,
@@ -2197,19 +2166,15 @@ impl StatelessCompactor {
                             JsonValue::String(s) if !s.is_empty() => Some(s),
                             _ => None,
                         });
-                    let ver = col_ver
-                        .and_then(|col| col.get_row(r))
-                        .and_then(|v| v.as_u64())
-                        .or_else(|| {
-                            col_pver
-                                .and_then(|col| col.get_row(r))
-                                .and_then(|v| v.as_u64())
-                        })
-                        .unwrap_or(0);
-                    let is_del = col_del
-                        .and_then(|col| col.get_row(r))
-                        .or_else(|| col_pdel.and_then(|col| col.get_row(r)))
-                        .is_some_and(|v| json_val_is_deleted(&v));
+                    // Projected columns follow the same precedence and parsing as reads.
+                    let ver = crate::model::span::lww_version_from_fields(
+                        col_ver.and_then(|col| col.get_row(r)).as_ref(),
+                        col_pver.and_then(|col| col.get_row(r)).as_ref(),
+                    );
+                    let is_del = crate::model::span::lww_deleted_from_fields(
+                        col_del.and_then(|col| col.get_row(r)).as_ref(),
+                        col_pdel.and_then(|col| col.get_row(r)).as_ref(),
+                    );
 
                     let key = SpanLwwKey {
                         tenant_scope,
@@ -2254,8 +2219,8 @@ impl StatelessCompactor {
                     span_id: sp.span_id,
                     tenant_scope: sp.lww_tenant_scope(),
                     raw_span_id: sp.raw_span_id().map(|s| s.to_string()),
-                    version: span_lww_version(&sp),
-                    is_deleted: span_is_deleted(&sp),
+                    version: sp.lww_version(),
+                    is_deleted: sp.is_lww_deleted(),
                     segment_id: cursor_seg_ids[idx],
                     row_ord,
                     cursor_idx: idx,
@@ -2409,8 +2374,8 @@ impl StatelessCompactor {
                         span_id: next_sp.span_id,
                         tenant_scope: next_sp.lww_tenant_scope(),
                         raw_span_id: next_sp.raw_span_id().map(|s| s.to_string()),
-                        version: span_lww_version(&next_sp),
-                        is_deleted: span_is_deleted(&next_sp),
+                        version: next_sp.lww_version(),
+                        is_deleted: next_sp.is_lww_deleted(),
                         segment_id: cursor_seg_ids[idx],
                         row_ord: next_ord,
                         cursor_idx: idx,
@@ -2463,7 +2428,7 @@ impl StatelessCompactor {
                     continue;
                 }
 
-                let is_del = span_is_deleted(&sp);
+                let is_del = sp.is_lww_deleted();
 
                 // O(1) sorted consecutive fast-path: highest `(version, segment_id)` already popped first!
                 if let Some((ref lk, lver, lseg)) = last_key

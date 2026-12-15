@@ -108,7 +108,7 @@ function testMemoryWriteClock(runtime) {
   const a = runtime.open();
   const b = runtime.open();
   const restored = runtime.open();
-  const delta = (from, to) => from.buildSyncDelta(to.syncManifest().chunk_hashes, 0);
+  const delta = (from, to) => from.buildSyncDelta(to.syncManifest());
   const valid = 1700000000000;
   try {
     a.enableWal(true);
@@ -124,7 +124,9 @@ function testMemoryWriteClock(runtime) {
       assert.ok(correction.memories[0].ingested_at_ms > version);
       version = correction.memories[0].ingested_at_ms;
       assert.equal(b.applySyncDelta(correction).memories_updated, 1);
-      assert.equal(a.applySyncDelta(delta(b, a)).memories_updated, 0);
+      const reverse = delta(b, a);
+      assert.equal(reverse.memories.length, 0, "an applied correction is absent from the reverse page");
+      assert.equal(a.applySyncDelta(reverse).memories_updated, 0);
       assert.equal(b.applySyncDelta(original).memories_updated, 0);
       for (const db of [a, b]) {
         const hit = db.recall("r1")[0];
@@ -365,15 +367,20 @@ async function main() {
   const tStart = performance.now();
 
   // ── 0. Load WASM_PATH (see header) & enforce size budget ──
+  // Log the selected file and both sizes before either limit is enforced, so a
+  // rejected input, or one chosen by TRAJECTDB_WASM_PATH over the argument, shows in the log.
+  console.log(`WASM input ${WASM_PATH}`);
   const wasmBytes = new Uint8Array(await readFile(WASM_PATH));
   const gzipBytes = gzipSync(wasmBytes, { level: 9 });
+  const measured = `raw=${wasmBytes.byteLength} B, gzip=${gzipBytes.byteLength} B`;
+  console.log(`WASM size ${measured}`);
   assert.ok(
     wasmBytes.byteLength > 0 && wasmBytes.byteLength <= MAX_RAW_BYTES,
-    `WASM raw size ${wasmBytes.byteLength} B must be <= ${MAX_RAW_BYTES} B (600 KiB)`
+    `WASM raw size ${wasmBytes.byteLength} B must be <= ${MAX_RAW_BYTES} B (600 KiB); measured ${measured}`
   );
   assert.ok(
     gzipBytes.byteLength > 0 && gzipBytes.byteLength <= MAX_GZIP_BYTES,
-    `WASM gzip size ${gzipBytes.byteLength} B must be <= ${MAX_GZIP_BYTES} B (215 KiB)`
+    `WASM gzip size ${gzipBytes.byteLength} B must be <= ${MAX_GZIP_BYTES} B (215 KiB); measured ${measured}`
   );
 
   const runtime = await TrajectEdgeWasm.init(wasmBytes);

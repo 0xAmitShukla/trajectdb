@@ -1,11 +1,17 @@
 """1B scorecard Parity cells must match the committed JSON statuses.
 
+The committed 1M verification record (verification_1m_2026-12-12.json) must also agree
+with itself and with the committed oracle_1m.json.
+
 Run from the repository root:
 
     python3 -m unittest benchmarks/searchbench/test_scorecard_parity_cells.py -v
 """
+from collections import Counter
+import hashlib
 import json
 import re
+import statistics
 import unittest
 from pathlib import Path
 
@@ -105,6 +111,37 @@ class ScorecardParityCells(unittest.TestCase):
                     self.assertNotRegex(text, JSON_FORBIDDEN, f"{json_name}: parity_verification.{key}")
                 for key, text in block["breakdown"].items():
                     self.assertIn("NO_ORACLE", text, f"{json_name}: parity_verification.breakdown.{key}")
+
+
+class LocalVerificationRecord(unittest.TestCase):
+    def test_local_1m_verification_record(self):
+        run = json.loads((ROOT / "verification_1m_2026-12-12.json").read_text(encoding="utf-8"))
+        rows = run["per_query"]
+        self.assertEqual([r[0] for r in rows], [f"Q{i:02d}" for i in range(1, 93)])
+        # The record's harness revision labelled sampled and shape-only results OK.
+        self.assertEqual(Counter(r[1] for r in rows), {"EXACT_MATCH": 55, "OK": 37})
+        self.assertEqual(run["http"]["fixture_comparisons"], 1)
+        self.assertEqual(run["http"]["benchmark_config"]["query_cache_hits_observed"], 0)
+        cold = run["cold_object_store"]
+        saved = cold["saved_oracle"]
+        source = cold["source_comparison"]
+        self.assertEqual(saved["oracle_sha256"], hashlib.sha256((ROOT / "oracle_1m.json").read_bytes()).hexdigest())
+        self.assertEqual(saved["results_sha256"], source["results_sha256"])
+        self.assertEqual(run["inputs"]["sha256"], source["fixture_sha256"])
+        self.assertEqual((source["queries_checked"], source["queries_matched"]), (92, 92))
+        self.assertEqual(saved["coverage_by_query"], {"complete": 55, "sampled": 29, "shape_only": 8})
+        for check in (saved, source):
+            self.assertFalse(check["discrepancies"])
+            for counts in check["checks"].values():
+                self.assertGreater(counts["checked"], 0)
+                self.assertEqual(counts["matched"], counts["checked"])
+        timing = run["timing_ms"]
+        self.assertAlmostEqual(timing["http_query_geomean"], statistics.geometric_mean(r[3] for r in rows), places=2)
+        self.assertAlmostEqual(timing["cold_query_excluding_mount_geomean"],
+                               statistics.geometric_mean(r[4] for r in rows), places=2)
+        self.assertAlmostEqual(timing["cold_mount_mean"], statistics.mean(r[5] for r in rows), places=2)
+        self.assertAlmostEqual(timing["cold_query_including_mount_geomean_from_rounded_pairs"],
+                               statistics.geometric_mean(r[4] + r[5] for r in rows), places=2)
 
 
 if __name__ == "__main__":

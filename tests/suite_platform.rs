@@ -1,9 +1,15 @@
 //! Consolidated integration test harness: HTTP, gRPC, OTLP, Flight, SDK, CLI, and platform suites.
 
+#[path = "support/postgres.rs"]
+mod postgres_fixture;
+
 #[path = "adversarial_fuzz.rs"]
 mod adversarial_fuzz;
 #[path = "concurrency_stress.rs"]
 mod concurrency_stress;
+#[cfg(unix)]
+#[path = "e2e_http_scale_admission.rs"]
+mod e2e_http_scale_admission;
 #[path = "e2e_tra04_stream_consumers.rs"]
 mod e2e_tra04_stream_consumers;
 #[path = "e2e_tra111_health_listener_concurrency.rs"]
@@ -33,6 +39,9 @@ mod e2e_tra172_native_tcp_insert_formats;
 #[cfg(feature = "full")]
 #[path = "e2e_tra173_175_docs_ci.rs"]
 mod e2e_tra173_175_docs_ci;
+#[cfg(unix)]
+#[path = "e2e_tra176_wasm_budget_gate.rs"]
+mod e2e_tra176_wasm_budget_gate;
 #[path = "e2e_tra181_dml_subqueries.rs"]
 mod e2e_tra181_dml_subqueries;
 #[path = "e2e_tra182_extract_greedy_captures.rs"]
@@ -53,6 +62,8 @@ mod e2e_tra200_append_entries_size_cap;
 mod e2e_tra212_duplicate_columns_http_cli;
 #[path = "e2e_tra213_demo_args.rs"]
 mod e2e_tra213_demo_args;
+#[path = "e2e_ome2264_subcommand_help.rs"]
+mod e2e_ome2264_subcommand_help;
 #[path = "e2e_tra219_write_deadline.rs"]
 mod e2e_tra219_write_deadline;
 #[path = "e2e_tra222_rate_limit_principals.rs"]
@@ -135,6 +146,8 @@ mod e2e_tra365_stream_cursor;
 mod e2e_tra371_raft_plain_control_bind;
 #[path = "e2e_tra36_native_tcp_column_types.rs"]
 mod e2e_tra36_native_tcp_column_types;
+#[path = "e2e_tra3_clickbench_scorecard.rs"]
+mod e2e_tra3_clickbench_scorecard;
 #[path = "e2e_tra46_default_deny_table_acl.rs"]
 mod e2e_tra46_default_deny_table_acl;
 #[path = "e2e_tra49_float_to_text.rs"]
@@ -169,6 +182,8 @@ mod e2e_tra83_min_max_int64;
 mod e2e_tra84_exact_quantiles;
 #[path = "e2e_tra87_3vl_and_falsy.rs"]
 mod e2e_tra87_3vl_and_falsy;
+#[path = "e2e_tra87_interval_aggregates.rs"]
+mod e2e_tra87_interval_aggregates;
 #[path = "e2e_tra95_live_pg_v2_suite.rs"]
 mod e2e_tra95_live_pg_v2_suite;
 #[path = "e2e_tra_datasets.rs"]

@@ -1006,7 +1006,7 @@ pub enum BinOp {
 
 /// Join one run of ANDs or ORs without building a left-deep tree. Pair
 /// adjacent operands on each pass, retaining their order for short-circuit
-/// evaluation.
+/// evaluation. The parser and predicate rewrites must agree on this shape.
 pub(crate) fn combine_predicates(op: BinOp, terms: Vec<Expr>) -> Option<Expr> {
     debug_assert!(matches!(op, BinOp::And | BinOp::Or));
     let mut level = std::collections::VecDeque::from(terms);

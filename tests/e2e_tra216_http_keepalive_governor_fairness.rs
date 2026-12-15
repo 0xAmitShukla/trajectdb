@@ -127,23 +127,44 @@ fn send_on_stream(
     read_http_response(reader)
 }
 
-/// Open `n` connections that never send a request. Each one holds a worker in the request-line
-/// read for up to the 10 s header deadline.
+/// Open `n` connections that never send a request. On the coordinator listener, which queues new
+/// connections for a worker directly, each one holds a worker in the request-line read for up to
+/// the 10 s header deadline.
 fn pin_workers_with_silent_connections(addr: &str, n: usize) -> Vec<TcpStream> {
     (0..n)
         .map(|_| TcpStream::connect(addr).expect("connect silent client"))
         .collect()
 }
 
-/// Wait on a new connection while every worker is pinned. The probe sends no bytes, so the server
-/// closes it after the 503 with no unread request data (no TCP reset racing the response). The
+/// Open `n` connections that send a request line but never finish the headers. The single-node
+/// listener parks a socket that has sent nothing in its readiness reactor (no worker held), so a
+/// worker is only taken once request bytes arrive; each of these then holds one in the header
+/// read for up to the 10 s header deadline.
+fn pin_workers_with_partial_requests(addr: &str, n: usize) -> Vec<TcpStream> {
+    (0..n)
+        .map(|_| {
+            let mut s = TcpStream::connect(addr).expect("connect partial-request client");
+            s.write_all(b"GET /health HTTP/1.1\r\n")
+                .expect("write partial request");
+            s
+        })
+        .collect()
+}
+
+/// Wait on a new connection while every worker is pinned. The probe sends `first_bytes` and never
+/// completes a request: an unfinished request line on the single-node listener (so its reactor
+/// queues the socket for a worker), nothing on the coordinator. The server discards bytes it
+/// already received before answering, so its close carries no TCP reset racing the response. The
 /// 8 s read timeout is below the 10 s header deadline that would otherwise free a worker.
-fn await_queued_connection_response(addr: &str) -> (RawResp, Duration) {
-    let stream = TcpStream::connect(addr).expect("connect queued client");
+fn await_queued_connection_response(addr: &str, first_bytes: &[u8]) -> (RawResp, Duration) {
+    let mut stream = TcpStream::connect(addr).expect("connect queued client");
     stream
         .set_read_timeout(Some(Duration::from_secs(8)))
         .unwrap();
     let t0 = Instant::now();
+    if !first_bytes.is_empty() {
+        stream.write_all(first_bytes).expect("write probe bytes");
+    }
     let mut reader = BufReader::new(stream);
     let resp = read_http_response(&mut reader);
     (resp, t0.elapsed())
@@ -483,8 +504,9 @@ fn test_tra216_fast_lane_saturation_and_small_worker_pool_do_not_starve_ingest()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Queued connections, single node: with every worker held, a new connection gets 503 +
-/// `Retry-After: 1` after the 2 s admission deadline instead of waiting silently in the queue.
+/// Queued connections, single node: with every worker held, a new connection whose request bytes
+/// have arrived gets 503 + `Retry-After: 1` after the 2 s admission deadline instead of waiting
+/// silently in the queue.
 #[test]
 fn test_tra216_single_node_queued_connection_gets_503_after_admission_timeout() {
     let dir = temp_dir("admission_timeout");
@@ -493,9 +515,9 @@ fn test_tra216_single_node_queued_connection_gets_503_after_admission_timeout() 
     cfg.workers = 2; // clamp minimum
     let srv = spawn_server_with_config(db.clone(), cfg).expect("spawn server");
 
-    let pins = pin_workers_with_silent_connections(&srv.addr, 2);
+    let pins = pin_workers_with_partial_requests(&srv.addr, 2);
     thread::sleep(Duration::from_millis(300));
-    let (resp, waited) = await_queued_connection_response(&srv.addr);
+    let (resp, waited) = await_queued_connection_response(&srv.addr, b"GET");
     assert_admission_timeout_503(&resp, waited);
 
     // Control: once the held connections close, a new connection is served at once.
@@ -531,7 +553,7 @@ fn test_tra216_coordinator_queued_connection_gets_503_after_admission_timeout() 
 
     let pins = pin_workers_with_silent_connections(&coord.addr, 4);
     thread::sleep(Duration::from_millis(300));
-    let (resp, waited) = await_queued_connection_response(&coord.addr);
+    let (resp, waited) = await_queued_connection_response(&coord.addr, b"");
     assert_admission_timeout_503(&resp, waited);
 
     // Control: once the held connections close, a new connection is served at once.

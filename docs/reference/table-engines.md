@@ -254,10 +254,10 @@ All indexes, projections, codecs, comments, `PARTITION BY`, `PRIMARY KEY`, `ORDE
 
 ## Multi-Tenant Ownership & RBAC Enforcement
 
-Every custom table, Materialized View, and Dictionary records its creator's `owner_role` and `tenant_scope`:
+Custom tables, incremental materialized views and dictionaries created by a non-admin role record that role as `owner_role`, with an optional `tenant_scope`. Objects created by administrators have neither field set.
 
-- **Admin / Superuser roles:** Full access across all objects.
-- **Tenant-scoped roles:** Can only inspect, alter, truncate, drop, or query custom tables owned by their role/tenant (or explicitly granted via RBAC table allowlists).
+- **Repeated creation** requires the same owner role and tenant scope. A live view stores only the owner role. An administrator cannot use `IF NOT EXISTS` to adopt a role-owned object.
+- **Shared custom tables** accept `IF NOT EXISTS` retries from writers with a table grant, in the original database. The exception covers only unowned custom tables. A grant does not override another role's ownership.
 - **Reserved built-in table names:** `CREATE TABLE` rejects the 10 reserved built-in table names (`spans`, `traces`, `scores`, `annotations`, `users`, `conversations`, `experiments`, `attribute_catalog`, `observations`, `tracer_observation_span`) so user-defined custom tables and MVs cannot shadow built-in telemetry tables, with two exceptions. The `traces` exception permits a physical custom table that can shadow the rollup. An `IF NOT EXISTS` declaration for `spans` or `scores` can register extensions. Additionally, avoid colliding with built-in query aliases (such as `sessions`, `trace_sessions`, `end_users`, `eval_results`, `tracer_observation_span_v2`, `tracer_eval_logger`, `tracer_eval_logger_v2`, `model_hub_score`, `dataset_runs`) unless you intend to target them explicitly or use a prefix (e.g., `--target-prefix` in `trajectdb pg-mirror`).
 
 ---

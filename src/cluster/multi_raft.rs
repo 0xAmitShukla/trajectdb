@@ -34,7 +34,8 @@ use std::time::{Duration, Instant};
 
 pub use crate::cluster::raft::MAX_RAFT_TERM;
 use crate::cluster::raft::{
-    estimate_append_entry_encoded_bytes, raft_snapshot_aad, AppendEntriesReq, AppendEntriesResp,
+    encode_lossless_u64_json, estimate_append_entry_encoded_bytes, raft_snapshot_aad,
+    AppendEntriesReq, AppendEntriesResp,
     InstallSnapshotReq, InstallSnapshotResp, RaftLogEntry, RaftNode, RaftRole, RequestVoteReq,
     RequestVoteResp, APPEND_ENTRIES_ENVELOPE_OVERHEAD_BYTES, MAX_APPEND_ENTRIES_ENCODED_BYTES,
 };
@@ -132,14 +133,6 @@ fn parse_optional_strict_raft_u64(obj: &JsonValue, field: &str, ctx: &str) -> Re
     match obj.get(field) {
         None | Some(JsonValue::Null) => Ok(0),
         Some(val) => parse_strict_raft_u64(val, field, ctx),
-    }
-}
-
-fn encode_lossless_u64_json(v: u64) -> JsonValue {
-    if v <= MAX_RAFT_WIRE_U64 {
-        JsonValue::Int(v as i64)
-    } else {
-        JsonValue::String(v.to_string())
     }
 }
 
@@ -2226,6 +2219,17 @@ struct SnapshotStreamChunk {
 }
 
 impl SnapshotStreamChunk {
+    /// Whether this chunk carries catalog state. A follower stages such chunks and applies
+    /// them only once the whole stream has arrived (`TRA-199`).
+    fn carries_catalog(&self) -> bool {
+        self.custom_tables_json.is_some()
+            || self.custom_tables_chunk_json.is_some()
+            || self.builtin_schema_extensions_json.is_some()
+            || self.databases_json.is_some()
+            || self.mv_catalog_json.is_some()
+            || self.dictionaries_json.is_some()
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
         let mut m = BTreeMap::new();
         m.insert(
@@ -2659,6 +2663,9 @@ struct ShardRaftRuntime {
     halted_at_index: Option<u64>,
     /// Timestamp of the last emitted halt log message for `halted_at_index`.
     halted_last_log: Option<Instant>,
+    /// Durable applied index at which a fence or applied-watermark write last failed, with the
+    /// time of its last log message (deduplicates retry-loop counter/log spam, `TRA-65`).
+    metadata_error_at: Option<(u64, Instant)>,
     /// Per-peer supported `MultiRaftCmd` ops learned from Raft RPC responses (`TRA-325`).
     peer_supported_ops: HashMap<u64, Vec<String>>,
     /// Exact set of `TraceId`s owned by THIS shard group (persisted in `owned_traces.state`),
@@ -2709,8 +2716,15 @@ impl ShardRaftRuntime {
 
     fn start_pre_vote(&mut self, base_ms: u64, shard_id: u32) {
         self.reset_election_deadline(base_ms, shard_id);
+        // With the term or log range exhausted there is no next election: give up the campaign
+        // instead of asking peers to vote for a term this node can never use (`TRA-65`).
+        let Ok(next_term) = self.node.next_election_term() else {
+            self.node.retire_campaign();
+            self.cancel_pre_vote();
+            return;
+        };
         self.pre_vote_active = true;
-        self.pre_vote_term = self.node.current_term.saturating_add(1);
+        self.pre_vote_term = next_term;
         self.pre_vote_round = self.pre_vote_round.wrapping_add(1).max(1);
         self.pre_vote_sent_round.clear();
         self.pre_votes_granted.clear();
@@ -2724,17 +2738,19 @@ impl ShardRaftRuntime {
         self.reset_election_deadline(base_ms, shard_id);
     }
 
-    fn on_became_leader(&mut self) {
+    fn on_became_leader(&mut self) -> Result<()> {
         self.cancel_pre_vote();
         self.became_leader_at = Instant::now();
         self.compaction_grace_until = None;
         self.peer_last_ack.clear();
         // Raft §5.4.2: immediately append a current-term no-op so prior-term entries commit cleanly!
-        if let Ok(noop_idx) = self.node.propose(MultiRaftCmd::Noop.to_bytes()) {
-            self.leader_noop_index = noop_idx;
-        } else {
-            self.leader_noop_index = u64::MAX;
-        }
+        // A leader that cannot append it (disk error, log range exhausted) steps down instead of
+        // leading without its barrier (`TRA-65`).
+        self.leader_noop_index = self
+            .node
+            .propose(MultiRaftCmd::Noop.to_bytes())
+            .inspect_err(|_| self.node.step_down_quorum_lost())?;
+        Ok(())
     }
 
     /// CheckQuorum window (`2 * election_timeout_ms`): matches the upper bound of randomized
@@ -3144,6 +3160,15 @@ struct PendingStreamInstall {
     last_included_term: u64,
     total_chunks: usize,
     next_chunk_seq: usize,
+    /// Sequence numbers of staged chunks that carry catalog state, replayed in this order
+    /// once the last chunk has arrived (`TRA-199`).
+    catalog_chunks: Vec<usize>,
+    /// Sequence numbers of staged chunks that carry keyed-table state, replayed in this
+    /// order once the last chunk has arrived (`TRA-15`).
+    keyed_chunks: Vec<usize>,
+    /// Sequence numbers of staged chunks that carry spans or scores, replayed in this order
+    /// once the last chunk has arrived (`TRA-15`).
+    data_chunks: Vec<usize>,
     fencing_term: u64,
     fencing_leader_id: u64,
     seen_traces: HashSet<TraceId>,
@@ -3339,6 +3364,7 @@ impl ShardRaftGroup {
             apply_halted: false,
             halted_at_index: None,
             halted_last_log: None,
+            metadata_error_at: None,
             peer_supported_ops: HashMap::new(),
             owned_traces,
             peer_last_ack: HashMap::new(),
@@ -3360,6 +3386,14 @@ impl ShardRaftGroup {
         rt.reset_election_deadline(cfg.election_timeout_ms, cfg.shard_id);
         let record_applied = cfg.db.prepare_raft_apply(cfg.shard_id)?;
         record_applied(persisted_applied);
+        // A lagging peer learns about deletes only from the keyed snapshot, so local SST
+        // compaction must keep the delete markers (`TRA-15`).
+        cfg.db
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .eval_lsm
+            .retain_raft_tombstones = true;
 
         Ok(Arc::new(Self {
             shard_id: cfg.shard_id,
@@ -3743,8 +3777,9 @@ impl ShardRaftGroup {
         total_len: usize,
         done: bool,
     ) -> Result<InstallSnapshotResp> {
-        // Streaming v2 chunk, applied on receipt. A decode error (e.g. raw_len > 96 MiB) falls
-        // through to the legacy path below and is answered success:false.
+        // Streaming v2 chunk: every chunk is staged on receipt and the whole payload applies
+        // with the last chunk. A decode error (e.g. raw_len > 96 MiB) falls through to the
+        // legacy path below and is answered success:false.
         if let Ok(Some(stream_chunk)) =
             SnapshotStreamChunk::try_from_bytes(&req.data, self.shard_id)
         {
@@ -3771,8 +3806,10 @@ impl ShardRaftGroup {
             let eff = rt.node.current_term.max(floor);
             let ok = req.term >= eff;
             if ok {
+                // A term that cannot be persisted is not acknowledged: the node has already
+                // stepped down, and the leader retries (`TRA-65`).
                 if req.term > rt.node.current_term {
-                    let _ = rt.node.observe_higher_term(req.term);
+                    rt.node.observe_higher_term(req.term)?;
                 } else if rt.node.role != RaftRole::Follower {
                     rt.node.role = RaftRole::Follower;
                 }
@@ -3980,8 +4017,14 @@ impl ShardRaftGroup {
         Ok(resp)
     }
 
-    /// Apply one v2 streaming snapshot chunk directly into `self.db`. Trace IDs and span keys
-    /// stay in memory across chunks until the final chunk reconciles deletions.
+    /// Stage one v2 streaming snapshot chunk on disk. Trace IDs and span keys stay in memory
+    /// across chunks until the final chunk reconciles deletions.
+    ///
+    /// No part of the payload (spans, scores, keyed tables, custom tables, built-in
+    /// extensions, databases, MVs, dictionaries) touches `self.db` before the exact last chunk
+    /// has arrived and the term has been rechecked. The staged chunks are then replayed from
+    /// disk one at a time, so a stream that stops early or is superseded never leaves a
+    /// partial install visible to reads (`TRA-15`, `TRA-199`).
     fn handle_install_stream_snapshot_chunk(
         &self,
         req: &InstallSnapshotReq,
@@ -4015,8 +4058,9 @@ impl ShardRaftGroup {
                     success: false,
                 });
             }
+            // As on the chunked path: never install under a term that could not be persisted.
             if req.term > rt.node.current_term {
-                let _ = rt.node.observe_higher_term(req.term);
+                rt.node.observe_higher_term(req.term)?;
             } else if rt.node.role != RaftRole::Follower {
                 rt.node.role = RaftRole::Follower;
             }
@@ -4044,8 +4088,8 @@ impl ShardRaftGroup {
             return Ok(resp);
         }
 
-        // Refuse the install before chunk 0 applies any spans while a local custom table is
-        // held unavailable (corrupt catalog entry): the custom-table reset would wipe its
+        // Refuse the install at chunk 0, before anything is staged, while a local custom table
+        // is held unavailable (corrupt catalog entry): the custom-table reset would wipe its
         // preserved files (`TRA-40`). `import_snapshot_chunk_bytes` re-checks on the reset.
         if chunk.chunk_seq == 0 {
             self.db
@@ -4061,6 +4105,8 @@ impl ShardRaftGroup {
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             if chunk.chunk_seq == 0 {
+                // A new stream wipes the staging dir, so no earlier session may continue into it.
+                *slot = None;
                 if staging_dir.exists() {
                     let _ = fs::remove_dir_all(&staging_dir);
                 }
@@ -4076,6 +4122,9 @@ impl ShardRaftGroup {
                         total_chunks_hint.max(1)
                     },
                     next_chunk_seq: 0,
+                    catalog_chunks: Vec::new(),
+                    keyed_chunks: Vec::new(),
+                    data_chunks: Vec::new(),
                     fencing_term: chunk.fencing_term,
                     fencing_leader_id: chunk.fencing_leader_id,
                     seen_traces: HashSet::new(),
@@ -4105,8 +4154,22 @@ impl ShardRaftGroup {
             }
         };
 
+        // Only the exact last chunk may close an install, and only the last chunk may say so.
+        // A truncated or mislabelled stream is refused before anything is staged or applied, and
+        // the session is dropped so the leader restarts from chunk 0 (`TRA-199`).
+        if chunk.chunk_seq >= session.total_chunks
+            || done != (chunk.chunk_seq + 1 == session.total_chunks)
+            || (total_chunks_hint != 0 && total_chunks_hint != session.total_chunks)
+        {
+            return Ok(InstallSnapshotResp {
+                term: cur_term,
+                success: false,
+            });
+        }
+
         // Stage the exact received chunk bytes on disk (AEAD-encrypted at rest when `key_ring` is set!) so:
-        // 1. Partial-trace deletion reconciliation can replay surviving spans one chunk file at a time, and
+        // 1. The whole payload is replayed from these files, one chunk at a time and in chunk
+        //    order, only once the whole stream has arrived (`TRA-15`, `TRA-199`), and
         // 2. If this follower later becomes leader, `persist_dir/snapshot_stream_v2/` holds real chunks!
         let snap_applied_idx = chunk.applied_index.max(req.last_included_index);
         let staged_chunk_path = staging_dir.join(format!("chunk_{:06}.bin", chunk.chunk_seq));
@@ -4118,8 +4181,19 @@ impl ShardRaftGroup {
             self.key_ring.as_ref(),
         )?;
         atomic_write_file(&staged_chunk_path, &disk_chunk)?;
+        if chunk.carries_catalog() {
+            session.catalog_chunks.push(chunk.chunk_seq);
+        }
+        if chunk.keyed_tables_json.is_some() {
+            session.keyed_chunks.push(chunk.chunk_seq);
+        }
+        if !chunk.spans.is_empty() || !chunk.scores.is_empty() {
+            session.data_chunks.push(chunk.chunk_seq);
+        }
 
-        // Incrementally apply this chunk's spans and scores immediately, freeing chunk memory!
+        // Track trace ownership and the snapshot's keys now, but keep every write staged until
+        // the last chunk: a sender that disconnects or is superseded must not leave a partial
+        // install visible to reads (`TRA-15`).
         for sp in &chunk.spans {
             session.seen_traces.insert(sp.trace_id);
             session.seen_span_traces.insert(sp.trace_id);
@@ -4129,42 +4203,8 @@ impl ShardRaftGroup {
             session.seen_traces.insert(sc.trace_id);
             session.seen_eval_keys.insert(snapshot_score_key(sc));
         }
-        if !chunk.spans.is_empty() {
-            self.db.import_stored_spans(chunk.spans)?;
-        }
-        if !chunk.scores.is_empty() {
-            self.db.put_scores(chunk.scores)?;
-        }
-        if let Some(ref ct_json) = chunk.custom_tables_json {
-            self.db.custom_tables().import_state_bytes(ct_json.as_bytes())?;
-            self.db.bump_data_generation();
-        }
-        if let Some(ref ct_chunk) = chunk.custom_tables_chunk_json {
-            self.db
-                .custom_tables()
-                .import_snapshot_chunk_bytes(ct_chunk.as_bytes())?;
-            self.db.bump_data_generation();
-        }
-        if let Some(ref kt_json) = chunk.keyed_tables_json {
-            self.db.import_snapshot_keys(kt_json, Some(&mut session.seen_eval_keys))?;
-        }
-        if let Some(ref ext_json) = chunk.builtin_schema_extensions_json {
-            self.db
-                .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
-        }
-        if let Some(ref db_json) = chunk.databases_json {
-            self.db.replace_databases_bytes(db_json.as_bytes())?;
-        }
-        if let Some(ref mv_json) = chunk.mv_catalog_json {
-            self.db.mv_catalog().import_state_bytes(mv_json.as_bytes())?;
-            self.db.bump_data_generation();
-        }
-        if let Some(ref dict_json) = chunk.dictionaries_json {
-            self.db
-                .dictionaries()
-                .import_state_bytes(dict_json.as_bytes())?;
-            self.db.bump_data_generation();
-        }
+        // The rows are on disk; free the decoded chunk before any replay below.
+        drop(chunk);
         session.next_chunk_seq += 1;
 
         if !done && session.next_chunk_seq < session.total_chunks {
@@ -4192,6 +4232,22 @@ impl ShardRaftGroup {
                     success: false,
                 });
             }
+
+            // Every chunk is now staged and the term has been rechecked, so the payload is
+            // applied only from here on, from disk, one chunk at a time and in chunk order. A
+            // stream that stopped early or was restarted at chunk 0 left local reads untouched
+            // (`TRA-15`, `TRA-199`).
+            //
+            // Keyed state goes first, as in a single-payload install: it adds the leader's live
+            // overlay keys to `seen_eval_keys`, which the trace purge below must keep.
+            for &seq in &session.keyed_chunks {
+                let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                if let Some(ref kt_json) = part.keyed_tables_json {
+                    self.db
+                        .import_snapshot_keys(kt_json, Some(&mut session.seen_eval_keys))?;
+                }
+            }
+
             let mut stale_full_traces: HashSet<TraceId> = HashSet::new();
             let mut partially_deleted_traces: HashSet<TraceId> = HashSet::new();
             let mut candidate_traces: HashSet<TraceId> = rt.owned_traces.clone();
@@ -4218,45 +4274,33 @@ impl ShardRaftGroup {
             for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
                 self.db.purge_trace_except(tid, Some(&session.seen_eval_keys))?;
             }
-            if !partially_deleted_traces.is_empty() {
-                // Replay ONLY surviving spans for partially deleted traces by streaming the
-                // staged chunk files one at a time instead of buffering the full snapshot.
-                for seq in 0..session.next_chunk_seq {
-                    let cpath = staging_dir.join(format!("chunk_{seq:06}.bin"));
-                    let raw_cbytes = fs::read(&cpath)?;
-                    let cbytes = decrypt_snapshot_chunk_from_disk(
-                        self.shard_id,
-                        snap_applied_idx,
-                        seq,
-                        &raw_cbytes,
-                        self.key_ring.as_ref(),
-                    )?;
-                    if let Some(re_chunk) =
-                        SnapshotStreamChunk::try_from_bytes(&cbytes, self.shard_id)?
-                    {
-                        let keep_spans: Vec<Span> = re_chunk
-                            .spans
-                            .into_iter()
-                            .filter(|sp| partially_deleted_traces.contains(&sp.trace_id))
-                            .collect();
-                        if !keep_spans.is_empty() {
-                            self.db.import_stored_spans(keep_spans)?;
-                        }
-                    }
+
+            // Spans and scores replay after the purge, so the surviving spans of a partially
+            // deleted trace come back with the rest of the snapshot.
+            for &seq in &session.data_chunks {
+                let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                if !part.spans.is_empty() {
+                    self.db.import_stored_spans(part.spans)?;
                 }
+                if !part.scores.is_empty() {
+                    self.db.put_scores(part.scores)?;
+                }
+            }
+
+            // The catalog replays last, in chunk order (`TRA-199`).
+            for &seq in &session.catalog_chunks {
+                let part = self.read_staged_stream_chunk(&staging_dir, snap_applied_idx, seq)?;
+                self.apply_stream_snapshot_catalog(&part)?;
             }
 
             // Atomically promote staged `snapshot_stream_v2.incoming/` into an immutable versioned
             // `snapshot_stream_v2/snap_<idx>_<nonce>/` dir so concurrent readers NEVER hit ENOENT!
-            let final_dir = promote_snapshot_stream_dir(
-                &self.persist_dir,
-                &staging_dir,
-                chunk.applied_index.max(req.last_included_index),
-            )?;
+            let final_dir =
+                promote_snapshot_stream_dir(&self.persist_dir, &staging_dir, snap_applied_idx)?;
 
             let manifest = SnapshotStreamManifest {
                 shard_id: self.shard_id,
-                applied_index: chunk.applied_index.max(req.last_included_index),
+                applied_index: snap_applied_idx,
                 fencing_term: session.fencing_term,
                 fencing_leader_id: session.fencing_leader_id,
                 chunk_count: session.next_chunk_seq,
@@ -4314,6 +4358,60 @@ impl ShardRaftGroup {
             let _ = self.apply_committed();
         }
         Ok(resp)
+    }
+
+    /// Read back and decode one chunk that `handle_install_stream_snapshot_chunk` staged under
+    /// `staging_dir`, so a complete stream replays one bounded chunk at a time (`TRA-15`).
+    fn read_staged_stream_chunk(
+        &self,
+        staging_dir: &Path,
+        snap_applied_idx: u64,
+        seq: usize,
+    ) -> Result<SnapshotStreamChunk> {
+        let raw = fs::read(staging_dir.join(format!("chunk_{seq:06}.bin")))?;
+        let bytes = decrypt_snapshot_chunk_from_disk(
+            self.shard_id,
+            snap_applied_idx,
+            seq,
+            &raw,
+            self.key_ring.as_ref(),
+        )?;
+        SnapshotStreamChunk::try_from_bytes(&bytes, self.shard_id)?.ok_or_else(|| {
+            DbError::Corruption(format!("staged snapshot chunk {seq} is not a stream chunk"))
+        })
+    }
+
+    /// Apply the catalog parts of one staged stream chunk, in the order a single chunk always
+    /// used. Called only from the last chunk of a complete stream (`TRA-199`).
+    fn apply_stream_snapshot_catalog(&self, part: &SnapshotStreamChunk) -> Result<()> {
+        if let Some(ref ct_json) = part.custom_tables_json {
+            self.db.custom_tables().import_state_bytes(ct_json.as_bytes())?;
+            self.db.bump_data_generation();
+        }
+        if let Some(ref ct_chunk) = part.custom_tables_chunk_json {
+            self.db
+                .custom_tables()
+                .import_snapshot_chunk_bytes(ct_chunk.as_bytes())?;
+            self.db.bump_data_generation();
+        }
+        if let Some(ref ext_json) = part.builtin_schema_extensions_json {
+            self.db
+                .replace_builtin_schema_extensions_bytes(ext_json.as_bytes())?;
+        }
+        if let Some(ref db_json) = part.databases_json {
+            self.db.replace_databases_bytes(db_json.as_bytes())?;
+        }
+        if let Some(ref mv_json) = part.mv_catalog_json {
+            self.db.mv_catalog().import_state_bytes(mv_json.as_bytes())?;
+            self.db.bump_data_generation();
+        }
+        if let Some(ref dict_json) = part.dictionaries_json {
+            self.db
+                .dictionaries()
+                .import_state_bytes(dict_json.as_bytes())?;
+            self.db.bump_data_generation();
+        }
+        Ok(())
     }
 
     fn install_snapshot_into_db(
@@ -4422,6 +4520,46 @@ impl ShardRaftGroup {
         Ok(snap_all_traces)
     }
 
+    /// Report a failed fence or applied-watermark write in `last_apply_error` (`TRA-65`). The
+    /// caller returns before publishing the watermark, so the next apply pass retries the same
+    /// entries. Retries while the durable watermark stays put are counted once and logged at
+    /// most once a minute, like a halt. A later entry that halted in the same pass is named
+    /// here and counted by the halt accounting once the watermark is written.
+    fn report_metadata_error(
+        &self,
+        rt: &mut ShardRaftRuntime,
+        message: String,
+        halted: Option<&(u64, u64, bool, DbError)>,
+    ) {
+        let stuck_at = rt.persisted_applied_index;
+        let now = Instant::now();
+        let (repeated, should_log) = match rt.metadata_error_at {
+            Some((at, last)) if at == stuck_at => {
+                (true, now.duration_since(last) >= Duration::from_secs(60))
+            }
+            _ => (false, true),
+        };
+        if !repeated {
+            MULTI_RAFT_APPLY_ERRORS_TOTAL.fetch_add(1, Ordering::Relaxed);
+            rt.apply_error_count = rt.apply_error_count.saturating_add(1);
+        }
+        let message = match halted {
+            Some((idx, term, _, err)) => {
+                format!("{message}; apply also halted at index={idx} term={term}: {err}")
+            }
+            None => message,
+        };
+        if should_log {
+            rt.metadata_error_at = Some((stuck_at, now));
+            eprintln!(
+                "[trajectdb][multi-raft][shard={}][node={}] Raft metadata write failed: {message}",
+                self.shard_id, self.node_id
+            );
+        }
+        rt.last_apply_error = Some(message);
+        self.commit_cv.notify_all();
+    }
+
     /// Apply all committed Raft log entries `(persisted_applied_index + 1 ..= commit_index)`
     /// in exact log index order to the local `TrajectDb`.
     ///
@@ -4475,7 +4613,8 @@ impl ShardRaftGroup {
         let mut total_spans_applied = 0usize;
         let mut last_idx = 0u64;
         let mut max_effective_term = cur_term;
-        let mut max_fence_bump: Option<u64> = None;
+        // `(index, term)` of the highest committed fence in this batch.
+        let mut max_fence_bump: Option<(u64, u64)> = None;
         let mut applied_pairs: Vec<(u64, u64)> = Vec::with_capacity(entries.len());
         let mut applied_errors_batch: Vec<(u64, AppliedEntryError)> = Vec::new();
         let mut applied_http_responses_batch: Vec<(u64, (u16, Vec<u8>))> = Vec::new();
@@ -4493,8 +4632,10 @@ impl ShardRaftGroup {
                     max_effective_term = max_effective_term
                         .max(entry.term)
                         .max(outcome.fence_bump.unwrap_or(0));
-                    if let Some(bt) = outcome.fence_bump {
-                        max_fence_bump = Some(max_fence_bump.map_or(bt, |prev| prev.max(bt)));
+                    if let Some(bt) = outcome.fence_bump
+                        && max_fence_bump.is_none_or(|(_, prev)| bt > prev)
+                    {
+                        max_fence_bump = Some((entry.index, bt));
                     }
                     added_traces.extend(outcome.added_traces);
                     if let Some(del_tid) = outcome.removed_trace {
@@ -4570,7 +4711,36 @@ impl ShardRaftGroup {
                     &delta_removed,
                 )?;
             }
-            persist_applied_index(&self.persist_dir.join("applied_index.state"), last_idx)?;
+            // A committed fence must be durable in `raft_meta.state` before its applied
+            // watermark (`TRA-65`). If either write fails, return before publishing the
+            // watermark so `applied_index.state` stays put and the next pass retries these
+            // entries, and show the failure in `last_apply_error`. A fence above
+            // `MAX_RAFT_TERM`, which only an older build could have committed, cannot become a
+            // Raft term and is still skipped here so such a log keeps applying.
+            if let Some((fence_idx, fence_term)) = max_fence_bump
+                && fence_term <= MAX_RAFT_TERM
+            {
+                let mut rt = self
+                    .runtime
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if let Err(err) = rt.node.observe_higher_term(fence_term) {
+                    let message = format!("index={fence_idx} fence term={fence_term}: {err}");
+                    self.report_metadata_error(&mut rt, message, halted_err.as_ref());
+                    return Err(err);
+                }
+            }
+            if let Err(err) =
+                persist_applied_index(&self.persist_dir.join("applied_index.state"), last_idx)
+            {
+                let mut rt = self
+                    .runtime
+                    .lock()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let message = format!("index={last_idx} applied watermark: {err}");
+                self.report_metadata_error(&mut rt, message, halted_err.as_ref());
+                return Err(err);
+            }
             record_applied(last_idx);
             self.record_observed_term(max_effective_term, leader_id, last_idx);
             {
@@ -4595,16 +4765,12 @@ impl ShardRaftGroup {
                 }
                 rt.in_flight_custom_ops.retain(|_, &mut (idx, _)| idx > last_idx);
                 rt.locally_proposed_entries.retain(|&idx, _| idx > last_idx);
+                rt.metadata_error_at = None;
                 if halted_err.is_none() {
                     rt.last_apply_error = None;
                     rt.apply_halted = false;
                     rt.halted_at_index = None;
                     rt.halted_last_log = None;
-                }
-                if let Some(bump_term) = max_fence_bump
-                    && bump_term > rt.node.current_term
-                {
-                    let _ = rt.node.observe_higher_term(bump_term);
                 }
                 // Bound the per-index applied history, oldest first, but never evict an
                 // `ApplyLocalHttpWrite` index whose local proposer has not read its outcome yet
@@ -6114,6 +6280,29 @@ impl ShardRaftGroup {
         Ok(())
     }
 
+    /// Reject a proposal whose fencing `term` is stale. A stale caller alone does not retire a
+    /// healthy leader, but if this leader's own term has also been superseded it steps down here,
+    /// even though the proposal returns early (`TRA-65`).
+    fn check_proposal_fence(&self, term: u64) -> Result<()> {
+        if let Err(err) = self.validate_fencing_term(term, None) {
+            let mut rt = self
+                .runtime
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if rt.node.role == RaftRole::Leader
+                && self
+                    .validate_fencing_term(rt.node.current_term, Some(self.node_id))
+                    .is_err()
+            {
+                rt.node.step_down_quorum_lost();
+                rt.cancel_pre_vote();
+                self.commit_cv.notify_all();
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Locally append a command on the Leader (returns `Ok(Err(NotLeader))` on non-leaders,
     /// or `Err("stale leader fencing token rejected")` if fenced!).
     pub fn propose_cmd_local(
@@ -6123,10 +6312,10 @@ impl ShardRaftGroup {
     ) -> Result<std::result::Result<(u64, u64, usize), NotLeader>> {
         // Hard-reject stale explicit fencing token EVEN on followers!
         if let Some(ft) = expected_fencing_term {
-            self.validate_fencing_term(ft, None)?;
+            self.check_proposal_fence(ft)?;
         }
         if let MultiRaftCmd::EpochFence { new_term } = cmd {
-            self.validate_fencing_term(new_term, None)?;
+            self.check_proposal_fence(new_term)?;
             // A committed `EpochFence` raises the term on every replica when it applies
             // (`fence_bump` -> `observe_higher_term`), so bound `new_term` here, before the log,
             // by the same `MAX_RAFT_TERM` and single-RPC `MAX_RAFT_TERM_JUMP` window that peer
@@ -6219,6 +6408,9 @@ impl ShardRaftGroup {
                 // TRA-276: refuse an incremental view body the view cannot compute per row here;
                 // apply skips that check so committed entries keep applying the same way.
                 crate::query::executor::pre_check_incremental_mv_create(&stmt)?;
+                // Unknown functions in `MATERIALIZED` / `ALIAS` column expressions are refused
+                // here; apply skips that check so committed entries keep applying the same way.
+                crate::query::executor::pre_check_computed_column_functions(&stmt)?;
                 // Materialize volatile functions (`now()`, `now64(...)`, `generateUUIDv4()`)
                 // once on the leader before proposing so all replicas apply identical values
                 // (e.g. `ALTER TABLE ... UPDATE col = now()`).
@@ -6529,15 +6721,18 @@ impl ShardRaftGroup {
                 )));
             }
             let cur_term = rt.node.current_term;
-            if let Some(ft) = expected_fencing_term {
-                if ft < cur_term {
-                    return Err(DbError::Storage(format!(
-                        "{STALE_FENCING_MSG}: shard {} expected_fencing_term={ft} < current_term={cur_term}",
-                        self.shard_id
-                    )));
-                }
-                self.validate_fencing_term(cur_term, Some(self.node_id))?;
-            } else if let Err(_superseded) = self.validate_fencing_term(cur_term, Some(self.node_id)) {
+            if let Some(ft) = expected_fencing_term
+                && ft < cur_term
+            {
+                return Err(DbError::Storage(format!(
+                    "{STALE_FENCING_MSG}: shard {} expected_fencing_term={ft} < current_term={cur_term}",
+                    self.shard_id
+                )));
+            }
+            if self
+                .validate_fencing_term(cur_term, Some(self.node_id))
+                .is_err()
+            {
                 // Leader was superseded by a strictly higher term on FencingGuard: step down cleanly
                 // and return NotLeader so ShardLeaderRouter transparently redirects to the new leader!
                 let highest = self.fencing_guard.highest_term(self.shard_id).max(
@@ -6546,11 +6741,14 @@ impl ShardRaftGroup {
                         .map(|g| g.highest_term(self.shard_id))
                         .unwrap_or(0),
                 );
-                if highest > cur_term {
-                    let _ = rt.node.observe_higher_term(highest);
-                } else {
-                    rt.node.step_down_quorum_lost();
-                }
+                // Retire first: even if the superseding term cannot be recorded (out of range or
+                // a failed write), this node must stop acting as the current leader (`TRA-65`).
+                rt.node.step_down_quorum_lost();
+                rt.cancel_pre_vote();
+                self.commit_cv.notify_all();
+                rt.node.observe_higher_term(highest).map_err(|err| {
+                    DbError::Storage(format!("cannot record superseding fence: {err}"))
+                })?;
                 let hint_lid = self
                     .external_fencing_guard
                     .as_ref()
@@ -6590,7 +6788,11 @@ impl ShardRaftGroup {
                     "Multi-Raft command encoded size ({encoded_est} bytes) exceeds AppendEntries RPC cap ({MAX_APPEND_ENTRIES_ENCODED_BYTES} bytes); split the write into smaller batches"
                 )));
             }
-            let idx = rt.node.propose(cmd_bytes)?;
+            // A leader whose log is exhausted retires inside `propose`: wake its waiters.
+            let idx = rt
+                .node
+                .propose(cmd_bytes)
+                .inspect_err(|_| self.commit_cv.notify_all())?;
             if let Some(oid) = custom_op_id {
                 rt.in_flight_custom_ops.insert(oid, (idx, cur_term));
             }
@@ -6693,7 +6895,13 @@ impl ShardRaftGroup {
                     self.shard_id
                 )));
             }
-            if rt.node.role != RaftRole::Leader || rt.node.current_term != proposed_term {
+            // A committed fence can retire this leader before the batch holding `target_idx`
+            // publishes its applied watermark. The entry is still committed (`TRA-65`).
+            let committed = rt.node.commit_index >= target_idx
+                && rt.node.term_at(target_idx) == proposed_term;
+            if !committed
+                && (rt.node.role != RaftRole::Leader || rt.node.current_term != proposed_term)
+            {
                 return Err(DbError::Storage(format!(
                     "shard {} leader stepped down before proposal index {target_idx} committed",
                     self.shard_id
@@ -6701,6 +6909,12 @@ impl ShardRaftGroup {
             }
             let now = Instant::now();
             if now >= deadline {
+                if committed {
+                    return Err(DbError::Timeout(format!(
+                        "shard {} index {target_idx} committed but not yet applied",
+                        self.shard_id
+                    )));
+                }
                 return Err(DbError::Timeout(format!(
                     "shard {} quorum commit timed out waiting for index {target_idx}",
                     self.shard_id
@@ -6726,7 +6940,7 @@ impl ShardRaftGroup {
         let new_term = rt.node.current_term;
         let became_single_leader = rt.node.role == RaftRole::Leader;
         if became_single_leader {
-            rt.on_became_leader();
+            rt.on_became_leader()?;
         }
         drop(rt);
         if became_single_leader {
@@ -6887,7 +7101,7 @@ impl ShardRaftGroup {
             rt.vote_sent_term.clear();
             let won = rt.node.role == RaftRole::Leader;
             if won {
-                rt.on_became_leader();
+                rt.on_became_leader()?;
             }
             (true, rt.node.current_term, rt.node.role, won)
         };
@@ -6946,17 +7160,20 @@ impl ShardRaftGroup {
                             rt.reset_election_deadline(self.election_timeout_ms, self.shard_id);
                         } else if rt.node.peers.is_empty() {
                             rt.reset_election_deadline(self.election_timeout_ms, self.shard_id);
-                            if rt.node.start_election().is_ok() && rt.node.role == RaftRole::Leader {
-                                rt.on_became_leader();
+                            if rt.node.start_election().is_ok()
+                                && rt.node.role == RaftRole::Leader
+                                && rt.on_became_leader().is_ok()
+                            {
                                 became_single_leader_term = Some(rt.node.current_term);
                                 notify_commit = true;
                             }
                         } else {
                             // Raft §9.6 Pre-Vote: verify quorum availability & log freshness
                             // BEFORE incrementing `current_term` so restarted/lagging or
-                            // partitioned nodes NEVER disrupt a healthy leader!
+                            // partitioned nodes NEVER disrupt a healthy leader! An exhausted
+                            // node does not open a round, so there is nothing to send.
                             rt.start_pre_vote(self.election_timeout_ms, self.shard_id);
-                            wake_peers = true;
+                            wake_peers = rt.pre_vote_active;
                         }
                     }
                 }
@@ -7048,8 +7265,13 @@ impl ShardRaftGroup {
                 return false;
             }
             if resp.term > rt.node.current_term {
-                let _ = rt.node.observe_higher_term(resp.term);
                 rt.cancel_pre_vote();
+                // A higher term that cannot be persisted is neither adopted nor recorded in the
+                // fencing guard; the node has already stepped down (`TRA-65`).
+                if rt.node.observe_higher_term(resp.term).is_err() {
+                    self.commit_cv.notify_all();
+                    return false;
+                }
                 (false, rt.node.current_term, false)
             } else if rt.pre_vote_active
                 && rt.pre_vote_round == round
@@ -7063,8 +7285,8 @@ impl ShardRaftGroup {
                     if rt.node.start_election().is_ok() {
                         rt.vote_sent_term.clear();
                         let won = rt.node.role == RaftRole::Leader;
-                        if won {
-                            rt.on_became_leader();
+                        if won && rt.on_became_leader().is_err() {
+                            return false;
                         }
                         (true, rt.node.current_term, won)
                     } else {
@@ -7104,8 +7326,7 @@ impl ShardRaftGroup {
                 .node
                 .handle_vote_response(peer_id, resp)
                 .unwrap_or(false);
-            if won && prev_role != RaftRole::Leader {
-                rt.on_became_leader();
+            if won && prev_role != RaftRole::Leader && rt.on_became_leader().is_ok() {
                 (true, rt.node.current_term, resp_term_in_window)
             } else {
                 if rt.node.role == RaftRole::Follower && prev_role != RaftRole::Follower {
@@ -11009,7 +11230,9 @@ fn pre_check_http_write_container_text(
             crate::query::executor::pre_check_container_text(db, &stmt)?;
             // TRA-276: an incremental view body sent over HTTP gets the same leader-side check
             // as `ExecuteDdl`; apply skips it so committed entries keep applying the same way.
-            crate::query::executor::pre_check_incremental_mv_create(&stmt)
+            crate::query::executor::pre_check_incremental_mv_create(&stmt)?;
+            // Likewise for function names in `MATERIALIZED` / `ALIAS` column expressions.
+            crate::query::executor::pre_check_computed_column_functions(&stmt)
         }
         Err(_) => Ok(()),
     }
@@ -12525,6 +12748,79 @@ mod tests {
             drop(group);
             let _ = fs::remove_dir_all(dir);
         }
+        Ok(())
+    }
+
+    /// TRA-15: spans, scores and keyed tables of a streamed snapshot stay staged on disk, out of
+    /// every read, until the last chunk arrives. Then they all install together.
+    #[test]
+    fn streamed_snapshot_stages_every_payload_until_the_last_chunk() -> Result<()> {
+        let dir = temp_dir("stream_staged_payload");
+        let src_dir = temp_dir("stream_staged_payload_src");
+        let keyed_tables_json = {
+            let src = TrajectDb::open(DbConfig::new(src_dir.join("db")))?;
+            src.put_memory(crate::memory::MemoryRecord::from_json(&json::parse(
+                r#"{"memory_id":"staged","content":"tea","recorded_ns":1760000000000000000}"#,
+            )?)?)?;
+            src.export_keyed_tables_json()?
+        };
+        let _ = fs::remove_dir_all(&src_dir);
+        assert!(keyed_tables_json.is_some(), "the source must export its memory");
+
+        let group = purge_test_group(&dir)?;
+        let db = &group.db;
+        let tid = TraceId::new_random();
+        let spans = normalize_spans_for_replication(vec![Span {
+            trace_id: tid,
+            span_id: SpanId::new_random(),
+            ..Span::default()
+        }]);
+        let scores = normalize_scores_for_replication(vec![EvalScore::from_json(&json::parse(
+            &format!(
+                r#"{{"score_id":"staged","trace_id":"{}","name":"acc","value":0.5}}"#,
+                tid.to_hex()
+            ),
+        )?)?]);
+        // Chunk 0 carries rows, chunk 1 keyed tables, chunk 2 closes the stream. As a current
+        // leader writes them, in-chunk `total_chunks` is 0 so the envelope count applies.
+        let req = |seq: usize,
+                   spans: Vec<Span>,
+                   scores: Vec<EvalScore>,
+                   keyed_tables_json: Option<String>| {
+            let chunk = SnapshotStreamChunk {
+                snapshot_format_version: 2,
+                shard_id: 7, chunk_seq: seq, total_chunks: 0, applied_index: 2,
+                fencing_term: 1, fencing_leader_id: 2, spans, scores,
+                custom_tables_json: None, custom_tables_chunk_json: None, keyed_tables_json,
+                builtin_schema_extensions_json: None, databases_json: None,
+                mv_catalog_json: None, dictionaries_json: None,
+            };
+            InstallSnapshotReq {
+                term: 1, leader_id: 2, last_included_index: 2, last_included_term: 1,
+                data: chunk.to_bytes(),
+            }
+        };
+        let count = |table: &str| -> Result<Option<i64>> {
+            Ok(db.query(&format!("SELECT count() FROM {table}"))?.rows[0][0].as_i64())
+        };
+
+        let first = req(0, spans, scores, None);
+        assert!(group.handle_install_snapshot_chunk(&first, 0, 3, false)?.success);
+        let second = req(1, Vec::new(), Vec::new(), keyed_tables_json);
+        assert!(group.handle_install_snapshot_chunk(&second, 1, 3, false)?.success);
+        for table in ["spans", "scores", "memories"] {
+            assert_eq!(count(table)?, Some(0), "{table} visible before the last chunk");
+        }
+        assert_eq!(group.status()?.snapshot_index, 0);
+
+        let last = req(2, Vec::new(), Vec::new(), None);
+        assert!(group.handle_install_snapshot_chunk(&last, 2, 3, true)?.success);
+        for table in ["spans", "scores", "memories"] {
+            assert_eq!(count(table)?, Some(1), "{table} not installed by the last chunk");
+        }
+        assert_eq!(group.status()?.snapshot_index, 2);
+        drop(group);
+        let _ = fs::remove_dir_all(dir);
         Ok(())
     }
 
@@ -16250,5 +16546,299 @@ mod tests {
         let rw_alt = rewrite_volatile_sql_calls(alt);
         assert!(!rw_alt.contains("now()"), "got {rw_alt}");
         assert!(!rw_alt.contains("generateUUIDv4()"), "got {rw_alt}");
+    }
+
+    /// TRA-65: a leader superseded by an external fence too wide to become a Raft term still
+    /// retires on its next proposal. Its own term, log and metadata stay as they were, and the
+    /// wider fence is kept, not narrowed.
+    #[test]
+    fn tra65_superseded_leader_retires_without_narrowing_external_fence() {
+        let dir = temp_dir("tra65_superseded_leader");
+        let group = purge_test_group(&dir).unwrap();
+        group.trigger_election().unwrap();
+        let before = group.status().unwrap();
+        assert_eq!(before.role, RaftRole::Leader);
+        let metadata = group.persist_dir.join("raft_meta.state");
+        let saved = fs::read(&metadata).unwrap();
+        group
+            .fencing_guard()
+            .observe_leader(7, u64::MAX, 9, 1)
+            .unwrap();
+        let res = group.propose_cmd_local(MultiRaftCmd::Noop, None);
+        assert!(!matches!(res, Ok(Ok(_))), "{res:?}");
+        let after = group.status().unwrap();
+        assert_eq!(after.role, RaftRole::Follower);
+        assert_eq!(after.current_term, before.current_term);
+        assert_eq!(after.log_len, before.log_len);
+        assert_eq!(fs::read(&metadata).unwrap(), saved);
+        assert_eq!(group.fencing_guard().highest_term(7), u64::MAX);
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-65: a caller with a stale fencing token is refused without retiring a current leader,
+    /// but a leader whose own term has been superseded steps down on that refusal.
+    #[test]
+    fn tra65_explicit_stale_caller_does_not_retire_a_current_leader() {
+        let dir = temp_dir("tra65_stale_caller");
+        let group = purge_test_group(&dir).unwrap();
+        group.trigger_election().unwrap();
+        let before = group.status().unwrap();
+        assert!(group.propose_cmd_local(MultiRaftCmd::Noop, Some(0)).is_err());
+        assert_eq!(group.status().unwrap().role, RaftRole::Leader);
+        group
+            .fencing_guard()
+            .observe_leader(7, u64::MAX, 9, 1)
+            .unwrap();
+        assert!(group
+            .propose_cmd_local(MultiRaftCmd::Noop, Some(before.current_term))
+            .is_err());
+        let after = group.status().unwrap();
+        assert_eq!(after.role, RaftRole::Follower);
+        assert_eq!(after.current_term, before.current_term);
+        assert_eq!(after.log_len, before.log_len);
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-65: a committed `EpochFence` is written to `raft_meta.state` before its applied index.
+    /// When that write fails, `applied_index.state` does not move and the entry applies again
+    /// on the next pass.
+    #[test]
+    fn tra65_failed_fence_metadata_write_leaves_apply_pending() {
+        let dir = temp_dir("tra65_fence_pending");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let open = || {
+            ShardRaftGroup::open(ShardRaftConfig::new(
+                7,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.clone(),
+                db.clone(),
+            ))
+            .unwrap()
+        };
+        let group = open();
+        group.trigger_election().unwrap();
+        let before = group.status().unwrap();
+        let metadata = group.persist_dir.join("raft_meta.state");
+        let watermark = group.persist_dir.join("applied_index.state");
+        let original = (fs::read(&metadata).unwrap(), fs::read(&watermark).unwrap());
+        // A directory where the staging file goes makes the term write fail before its rename.
+        let staging = group.persist_dir.join("raft_meta.tmp");
+        fs::create_dir(&staging).unwrap();
+        let cmd = MultiRaftCmd::EpochFence {
+            new_term: before.current_term + 1,
+        };
+        let res = group.propose_cmd_local(cmd, None);
+        assert!(matches!(res, Err(DbError::Io(_))), "{res:?}");
+        let after = group.status().unwrap();
+        assert_eq!(after.role, RaftRole::Follower);
+        assert_eq!(after.current_term, before.current_term);
+        assert_eq!(after.commit_index, before.commit_index + 1);
+        assert_eq!(after.last_applied, before.last_applied);
+        assert_eq!(
+            (fs::read(&metadata).unwrap(), fs::read(&watermark).unwrap()),
+            original
+        );
+
+        fs::remove_dir(&staging).unwrap();
+        group.apply_committed().unwrap();
+        drop(group);
+        let reopened = open();
+        let restored = reopened.status().unwrap();
+        assert_eq!(restored.last_applied, after.commit_index);
+        assert_eq!(restored.current_term, before.current_term + 1);
+        drop(reopened);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-65: a node whose term range is exhausted gives up its campaign instead of opening a
+    /// pre-vote round for a term it can never use.
+    #[test]
+    fn tra65_pre_vote_exhaustion_cancels_campaign() {
+        let dir = temp_dir("tra65_pre_vote_exhausted");
+        let group = purge_test_group(&dir).unwrap();
+        {
+            let mut rt = group.runtime.lock().unwrap();
+            rt.start_pre_vote(200, 7);
+            assert!(rt.pre_vote_active);
+            assert_eq!(rt.pre_vote_term, rt.node.current_term + 1);
+            rt.node.current_term = MAX_RAFT_TERM;
+            rt.node.role = RaftRole::Candidate;
+            rt.start_pre_vote(200, 7);
+            assert!(!rt.pre_vote_active);
+            assert_eq!(rt.node.role, RaftRole::Follower);
+            assert_eq!(rt.node.current_term, MAX_RAFT_TERM);
+            assert!(rt.pre_votes_granted.is_empty());
+        }
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-65: a new leader that cannot append its current-term no-op steps down instead of
+    /// leading without it, and wins normally once the log is writable again.
+    #[test]
+    fn tra65_leader_without_noop_barrier_steps_down() {
+        let dir = temp_dir("tra65_noop_barrier");
+        let group = purge_test_group(&dir).unwrap();
+        // A directory in place of the log file makes the no-op append fail.
+        let log_path = group.persist_dir.join("raft_log.bin");
+        fs::create_dir(&log_path).unwrap();
+        assert!(group.trigger_election().is_err());
+        let st = group.status().unwrap();
+        assert_eq!(st.role, RaftRole::Follower);
+        assert_eq!(st.leader_id, None);
+        assert_eq!(st.log_len, 0);
+        assert!(!group.wait_leader_state_machine_caught_up(Duration::from_millis(10)));
+
+        fs::remove_dir(&log_path).unwrap();
+        group.trigger_election().unwrap();
+        let st = group.status().unwrap();
+        assert_eq!(st.role, RaftRole::Leader);
+        assert_eq!(st.log_len, 1);
+        assert!(group.wait_leader_state_machine_caught_up(Duration::from_secs(2)));
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-65: a committed fence is durable before its applied watermark. A failed fence write
+    /// leaves the term, the watermark and `last_applied` unchanged, names the fence and a later
+    /// halted entry in `last_apply_error`, and is counted once across retries. Once storage is
+    /// writable again, the next pass writes the fenced term and then the watermark.
+    #[test]
+    fn tra65_fence_write_failure_keeps_batch_pending_and_visible() -> Result<()> {
+        let dir = temp_dir("tra65_fence_write");
+        let group = purge_test_group(&dir)?;
+        group.trigger_election()?;
+        let original = group.status()?;
+        let fence_term = original.current_term + 1;
+        let index = {
+            let mut rt = group.runtime.lock().unwrap();
+            let fence = MultiRaftCmd::EpochFence {
+                new_term: fence_term,
+            };
+            let index = rt.node.propose(fence.to_bytes())?;
+            rt.node.propose(b"invalid".to_vec())?;
+            index
+        };
+        // Make publication of the fenced term fail before the rename on this disposable store.
+        let staging = group.persist_dir.join("raft_meta.tmp");
+        fs::create_dir(&staging)?;
+        for pass in 0..2 {
+            let res = group.apply_committed();
+            assert!(matches!(res, Err(DbError::Io(_))), "pass {pass}: {res:?}");
+            let status = group.status()?;
+            assert_eq!(status.last_applied, original.last_applied, "pass {pass}");
+            assert_eq!(
+                status.current_term, original.current_term,
+                "pass {pass}: a failed fence write must not adopt the term in memory"
+            );
+            assert_eq!(
+                status.apply_error_count,
+                original.apply_error_count + 1,
+                "pass {pass}: retries at the same watermark are counted once"
+            );
+            let error = status.last_apply_error.unwrap_or_default();
+            assert!(
+                error.contains(&format!("index={index} fence term={fence_term}"))
+                    && error.contains("I/O error"),
+                "pass {pass}: {error}"
+            );
+            assert!(
+                error.contains(&format!("halted at index={}", index + 1)),
+                "pass {pass}: {error}"
+            );
+            if pass == 0 {
+                // An election while the fenced term is unwritten must not adopt a newer term in
+                // memory either, or the next pass would take the fence as already durable.
+                assert!(group.trigger_election().is_err());
+            }
+        }
+        fs::remove_dir(&staging)?;
+        assert!(
+            group.apply_committed().is_err(),
+            "the undecodable entry still halts apply"
+        );
+        assert_eq!(group.last_applied_index(), index);
+        assert_eq!(group.status()?.current_term, fence_term);
+        let meta = fs::read_to_string(group.persist_dir.join("raft_meta.state"))?;
+        assert!(meta.starts_with(&format!("term={fence_term}\n")), "{meta}");
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// TRA-65: a failed applied-watermark write is reported in `last_apply_error` until a later
+    /// pass writes the watermark.
+    #[test]
+    fn tra65_watermark_write_failure_is_visible_until_recovery() -> Result<()> {
+        let dir = temp_dir("tra65_watermark_write");
+        let group = purge_test_group(&dir)?;
+        group.trigger_election()?;
+        let before = group.status()?;
+        // `applied_index.state` is published through `applied_index.tmp`.
+        let staging = group.persist_dir.join("applied_index.tmp");
+        fs::create_dir(&staging)?;
+        assert!(group.propose_cmd_local(MultiRaftCmd::Noop, None).is_err());
+        let after = group.status()?;
+        assert_eq!(after.last_applied, before.last_applied);
+        assert_eq!(after.apply_error_count, before.apply_error_count + 1);
+        let error = after.last_apply_error.unwrap_or_default();
+        assert!(
+            error.contains(&format!("index={} applied watermark", before.commit_index + 1)),
+            "{error}"
+        );
+        fs::remove_dir(&staging)?;
+        group.apply_committed()?;
+        let recovered = group.status()?;
+        assert!(
+            recovered.last_apply_error.is_none(),
+            "{:?}",
+            recovered.last_apply_error
+        );
+        assert_eq!(recovered.last_applied, before.last_applied + 1);
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// TRA-65: a fence committed in the same batch can retire the leader before the batch's
+    /// watermark is published. `wait_for_commit` reports such an entry as committed but not yet
+    /// applied, never as lost to a step-down, and returns its receipt once it applies.
+    #[test]
+    fn tra65_committed_wait_survives_fence_stepdown() -> Result<()> {
+        let dir = temp_dir("tra65_committed_wait");
+        let group = purge_test_group(&dir)?;
+        group.trigger_election()?;
+        let (index, term) = {
+            let mut rt = group.runtime.lock().unwrap();
+            let term = rt.node.current_term;
+            let index = rt.node.propose(MultiRaftCmd::Noop.to_bytes())?;
+            let fence = MultiRaftCmd::EpochFence { new_term: term + 1 };
+            assert_eq!(rt.node.propose(fence.to_bytes())?, index + 1);
+            // Model the interval between durable fence adoption and the batch's watermark.
+            rt.node.observe_higher_term(term + 1)?;
+            (index, term)
+        };
+        let first = group.wait_for_commit(index, term, 0, Duration::ZERO);
+        assert!(
+            matches!(first, Err(DbError::Timeout(ref m)) if m.contains("committed but not yet applied")),
+            "{first:?}"
+        );
+        group.apply_committed()?;
+        for i in [index, index + 1] {
+            assert_eq!(group.wait_for_commit(i, term, 0, Duration::ZERO)?.index, i);
+        }
+        let uncommitted = group.wait_for_commit(index + 2, term, 0, Duration::ZERO);
+        assert!(
+            matches!(uncommitted, Err(DbError::Storage(_))),
+            "{uncommitted:?}"
+        );
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

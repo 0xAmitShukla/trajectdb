@@ -660,3 +660,68 @@ fn test_tra182_extract_differential_against_backtracking_oracle() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One result row of `SELECT extractAll(..), countMatches(..)` for the expected match list.
+fn extract_all_and_count_row(expected: &[&str]) -> Vec<Vec<JsonValue>> {
+    vec![vec![
+        JsonValue::Array(
+            expected
+                .iter()
+                .map(|s| JsonValue::String((*s).into()))
+                .collect(),
+        ),
+        JsonValue::Int(expected.len() as i64),
+    ]]
+}
+
+/// `extractAll` / `countMatches` follow `regex::Regex::captures_iter` at zero-width matches: an
+/// empty match at the exact end of the previous match is skipped, while other empty matches (at
+/// the start, between multi-byte UTF-8 scalars and at the end) still count.
+#[test]
+fn tra182_skip_adjacent_empty_matches_but_keep_other_utf8_boundaries() {
+    let dir = make_temp_dir("zero_width");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let cases: &[(&str, &[&str])] = &[
+        ("aaa", &["aaa"]),
+        ("aaa-b", &["aaa", "", ""]),
+        ("éaé", &["", "a", ""]),
+        ("λ", &["", ""]),
+        ("", &[""]),
+    ];
+    for &(hay, expected) in cases {
+        let result = db
+            .query(&format!(
+                "SELECT extractAll('{hay}', '(a*)'), countMatches('{hay}', '(a*)')"
+            ))
+            .unwrap();
+        assert_eq!(result.rows, extract_all_and_count_row(expected), "{hay:?}");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A replicated or Multi-Raft log entry keeps the earlier zero-width behaviour, in which the
+/// empty match right after a match also counts, so an entry committed by an older build stores
+/// the same value on every replica and on replay. A direct statement skips that empty match.
+#[test]
+fn tra182_replicated_apply_keeps_earlier_empty_match_count() {
+    let dir = make_temp_dir("zero_width_apply");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let applied = db
+        .query_as_role_replicated_apply(
+            "SELECT extractAll('baa-', '(a*)') AS applied_all, \
+             countMatches('baa-', '(a*)') AS applied_n",
+            None,
+        )
+        .unwrap();
+    assert_eq!(applied.rows, extract_all_and_count_row(&["", "aa", "", ""]));
+    let direct = db
+        .query(
+            "SELECT extractAll('baa-', '(a*)') AS direct_all, \
+             countMatches('baa-', '(a*)') AS direct_n",
+        )
+        .unwrap();
+    assert_eq!(direct.rows, extract_all_and_count_row(&["", "aa", ""]));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

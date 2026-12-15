@@ -37,16 +37,23 @@ TrajectDB validates every SQL function name at query planning time: calling an u
 
 ### Pattern Operators (`LIKE` / `ILIKE`)
 
-- `s [NOT] LIKE pattern`: Case-sensitive wildcard matching (`%` matches 0+ characters, `_` matches 1 character). Evaluated via dictionary-once optimization on dictionary-encoded columns.
-- `s [NOT] ILIKE pattern`: Case-insensitive wildcard matching; literal substrings $\ge 3$ bytes push down automatically into trigram Blooms and `.tidx` FST.
+- `s [NOT] LIKE pattern [ESCAPE 'c']`: Case-sensitive wildcard matching (`%` matches 0+ characters, `_` matches 1 character). Evaluated via dictionary-once optimization on dictionary-encoded columns.
+- `s [NOT] ILIKE pattern [ESCAPE 'c']`: Case-insensitive wildcard matching; literal substrings $\ge 3$ bytes push down automatically into trigram Blooms and `.tidx` FST.
 
-Standard SQL endpoints, including PGwire, treat a backslash literally (`\`), whereas the ClickHouse dialect uses backslash as the LIKE escape after decoding the string literal. A cluster coordinator applies the same dialect rule to the outer query of `SELECT ... FROM (subquery)`. On the edge engine the only pattern predicate is `column LIKE 'pattern'` in `WHERE`, and that `LIKE` already ignores ASCII letter case and treats a backslash literally. It has no `ILIKE` or `NOT LIKE`; both fail to parse with `expected comparison operator in WHERE`.
+Standard SQL endpoints, including PGwire, treat a backslash literally (`\`), whereas the ClickHouse dialect uses backslash as the LIKE escape after decoding the string literal. A cluster coordinator applies the same dialect rule to the outer query of `SELECT ... FROM (subquery)`.
 
-Add `ESCAPE '<c>'` after the pattern to choose an escape character. `s LIKE '100#%' ESCAPE '#'` matches only the literal `100%`, and `s LIKE 'a#_b' ESCAPE '#'` matches `a_b` but not `axb`. `NOT LIKE`, `ILIKE` and `NOT ILIKE` accept the same clause. The escape string must be empty (no escape character) or a single character; a longer string is an error. PGwire catalog queries (for example `pg_catalog.pg_class` filters) accept the same `ESCAPE` clause, but there a longer escape string matches no rows instead of raising an error. The edge engine does not support `ESCAPE`.
+Add `ESCAPE '<c>'` after the pattern to choose an escape character. The escape makes the next character literal: `s LIKE '100#%' ESCAPE '#'` matches only the literal `100%`, `s LIKE 'a#_b' ESCAPE '#'` matches `a_b` but not `axb`, and `##` matches one `#`. `NOT LIKE`, `ILIKE` and `NOT ILIKE` accept the same clause. The escape is found before `ILIKE` ignores letter case, so `ILIKE 'AX_B' ESCAPE 'X'` matches `a_b`. The escape string must be empty (no escape character) or a single character; a longer string is an error. An explicit escape applies in either dialect, including on a cluster coordinator. PGwire catalog queries (for example `pg_catalog.pg_class` filters) accept the same `ESCAPE` clause, but there a longer escape string matches no rows instead of raising an error.
+
+On the edge engine the only pattern predicate is `column LIKE 'pattern'` in `WHERE`, and that `LIKE` already ignores ASCII letter case and treats a backslash literally. It has no `ILIKE` or `NOT LIKE`, which fail to parse with `expected comparison operator in WHERE`, and no `ESCAPE` clause.
 
 <!-- test -->
 ```sql
 SELECT 'trajectdb' LIKE 'traject%', 'a_b' ILIKE 'A_B';
+```
+
+<!-- test -->
+```sql
+SELECT '100%' LIKE '100#%' ESCAPE '#', 'a_b' ILIKE 'A#_B' ESCAPE '#';
 ```
 
 ### Example
@@ -86,6 +93,8 @@ All regular expressions compile to a pure-Rust **Thompson NFA** (`src/query/rege
 | **`extractAll`** | `extractAll(str, pattern)` | `Array(String)` | Extracts all non-overlapping matches (first capture group or full match) of `pattern` in `str`. |
 | **`countMatches`** | `countMatches(str, pattern)` | `Int64` | Counts non-overlapping regex matches of `pattern` in `str`. |
 | **`regexp_replace`** / **`replaceRegexpAll`** | `regexp_replace(str, pattern, repl [, flags])` | `String` | Replaces regex matches (`regexp_replace` replaces first unless `'g'` flag; `replaceRegexpAll` replaces all). |
+
+`extractAll` and `countMatches` skip an empty match that starts where the previous match ended, as the Rust `regex` crate's `captures_iter` does. Other empty matches still count. For example, `extractAll('aaa-b', '(a*)')` returns `['aaa', '', '']` and `countMatches('aaa-b', '(a*)')` returns `3`. A statement applied from a replicated log keeps the earlier behaviour, which also counts that empty match, so an entry committed by an earlier build stores the same value on every replica.
 
 !!! tip "Automatic Index Pushdown for Regex"
     The query planner extracts mandatory literal substrings from the regex AST and pushes them down into `.tseg` trigram Blooms and the `.tidx` FST index so non-matching segments are skipped completely before running the NFA.
@@ -205,7 +214,9 @@ SELECT 5 / 2 AS quotient, 7 / 0 AS bad, 9223372036854775807 + 1 AS overflow;
 | **`ceil`** | `ceiling` | `ceil(x)` | `Nullable(Float64)` | Smallest integer value $\ge x$. |
 | **`floor`** | — | `floor(x)` | `Nullable(Float64)` | Largest integer value $\le x$. |
 | **`sqrt`** | — | `sqrt(x)` | `Nullable(Float64)` | Square root (`NULL` if $x < 0$). |
-| **`ln`** | — | `ln(x)` | `Nullable(Float64)` | Natural logarithm $\ln(x)$ (`NULL` if $x \le 0$). |
+| **`ln`** | `log` | `ln(x)` | `Nullable(Float64)` | Natural logarithm $\ln(x)$ (`NULL` if $x \le 0$). As in ClickHouse, `log(x)` is the natural logarithm. |
+| **`exp`** | — | `exp(x)` | `Nullable(Float64)` | $e^x$. A non-finite result is `NULL`. |
+| **`log2`** | — | `log2(x)` | `Nullable(Float64)` | Base-2 logarithm (`NULL` if $x \le 0$). |
 | **`log10`** | — | `log10(x)` | `Nullable(Float64)` | Base-10 logarithm (`NULL` if $x \le 0$). |
 | **`pow`** | `power` | `pow(a, b)` | `Nullable(Float64)` | Raises `a` to the power `b` (`NULL` if non-finite). |
 | **`greatest`** | — | `greatest(a, b, ...)` | Same as input | Maximum non-`NULL` argument using total ordering. |
@@ -246,7 +257,7 @@ As in ClickHouse, `toDate`, `toStartOfYear`, `toStartOfQuarter`, and `dateAdd`/`
 | :--- | :--- | :--- | :--- | :--- |
 | **`now`** | — | `now()` | `Int64` | Current UTC timestamp in Unix epoch nanoseconds. |
 | **`now64`** | — | `now64([precision])` | `Int64` | Current UTC timestamp in epoch nanoseconds truncated to `precision` fractional digits (`0..=9`, default `9`). |
-| **`INTERVAL`** | — | `INTERVAL <n> <unit>` | `Int64` for fixed durations | Duration in nanoseconds for fixed units. Units: `nanosecond`/`ns`, `microsecond`/`us`, `millisecond`/`ms`, `second`/`s`, `minute`/`min`, `hour`/`h`, `day`/`d`, `week`/`wk`, `month`, `quarter`, `year`. Units from nanoseconds through weeks represent fixed durations. With a date or timestamp, an integer number of months, quarters or years shifts the UTC calendar date, clamps to the last valid day of the destination month and preserves the time and nanoseconds. Calendar intervals require a date or timestamp operand. A fractional count or multiplier (`INTERVAL 1.5 HOUR`, `1.5 * INTERVAL 1 HOUR`) scales a fixed duration to the nearest nanosecond; on a month, quarter or year interval it returns an error. While a replicated or Multi-Raft log entry is applied, a fractional multiplier keeps the earlier whole-number scaling, so committed statements evaluate as they did when they were committed. |
+| **`INTERVAL`** | — | `INTERVAL <n> <unit>` | `Int64` for fixed durations | Duration in nanoseconds for fixed units. Units: `nanosecond`/`ns`, `microsecond`/`us`, `millisecond`/`ms`, `second`/`s`, `minute`/`min`, `hour`/`h`, `day`/`d`, `week`/`wk`, `month`, `quarter`, `year`. Units from nanoseconds through weeks represent fixed durations. With a date or timestamp, an integer number of months, quarters or years shifts the UTC calendar date, clamps to the last valid day of the destination month and preserves the time and nanoseconds. Calendar intervals require a date or timestamp operand. A fractional count or multiplier (`INTERVAL 1.5 HOUR`, `1.5 * INTERVAL 1 HOUR`) scales a fixed duration to the nearest nanosecond; on a month, quarter or year interval it returns an error. A NULL count returns NULL. Fixed durations also return NULL for nonnumeric counts. While a replicated or Multi-Raft log entry is applied, a fractional multiplier keeps the earlier whole-number scaling and a NULL or nonnumeric count keeps the earlier one-unit count, so committed statements evaluate as they did when they were committed. |
 | **`toStartOfInterval`** | — | `toStartOfInterval(ts, INTERVAL n UNIT)` | `Nullable(Int64)` | Floors `ts` to an arbitrary interval boundary (exact UTC calendar math for `month`, `quarter` and `year`). Supported inside incremental Materialized Views. |
 | **`toStartOfSecond`** | — | `toStartOfSecond(ts_ns)` | `Nullable(Int64)` | Floors `ts_ns` to whole second. |
 | **`toStartOfMinute`** | — | `toStartOfMinute(ts_ns)` | `Nullable(Int64)` | Floors `ts_ns` to 1-minute boundary. |
@@ -260,6 +271,11 @@ As in ClickHouse, `toDate`, `toStartOfYear`, `toStartOfQuarter`, and `dateAdd`/`
 | **`toLastDayOfWeek`** | — | `toLastDayOfWeek(ts_ns [, mode])` | `Nullable(Int64)` | Returns midnight UTC on Saturday by default. Even modes end on Saturday and odd modes end on Sunday. As with `toStartOfWeek`, modes must be constant integers from 0 to 9 and time-zone arguments raise an error. |
 | **`toIntervalSecond`** / **`toIntervalMinute`** / **`toIntervalHour`** / **`toIntervalDay`** | — | `toIntervalMinute(n)` | `Nullable(Int64)` | Converts scalar count `n` into a nanosecond duration interval (`n * unit_ns`). |
 | **`toStartOfMonth`** | — | `toStartOfMonth(ts_ns)` | `Nullable(Int64)` | Floors `ts_ns` to UTC 1st day of the month (`00:00:00`). |
+| **`toStartOfQuarter`** / **`toStartOfYear`** | — | `toStartOfQuarter(ts)`, `toStartOfYear(ts)` | `Nullable(Int64)` | UTC midnight on the first day of the quarter or year, in epoch nanoseconds. Declared `Date` for a `Date` argument and `DateTime64(9)` otherwise. |
+| **`toYear`** | — | `toYear(ts)` | `Nullable(Int64)` | UTC calendar year. |
+| **`toMonth`** / **`toDayOfMonth`** | — | `toMonth(ts)`, `toDayOfMonth(ts)` | `Nullable(Int64)` | UTC month (`1` to `12`) or day of the month (`1` to `31`). |
+| **`toDayOfWeek`** | — | `toDayOfWeek(ts)` | `Nullable(Int64)` | UTC weekday from Monday `1` to Sunday `7`, the ClickHouse default mode. Other modes are not implemented: a mode argument does not change the result. |
+| **`dateAdd`** | `date_add` | `dateAdd(unit, n, ts)` | `Nullable(Int64)` | Adds `n` units to `ts` in UTC. Write the unit as a keyword (`day`) or a string (`'day'`). It accepts the `INTERVAL` units. Month, quarter and year steps clamp to the last valid day of the destination month. An unknown unit raises an error. Declared `Date` for a whole-day unit on a `Date` argument and `DateTime64(9)` otherwise. |
 | **`toRelativeDayNum`** | — | `toRelativeDayNum(ts_ns)` | `Nullable(Int64)` | Number of days since the Unix epoch (`1970-01-01`). |
 | **`toYYYYMM`** | — | `toYYYYMM(ts_ns)` | `Nullable(Int64)` | Encodes UTC year and month as `YYYYMM` integer (e.g., `202612`). |
 | **`toYYYYMMDD`** | — | `toYYYYMMDD(ts_ns)` | `Nullable(Int64)` | Encodes UTC date as `YYYYMMDD` integer (e.g., `20261202`). |
@@ -329,6 +345,7 @@ ORDER BY bucket_ns DESC;
 
 | Function | Signature | Return Type | Unparseable Input Behavior |
 | :--- | :--- | :--- | :--- |
+| **`toTypeName`** | `toTypeName(expr)` | `String` | Names the ClickHouse type of `expr`, such as `UInt8` for `toTypeName(1)` or the declared type of a column. When the expression does not determine the type, it names the type of the value. `NULL` gives `Nullable(Nothing)`. |
 | **`CAST`** / **`::`** | `CAST(expr AS <type>)`, `CAST(expr, 'Type')`, `expr::Type` | Target type | Supports ANSI SQL and ClickHouse types including `Nullable(...)`, `LowCardinality(...)`, `Array(...)`, `UUID`, `Decimal*`, `DateTime*`, `Int*`, `UInt*`, `Float*`, `Bool`, and `String`. |
 | **`toString`** / **`toUUID`** | `toString(x)`, `toUUID(x)` | `Nullable(String)` | Formats any non-`NULL` value to string. |
 | **`toUUIDOrNull`** / **`toUUIDOrZero`** | `toUUIDOrNull(x)`, `toUUIDOrZero(x)` | `Nullable(String)` / `String` | Validates UUID format; returns `NULL` or nil UUID (`00000000-0000-0000-0000-000000000000`) on invalid input. |

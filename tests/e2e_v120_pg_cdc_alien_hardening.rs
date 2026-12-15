@@ -17,6 +17,8 @@
 //! 7. 256-bit cryptographic order-independent deep parity (`verify_parity_deep`) catching 1-bit
 //!    silent column corruption + swapped missing/extra rows (same `COUNT(*)`) and surgical auto-heal!
 
+use super::postgres_fixture;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1201,6 +1203,8 @@ fn test_02_streaming_interleaved_xids_savepoint_subxid_abort_and_2pc_lifecycle()
     assert_eq!(m.streamed_tx_committed_total.load(Ordering::Relaxed), 1);
     assert_eq!(m.streamed_tx_aborted_total.load(Ordering::Relaxed), 2);
     assert_eq!(m.two_phase_prepared_total.load(Ordering::Relaxed), 2);
+    // Only `gid_s2pc` arrived as StreamPrepare; `gid_rb` was an ordinary Prepare.
+    assert_eq!(m.stream_prepared_total.load(Ordering::Relaxed), 1);
     assert_eq!(m.two_phase_committed_total.load(Ordering::Relaxed), 1);
     assert_eq!(m.two_phase_rolled_back_total.load(Ordering::Relaxed), 1);
 }
@@ -2044,6 +2048,8 @@ fn find_live_pg_bin(name: &str) -> Option<PathBuf> {
 }
 
 struct LivePgHelper {
+    pg_ctl: PathBuf,
+    pgdata: PathBuf,
     port: u16,
     user: String,
     password: String,
@@ -2061,38 +2067,40 @@ impl LivePgHelper {
         let pwfile = root.join("pgpass.txt");
         let password = "pg_scram_tra29_pw".to_string();
         let user = "postgres".to_string();
-        std::fs::write(&pwfile, format!("{password}\n")).ok()?;
+        std::fs::write(&pwfile, format!("{password}\n")).expect("write temporary password file");
 
         let st = std::process::Command::new(&initdb)
             .args([
                 "-D",
-                pgdata.to_str()?,
+                pgdata.to_str().unwrap(),
                 "-U",
                 &user,
                 "--auth=scram-sha-256",
                 "--pwfile",
-                pwfile.to_str()?,
+                pwfile.to_str().unwrap(),
                 "--encoding=UTF8",
                 "--no-locale",
             ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .status()
-            .ok()?;
-        if !st.success() {
-            return None;
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
-        let port = listener.local_addr().ok()?.port();
+            .output()
+            .expect("start initdb");
+        assert!(
+            st.status.success(),
+            "initdb failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve PostgreSQL test port");
+        let port = listener.local_addr().unwrap().port();
         drop(listener);
 
         let log_path = root.join("postgres.log");
-        let log_file = std::fs::File::create(&log_path).ok()?;
-        let log_err = log_file.try_clone().ok()?;
+        let log_file = std::fs::File::create(&log_path).expect("create PostgreSQL test log");
+        let log_err = log_file.try_clone().expect("clone PostgreSQL log handle");
         let child = std::process::Command::new(&postgres)
             .args([
                 "-D",
-                pgdata.to_str()?,
+                pgdata.to_str().unwrap(),
                 "-p",
                 &port.to_string(),
                 "-h",
@@ -2115,13 +2123,15 @@ impl LivePgHelper {
             .stdout(std::process::Stdio::from(log_file))
             .stderr(std::process::Stdio::from(log_err))
             .spawn()
-            .ok()?;
+            .expect("spawn temporary PostgreSQL");
 
         let g = Self {
             port,
             user,
             password,
             psql_bin: psql,
+            pgdata,
+            pg_ctl: postgres.with_file_name("pg_ctl"),
             child: Some(child),
         };
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -2131,7 +2141,10 @@ impl LivePgHelper {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        None
+        panic!(
+            "isolated PostgreSQL failed to become ready: {}",
+            std::fs::read_to_string(&log_path).unwrap_or_default()
+        );
     }
 
     fn try_exec(&self, sql: &str) -> std::result::Result<String, String> {
@@ -2171,8 +2184,7 @@ impl LivePgHelper {
 impl Drop for LivePgHelper {
     fn drop(&mut self) {
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            postgres_fixture::stop(&mut c, &self.pg_ctl, &self.pgdata);
         }
     }
 }

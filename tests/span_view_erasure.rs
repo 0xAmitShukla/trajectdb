@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use trajectdb::codec::json::JsonValue;
 use trajectdb::model::ids::{SpanId, TraceId};
@@ -217,6 +218,114 @@ fn replay_and_replica_rebuild_from_surviving_memtable_rows() -> Result<()> {
 }
 
 #[test]
+fn local_rebuild_resolves_versions_without_reading_unused_payloads() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    db.query(CREATE_USAGE)?;
+    db.query("CREATE ROLLUP VIEW usage_buckets BUCKET 60s GROUP BY user_id METRICS COUNT")?;
+    let old = versioned("former", 1, false);
+    let mut live = versioned("bob", 2, false);
+    live.trace_id = old.trace_id;
+    live.span_id = old.span_id;
+    // Neither view reads the missing blob. Hydrating whole spans would fail here.
+    live.output_blob_ref = Some(trajectdb::model::ids::Hash256([0xad; 32]));
+    db.ingest_spans(vec![old, versioned("alice", 1, false)])?;
+    db.flush()?;
+    db.ingest_spans(vec![live])?;
+    db.delete_user_data("alice")?;
+    // The flushed v1 row loses to the unflushed v2 row of the same key.
+    let rows = db.query("SELECT * FROM usage_mv")?.rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0][0].as_str(), Some("bob"));
+    assert_eq!(rows[0][1].as_i64(), Some(1));
+    let buckets = db.query_rollup_view("usage_buckets", "", None, None)?;
+    assert_eq!(buckets.rows.len(), 1, "{:?}", buckets.rows);
+    assert_eq!(buckets.rows[0][1].as_str(), Some("bob"));
+    Ok(())
+}
+
+#[test]
+fn acknowledged_unflushed_erasure_neither_fences_nor_rewrites_on_open() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    seed(&db)?;
+    // Read-only local opens mount flushed segments without replaying the WAL.
+    // Flush the seed only. The acknowledged purge remains newer than the flush.
+    db.flush()?;
+    db.delete_user_data("alice")?;
+    assert!(db.wal_last_lsn() > db.flushed_lsn());
+    assert!(dir.0.join("span_views.lsn").is_file());
+    let path = dir.0.join("mv_states/per_user.bin");
+    let checkpoint = fs::read(&path)?;
+    drop(db);
+    for read_only in [true, false, false] {
+        let db = TrajectDb::open(DbConfig::new(&dir.0).with_read_only(read_only))?;
+        check_views(&db, false)?;
+        assert_eq!(fs::read(&path)?, checkpoint, "read_only={read_only}");
+        assert!(!dir.0.join("span_views.pending").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn replica_progress_and_score_replay_survive_failed_rebuilds() -> Result<()> {
+    let leader_dir = TestDir::new();
+    let follower_dir = TestDir::new();
+    let leader = leader_dir.open()?;
+    let follower = follower_dir.open()?;
+    seed(&follower)?;
+    follower.query("CREATE MATERIALIZED VIEW score_counts ENGINE = AggregatingMergeTree \
+        ORDER BY name AS SELECT name, count() AS n FROM scores GROUP BY name")?;
+    leader.put_score(trajectdb::EvalScore {
+        score_id: "score-one".into(),
+        trace_id: TraceId::new_random(),
+        span_id: None,
+        name: "quality".into(),
+        value_num: Some(1.0),
+        value_bool: None,
+        value_cat: None,
+        source: trajectdb::ScoreSource::UnitTest,
+        evaluator_version: String::new(),
+        rationale: String::new(),
+        experiment_id: String::new(),
+        dataset_item_id: String::new(),
+        created_ns: 1,
+        version_ns: 1,
+    })?;
+    leader.delete_user_data("alice")?;
+    let entries = leader.wal_entries_since(0, 100)?;
+    let applied_lsn = entries.last().ok_or("missing leader WAL")?.lsn;
+    // Reject the final acknowledgement, not the base mutation or the MV checkpoints.
+    let fault = follower_dir.0.join("span_views.lsn");
+    fs::create_dir(&fault)?;
+    assert!(follower.apply_replicated_wal_entries(entries).is_err());
+    drop(follower);
+    for _ in 0..2 {
+        // The open-time rebuild fails the same way, but base tables stay available.
+        let db = follower_dir.open()?;
+        assert_eq!(db.last_replicated_lsn(), applied_lsn);
+        assert_eq!(db.query("SELECT user_id FROM spans")?.rows.len(), 2);
+        assert!(db.query("SELECT * FROM per_user").is_err());
+        assert!(db.query_rollup_view("usage_buckets", "", None, None).is_err());
+        assert!(follower_dir.0.join("span_views.pending").is_file());
+        let report = db.doctor_report();
+        assert_eq!(report.get("span_view_rebuild_pending"), Some(&JsonValue::Bool(true)));
+        assert_eq!(report.get("span_view_rebuild_error").and_then(JsonValue::as_str), Some("ERR_IO"));
+        let scores = db.query("SELECT * FROM score_counts")?;
+        assert_eq!(scores.rows.len(), 1, "{:?}", scores.rows);
+        assert_eq!(scores.rows[0][1].as_i64(), Some(1));
+    }
+    fs::remove_dir(&fault)?;
+    let recovered = follower_dir.open()?;
+    assert!(!follower_dir.0.join("span_views.pending").exists());
+    let report = recovered.doctor_report();
+    assert_eq!(report.get("span_view_rebuild_pending"), Some(&JsonValue::Bool(false)));
+    assert_eq!(report.get("span_view_rebuild_error"), Some(&JsonValue::Null));
+    assert_eq!(recovered.apply_replicated_wal_entries(leader.wal_entries_since(0, 100)?)?, 0);
+    check_views(&recovered, false)
+}
+
+#[test]
 fn encrypted_view_rebuild_reopens_with_survivors_only() -> Result<()> {
     let dir = TestDir::new();
     let ring = trajectdb::crypto::aead::KeyRing::new(1, [0x34; 32]);
@@ -397,6 +506,111 @@ fn stateless_delete_rebases_over_an_append_after_planning() -> Result<()> {
         assert!(rows.iter().any(|r| r[0].as_str() == Some("bob")));
         assert!(rows.iter().any(|r| r[0].as_str() == Some("concurrent")));
     }
+    Ok(())
+}
+
+/// Fails the next catalog bundle publish once armed.
+struct FailCatalogOnce {
+    store: InMemoryObjectStore,
+    armed: AtomicBool,
+}
+
+impl ObjectStore for FailCatalogOnce {
+    fn put(&self, key: &str, bytes: &[u8]) -> trajectdb::Result<()> {
+        if key.ends_with("/catalog_bundle.json") && self.armed.swap(false, Ordering::SeqCst) {
+            return Err(trajectdb::DbError::Storage("catalog write fault".into()));
+        }
+        self.store.put(key, bytes)
+    }
+    fn put_if_none_match(&self, key: &str, bytes: &[u8]) -> trajectdb::Result<bool> {
+        self.store.put_if_none_match(key, bytes)
+    }
+    fn get(&self, key: &str) -> trajectdb::Result<Vec<u8>> {
+        self.store.get(key)
+    }
+    fn get_range(&self, key: &str, start: u64, end: u64) -> trajectdb::Result<Vec<u8>> {
+        self.store.get_range(key, start, end)
+    }
+    fn exists(&self, key: &str) -> trajectdb::Result<bool> {
+        self.store.exists(key)
+    }
+    fn delete(&self, key: &str) -> trajectdb::Result<()> {
+        self.store.delete(key)
+    }
+    fn list(&self, prefix: &str) -> trajectdb::Result<Vec<String>> {
+        self.store.list(prefix)
+    }
+}
+
+#[test]
+fn stateless_pending_rebuild_preserves_custom_table_writes() -> Result<()> {
+    let dir = TestDir::new();
+    let store = Arc::new(FailCatalogOnce {
+        store: InMemoryObjectStore::new(),
+        armed: AtomicBool::new(false),
+    });
+    let open = |node: &str| {
+        let shared: Arc<dyn ObjectStore> = store.clone();
+        TrajectDb::open_stateless_s3(
+            shared,
+            StatelessS3Config::new("catalog-retry", dir.0.join(node)),
+            None,
+        )
+    };
+    let db = open("writer")?;
+    seed(&db)?;
+    let bundle = stateless_state_key("catalog-retry", "catalog_bundle.json")?;
+    let before = store.get(&bundle)?;
+    store.armed.store(true, Ordering::SeqCst);
+    assert!(db.delete_user_data("alice").is_err());
+    assert!(db.query("SELECT * FROM per_user").is_err());
+    db.query("CREATE TABLE archive_ids (id Int64) ENGINE = MergeTree ORDER BY id")?;
+    db.query("INSERT INTO archive_ids (id) VALUES (42)")?;
+    db.query("FLUSH")?;
+    let after = store.get(&bundle)?;
+    assert!(after != before, "a pending rebuild suppressed unrelated catalog changes");
+    let prior_files = bundle_files(&before)?;
+    let pending_files = bundle_files(&after)?;
+    for name in ["mv_catalog.json", "mv_states/per_user.wal", "streaming/incremental_mvs.timv"] {
+        assert!(prior_files.contains_key(name), "{name} missing before the erasure");
+        assert_eq!(pending_files.get(name), prior_files.get(name), "{name}");
+    }
+    assert!(store.exists(&stateless_state_key("catalog-retry", "span_views.pending")?)?);
+    drop(db);
+    let recovered = open("recovered")?;
+    let ids = recovered.query("SELECT id FROM archive_ids")?.rows;
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert_eq!(ids[0][0].as_i64(), Some(42));
+    check_views(&recovered, false)
+}
+
+#[test]
+fn stateless_delete_retires_emptied_segments_in_one_commit() -> Result<()> {
+    let dir = TestDir::new();
+    let db = TrajectDb::open_stateless_s3(
+        Arc::new(InMemoryObjectStore::new()),
+        StatelessS3Config::new("delete-cost", &dir.0),
+        None,
+    )?;
+    db.query(CREATE_USAGE)?;
+    for _ in 0..3 {
+        db.ingest_spans(vec![versioned("alice", 1, false)])?;
+        db.ingest_spans(vec![versioned("alice", 1, false), versioned("bob", 1, false)])?;
+    }
+    let s3 = db.stateless_s3().ok_or("missing stateless engine")?;
+    assert_eq!(s3.list_active_segments()?.len(), 6);
+    let before = s3.stats().ingest;
+    db.delete_user_data("alice")?;
+    let after = s3.stats().ingest;
+    // Three in-place partial replacements, then one commit retiring the three
+    // segments that kept no rows. Every replacement keeps its input's rank.
+    assert_eq!(after.full_snapshot_commits - before.full_snapshot_commits, 4);
+    assert_eq!(after.delta_commits, before.delta_commits);
+    assert_eq!(s3.list_active_segments()?.len(), 3);
+    let rows = db.query("SELECT * FROM usage_mv")?.rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0][0].as_str(), Some("bob"));
+    assert_eq!(rows[0][1].as_i64(), Some(3));
     Ok(())
 }
 
@@ -1144,5 +1358,270 @@ fn stateless_first_install_drops_nvme_ranges_of_segments_retired_while_down() ->
     // Eviction never deletes objects; grace-period orphan GC owns that.
     assert!(backing.exists(&k1)? && backing.exists(&k2)?);
     assert_eq!(pod.read_all_spans(None, None)?.len(), 2);
+    Ok(())
+}
+
+// ---- Span view materialization, recovery and stateless spill cleanup ----
+
+const CREATE_PROMPTS: &str = "CREATE MATERIALIZED VIEW prompts ENGINE = AggregatingMergeTree \
+    ORDER BY prompt AS SELECT attributes->'p' AS prompt, count() AS n FROM spans GROUP BY attributes->'p'";
+
+fn with_prompt(user: &str, value: &JsonValue) -> Span {
+    let mut span = versioned(user, 1, false);
+    span.attributes.insert("p".into(), value.clone());
+    span
+}
+
+/// The view groups by the raw attribute, never by a Merkle pointer, and agrees with SQL.
+fn check_prompts(db: &TrajectDb, value: &JsonValue, count: i64) -> Result<()> {
+    let view = db.query("SELECT * FROM prompts")?.rows;
+    assert_eq!(view.len(), 1, "{view:?}");
+    assert_eq!(&view[0][0], value);
+    assert_eq!(view[0][1].as_i64(), Some(count));
+    let base = db
+        .query("SELECT attributes->'p', count() FROM spans WHERE user_id = 'bob' GROUP BY attributes->'p'")?
+        .rows;
+    assert_eq!(base.len(), 1, "{base:?}");
+    assert_eq!(base[0][1].as_i64(), Some(count));
+    Ok(())
+}
+
+#[test]
+fn large_attributes_keep_one_logical_group_across_erasure() -> Result<()> {
+    let text = JsonValue::String("z".repeat(3072));
+    let object = JsonValue::Object(std::collections::BTreeMap::from([("body".to_string(), text.clone())]));
+    for value in [text, object] {
+        let dir = TestDir::new();
+        let db = dir.open()?;
+        db.query(CREATE_PROMPTS)?;
+        db.ingest_spans(vec![
+            with_prompt("alice", &value),
+            with_prompt("bob", &value),
+            with_prompt("bob", &value),
+        ])?;
+        db.flush()?;
+        // The rebuild reads offloaded attributes back from flushed segments.
+        db.delete_user_data("alice")?;
+        db.ingest_spans(vec![with_prompt("bob", &value)])?;
+        check_prompts(&db, &value, 3)?;
+        db.query(
+            &CREATE_PROMPTS
+                .replace("prompts", "prompts_populated")
+                .replace(" AS SELECT", " POPULATE AS SELECT"),
+        )?;
+        assert_eq!(
+            db.query("SELECT * FROM prompts_populated")?.rows,
+            db.query("SELECT * FROM prompts")?.rows
+        );
+        drop(db);
+        check_prompts(&dir.open()?, &value, 3)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn large_attributes_replay_from_main_wal() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    db.query(CREATE_PROMPTS)?;
+    db.mv_catalog().flush()?;
+    let wal = dir.0.join("mv_states/prompts.wal");
+    let header = fs::read(&wal)?;
+    let value = JsonValue::String("v".repeat(3072));
+    db.ingest_spans((0..16).map(|_| with_prompt("bob", &value)).collect())?;
+    drop(db);
+    // Lose the view's own WAL frames. Replay then feeds offloaded spans from the main WAL.
+    fs::write(wal, header)?;
+    check_prompts(&dir.open()?, &value, 16)
+}
+
+#[test]
+fn noop_erasure_does_not_acknowledge_an_unwritten_view_wal() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    db.ingest_spans(vec![versioned("historical", 1, false)])?;
+    db.flush()?;
+    db.query(CREATE_USAGE)?;
+    db.mv_catalog().flush()?;
+    let wal = dir.0.join("mv_states/usage_mv.wal");
+    let header = fs::read(&wal)?;
+    db.ingest_spans(vec![versioned("bob", 1, false)])?;
+    // Simulate the view WAL trailing a committed main WAL entry.
+    fs::write(wal, header)?;
+    db.delete_user_data("absent")?;
+    assert!(!dir.0.join("span_views.pending").exists());
+    drop(db);
+    // The no-op erasure neither backfills the view nor hides the missed insert.
+    let rows = dir.open()?.query("SELECT * FROM usage_mv")?.rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0][0].as_str(), Some("bob"));
+    Ok(())
+}
+
+#[test]
+fn lww_parsing_matches_between_reads_views_and_rebuilds() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    db.query(CREATE_USAGE)?;
+    let mut rows = vec![versioned("alice", 1, false)];
+    let mut updates = Vec::new();
+    // A non-null native `_version` wins over its PeerDB alias, even when malformed.
+    for (user, native, peer, challenger) in [
+        ("trimmed", JsonValue::String("7 ".into()), 0, 3),
+        ("invalid", JsonValue::String("bad".into()), 5, 1),
+        ("null", JsonValue::Null, 5, 1),
+    ] {
+        let mut span = versioned(user, peer, false);
+        span.attributes.insert("_version".into(), native);
+        let mut newer = versioned(&format!("update-{user}"), challenger, false);
+        newer.trace_id = span.trace_id;
+        newer.span_id = span.span_id;
+        rows.push(span);
+        updates.push(newer);
+    }
+    let mut hidden = versioned("hidden", 1, false);
+    hidden.attributes.insert("is_deleted".into(), JsonValue::String(" YES ".into()));
+    rows.push(hidden);
+    db.ingest_spans(rows)?;
+    db.ingest_spans(updates)?;
+    db.delete_user_data("alice")?;
+    let check = |db: &TrajectDb| -> Result<()> {
+        for sql in [
+            "SELECT * FROM usage_mv",
+            "SELECT user_id, count() FROM spans WHERE name = 'request' GROUP BY user_id",
+        ] {
+            let rows = db.query(sql)?.rows;
+            let mut groups: Vec<(String, Option<i64>)> = rows
+                .iter()
+                .map(|r| (r[0].as_str().unwrap_or_default().to_string(), r[1].as_i64()))
+                .collect();
+            groups.sort();
+            let expected = [("null", 1), ("trimmed", 1), ("update-invalid", 1)]
+                .map(|(user, n)| (user.to_string(), Some(n)));
+            assert_eq!(groups, expected, "{sql}");
+        }
+        Ok(())
+    };
+    check(&db)?;
+    drop(db);
+    check(&dir.open()?)
+}
+
+#[test]
+fn native_and_peerdb_fields_follow_one_json_precedence() -> Result<()> {
+    for (fields, expected_version, expected_delete) in [
+        (r#"{"_version":"7 ","_peerdb_version":9,"is_deleted":"T"}"#, 7, true),
+        (r#"{"_version":2.5,"is_deleted":null,"_peerdb_is_deleted":1}"#, 2, true),
+        (r#"{"attributes":{"_version":"bad","_peerdb_version":8,"is_deleted":false,"_peerdb_is_deleted":true}}"#, 0, false),
+        (r#"{"attributes":{"_version":null,"_peerdb_version":8,"is_deleted":" YES "}}"#, 8, true),
+        (r#"{"_version":"18446744073709551615"}"#, u64::MAX, false),
+    ] {
+        let row = Span::from_json(&trajectdb::codec::json::parse(fields)?)?;
+        assert_eq!(
+            (row.lww_version(), row.is_lww_deleted()),
+            (expected_version, expected_delete),
+            "{fields}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_merkle_offload_preserves_large_identity_and_version() -> Result<()> {
+    let dir = TestDir::new();
+    let db = dir.open()?;
+    db.query(CREATE_USAGE)?;
+    let mut winner = versioned("bob", 1, false);
+    winner.attributes.insert("_version".into(), JsonValue::String(format!("7{}", " ".repeat(2048))));
+    winner.attributes.insert("project_id".into(), JsonValue::String("p".repeat(2100)));
+    // The extra attribute forces offload work regardless of which keys stay inline.
+    winner.attributes.insert("payload".into(), JsonValue::String("x".repeat(3000)));
+    let mut stale = winner.clone();
+    stale.user_id = "stale".into();
+    stale.attributes.insert("_version".into(), JsonValue::Int(2));
+    // Sixteen spans in one batch take the parallel offload path.
+    let mut batch: Vec<Span> = (0..15).map(|_| versioned("alice", 1, false)).collect();
+    batch.push(winner);
+    db.ingest_spans(batch)?;
+    db.flush()?;
+    db.ingest_spans(vec![stale])?;
+    db.delete_user_data("alice")?;
+    for sql in ["SELECT * FROM usage_mv", "SELECT user_id FROM spans WHERE name = 'request'"] {
+        let rows = db.query(sql)?.rows;
+        assert_eq!(rows.len(), 1, "{sql} {rows:?}");
+        assert_eq!(rows[0][0].as_str(), Some("bob"));
+    }
+    Ok(())
+}
+
+#[test]
+fn stateless_pending_rebuild_publishes_custom_table_views() -> Result<()> {
+    let dir = TestDir::new();
+    let store = Arc::new(FailCatalogOnce {
+        store: InMemoryObjectStore::new(),
+        armed: AtomicBool::new(false),
+    });
+    let open = |node: &str| {
+        let shared: Arc<dyn ObjectStore> = store.clone();
+        TrajectDb::open_stateless_s3(
+            shared,
+            StatelessS3Config::new("other-views", dir.0.join(node)),
+            None,
+        )
+    };
+    let db = open("writer")?;
+    seed(&db)?;
+    db.query("CREATE TABLE events (id Int64) ENGINE = MergeTree ORDER BY id")?;
+    db.query("CREATE MATERIALIZED VIEW event_counts ENGINE = AggregatingMergeTree \
+              ORDER BY id AS SELECT id, count() AS n FROM events GROUP BY id")?;
+    db.query("INSERT INTO events (id) VALUES (42)")?;
+    db.query("FLUSH")?;
+    store.armed.store(true, Ordering::SeqCst);
+    assert!(db.delete_user_data("alice").is_err());
+    assert!(db.query("SELECT * FROM per_user").is_err());
+    // Both an existing and a new custom-table view change while span recovery is pending.
+    db.query("CREATE MATERIALIZED VIEW later_counts ENGINE = AggregatingMergeTree \
+              ORDER BY id AS SELECT id, count() AS n FROM events GROUP BY id")?;
+    db.query("INSERT INTO events (id) VALUES (42)")?;
+    db.query("FLUSH")?;
+    let check = |db: &TrajectDb| -> Result<()> {
+        for (sql, n) in [
+            ("SELECT id, count() FROM events GROUP BY id", 2),
+            ("SELECT * FROM event_counts", 2),
+            ("SELECT * FROM later_counts", 1),
+        ] {
+            let rows = db.query(sql)?.rows;
+            assert_eq!(rows.len(), 1, "{sql} {rows:?}");
+            assert_eq!(rows[0][1].as_i64(), Some(n), "{sql}");
+        }
+        Ok(())
+    };
+    check(&db)?;
+    drop(db);
+    // A fresh pod sees the current custom-table views and recovers the span views.
+    let recovered = open("recovered")?;
+    check(&recovered)?;
+    check_views(&recovered, false)
+}
+
+#[cfg(unix)]
+#[test]
+fn stateless_open_retires_orphan_spills_and_preserves_active_scans() -> Result<()> {
+    let dir = TestDir::new();
+    let orphan = dir.0.join(".spill/q_1234_1_500");
+    fs::create_dir_all(&orphan)?;
+    fs::write(orphan.join("0"), b"retired")?;
+    let mut active = trajectdb::query::spill::SpillDir::new(&dir.0);
+    let live = active.ensure_created()?.join("0");
+    fs::write(&live, b"active")?;
+    let _engine = StatelessS3ServerEngine::new(
+        Arc::new(InMemoryObjectStore::new()),
+        StatelessS3Config::new("spills", &dir.0),
+        None,
+    )?;
+    assert!(!orphan.exists());
+    assert_eq!(fs::read(&live)?, b"active");
+    drop(active);
+    assert!(!live.exists());
     Ok(())
 }

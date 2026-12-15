@@ -792,3 +792,72 @@ fn tra19_vacuum_reclaim_refuses_publish_after_read_only_latch() {
     drop(db);
     fs::remove_dir_all(dir).unwrap();
 }
+
+// A local scrub reopens pack files by path and holds the Merkle generation it
+// scans until its encrypted index checks finish. A VACUUM reclaim during that
+// window must neither wait for the scrub nor swap the packs under it: it
+// defers with `deferred_busy` and keeps the purge journal. A retry after the
+// scrub reclaims (`TRA-204`).
+#[test]
+fn local_scrub_keeps_one_merkle_generation_until_rechecks_finish() {
+    let wait = Duration::from_secs(20);
+    let dir = std::env::temp_dir().join(format!("tra204-scrub-{}", TraceId::new_random().to_hex()));
+    let mut cfg = DbConfig::new(&dir);
+    cfg.auto_sketch_embeddings = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    let span = |trace_id, user: &str, output: &str| Span {
+        trace_id,
+        span_id: SpanId::new_random(),
+        user_id: user.into(),
+        output_text: output.into(),
+        ..Span::default()
+    };
+    let kept = TraceId::new_random();
+    db.ingest_spans(vec![
+        span(TraceId::new_random(), "gone", "private"),
+        span(kept, "live", "surviving"),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+    db.delete_user_data("gone").unwrap();
+    assert!(dir.join("chunks/purge.pending").exists());
+
+    // Hold a real scrub after its preflight flush and file scan, before the
+    // encrypted index checks, with the generation guard still held.
+    let (entered, release) = hook(&db, "scrub");
+    let reader = db.clone();
+    let scan = std::thread::spawn(move || reader.verify_integrity());
+    entered.recv_timeout(wait).unwrap();
+    let writer = db.clone();
+    let (sent, result) = mpsc::channel();
+    let sweep = std::thread::spawn(move || {
+        sent.send(writer.reclaim_payloads()).unwrap();
+    });
+    let state = result.recv_timeout(wait);
+    release.send(()).unwrap();
+    sweep.join().unwrap();
+    let report = scan.join().unwrap().unwrap();
+    let state = state.expect("reclaim stalled behind the scrub").unwrap();
+    assert_eq!(state, "deferred_busy", "swapped packs during a scrub");
+    assert!(report.is_healthy(), "{report:?}");
+    assert!(report.chunks_blake3_verified >= 2, "{report:?}");
+    assert!(dir.join("chunks/purge.pending").exists());
+
+    // Positive control: with no scrub running, the same reclaim publishes.
+    let retry = db.vacuum().unwrap();
+    assert_eq!(
+        retry.get("merkle_reclaim").and_then(JsonValue::as_str),
+        Some("reclaimed_local")
+    );
+    assert!(!dir.join("chunks/purge.pending").exists());
+    let current = db.verify_integrity().unwrap();
+    assert!(current.is_healthy(), "{current:?}");
+    assert!(current.chunks_blake3_verified > 0, "{current:?}");
+    assert!(
+        current.chunks_blake3_verified < report.chunks_blake3_verified,
+        "{current:?} {report:?}"
+    );
+    assert_eq!(db.get_trace_spans_hydrated(&kept).unwrap()[0].output_text, "surviving");
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}

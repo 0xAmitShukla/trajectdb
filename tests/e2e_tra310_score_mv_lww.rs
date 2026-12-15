@@ -448,3 +448,49 @@ fn tra310_gdpr_purge_trace_replay_retracts_scores_from_score_mv() {
     let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("second reopen");
     assert_view_matches_base(&db, "after second replay");
 }
+
+/// Catalog export and import move views in a Multi-Raft snapshot install. A score view must
+/// keep its per-score LWW history across them, from both its immutable runs and memory, so a
+/// later re-grade or delete still retracts the value counted before the transfer, also after
+/// a reopen and an MV checkpoint.
+#[test]
+fn score_members_survive_catalog_export_and_import() {
+    let dir = TempDirGuard::new("tdb_tra310_export_import");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query(SC_MV_DDL).expect("create sc_mv");
+        post_score(&db, &score_json("s1", 0.2, 100));
+        // s1's history now sits in an immutable run; s2 and s3 stay in memory.
+        db.mv_catalog().flush().expect("flush mv");
+        post_score(&db, &score_json("s2", 0.4, 100));
+        post_score(&db, &score_json("s3", 0.1, 100));
+        assert_view_equals_base(&db, "before export", 3, 0.7);
+
+        let exported = db.mv_catalog().export_state_bytes().expect("export");
+        db.mv_catalog()
+            .import_state_bytes(&exported)
+            .expect("import");
+        assert_view_equals_base(&db, "after import", 3, 0.7);
+
+        post_score(&db, &score_json("s1", 0.9, 200));
+        assert_view_equals_base(&db, "after re-grade of an imported run score", 3, 1.4);
+
+        post_score(
+            &db,
+            &format!(
+                r#"{{"score_id":"s2","trace_id":"{TRACE}","name":"correctness","is_deleted":true,"version_ns":200}}"#
+            ),
+        );
+        assert_view_equals_base(&db, "after delete of an imported memory score", 2, 1.0);
+    }
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen");
+        assert_view_equals_base(&db, "after reopen", 2, 1.0);
+        // s3 has no record newer than the imported history.
+        post_score(&db, &score_json("s3", 0.6, 200));
+        assert_view_equals_base(&db, "after re-grade after reopen", 2, 1.5);
+        db.mv_catalog().flush().expect("flush mv");
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen after checkpoint");
+    assert_view_equals_base(&db, "after MV checkpoint", 2, 1.5);
+}

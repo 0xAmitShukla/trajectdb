@@ -5049,6 +5049,27 @@ pub struct StatelessEngineStats {
     pub gc_orphans_deleted_total: u64,
 }
 
+/// Retain only the LWW key, timing and delete watermark of an erased winning
+/// tombstone (`TRA-204`). Raw trace and parent IDs do not participate in the
+/// key. A server-stamped scope takes precedence over bare tenant metadata.
+fn erased_tombstone(span: &Span) -> Span {
+    use crate::model::ids::{ATTR_RAW_PARENT_SPAN_ID, ATTR_RAW_TRACE_ID};
+
+    let mut watermark = span.compact_tombstone_copy();
+    watermark.parent_span_id = None;
+    watermark.attributes.remove(ATTR_RAW_TRACE_ID);
+    watermark.attributes.remove(ATTR_RAW_PARENT_SPAN_ID);
+    if span.rls_tenant_scope().is_some() {
+        for column in ["project_id", "tenant_id", "org_id", "workspace_id"] {
+            watermark.attributes.remove(column);
+        }
+    }
+    // compact_tombstone_copy stores a signed integer. Keep higher unsigned
+    // versions losslessly via the decimal form understood by lww_version().
+    watermark.attributes.insert("_version".into(), u64_to_json(span.lww_version()));
+    watermark
+}
+
 /// A leader keeps its own slice borrowed until the upload. Only concurrent
 /// followers are copied into the pending group, bounded by the batch settings.
 struct SyncGroup {
@@ -5121,6 +5142,10 @@ impl StatelessS3ServerEngine {
         config: StatelessS3Config,
         key_ring: Option<Arc<KeyRing>>,
     ) -> Result<Self> {
+        // Winner scans spill under the shared cache directory. Retire only the
+        // scan directories an abandoned process left behind.
+        #[cfg(unix)]
+        crate::query::spill::SpillDir::sweep_inactive_dirs(&config.local_cache_dir);
         let ingestor = StatelessS3Ingestor::new(Arc::clone(&store), config.clone())
             .with_key_ring(key_ring.clone());
         let reader = StatelessS3Reader::new(Arc::clone(&store), config.clone())?
@@ -5442,46 +5467,28 @@ impl StatelessS3ServerEngine {
     }
 
     // Resolve the same winners as read_all_spans_remote without retaining the
-    // payloads. Only sparse losing-row masks survive across hash partitions.
+    // payloads. Decode each segment once for winner planning, regardless of the
+    // partition count; large scans spill keys and row positions, not spans.
     fn superseded_rows(&self, segments: &[StatelessSegmentMeta]) -> Result<Vec<RoaringBitmap32>> {
-        use std::hash::{BuildHasher, RandomState};
-
-        const PARTITION_ROWS: u64 = 512 * 1024;
         let rows = segments.iter().fold(0u64, |n, s| n.saturating_add(s.row_count));
-        let partitions = rows.div_ceil(PARTITION_ROWS).max(1);
-        let hash = RandomState::new();
-        let mut losers = vec![RoaringBitmap32::new(); segments.len()];
-        for part in 0..partitions {
-            let mut winners: HashMap<SpanLwwKey, (u64, bool, usize, u32)> = HashMap::new();
-            for (i, seg) in segments.iter().enumerate() {
-                for (row, sp) in self.read_spans(seg, None)?.into_iter().enumerate() {
-                    let key = sp.lww_key();
-                    if partitions > 1 && hash.hash_one(&key) % partitions != part {
-                        continue;
-                    }
-                    let next = (sp.lww_version(), sp.is_lww_deleted(), i, row as u32);
-                    if let Some(prev) = winners.get_mut(&key) {
-                        // Scanning in commit order: incoming rank always wins a tie.
-                        let (_, _, seg_idx, row_idx) = if lww_winner_replaces(
-                            prev.0, prev.1, 0, next.0, next.1, 1,
-                        ) {
-                            std::mem::replace(prev, next)
-                        } else {
-                            next
-                        };
-                        losers[seg_idx].insert(row_idx);
-                    } else {
-                        if winners.len() >= 2 * PARTITION_ROWS as usize {
-                            return Err(DbError::ResourceExhausted(
-                                "stateless LWW partition exceeded key budget".into(),
-                            ));
-                        }
-                        winners.insert(key, next);
-                    }
-                }
+        let spill_root = if self.config.local_cache_dir.as_os_str().is_empty() {
+            std::env::temp_dir()
+        } else {
+            self.config.local_cache_dir.clone()
+        };
+        let kr = self.key_ring.as_deref().filter(|kr| kr.has_master_key());
+        let mut masks = crate::storage::span_winners::SpanWinnerMasks::new(
+            &spill_root,
+            kr,
+            segments.len(),
+            rows,
+        )?;
+        for (i, seg) in segments.iter().enumerate() {
+            for (row, sp) in self.read_spans(seg, None)?.iter().enumerate() {
+                masks.add(i, row, sp)?;
             }
         }
-        Ok(losers)
+        masks.finish()
     }
 
     pub(crate) fn visit_span_winners(
@@ -5505,24 +5512,47 @@ impl StatelessS3ServerEngine {
         Ok(())
     }
 
-    // Rewrite one immutable input at a time. The CAS checks that the input is
-    // still live, but concurrent append-only commits do not invalidate the plan.
-    fn replace_filtered_segment(
+    // Rewrite one immutable input with surviving rows, or retire a batch of
+    // inputs that keep no rows, in one Full commit. The CAS checks that every
+    // input is still live, but concurrent append-only commits do not invalidate
+    // the plan. A replacement keeps the rank of its input.
+    fn commit_filtered_segments(
         &self,
-        seg: &StatelessSegmentMeta,
+        retired: &[StatelessSegmentMeta],
         spans: &[Span],
     ) -> Result<Option<StatelessSegmentMeta>> {
-        let result = self
-            .ingestor
-            .commit_replacement(std::slice::from_ref(seg), spans, None);
+        let result = self.ingestor.commit_replacement(retired, spans, None);
         self.reader.invalidate_poll_ttl();
         result?.map(|(_, replacement)| replacement).ok_or_else(|| {
             DbError::Storage("stateless delete input was concurrently replaced; retry".into())
         })
     }
 
+    /// Ordinary deletion predicates run only on live rows. In particular a
+    /// superseded row cannot select its same-key successor for a SQL DELETE.
+    pub(crate) fn delete_live_spans_matching(
+        &self,
+        matches: impl FnMut(&mut Span) -> Result<bool>,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<usize> {
+        self.rewrite_matching_spans(false, matches, before_commit)
+    }
+
+    /// User erasure must also visit hidden rows (superseded revisions and
+    /// tombstones) so the caller can collect inline compaction heads before
+    /// the first manifest mutation (`TRA-203`). A matching winning tombstone
+    /// keeps only its payload-free watermark (`TRA-204`).
     pub(crate) fn delete_spans_matching(
         &self,
+        matches: impl FnMut(&mut Span) -> Result<bool>,
+        before_commit: impl FnOnce() -> Result<()>,
+    ) -> Result<usize> {
+        self.rewrite_matching_spans(true, matches, before_commit)
+    }
+
+    fn rewrite_matching_spans(
+        &self,
+        include_hidden: bool,
         mut matches: impl FnMut(&mut Span) -> Result<bool>,
         before_commit: impl FnOnce() -> Result<()>,
     ) -> Result<usize> {
@@ -5534,18 +5564,31 @@ impl StatelessS3ServerEngine {
         let losers = self.superseded_rows(&segments)?;
         let mut selected = vec![RoaringBitmap32::new(); segments.len()];
         let mut removed = 0;
+        let mut matched = false;
         for (i, seg) in segments.iter().enumerate() {
             for (row, mut span) in self.read_spans(seg, None)?.into_iter().enumerate() {
-                if !losers[i].contains(row as u32) && !span.is_lww_deleted() && matches(&mut span)? {
-                    selected[i].insert(row as u32);
-                    removed += 1;
+                let loser = losers[i].contains(row as u32);
+                let tombstone = span.is_lww_deleted();
+                if !include_hidden && (loser || tombstone) {
+                    continue;
+                }
+                if matches(&mut span)? {
+                    matched = true;
+                    // The first rewrite pass drops losers. Only remap actual
+                    // winners by key or a matching loser could delete a survivor.
+                    if !loser {
+                        selected[i].insert(row as u32);
+                        removed += usize::from(!tombstone);
+                    }
                 }
             }
         }
-        if removed == 0 {
+        if !matched {
             return Ok(0);
         }
         before_commit()?;
+        // Inputs left with no rows are retired together, one commit per pass.
+        let mut retired: Vec<StatelessSegmentMeta> = Vec::new();
         // Retire superseded versions before deleting any winners. Even a crash
         // between commits must not expose an older copy in another segment.
         for (i, skip) in losers.into_iter().enumerate() {
@@ -5563,7 +5606,13 @@ impl StatelessS3ServerEngine {
                 row += 1;
                 keep
             });
-            let replacement = self.replace_filtered_segment(&segments[i], &spans)?;
+            if spans.is_empty() {
+                // Only superseded rows, so no selected winner needs remapping.
+                retired.push(segments[i].clone());
+                continue;
+            }
+            let replacement =
+                self.commit_filtered_segments(std::slice::from_ref(&segments[i]), &spans)?;
             if !keys.is_empty() {
                 // Segment encoding sorts rows; remap the already evaluated
                 // predicate rather than evaluating it again after a mutation.
@@ -5581,18 +5630,36 @@ impl StatelessS3ServerEngine {
                 }
             }
         }
+        // Still before deleting any winner.
+        if !retired.is_empty() {
+            let _ = self.commit_filtered_segments(&retired, &[])?;
+            retired.clear();
+        }
         for (seg, delete) in segments.iter().zip(selected) {
             if delete.is_empty() {
                 continue;
             }
             let mut spans = self.read_spans(seg, None)?;
             let mut row = 0;
-            spans.retain(|_| {
-                let keep = !delete.contains(row);
+            spans.retain_mut(|span| {
+                let erase = delete.contains(row);
                 row += 1;
-                keep
+                if erase && span.is_lww_deleted() {
+                    // Retain the winning watermark until ordinary compaction
+                    // can retire it. Removing it here would allow stale resends.
+                    *span = erased_tombstone(span);
+                    return true;
+                }
+                !erase
             });
-            let _ = self.replace_filtered_segment(seg, &spans)?;
+            if spans.is_empty() {
+                retired.push(seg.clone());
+            } else {
+                let _ = self.commit_filtered_segments(std::slice::from_ref(seg), &spans)?;
+            }
+        }
+        if !retired.is_empty() {
+            let _ = self.commit_filtered_segments(&retired, &[])?;
         }
         // Refresh at once so this writer serves the new manifest and evicts the retired segments
         // from its RAM, disk, NVMe and block caches (`TRA-203`). The delete has already

@@ -45,7 +45,7 @@ data:
   TDB_URL: "https://trajectdb-sandbox.trajectdb-sandbox.svc.cluster.local:4318"
   TDB_TCP_HOST: "trajectdb-sandbox.trajectdb-sandbox.svc.cluster.local"
   TDB_TCP_PORT: "9000"
-  TDB_HEALTH_URL: "http://trajectdb-sandbox.trajectdb-sandbox.svc.cluster.local:8081"
+  TDB_HEALTH_URL: "http://trajectdb-sandbox-health.trajectdb-sandbox.svc.cluster.local:8081"
 ---
 apiVersion: batch/v1
 kind: Job

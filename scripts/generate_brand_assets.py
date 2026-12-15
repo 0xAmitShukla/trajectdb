@@ -377,6 +377,12 @@ def save_crisp_png(img_rgba: Image.Image, target_w: int, target_h: int, out_path
 # ---------------------------------------------------------------------------
 # Benchmark Data Loader (Verified Defaults + Optional --bench-json report_200x.json)
 # ---------------------------------------------------------------------------
+# `storage_sources` values written by benchmarks/prod_200x_suite/bench_200x_vs_clickhouse.py
+# (CH_ACTIVE_PARTS_SOURCE and TRAJECT_COLD_INVENTORY_SOURCE there).
+BENCH_CH_ACTIVE_PARTS_SOURCE = "system.parts.active_1.bytes_on_disk"
+BENCH_TRAJECT_COLD_INVENTORY_SOURCE = "traject_cold_inventory"
+
+
 def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
     """Return structured benchmark metrics for charts and hero proof strip."""
     default: dict[str, Any] = {
@@ -418,12 +424,14 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
         ],
         "parity_ok": 96,
         "parity_tot": 96,
-        "cold_qps_ratio": 214.2,
+        # Withdrawn: the historical cold stress runs used different cache settings on the two
+        # engines (cached TrajectDB vs uncached ClickHouse), so no cold QPS ratio is drawn.
+        "cold_qps_ratio": None,
         # The default ClickHouse series is the hot active-parts footprint (46.04 GB at 200×).
         "curve_ch_label": "ClickHouse Hot SSD",
+        # Starts at 200×: the 1× and 20× reference runs have no paired ClickHouse measurement, and
+        # sizes scaled from the 200× ratio must not be drawn as measured points.
         "scaling_curve": [
-            {"label": "1×", "raw_gb": 10.95, "traject_gb": 0.46, "ch_gb": 1.46, "measured": True},
-            {"label": "20×", "raw_gb": 173.7, "traject_gb": 7.60, "ch_gb": 23.13, "measured": True},
             {"label": "200×", "raw_gb": 345.98, "traject_gb": 27.31, "ch_gb": 46.04, "measured": True},
             {"label": "10 TB", "raw_gb": 10_000.0, "traject_gb": 789.3, "ch_gb": 1_330.7, "measured": False},
             {"label": "100 TB", "raw_gb": 100_000.0, "traject_gb": 7_892.7, "ch_gb": 13_307.1, "measured": False},
@@ -467,6 +475,28 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
     def _ratio_s(entry: dict[str, Any]) -> str:
         r = entry.get("compression_ratio")
         return f"{float(r):.2f}×" if r else "—"
+
+    # Charts compare only traceable, comparable storage sizes: no CLI byte overrides, ClickHouse
+    # sizes from active parts on both policies, and a TrajectDB cold size from an object inventory
+    # of the run's own prefix (never the local `bulk-convert` bytes).
+    sources = raw.get("storage_sources") or {}
+    overrides = raw.get("cli_byte_overrides") or {}
+    if overrides or raw.get("has_cli_byte_overrides"):
+        raise SystemExit(
+            f"{bench_json}: the report uses CLI byte overrides ({', '.join(sorted(overrides)) or 'unnamed'}); "
+            "charts need measured storage"
+        )
+    for target, entry in (("ch_hot", chh), ("ch_cold", chc)):
+        if _gb(entry) > 0 and sources.get(target) != BENCH_CH_ACTIVE_PARTS_SOURCE:
+            raise SystemExit(
+                f"{bench_json}: {target} size comes from {sources.get(target, 'an unrecorded source')!r}, "
+                f"not {BENCH_CH_ACTIVE_PARTS_SOURCE!r}"
+            )
+    if _gb(tc) > 0 and sources.get("traject_cold") != BENCH_TRAJECT_COLD_INVENTORY_SOURCE:
+        raise SystemExit(
+            f"{bench_json}: traject_cold size comes from {sources.get('traject_cold', 'an unrecorded source')!r}, "
+            f"not an object inventory ({BENCH_TRAJECT_COLD_INVENTORY_SOURCE!r})"
+        )
 
     storage_bars = []
     if _gb(chc) > 0:
@@ -529,7 +559,6 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
             f"{bench_json}: the report needs a measured TrajectDB cold footprint and a measured "
             "ClickHouse cold or hot footprint (stored_gb and compression_ratio) to draw the comparison"
         )
-    ch_vs_tj = ch_curve_gb / _gb(tc)
 
     scaling_curve = []
     for row in tco.get("linear_scaling_curve") or []:
@@ -540,9 +569,10 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
         if is_meas and "200" in lbl_s:
             tgb = round(_gb(tc), 2)
             cgb = round(ch_curve_gb, 2)
-        elif is_meas and row.get("traject_stored_gb"):
-            tgb = float(row["traject_stored_gb"])
-            cgb = round(tgb * ch_vs_tj, 2)
+        elif is_meas:
+            # Lower-scale reference points have no paired ClickHouse measurement; scaling this
+            # run's ratio onto them would draw an unmeasured ClickHouse size as measured.
+            continue
         else:
             tgb = round(rgb / max(0.1, tj_cold_ratio), 2)
             cgb = round(rgb / max(0.1, ch_curve_ratio), 2)
@@ -553,9 +583,9 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
             "ch_gb": cgb,
             "measured": is_meas,
         })
-    if not scaling_curve:
-        scaling_curve = default["scaling_curve"]
-        curve_ch_label = default["curve_ch_label"]
+    # Never fall back to the historical defaults inside a chart drawn from this report.
+    if len(scaling_curve) < 2:
+        raise SystemExit(f"{bench_json}: the report has no measured 200x point plus projections to draw the scaling curve")
 
     tco_rows = []
     for row in tco.get("tco_projections") or []:
@@ -572,14 +602,15 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
         ch_gcs_s = f"${ch_gcs_cost:,.0f}" if ch_gcs_cost > 0 else "—"
         tco_rows.append((short_tier, f"${ch_ssd_cost:,.0f}", ch_gcs_s, f"${tj_gcs_cost:,.0f}", savings))
     if not tco_rows:
-        tco_rows = default["tco_rows"]
+        raise SystemExit(f"{bench_json}: the report has no 10 TB / 100 TB / 1 PB cost projections")
 
     if cold_size_ratio is not None:
+        # A ratio, not a claim of "smaller": a run may measure TrajectDB cold as the larger one.
         callout_value = f"{cold_size_ratio:.2f}×"
-        callout_label = "Smaller cold GCS footprint"
+        callout_label = "Cold footprint ratio (CH / TrajectDB)"
         cold_ratio_detail = f"{_gb(tc):.2f} GB vs {_gb(chc):.2f} GB ClickHouse"
-        hero_cold_kpi = (callout_value, "Smaller cold GCS", f"{_gb(tc):.1f} GB vs {_gb(chc):.1f} GB ClickHouse")
-        tco_note = f"GCP us-central1 · SSD $0.17/GB · GCS $0.02/GB · {cold_size_ratio:.2f}× less"
+        hero_cold_kpi = (callout_value, "Cold size ratio (CH / TrajectDB)", f"{_gb(tc):.1f} GB vs {_gb(chc):.1f} GB ClickHouse")
+        tco_note = "GCP us-central1 · SSD $0.17/GB · GCS $0.02/GB · storage only"
     else:
         callout_value = f"{tj_cold_ratio:.2f}×"
         callout_label = "Cold GCS compression"
@@ -598,7 +629,7 @@ def load_benchmark_data(bench_json: Path | None) -> dict[str, Any]:
             _rust_test_fn_kpi(),
         ],
         "storage_bars": storage_bars,
-        "storage_lead": f"Measured 4-way footprint on {raw_gb:,.1f} GB raw JSON",
+        "storage_lead": f"Measured footprint on {raw_gb:,.1f} GB raw JSON",
         "callout_value": callout_value,
         "callout_label": callout_label,
         "cold_ratio_detail": cold_ratio_detail,
@@ -818,7 +849,8 @@ def render_architecture_diagram(out_path: Path) -> int:
     )
 
     legacy_rows = [
-        ("01", "ClickHouse cluster", "Raw JSON spans · 3.0×–7.5× on disk", "O(N²) multi-turn bloat"),
+        # No compression range here: its low end was the withdrawn ClickHouse cold measurement.
+        ("01", "ClickHouse cluster", "Raw JSON spans · MergeTree", "O(N²) multi-turn bloat"),
         ("02", "Postgres + PeerDB CDC", "Mutable evals and tenant metadata", "Replication lag & backfills"),
         ("03", "Elasticsearch cluster", "Full-text trace and log search", "2–3× duplicate RAM & disk"),
         ("04", "Dedicated vector database", "Embeddings and semantic RAG", "Index drift across stores"),
@@ -842,7 +874,8 @@ def render_architecture_diagram(out_path: Path) -> int:
     left_summary = [
         ("6× storage copies", "Uncompressed prompts & media"),
         ("6 security perimeters", "Fragmented tenant RLS"),
-        ("4–14× higher TCO", "Always-on stateful clusters"),
+        # The former cost multiple rested on the withdrawn cold comparison and its projections.
+        ("Separate scaling", "Always-on stateful clusters"),
     ]
     l_col_w = (lx1 - lx0 - 44) / 3.0
     for i, (st, sd) in enumerate(left_summary):
@@ -1185,11 +1218,12 @@ def render_benchmark_comparison(out_path: Path, data: dict[str, Any]) -> int:
     y3 = draw_r16_frame(
         draw, p3, S, fonts, bg_parent=BG_PAGE,
         title_left="03  Scale and monthly storage TCO",
-        title_right="1× to 1 PB",
+        # A report's curve starts at its own measured point, not at the lower-scale references.
+        title_right=f"{data['scaling_curve'][0]['label']} to {data['scaling_curve'][-1]['label']}",
         title_left_color=TEXT_PRIMARY,
         title_right_color=TEXT_DIM,
     )
-    draw_text_xy(draw, 1106, y3 + 16, "Storage growth (solid measured, dashed linear)", fonts.get("sans_reg", 13), S, TEXT_SOFT, anchor="lt")
+    draw_text_xy(draw, 1106, y3 + 16, "Storage growth (filled point measured, dashed linear)", fonts.get("sans_reg", 13), S, TEXT_SOFT, anchor="lt")
 
     # Log-scale plot box
     plot_box = (1106, y3 + 46, 1524, 480)

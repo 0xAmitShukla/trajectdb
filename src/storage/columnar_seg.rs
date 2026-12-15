@@ -5244,6 +5244,20 @@ impl ColumnarSegment {
         qctx: &crate::query::executor::QueryExecutionContext,
         time: (Option<u64>, Option<u64>),
         range: Option<std::ops::Range<usize>>,
+        visit: impl FnMut(usize, Span) -> Result<bool>,
+    ) -> Result<bool> {
+        self.visit_query_rows_matching(qctx, time, range, |_| true, visit)
+    }
+
+    /// Apply an optional row-group predicate before fetching compressed bytes.
+    /// The predicate runs once per directory entry, in directory order. The
+    /// same bounded decoder handles local and remote candidate scans.
+    pub(crate) fn visit_query_rows_matching(
+        &self,
+        qctx: &crate::query::executor::QueryExecutionContext,
+        time: (Option<u64>, Option<u64>),
+        range: Option<std::ops::Range<usize>>,
+        mut include_group: impl FnMut(&RowGroupMeta) -> bool,
         mut visit: impl FnMut(usize, Span) -> Result<bool>,
     ) -> Result<bool> {
         use crate::query::executor::QueryScratch;
@@ -5295,7 +5309,8 @@ impl ColumnarSegment {
             qctx.check()?;
             let start = group.start_row as usize;
             let end = start.saturating_add(group.row_count as usize);
-            if !group.overlaps_time_range(time.0, time.1)
+            if !include_group(&group)
+                || !group.overlaps_time_range(time.0, time.1)
                 || range
                     .as_ref()
                     .is_some_and(|r| r.end <= start || r.start >= end)
@@ -6392,8 +6407,26 @@ impl ColumnarStore {
     /// Fails closed if attempting to strip/lock master encryption once TDE is active (`[T0-1]`),
     /// Re-encrypts plaintext local and cold-remote segments before switching the active key ring
     /// and resealing both purge ledgers, so a segment rewrite failure (e.g. ENOSPC) never leaves
-    /// encrypted ledgers paired with a rolled-back plaintext key ring.
+    /// encrypted ledgers paired with a rolled-back plaintext key ring. The tape purge ledger is
+    /// sealed under a master `key_ring` and synced before anything else changes.
     pub fn set_key_ring(&mut self, key_ring: Option<KeyRing>) -> Result<()> {
+        let staged = match &key_ring {
+            Some(ring) if ring.has_master_key() => self.stage_tape_rotation(ring)?,
+            _ => None,
+        };
+        self.install_key_ring(key_ring, staged)
+    }
+
+    /// `set_key_ring` with the tape purge ledger already sealed under `key_ring` by
+    /// `stage_tape_rotation` (`None` when there is no key-dependent ledger content), so a
+    /// caller can stage that write before it activates the key. Restoring this store's
+    /// handles on error does not undo a shared key rotation or a ledger rename that has
+    /// already succeeded; a failed publication leaves the ledger latched until a reopen.
+    pub(crate) fn install_key_ring(
+        &mut self,
+        key_ring: Option<KeyRing>,
+        staged: Option<tape_purges::StagedTapePurges>,
+    ) -> Result<()> {
         let has_master = key_ring.as_ref().is_some_and(KeyRing::has_master_key);
         if self.require_encryption && !has_master {
             return Err(DbError::PermissionDenied(
@@ -6417,13 +6450,18 @@ impl ColumnarStore {
         }
         self.key_ring = key_ring.clone();
         // Reseal both purge ledgers AFTER any plaintext segment re-encryption has succeeded.
-        let reseal = || -> Result<()> {
-            if self.has_deferred_gdpr_purges() {
-                self.persist_deferred_gdpr_ledger()?;
-            }
-            self.persist_tape_purges()
+        // The tape ledger was staged under `key_ring` up front; only its rename remains.
+        let mut resealed = if self.has_deferred_gdpr_purges() {
+            self.persist_deferred_gdpr_ledger()
+        } else {
+            Ok(())
         };
-        if let Err(e) = reseal() {
+        if resealed.is_ok()
+            && let Some(snapshot) = staged
+        {
+            resealed = self.publish_tape_purges(snapshot);
+        }
+        if let Err(e) = resealed {
             if !reencrypted_segments {
                 self.key_ring = prev_key_ring;
                 self.require_encryption = prev_require_encryption;

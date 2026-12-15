@@ -10,9 +10,11 @@
 //!   a row.
 //! - TRA-178: same-VM figures must appear exactly as their artifacts record them, so the rounded
 //!   and unit-converted figures of the 4be763b166c1 tables must be reported.
+//! - A bare `Nx faster than ClickHouse` in documentation prose must be reported, while inline
+//!   code, tagged examples and the README are left alone.
 //!
-//! The script also requires the current README and results summary to pass both checks. It needs
-//! only the standard library.
+//! The script also requires the current README and results summary to pass both table checks,
+//! and every page under `docs/` to pass the multiplier check. It needs only the standard library.
 
 use std::path::Path;
 use std::process::Command;

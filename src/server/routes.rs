@@ -2739,7 +2739,7 @@ fn authorize_existing_media_track(
     track_id: &str,
     table_name: &str,
     require_exists: bool,
-) -> std::result::Result<(), (u16, String)> {
+) -> std::result::Result<Option<MediaTrack>, (u16, String)> {
     let acl_key = format!("media_track:{track_id}");
     if !principal.is_superuser {
         check_acl_owner_for_overwrite(db, principal, &acl_key, &format!("media track '{track_id}'"))?;
@@ -2760,13 +2760,13 @@ fn authorize_existing_media_track(
                     authorize_existing_voice_session(db, principal, preds, &ex.session_id, table_name)?;
                 }
             }
-            Ok(())
+            Ok(Some(ex))
         }
         Err(crate::error::DbError::NotFound(msg)) => {
             if require_exists {
                 Err((404, msg))
             } else {
-                Ok(())
+                Ok(None)
             }
         }
         Err(e) => Err((e.http_status(), e.to_string())),
@@ -3818,6 +3818,8 @@ fn handle_ingest_spans_impl(
         Err(e) => return HttpResponse::error_json(400, &e.to_string()),
     };
     const MAX_INGEST_BATCH_SPANS: usize = 10_000;
+    // Look the span extensions up once per request rather than once per span.
+    let span_exts = db.builtin_table_extensions("spans");
     let mut spans = Vec::new();
     if let JsonValue::Array(ref mut arr) = val {
         if arr.len() > MAX_INGEST_BATCH_SPANS {
@@ -3826,6 +3828,7 @@ fn handle_ingest_spans_impl(
                 &format!("batch exceeds maximum {MAX_INGEST_BATCH_SPANS} spans per request"),
             );
         }
+        spans.reserve(arr.len());
         for item in arr.iter_mut() {
             let parsed = if preserve_internal_rls_scope {
                 Span::from_internal_json(item)
@@ -3835,7 +3838,7 @@ fn handle_ingest_spans_impl(
             };
             match parsed {
                 Ok(mut s) => {
-                    apply_span_builtin_extensions(db, item, &mut s);
+                    apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
                     spans.push(s);
                 }
                 Err(e) => return HttpResponse::error_json(400, &e.to_string()),
@@ -3850,6 +3853,7 @@ fn handle_ingest_spans_impl(
                 &format!("batch exceeds maximum {MAX_INGEST_BATCH_SPANS} spans per request"),
             );
         }
+        spans.reserve(arr.len());
         for item in arr.iter_mut() {
             let parsed = if preserve_internal_rls_scope {
                 Span::from_internal_json(item)
@@ -3859,7 +3863,7 @@ fn handle_ingest_spans_impl(
             };
             match parsed {
                 Ok(mut s) => {
-                    apply_span_builtin_extensions(db, item, &mut s);
+                    apply_span_builtin_extensions_with_exts(&span_exts, item, &mut s);
                     spans.push(s);
                 }
                 Err(e) => return HttpResponse::error_json(400, &e.to_string()),
@@ -3874,7 +3878,7 @@ fn handle_ingest_spans_impl(
         };
         match parsed {
             Ok(mut s) => {
-                apply_span_builtin_extensions(db, &val, &mut s);
+                apply_span_builtin_extensions_with_exts(&span_exts, &val, &mut s);
                 spans.push(s);
             }
             Err(e) => return HttpResponse::error_json(400, &e.to_string()),
@@ -4159,7 +4163,7 @@ fn handle_create_media_track(
     {
         return HttpResponse::error_json(st, &msg);
     }
-    if let Err((st, msg)) = authorize_existing_media_track(
+    let expected = match authorize_existing_media_track(
         db,
         principal,
         &preds,
@@ -4167,13 +4171,32 @@ fn handle_create_media_track(
         "media_tracks",
         false,
     ) {
-        return HttpResponse::error_json(st, &msg);
-    }
-    match db.create_media_track(track) {
-        Ok(saved) => {
+        Ok(previous) => previous,
+        Err((st, msg)) => return HttpResponse::error_json(st, &msg),
+    };
+    // An update merges the supplied metadata into the stored header and keeps the
+    // chunk list, keyframe state and counters that appends maintain.
+    match db.save_media_track(track, Some((&val, expected.as_ref()))) {
+        Ok(mut saved) => {
             let acl_key = format!("media_track:{}", saved.track_id);
             let _ = db.record_media_owner_for_principal(&acl_key, principal);
+            // TRA-120: the stored counters include chunks that deduplicated against blobs of
+            // other tracks or tenants. Like append replies, non-admin replies only report
+            // metadata. Stored state is unchanged.
+            if !principal.is_admin {
+                saved.last_keyframe_hash = None;
+                saved.last_keyframe_dhash = None;
+                saved.total_duration_ms = 0;
+                saved.raw_bytes_total = 0;
+                saved.stored_bytes_total = 0;
+                saved.dedup_chunks = 0;
+                saved.silence_chunks = 0;
+                saved.delta_chunks = 0;
+            }
             HttpResponse::json(201, saved.to_json().to_canonical_string())
+        }
+        Err(e @ crate::error::DbError::Conflict(_)) => {
+            HttpResponse::error_json(409, &e.to_string())
         }
         Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
@@ -16504,8 +16527,14 @@ fn validate_dlpack_ring_path(
 
     // Enforce strict confinement inside `allowed_dir` (rejects `/etc/...`, arbitrary absolute
     // paths outside allowed_dir, `..` traversal, and existing or dangling symlinks!).
-    let canonical =
-        crate::security::validate_copy_path(path, &allowed_dir).map_err(|e| e.to_string())?;
+    // A rejected path names the two ways to get a usable ring location.
+    let canonical = crate::security::validate_copy_path(path, &allowed_dir).map_err(|e| {
+        format!(
+            "{e} (pass a relative ring_path to place the ring under the server's DLPack directory, \
+             or start trajectdb serve with --copy-allowed-dir <dir>, e.g. --copy-allowed-dir /dev/shm \
+             for shared-memory rings)"
+        )
+    })?;
     crate::storage::dlpack_feeder::validate_ring_path(&canonical).map_err(|e| e.to_string())?;
     Ok(canonical)
 }
@@ -21295,6 +21324,40 @@ mod edge_sync_tests {
             Some("not_found")
         );
 
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A DLPack ring path outside the allowed directory is still rejected, and the 400 message
+    /// now names both ways to get a usable location instead of only the confinement failure.
+    #[test]
+    fn dlpack_ring_path_rejection_names_relative_path_and_copy_allowed_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_dlpack_hint_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let principal = AuthenticatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let outside = elsewhere.join("ring.shm");
+        let err = validate_dlpack_ring_path(&db, outside.to_str().unwrap(), &principal, "default")
+            .expect_err("a ring path outside the DLPack directory must be rejected");
+        assert!(err.contains("outside allowed"), "{err}");
+        assert!(err.contains("relative ring_path"), "{err}");
+        assert!(err.contains("--copy-allowed-dir"), "{err}");
+        assert!(!outside.exists(), "a rejected ring path must not be created");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

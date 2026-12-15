@@ -27,6 +27,10 @@ SLOGANS = re.compile(
     r"\b(alien|lightyears?|undisputed|world.s best|grand slam|undefeated|"
     r"world-first|fastest|unbeatable|crushes|moat|fortune-50|revolutionary)\b"
     r"|(?:^|[\s*(|])#1(?:[\s*)|]|$)", re.I)
+# "Nx faster than ClickHouse" does not say what the ratio measures: a median across queries, one
+# query, or a P95 set by rare needle queries. Pages state that scope and link the artifact instead.
+BARE_MULTIPLIER = re.compile(
+    r"\b\d+(?:\.\d+)?\s*[x×]\s+faster(?:\s+cold(?:\s+p95)?)?\s+than\s+clickhouse\b", re.I)
 HEADING = re.compile(r"^#{1,6} .*\bv?1\.\d+(?:\.\d+)?\b", re.I)
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})")
 TAG = re.compile(r"^<!-- (test(?: pg)?|illustrative) -->$")
@@ -44,6 +48,11 @@ def pages(items):
             yield from pages(item)
         else:
             yield item
+
+
+def bare_multiplier_errors(where, prose):
+    if BARE_MULTIPLIER.search(prose):
+        yield f"{where}: state what the ClickHouse multiplier measures and link its artifact"
 
 
 @cache
@@ -119,6 +128,8 @@ def check_page(path, *, links_only=False):
         # same-VM benchmark rows are still checked.
         if path != Path("README.md") and SLOGANS.search(prose):
             yield f"{where}: review promotional language"
+        if path != Path("README.md"):
+            yield from bare_multiplier_errors(where, prose)
         if (path != Path("README.md") and "benchmarks" not in path.parts
                 and "releases" not in path.parts and HEADING.match(line)):
             yield f"{where}: move version history to release notes"

@@ -64,6 +64,7 @@ DEFAULTS = {
     "wal-fsync-every": "1 (sync each append or group)", "scrub-interval-secs": "3,600 s",
     "manifest-poll-ms": "500 ms", "nvme-cache-mb": "4,096 MiB if enabled",
     "nvme-cache-max-mb": "Alias of --nvme-cache-mb", "object-store-prefix": "trajectdb",
+    "object-store-publish-interval-ms": "0 (off)",
     "multi-raft-heartbeat-ms": "40 ms", "multi-raft-election-timeout-ms": "300 ms",
     "max-fanin-mb": "64 MiB", "shard-connect-timeout-ms": "1,500 ms",
     "pg-port": "5432", "pg-tls-mode": "prefer", "pg-db": "postgres", "pg-user": "postgres", "compat-columns": "peerdb",
@@ -72,6 +73,9 @@ DEFAULTS = {
     "flush-max-rows": "4,096 rows", "flush-interval-ms": "250 ms",
     "status-interval-secs": "10 s", "max-slot-lag-mb": "4,096 MiB",
     "pgoutput-proto-version": "1", "kms-key-id": "trajectdb-master",
+    "auto-split-max-spans": "50,000,000 spans when enabled",
+    "http-max-queue": "RAM / 128 KiB, clamped to 4,096–32,768",
+    "http-max-connections": "RAM / 64 KiB, clamped to 4,096–65,536, at most 3/4 of the open-file limit",
 }
 OVERRIDES = {
     "raft": {"id": "POD_NAME ordinal + 1, otherwise required"},
@@ -81,7 +85,9 @@ OVERRIDES = {
                   "checkpoint": "./pg_mirror_&lt;slot&gt;.pgcd"},
     "serve": {"gc-grace-secs": "3,600 s (minimum 60 s)",
               "pii-redact": "Off. Filters [span fields and SQL previews](../operations/production-deployment.md#span-redaction).",
-              "copy-allowed-dir": "`backups/` and `exports/` under the data directory",
+              "copy-allowed-dir": "`backups/`, `exports/` and `dlpack/` under the data directory",
+              "stateless-s3-max-cas-retries": "32 attempts", "stateless-s3-durability": "sync",
+              "stateless-s3-snapshot-every": "64 commits",
               "workers": "16", "bind": "127.0.0.1:4318", "data": "./trajectdb_data",
               "node-id": "POD_NAME, HOSTNAME, then node-0. With --object-store-primary, the first start saves it to object_store_node_id under --data and reuses it",
               "compression-profile": "balanced"},
@@ -277,12 +283,13 @@ For client commands using `resolve_cli_api_key`, `--api-key-file` accepts a raw 
 
 ## Path and size options {#paths}
 
-`--copy-allowed-dir` overrides the storage server's default copy roots (`backups/` and `exports/` under the data directory). See [backup and restore](../operations/backup-restore-pitr.md).
+`--copy-allowed-dir` overrides the storage server's default copy roots (`backups/`, `exports/` and `dlpack/` under the data directory) with one directory. It does not grant lake reads. See [backup and restore](../operations/backup-restore-pitr.md).
 
 | Default root | Operations |
 | --- | --- |
 | `backups/` | [Backups, tape archives and PITR](../operations/backup-restore-pitr.md) |
 | `exports/` | `COPY` exports and local `iceberg` / external files read or written under the allowed root ([`ENGINE =` external tables](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs)) |
+| `dlpack/` | [DLPack ring exports](https://github.com/future-agi/trajectdb/blob/main/src/server/routes.rs). Non-superuser administrators write under a tenant subdirectory. |
 
 For NVMe capacity, `--nvme-cache-gb` and then `TRAJECTDB_NVME_CACHE_GB` are checked before the MiB options. Use only one unit. Positive fractional GiB values are accepted.
 
@@ -414,9 +421,9 @@ Follow the [quickstart](../getting-started/quickstart.md) for a loopback server.
 
 ## Reader {#reader}
 
-A reader needs an object store and the writer prefixes to mount: `--object-store-prefixes` or `TRAJECTDB_OBJECT_STORE_PREFIXES` (the flag wins), or `--object-store-prefix` for a single shard. A plain comma-separated list `P0,P1,...` numbers shards by list position. For Multi-Raft shards, give each prefix its logical shard ID as `ID=PREFIX,...` and repeat the ID for every replica prefix; if any entry starts with a numeric `ID=`, every entry must use that form and no prefix may repeat. For `X-TrajectDB-Target-Shard: ID` the reader serves the replica whose published Raft checkpoint names that shard, highest applied index first, and returns 404 if it does not mount the ID or no replica has published a checkpoint for it. In either form, a prefix that a Multi-Raft writer has tagged serves only its own group ID. With `multiRaft.enabled`, the Helm chart renders the `ID=PREFIX` form, grouping each `multiRaft.replicasPerShard` consecutive pods under one ID.
+A reader needs an object store and the writer prefixes to mount: `--object-store-prefixes` or `TRAJECTDB_OBJECT_STORE_PREFIXES` (the flag wins), or `--object-store-prefix` for a single shard. A plain comma-separated list `P0,P1,...` numbers shards by list position. For [Multi-Raft shards](../operations/production-deployment.md#multi-raft-reader-rollout-and-recovery), give each prefix its logical shard ID as `ID=PREFIX,...` and repeat the ID for every replica prefix, as in `--object-store-prefixes 0=pod-0,0=pod-1,1=pod-2,1=pod-3`. If any entry starts with a numeric `ID=`, every entry must use that form and no prefix may repeat. For `X-TrajectDB-Target-Shard: ID` the reader serves the replica whose published Raft checkpoint names that shard, highest applied index first, and returns 404 if it does not mount the ID or no replica has published a checkpoint for it. In either form, a prefix that a Multi-Raft writer has tagged serves only its own group ID. With `multiRaft.enabled`, the Helm chart renders the `ID=PREFIX` form, grouping each `multiRaft.replicasPerShard` consecutive pods under one ID.
 
-See the [reader flag table](../reference/configuration.md#reader). Set `--nvme-cache-dir` to a writable local cache and `--nvme-cache-mb 16384` for a 16 GiB budget. An explicit block cache budget is divided across mounted shards. `--manifest-poll-ms` controls polling frequency. Cold reads can lag until a writer flushes and the reader refreshes.
+See the [reader flag table](../reference/configuration.md#reader). Set `--nvme-cache-dir` to a writable local cache and `--nvme-cache-mb 16384` for a 16 GiB budget. An explicit block cache budget is divided across physical mounts, one per listed prefix. `--manifest-poll-ms` controls polling frequency. Cold reads can lag until a writer flushes and the reader refreshes.
 
 For `serve` and `reader`, choose a durable `--audit-log-path` or retain the default ledger under `--data`. The [archival procedure](../operations/enterprise-security.md#siem-log-growth-and-archival) covers retention, checkpoints and verification. The CLI has no automatic audit rotation command.
 
@@ -476,7 +483,7 @@ The v1.12.0 release tag predates [pg-mirror](../guides/postgresql-cdc.md). Check
 
 PostgreSQL 15–17 is the targeted source range. The defaults are `pgoutput` v1 and one snapshot worker. Protocols 2–4 and parallel initial snapshots are optional. Keyless `REPLICA IDENTITY FULL` tables are unsupported. `DROP COLUMN` drops the destination column and records the name as retired in the checkpoint. Adding that name back drops and re-adds the destination column empty.
 
-To [rebuild the mirror](../guides/postgresql-cdc.md#rebuild-with-a-replacement-slot) while preserving the original slot as a fallback, stop the existing consumer and start `pg-mirror` with an unused `--slot NEW_SLOT`, a fresh `--checkpoint` path and a clean destination (new `--data`, `--target-prefix` or `--target-database`), then drop the old slot in PostgreSQL only after verification. When `--slot` exists without a checkpoint, `pg-mirror` fails closed by default; `--allow-rebootstrap-on-missing-checkpoint` (`TRAJECTDB_PG_ALLOW_REBOOTSTRAP_ON_MISSING_CHECKPOINT`) explicitly truncates mirrored destination tables, drops and recreates the existing slot, and runs a fresh snapshot.
+To [rebuild the mirror](../guides/postgresql-cdc.md#rebuild-with-a-replacement-slot) while preserving the original slot as a fallback, stop the existing consumer and start `pg-mirror` with an unused `--slot NEW_SLOT`, a fresh `--checkpoint` path and a clean destination (new `--data`, `--target-prefix` or `--target-database`), then drop the old slot in PostgreSQL only after verification. When `--slot` exists without a checkpoint, `pg-mirror` fails closed by default; `--allow-rebootstrap-on-missing-checkpoint` (`TRAJECTDB_PG_ALLOW_REBOOTSTRAP_ON_MISSING_CHECKPOINT`) explicitly truncates mirrored destination tables, drops and recreates the existing slot, and runs a fresh snapshot. To rebuild into the same destination without dropping the old slot, keep `--slot OLD_SLOT`, add `--rebootstrap NEW_SLOT` (command line only) and use a fresh `--checkpoint` path (the default path follows `NEW_SLOT`): `pg-mirror` creates the unused slot first, then truncates the resolved mirrored destination tables and runs a fresh snapshot. The old slot stays in PostgreSQL and keeps retaining WAL until you drop it. A `NEW_SLOT` that already exists without a checkpoint fails closed, and `--rebootstrap` cannot be combined with `--allow-rebootstrap-on-missing-checkpoint`. Resume with `--slot NEW_SLOT` and the new checkpoint.
 
 `pg-mirror` accepts a static key ring for encrypted checkpoints. External key providers are unavailable on this command. `--flush-interval-ms` has a 10 ms minimum. `--status-interval-secs` has a one-second minimum.
 
@@ -531,10 +538,10 @@ trajectdb migrate <plan|up|status|validate> \\
 
 | Subcommand | Behavior | Exit Code on Issue |
 | :--- | :--- | :--- |
-| `migrate plan` | Discovers `.sql` files in `--dir`, compares against applied `schema_migrations.json` / `system.migrations`, verifies checksums of applied migrations, and prints pending files without executing DDL. | `1` on checksum drift, a missing applied file, or an unreadable directory. |
-| `migrate up` | Verifies existing applied checksums, splits each pending `.sql` file into statements, executes them in deterministic lexical order, records each migration's BLAKE3 checksum + timestamp, and syncs to Stateless S3 if enabled. Idempotent when re-run. | `1` on checksum drift, a missing applied file, or any failed DDL statement. |
-| `migrate status` | Displays a formatted table of every migration (version/stem, status `APPLIED` / `PENDING` / `DRIFTED` / `MISSING`, statement count, execution time, BLAKE3 checksum prefix). `--json` also reports applied timestamps. | `1` on connection/storage error. |
-| `migrate validate` | Verifies that every previously applied migration still exists in `--dir` with an identical BLAKE3 checksum. Ideal as a CI/CD deployment gate. | `1` immediately if any applied migration file was modified or removed. |
+| `migrate plan` | Discovers `.sql` files in `--dir`, compares against applied `schema_migrations.json` / `system.migrations`, verifies checksums of applied migrations, and prints pending files without executing DDL. | `1` on checksum drift, a missing applied file, shard or replica histories that differ, a replica whose history cannot be read, or an unreadable directory. |
+| `migrate up` | Verifies existing applied checksums, splits each pending `.sql` file into statements, executes them in deterministic lexical order, records each migration's BLAKE3 checksum + timestamp, and syncs to Stateless S3 if enabled. Through a coordinator, waits until every shard and replica records each migration before sending the next. Idempotent when re-run. | `1` on checksum drift, a missing applied file, any failed DDL statement, or a replica that has not recorded the migration. |
+| `migrate status` | Displays a formatted table of every migration (version/stem, status `APPLIED` / `PENDING` / `DRIFTED` / `MISSING` / `PARTIAL`, statement count, execution time, BLAKE3 checksum prefix). `--json` also reports applied timestamps and the `missing_on` / `drifted_on` replica maps. | `1` on connection/storage error, including a replica whose history cannot be read. |
+| `migrate validate` | Verifies that every previously applied migration still exists in `--dir` with an identical BLAKE3 checksum. Ideal as a CI/CD deployment gate. | `1` immediately if any applied migration file was modified or removed, or the cluster histories differ. |
 
 | Flag | Type | Default | Environment Variable | Description |
 | :--- | :--- | :--- | :--- | :--- |

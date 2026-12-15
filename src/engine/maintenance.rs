@@ -349,7 +349,8 @@ impl TrajectDb {
 
 #[cfg(test)]
 impl TrajectDb {
-    // Also the barrier for the Merkle reclaim scan in `merkle_purge`.
+    // Also the barrier for the Merkle reclaim scan in `merkle_purge` and for
+    // the local integrity scrub in `verify_integrity_cancellable`.
     pub(super) fn pause_maintenance(&self, phase: &'static str) {
         tests::pause(self.instance_id, phase);
     }

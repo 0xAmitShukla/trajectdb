@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -206,4 +207,60 @@ fn tra268_fractional_multiplier_is_exact_and_now_control_is_unchanged() {
         (lo..=hi).contains(&bound),
         "now() - INTERVAL 24 HOUR = {bound}, expected within [{lo}, {hi}]"
     );
+}
+
+#[test]
+fn tra87_null_and_nonnumeric_interval_counts_return_null() {
+    use JsonValue::{Int, Null};
+    const HOUR_NS: i64 = 3_600_000_000_000;
+    const TS: i64 = 1_706_659_200_000_000_000;
+    let g = DirGuard(temp_dir("null_count"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+
+    // A NULL count returns NULL for every unit, standalone, shifted or scaled; a nonnumeric
+    // count returns NULL for a fixed unit. Neither is replaced by one unit.
+    let r = db
+        .query(
+            "SELECT \
+                INTERVAL(NULL,'day') AS null_day, \
+                INTERVAL 'bad' SECOND AS bad_keyword, \
+                INTERVAL('bad','second') AS bad_call, \
+                toDateTime('2026-03-01 00:00:00') + INTERVAL(NULL,'hour') AS shifted, \
+                toDateTime('2026-03-01 00:00:00') - INTERVAL(NULL,'hour') * 2 AS scaled, \
+                toDateTime('2026-03-01 00:00:00') + INTERVAL(NULL,'month') AS calendar",
+        )
+        .unwrap();
+    assert_eq!(r.rows[0], vec![Null, Null, Null, Null, Null, Null]);
+
+    // A nonnumeric calendar count has no month count and keeps the calendar INTERVAL error.
+    assert!(db
+        .query("SELECT toDateTime('2026-03-01 00:00:00') + INTERVAL 'bad' MONTH")
+        .is_err());
+
+    // The same counts over table rows, in the memtable and after a flush. A numeric count is
+    // the control.
+    db.query("CREATE TABLE iv (id Int64, ts Int64, k Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query(&format!("INSERT INTO iv VALUES (1, {TS}, 1)"))
+        .unwrap();
+    // Only constant counts, so this shape can take a different execution route from the
+    // query with a column count below.
+    let constant = "SELECT INTERVAL(NULL,'day') AS n, ts + INTERVAL(NULL,'hour')*1 AS shifted, \
+                    INTERVAL('bad','second') AS bad FROM iv";
+    let with_control = "SELECT INTERVAL(NULL,'day') AS n, \
+                        ts + INTERVAL(NULL,'hour') * 1 AS shifted, \
+                        INTERVAL('bad','second') AS bad, ts + INTERVAL(k,'hour') AS control FROM iv";
+    for flush in [false, true] {
+        if flush {
+            db.flush().unwrap();
+        }
+        let r = db.query(constant).unwrap();
+        assert_eq!(r.rows, vec![vec![Null, Null, Null]], "flush={flush}");
+        let r = db.query(with_control).unwrap();
+        assert_eq!(
+            r.rows,
+            vec![vec![Null, Null, Null, Int(TS + HOUR_NS)]],
+            "flush={flush}"
+        );
+    }
 }

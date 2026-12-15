@@ -8369,7 +8369,7 @@ fn execute_rl_rollout_forest_flight(
     };
     let mut spans = db.scan_spans_bounded(&scan_filter)?;
     if db.is_stateless_s3() {
-        merkle_handle.index_inline_prompts(&mut spans);
+        merkle_handle.index_inline_prompts(&mut spans, query.hydrate_top_k > 0);
     }
 
     // 3. Build MerkleRolloutForest with ZERO payload chunk reads (unless hydrate_top_k > 0)

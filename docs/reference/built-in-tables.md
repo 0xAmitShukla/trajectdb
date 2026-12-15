@@ -144,6 +144,8 @@ Under a row policy on `spans` or `*`, trace-level scores require every live span
 
 `LIMIT` applies **after** visibility checks. An unfiltered `SELECT name FROM scores LIMIT 50` can therefore check scores across the entire store, even if the caller sees only a few. The query reserves 96 bytes per distinct `(trace_id, span_id)` link, 48 per distinct trace and one per candidate row, plus winner keys when resolving versions. At one score per trace, about 1.85 million scores alone can exhaust the default 256 MiB `max_query_memory_bytes` budget.
 
+Span reads during the check use the same budget. While the [linked-table reader](https://github.com/future-agi/trajectdb/blob/main/src/query/executor/linked_rls.rs) decodes a row group, its compressed frame, its decompressed size and each decoded span count against `max_query_memory_bytes`, so one large row group can exceed a small budget even for a single trace. The reader releases each frame and span reservation before moving to the next.
+
 | Column | Type | Description |
 | :--- | :--- | :--- |
 | `score_id` | `String` | Unique score/annotation identifier |
@@ -255,7 +257,7 @@ Local queries without span policies use shredded `SA02` metadata. With span RLS,
 | Versioned local or any stateless read under span RLS | 128 bytes per distinct visible candidate key plus 2 bytes per candidate row, including duplicates |
 | Additional check for hidden updates or deletions | 48 bytes per distinct candidate trace when not all sources were fully visible |
 
-Other tenant scopes and noncanonical span IDs use full keys, including their strings. Attribute names, statistics and segment bookkeeping also consume budget. For example, two million distinct versioned candidates on separate traces can exceed 256 MiB when a second check is needed. SQL returns a budget error rather than partial counts. Autocomplete builds the catalog **before** filtering suggestions, so reducing `prefix` matches or `limit` cannot prevent this error. The HTTP endpoint returns 500 for a query budget or execution deadline error; the MCP tool sets `result.isError` to `true`.
+Other tenant scopes and noncanonical span IDs use full keys, including their strings. Attribute names, statistics and segment bookkeeping also consume budget. The row group being decoded also counts while in use: its compressed frame, its decompressed size and the current span. For example, two million distinct versioned candidates on separate traces can exceed 256 MiB when a second check is needed. SQL returns a budget error rather than partial counts. Autocomplete builds the catalog **before** filtering suggestions, so reducing `prefix` matches or `limit` cannot prevent this error. The HTTP endpoint returns 429 for a query budget error and 504 for an execution deadline error; the MCP tool sets `result.isError` to `true`.
 
 ---
 
@@ -264,6 +266,8 @@ Other tenant scopes and noncanonical span IDs use full keys, including their str
 ### `trajectories` (Multi-Step Agent Rollouts)
 
 TrajectDB models agent trajectories as ordered trace trees linked to content-addressed Merkle-DAG message prefixes (`context_dag_head`, `context_depth`), evaluation outcomes (`scores`), and RLVR reward signals (`rl_signals`). Query trajectories via `spans`/`traces`, compare runs with ATQL `DIFF TRAJECTORY '<trace_a>' VS '<trace_b>'`, or export DPO/GRPO datasets. See [ATQL & AI Trajectory Queries](../sql/atql-and-ai-queries.md).
+
+For multipart prompts, the [message parts projection](../OTLP_COMPATIBILITY.md#genai-message-parts) determines the visible text. Non-text parts are part of the hashed message, so they can change `context_dag_head` without changing that text.
 
 ### `memories` (Cognitive Agent Memory)
 

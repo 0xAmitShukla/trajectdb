@@ -2157,4 +2157,19 @@ print("PYTHON_CUTOVER_CHECKS_OK")
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("PYTHON_CUTOVER_CHECKS_OK"));
+
+    // 4D. Phase 4 rollback guard: invalid history, abbreviated and misplaced overrides,
+    // preview isolation and the recorded acknowledgement.
+    let rollback_tests = root.join("benchmarks/prod_10k_suite/test_cutover_rollback.py");
+    let out = Command::new("python3")
+        .arg(&rollback_tests)
+        .arg("-v")
+        .output()
+        .expect("run python3 cutover rollback tests");
+    assert!(
+        out.status.success(),
+        "cutover rollback tests failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

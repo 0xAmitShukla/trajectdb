@@ -1133,6 +1133,9 @@ fn run_tra59_pii_redaction_suite(stateless_s3: bool, enable_pii_redaction: bool)
         "output_text LIKE '%alice.smith%'",
         "output_text LIKE '%123-45-6789%'",
         "input_text LIKE '%alice.smith%'",
+        "input_text LIKE '%alice.smith@example.com%'",
+        "input_text ILIKE '%alice.smith@example.com%'",
+        "attributes.input LIKE '%alice.smith@example.com%'",
         "input_text LIKE '%123-45-6789%'",
         "status_message LIKE '%alice.smith%'",
         "status_message LIKE '%123-45-6789%'",
@@ -1552,6 +1555,9 @@ fn check_prompt(db: &TrajectDb, addr: &str, tid: &str, sid: &str, messages: &str
     let trace_id = TraceId::parse_flexible(tid).expect("trace id");
     let replay = db.create_replay_plan(&trace_id, 1).expect("replay");
     assert_eq!(replay.to_json().get("reconstructed_messages"), Some(&expected));
+    if db.is_stateless_s3() {
+        assert!(replay.checkpoint.context_dag_head.is_none());
+    }
     let cache = db.analyze_prompt_cache(&trace_id).expect("prefix analysis");
     assert_eq!(cache.turns_analyzed, 1);
     assert_eq!(cache.steps[0].total_messages as usize, expected.as_array().expect("messages").len());
@@ -1612,7 +1618,10 @@ fn round_trip_prompts(stateless: bool) {
         {"key":"output.value","value":{"stringValue":"In transit"}}]}]}]}]}"#
         .replace("MESSAGES", &JsonValue::String(gen_ai.into()).to_canonical_string());
     post("/v1/traces", &gen_body);
-    check_prompt(&db, addr, "44444444444444444444444444444444", "4444444444444444", gen_ai, "In transit");
+    let check_gen_ai = |db: &TrajectDb, addr: &str| {
+        check_prompt(db, addr, "44444444444444444444444444444444", "4444444444444444", gen_ai, "In transit");
+    };
+    check_gen_ai(&db, addr);
 
     let batch = format!(r#"{{"spans":[
         {{"trace_id":"{TICKET_TRACE}","span_id":"1122334455667788","name":"classify_ticket",
@@ -1624,7 +1633,10 @@ fn round_trip_prompts(stateless: bool) {
     let large = format!(r#"[{{"role":"user","content":"{}"}}]"#, "x".repeat(3072));
     post("/api/v1/spans", &format!(r#"{{"trace_id":"55555555555555555555555555555555",
         "span_id":"5555555555555555","input":{large},"output_text":"Long"}}"#));
-    check_prompt(&db, addr, "55555555555555555555555555555555", "5555555555555555", &large, "Long");
+    let check_large = |db: &TrajectDb, addr: &str| {
+        check_prompt(db, addr, "55555555555555555555555555555555", "5555555555555555", &large, "Long");
+    };
+    check_large(&db, addr);
     check_order_and_ticket(&db, addr);
 
     if stateless {
@@ -1646,10 +1658,15 @@ fn round_trip_prompts(stateless: bool) {
         s3.local_cache_dir = dir.join("cold-reader");
         let db = TrajectDb::open(cfg).expect("reopen on the same store");
         let server = spawn_server(db.clone(), "127.0.0.1:0", 2).expect("restart");
-        check_order_and_ticket(&db, &server.addr);
+        let check_reopened = || {
+            check_order_and_ticket(&db, &server.addr);
+            check_gen_ai(&db, &server.addr);
+            check_large(&db, &server.addr);
+        };
+        check_reopened();
         db.stateless_s3().expect("stateless").compact_segments(2)
             .expect("compaction").expect("merged segments");
-        check_order_and_ticket(&db, &server.addr);
+        check_reopened();
         let tid = TraceId::parse_flexible(TICKET_TRACE).expect("ticket trace");
         let dataset = db.promote_traces_to_dataset("support", &[tid], "").expect("promote");
         let prompt = db.resolve_dataset_item_messages(&dataset.items[0]).expect("dataset prompt");
@@ -1687,6 +1704,12 @@ fn inline_message_row_round_trip_preserves_tool_metadata() {
     assert_eq!(decoded.input_messages, span.input_messages);
     assert!(decoded.attributes.is_empty());
     assert!(Span::decode_bin(&row[..row.len() - 1]).is_err());
+
+    // A recognized suffix with an overflowing role length is a codec error, not an empty prompt.
+    let mut invalid = old_row;
+    invalid.extend_from_slice(b"MSG1\x01");
+    trajectdb::codec::varint::encode_u64(u64::MAX, &mut invalid);
+    assert!(matches!(Span::decode_bin(&invalid), Err(trajectdb::DbError::Codec(_))));
 }
 
 #[test]
@@ -1708,6 +1731,149 @@ fn inline_parts_round_trip_with_a_flat_ancestor() {
 #[test]
 fn stateless_prompt_round_trip() {
     round_trip_prompts(true);
+}
+
+#[test]
+fn buffered_stateless_prompts_feed_proofs_and_branch_analysis() {
+    use std::sync::Arc;
+    use trajectdb::query::kv_telemetry::KvCacheAnalysisConfig;
+    use trajectdb::rl::forest_io::RolloutForestQuery;
+    use trajectdb::storage::object_store::InMemoryObjectStore;
+    use trajectdb::storage::stateless_ingest::{StatelessDurability, StatelessS3Config};
+    use trajectdb::{ChatMessage, DbConfig, RlSignal, SpanStatus};
+
+    let dir = std::env::temp_dir().join(format!("buffered_prompts_{}", SpanId::new_random().to_hex()));
+    let s3 = StatelessS3Config {
+        durability: StatelessDurability::Async,
+        flush_interval_ms: 60_000,
+        manifest_poll_ttl_ms: 0,
+        ..StatelessS3Config::new("prompts", dir.join("scratch"))
+    };
+    let cfg = DbConfig::new(dir.join("data")).with_stateless_s3(Arc::new(InMemoryObjectStore::new()), s3);
+    let db = TrajectDb::open(cfg).expect("open buffered writer");
+    let engine = db.stateless_s3().expect("stateless");
+    let pass = TraceId::new_random();
+    let fail = TraceId::new_random();
+    let branch = |trace_id, status, text: &str| Span {
+        trace_id,
+        span_id: SpanId::new_random(),
+        name: "chat".into(),
+        kind: SpanKind::Llm,
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        status,
+        input_messages: vec![ChatMessage::new("system", "shared"), ChatMessage::new("user", text)],
+        ..Span::default()
+    };
+    db.ingest_spans(vec![branch(pass, SpanStatus::Ok, "old"), branch(fail, SpanStatus::Error, "fail")])
+        .expect("buffer branches");
+    assert_eq!(engine.ingestor().stats().spans_buffered, 2);
+    db.flush().expect("publish branches");
+
+    // Change only the prompt and LWW version. The proof, timeline and analyses must see the winner.
+    let mut winner = db.get_trace_spans(&pass).expect("read original").remove(0);
+    assert_eq!(winner.input_messages[1].content, "old");
+    assert!(winner.context_dag_head.is_none());
+    let before = db.prove_trace(&pass.to_hex(), "default").expect("original proof");
+    winner.input_messages[1].content = "pass".into();
+    winner.attributes.insert("_version".into(), JsonValue::Int(2));
+    let expected = winner.to_json();
+    db.ingest_spans_dedup(vec![winner]).expect("buffer replacement");
+    assert_eq!(engine.ingestor().stats().spans_buffered, 1);
+    db.flush().expect("publish replacement");
+    let after = db.prove_trace(&pass.to_hex(), "default").expect("updated proof");
+    assert_ne!(before.content_hash, after.content_hash);
+    let timeline = db.get_multimodal_timeline(&pass).expect("timeline");
+    assert_eq!(timeline.len(), 1);
+    assert_eq!(timeline[0].detail.get("input_messages"), expected.get("input_messages"));
+    let window = db.sync_multimodal_window(&pass, None, None).expect("sync window");
+    assert_eq!(window.get("event_count"), Some(&JsonValue::Int(1)));
+
+    // Metadata-only prefix analysis still sees both prompts without retained payloads.
+    let stats = db.query("SELECT turns FROM prompt_cache_stats").expect("cache stats");
+    assert_eq!(stats.rows, vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(1)]]);
+    let unhydrated = db.diff_trajectories_merkle_with_role(&pass.to_hex(), &fail.to_hex(), false, None)
+        .expect("metadata branch diff");
+    assert_eq!(unhydrated.common_prefix_depth, 1);
+    assert!(unhydrated.branch_a_div_preview.is_none());
+    let diff = db.diff_trajectories_merkle_with_role(&pass.to_hex(), &fail.to_hex(), true, None)
+        .expect("branch diff");
+    assert_eq!(diff.common_prefix_depth, 1);
+    assert_eq!(diff.shared_prefix_tokens, unhydrated.shared_prefix_tokens);
+    assert_eq!(diff.branch_a_div_preview.as_deref(), Some("[user] pass"));
+    assert_eq!(diff.branch_b_div_preview.as_deref(), Some("[user] fail"));
+    let metadata = db.diff_trajectories_merkle_with_role(&pass.to_hex(), &fail.to_hex(), false, None)
+        .expect("metadata-only diff");
+    assert_eq!(metadata.lca_hash, diff.lca_hash);
+    assert_eq!(metadata.common_prefix_depth, diff.common_prefix_depth);
+    assert_eq!(metadata.shared_prefix_tokens, diff.shared_prefix_tokens);
+    assert!(metadata.branch_a_div_preview.is_none());
+    assert!(metadata.branch_b_div_preview.is_none());
+    // Inline chunk hits do not increment the store-read counter. Check the
+    // previews separately and compare every other serialized diff field.
+    assert_eq!(metadata.chunk_reads_used, 0);
+    let mut expected_diff = diff.clone();
+    expected_diff.branch_a_div_preview = None;
+    expected_diff.branch_b_div_preview = None;
+    expected_diff.chunk_reads_used = 0;
+    assert_eq!(metadata.to_json(), expected_diff.to_json());
+
+    let prefix = diff.lca_hash.expect("shared system message").to_hex();
+    let clusters = db.diff_failure_clusters_merkle_with_role(None, 1, 1, None).expect("failure diff");
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(clusters[0].lca_hash, prefix);
+    assert_eq!(clusters[0].failing_branch_preview, diff.branch_b_div_preview);
+    let metadata = db.diff_failure_clusters_merkle_with_role(None, 0, 1, None)
+        .expect("metadata-only failure diff");
+    assert_eq!(metadata.len(), 1);
+    assert!(metadata[0].failing_branch_preview.is_none());
+    assert!(metadata[0].passing_branch_preview.is_none());
+    let mut expected_cluster = clusters[0].clone();
+    expected_cluster.failing_branch_preview = None;
+    expected_cluster.passing_branch_preview = None;
+    assert_eq!(metadata[0].to_json(), expected_cluster.to_json());
+
+    let kv = KvCacheAnalysisConfig { hydrate_cliff_samples: true, ..Default::default() };
+    let report = db.analyze_kv_cache_with_role(None, &kv, None).expect("prefix reuse");
+    assert!(report.cached_prefix_tokens > 0);
+    assert_eq!(report.cached_prefix_tokens, diff.shared_prefix_tokens);
+    assert_eq!(report.cliffs.len(), 1);
+    assert_eq!(report.cliffs[0].parent_prefix_hash, prefix);
+    assert!(report.cliffs[0].sample_mutated_preview.is_some());
+    let metadata_cfg = KvCacheAnalysisConfig { hydrate_cliff_samples: false, ..kv };
+    let metadata = db.analyze_kv_cache_with_role(None, &metadata_cfg, None)
+        .expect("metadata-only prefix reuse");
+    assert_eq!(metadata.cliffs.len(), 1);
+    assert!(metadata.cliffs[0].sample_mutated_preview.is_none());
+    let mut expected_report = report.clone();
+    expected_report.cliffs[0].sample_mutated_preview = None;
+    assert_eq!(metadata.to_json(), expected_report.to_json());
+
+    for (trace_id, reward) in [(pass, 1.0), (fail, 0.0)] {
+        db.put_rl_signal(RlSignal { trace_id, outcome_reward: Some(reward), ..Default::default() })
+            .expect("record reward");
+    }
+    let mut metadata_rows = Vec::new();
+    for hydrate_top_k in [0, 3] {
+        let query = RolloutForestQuery { hydrate_top_k, ..Default::default() };
+        let (forest, rows) = db.query_rollout_forest_with_role(&query, None).expect("rollout forest");
+        assert_eq!(forest.rollout_count, 2);
+        let fork = rows.iter().find(|row| row.is_fork_point).expect("shared fork");
+        assert_eq!(fork.node_hash, prefix);
+        assert_eq!(fork.hydrated_step.is_some(), hydrate_top_k > 0);
+        if hydrate_top_k == 0 {
+            assert!(rows.iter().all(|row| row.hydrated_step.is_none()));
+            metadata_rows = rows;
+        } else {
+            let mut normalized = rows;
+            for row in &mut normalized {
+                row.hydrated_step = None;
+            }
+            assert_eq!(metadata_rows, normalized);
+        }
+    }
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1738,4 +1904,125 @@ fn http_post(addr: &str, path: &str, content_type: &str, body: &[u8]) -> String 
     let mut buf = Vec::new();
     s.read_to_end(&mut buf).unwrap();
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[test]
+fn stateless_multipart_redaction_survives_replay_lww_and_compaction() {
+    use std::sync::Arc;
+    use trajectdb::query::compaction::RehydrateMode;
+    use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use trajectdb::storage::stateless_ingest::StatelessS3Config;
+    use trajectdb::DbConfig;
+
+    let dir = std::env::temp_dir().join(format!("inline_pii_{}", SpanId::new_random().to_hex()));
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let open = |name: &str| {
+        let remote = StatelessS3Config::new("private", dir.join(format!("cache-{name}")))
+            .with_manifest_poll_ttl_ms(0);
+        let mut cfg = DbConfig::new(dir.join(name)).with_stateless_s3(store.clone(), remote);
+        cfg.enable_pii_redaction = true;
+        TrajectDb::open(cfg).unwrap()
+    };
+    let db = open("writer");
+    let tid = TraceId::new_random();
+    let sid = SpanId::new_random();
+    let sample = |ver: i64| {
+        let input = json::parse(r#"{"input_messages":[
+            {"role":"system","content":"summary"},
+            {"role":"user","parts":[
+                {"type":"text","content":"user@example.com"},
+                {"type":"tool_call_response","id":"user@example.com","response":"user@example.com"},
+                {"type":"uri","uri":"file:///support"},
+                {"type":"tool_call","id":"user@example.com","name":"lookup","arguments":{"city":"Paris"}}
+            ]}
+        ]}"#).unwrap();
+        let mut span = Span::from_json(&input).unwrap();
+        span.span_id = sid;
+        span.trace_id = tid;
+        span.attributes.insert("_version".into(), JsonValue::Int(ver));
+        span
+    };
+    let check = |db: &TrajectDb, version: u64| {
+        let spans = db.get_trace_spans_hydrated(&tid).unwrap();
+        assert_eq!(spans.len(), 1);
+        let span = &spans[0];
+        assert_eq!(span.lww_version(), version);
+        let message = &span.input_messages[1];
+        assert_eq!(message.content, "[REDACTED_EMAIL][REDACTED_EMAIL]");
+        let json = message.to_json().to_canonical_string();
+        assert!(!json.contains("@example.com"));
+        assert!(json.contains("file:///support"));
+        assert_eq!(message.tool_calls[0].arguments, r#"{"city":"Paris"}"#);
+        let replay = db.create_replay_plan(&tid, 1).unwrap();
+        assert_eq!(replay.to_json().get("reconstructed_messages"), span.to_json().get("input_messages"));
+        let history = db.rehydrate_trajectory(&tid.to_hex(), "default", RehydrateMode::ExactLlmView).unwrap();
+        assert_eq!(history.turns[1].to_chat_message(), *message);
+        let rows = db.query("SELECT input_text FROM spans").unwrap().rows;
+        assert_eq!(rows, vec![vec![JsonValue::String(span.input_text())]]);
+    };
+    db.ingest_spans(vec![sample(1)]).unwrap();
+    check(&db, 1);
+    db.ingest_spans_dedup(vec![sample(2)]).unwrap();
+    check(&db, 2);
+    drop(db);
+    let reader = open("reader");
+    check(&reader, 2);
+    reader.stateless_s3().unwrap().compact_segments(2).unwrap().expect("merge");
+    check(&reader, 2);
+    drop(reader);
+    let fresh = open("fresh");
+    check(&fresh, 2);
+    drop(fresh);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stateless_proof_binds_inline_prompt_with_identical_versions_and_span_ids() {
+    use std::sync::Arc;
+    use trajectdb::storage::object_store::InMemoryObjectStore;
+    use trajectdb::storage::stateless_ingest::StatelessS3Config;
+    use trajectdb::{ChatMessage, DbConfig};
+
+    let dir = std::env::temp_dir().join(format!("proof_prompt_{}", SpanId::new_random().to_hex()));
+    let remote = StatelessS3Config::new("proofs", dir.join("cache")).with_manifest_poll_ttl_ms(0);
+    let cfg = DbConfig::new(dir.join("data")).with_stateless_s3(Arc::new(InMemoryObjectStore::new()), remote);
+    let db = TrajectDb::open(cfg).unwrap();
+    let sid = SpanId::new_random();
+    let span = |text: &str| Span {
+        trace_id: TraceId::new_random(),
+        span_id: sid,
+        name: "chat".into(),
+        kind: SpanKind::Llm,
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        attributes: [("_version".into(), JsonValue::Int(2))].into(),
+        input_messages: vec![ChatMessage::new("user", text)],
+        ..Span::default()
+    };
+    // The trace ID distinguishes LWW keys but is outside the trace content digest.
+    let traces = [span("left"), span("right"), span("left")];
+    assert_ne!(traces[0].lww_key(), traces[1].lww_key());
+    let ids = traces.each_ref().map(|s| s.trace_id);
+    db.ingest_spans_dedup(traces.into()).unwrap();
+    db.flush().unwrap();
+    let mut stored = ids.map(|tid| {
+        let mut rows = db.get_trace_spans(&tid).unwrap();
+        assert_eq!(rows.len(), 1);
+        rows.pop().unwrap()
+    });
+    for s in &mut stored {
+        assert_eq!(s.span_id, sid);
+        assert_eq!(s.lww_version(), 2);
+        assert!(s.context_dag_head.is_none());
+        s.trace_id = ids[0];
+    }
+    assert_ne!(stored[0].input_messages, stored[1].input_messages);
+    stored[1].input_messages = stored[0].input_messages.clone();
+    assert_eq!(stored[0].to_json(), stored[1].to_json());
+    assert_eq!(stored[0].to_json(), stored[2].to_json());
+    let hashes = ids.map(|tid| db.prove_trace(&tid.to_hex(), "default").unwrap().content_hash);
+    assert_eq!(hashes[0], hashes[2]);
+    assert_ne!(hashes[0], hashes[1]);
+    drop(db);
+    let _ = fs::remove_dir_all(dir);
 }

@@ -24,6 +24,9 @@ objectStore:
   useIrsa: false
   # Secret containing AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY when useIrsa=false
   credentialsSecret: "trajectdb-s3-creds"
+  # Optional Secret with a `ca.crt` key for a private object-store CA (MinIO, Ceph RGW, S3 gateway).
+  # Mounted read-only on shard, reader, compactor, gc and pg-mirror pods; sets TRAJECTDB_S3_CA_CERT.
+  caSecret: ""
 
 tls:
   enabled: true
@@ -246,7 +249,8 @@ readers:
     maxReplicas: 24
     targetCPUUtilizationPercentage: 70
     targetMemoryUtilizationPercentage: 80
-    # Opt-in custom Pods QPS metric (requires Prometheus Adapter / custom.metrics.k8s.io).
+    # Opt-in derived Pods QPS metric (custom.metrics.k8s.io). Install the Prometheus Adapter rule in
+    # docs/operations/monitoring-and-alerts.md ("Reader query rate") first.
     customQpsMetric:
       enabled: false
       metricName: "trajectdb_queries_per_second"
@@ -308,11 +312,11 @@ backupVerify:
 # Postgres-owned OLTP tables while keeping Postgres as OLTP source of truth.
 # Always single-replica with `Recreate` strategy so two pods never contend on the same PG slot.
 #
-# IMPORTANT — CHECKPOINT DURABILITY:
-# The local checkpoint (`/var/run/trajectdb/pg_mirror.pgcd`) lives on an ephemeral `emptyDir`
-# volume. You MUST configure `objectStore.uri` (S3/GCS) in production so checkpoints persist
-# across pod restarts/evictions (otherwise a restarted pod with an existing slot cannot resume
-# its durable LSN without re-bootstrapping).
+# The v1.12.0 release tag predates pg-mirror. Before enabling it, select a compatible image
+# with `image.tag` or `image.digest` and check `pg-mirror --help`. The checkpoint in
+# `/var/run/trajectdb` lives on `emptyDir`, so a replacement Pod loses it. Set `objectStore.uri`
+# in production so the mirror can restore the remote copy. That copy can lag the acknowledged
+# LSN. Compare its position with the slot's `confirmed_flush_lsn` before resuming.
 pgMirror:
   enabled: false
   slotName: "trajectdb_pg_mirror"
@@ -366,11 +370,12 @@ pgMirror:
   # Hard disk spill ceiling per transaction in MiB.
   maxTxSpillMb: 4096
   maxSlotLagMb: 4096
-  # Optional hard WAL lag circuit-breaker limit in MiB (0 = disabled).
-  maxSlotLagHardAbortMb: 0
-  # Optional periodic pg_logical_emit_message heartbeat interval in seconds (0 = disabled;
-  # idle PrimaryKeepaliveMessage frames already advance confirmed_flush_lsn when no TX is in flight).
-  heartbeatIntervalSecs: 0
+  # Use non-negative whole numbers. Null, an empty string and false omit the argument; any other
+  # value fails the render. Explicit 0 disables the feature even if its environment variable
+  # enables it. A positive WAL lag ceiling (MiB) stops the mirror; the slot still retains WAL.
+  maxSlotLagHardAbortMb: null
+  # A positive interval (seconds) enables pg_logical_emit_message heartbeats.
+  heartbeatIntervalSecs: null
   # Interval in seconds between periodic PostgreSQL StandbyStatusUpdate heartbeats.
   statusIntervalSecs: 10
   metricsPort: 8082

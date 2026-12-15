@@ -151,7 +151,7 @@ From ClickHouse `system.query_log`, select successful read-only statements acros
 
 ### Unsupported and version-dependent SQL
 
-- Treat `toTimeZone` as unsupported (`date_part` also has [documented alternatives](reference/unsupported-sql.md)). Normalize timestamps to UTC before migration and handle display zones in the application. `toYear`, `toMonth`, `toDayOfWeek`, `toStartOfYear`, `dateAdd`, `log2`, `exp`, and `toTypeName` are implemented in the executor; retest queries against your target binary and verify UTC and calendar semantics.
+- Treat `toTimeZone` as unsupported (`date_part` also has [documented alternatives](reference/unsupported-sql.md)). Normalize timestamps to UTC before migration and handle display zones in the application. `toYear`, `toMonth`, `toDayOfWeek`, `toStartOfYear`, `dateAdd`, `log2`, `exp`, and `toTypeName` are implemented in the executor, and a multi-shard coordinator also applies them to merged aggregates (see [post-aggregate expressions](sql/functions-aggregate.md#post-aggregate-expressions-arrayjoin-expansion)); retest queries against your target binary and verify UTC and calendar semantics.
 - A parsed `CODEC`, skip index or projection declaration does not guarantee the corresponding ClickHouse physical optimization. Review [table engines](reference/table-engines.md) and the [SQL reference](guides/sql-reference.md).
 - On the ClickHouse HTTP (`POST /`) and native TCP ports, a `\xHH` escape in a single-quoted string with `HH` from `80` to `FF` decodes to the Unicode character `U+0080`..`U+00FF`, stored as two UTF-8 bytes, where ClickHouse stores one raw byte. `length()` and `hex()` of such strings differ from ClickHouse.
 

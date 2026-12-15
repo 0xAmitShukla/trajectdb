@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CHART_DIR = REPO_ROOT / "deploy" / "helm" / "trajectdb"
 VALUES_FILE = CHART_DIR / "values.yaml"
 LOCAL_DEV = CHART_DIR / "values" / "values-local-dev.yaml"
+BAREMETAL = CHART_DIR / "values" / "values-baremetal-minio.yaml"
 RAW_DIR = REPO_ROOT / "deploy" / "kubernetes"
 GRAFANA_PGWIRE = REPO_ROOT / "deploy" / "grafana" / "provisioning" / "datasources" / "trajectdb-pgwire.yaml"
 # The tag, plus an optional pinned digest after it.
@@ -78,6 +79,44 @@ class TestRawManifestsAndChartText(unittest.TestCase):
         self.assertNotIn("PITR backup", cronjob)
         self.assertIn("no backup is kept", cronjob)
 
+    def test_metrics_clients_use_the_internal_health_service(self):
+        notes = (CHART_DIR / "templates" / "NOTES.txt").read_text(encoding="utf-8")
+        self.assertIn(
+            '{{ include "trajectdb.fullname" . }}-health.{{ .Release.Namespace }}.svc.cluster.local:8081/metrics',
+            notes,
+        )
+        soak = (REPO_ROOT / "deploy" / "k8s-sandbox" / "sandbox-soak-job.yaml").read_text(encoding="utf-8")
+        # The public coordinator Service no longer carries :8081, so the soak job polls <release>-health.
+        self.assertIn(
+            'TDB_HEALTH_URL: "http://trajectdb-sandbox-health.trajectdb-sandbox.svc.cluster.local:8081"', soak
+        )
+
+    def test_alert_runbook_urls_name_a_published_page(self):
+        rules = (CHART_DIR / "templates" / "prometheusrule.yaml").read_text(encoding="utf-8")
+        urls = re.findall(r'(?m)^\s+runbook_url: "(.*)"$', rules)
+        self.assertGreater(len(urls), 0)
+        for url in urls:
+            slug = re.fullmatch(r"\{\{ \$runbook \}\}/([a-z-]+)/", url)
+            self.assertIsNotNone(slug, f"runbook_url {url} must be the page slug followed by a slash")
+            page = REPO_ROOT / "docs" / "operations" / "alerts" / f"{slug.group(1)}.md"
+            self.assertTrue(page.is_file(), f"no runbook page for {url}")
+
+    def test_compose_publishes_only_the_coordinator_on_host_loopback(self):
+        compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        blocks = re.findall(r"(?m)^    ports:\n((?:      - .*\n)+)", compose)
+        published = [m for block in blocks for m in re.findall(r'(?m)^      - "?([^"\n]+)"?$', block)]
+        self.assertEqual(published, ["127.0.0.1:4318:4318"])
+        # The header names the generator that writes ./deploy/local-secrets.
+        self.assertIn("./scripts/generate_compose_secrets.sh", compose)
+        self.assertTrue((REPO_ROOT / "scripts" / "generate_compose_secrets.sh").is_file())
+
+    def test_prebuilt_image_version_comes_from_the_release_build_arg(self):
+        prebuilt = (REPO_ROOT / "deploy" / "Dockerfile.prebuilt").read_text(encoding="utf-8")
+        # No stale default version label when the build arg is missing.
+        self.assertRegex(prebuilt, r"(?m)^ARG TRAJECTDB_VERSION$")
+        release = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("TRAJECTDB_VERSION=${{ github.ref_name }}", release)
+
 
 @unittest.skipUnless(shutil.which("helm"), "helm CLI not installed")
 class TestLocalDevOverlayInsecureBind(unittest.TestCase):
@@ -110,6 +149,123 @@ class TestLocalDevOverlayInsecureBind(unittest.TestCase):
 
     def test_tls_install_ignores_allow_insecure_bind(self):
         self.assertNotIn("--allow-insecure-bind", self._render("--set", "allowInsecureBind=true"))
+
+
+@unittest.skipUnless(shutil.which("helm"), "helm CLI not installed")
+class TestChartServicesSecretsAndAlerts(unittest.TestCase):
+    """Health Service split, private object-store CA, required Secret names and the Raft quorum rule."""
+
+    def _template(self, *extra_args):
+        cmd = ["helm", "template", "trajectdb", str(CHART_DIR), *extra_args]
+        return subprocess.run(cmd, capture_output=True, text=True, cwd=str(REPO_ROOT))
+
+    def _render(self, *extra_args):
+        res = self._template(*extra_args)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout
+
+    def _doc(self, rendered, kind, name):
+        docs = [
+            d for d in re.split(r"(?m)^---$", rendered)
+            if re.search(rf"(?m)^kind: {kind}$", d) and re.search(rf"(?m)^  name: {re.escape(name)}$", d)
+        ]
+        self.assertEqual(len(docs), 1, f"expected exactly one {kind} named {name}")
+        return docs[0]
+
+    def test_health_port_stays_on_an_internal_service(self):
+        # The bare-metal overlay publishes the coordinator through a LoadBalancer.
+        out = self._render("-f", str(BAREMETAL))
+        public = self._doc(out, "Service", "trajectdb")
+        self.assertRegex(public, r"(?m)^  type: LoadBalancer$")
+        self.assertRegex(public, r"- name: https-otlp\n\s+port: 4318\n")
+        self.assertNotIn("8081", public)
+        self.assertNotRegex(public, r"(?m)^\s+- name: health$")
+        health = self._doc(out, "Service", "trajectdb-health")
+        self.assertRegex(health, r"(?m)^  type: ClusterIP$")
+        self.assertRegex(health, r"(?m)^  selector:\n    app: trajectdb-coordinator$")
+        self.assertRegex(health, r"- name: health\n\s+port: 8081\n\s+targetPort: 8081\n")
+        # The ServiceMonitor selects Services by release instance and scrapes their `health` port.
+        self.assertRegex(health, r"(?m)^    app\.kubernetes\.io/instance: trajectdb$")
+
+    def test_object_store_ca_secret_reaches_every_object_store_reader(self):
+        default = self._render()
+        self.assertNotIn("TRAJECTDB_S3_CA_CERT", default)
+        self.assertNotIn("object-store-ca", default)
+        out = self._render(
+            "-f", str(BAREMETAL),
+            "--set", "objectStore.caSecret=minio-root-ca",
+            "--set", "readers.enabled=true",
+            "--set", "pgMirror.enabled=true",
+            "--set", "pgMirror.credentialsSecret=pg-mirror-creds",
+        )
+        config = self._doc(out, "ConfigMap", "trajectdb-config")
+        self.assertIn('  TRAJECTDB_S3_CA_CERT: "/etc/trajectdb/object-store-ca/ca.crt"\n', config)
+        for kind, name in (
+            ("StatefulSet", "trajectdb-shard"),
+            ("Deployment", "trajectdb-readers"),
+            ("Deployment", "trajectdb-compactor"),
+            ("CronJob", "trajectdb-gc"),
+            ("Deployment", "trajectdb-pg-mirror"),
+        ):
+            with self.subTest(workload=name):
+                doc = self._doc(out, kind, name)
+                self.assertRegex(
+                    doc, r"- name: object-store-ca\n\s+mountPath: /etc/trajectdb/object-store-ca\n\s+readOnly: true\n"
+                )
+                self.assertRegex(
+                    doc,
+                    r'- name: object-store-ca\n\s+secret:\n\s+secretName: "minio-root-ca"\n'
+                    r"\s+items:\n\s+- key: ca\.crt\n\s+path: ca\.crt\n",
+                )
+        # The coordinator and Raft never open the object store.
+        for kind, name in (("Deployment", "trajectdb-coordinator"), ("StatefulSet", "trajectdb-raft")):
+            with self.subTest(workload=name):
+                self.assertNotIn("object-store-ca", self._doc(out, kind, name))
+
+    def test_empty_secret_names_fail_rendering(self):
+        cases = (
+            (("--set", "tls.existingSecret="), "tls.existingSecret is required"),
+            (("--set", "tls.clientAuth.enabled=true", "--set", "tls.clientAuth.caSecret="),
+             "tls.clientAuth.caSecret is required"),
+            (("--set", "raft.tls.existingSecret="), "raft.tls.existingSecret is required"),
+            (("--set", "raft.tls.clientSecret="), "raft.tls.clientSecret is required"),
+            (("--set", "auth.existingSecret="), "auth.existingSecret is required"),
+            (("--set", "kms.existingSecret="), "kms.existingSecret is required"),
+            # Role Secrets still fall back to meshTls.existingSecret; both empty (CSI shards) must fail.
+            (("--set", "meshTls.csi.enabled=true", "--set", "meshTls.existingSecret=",
+              "--set", "meshTls.coordinatorSecret="),
+             "meshTls.coordinatorSecret or meshTls.existingSecret is required"),
+            (("--set", "meshTls.csi.enabled=true", "--set", "meshTls.existingSecret=",
+              "--set", "readers.enabled=true", "--set", "meshTls.readersSecret="),
+             "meshTls.readersSecret or meshTls.existingSecret is required"),
+        )
+        for args, message in cases:
+            with self.subTest(args=args):
+                res = self._template(*args)
+                self.assertNotEqual(res.returncode, 0, f"expected a render failure for {args}")
+                self.assertIn(message, res.stderr)
+
+    def test_role_secret_fallback_is_kept(self):
+        coordinator = self._doc(self._render("--set", "meshTls.coordinatorSecret="), "Deployment", "trajectdb-coordinator")
+        self.assertRegex(coordinator, r"- name: mesh-tls\n\s+secret:\n\s+secretName: trajectdb-mesh-tls\n")
+
+    def test_raft_quorum_alert_follows_configured_replicas(self):
+        for replicas, quorum in ((3, 2), (5, 3)):
+            with self.subTest(replicas=replicas):
+                out = self._render(
+                    "--set", "monitoring.prometheusRule.enabled=true", "--set", f"raft.replicas={replicas}"
+                )
+                rules = self._doc(out, "PrometheusRule", "trajectdb-alerts")
+                # Each raft pod counts once, and no series at all still fires.
+                self.assertIn(f'pod=~"trajectdb-raft-[0-9]+"}})) or vector(0)) < {quorum}\n', rules)
+                urls = re.findall(r'(?m)^\s+runbook_url: "([^"]+)"$', rules)
+                self.assertGreater(len(urls), 0)
+                for url in urls:
+                    self.assertRegex(url, r"^https://future-agi\.github\.io/trajectdb/operations/alerts/[a-z-]+/$")
+        out = self._render("--set", "monitoring.prometheusRule.enabled=true", "--set", "raft.enabled=false")
+        rules = self._doc(out, "PrometheusRule", "trajectdb-alerts")
+        self.assertNotIn("TrajectDbRaftQuorumDegraded", rules)
+        self.assertIn("TrajectDbComponentNotReady", rules)
 
 
 if __name__ == "__main__":

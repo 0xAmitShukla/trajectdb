@@ -125,11 +125,11 @@ spec:
             {{- if .Values.tls.enabled }}
             - name: mesh-tls
               secret:
-                secretName: {{ .Values.meshTls.backupVerifySecret | default .Values.meshTls.existingSecret }}
+                secretName: {{ required "meshTls.backupVerifySecret or meshTls.existingSecret is required" (.Values.meshTls.backupVerifySecret | default .Values.meshTls.existingSecret) }}
             {{- end }}
             {{- if .Values.auth.enabled }}
             - name: auth
               secret:
-                secretName: {{ .Values.auth.existingSecret }}
+                secretName: {{ required "auth.existingSecret is required" .Values.auth.existingSecret }}
             {{- end }}
 {{- end }}

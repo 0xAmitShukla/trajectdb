@@ -259,6 +259,8 @@ LIMIT 50;
 
 ### `PREWHERE` & `WHERE`
 
+A flat series of `AND` or `OR` conditions accepts up to 128 operands per operator. `AND` binds more tightly than `OR`. The parser preserves operand order and groups adjacent terms into a balanced tree, so 128 comparisons add seven logical levels. The query-wide expression budget and nesting limits still apply to the conditions themselves.
+
 Both `PREWHERE` and `WHERE` filter rows prior to grouping and projection. When both clauses are present, TrajectDB conjoins them (`PREWHERE AND WHERE`) and pushes selective predicates down to `.tseg`/`.ctseg` min/max zone maps, Split-Block Bloom filters, trigram Blooms, and the `.tidx` Unicode FST inverted index.
 
 #### Supported Filter Operators

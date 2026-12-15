@@ -478,6 +478,14 @@ pub struct HttpServerConfig {
     /// Additional allowed `Host` header hostnames (or `host:port`) accepted on loopback listeners
     /// (or enforced when non-empty on non-loopback listeners) for reverse-proxy deployments.
     pub allowed_hosts: Vec<String>,
+    /// Ready HTTP requests buffered in the worker admission queue (`--http-max-queue`). Only
+    /// connections with request bytes ready are queued. `None` derives it from host RAM
+    /// (RAM / 128 KiB, clamped to `4096..=32768`); explicit values below `16` are raised to `16`.
+    pub max_queue_depth: Option<usize>,
+    /// Open connections held by the readiness reactor: accepted sockets waiting for their first
+    /// request bytes plus idle keep-alive sockets (`--http-max-connections`). `None` derives it
+    /// from host RAM and the open-file limit; explicit values below `64` are raised to `64`.
+    pub max_connections: Option<usize>,
 }
 
 impl HttpServerConfig {
@@ -493,7 +501,21 @@ impl HttpServerConfig {
             cors_allow_origins: Vec::new(),
             allowed_origins: Vec::new(),
             allowed_hosts: Vec::new(),
+            max_queue_depth: None,
+            max_connections: None,
         }
+    }
+
+    /// Override the number of ready requests buffered in the HTTP admission queue.
+    pub fn with_max_queue_depth(mut self, depth: usize) -> Self {
+        self.max_queue_depth = Some(depth);
+        self
+    }
+
+    /// Override the number of open connections held by the HTTP readiness reactor.
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        self.max_connections = Some(max_connections);
+        self
     }
 
     /// Mount a multi-shard reader map (`shard_id -> TrajectDb`) for `X-TrajectDB-Target-Shard` dispatch.
@@ -521,6 +543,179 @@ impl HttpServerConfig {
     }
 }
 
+/// Estimate total physical memory in bytes (Linux `/proc/meminfo`; 4 GiB elsewhere or on error).
+fn detect_host_memory_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:")
+                    && let Some(kb_str) = rest.split_whitespace().next()
+                    && let Ok(kb) = kb_str.parse::<u64>()
+                    && kb > 0
+                {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    4 * 1024 * 1024 * 1024
+}
+
+/// `(max_queue_depth, max_connections)` for the HTTP admission path from host RAM, the soft
+/// open-file limit and the operator overrides. The queue defaults to RAM / 128 KiB clamped to
+/// `4096..=32768`. Connections default to RAM / 64 KiB clamped to `4096..=65536`, capped at 3/4
+/// of the open-file limit (never below `1024`). Overrides are raised to at least `16` / `64`.
+fn http_admission_limits(
+    mem_bytes: u64,
+    nofile_limit: usize,
+    max_queue_depth: Option<usize>,
+    max_connections: Option<usize>,
+) -> (usize, usize) {
+    let fd_cap = (nofile_limit.saturating_mul(3) / 4).max(1024);
+    let mem_conns = (mem_bytes / (64 * 1024)).clamp(4_096, 65_536) as usize;
+    let default_queue = (mem_bytes / (128 * 1024)).clamp(4_096, 32_768) as usize;
+    (
+        max_queue_depth.map_or(default_queue, |q| q.max(16)),
+        max_connections.map_or(mem_conns.min(fd_cap), |c| c.max(64)),
+    )
+}
+
+/// Resolve the HTTP admission limits for a new listener. On Unix this first lifts the soft
+/// `RLIMIT_NOFILE` to `min(hard limit, 65536)` so thousands of agent connections fit.
+fn resolve_http_admission_limits(
+    max_queue_depth: Option<usize>,
+    max_connections: Option<usize>,
+) -> (usize, usize) {
+    #[cfg(unix)]
+    let nofile_limit = admission_sys::ensure_nofile_limit(65_536);
+    #[cfg(not(unix))]
+    let nofile_limit = 16_384usize;
+    http_admission_limits(
+        detect_host_memory_bytes(),
+        nofile_limit,
+        max_queue_depth,
+        max_connections,
+    )
+}
+
+/// Raw `getrlimit`/`setrlimit` and `epoll` bindings used by the HTTP admission path. Each item is
+/// compiled only for the targets whose ABI it matches; other targets fall back to defaults and to
+/// the `poll(2)` readiness reactor.
+#[cfg(unix)]
+mod admission_sys {
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        target_os = "macos",
+        target_os = "freebsd"
+    ))]
+    mod nofile {
+        use std::os::raw::c_int;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const RLIMIT_NOFILE: c_int = 7;
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        const RLIMIT_NOFILE: c_int = 8;
+
+        /// `struct rlimit`: two 64-bit fields on every target this module is built for.
+        #[repr(C)]
+        struct RLimit {
+            rlim_cur: u64,
+            rlim_max: u64,
+        }
+
+        unsafe extern "C" {
+            fn getrlimit(resource: c_int, rlim: *mut RLimit) -> c_int;
+            fn setrlimit(resource: c_int, rlim: *const RLimit) -> c_int;
+        }
+
+        /// Raise the soft limit towards `min(hard, target)`, halving the request when the kernel
+        /// refuses it (macOS caps it below `RLIM_INFINITY`). Returns the resulting soft limit.
+        pub fn raise_soft_limit(target: u64) -> Option<u64> {
+            let mut lim = RLimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `lim` is a valid, writable `struct rlimit` for this target.
+            if unsafe { getrlimit(RLIMIT_NOFILE, &mut lim) } != 0 {
+                return None;
+            }
+            let mut want = target.min(lim.rlim_max);
+            while want > lim.rlim_cur {
+                let next = RLimit {
+                    rlim_cur: want,
+                    rlim_max: lim.rlim_max,
+                };
+                // SAFETY: `next` is a valid `struct rlimit` with `rlim_cur <= rlim_max`.
+                if unsafe { setrlimit(RLIMIT_NOFILE, &next) } == 0 {
+                    return Some(want);
+                }
+                want /= 2;
+            }
+            Some(lim.rlim_cur)
+        }
+    }
+
+    /// Best-effort raise of the soft `RLIMIT_NOFILE` to `min(hard, target)` so many concurrent
+    /// HTTP agents do not exhaust a default 1024-descriptor limit. Returns the resulting soft
+    /// limit (at least `1024`), or `4096` when it cannot be read on this target.
+    pub fn ensure_nofile_limit(target: u64) -> usize {
+        #[cfg(any(
+            all(
+                any(target_os = "linux", target_os = "android"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            target_os = "macos",
+            target_os = "freebsd"
+        ))]
+        {
+            if let Some(cur) = nofile::raise_soft_limit(target) {
+                return usize::try_from(cur).unwrap_or(usize::MAX).max(1024);
+            }
+        }
+        let _ = target;
+        4096
+    }
+
+    /// `epoll(7)` for the Linux readiness reactor. The kernel packs `struct epoll_event` on
+    /// x86_64 only.
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub mod epoll {
+        use std::os::raw::c_int;
+
+        pub const EPOLL_CLOEXEC: c_int = 0x80000;
+        pub const EPOLL_CTL_ADD: c_int = 1;
+        pub const EPOLL_CTL_DEL: c_int = 2;
+        pub const EPOLLIN: u32 = 0x001;
+        pub const EPOLLERR: u32 = 0x008;
+        pub const EPOLLHUP: u32 = 0x010;
+        pub const EPOLLRDHUP: u32 = 0x2000;
+        pub const EPOLLONESHOT: u32 = 1 << 30;
+
+        #[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+        #[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+        #[derive(Clone, Copy)]
+        pub struct EpollEvent {
+            pub events: u32,
+            pub data: u64,
+        }
+
+        unsafe extern "C" {
+            pub fn epoll_create1(flags: c_int) -> c_int;
+            pub fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut EpollEvent) -> c_int;
+            pub fn epoll_wait(
+                epfd: c_int,
+                events: *mut EpollEvent,
+                maxevents: c_int,
+                timeout: c_int,
+            ) -> c_int;
+        }
+    }
+}
+
 pub(crate) struct KeepAliveConn {
     pub(crate) reader: BufReader<MaybeTlsStream>,
     pub(crate) peer_ip: String,
@@ -531,6 +726,36 @@ pub(crate) struct KeepAliveConn {
 pub(crate) enum WorkItem {
     New { stream: TcpStream, peer_ip: String },
     Ready(KeepAliveConn),
+}
+
+/// A connection the standalone listener answers with `503` + `Retry-After: 1`: a newly accepted
+/// socket (admission queue or reactor connection cap full, or admission wait expired), or a
+/// keep-alive connection whose next request found the admission queue full.
+pub(crate) enum OverflowItem {
+    New(TcpStream),
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Ready(KeepAliveConn),
+}
+
+/// Read and discard request bytes that already arrived on a plaintext socket about to get a
+/// `503`, so closing it sends FIN rather than a TCP reset that can destroy the response before
+/// the client reads it. Never blocks and reads at most 64 KiB.
+fn discard_received_request_bytes(stream: &TcpStream) {
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut reader = stream;
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    while total < 64 * 1024 {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let _ = stream.set_nonblocking(false);
 }
 
 struct WorkQueueState {
@@ -548,28 +773,51 @@ pub(crate) struct WorkQueue {
     inner: Mutex<WorkQueueState>,
     cv: Condvar,
     queued_total: AtomicUsize,
-    max_new: usize,
+    max_queue: usize,
 }
 
 impl WorkQueue {
-    pub(crate) fn new(max_new: usize) -> Self {
+    pub(crate) fn new(max_queue: usize) -> Self {
+        let max_queue = max_queue.max(16);
         Self {
             inner: Mutex::new(WorkQueueState {
-                queue: VecDeque::with_capacity(max_new.min(1024)),
+                queue: VecDeque::with_capacity(max_queue.min(4096)),
                 queued_new: 0,
                 closed: false,
             }),
             cv: Condvar::new(),
             queued_total: AtomicUsize::new(0),
-            max_new: max_new.max(16),
+            max_queue,
         }
     }
 
+    /// Admit a connection whose request bytes are ready (from the readiness reactor) while fewer
+    /// than `max_queue` items, new and keep-alive alike, are waiting. Hands the item back when
+    /// the queue is full or closed so the caller can answer `503`.
+    #[cfg(unix)]
+    fn try_push(&self, item: WorkItem) -> std::result::Result<(), WorkItem> {
+        let Ok(mut st) = self.inner.lock() else {
+            return Err(item);
+        };
+        if st.closed || st.queue.len() >= self.max_queue {
+            return Err(item);
+        }
+        if matches!(item, WorkItem::New { .. }) {
+            st.queued_new += 1;
+        }
+        st.queue.push_back((item, Instant::now()));
+        self.queued_total.fetch_add(1, Ordering::Release);
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    /// Queue a newly accepted connection directly (coordinator listener, and the standalone
+    /// listener on non-Unix targets) while fewer than `max_queue` new connections are waiting.
     pub(crate) fn try_push_new(&self, stream: TcpStream, peer_ip: String) -> std::result::Result<(), TcpStream> {
         let Ok(mut st) = self.inner.lock() else {
             return Err(stream);
         };
-        if st.closed || st.queued_new >= self.max_new {
+        if st.closed || st.queued_new >= self.max_queue {
             return Err(stream);
         }
         st.queue
@@ -655,25 +903,48 @@ impl WorkQueue {
     }
 }
 
+/// A connection parked in the readiness reactor until request bytes arrive.
+#[cfg(unix)]
+enum MuxConn {
+    /// Accepted socket that has not sent its first request bytes yet.
+    New { stream: TcpStream, peer_ip: String },
+    /// Idle HTTP/1.1 keep-alive connection between requests.
+    KeepAlive(KeepAliveConn),
+}
+
+#[cfg(unix)]
+struct MuxEntry {
+    conn: MuxConn,
+    parked_at: Instant,
+    /// Close the connection if no bytes arrive within this time of `parked_at`.
+    deadline: Duration,
+}
+
+/// Readiness reactor shared by the HTTP worker pools: accepted sockets waiting for their first
+/// request bytes and idle keep-alive sockets wait here, taking no worker thread and no
+/// admission-queue slot, until `run_keepalive_mux` sees them readable.
 #[cfg(unix)]
 pub(crate) struct KeepAliveMux {
-    inbox: Mutex<VecDeque<KeepAliveConn>>,
+    inbox: Mutex<VecDeque<MuxEntry>>,
     wake_tx: Mutex<std::os::unix::net::UnixStream>,
     wake_signalled: AtomicBool,
-    max_idle_conns: usize,
+    /// Connections in `inbox` plus those the reactor thread is watching.
+    tracked_count: AtomicUsize,
+    max_conns: usize,
 }
 
 #[cfg(unix)]
 impl KeepAliveMux {
-    pub(crate) fn new(max_idle_conns: usize) -> std::io::Result<(Arc<Self>, std::os::unix::net::UnixStream)> {
+    pub(crate) fn new(max_conns: usize) -> std::io::Result<(Arc<Self>, std::os::unix::net::UnixStream)> {
         let (wake_rx, wake_tx) = std::os::unix::net::UnixStream::pair()?;
         wake_rx.set_nonblocking(true)?;
         wake_tx.set_nonblocking(true)?;
         let mux = Arc::new(Self {
-            inbox: Mutex::new(VecDeque::new()),
+            inbox: Mutex::new(VecDeque::with_capacity(256)),
             wake_tx: Mutex::new(wake_tx),
             wake_signalled: AtomicBool::new(false),
-            max_idle_conns: max_idle_conns.max(64),
+            tracked_count: AtomicUsize::new(0),
+            max_conns: max_conns.max(64),
         });
         Ok((mux, wake_rx))
     }
@@ -686,20 +957,60 @@ impl KeepAliveMux {
         }
     }
 
+    /// Reserve one reactor slot; `false` when `max_conns` connections are already parked.
+    fn try_reserve(&self) -> bool {
+        if self.tracked_count.fetch_add(1, Ordering::AcqRel) >= self.max_conns {
+            self.tracked_count.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    fn release(&self, n: usize) {
+        if n > 0 {
+            self.tracked_count.fetch_sub(n, Ordering::AcqRel);
+        }
+    }
+
+    /// Park a newly accepted socket until its first request bytes arrive (or the header deadline
+    /// passes), so idle and slow clients take no worker and no admission-queue slot. Hands the
+    /// socket back when `max_conns` connections are already parked.
+    pub(crate) fn register_new(&self, stream: TcpStream, peer_ip: String) -> std::result::Result<(), TcpStream> {
+        if !self.try_reserve() {
+            return Err(stream);
+        }
+        let Ok(mut q) = self.inbox.lock() else {
+            self.release(1);
+            return Err(stream);
+        };
+        q.push_back(MuxEntry {
+            conn: MuxConn::New { stream, peer_ip },
+            parked_at: Instant::now(),
+            deadline: Duration::from_secs(HEADER_DEADLINE_SECS),
+        });
+        drop(q);
+        self.wake();
+        Ok(())
+    }
+
+    /// Park an idle keep-alive connection until its next request arrives (or the idle timeout
+    /// passes). Closes it instead when `max_conns` connections are already parked.
     pub(crate) fn park(&self, mut conn: KeepAliveConn) {
         conn.idle_since = Instant::now();
-        let evicted = if let Ok(mut q) = self.inbox.lock() {
-            let old = if q.len() >= self.max_idle_conns {
-                q.pop_front()
-            } else {
-                None
-            };
-            q.push_back(conn);
-            old
-        } else {
+        if !self.try_reserve() {
+            return;
+        }
+        let Ok(mut q) = self.inbox.lock() else {
+            self.release(1);
             return;
         };
-        drop(evicted);
+        let parked_at = conn.idle_since;
+        q.push_back(MuxEntry {
+            conn: MuxConn::KeepAlive(conn),
+            parked_at,
+            deadline: KEEPALIVE_IDLE_TIMEOUT,
+        });
+        drop(q);
         self.wake();
     }
 }
@@ -1250,6 +1561,15 @@ fn spawn_with_groups(
     let local_sock = listener.local_addr()?;
     let local_addr = local_sock.to_string();
     listener.set_nonblocking(false)?;
+    // Raise the listen backlog above Rust std's default of 128 so bursts of thousands of agent
+    // connections are not dropped at SYN time (the kernel still caps it at `somaxconn`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `listener` owns a bound, listening TCP socket; calling `listen` again only
+        // updates its backlog.
+        let _ = unsafe { poll_sys::listen(listener.as_raw_fd(), 8192) };
+    }
     let mut merged_origins = cfg.cors_allow_origins.clone();
     merged_origins.extend(cfg.allowed_origins.iter().cloned());
     let origin_policy = Arc::new(HttpOriginPolicy::from_listener(
@@ -1315,29 +1635,39 @@ fn spawn_with_groups(
         (None, None)
     };
 
-    // Main worker pool + non-blocking keep-alive multiplexer:
-    // Idle HTTP/1.1 Keep-Alive sockets are NEVER pinned to worker threads; after serving a
-    // request, keep-alive connections park in a single `poll(2)` reactor and return to the FIFO
-    // work queue as soon as the next request arrives, giving fair sub-second latency even when
-    // concurrent keep-alive clients far exceed `--workers`!
-    let work_queue = Arc::new(WorkQueue::new(num_workers.saturating_mul(8).max(256)));
+    // Main worker pool + readiness reactor: newly accepted sockets waiting for their first
+    // request bytes and idle HTTP/1.1 keep-alive sockets both park in one `epoll` (Linux) or
+    // `poll(2)` reactor, taking no worker thread and no admission-queue slot. A connection enters
+    // the bounded FIFO work queue only once its request bytes are ready, so thousands of idle or
+    // slow agent connections cannot exhaust admission (non-Unix targets queue new sockets
+    // directly). The queue and connection caps come from host RAM and the open-file limit
+    // unless `--http-max-queue` / `--http-max-connections` set them.
+    let (max_queue_depth, max_connections) =
+        resolve_http_admission_limits(cfg.max_queue_depth, cfg.max_connections);
+    let work_queue = Arc::new(WorkQueue::new(max_queue_depth));
+    // Feeds the 503 responders below: new sockets over a cap and keep-alive requests that found
+    // the admission queue full.
+    let (ov_tx, ov_rx) = mpsc::sync_channel::<OverflowItem>(256);
+    let ov_rx = Arc::new(Mutex::new(ov_rx));
     #[cfg(unix)]
     let (keepalive_mux, keepalive_join) = {
-        let max_idle = num_workers.saturating_mul(64).clamp(1024, 4096);
-        let (mux, wake_rx) = KeepAliveMux::new(max_idle)?;
+        let (mux, wake_rx) = KeepAliveMux::new(max_connections)?;
         let mux_t = mux.clone();
         let wq_t = work_queue.clone();
+        let ov_t = ov_tx.clone();
         let sd_t = shutdown.clone();
         let dr_t = draining.clone();
         let kj = thread::Builder::new()
             .name("trajectdb-http-keepalive".into())
             .spawn(move || {
-                run_keepalive_mux(mux_t, wake_rx, wq_t, sd_t, dr_t);
+                run_keepalive_mux(mux_t, wake_rx, wq_t, Some(ov_t), sd_t, dr_t);
             })?;
         (mux, Some(kj))
     };
     #[cfg(not(unix))]
     let keepalive_join: Option<thread::JoinHandle<()>> = None;
+    #[cfg(not(unix))]
+    let _ = max_connections;
 
     let mut worker_joins = Vec::with_capacity(num_workers);
 
@@ -1429,11 +1759,10 @@ fn spawn_with_groups(
         worker_joins.push(j);
     }
 
-    // Dedicated tiny overflow reject pool so even TLS clients get a clean HTTP 503 + Retry-After,
-    // both when the admission queue is full AND when a queued connection exceeds the admission
-    // wait deadline while all workers are busy.
-    let (ov_tx, ov_rx) = mpsc::sync_channel::<TcpStream>(64);
-    let ov_rx = Arc::new(Mutex::new(ov_rx));
+    // Dedicated tiny overflow reject pool so even TLS and keep-alive clients get a clean HTTP 503
+    // + Retry-After, both when the admission queue or the reactor's connection cap is full AND
+    // when a queued connection exceeds the admission wait deadline while all workers are busy.
+    // When this pool's own channel is full, the connection is closed without a response.
     for _ in 0..2 {
         let orx = ov_rx.clone();
         let tls_o = cfg.tls.clone();
@@ -1441,17 +1770,32 @@ fn spawn_with_groups(
         let j = thread::Builder::new()
             .name("trajectdb-http-503".into())
             .spawn(move || {
-                let send_503 = |s: TcpStream, body: &[u8]| {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-                    let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
-                    let mut transport = match tls_o {
-                        Some(ref tcfg) => match tcfg
-                            .accept_with_deadline(s, Instant::now() + Duration::from_secs(3))
-                        {
-                            Ok(ts) => ts,
-                            Err(_) => return,
-                        },
-                        None => MaybeTlsStream::Plain(s),
+                let send_503 = |item: OverflowItem, body: &[u8]| {
+                    let mut transport = match item {
+                        OverflowItem::New(s) => {
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+                            let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+                            match tls_o {
+                                Some(ref tcfg) => match tcfg
+                                    .accept_with_deadline(s, Instant::now() + Duration::from_secs(3))
+                                {
+                                    Ok(ts) => ts,
+                                    Err(_) => return,
+                                },
+                                None => {
+                                    discard_received_request_bytes(&s);
+                                    MaybeTlsStream::Plain(s)
+                                }
+                            }
+                        }
+                        OverflowItem::Ready(conn) => {
+                            let transport = conn.reader.into_inner();
+                            let _ = transport.set_write_timeout(Some(Duration::from_secs(3)));
+                            if let MaybeTlsStream::Plain(s) = &transport {
+                                discard_received_request_bytes(s);
+                            }
+                            transport
+                        }
                     };
                     let hdr = format!(
                         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1469,15 +1813,15 @@ fn spawn_with_groups(
                         lock.recv_timeout(Duration::from_millis(100))
                     };
                     match recv_res {
-                        Ok(s) => {
-                            send_503(s, b"{\"error\":\"server overloaded: admission queue full\"}");
+                        Ok(item) => {
+                            send_503(item, b"{\"error\":\"server overloaded: admission queue full\"}");
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                     for expired in wq_o.drain_expired_new(DEFAULT_ADMISSION_QUEUE_TIMEOUT) {
                         send_503(
-                            expired,
+                            OverflowItem::New(expired),
                             b"{\"error\":\"server overloaded: admission queue timeout\"}",
                         );
                     }
@@ -1487,6 +1831,9 @@ fn spawn_with_groups(
     }
 
     let sd_clone = shutdown.clone();
+    #[cfg(unix)]
+    let mux_accept = keepalive_mux.clone();
+    #[cfg(not(unix))]
     let wq_accept = work_queue.clone();
     let accept_join = thread::Builder::new()
         .name("trajectdb-http-accept".into())
@@ -1500,8 +1847,14 @@ fn spawn_with_groups(
                         }
                         crate::storage::kernel_io::tune_tcp_stream(&stream);
                         let peer_ip = peer.ip().to_string();
-                        if let Err(s) = wq_accept.try_push_new(stream, peer_ip) {
-                            let _ = ov_tx.try_send(s);
+                        // Unix: park the socket in the readiness reactor until request bytes
+                        // arrive. Elsewhere: queue it for a worker directly.
+                        #[cfg(unix)]
+                        let admitted = mux_accept.register_new(stream, peer_ip);
+                        #[cfg(not(unix))]
+                        let admitted = wq_accept.try_push_new(stream, peer_ip);
+                        if let Err(s) = admitted {
+                            let _ = ov_tx.try_send(OverflowItem::New(s));
                         }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1514,7 +1867,8 @@ fn spawn_with_groups(
                     }
                 }
             }
-            // Dropping `ov_tx` signals the 503 reject threads to exit cleanly.
+            // Dropping `ov_tx` (and the reactor's clone when it exits) lets the 503 reject
+            // threads exit cleanly.
             drop(ov_tx);
         })?;
 
@@ -1571,48 +1925,254 @@ pub fn serve_blocking_tls(
     Ok(())
 }
 
+/// Raw descriptor of a parked connection, or `None` for a closed transport.
 #[cfg(unix)]
+fn mux_conn_raw_fd(conn: &MuxConn) -> Option<std::os::unix::io::RawFd> {
+    use std::os::unix::io::AsRawFd;
+    match conn {
+        MuxConn::New { stream, .. } => Some(stream.as_raw_fd()),
+        MuxConn::KeepAlive(c) => c.reader.get_ref().as_raw_fd(),
+    }
+}
+
+/// Hand a parked connection whose request bytes (or EOF) arrived to the worker queue. With an
+/// overflow channel (standalone listener) the queue is bounded by `max_queue`, and a rejected
+/// connection is answered `503` + `Retry-After: 1` by the overflow pool. Without one
+/// (coordinator listener) keep-alive connections are queued unconditionally, as before, and new
+/// sockets go through `try_push_new`.
+#[cfg(unix)]
+fn dispatch_ready_mux_conn(
+    conn: MuxConn,
+    work_queue: &WorkQueue,
+    overflow: Option<&mpsc::SyncSender<OverflowItem>>,
+) {
+    let Some(ov_tx) = overflow else {
+        match conn {
+            MuxConn::KeepAlive(c) => work_queue.push_ready(c),
+            MuxConn::New { stream, peer_ip } => {
+                let _ = work_queue.try_push_new(stream, peer_ip);
+            }
+        }
+        return;
+    };
+    let item = match conn {
+        MuxConn::New { stream, peer_ip } => WorkItem::New { stream, peer_ip },
+        MuxConn::KeepAlive(c) => WorkItem::Ready(c),
+    };
+    if let Err(rejected) = work_queue.try_push(item) {
+        let item = match rejected {
+            WorkItem::New { stream, .. } => OverflowItem::New(stream),
+            WorkItem::Ready(c) => OverflowItem::Ready(c),
+        };
+        let _ = ov_tx.try_send(item);
+    }
+}
+
+/// Readiness reactor thread (Linux `epoll`). Watches every parked connection with a one-shot
+/// read interest, hands it to the worker queue as soon as request bytes or EOF arrive, and
+/// closes connections whose header or keep-alive deadline passes. Falls back to the `poll(2)`
+/// loop if `epoll` cannot be set up. `overflow` is the standalone listener's 503 channel (see
+/// `dispatch_ready_mux_conn`).
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn run_keepalive_mux(
     mux: Arc<KeepAliveMux>,
     mut wake_rx: std::os::unix::net::UnixStream,
     work_queue: Arc<WorkQueue>,
+    overflow: Option<mpsc::SyncSender<OverflowItem>>,
+    shutdown: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
+) {
+    use admission_sys::epoll::{
+        epoll_create1, epoll_ctl, epoll_wait, EpollEvent, EPOLLERR, EPOLLHUP, EPOLLIN,
+        EPOLLONESHOT, EPOLLRDHUP, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL,
+    };
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    const WAKE_TOKEN: u64 = 0;
+
+    // SAFETY: `epoll_create1` takes only flags and returns a new descriptor or -1.
+    let raw_epfd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
+    if raw_epfd < 0 {
+        run_keepalive_mux_poll(mux, wake_rx, work_queue, overflow, shutdown, draining);
+        return;
+    }
+    // SAFETY: `raw_epfd` is a freshly created descriptor that nothing else owns.
+    let epoll_fd = unsafe { OwnedFd::from_raw_fd(raw_epfd) };
+    let epfd = epoll_fd.as_raw_fd();
+    let mut wake_ev = EpollEvent {
+        events: EPOLLIN,
+        data: WAKE_TOKEN,
+    };
+    // SAFETY: `epfd` and `wake_rx` are open descriptors and `wake_ev` is a valid event.
+    if unsafe { epoll_ctl(epfd, EPOLL_CTL_ADD, wake_rx.as_raw_fd(), &mut wake_ev) } != 0 {
+        drop(epoll_fd);
+        run_keepalive_mux_poll(mux, wake_rx, work_queue, overflow, shutdown, draining);
+        return;
+    }
+
+    // Watched connections by token. Each entry keeps its descriptor open while it is in the map.
+    let mut tracked: HashMap<u64, (MuxEntry, i32)> = HashMap::with_capacity(1024);
+    let mut next_token: u64 = 1;
+    let mut events = vec![EpollEvent { events: 0, data: 0 }; 1024];
+    let mut last_sweep = Instant::now();
+    // Stop watching `tok` and release its reactor slot.
+    let untrack = |tracked: &mut HashMap<u64, (MuxEntry, i32)>, tok: u64| -> Option<MuxEntry> {
+        let (entry, fd) = tracked.remove(&tok)?;
+        // SAFETY: `fd` stays open until `entry` is dropped; `EPOLL_CTL_DEL` ignores the event.
+        unsafe {
+            let _ = epoll_ctl(epfd, EPOLL_CTL_DEL, fd, std::ptr::null_mut());
+        }
+        mux.release(1);
+        Some(entry)
+    };
+
+    while !shutdown.load(Ordering::Acquire) {
+        // Clear the wake flag BEFORE draining the inbox so a producer that pushes after this
+        // point observes `false` and writes to `wake_tx` (no lost wakeups).
+        mux.wake_signalled.store(false, Ordering::SeqCst);
+        let drained: Vec<MuxEntry> = match mux.inbox.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        let is_draining = draining.load(Ordering::Acquire);
+        for entry in drained {
+            if is_draining && matches!(entry.conn, MuxConn::KeepAlive(_)) {
+                mux.release(1);
+                continue;
+            }
+            let Some(fd) = mux_conn_raw_fd(&entry.conn) else {
+                mux.release(1);
+                continue;
+            };
+            let token = next_token;
+            next_token = next_token.wrapping_add(1).max(1);
+            let mut ev = EpollEvent {
+                events: EPOLLIN | EPOLLRDHUP | EPOLLONESHOT,
+                data: token,
+            };
+            // SAFETY: `epfd` is open and `fd` belongs to `entry`, which `tracked` keeps alive.
+            if unsafe { epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut ev) } == 0 {
+                tracked.insert(token, (entry, fd));
+            } else {
+                mux.release(1);
+                dispatch_ready_mux_conn(entry.conn, &work_queue, overflow.as_ref());
+            }
+        }
+
+        // Draining closes idle keep-alive sockets at once (new sockets may still send a
+        // request); otherwise close connections past their deadline about once a second.
+        let now = Instant::now();
+        let mut stale: Vec<u64> = Vec::new();
+        if is_draining {
+            for (&tok, (entry, _)) in &tracked {
+                if matches!(entry.conn, MuxConn::KeepAlive(_)) {
+                    stale.push(tok);
+                }
+            }
+        } else if now.duration_since(last_sweep) >= Duration::from_secs(1) {
+            last_sweep = now;
+            for (&tok, (entry, _)) in &tracked {
+                if now.duration_since(entry.parked_at) >= entry.deadline {
+                    stale.push(tok);
+                }
+            }
+        }
+        for tok in stale {
+            drop(untrack(&mut tracked, tok));
+        }
+
+        let timeout_ms: i32 = if tracked.is_empty() { 200 } else { 500 };
+        // SAFETY: `events` holds `events.len()` writable `EpollEvent` slots.
+        let n = unsafe { epoll_wait(epfd, events.as_mut_ptr(), events.len() as i32, timeout_ms) };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                thread::sleep(Duration::from_millis(5));
+            }
+            continue;
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        for ev in &events[..n as usize] {
+            let (tok, rev) = (ev.data, ev.events);
+            if tok == WAKE_TOKEN {
+                let mut drain_buf = [0u8; 64];
+                while let Ok(k) = wake_rx.read(&mut drain_buf) {
+                    if k == 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let Some(entry) = untrack(&mut tracked, tok) else {
+                continue;
+            };
+            if (rev & EPOLLERR) != 0 && (rev & (EPOLLIN | EPOLLHUP | EPOLLRDHUP)) == 0 {
+                drop(entry);
+            } else {
+                dispatch_ready_mux_conn(entry.conn, &work_queue, overflow.as_ref());
+            }
+        }
+    }
+
+    // Shutdown: close every watched connection. Closing a descriptor removes it from the epoll
+    // set, which itself closes with `epoll_fd`.
+    let remaining = tracked.len();
+    tracked.clear();
+    mux.release(remaining);
+}
+
+/// Readiness reactor thread on Unix targets without the `epoll` bindings.
+#[cfg(all(
+    unix,
+    not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))
+))]
+pub(crate) fn run_keepalive_mux(
+    mux: Arc<KeepAliveMux>,
+    wake_rx: std::os::unix::net::UnixStream,
+    work_queue: Arc<WorkQueue>,
+    overflow: Option<mpsc::SyncSender<OverflowItem>>,
+    shutdown: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
+) {
+    run_keepalive_mux_poll(mux, wake_rx, work_queue, overflow, shutdown, draining);
+}
+
+/// `poll(2)` readiness reactor: the loop on Unix targets without `epoll`, and the fallback when
+/// `epoll` cannot be set up. Same contract as the `epoll` loop.
+#[cfg(unix)]
+fn run_keepalive_mux_poll(
+    mux: Arc<KeepAliveMux>,
+    mut wake_rx: std::os::unix::net::UnixStream,
+    work_queue: Arc<WorkQueue>,
+    overflow: Option<mpsc::SyncSender<OverflowItem>>,
     shutdown: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
 ) {
     use std::os::unix::io::AsRawFd;
     use poll_sys::{poll_fds, PollFd, POLLERR, POLLIN, POLLNVAL};
 
-    let mut idle: Vec<KeepAliveConn> = Vec::new();
+    let mut parked: Vec<MuxEntry> = Vec::new();
     let mut pfds: Vec<PollFd> = Vec::new();
+    let mut last_sweep = Instant::now();
 
     while !shutdown.load(Ordering::Acquire) {
-        // Clear wakeup flag BEFORE draining inbox so any concurrent worker pushing after this
-        // point is guaranteed to observe `false` and write to `wake_tx` (zero lost wakeups).
+        // Clear the wake flag BEFORE draining the inbox so a producer that pushes after this
+        // point observes `false` and writes to `wake_tx` (no lost wakeups).
         mux.wake_signalled.store(false, Ordering::SeqCst);
-        {
-            let mut drained = Vec::new();
-            if let Ok(mut q) = mux.inbox.lock() {
-                while let Some(c) = q.pop_front() {
-                    drained.push(c);
-                }
-            }
-            for c in drained {
-                if idle.len() >= mux.max_idle_conns
-                    && let Some((oldest_idx, _)) =
-                        idle.iter().enumerate().min_by_key(|(_, x)| x.idle_since)
-                {
-                    idle.swap_remove(oldest_idx);
-                }
-                idle.push(c);
-            }
+        if let Ok(mut q) = mux.inbox.lock() {
+            parked.extend(q.drain(..));
         }
 
         let now = Instant::now();
+        let before = parked.len();
         if draining.load(Ordering::Acquire) {
-            idle.clear();
-        } else {
-            idle.retain(|c| now.duration_since(c.idle_since) < KEEPALIVE_IDLE_TIMEOUT);
+            parked.retain(|e| !matches!(e.conn, MuxConn::KeepAlive(_)));
+        } else if now.duration_since(last_sweep) >= Duration::from_secs(1) {
+            last_sweep = now;
+            parked.retain(|e| now.duration_since(e.parked_at) < e.deadline);
         }
+        mux.release(before - parked.len());
 
         pfds.clear();
         pfds.push(PollFd {
@@ -1620,26 +2180,15 @@ pub(crate) fn run_keepalive_mux(
             events: POLLIN,
             revents: 0,
         });
-        for c in &idle {
-            let fd = c.reader.get_ref().as_raw_fd().unwrap_or(-1);
+        for entry in &parked {
             pfds.push(PollFd {
-                fd,
+                fd: mux_conn_raw_fd(&entry.conn).unwrap_or(-1),
                 events: POLLIN,
                 revents: 0,
             });
         }
 
-        let timeout_ms: i32 = if idle.is_empty() {
-            200
-        } else {
-            let earliest_rem = idle
-                .iter()
-                .map(|c| KEEPALIVE_IDLE_TIMEOUT.saturating_sub(now.duration_since(c.idle_since)))
-                .min()
-                .unwrap_or(Duration::from_millis(500));
-            earliest_rem.as_millis().clamp(10, 500) as i32
-        };
-
+        let timeout_ms: i32 = if parked.is_empty() { 200 } else { 500 };
         match poll_fds(&mut pfds, timeout_ms) {
             Ok(0) => continue,
             Ok(_) => {}
@@ -1652,11 +2201,9 @@ pub(crate) fn run_keepalive_mux(
 
         if pfds[0].revents & POLLIN != 0 {
             let mut drain_buf = [0u8; 64];
-            loop {
-                match wake_rx.read(&mut drain_buf) {
-                    Ok(0) => break,
-                    Ok(_) => continue,
-                    Err(_) => break,
+            while let Ok(k) = wake_rx.read(&mut drain_buf) {
+                if k == 0 {
+                    break;
                 }
             }
         }
@@ -1666,21 +2213,24 @@ pub(crate) fn run_keepalive_mux(
         }
 
         // Iterate in reverse so `swap_remove` preserves indices of remaining unvisited entries.
-        for i in (0..idle.len()).rev() {
+        for i in (0..parked.len()).rev() {
             let rev = pfds[i + 1].revents;
             if rev == 0 {
                 continue;
             }
-            let conn = idle.swap_remove(i);
+            let entry = parked.swap_remove(i);
+            mux.release(1);
             if (rev & (POLLERR | POLLNVAL)) != 0 && (rev & POLLIN) == 0 {
-                drop(conn);
+                drop(entry);
             } else {
-                work_queue.push_ready(conn);
+                dispatch_ready_mux_conn(entry.conn, &work_queue, overflow.as_ref());
             }
         }
     }
 
-    idle.clear();
+    let remaining = parked.len();
+    parked.clear();
+    mux.release(remaining);
 }
 
 const HEALTH_MAX_TOTAL_CONNS: usize = 1024;
@@ -4883,5 +5433,92 @@ mod p1_security_hardening_tests {
         drop(_stalled);
         handle.stop();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod http_admission_limit_tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn admission_limits_follow_ram_fd_limit_and_overrides() {
+        // 4 GiB and plenty of descriptors: both defaults reach their upper clamps.
+        assert_eq!(http_admission_limits(4 * GIB, 1 << 20, None, None), (32_768, 65_536));
+        // 256 MiB: both defaults sit at their lower clamps.
+        assert_eq!(http_admission_limits(GIB / 4, 1 << 20, None, None), (4_096, 4_096));
+        // Connections stay within 3/4 of the open-file limit, but never below 1,024.
+        assert_eq!(http_admission_limits(4 * GIB, 8_192, None, None).1, 6_144);
+        assert_eq!(http_admission_limits(4 * GIB, 256, None, None).1, 1_024);
+        // Explicit values win and are raised to the floors of 16 and 64.
+        assert_eq!(http_admission_limits(4 * GIB, 8_192, Some(1), Some(1)), (16, 64));
+        assert_eq!(
+            http_admission_limits(4 * GIB, 8_192, Some(512), Some(100_000)),
+            (512, 100_000)
+        );
+    }
+
+    /// Connected `(client, server)` socket pairs on loopback.
+    #[cfg(unix)]
+    fn socket_pairs(n: usize) -> Vec<(TcpStream, TcpStream)> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        (0..n)
+            .map(|_| {
+                let client = TcpStream::connect(addr).unwrap();
+                let (server, _) = listener.accept().unwrap();
+                (client, server)
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ready_queue_and_reactor_enforce_their_caps() {
+        let mut clients = Vec::new();
+
+        // The work queue admits at most `max_queue` ready items (16 at minimum).
+        let queue = WorkQueue::new(1);
+        let mut refused = 0;
+        for (client, server) in socket_pairs(17) {
+            clients.push(client);
+            let item = WorkItem::New {
+                stream: server,
+                peer_ip: "127.0.0.1".into(),
+            };
+            if queue.try_push(item).is_err() {
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, 1, "the 17th ready item must be handed back for a 503");
+        assert!(matches!(queue.pop(), Some(WorkItem::New { .. })));
+        let (client, server) = socket_pairs(1).pop().unwrap();
+        clients.push(client);
+        let item = WorkItem::New {
+            stream: server,
+            peer_ip: "127.0.0.1".into(),
+        };
+        assert!(queue.try_push(item).is_ok(), "a popped slot must be reusable");
+
+        // The reactor parks at most `max_conns` connections (64 at minimum).
+        let (mux, _wake_rx) = KeepAliveMux::new(1).unwrap();
+        let mut refused = 0;
+        for (client, server) in socket_pairs(65) {
+            clients.push(client);
+            if mux.register_new(server, "127.0.0.1".into()).is_err() {
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, 1, "the 65th connection must be handed back for a 503");
+        assert_eq!(mux.tracked_count.load(Ordering::Acquire), 64);
+        // The reactor releases a slot once a connection becomes ready or closes.
+        mux.release(1);
+        let (client, server) = socket_pairs(1).pop().unwrap();
+        clients.push(client);
+        assert!(
+            mux.register_new(server, "127.0.0.1".into()).is_ok(),
+            "a released slot must be reusable"
+        );
     }
 }
