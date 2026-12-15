@@ -331,6 +331,14 @@ pub fn hint_wal_file(file: &File, prealloc_bytes: u64, direct_io: bool) {
     }
 }
 
+/// True on targets where [`hint_column_range_willneed`] issues a real read-ahead hint
+/// (`posix_fadvise` on Linux, `F_RDADVISE` on macOS). Elsewhere, Windows included, it does nothing,
+/// so callers can skip the work of planning hints and opening files for them.
+#[inline]
+pub const fn willneed_supported() -> bool {
+    cfg!(any(target_os = "linux", target_os = "macos"))
+}
+
 /// Advise the OS kernel to asynchronously prefetch a specific column byte range `[offset, offset+len)`
 /// into page cache (pipelining multi-segment cold NVMe/Hyperdisk I/O without loading unprojected columns!).
 #[allow(unused_variables)]

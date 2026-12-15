@@ -156,6 +156,8 @@ mod e2e_v123_research_frontier_and_chaos_soak;
 mod e2e_v160_vectorized_ctseg;
 #[path = "e2e_v170_pipelined_ctseg_joins.rs"]
 mod e2e_v170_pipelined_ctseg_joins;
+#[path = "e2e_join_kernel_parity.rs"]
+mod e2e_join_kernel_parity;
 #[path = "e2e_v181_lww_compaction_flag.rs"]
 mod e2e_v181_lww_compaction_flag;
 #[path = "e2e_v181_lww_full_reconcile_operator_only.rs"]

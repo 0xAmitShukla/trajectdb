@@ -85,6 +85,51 @@ class RunConfigRecorded(unittest.TestCase):
         self.assertIsNone(cfg["trajectdb"])
 
 
+class PerTryCountersAreOptionalNumbers(unittest.TestCase):
+    def test_report_without_per_try_gives_none(self):
+        self.assertIsNone(cp.per_try_counters({"id": "Q01", "runs_ms": [1.0]}))
+
+    def test_present_fields_are_copied_and_missing_ones_stay_missing(self):
+        q = {
+            "id": "Q12",
+            "per_try": [
+                {
+                    "attempt": 0,
+                    "run_ms": 54.1,
+                    "minflt_delta": 31000,
+                    "majflt_delta": 0,
+                    "read_bytes_delta": 4096,
+                    "rchar_delta": 8192,
+                    "vm_rss_kb_before": 900000,
+                    "vm_rss_kb_after": 880000,
+                    "block_cache": {"hits_delta": 3},
+                    "statements": [],
+                },
+                {"attempt": 1, "run_ms": 27.6, "minflt_delta": None, "majflt_delta": None},
+                {"attempt": 2, "run_ms": 27.0},
+            ],
+        }
+        got = cp.per_try_counters(q)
+        self.assertEqual(len(got), 3)
+        self.assertEqual(got[0]["minflt_delta"], 31000)
+        self.assertEqual(got[0]["vm_rss_kb_after"], 880000)
+        self.assertNotIn("block_cache", got[0])
+        self.assertNotIn("statements", got[0])
+        self.assertIsNone(got[1]["minflt_delta"])
+        self.assertEqual(got[1]["attempt"], 1)
+        self.assertNotIn("minflt_delta", got[2])
+        self.assertEqual(cp.per_try_counters({"id": "Q01", "per_try": []}), [])
+
+    def test_non_numbers_are_rejected(self):
+        for bad in ("12", True, [1], {"v": 1}):
+            with self.assertRaises(ValueError):
+                cp.per_try_counters({"id": "Q01", "per_try": [{"minflt_delta": bad}]})
+        with self.assertRaises(ValueError):
+            cp.per_try_counters({"id": "Q01", "per_try": {"minflt_delta": 1}})
+        with self.assertRaises(ValueError):
+            cp.per_try_counters({"id": "Q01", "per_try": [3]})
+
+
 # Ten samples per engine, as the fair protocol recommends. DuckDB is slower here.
 DUCK_MS = [100.0, 104.0, 98.0, 101.0, 120.0, 99.0, 102.0, 97.0, 103.0, 100.5]
 TDB_MS = [80.0, 82.0, 79.0, 95.0, 81.0, 80.5, 78.0, 83.0, 80.0, 79.5]

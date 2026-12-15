@@ -101,6 +101,51 @@ def build_run_config(tdb: dict[str, Any], args: argparse.Namespace, os_cache_dro
     }
 
 
+# Per-try fields of a `tpch_bench` query record (`queries[].per_try[]`) that are copied into the
+# combined report. All are optional: older reports have no `per_try`, and the process counters
+# are null off Linux. `attempt` is the 0-based run index within the process.
+PER_TRY_NUMBER_FIELDS = (
+    "attempt",
+    "run_ms",
+    "minflt_delta",
+    "majflt_delta",
+    "read_bytes_delta",
+    "rchar_delta",
+    "vm_rss_kb_before",
+    "vm_rss_kb_after",
+)
+
+
+def per_try_counters(q: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Return the per-try counter fields of one `tpch_bench` query record.
+
+    Returns None when the record has no `per_try` list. Each field in
+    `PER_TRY_NUMBER_FIELDS` is optional; when present it must be a number or null. Anything
+    else raises `ValueError`, so a malformed report is rejected instead of being copied. Other
+    keys of a try (block cache counters, statement times) are not copied.
+    """
+    tries = q.get("per_try")
+    if tries is None:
+        return None
+    qid = q.get("id", "?")
+    if not isinstance(tries, list):
+        raise ValueError(f"{qid}: per_try must be a list, got {type(tries).__name__}")
+    out: list[dict[str, Any]] = []
+    for i, t in enumerate(tries):
+        if not isinstance(t, dict):
+            raise ValueError(f"{qid}: per_try[{i}] must be an object, got {type(t).__name__}")
+        row: dict[str, Any] = {}
+        for field in PER_TRY_NUMBER_FIELDS:
+            if field not in t:
+                continue
+            v = t[field]
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))):
+                raise ValueError(f"{qid}: per_try[{i}].{field} must be a number or null, got {v!r}")
+            row[field] = v
+        out.append(row)
+    return out
+
+
 def norm_val(v: Any) -> Any:
     if v is None or isinstance(v, (bool, int, float, str)):
         return v
@@ -1375,6 +1420,10 @@ def main() -> int:
             tdb_rows = q.get("rows")
             if tdb_rows is None:
                 raise SystemExit(f"ERROR: {qid} in {args.tdb_json} has no 'rows' (re-run tpch_bench without --no-rows)")
+            try:
+                tdb_per_try = per_try_counters(q)
+            except ValueError as exc:
+                raise SystemExit(f"ERROR: {args.tdb_json}: {exc}") from exc
 
             if args.drop_os_caches and args.bench_duckdb:
                 require_cache_drop()
@@ -1439,6 +1488,8 @@ def main() -> int:
             }
             if "q11_fraction" in q:
                 q_out["q11_fraction"] = q["q11_fraction"]
+            if tdb_per_try is not None:
+                q_out["trajectdb"]["per_try"] = tdb_per_try
             combined_queries.append(q_out)
             print(
                 f"  {qid}: rows={q['row_count']:>4d} | tdb=({t_cold},{t_hot})ms | "

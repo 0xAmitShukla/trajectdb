@@ -56454,6 +56454,55 @@ enum CtJoinLookup {
         rows: Vec<u32>,
         is_unique: bool,
     },
+    /// Unique `i64` keys stored in row order with `key(row) == min + row` for every row
+    /// `0..len`: the row is found by arithmetic, with no table at all. Built only when every
+    /// row of a column with no null bitmap is active and the check above holds.
+    Positional {
+        min: i64,
+        len: usize,
+    },
+}
+
+/// Read access to the `(key, payload)` entries a join lookup is built from.
+///
+/// `CtJoinLookup::build_int_entries` visits entries in index order through this trait, so two
+/// sources that yield the same entry sequence get the same structure, the same payloads and the
+/// same per-key match order.
+trait CtIntLookupEntries: Sync {
+    fn entry_count(&self) -> usize;
+    /// Entries `s..e` in index order. Callers keep `s <= e <= entry_count()`.
+    fn entry_range(&self, s: usize, e: usize) -> impl Iterator<Item = (i64, u32)> + '_;
+}
+
+impl CtIntLookupEntries for [(i64, u32)] {
+    #[inline(always)]
+    fn entry_count(&self) -> usize {
+        self.len()
+    }
+
+    #[inline(always)]
+    fn entry_range(&self, s: usize, e: usize) -> impl Iterator<Item = (i64, u32)> + '_ {
+        self[s..e].iter().copied()
+    }
+}
+
+/// Entries `(vals[i], i)` for every row of a key column, read in place. Used when every row is
+/// active, so the builder needs no `(key, row)` copy of the column.
+struct CtIdentityKeyEntries<'a>(&'a [i64]);
+
+impl CtIntLookupEntries for CtIdentityKeyEntries<'_> {
+    #[inline(always)]
+    fn entry_count(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    fn entry_range(&self, s: usize, e: usize) -> impl Iterator<Item = (i64, u32)> + '_ {
+        self.0[s..e]
+            .iter()
+            .enumerate()
+            .map(move |(j, &k)| (k, (s + j) as u32))
+    }
 }
 
 impl CtJoinLookup {
@@ -56463,10 +56512,37 @@ impl CtJoinLookup {
     const MAX_PAIR_DENSE_SPAN1: i128 = 4_000_000;
     const PARALLEL_BUILD_THRESHOLD: usize = 32_768;
 
+    /// Per-partition sizing rule, footprint part: a direct-indexed structure of at most this
+    /// many bytes is always allowed. Small enough to stay in a core's L2 cache.
+    const PER_PARTITION_DIRECT_MAX_BYTES: i128 = 256 * 1024;
+    /// Per-partition sizing rule, density part: a larger direct-indexed structure is still
+    /// allowed when `span <= PER_PARTITION_DIRECT_MIN_DENSITY * entries`.
+    const PER_PARTITION_DIRECT_MIN_DENSITY: i128 = 16;
+    /// Footprint per key slot, in bits, of each direct-indexed structure.
+    const DIRECT_BITSET_BITS_PER_SLOT: i128 = 1;
+    const DIRECT_U8_BITS_PER_SLOT: i128 = 8;
+    const DIRECT_U16_BITS_PER_SLOT: i128 = 16;
+    const DENSE_UNIQUE_BITS_PER_SLOT: i128 = 32;
+    /// The `DenseMulti` build holds three span-sized `u32` arrays (counts, starts, cursor).
+    const DENSE_MULTI_BUILD_BITS_PER_SLOT: i128 = 96;
+    /// `Positional` needs at least this many rows; smaller inputs keep the general builder.
+    const POSITIONAL_MIN_ROWS: usize = 2;
+
     #[inline(always)]
     fn hash_pair_i64(k1: i64, k2: i64) -> u64 {
         use crate::storage::custom_tables::ct_mul_hash_u64;
         ct_mul_hash_u64((k1 as u64) ^ ct_mul_hash_u64(k2 as u64))
+    }
+
+    /// Per-partition sizing rule for direct-indexed structures: allowed when the footprint
+    /// (`span` slots of `bits_per_slot` bits) is at most `PER_PARTITION_DIRECT_MAX_BYTES`, or
+    /// when the keys are dense (`span <= PER_PARTITION_DIRECT_MIN_DENSITY * entries`).
+    /// Otherwise the builder falls through to the hash variants.
+    #[inline]
+    fn per_partition_direct_ok(span: i128, bits_per_slot: i128, entries: usize) -> bool {
+        let bytes = span.saturating_mul(bits_per_slot).saturating_add(7) / 8;
+        bytes <= Self::PER_PARTITION_DIRECT_MAX_BYTES
+            || span <= (entries as i128).saturating_mul(Self::PER_PARTITION_DIRECT_MIN_DENSITY)
     }
 
     fn build_int_pairs(pairs: &[(i64, u32)]) -> Self {
@@ -56474,29 +56550,49 @@ impl CtJoinLookup {
     }
 
     fn build_int_pairs_opts(pairs: &[(i64, u32)], allow_parallel: bool) -> Self {
+        Self::build_int_entries(pairs, allow_parallel, false)
+    }
+
+    /// Like `build_int_pairs_opts`, with an explicit sizing flag. Set `per_partition` when the
+    /// lookup covers one partition of a range-partitioned table: each partition's keys can be
+    /// a small subset of a wide key range, and a span-sized direct array would then cost far
+    /// more to allocate and clear than a hash table over the keys present. With the flag set,
+    /// every direct-indexed branch (and the `DenseMulti` fallback for duplicate keys) also
+    /// needs `per_partition_direct_ok`; otherwise the hash variants are used. Every variant
+    /// returns the same payloads and the same per-key match order, so results do not change.
+    fn build_int_pairs_sized(pairs: &[(i64, u32)], allow_parallel: bool, per_partition: bool) -> Self {
+        Self::build_int_entries(pairs, allow_parallel, per_partition)
+    }
+
+    fn build_int_entries<E: CtIntLookupEntries + ?Sized>(
+        src: &E,
+        allow_parallel: bool,
+        per_partition: bool,
+    ) -> Self {
         use crate::storage::custom_tables::{ct_mul_hash_u64, ct_worker_count};
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AO};
-        if pairs.is_empty() {
+        let n_entries = src.entry_count();
+        if n_entries == 0 {
             return CtJoinLookup::DenseUnique {
                 min: 0,
                 slots: Vec::new(),
             };
         }
-        let workers = if allow_parallel && pairs.len() >= Self::PARALLEL_BUILD_THRESHOLD {
+        let workers = if allow_parallel && n_entries >= Self::PARALLEL_BUILD_THRESHOLD {
             ct_worker_count().clamp(1, 16)
         } else {
             1
         };
         let (min, max, max_val) = if workers > 1 {
-            let chunk = pairs.len().div_ceil(workers);
+            let chunk = n_entries.div_ceil(workers);
             let mm = crate::query::morsel::run_scoped_map(workers, workers, |wi| {
                 let s = wi * chunk;
-                let e = (s + chunk).min(pairs.len());
+                let e = (s + chunk).min(n_entries);
                 let mut lmin = i64::MAX;
                 let mut lmax = i64::MIN;
                 let mut lmv = 0u32;
                 if s < e {
-                    for &(k, v) in &pairs[s..e] {
+                    for (k, v) in src.entry_range(s, e) {
                         if k < lmin {
                             lmin = k;
                         }
@@ -56529,7 +56625,7 @@ impl CtJoinLookup {
             let mut min = i64::MAX;
             let mut max = i64::MIN;
             let mut mv = 0u32;
-            for &(k, v) in pairs {
+            for (k, v) in src.entry_range(0, n_entries) {
                 if k < min {
                     min = k;
                 }
@@ -56543,9 +56639,13 @@ impl CtJoinLookup {
             (min, max, mv)
         };
         let span = (max as i128) - (min as i128) + 1;
+        // `true` when the per-partition sizing rule is off, or allows `bits_per_slot`.
+        let sized_ok = |bits_per_slot: i128| -> bool {
+            !per_partition || Self::per_partition_direct_ok(span, bits_per_slot, n_entries)
+        };
         let build_dense_multi = |span_u: usize| -> Self {
             let mut counts = vec![0u32; span_u];
-            for &(k, _) in pairs {
+            for (k, _) in src.entry_range(0, n_entries) {
                 let idx = ((k as i128) - (min as i128)) as usize;
                 counts[idx] += 1;
             }
@@ -56557,8 +56657,8 @@ impl CtJoinLookup {
             }
             starts.push(acc);
             let mut cursor = starts[..span_u].to_vec();
-            let mut rows = vec![0u32; pairs.len()];
-            for &(k, val) in pairs {
+            let mut rows = vec![0u32; n_entries];
+            for (k, val) in src.entry_range(0, n_entries) {
                 let idx = ((k as i128) - (min as i128)) as usize;
                 let pos = cursor[idx] as usize;
                 rows[pos] = val;
@@ -56571,13 +56671,14 @@ impl CtJoinLookup {
         if max_val == 0
             && span > 0
             && span <= Self::MAX_COMPACT_U8_SPAN
-            && (span <= 8_000_000 || span <= (pairs.len() as i128).saturating_mul(64))
+            && (span <= 8_000_000 || span <= (n_entries as i128).saturating_mul(64))
+            && sized_ok(Self::DIRECT_BITSET_BITS_PER_SLOT)
         {
             let span_u = span as usize;
             let words = span_u.div_ceil(64);
             let mut bits = vec![0u64; words];
             let mut has_dup = false;
-            for &(k, _) in pairs {
+            for (k, _) in src.entry_range(0, n_entries) {
                 let idx = ((k as i128) - (min as i128)) as usize;
                 let w = idx >> 6;
                 let m = 1u64 << (idx & 63);
@@ -56590,7 +56691,7 @@ impl CtJoinLookup {
             if !has_dup {
                 return CtJoinLookup::DirectBitset { min, max, bits };
             }
-            if span <= Self::MAX_DENSE_SPAN {
+            if span <= Self::MAX_DENSE_SPAN && sized_ok(Self::DENSE_MULTI_BUILD_BITS_PER_SLOT) {
                 return build_dense_multi(span_u);
             }
         }
@@ -56599,12 +56700,13 @@ impl CtJoinLookup {
         if max_val < u8::MAX as u32
             && span > 0
             && span <= Self::MAX_COMPACT_U8_SPAN
-            && (span <= 8_000_000 || span <= (pairs.len() as i128).saturating_mul(16))
+            && (span <= 8_000_000 || span <= (n_entries as i128).saturating_mul(16))
+            && sized_ok(Self::DIRECT_U8_BITS_PER_SLOT)
         {
             let span_u = span as usize;
             let mut slots = vec![u8::MAX; span_u];
             let mut has_dup = false;
-            for &(k, val) in pairs {
+            for (k, val) in src.entry_range(0, n_entries) {
                 let idx = ((k as i128) - (min as i128)) as usize;
                 if slots[idx] != u8::MAX {
                     has_dup = true;
@@ -56615,7 +56717,7 @@ impl CtJoinLookup {
             if !has_dup {
                 return CtJoinLookup::DirectU8 { min, slots };
             }
-            if span <= Self::MAX_DENSE_SPAN {
+            if span <= Self::MAX_DENSE_SPAN && sized_ok(Self::DENSE_MULTI_BUILD_BITS_PER_SLOT) {
                 return build_dense_multi(span_u);
             }
         }
@@ -56624,12 +56726,13 @@ impl CtJoinLookup {
         if max_val < u16::MAX as u32
             && span > 0
             && span <= Self::MAX_COMPACT_U16_SPAN
-            && (span <= 8_000_000 || span <= (pairs.len() as i128).saturating_mul(8))
+            && (span <= 8_000_000 || span <= (n_entries as i128).saturating_mul(8))
+            && sized_ok(Self::DIRECT_U16_BITS_PER_SLOT)
         {
             let span_u = span as usize;
             let mut slots = vec![u16::MAX; span_u];
             let mut has_dup = false;
-            for &(k, val) in pairs {
+            for (k, val) in src.entry_range(0, n_entries) {
                 let idx = ((k as i128) - (min as i128)) as usize;
                 if slots[idx] != u16::MAX {
                     has_dup = true;
@@ -56640,29 +56743,30 @@ impl CtJoinLookup {
             if !has_dup {
                 return CtJoinLookup::DirectU16 { min, slots };
             }
-            if span <= Self::MAX_DENSE_SPAN {
+            if span <= Self::MAX_DENSE_SPAN && sized_ok(Self::DENSE_MULTI_BUILD_BITS_PER_SLOT) {
                 return build_dense_multi(span_u);
             }
         }
 
         let dense_ok = span > 0
             && (span <= 4_000_000
-                || (span <= Self::MAX_DENSE_SPAN && span <= (pairs.len() as i128).saturating_mul(8)));
+                || (span <= Self::MAX_DENSE_SPAN && span <= (n_entries as i128).saturating_mul(8)))
+            && sized_ok(Self::DENSE_UNIQUE_BITS_PER_SLOT);
         if dense_ok {
             let span_u = span as usize;
             let slots: Vec<AtomicU32> = (0..span_u).map(|_| AtomicU32::new(u32::MAX)).collect();
             let has_dup = AtomicBool::new(false);
             if workers > 1 {
-                let chunk = pairs.len().div_ceil(workers);
+                let chunk = n_entries.div_ceil(workers);
                 let slots_ref = slots.as_slice();
                 let dup_ref = &has_dup;
                 crate::query::morsel::run_scoped_map(workers, workers, |wi| {
                     let s = wi * chunk;
-                    let e = (s + chunk).min(pairs.len());
+                    let e = (s + chunk).min(n_entries);
                     if s >= e {
                         return;
                     }
-                    for &(k, val) in &pairs[s..e] {
+                    for (k, val) in src.entry_range(s, e) {
                         if dup_ref.load(AO::Relaxed) {
                             return;
                         }
@@ -56677,7 +56781,7 @@ impl CtJoinLookup {
                     }
                 });
             } else {
-                for &(k, val) in pairs {
+                for (k, val) in src.entry_range(0, n_entries) {
                     let idx = ((k as i128) - (min as i128)) as usize;
                     if slots[idx].load(AO::Relaxed) != u32::MAX {
                         has_dup.store(true, AO::Relaxed);
@@ -56690,7 +56794,10 @@ impl CtJoinLookup {
                 return CtJoinLookup::DenseUnique { min, slots };
             }
             drop(slots);
-            return build_dense_multi(span_u);
+            if sized_ok(Self::DENSE_MULTI_BUILD_BITS_PER_SLOT) {
+                return build_dense_multi(span_u);
+            }
+            // Per-partition rule: sparse duplicate keys go to the hash variants below.
         }
 
         // Parallel 16-way partitioned HashUnique build for `>= 100_000` sparse keys!
@@ -56698,16 +56805,16 @@ impl CtJoinLookup {
             const N_PARTS: usize = 16;
             const PART_SHIFT: u32 = 60;
             const PART_MASK: usize = N_PARTS - 1;
-            let chunk = pairs.len().div_ceil(workers);
+            let chunk = n_entries.div_ceil(workers);
             let per_worker_buckets: Vec<Vec<Vec<(i64, u32)>>> =
                 crate::query::morsel::run_scoped_map(workers, workers, |wi| {
                     let s = wi * chunk;
-                    let e = (s + chunk).min(pairs.len());
+                    let e = (s + chunk).min(n_entries);
                     let est = ((e.saturating_sub(s)) / N_PARTS).saturating_add(16);
                     let mut buckets: Vec<Vec<(i64, u32)>> =
                         (0..N_PARTS).map(|_| Vec::with_capacity(est)).collect();
                     if s < e {
-                        for &(k, v) in &pairs[s..e] {
+                        for (k, v) in src.entry_range(s, e) {
                             let p = ((ct_mul_hash_u64(k as u64) >> PART_SHIFT) as usize) & PART_MASK;
                             buckets[p].push((k, v));
                         }
@@ -56757,12 +56864,12 @@ impl CtJoinLookup {
         }
 
         // Sparse int keys: try open-addressed HashUnique first (12 bytes/slot!).
-        let cap = (pairs.len().saturating_mul(2)).max(16).next_power_of_two();
+        let cap = (n_entries.saturating_mul(2)).max(16).next_power_of_two();
         let mask = cap - 1;
         let mut keys = vec![0i64; cap];
         let mut vals = vec![0u32; cap];
         let mut has_dup = false;
-        for &(k, val) in pairs {
+        for (k, val) in src.entry_range(0, n_entries) {
             if val == u32::MAX {
                 has_dup = true;
                 break;
@@ -56790,13 +56897,13 @@ impl CtJoinLookup {
 
         // Sparse duplicate keys -> HashMulti CSR.
         let mut grouped: HashMap<i64, Vec<u32>, FastBuildHasher> =
-            HashMap::with_capacity_and_hasher(pairs.len(), FastBuildHasher::new());
-        for &(k, val) in pairs {
+            HashMap::with_capacity_and_hasher(n_entries, FastBuildHasher::new());
+        for (k, val) in src.entry_range(0, n_entries) {
             grouped.entry(k).or_default().push(val);
         }
         let mut map: HashMap<i64, (u32, u32), FastBuildHasher> =
             HashMap::with_capacity_and_hasher(grouped.len(), FastBuildHasher::new());
-        let mut rows = Vec::with_capacity(pairs.len());
+        let mut rows = Vec::with_capacity(n_entries);
         for (k, list) in grouped {
             let start = rows.len() as u32;
             let len = list.len() as u32;
@@ -56990,6 +57097,26 @@ impl CtJoinLookup {
         use crate::storage::custom_tables::CtTypedCol;
         match col {
             CtTypedCol::Int64 { vals, nulls } => {
+                // Every row active and no null bitmap: build from the column in place, and use
+                // `Positional` when the keys are `vals[0], vals[0] + 1, ...` in row order. A
+                // present null bitmap, even with no null set, keeps the general path.
+                if nulls.is_none() && active_rows.len() == vals.len() {
+                    let (all_rows, positional) =
+                        Self::classify_all_rows(vals, active_rows, allow_parallel);
+                    if positional {
+                        return Some(CtJoinLookup::Positional {
+                            min: vals[0],
+                            len: vals.len(),
+                        });
+                    }
+                    if all_rows {
+                        return Some(Self::build_int_entries(
+                            &CtIdentityKeyEntries(vals.as_slice()),
+                            allow_parallel,
+                            false,
+                        ));
+                    }
+                }
                 let mut pairs: Vec<(i64, u32)> = Vec::with_capacity(active_rows.len());
                 if let Some(nbm) = nulls {
                     for &r in active_rows {
@@ -57037,6 +57164,50 @@ impl CtJoinLookup {
         }
     }
 
+    /// For an Int64 key column with no null bitmap, returns `(all_rows, positional)`:
+    /// `all_rows` when `active_rows` is exactly `0..vals.len()`, and `positional` when in
+    /// addition `vals[i] == vals[0] + i` for every row (checked, so no overflow can fake a
+    /// match). Inputs with fewer than `POSITIONAL_MIN_ROWS` rows, or with a different length,
+    /// return `(false, false)` and keep the general path. The parallel pass is an all-of over
+    /// integer compares, so the answer does not depend on scheduling.
+    fn classify_all_rows(vals: &[i64], active_rows: &[u32], allow_parallel: bool) -> (bool, bool) {
+        let n = vals.len();
+        if n < Self::POSITIONAL_MIN_ROWS || active_rows.len() != n {
+            return (false, false);
+        }
+        let base = vals[0];
+        let check = |s: usize, e: usize| -> (bool, bool) {
+            let mut positional = true;
+            for (j, (&r, &v)) in active_rows[s..e].iter().zip(&vals[s..e]).enumerate() {
+                let i = s + j;
+                if r as usize != i {
+                    return (false, false);
+                }
+                if positional && base.checked_add(i as i64) != Some(v) {
+                    positional = false;
+                }
+            }
+            (true, positional)
+        };
+        let workers = if allow_parallel && n >= Self::PARALLEL_BUILD_THRESHOLD {
+            crate::storage::custom_tables::ct_worker_count().clamp(1, 16)
+        } else {
+            1
+        };
+        if workers <= 1 {
+            return check(0, n);
+        }
+        let chunk = n.div_ceil(workers);
+        let parts = crate::query::morsel::run_scoped_map(workers, workers, |wi| {
+            let s = (wi * chunk).min(n);
+            let e = (s + chunk).min(n);
+            check(s, e)
+        });
+        parts
+            .iter()
+            .fold((true, true), |(a, p), &(ca, cp)| (a && ca, p && cp))
+    }
+
     #[inline(always)]
     fn is_unique(&self) -> bool {
         match self {
@@ -57046,6 +57217,7 @@ impl CtJoinLookup {
             | CtJoinLookup::DenseUnique { .. }
             | CtJoinLookup::HashUnique { .. }
             | CtJoinLookup::HashUniquePartitioned { .. }
+            | CtJoinLookup::Positional { .. }
             | CtJoinLookup::DensePairUnique { .. }
             | CtJoinLookup::HashPairUnique { .. } => true,
             CtJoinLookup::DenseMulti { .. }
@@ -57114,7 +57286,13 @@ impl CtJoinLookup {
                     prefetch_l1(keys.as_ptr().wrapping_add(idx));
                 }
             }
-            _ => {}
+            // `Positional` has no table to touch; the others are not probed by one `i64`.
+            CtJoinLookup::Positional { .. }
+            | CtJoinLookup::HashMulti { .. }
+            | CtJoinLookup::DensePairUnique { .. }
+            | CtJoinLookup::HashPairUnique { .. }
+            | CtJoinLookup::HashPairMulti { .. }
+            | CtJoinLookup::StrMulti { .. } => {}
         }
     }
 
@@ -57241,7 +57419,21 @@ impl CtJoinLookup {
                     idx = (idx + 1) & *mask;
                 }
             }
-            _ => None,
+            CtJoinLookup::Positional { min, len } => {
+                // i128 so that keys far from `min` (including the i64 extremes) cannot wrap.
+                let diff = (k as i128) - (*min as i128);
+                if diff < 0 || diff >= *len as i128 {
+                    None
+                } else {
+                    Some(diff as usize)
+                }
+            }
+            CtJoinLookup::DenseMulti { .. }
+            | CtJoinLookup::HashMulti { .. }
+            | CtJoinLookup::DensePairUnique { .. }
+            | CtJoinLookup::HashPairUnique { .. }
+            | CtJoinLookup::HashPairMulti { .. }
+            | CtJoinLookup::StrMulti { .. } => None,
         }
     }
 
@@ -57336,9 +57528,8 @@ impl CtJoinLookup {
             | CtJoinLookup::DirectU16 { .. }
             | CtJoinLookup::DenseUnique { .. }
             | CtJoinLookup::HashUnique { .. }
-            | CtJoinLookup::HashUniquePartitioned { .. } => {
-                self.probe_unique_int(col.int_at(row)?)
-            }
+            | CtJoinLookup::HashUniquePartitioned { .. }
+            | CtJoinLookup::Positional { .. } => self.probe_unique_int(col.int_at(row)?),
             CtJoinLookup::StrMulti { map, rows, .. } => {
                 let s = col.str_at(row)?;
                 let &(start, len) = map.get(s)?;
@@ -57348,7 +57539,11 @@ impl CtJoinLookup {
                     None
                 }
             }
-            _ => None,
+            CtJoinLookup::DenseMulti { .. }
+            | CtJoinLookup::HashMulti { .. }
+            | CtJoinLookup::DensePairUnique { .. }
+            | CtJoinLookup::HashPairUnique { .. }
+            | CtJoinLookup::HashPairMulti { .. } => None,
         }
     }
 
@@ -57364,9 +57559,8 @@ impl CtJoinLookup {
             | CtJoinLookup::DirectU16 { .. }
             | CtJoinLookup::DenseUnique { .. }
             | CtJoinLookup::HashUnique { .. }
-            | CtJoinLookup::HashUniquePartitioned { .. } => {
-                self.probe_unique_int(col.i64_at(row)?)
-            }
+            | CtJoinLookup::HashUniquePartitioned { .. }
+            | CtJoinLookup::Positional { .. } => self.probe_unique_int(col.i64_at(row)?),
             CtJoinLookup::StrMulti { map, rows, .. } => {
                 let b = col.bytes_at(row)?;
                 let s = std::str::from_utf8(b).ok()?;
@@ -57377,7 +57571,11 @@ impl CtJoinLookup {
                     None
                 }
             }
-            _ => None,
+            CtJoinLookup::DenseMulti { .. }
+            | CtJoinLookup::HashMulti { .. }
+            | CtJoinLookup::DensePairUnique { .. }
+            | CtJoinLookup::HashPairUnique { .. }
+            | CtJoinLookup::HashPairMulti { .. } => None,
         }
     }
 
@@ -57389,7 +57587,8 @@ impl CtJoinLookup {
             | CtJoinLookup::DirectU16 { .. }
             | CtJoinLookup::DenseUnique { .. }
             | CtJoinLookup::HashUnique { .. }
-            | CtJoinLookup::HashUniquePartitioned { .. } => {
+            | CtJoinLookup::HashUniquePartitioned { .. }
+            | CtJoinLookup::Positional { .. } => {
                 if let Some(r) = self.probe_unique_int(k) {
                     single_buf[0] = r as u32;
                     return &single_buf[..];
@@ -57410,7 +57609,10 @@ impl CtJoinLookup {
                 };
                 &rows[start as usize..(start + len) as usize]
             }
-            _ => &[],
+            CtJoinLookup::DensePairUnique { .. }
+            | CtJoinLookup::HashPairUnique { .. }
+            | CtJoinLookup::HashPairMulti { .. }
+            | CtJoinLookup::StrMulti { .. } => &[],
         }
     }
 
@@ -57464,6 +57666,7 @@ impl CtJoinLookup {
             | CtJoinLookup::DenseUnique { .. }
             | CtJoinLookup::HashUnique { .. }
             | CtJoinLookup::HashUniquePartitioned { .. }
+            | CtJoinLookup::Positional { .. }
             | CtJoinLookup::DenseMulti { .. }
             | CtJoinLookup::HashMulti { .. } => {
                 let Some(k) = col.int_at(row) else {
@@ -57555,6 +57758,360 @@ fn vj_compare_typed_cell(
             String::from_utf8_lossy(ba)
                 .as_ref()
                 .cmp(String::from_utf8_lossy(bb).as_ref())
+        }
+    }
+}
+
+/// Order-preserving `u64` image of `norm_f64(x)` under `f64::total_cmp`: for all `a`, `b`,
+/// `vj_f64_order_key(a).cmp(&vj_f64_order_key(b)) == norm_f64(a).total_cmp(&norm_f64(b))`.
+/// It applies the same bit transform as the standard library's `total_cmp`, then moves the
+/// sign bit so that unsigned order matches signed order.
+#[inline(always)]
+fn vj_f64_order_key(x: f64) -> u64 {
+    let mut b = norm_f64(x).to_bits() as i64;
+    b ^= (((b >> 63) as u64) >> 1) as i64;
+    (b as u64) ^ (1u64 << 63)
+}
+
+/// Comparison keys for one plain group column, indexed by group slot. For every pair of slots
+/// `a`, `b` yielded by `active_slots`, `keys[a].cmp(&keys[b])` equals
+/// `vj_compare_typed_cell(col, slot_row(a), slot_row(b))`; `None` is the NULL key and sorts
+/// first. A DictStr code becomes the rank of its string among the strings the active slots
+/// reference, sorted with `String::cmp`, so equal strings share a rank and the cost depends on
+/// the number of active slots, not on the dictionary size. PlainStr returns `None`: it keeps
+/// the existing comparator.
+fn vj_slot_sort_keys(
+    col: &crate::storage::custom_tables::CtTypedCol,
+    num_slots: usize,
+    active_slots: impl Iterator<Item = usize> + Clone,
+    slot_row: impl Fn(usize) -> usize,
+) -> Option<Vec<Option<u64>>> {
+    use crate::storage::custom_tables::CtTypedCol;
+    if matches!(col, CtTypedCol::PlainStr { .. }) {
+        return None;
+    }
+    let mut keys: Vec<Option<u64>> = vec![None; num_slots];
+    match col {
+        CtTypedCol::Int64 { vals, .. } => {
+            for s in active_slots {
+                let r = slot_row(s);
+                if !col.is_null(r) {
+                    keys[s] = Some((vals[r] as u64) ^ (1u64 << 63));
+                }
+            }
+        }
+        CtTypedCol::Float64 { vals, .. } => {
+            for s in active_slots {
+                let r = slot_row(s);
+                if !col.is_null(r) {
+                    keys[s] = Some(vj_f64_order_key(vals[r]));
+                }
+            }
+        }
+        CtTypedCol::Bool { .. } => {
+            for s in active_slots {
+                keys[s] = col.bool_at(slot_row(s)).map(u64::from);
+            }
+        }
+        CtTypedCol::DictStr { dict, codes } => {
+            let mut used: Vec<u32> = active_slots
+                .clone()
+                .map(|s| codes[slot_row(s)])
+                .filter(|&c| c != u32::MAX)
+                .collect();
+            used.sort_unstable();
+            used.dedup();
+            used.sort_by(|&a, &b| dict[a as usize].cmp(&dict[b as usize]));
+            let mut rank_of: HashMap<u32, u64, FastBuildHasher> =
+                HashMap::with_capacity_and_hasher(used.len(), FastBuildHasher::new());
+            let mut rank = 0u64;
+            for (i, &c) in used.iter().enumerate() {
+                if i > 0 && dict[c as usize] != dict[used[i - 1] as usize] {
+                    rank += 1;
+                }
+                rank_of.insert(c, rank);
+            }
+            for s in active_slots {
+                let c = codes[slot_row(s)];
+                if c != u32::MAX {
+                    keys[s] = rank_of.get(&c).copied();
+                }
+            }
+        }
+        CtTypedCol::PlainStr { .. } => return None,
+    }
+    Some(keys)
+}
+
+/// Direct sorts of grouped output build precomputed keys only when there are at least this
+/// many groups to sort.
+const VJ_SORT_KEYS_MIN_ACTIVE: usize = 64;
+/// ... and at most this many group slots per active group, since the keys are slot-indexed.
+const VJ_SORT_KEYS_MAX_SLOTS_PER_ACTIVE: usize = 16;
+
+/// Whether a direct sort of `n_active` grouped rows (out of `num_slots` slots) should build
+/// precomputed comparison keys first. A full sort compares about `n log n` pairs, so one
+/// `O(n)` key pass pays off. A top-k selection over many rows compares the later `ORDER BY`
+/// items only on ties of the first, so there keys are built only when the first item is a
+/// group column.
+fn vj_direct_sort_wants_keys(
+    first_item_is_group_col: bool,
+    n_active: usize,
+    num_slots: usize,
+    stmt_limit: Option<usize>,
+    stmt_offset: usize,
+) -> bool {
+    if n_active < VJ_SORT_KEYS_MIN_ACTIVE
+        || num_slots > n_active.saturating_mul(VJ_SORT_KEYS_MAX_SLOTS_PER_ACTIVE)
+    {
+        return false;
+    }
+    if let Some(lim) = stmt_limit {
+        let k = stmt_offset.saturating_add(lim);
+        if k == 0 {
+            return false;
+        }
+        if n_active > k.saturating_mul(2) {
+            return first_item_is_group_col;
+        }
+    }
+    true
+}
+
+/// Precomputed keys for each `ORDER BY` item of a direct sort over dimension group slots:
+/// entry `i` is `Some(keys)` when item `i` is a plain group column that `vj_slot_sort_keys`
+/// encodes, and `None` otherwise (the comparator then keeps its existing code for that item).
+#[allow(clippy::too_many_arguments)]
+fn vj_order_slot_sort_keys(
+    order_col_indices: &[(usize, bool, Option<bool>)],
+    out_exprs: &[VjPostAggExpr],
+    effective_group_exprs: &[VjGroupExpr],
+    dims: &[Option<&crate::storage::custom_tables::CtTypedColumnarTable>],
+    slot_rep_flat: &[u32],
+    n_rels: usize,
+    num_slots: usize,
+    active_slots: impl Iterator<Item = usize> + Clone,
+) -> Vec<Option<Vec<Option<u64>>>> {
+    order_col_indices
+        .iter()
+        .map(|&(pos, _, _)| match out_exprs[pos] {
+            VjPostAggExpr::GroupKey(gi) => match effective_group_exprs[gi] {
+                VjGroupExpr::Col(gc) => vj_slot_sort_keys(
+                    &dims[gc.rel].as_ref().unwrap().cols[gc.col],
+                    num_slots,
+                    active_slots.clone(),
+                    |s| slot_rep_flat[s * n_rels + gc.rel] as usize,
+                ),
+                VjGroupExpr::ExtractYear(_) => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// `Vec<i64>` key component of a dimension group column for compact group-slot assignment:
+/// the Int64 value or the DictStr code, with NULL mapped to `i64::MIN`. Only Int64 and
+/// DictStr columns reach here.
+#[inline(always)]
+fn vj_compact_gkey_component(col: &crate::storage::custom_tables::CtTypedCol, row: usize) -> i64 {
+    use crate::storage::custom_tables::CtTypedCol;
+    match col {
+        CtTypedCol::Int64 { .. } => col.int_at(row).unwrap_or(i64::MIN),
+        CtTypedCol::DictStr { codes, .. } => {
+            let c = codes[row];
+            if c == u32::MAX { i64::MIN } else { c as i64 }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// One group column as a digit of a mixed-radix packed group key. Digits are taken from the
+/// same `i64` components as the `Vec<i64>` key (NULL already mapped to `i64::MIN`), so two rows
+/// get the same packed key exactly when their `Vec<i64>` keys are equal.
+#[derive(Clone, Copy)]
+enum VjPackedDigit {
+    /// Int64: component `i64::MIN` (NULL, or the value itself) is digit 0; component `v` with
+    /// `lo <= v` and `v - lo + 1 < radix` is digit `v - lo + 1`.
+    Int { lo: i64, radix: u64, mult: u64 },
+    /// DictStr: code `c < dict_len` is digit `c`; the NULL component is digit `dict_len`.
+    Dict { dict_len: u64, mult: u64 },
+}
+
+enum VjPackedSlots {
+    Flat(Vec<u32>),
+    Map(HashMap<u64, u32, FastBuildHasher>),
+}
+
+/// Mixed-radix `u64` group keys over Int64 and DictStr dimension columns, with a flat slot
+/// table when the radix product is small and a `u64`-keyed map otherwise.
+struct VjPackedGroupKeys {
+    digits: Vec<VjPackedDigit>,
+    slots: VjPackedSlots,
+}
+
+impl VjPackedGroupKeys {
+    /// Largest radix product that uses a flat slot table.
+    const MAX_FLAT_SLOTS: u64 = 4_000_000;
+    /// The flat table is also limited to this many slots per active row.
+    const FLAT_SLOTS_PER_ACTIVE_ROW: u64 = 4;
+
+    /// Radices come from the whole column (a superset of the values any active row can hold):
+    /// Int64 uses its min and max over non-NULL values other than `i64::MIN`, DictStr uses its
+    /// dictionary length. Returns `None` for any other column type, or when a radix or the
+    /// radix product does not fit in `u64`; the caller then keeps the `Vec<i64>` map.
+    fn new(cols: &[&crate::storage::custom_tables::CtTypedCol], active_rows: usize) -> Option<Self> {
+        use crate::storage::custom_tables::CtTypedCol;
+        let mut digits = Vec::with_capacity(cols.len());
+        let mut mult: u64 = 1;
+        for col in cols {
+            let radix: u64 = match col {
+                CtTypedCol::Int64 { vals, nulls } => {
+                    let mut lo = i64::MAX;
+                    let mut hi = i64::MIN;
+                    let mut any = false;
+                    for (r, &v) in vals.iter().enumerate() {
+                        if v == i64::MIN
+                            || nulls
+                                .as_ref()
+                                .is_some_and(|bm| (bm[r >> 3] & (1u8 << (r & 7))) != 0)
+                        {
+                            continue;
+                        }
+                        any = true;
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                    let (lo, radix) = if any {
+                        (lo, u64::try_from((hi as i128) - (lo as i128) + 2).ok()?)
+                    } else {
+                        (0, 1)
+                    };
+                    digits.push(VjPackedDigit::Int { lo, radix, mult });
+                    radix
+                }
+                CtTypedCol::DictStr { dict, .. } => {
+                    let dict_len = dict.len() as u64;
+                    digits.push(VjPackedDigit::Dict { dict_len, mult });
+                    dict_len.checked_add(1)?
+                }
+                _ => return None,
+            };
+            mult = mult.checked_mul(radix)?;
+        }
+        let flat_limit = Self::MAX_FLAT_SLOTS
+            .min((active_rows as u64).saturating_mul(Self::FLAT_SLOTS_PER_ACTIVE_ROW));
+        let slots = if mult <= flat_limit {
+            VjPackedSlots::Flat(vec![u32::MAX; mult as usize])
+        } else {
+            VjPackedSlots::Map(HashMap::with_capacity_and_hasher(
+                active_rows.min(65_536),
+                FastBuildHasher::new(),
+            ))
+        };
+        Some(Self { digits, slots })
+    }
+
+    /// Packs one row's `Vec<i64>` components. `None` when a component is outside the range the
+    /// radices cover, which can only happen for a DictStr code past the dictionary.
+    #[inline]
+    fn pack(&self, comps: &[i64]) -> Option<u64> {
+        if comps.len() != self.digits.len() {
+            return None;
+        }
+        let mut key = 0u64;
+        for (d, &c) in self.digits.iter().zip(comps) {
+            let (digit, mult) = match *d {
+                VjPackedDigit::Int { lo, radix, mult } => {
+                    if c == i64::MIN {
+                        (0u64, mult)
+                    } else {
+                        let off = (c as i128) - (lo as i128) + 1;
+                        if off < 1 || off >= radix as i128 {
+                            return None;
+                        }
+                        (off as u64, mult)
+                    }
+                }
+                VjPackedDigit::Dict { dict_len, mult } => {
+                    if c == i64::MIN {
+                        (dict_len, mult)
+                    } else if c >= 0 && (c as u64) < dict_len {
+                        (c as u64, mult)
+                    } else {
+                        return None;
+                    }
+                }
+            };
+            // `digit < radix`, so the sum stays below the radix product, which fits in `u64`.
+            key += digit * mult;
+        }
+        Some(key)
+    }
+
+    /// Slot of `key`; a new key gets `next`. The flag is `true` for a new key.
+    #[inline]
+    fn slot_or_insert(&mut self, key: u64, next: u32) -> (u32, bool) {
+        match &mut self.slots {
+            VjPackedSlots::Flat(t) => {
+                let e = &mut t[key as usize];
+                if *e != u32::MAX {
+                    (*e, false)
+                } else {
+                    *e = next;
+                    (next, true)
+                }
+            }
+            VjPackedSlots::Map(m) => match m.entry(key) {
+                std::collections::hash_map::Entry::Occupied(o) => (*o.get(), false),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(next);
+                    (next, true)
+                }
+            },
+        }
+    }
+}
+
+/// First-seen group-slot assignment for compact (`Vec<i64>`) group keys. Uses
+/// `VjPackedGroupKeys` when it applies and the `Vec<i64>` map otherwise. If a row ever falls
+/// outside the packed ranges, the slots assigned so far move into the `Vec<i64>` map (their
+/// keys are recomputed by `key_of_slot`) and assignment continues there, so slot numbers are
+/// the same as with the map alone.
+struct VjCompactSlotAssigner {
+    packed: Option<VjPackedGroupKeys>,
+    map: HashMap<Vec<i64>, u32, FastBuildHasher>,
+}
+
+impl VjCompactSlotAssigner {
+    fn new(cols: &[&crate::storage::custom_tables::CtTypedCol], active_rows: usize) -> Self {
+        let packed = VjPackedGroupKeys::new(cols, active_rows);
+        let map = if packed.is_some() {
+            HashMap::with_hasher(FastBuildHasher::new())
+        } else {
+            HashMap::with_capacity_and_hasher(active_rows.min(65_536), FastBuildHasher::new())
+        };
+        Self { packed, map }
+    }
+
+    /// Slot for `comps`; a new key gets `next`, which must equal the number of slots assigned
+    /// so far. The flag is `true` for a new key.
+    #[inline]
+    fn assign(&mut self, comps: &[i64], next: u32, key_of_slot: impl Fn(u32) -> Vec<i64>) -> (u32, bool) {
+        if let Some(p) = self.packed.as_mut() {
+            if let Some(k) = p.pack(comps) {
+                return p.slot_or_insert(k, next);
+            }
+            self.packed = None;
+            self.map.reserve(next as usize);
+            for s in 0..next {
+                self.map.insert(key_of_slot(s), s);
+            }
+        }
+        if let Some(&existing) = self.map.get(comps) {
+            (existing, false)
+        } else {
+            self.map.insert(comps.to_vec(), next);
+            (next, true)
         }
     }
 }
@@ -58042,7 +58599,8 @@ fn try_execute_copart_ctseg_join_agg(
                 if num_slots == 0 {
                     return Ok(Some(Vec::new()));
                 }
-                let c_lkp = CtJoinLookup::build_int_pairs_opts(&key_to_slot, false);
+                // Shard-local: size the lookup by this shard's keys, not by its key range.
+                let c_lkp = CtJoinLookup::build_int_pairs_sized(&key_to_slot, false, true);
                 if !c_lkp.is_unique() {
                     return Ok(None);
                 }
@@ -58339,7 +58897,8 @@ fn try_execute_copart_ctseg_join_agg(
                 if key_to_slot.is_empty() {
                     return Ok(Some(FlatSlotSumMap::with_capacity(16)));
                 }
-                let c_lkp = CtJoinLookup::build_int_pairs_opts(&key_to_slot, false);
+                // Shard-local: size the lookup by this shard's keys, not by its key range.
+                let c_lkp = CtJoinLookup::build_int_pairs_sized(&key_to_slot, false, true);
                 if !c_lkp.is_unique() {
                     return Ok(None);
                 }
@@ -58862,7 +59421,8 @@ fn try_execute_copart_ctseg_join_agg(
             if c_int_pairs.is_empty() {
                 return Ok(Some(Vec::new()));
             }
-            let c_lkp = CtJoinLookup::build_int_pairs_opts(&c_int_pairs, false);
+            // Shard-local: size the lookup by this shard's keys, not by its key range.
+            let c_lkp = CtJoinLookup::build_int_pairs_sized(&c_int_pairs, false, true);
             let mut shard_probe_preds = global_probe_preds.to_vec();
             if copart_is_selective {
                 if let Some(bs) =
@@ -59745,15 +60305,20 @@ fn try_stream_probe_ctseg_join_rows(
                         CtTypedCol::Int64 { .. } | CtTypedCol::DictStr { .. }
                     ))
                 });
-            let mut compact_gkey_to_slot: HashMap<Vec<i64>, u32, FastBuildHasher> =
-                if can_compact_gkey {
-                    HashMap::with_capacity_and_hasher(
-                        active_rows[root_dim].len().min(65_536),
-                        FastBuildHasher::new(),
-                    )
-                } else {
-                    HashMap::with_hasher(FastBuildHasher::new())
-                };
+            // Compact keys are packed into one `u64` when the column radices allow it (see
+            // `VjCompactSlotAssigner`); slot numbers stay first-seen in `active_rows` order.
+            let mut compact_slots = if can_compact_gkey {
+                let gcols: Vec<&CtTypedCol> = effective_group_exprs
+                    .iter()
+                    .map(|ge| {
+                        let cr = ge.col_ref();
+                        &dims[cr.rel].unwrap().cols[cr.col]
+                    })
+                    .collect();
+                VjCompactSlotAssigner::new(&gcols, active_rows[root_dim].len())
+            } else {
+                VjCompactSlotAssigner::new(&[], 0)
+            };
             let mut compact_kbuf: Vec<i64> = Vec::with_capacity(effective_group_exprs.len());
             let mut gkey_to_slot: HashMap<Vec<VjGroupKey>, u32, FastBuildHasher> =
                 if fd_pk_dim.is_none() && !can_compact_gkey {
@@ -59816,34 +60381,32 @@ fn try_stream_probe_ctseg_join_rows(
                         compact_kbuf.clear();
                         for ge in effective_group_exprs {
                             let cr = ge.col_ref();
-                            let r = cur_rows[cr.rel];
-                            let k = match &dims[cr.rel].as_ref().unwrap().cols[cr.col] {
-                                CtTypedCol::Int64 { .. } => dims[cr.rel].as_ref().unwrap().cols
-                                    [cr.col]
-                                    .int_at(r)
-                                    .unwrap_or(i64::MIN),
-                                CtTypedCol::DictStr { codes, .. } => {
-                                    let c = codes[r];
-                                    if c == u32::MAX {
-                                        i64::MIN
-                                    } else {
-                                        c as i64
-                                    }
-                                }
-                                _ => unreachable!(),
-                            };
-                            compact_kbuf.push(k);
+                            compact_kbuf.push(vj_compact_gkey_component(
+                                &dims[cr.rel].as_ref().unwrap().cols[cr.col],
+                                cur_rows[cr.rel],
+                            ));
                         }
-                        if let Some(&existing) = compact_gkey_to_slot.get(&compact_kbuf) {
-                            existing
-                        } else {
-                            let s = (slot_rep_flat.len() / n_rels) as u32;
-                            compact_gkey_to_slot.insert(compact_kbuf.clone(), s);
+                        let next = (slot_rep_flat.len() / n_rels) as u32;
+                        let rep = slot_rep_flat.as_slice();
+                        let (s, is_new) = compact_slots.assign(&compact_kbuf, next, |old| {
+                            let base = old as usize * n_rels;
+                            effective_group_exprs
+                                .iter()
+                                .map(|ge| {
+                                    let cr = ge.col_ref();
+                                    vj_compact_gkey_component(
+                                        &dims[cr.rel].as_ref().unwrap().cols[cr.col],
+                                        rep[base + cr.rel] as usize,
+                                    )
+                                })
+                                .collect()
+                        });
+                        if is_new {
                             for &rv in &cur_rows {
                                 slot_rep_flat.push(rv as u32);
                             }
-                            s
                         }
+                        s
                     }
                     None => {
                         let gk: Vec<VjGroupKey> = effective_group_exprs
@@ -60143,8 +60706,30 @@ fn try_stream_probe_ctseg_join_rows(
                             )
                     });
                 if can_direct_sort {
+                    // Integer keys that compare exactly like `compare_col` for plain group
+                    // columns; the sort calls below are unchanged, so is the permutation.
+                    let sort_keys: Vec<Option<Vec<Option<u64>>>> = if vj_direct_sort_wants_keys(
+                        matches!(out_exprs[order_col_indices[0].0], VjPostAggExpr::GroupKey(_)),
+                        active_out.len(),
+                        num_slots,
+                        stmt_limit,
+                        stmt_offset,
+                    ) {
+                        vj_order_slot_sort_keys(
+                            order_col_indices,
+                            out_exprs,
+                            effective_group_exprs,
+                            dims,
+                            &slot_rep_flat,
+                            n_rels,
+                            num_slots,
+                            active_out.iter().map(|e| e.0),
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     let cmp_direct = |a: &(usize, Option<f64>), b: &(usize, Option<f64>)| {
-                        for &(pos, desc, _) in order_col_indices {
+                        for (oi, &(pos, desc, _)) in order_col_indices.iter().enumerate() {
                             let ord = match out_exprs[pos] {
                                 VjPostAggExpr::Agg(0) => match (a.1, b.1) {
                                     (None, None) => Ordering::Equal,
@@ -60153,15 +60738,19 @@ fn try_stream_probe_ctseg_join_rows(
                                     (Some(x), Some(y)) => norm_f64(x).total_cmp(&norm_f64(y)),
                                 },
                                 VjPostAggExpr::GroupKey(gi) => {
-                                    let ge = effective_group_exprs[gi];
-                                    let gc = ge.col_ref();
-                                    let ra = slot_rep_flat[a.0 * n_rels + gc.rel] as usize;
-                                    let rb = slot_rep_flat[b.0 * n_rels + gc.rel] as usize;
-                                    ge.compare_col(
-                                        &dims[gc.rel].as_ref().unwrap().cols[gc.col],
-                                        ra,
-                                        rb,
-                                    )
+                                    if let Some(Some(keys)) = sort_keys.get(oi) {
+                                        keys[a.0].cmp(&keys[b.0])
+                                    } else {
+                                        let ge = effective_group_exprs[gi];
+                                        let gc = ge.col_ref();
+                                        let ra = slot_rep_flat[a.0 * n_rels + gc.rel] as usize;
+                                        let rb = slot_rep_flat[b.0 * n_rels + gc.rel] as usize;
+                                        ge.compare_col(
+                                            &dims[gc.rel].as_ref().unwrap().cols[gc.col],
+                                            ra,
+                                            rb,
+                                        )
+                                    }
                                 }
                                 _ => Ordering::Equal,
                             };
@@ -60471,20 +61060,46 @@ fn try_stream_probe_ctseg_join_rows(
                             )
                     });
                 if can_direct_sort {
+                    // Integer keys that compare exactly like `compare_col` for plain group
+                    // columns; the sort calls below are unchanged, so is the permutation.
+                    let sort_keys: Vec<Option<Vec<Option<u64>>>> = if vj_direct_sort_wants_keys(
+                        matches!(out_exprs[order_col_indices[0].0], VjPostAggExpr::GroupKey(_)),
+                        active_out.len(),
+                        num_slots,
+                        stmt_limit,
+                        stmt_offset,
+                    ) {
+                        vj_order_slot_sort_keys(
+                            order_col_indices,
+                            out_exprs,
+                            effective_group_exprs,
+                            dims,
+                            &slot_rep_flat,
+                            n_rels,
+                            num_slots,
+                            active_out.iter().map(|e| e.0),
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     let cmp_direct = |a: &(usize, u64), b: &(usize, u64)| {
-                        for &(pos, desc, _) in order_col_indices {
+                        for (oi, &(pos, desc, _)) in order_col_indices.iter().enumerate() {
                             let ord = match out_exprs[pos] {
                                 VjPostAggExpr::Agg(0) => a.1.cmp(&b.1),
                                 VjPostAggExpr::GroupKey(gi) => {
-                                    let ge = effective_group_exprs[gi];
-                                    let gc = ge.col_ref();
-                                    let ra = slot_rep_flat[a.0 * n_rels + gc.rel] as usize;
-                                    let rb = slot_rep_flat[b.0 * n_rels + gc.rel] as usize;
-                                    ge.compare_col(
-                                        &dims[gc.rel].as_ref().unwrap().cols[gc.col],
-                                        ra,
-                                        rb,
-                                    )
+                                    if let Some(Some(keys)) = sort_keys.get(oi) {
+                                        keys[a.0].cmp(&keys[b.0])
+                                    } else {
+                                        let ge = effective_group_exprs[gi];
+                                        let gc = ge.col_ref();
+                                        let ra = slot_rep_flat[a.0 * n_rels + gc.rel] as usize;
+                                        let rb = slot_rep_flat[b.0 * n_rels + gc.rel] as usize;
+                                        ge.compare_col(
+                                            &dims[gc.rel].as_ref().unwrap().cols[gc.col],
+                                            ra,
+                                            rb,
+                                        )
+                                    }
                                 }
                                 _ => Ordering::Equal,
                             };
@@ -64910,13 +65525,21 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
         }
         if parallel_leaves.len() >= 2 {
+            // Spawned loaders resolve the custom-table worker cap like this thread does.
+            let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
             let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>)> =
                 std::thread::scope(|s| {
                     let handles: Vec<_> = parallel_leaves
                         .into_iter()
                         .map(|(u, u_preds)| {
                             let load_fn = &load_dim_table;
-                            s.spawn(move || (u, load_fn(u, &u_preds)))
+                            s.spawn(move || {
+                                let loaded = crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                    cap_pin,
+                                    || load_fn(u, &u_preds),
+                                );
+                                (u, loaded)
+                            })
                         })
                         .collect();
                     handles
@@ -101218,6 +101841,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Correlated `NOT EXISTS` with NULL and duplicate outer keys over a 12-segment inner table
+    /// (the shape of an anti-join against a large fact table). Results must match an independently
+    /// computed answer with segment read-ahead hints on and off: a NULL outer key never equals an
+    /// inner key, so `NOT EXISTS` is TRUE for it.
+    #[test]
+    fn not_exists_null_outer_keys_multi_segment_inner_same_with_and_without_read_ahead() {
+        use crate::storage::custom_tables::{
+            BulkColumnInput, with_ct_worker_cap_for_test, with_willneed_hints_disabled_for_test,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_ne_read_ahead_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE ne_outer (k Nullable(Int64), v Int64) ENGINE = MergeTree() ORDER BY v")
+            .unwrap();
+        db.query("CREATE TABLE ne_inner (ik Int64, iv Int64) ENGINE = MergeTree() ORDER BY ik")
+            .unwrap();
+
+        // Inner: 12 segments of 2,000 rows; segment `s` holds keys 3 * (s * 125 .. s * 125 + 125),
+        // each 16 times. Inner keys are therefore the multiples of 3 below 4,500.
+        let rows = 2_000usize;
+        for s in 0..12usize {
+            let ik: Vec<i64> = (0..rows).map(|i| 3 * (s * 125 + i / 16) as i64).collect();
+            let iv: Vec<i64> = (0..rows as i64).collect();
+            db.custom_tables()
+                .ingest_columnar_segment_no_wal(
+                    "ne_inner",
+                    rows,
+                    vec![
+                        ("ik".into(), BulkColumnInput::Int64 { values: ik, null_bm: None }),
+                        ("iv".into(), BulkColumnInput::Int64 { values: iv, null_bm: None }),
+                    ],
+                )
+                .unwrap();
+        }
+        let in_inner = |k: i64| k % 3 == 0 && (0..4_500).contains(&k);
+
+        // Outer: every 10th key NULL, keys mostly appearing twice, keys 0..4_800 so some lie
+        // above the inner range.
+        let mut values: Vec<String> = Vec::new();
+        let mut expected: Vec<Vec<JsonValue>> = Vec::new();
+        for v in 0..700i64 {
+            let k = if v % 10 == 0 { None } else { Some(((v / 2) * 17) % 4_800) };
+            values.push(match k {
+                Some(k) => format!("({k}, {v})"),
+                None => format!("(NULL, {v})"),
+            });
+            if k.is_none_or(|k| !in_inner(k)) {
+                expected.push(vec![JsonValue::Int(v)]);
+            }
+        }
+        db.query(&format!("INSERT INTO ne_outer VALUES {}", values.join(", ")))
+            .unwrap();
+        assert!(expected.len() > 70 && expected.len() < 700, "the test needs both outcomes");
+
+        let sql = "SELECT v FROM ne_outer \
+                   WHERE NOT EXISTS (SELECT * FROM ne_inner WHERE ik = k) \
+                   ORDER BY v ASC";
+        // Cap 8 so a 12-segment inner scan can fan out across segments. The hints-off switch is
+        // per thread: it covers inner scans started on this thread; if the executor runs the
+        // inner scan from a pool thread, both runs take the same path and this test still checks
+        // the answer, NULL outer keys included, against the independent result.
+        let with_hints = with_ct_worker_cap_for_test(8, || db.query(sql).unwrap());
+        let without_hints = with_ct_worker_cap_for_test(8, || {
+            with_willneed_hints_disabled_for_test(|| db.query(sql).unwrap())
+        });
+        assert_eq!(with_hints.rows, expected);
+        assert_eq!(without_hints.rows, expected);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn nullable_flags_preserve_short_circuiting_and_non_numeric_truth_values() {
         use JsonValue::{Array, Bool, Float, Int, Null, Object, String};
@@ -102513,3 +103211,5 @@ mod tests {
 }
 #[cfg(test)]
 mod policy_comparisons;
+#[cfg(test)]
+mod join_kernel_tests;
