@@ -80,6 +80,9 @@ jobs:
         run: cargo nextest run --locked --all-targets --no-fail-fast
       - name: Rust Doctests
         run: cargo test --locked --doc
+      - name: Edge Feature Test Suite
+        # The release gate runs the edge-feature lib tests, so CI runs them too.
+        run: cargo test --locked --lib --no-default-features --features edge
       - name: Free debug test binaries before release build
         run: |
           rm -rf target/debug
