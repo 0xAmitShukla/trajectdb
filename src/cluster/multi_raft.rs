@@ -23,7 +23,7 @@
 //!   and retries idempotently (stable `(trace_id, span_id)` deduplication) until quorum commit succeeds!
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -11275,7 +11275,7 @@ fn atomic_write_file(path: &Path, data: &[u8]) -> Result<()> {
         f.sync_data()?;
     }
     fs::rename(&tmp, path)?;
-    File::open(parent)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(parent)?;
     Ok(())
 }
 
@@ -12038,19 +12038,19 @@ fn promote_snapshot_stream_dir(
         let entry = entry?;
         let p = entry.path();
         if p.is_file() {
-            File::open(&p)?.sync_all()?;
+            crate::storage::kernel_io::open_file_for_sync(&p)?.sync_all()?;
         }
     }
-    File::open(src_dir)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(src_dir)?;
 
     let base_dir = persist_dir.join("snapshot_stream_v2");
     fs::create_dir_all(&base_dir)?;
     let nonce = SpanId::new_random().to_hex();
     let dst_dir = base_dir.join(format!("snap_{applied_index:012}_{nonce}"));
     fs::rename(src_dir, &dst_dir)?;
-    File::open(&dst_dir)?.sync_all()?;
-    File::open(&base_dir)?.sync_all()?;
-    File::open(persist_dir)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(&dst_dir)?;
+    crate::storage::kernel_io::sync_dir(&base_dir)?;
+    crate::storage::kernel_io::sync_dir(persist_dir)?;
 
     // Prune legacy flat chunk files and older snapshot dirs, retaining the 2 newest generations.
     if let Ok(entries) = fs::read_dir(&base_dir) {

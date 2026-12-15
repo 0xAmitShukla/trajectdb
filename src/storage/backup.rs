@@ -46,16 +46,51 @@ fn active_data_dir_locks() -> &'static Mutex<HashSet<PathBuf>> {
     LOCKS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Exclusive OS-level (`flock(LOCK_EX | LOCK_NB)`) + in-process data-directory lock guard
-/// backed by `<data_dir>/.trajectdb.lock`.
+/// Exclusive OS-level + in-process data-directory lock guard backed by
+/// `<data_dir>/.trajectdb.lock`. On Unix the OS lock is `flock(LOCK_EX | LOCK_NB)`; on Windows
+/// it is the lock file opened without write or delete sharing, so a second opener fails with
+/// `ERROR_SHARING_VIOLATION`.
 ///
 /// Prevents offline CLI tools (`migrate`, `backup`, `restore`) or duplicate server processes
 /// from mutating a live TrajectDB data directory concurrently. Automatically released on
 /// `Drop` (and instantaneously released by the OS kernel on `SIGKILL`).
 #[derive(Debug)]
 pub struct DataDirLock {
+    /// The open lock file. Unix unlocks it in `Drop`; on Windows the open handle itself is the
+    /// lock, held until this field is dropped, so nothing reads it there.
+    #[cfg_attr(not(unix), allow(dead_code))]
     lock_file: File,
     canonical_lock_path: PathBuf,
+}
+
+/// `FILE_SHARE_READ`: other handles may read the lock file (for the PID line in the error
+/// message) but not write or delete it while this handle is open.
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[cfg(windows)]
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+fn data_dir_locked_in_process_error(dir: &Path, lock_path: &Path) -> DbError {
+    DbError::Storage(format!(
+        "data directory '{}' is already locked by an active TrajectDB handle in this process ({}); use --url against a running server instead of --data-dir",
+        dir.display(),
+        lock_path.display()
+    ))
+}
+
+#[cfg(any(unix, windows))]
+fn data_dir_locked_by_other_process_error(dir: &Path, lock_path: &Path) -> DbError {
+    let holder_info = fs::read_to_string(lock_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "another live process".to_string());
+    DbError::Storage(format!(
+        "data directory '{}' is locked by {} ({}); stop the server or use --url instead of --data-dir",
+        dir.display(),
+        holder_info,
+        lock_path.display()
+    ))
 }
 
 impl DataDirLock {
@@ -69,12 +104,33 @@ impl DataDirLock {
     /// Acquire an exclusive non-blocking lock on `<dir>/.trajectdb.lock` when `dir` already exists.
     pub fn acquire_existing_dir(dir: &Path) -> Result<Self> {
         let lock_path = dir.join(DATA_DIR_LOCK_FILE);
-        let mut f = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        // Windows: the open itself is the cross-process lock (see `DataDirLock`).
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(FILE_SHARE_READ);
+        }
+        let opened = options.open(&lock_path);
+        #[cfg(windows)]
+        if let Err(ref e) = opened
+            && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+        {
+            // Another handle holds the lock. Report it the same way the Unix path does:
+            // this process first, else another process.
+            let canon = fs::canonicalize(&lock_path).unwrap_or_else(|_| lock_path.clone());
+            let held_here = active_data_dir_locks()
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .contains(&canon);
+            return Err(if held_here {
+                data_dir_locked_in_process_error(dir, &lock_path)
+            } else {
+                data_dir_locked_by_other_process_error(dir, &lock_path)
+            });
+        }
+        let mut f = opened?;
         let canon = fs::canonicalize(&lock_path).unwrap_or_else(|_| lock_path.clone());
 
         // 1. In-process duplicate-open guard (also covers non-Unix platforms).
@@ -83,26 +139,12 @@ impl DataDirLock {
                 .lock()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             if held.contains(&canon) {
-                return Err(DbError::Storage(format!(
-                    "data directory '{}' is already locked by an active TrajectDB handle in this process ({}); use --url against a running server instead of --data-dir",
-                    dir.display(),
-                    lock_path.display()
-                )));
+                return Err(data_dir_locked_in_process_error(dir, &lock_path));
             }
             // 2. OS-level non-blocking exclusive flock across processes.
             #[cfg(unix)]
             if try_flock_exclusive(&f).is_err() {
-                let holder_info = fs::read_to_string(&lock_path)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "another live process".to_string());
-                return Err(DbError::Storage(format!(
-                    "data directory '{}' is locked by {} ({}); stop the server or use --url instead of --data-dir",
-                    dir.display(),
-                    holder_info,
-                    lock_path.display()
-                )));
+                return Err(data_dir_locked_by_other_process_error(dir, &lock_path));
             }
             held.insert(canon.clone());
         }
@@ -660,7 +702,7 @@ fn sync_directory_tree(dir: &Path) -> Result<()> {
             sync_directory_tree(&entry.path())?;
         }
     }
-    File::open(dir)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(dir)?;
     Ok(())
 }
 
@@ -693,7 +735,7 @@ pub(crate) fn sweep_stale_backup_pins(root: &Path) -> Result<usize> {
         removed += 1;
     }
     if removed > 0 {
-        File::open(root)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(root)?;
     }
     Ok(removed)
 }
@@ -836,7 +878,7 @@ impl PendingManifest {
         self.file.sync_all()?;
         fs::rename(&self.path, dst.join("BACKUP_MANIFEST.json"))?;
         self.published = true;
-        File::open(dst)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(dst)?;
         Ok(())
     }
 }
@@ -1006,7 +1048,92 @@ fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
     Ok(am.dev() == bm.dev() && am.ino() == bm.ino())
 }
 
-#[cfg(not(unix))]
+/// Windows has no inode number in stable `std`: `MetadataExt::volume_serial_number` and
+/// `file_index` are unstable. Read the file IDs with Win32 calls instead, holding both files
+/// open while comparing, so that neither path can be replaced in between. Hard links of one
+/// file share the volume serial number and the file ID. The 128-bit ID from `FileIdInfo` is
+/// compared when both files report it. Only when one does not (for example on FAT or exFAT)
+/// are the 32-bit volume serial number and 64-bit file index from `GetFileInformationByHandle`
+/// compared instead; ReFS does not guarantee that 64-bit index to be unique.
+#[cfg(windows)]
+fn same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
+    let fa = File::open(a)?;
+    let fb = File::open(b)?;
+    if let (Some(id_a), Some(id_b)) =
+        (win_file_id::volume_and_id(&fa), win_file_id::volume_and_id(&fb))
+    {
+        return Ok(id_a == id_b);
+    }
+    Ok(win_file_id::volume_and_index(&fa)? == win_file_id::volume_and_index(&fb)?)
+}
+
+#[cfg(windows)]
+mod win_file_id {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+
+    /// `FileIdInfo` in `FILE_INFO_BY_HANDLE_CLASS`.
+    const FILE_ID_INFO_CLASS: i32 = 18;
+
+    /// `FILE_ID_INFO`: the 64-bit volume serial number and the 128-bit file ID.
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+
+    const _: () = assert!(std::mem::size_of::<FileIdInfo>() == 24);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut u32) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    /// `(VolumeSerialNumber, FileId)` of an open file, or `None` when the file system does not
+    /// report `FILE_ID_INFO` or reports an all-zero file ID.
+    pub(super) fn volume_and_id(file: &File) -> Option<(u64, [u8; 16])> {
+        let mut info = FileIdInfo {
+            volume_serial_number: 0,
+            file_id: [0; 16],
+        };
+        // SAFETY: `file` keeps the handle open for the call, and `info` is a writable
+        // `FILE_ID_INFO` whose exact size is passed as the buffer size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_ID_INFO_CLASS,
+                (&raw mut info).cast::<c_void>(),
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        if ok == 0 || info.file_id == [0; 16] {
+            return None;
+        }
+        Some((info.volume_serial_number, info.file_id))
+    }
+
+    /// `(dwVolumeSerialNumber, nFileIndexHigh:nFileIndexLow)` of an open file.
+    pub(super) fn volume_and_index(file: &File) -> std::io::Result<(u32, u64)> {
+        // `BY_HANDLE_FILE_INFORMATION` is 13 DWORDs: the volume serial number is the eighth,
+        // `nFileIndexHigh` and `nFileIndexLow` are the last two.
+        let mut info = [0u32; 13];
+        // SAFETY: `file` keeps the handle open for the call, and `info` is a writable, 4-byte
+        // aligned buffer of the size of `BY_HANDLE_FILE_INFORMATION`.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((info[7], (u64::from(info[11]) << 32) | u64::from(info[12])))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn same_file(_a: &Path, _b: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
@@ -1377,7 +1504,7 @@ fn restore_phase(dst: &Path) -> Result<Option<&'static str>> {
 
 fn advance_restore(dst: &Path, current: &str, next: &str) -> Result<()> {
     fs::rename(dst.join(current), dst.join(next))?;
-    File::open(dst)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(dst)?;
     Ok(())
 }
 
@@ -1398,7 +1525,7 @@ fn cleanup_restore_work(work: &Path) -> Result<()> {
                 fs::remove_dir_all(dir)?;
             }
         }
-        File::open(work)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(work)?;
     }
     if intent.try_exists()? {
         let bytes = fs::read(&intent)?;
@@ -1428,7 +1555,7 @@ pub(crate) fn recover_restore(dst: &Path, lock: Option<&DataDirLock>) -> Result<
         // files remain. Neither directory contains the authoritative data.
         let work = dst.join(phase);
         cleanup_restore_work(&work)?;
-        File::open(dst)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(dst)?;
         return Ok(());
     }
 
@@ -1459,8 +1586,8 @@ pub(crate) fn recover_restore(dst: &Path, lock: Option<&DataDirLock>) -> Result<
                 ));
             }
         }
-        File::open(&old)?.sync_all()?;
-        File::open(dst)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(&old)?;
+        crate::storage::kernel_io::sync_dir(dst)?;
         advance_restore(dst, RESTORE_MOVE, RESTORE_INSTALL)?;
         phase = RESTORE_INSTALL;
     }
@@ -1483,11 +1610,11 @@ pub(crate) fn recover_restore(dst: &Path, lock: Option<&DataDirLock>) -> Result<
             ));
         }
     }
-    File::open(&new)?.sync_all()?;
-    File::open(dst)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(&new)?;
+    crate::storage::kernel_io::sync_dir(dst)?;
     advance_restore(dst, RESTORE_INSTALL, RESTORE_CLEANUP)?;
     cleanup_restore_work(&dst.join(RESTORE_CLEANUP))?;
-    File::open(dst)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(dst)?;
     Ok(())
 }
 
@@ -1681,6 +1808,35 @@ mod tests {
     use super::*;
     use crate::model::ids::SpanId;
 
+    /// A second lock on the same directory in this process is refused with the in-process
+    /// message (on Windows the second open fails with `ERROR_SHARING_VIOLATION` first), the PID
+    /// line stays readable while the lock is held, and dropping the lock releases it.
+    #[test]
+    fn data_dir_lock_refuses_a_second_holder_and_keeps_the_pid_readable() {
+        let dir = std::env::temp_dir().join(format!("tdb-dirlock-{}", SpanId::new_random().to_hex()));
+        let lock = DataDirLock::acquire(&dir).unwrap();
+        let err = DataDirLock::acquire(&dir).unwrap_err();
+        assert!(
+            err.to_string().contains("already locked by an active TrajectDB handle in this process"),
+            "{err}"
+        );
+        let pid_line = fs::read_to_string(dir.join(DATA_DIR_LOCK_FILE)).unwrap();
+        assert_eq!(pid_line.trim(), format!("pid={}", std::process::id()));
+        // The open handle is the cross-process lock: no other handle may open it for writing.
+        #[cfg(windows)]
+        {
+            let second = OpenOptions::new().write(true).open(dir.join(DATA_DIR_LOCK_FILE));
+            assert_eq!(
+                second.unwrap_err().raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION)
+            );
+        }
+        drop(lock);
+        let again = DataDirLock::acquire(&dir).unwrap();
+        drop(again);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn tra244_resume_partial_restore_at_open_or_retry() {
         use crate::{DbConfig, Span, TraceId, TrajectDb};
@@ -1854,11 +2010,12 @@ mod tests {
         assert_eq!(fs::read(&fresh_pin).unwrap(), b"immutable payload bytes");
 
         // Even under non-AlreadyExists link error, O_CREAT|O_EXCL refuses to overwrite existing pin.
+        // Check the error kind, not the OS text: Windows reports this as "The file exists."
+        // (os error 80), Unix as "File exists" (EEXIST).
         let err = pin_file(&source, &existing_pin, len).unwrap_err();
         FORCE_HARD_LINK_ERROR.set(None);
         assert!(
-            format!("{err}").contains("File exists")
-                || format!("{err}").contains("already exists"),
+            matches!(&err, DbError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
             "unexpected error: {err}"
         );
         assert_eq!(fs::read(&existing_pin).unwrap(), b"existing destination");

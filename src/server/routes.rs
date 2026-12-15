@@ -16484,6 +16484,59 @@ fn sanitize_tenant_dir_component(tenant: &str) -> String {
     }
 }
 
+/// Form check for a DLPack `ring_path` on Windows, where backslashes are path separators.
+///
+/// Accepted: a relative path, or an absolute drive path such as `C:\rings\ring.shm` or
+/// `C:/rings/ring.shm`. Rejected: UNC shares (`\\server\share\...`), `\\?\` and `\\.\` paths,
+/// a drive without a root (`C:ring.shm`, relative to that drive's current directory), a root
+/// without a drive (`\rings\ring.shm`), a `:` after the drive (an NTFS alternate data stream),
+/// a component that ends in `.` or a space (Windows drops those, so two spellings would name
+/// one file), and reserved device names such as `NUL` or `COM1`. `..` is rejected before this
+/// check, and `validate_copy_path` still confines the canonical path to the allowed directory.
+#[cfg(windows)]
+fn check_windows_ring_path_form(raw: &str) -> std::result::Result<(), String> {
+    use std::path::{Component, Path, Prefix};
+    let comps: Vec<Component<'_>> = Path::new(raw).components().collect();
+    let (rest_start, names) = match comps.first() {
+        Some(Component::Prefix(prefix)) => {
+            if !matches!(prefix.kind(), Prefix::Disk(_)) {
+                return Err("ring_path cannot be a UNC share or a device path".into());
+            }
+            if !matches!(comps.get(1), Some(Component::RootDir)) {
+                return Err(
+                    "ring_path with a drive letter must be absolute, e.g. C:\\rings\\ring.shm".into(),
+                );
+            }
+            (prefix.as_os_str().len(), &comps[2..])
+        }
+        Some(Component::RootDir) => {
+            return Err("ring_path must be relative or start with a drive letter".into());
+        }
+        _ => (0, &comps[..]),
+    };
+    if raw[rest_start..].contains(':') {
+        return Err("ring_path cannot contain ':' after the drive letter".into());
+    }
+    for comp in names {
+        let Component::Normal(name) = comp else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        if name.ends_with('.') || name.ends_with(' ') {
+            return Err("ring_path components cannot end in '.' or a space".into());
+        }
+        let stem = name.split('.').next().unwrap_or_default().trim_end();
+        let upper = stem.to_ascii_uppercase();
+        let numbered = (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit();
+        if numbered || matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+            return Err(format!("ring_path cannot use the reserved device name '{stem}'"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_dlpack_ring_path(
     db: &TrajectDb,
     raw_path: &str,
@@ -16494,8 +16547,10 @@ fn validate_dlpack_ring_path(
     if trimmed.is_empty() || trimmed.len() > 1024 {
         return Err("ring_path must be 1..=1024 bytes".into());
     }
+    // A backslash is a path separator on Windows only; there the form of the path is checked
+    // below instead.
     if trimmed.contains('\0')
-        || trimmed.contains('\\')
+        || (cfg!(not(windows)) && trimmed.contains('\\'))
         || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err("ring_path contains forbidden control characters, NUL, or backslashes".into());
@@ -16503,6 +16558,8 @@ fn validate_dlpack_ring_path(
     if trimmed.contains("..") {
         return Err("ring_path cannot contain '..' path traversal".into());
     }
+    #[cfg(windows)]
+    check_windows_ring_path_form(trimmed)?;
     let path = std::path::Path::new(trimmed);
     for comp in path.components() {
         if matches!(comp, std::path::Component::ParentDir) {
@@ -21374,6 +21431,31 @@ mod edge_sync_tests {
         assert!(!outside.exists(), "a rejected ring path must not be created");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows accepts a backslash ring path only as a relative path or an absolute drive path.
+    #[cfg(windows)]
+    #[test]
+    fn windows_ring_path_form_rejects_shares_devices_and_streams() {
+        for ok in ["ring.shm", r"rings\ring.shm", r"C:\rings\ring.shm", "C:/rings/ring.shm"] {
+            assert!(check_windows_ring_path_form(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            r"\\server\share\ring.shm",
+            "//server/share/ring.shm",
+            r"\\?\C:\rings\ring.shm",
+            r"\\.\pipe\ring",
+            "C:ring.shm",
+            r"\rings\ring.shm",
+            r"C:\rings\ring.shm:stream",
+            "ring.shm:stream",
+            r"rings\ring.shm.",
+            r"rings \ring.shm",
+            r"rings\NUL",
+            r"rings\com1.shm",
+        ] {
+            assert!(check_windows_ring_path_form(bad).is_err(), "{bad}");
+        }
     }
 }
 

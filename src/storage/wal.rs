@@ -474,7 +474,7 @@ impl WriteAheadLog {
             fs::create_dir_all(&archive)?;
             if last_data > load_archive_pruned_lsn(&archive)? {
                 watermark = Some(StagedPruningWatermark::new(&archive, last_data)?);
-                File::open(parent)?.sync_all()?;
+                crate::storage::kernel_io::sync_dir(parent)?;
             }
         }
         self.rotate()?;
@@ -504,7 +504,7 @@ impl WriteAheadLog {
         for path in checkpoint.retired {
             fs::remove_file(path)?;
         }
-        File::open(&self.dir)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(&self.dir)?;
         self.clean_checkpoint = Some(marker);
         Ok(())
     }
@@ -563,7 +563,7 @@ impl WriteAheadLog {
             // Pre-TRA-241 incomplete headers contain no frame and should not be archived.
             if path.metadata()?.len() < FILE_HEADER_LEN as u64 {
                 fs::remove_file(&path)?;
-                File::open(&self.dir)?.sync_all()?;
+                crate::storage::kernel_io::sync_dir(&self.dir)?;
                 pruned += 1;
                 continue;
             }
@@ -589,13 +589,13 @@ impl WriteAheadLog {
                     let tmp = ad.join(format!(".tmp.{}", fname.to_string_lossy()));
                     let dst = ad.join(fname);
                     fs::copy(&path, &tmp)?;
-                    File::open(&tmp)?.sync_data()?;
+                    crate::storage::kernel_io::open_file_for_sync(&tmp)?.sync_data()?;
                     fs::rename(&tmp, &dst)?;
-                    File::open(ad)?.sync_all()?;
+                    crate::storage::kernel_io::sync_dir(ad)?;
                     append_archive_index(ad, id, seg_min, seg_max)?;
                 }
                 fs::remove_file(&path)?;
-                File::open(&self.dir)?.sync_all()?;
+                crate::storage::kernel_io::sync_dir(&self.dir)?;
                 pruned += 1;
             }
         }
@@ -789,7 +789,7 @@ impl StagedPruningWatermark {
 
     fn publish(self) -> Result<()> {
         fs::rename(&self.tmp, self.archive.join("ARCHIVE_PRUNED_LSN"))?;
-        File::open(&self.archive)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(&self.archive)?;
         Ok(())
     }
 }
@@ -912,7 +912,7 @@ fn prune_old_archive_segments(
             f.sync_data()?;
         }
         fs::rename(&tmp, &dst)?;
-        File::open(archive_dir)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(archive_dir)?;
 
         // 3. Watermark & index are durably persisted — NOW unlink pruned segments!
         for p in to_remove {
@@ -1116,7 +1116,7 @@ fn create_wal_segment(dir: &Path, id: u64) -> Result<(File, u64)> {
         file.write_all(WAL_MAGIC)?;
         file.write_all(&WAL_VERSION.to_le_bytes())?;
         file.sync_all()?;
-        let parent = File::open(dir)?;
+        let parent = crate::storage::kernel_io::DirSync::open(dir)?;
         if path.try_exists()? {
             return Err(DbError::Storage(format!("WAL segment {} already exists", path.display())));
         }

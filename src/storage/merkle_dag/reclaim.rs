@@ -197,7 +197,7 @@ impl MerkleDagStore {
         }
         f.sync_data()?;
         if len == 0 {
-            File::open(&self.dir)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(&self.dir)?;
         }
         self.reclaim.new_pins.clear();
         Ok(())
@@ -421,7 +421,7 @@ impl MerkleDagStore {
             // prefix without adding a physical pack candidate.
             if !self.dir.join(REPACKED).try_exists()? {
                 File::create(self.dir.join(REPACKED))?.sync_all()?;
-                File::open(&self.dir)?.sync_all()?;
+                crate::storage::kernel_io::sync_dir(&self.dir)?;
             }
             {
                 let mut idx = self.compaction_edges.write()
@@ -472,13 +472,13 @@ impl MerkleDagStore {
             if !dir.try_exists()? {
                 return Err(DbError::Corruption("missing Merkle generation during recovery".into()));
             }
-            File::open(dir.join(".."))?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(dir.join(".."))?;
             for path in [old, work.join("new")] {
                 if path.try_exists()? {
                     fs::remove_dir_all(path)?;
                 }
             }
-            File::open(&work)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(&work)?;
             fs::remove_file(work.join("repack-v1"))?;
             fs::remove_dir(work)?;
         }
@@ -604,7 +604,7 @@ impl LocalRepack {
         MerkleDagStore::recover_repack(dir)?;
         fs::create_dir(&work)?;
         File::create(work.join("repack-v1"))?.sync_all()?;
-        let work_dir = File::open(&work)?;
+        let work_dir = crate::storage::kernel_io::DirSync::open(&work)?;
         work_dir.sync_all()?;
         fs::create_dir(&dest)?;
         File::create(dest.join(REPACKED))?.sync_all()?;
@@ -612,7 +612,7 @@ impl LocalRepack {
             let src = dir.join(name);
             if src.try_exists()? {
                 fs::copy(src, dest.join(name))?;
-                File::open(dest.join(name))?.sync_all()?;
+                crate::storage::kernel_io::open_file_for_sync(dest.join(name))?.sync_all()?;
             }
         }
         let mut live = roots.expand_with(handle)?;
@@ -754,7 +754,7 @@ impl LocalRepack {
         if !retained.is_empty() {
             atomic_write_bytes(&dest.join(PENDING), &retained)?;
         }
-        File::open(dest)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(dest)?;
         Ok(())
     }
 
@@ -847,7 +847,7 @@ impl LocalRepack {
         out.end_solid_batch()?;
         out.commit_prepared_dag_nodes(nodes)?;
         out.spill_ram_index_to_disk()?;
-        File::open(dest)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(dest)?;
         Ok(())
     }
 
@@ -903,14 +903,17 @@ impl MerkleDagStore {
         let work = dir.with_file_name(".chunks-repack");
         let next = work.join("new");
         let old = work.join("old");
-        let parent = File::open(dir.join(".."))?;
-        let work_dir = File::open(&work)?;
+        let parent = crate::storage::kernel_io::DirSync::open(dir.join(".."))?;
+        let work_dir = crate::storage::kernel_io::DirSync::open(&work)?;
         let cache_bytes = self.index.read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?.max_solid_cache_bytes;
         drop(plan);
         work_dir.sync_all()?;
         parent.sync_all()?;
+        #[cfg(not(windows))]
         fs::rename(&dir, &old)?;
+        #[cfg(windows)]
+        self.rename_dir_with_handles_closed(&old, read_only)?;
         let publish = (|| -> Result<Self> {
             work_dir.sync_all()?;
             parent.sync_all()?;
@@ -930,6 +933,54 @@ impl MerkleDagStore {
         }
         Self::recover_repack(&dir)?;
         parent.sync_all()?;
+        Ok(())
+    }
+
+    /// Rename this store's directory to `to` with the store's own files closed.
+    ///
+    /// Windows refuses to rename a directory while any file below it is open (os error 5),
+    /// whatever share mode the file was opened with. This store keeps three files in its
+    /// directory open: the active pack, `dag_nodes.log` and `compaction_edges.log`. Their
+    /// contents are already flushed (`catch_up` ran `sync_local_only`), so they are closed by
+    /// replacing each with a read-only handle on the null device. Every write or flush through
+    /// such a handle fails, so nothing can be appended before the store is replaced by the
+    /// reopened generation, or latched read-only if publication fails.
+    ///
+    /// If the rename itself fails, the directory has not moved: the three files are reopened in
+    /// place and the store stays usable, as it does on Unix. If reopening fails as well, the
+    /// store is latched read-only and the rename error is returned.
+    #[cfg(windows)]
+    fn rename_dir_with_handles_closed(&mut self, to: &Path, read_only: &AtomicBool) -> Result<()> {
+        let null = File::open(r"\\.\NUL")?;
+        let (dag_null, compaction_null) = (null.try_clone()?, null.try_clone()?);
+        // Each assignment drops, and so closes, the previous handle.
+        self.active_pack = null;
+        self.dag_log = dag_null;
+        self.compaction_log = compaction_null;
+        let Err(rename_error) = fs::rename(&self.dir, to) else {
+            return Ok(());
+        };
+        if self.reopen_local_files().is_err() {
+            read_only.store(true, Ordering::Release);
+        }
+        Err(rename_error.into())
+    }
+
+    /// Reopen the three append handles that `rename_dir_with_handles_closed` closed, at the
+    /// positions they had: the active pack at `active_pack_len`, both logs in append mode.
+    #[cfg(windows)]
+    fn reopen_local_files(&mut self) -> Result<()> {
+        let mut pack = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pack_path(&self.dir, self.active_pack_id))?;
+        pack.seek(SeekFrom::Start(self.active_pack_len))?;
+        let log = |name: &str| OpenOptions::new().read(true).append(true).open(self.dir.join(name));
+        let dag_log = log("dag_nodes.log")?;
+        let compaction_log = log("compaction_edges.log")?;
+        self.active_pack = pack;
+        self.dag_log = dag_log;
+        self.compaction_log = compaction_log;
         Ok(())
     }
 }

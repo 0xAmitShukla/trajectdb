@@ -473,7 +473,7 @@ impl ColumnarStore {
         if let Some(log) = &mut self.tape_purges {
             log.needs_repair = true;
             fs::rename(&staged.tmp, self.dir.join(FILE))?;
-            File::open(&self.dir)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(&self.dir)?;
             log.needs_repair = false;
         }
         Ok(())

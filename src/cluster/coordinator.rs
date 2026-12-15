@@ -12,7 +12,7 @@
 //! - **Coordinator Auth** on `/api/v1/cluster/topology` & `/metrics` + dedicated plaintext `--health-bind` probe port + graceful drain & worker join!
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -51,13 +51,14 @@ use crate::model::eval::EvalScore;
 use crate::model::ids::{now_unix_nanos, SpanId, TraceId};
 use crate::model::span::Span;
 use crate::query::spill::SortSpec;
+#[cfg(not(unix))]
+use crate::server::http::non_unix_first_line_timeout;
 #[cfg(unix)]
-use crate::server::http::{run_keepalive_mux, KeepAliveMux};
+use crate::server::http::{run_keepalive_mux, KeepAliveMux, HEADER_DEADLINE_SECS};
 use crate::server::http::{
     decompress_http_request_body_owned, read_http_request_from_reader_raw, update_socket_deadline,
     wake_blocking_listener, write_http_response, HttpRequest, HttpResponse, KeepAliveConn,
-    WorkItem, WorkQueue, DEFAULT_ADMISSION_QUEUE_TIMEOUT, HEADER_DEADLINE_SECS,
-    MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+    WorkItem, WorkQueue, DEFAULT_ADMISSION_QUEUE_TIMEOUT, MAX_DECOMPRESSED_HTTP_BODY_BYTES,
 };
 
 mod automatic;
@@ -3838,20 +3839,14 @@ fn handle_coord_conn_non_unix(
     work_queue: &WorkQueue,
 ) {
     loop {
-        let first_timeout = if conn.requests_served > 0 {
-            if work_queue.is_empty() {
-                Duration::from_millis(500)
-            } else {
-                Duration::from_millis(25)
-            }
-        } else {
-            Duration::from_secs(HEADER_DEADLINE_SECS)
-        };
+        let first_timeout = non_unix_first_line_timeout(&conn, work_queue);
         let keep_alive =
             serve_single_coord_request(&mut conn, state, shutdown, draining, first_timeout);
         if !keep_alive {
             return;
         }
+        // Idle until the next request; `non_unix_first_line_timeout` bounds the idle time.
+        conn.idle_since = Instant::now();
         if !work_queue.is_empty() {
             work_queue.push_ready(conn);
             return;
@@ -28425,7 +28420,7 @@ fn persist_active_migration_atomic(dir: &Path, mig: Option<&ActiveMigration>) ->
         f.sync_data()?;
     }
     fs::rename(&tmp, &path)?;
-    File::open(dir)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(dir)?;
     Ok(())
 }
 
@@ -28500,7 +28495,7 @@ fn persist_multi_raft_replicas_entry(
         f.sync_data()?;
     }
     fs::rename(&tmp, &path)?;
-    File::open(dir)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(dir)?;
     Ok(())
 }
 
@@ -29191,7 +29186,7 @@ fn persist_retained_exclusions_atomic(dir: &Path, items: &[RetainedSourceExclusi
         f.sync_data()?;
     }
     fs::rename(&tmp, &path)?;
-    File::open(dir)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(dir)?;
     Ok(())
 }
 

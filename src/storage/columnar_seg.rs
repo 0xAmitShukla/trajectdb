@@ -2392,7 +2392,7 @@ impl ColumnarSegment {
             f.sync_data()?;
         }
         fs::rename(&tmp_path, &final_path)?;
-        File::open(dir)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(dir)?;
 
         let fst_index = if let Some((tix1_bytes, _)) = prebuilt_tidx {
             let tidx_path = tidx_path_for_segment(&final_path);
@@ -6707,7 +6707,7 @@ impl ColumnarStore {
         if !self.has_deferred_gdpr_purges() {
             match fs::remove_file(&final_path) {
                 Ok(()) => {
-                    let _ = File::open(&self.dir).and_then(|d| d.sync_all());
+                    let _ = crate::storage::kernel_io::sync_dir(&self.dir);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -6739,7 +6739,7 @@ impl ColumnarStore {
             f.sync_all()?;
         }
         fs::rename(&tmp_path, &final_path)?;
-        let _ = File::open(&self.dir).and_then(|d| d.sync_all());
+        let _ = crate::storage::kernel_io::sync_dir(&self.dir);
         Ok(())
     }
 
@@ -9326,7 +9326,7 @@ impl ColumnarStore {
         fs::rename(&tmp, &final_path)?;
         // Once `MANIFEST` is atomically renamed on disk it is the authoritative published manifest;
         // best-effort parent directory sync must NEVER cause callers to unlink published segments!
-        let _ = File::open(&self.dir).and_then(|d| d.sync_all());
+        let _ = crate::storage::kernel_io::sync_dir(&self.dir);
         Ok(())
     }
 }

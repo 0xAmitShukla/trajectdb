@@ -36,7 +36,7 @@ These defaults apply to this checkout. Each layer checks its own budget. A trans
 | Materialized view seen spans | 65,536 entries | Spill to sorted storage, not a fixed deduplication window. | [storage/materialized_views.rs:64](https://github.com/future-agi/trajectdb/blob/main/src/storage/materialized_views.rs#L64) |
 | Query deadline | 30,000 ms | Cooperative cancellation at a deadline check. | [engine.rs:344](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L344) |
 | Query memory budget | 256 MiB | Accounted operators can fail. This is not an RSS cap. | [engine.rs:345](https://github.com/future-agi/trajectdb/blob/main/src/engine.rs#L345) |
-| Coordinator fan-in | 64 MiB | Reduce the gathered result or review --max-fanin-mb. | [cluster/coordinator.rs:662](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs#L662) |
+| Coordinator fan-in | 64 MiB | Reduce the gathered result or review --max-fanin-mb. | [cluster/coordinator.rs:663](https://github.com/future-agi/trajectdb/blob/main/src/cluster/coordinator.rs#L663) |
 | WAL archive count | 4,096 segments | The oldest history is pruned. | [storage/wal.rs:836](https://github.com/future-agi/trajectdb/blob/main/src/storage/wal.rs#L836) |
 | WAL archive size | 512 MiB | Byte pressure also prunes history. | [storage/wal.rs:837](https://github.com/future-agi/trajectdb/blob/main/src/storage/wal.rs#L837) |
 | pg-mirror without spill | 64 MiB | Buffered transaction exceeding the budget fails. | [streaming/pg_cdc.rs:394](https://github.com/future-agi/trajectdb/blob/main/src/streaming/pg_cdc.rs#L394) |

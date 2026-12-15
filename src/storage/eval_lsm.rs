@@ -4349,7 +4349,7 @@ impl EvalLsmStore {
             f.sync_data()?;
         }
         fs::rename(&tmp, &dst)?;
-        File::open(&self.dir)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(&self.dir)?;
         Ok(())
     }
 }
@@ -4556,7 +4556,7 @@ fn write_sst(
         f.sync_data()?;
     }
     fs::rename(&tmp_path, &final_path)?;
-    File::open(dir)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(dir)?;
 
     let score_zm = Some(Arc::new(build_score_zonemap_from_entries(&all_items)));
 

@@ -1658,6 +1658,27 @@ pub(crate) fn span_memory_bytes(s: &Span) -> usize {
             .sum::<usize>()
 }
 
+/// Local stand-in path for a segment that lives only in the object store.
+///
+/// Nothing is ever written there. Its file name `seg_{segment_id}.tseg` carries the decimal
+/// segment ID that the section AAD (`tseg:{segment_id}:...`) is bound to. The path is
+/// relative, so it resolves against the process's current directory (the directory part is
+/// `s3-remote:` on Unix), and nothing stops that directory from existing: section reads try the
+/// local path before the object store, and the `<path>.tdv` deletion-vector sidecar is loaded
+/// when present, so files placed there are read in place of the object-store bytes. Windows
+/// rejects a `:` in a path component with os error 123 instead of reporting the file as
+/// missing, so the Windows spelling has no `:`. Every other target keeps the original string.
+fn remote_segment_placeholder(segment_id: u64) -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(format!("s3-remote://seg_{segment_id}.tseg"))
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!("s3-remote/seg_{segment_id}.tseg"))
+    }
+}
+
 fn generate_unique_segment_id() -> u64 {
     let mut buf = [0u8; 8];
     let raw = if getrandom::getrandom(&mut buf).is_ok() {
@@ -2928,8 +2949,7 @@ impl StatelessS3Ingestor {
         let mut input_rows = 0usize;
         let mut next_rank = 0usize;
         for seg_meta in candidates {
-            let placeholder =
-                PathBuf::from(format!("s3-remote://seg_{}.tseg", seg_meta.segment_id));
+            let placeholder = remote_segment_placeholder(seg_meta.segment_id);
             let remote_seg = ColumnarSegment::open_remote_with_keyring(
                 placeholder,
                 seg_meta.object_key.clone(),
@@ -4418,7 +4438,7 @@ impl StatelessS3Reader {
         // Placeholder filename carries decimal `segment_id` so `ColumnarSegment`'s AEAD AAD
         // (`tseg:{segment_id}:zonemap`) matches during cold remote header/zonemap decryption
         // while never touching local disk!
-        let placeholder = PathBuf::from(format!("s3-remote://seg_{}.tseg", seg_meta.segment_id));
+        let placeholder = remote_segment_placeholder(seg_meta.segment_id);
         let seg = Arc::new(ColumnarSegment::open_remote_with_keyring(
             placeholder,
             seg_meta.object_key.clone(),
@@ -4934,8 +4954,7 @@ impl StatelessS3Reader {
             // Tier-2 pruning: for Bloom filters on uncached segments, inspect footer + zonemap via
             // range GETs before downloading the full segment into the CLOCK-LRU cache!
             if filter.needs_bloom_check() && !self.cache.contains(&seg_meta.object_key) {
-                let placeholder =
-                    PathBuf::from(format!("s3-remote://seg_{}.tseg", seg_meta.segment_id));
+                let placeholder = remote_segment_placeholder(seg_meta.segment_id);
                 let remote_seg = ColumnarSegment::open_remote_with_keyring(
                     placeholder,
                     seg_meta.object_key.clone(),

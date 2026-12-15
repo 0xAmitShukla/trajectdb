@@ -88,16 +88,10 @@ fn seed(dir: &Path, n: usize, ring: Option<&KeyRing>) -> Result {
     }
     Ok(())
 }
+#[path = "support/file_id.rs"]
+mod file_id;
 fn identity(path: &Path, bytes: Vec<u8>) -> Result<(Vec<u8>, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok((bytes, fs::metadata(path)?.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok((bytes, 0))
-    }
+    Ok((bytes, file_id::file_id(path)?))
 }
 fn metadata(dir: &Path, encrypted: bool) -> Result<BTreeMap<PathBuf, (Vec<u8>, u64)>> {
     let mut out = BTreeMap::new();

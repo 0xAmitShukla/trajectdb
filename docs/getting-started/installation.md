@@ -1,6 +1,6 @@
 # Installation & System Tuning
 
-TrajectDB compiles to a **single binary** with no external database daemon or JVM runtime (no ZooKeeper, Keeper, Kafka, or ClickHouse Server). On Linux, the default `full` build compiles C dependencies (`zstd-sys` / `libzstd` and `ring`) and links `glibc` dynamically. Deploy it on macOS (`arm64`), Linux (`x86_64` / `aarch64`), Docker, or Kubernetes in under two minutes.
+TrajectDB compiles to a **single binary** with no external database daemon or JVM runtime (no ZooKeeper, Keeper, Kafka, or ClickHouse Server). On Linux, the default `full` build compiles C dependencies (`zstd-sys` / `libzstd` and `ring`) and links `glibc` dynamically. On Windows, `trajectdb.exe` links the Microsoft Visual C++ runtime dynamically (`VCRUNTIME140.dll`), so the machine needs the Visual C++ Redistributable (x64). Deploy it on macOS (`arm64`), Linux (`x86_64` / `aarch64`), Windows (`x86_64`), Docker, or Kubernetes in under two minutes.
 
 For the files each release publishes, the container image and SDK installs, see [Release artifacts and SDKs](access.md).
 
@@ -10,7 +10,7 @@ For the files each release publishes, the container image and SDK installs, see 
 
 | Component | Development / Local | Production Single-Node | Production Distributed Cluster |
 | :--- | :--- | :--- | :--- |
-| **OS** | macOS 13+ (Apple Silicon; Intel via source build), Linux (kernel `5.10+`) | Linux `6.1+` (`x86_64` or `aarch64`) | Linux `6.1+` (Kubernetes `1.28+` or bare-metal) |
+| **OS** | macOS 13+ (Apple Silicon; Intel via source build), Linux (kernel `5.10+`), Windows `x86_64` (see [Windows](../operations/windows.md) for what the Windows CI job runs and where Windows behaves differently) | Linux `6.1+` (`x86_64` or `aarch64`) | Linux `6.1+` (Kubernetes `1.28+` or bare-metal) |
 | **CPU** | 2+ cores | 8–32 cores (AVX2 or NEON SIMD accelerated) | 4–16 cores per shard; 2–8 cores per coordinator |
 | **RAM** | 2 GiB | 16–64 GiB (bounded block cache + 4,096 mmap cap) | 16–32 GiB per shard; 2–4 GiB per coordinator |
 | **Storage** | Local SSD / NVMe (`10 GiB+`) | Local NVMe (`200 GiB+`) + S3/GCS/MinIO | NVMe per shard OR zero-disk `--stateless-s3` + S3/GCS |
@@ -20,7 +20,7 @@ For the files each release publishes, the container image and SDK installs, see 
 
 ## Method 1: Build from Source (`cargo`) {#build-from-source}
 
-TrajectDB uses Rust Edition 2024 with a strictly locked dependency graph (`Cargo.lock`). Use stable Rust supporting the [package's minimum version](https://github.com/future-agi/trajectdb/blob/main/Cargo.toml) (`1.88+`) and a C toolchain (`build-essential` on Ubuntu/Debian or Xcode Command Line Tools on macOS). The default `full` build compiles native C/assembly code for `ring` and `zstd-sys` (`libzstd`), and Linux release targets link dynamically against `glibc`. Intel macOS users need a source build. No `cmake`, `protoc`, or OpenSSL system headers are required.
+TrajectDB uses Rust Edition 2024 with a strictly locked dependency graph (`Cargo.lock`). Use stable Rust supporting the [package's minimum version](https://github.com/future-agi/trajectdb/blob/main/Cargo.toml) (`1.88+`) and a C toolchain (`build-essential` on Ubuntu/Debian, Xcode Command Line Tools on macOS, or the Visual Studio C++ build tools (MSVC) on Windows). The default `full` build compiles native C/assembly code for `ring` and `zstd-sys` (`libzstd`), and Linux release targets link dynamically against `glibc`. Intel macOS users need a source build. No `cmake`, `protoc`, or OpenSSL system headers are required.
 
 <!-- illustrative -->
 ```bash
@@ -39,7 +39,7 @@ install -m 0755 "${CARGO_TARGET_DIR:-target}/release/trajectdb" "$HOME/.local/bi
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Add the `export PATH=...` line to your shell profile for new terminals (or use `sudo install -m 0755 ... /usr/local/bin/trajectdb`). Check subcommand-specific flags on `serve --help` and `reader --help`, since top-level `--help` shows only a summary.
+Add the `export PATH=...` line to your shell profile for new terminals (or use `sudo install -m 0755 ... /usr/local/bin/trajectdb`). On Windows, run the same `cargo build` command in PowerShell; the binary is `target\release\trajectdb.exe`. Check subcommand-specific flags on `serve --help` and `reader --help`, since top-level `--help` shows only a summary.
 
 Verify the installation:
 
@@ -57,7 +57,7 @@ trajectdb reader --help | grep -F -- '--object-store-prefixes'
 
 ## Method 2: Prebuilt Release Binary {#download-a-prebuilt-release}
 
-Download the checksum-verified binary for your architecture from GitHub Releases. The [release workflow](https://github.com/future-agi/trajectdb/blob/main/.github/workflows/release.yml) builds three platforms: `linux-amd64` (glibc), `linux-arm64` (glibc), and `darwin-arm64`. There is no Linux `musl` or Intel macOS prebuilt binary; an older `glibc` may require building from source.
+Download the checksum-verified binary for your architecture from GitHub Releases. The [release workflow](https://github.com/future-agi/trajectdb/blob/main/.github/workflows/release.yml) builds four platforms: `linux-amd64` (glibc), `linux-arm64` (glibc), `darwin-arm64`, and `windows-amd64` (MSVC, packaged as `.zip`). There is no Linux `musl`, Intel macOS or Windows `arm64` prebuilt binary; an older `glibc` may require building from source. For Windows, see [Windows (PowerShell)](#windows-powershell).
 
 From a trusted checkout, `./scripts/install.sh` downloads release assets by default (even inside a clone) unless you set `TRAJECTDB_BUILD_LOCAL=1`. It installs to `$HOME/.local/bin` (add it to `PATH`). See [Release artifacts and SDKs](access.md) for the asset list and offline installs, or run this manual Bash download from the release (keeping the original archive filename so `SHA256SUMS.txt` verification matches exactly):
 
@@ -91,6 +91,42 @@ From a trusted checkout, `./scripts/install.sh` downloads release assets by defa
 )
 export PATH="$HOME/.local/bin:$PATH"
 ```
+
+### Windows (PowerShell) {#windows-powershell}
+
+[`scripts/install.ps1`](https://github.com/future-agi/trajectdb/blob/main/scripts/install.ps1) is the Windows counterpart of `install.sh`. It downloads `trajectdb-<tag>-windows-amd64.zip` and its `.sha256` file, checks the archive with `Get-FileHash` before extracting it, runs the extracted `trajectdb.exe --version`, and only then copies `trajectdb.exe` to `%LOCALAPPDATA%\Programs\trajectdb` (set `INSTALL_DIR` to change this). It does not change `PATH`; it prints the command that adds the install directory. Like `install.sh`, it reads `TRAJECTDB_VERSION`, `TRAJECTDB_REPO`, `TRAJECTDB_DOWNLOAD_BASE_URL` (`https://` or `file://`) and `TRAJECTDB_BUILD_LOCAL`. It does not install Studio. Any download, checksum, extraction or `--version` error stops it before anything is installed, so an existing `trajectdb.exe` in the install directory is left as it was.
+
+`trajectdb.exe` needs the Microsoft Visual C++ Redistributable (x64), which provides `VCRUNTIME140.dll`. Without it, `--version` exits with code `-1073741515` (`0xC0000135`, a DLL was not found) and the script stops and names the Redistributable.
+
+Replace `<tag>` with a release tag whose assets include the `trajectdb-<tag>-windows-amd64.zip` archive (releases built before Windows support have no Windows archive and no `install.ps1`), then run this in PowerShell 5.1 or later:
+
+<!-- illustrative -->
+```powershell
+$env:TRAJECTDB_VERSION = '<tag>'
+irm "https://raw.githubusercontent.com/future-agi/trajectdb/$env:TRAJECTDB_VERSION/scripts/install.ps1" | iex
+```
+
+To read the script before running it, download it first:
+
+<!-- illustrative -->
+```powershell
+$env:TRAJECTDB_VERSION = '<tag>'
+$script = Join-Path $env:TEMP 'trajectdb-install.ps1'
+irm "https://raw.githubusercontent.com/future-agi/trajectdb/$env:TRAJECTDB_VERSION/scripts/install.ps1" -OutFile $script
+Get-Content $script
+```
+
+Then run it and delete the copy:
+
+<!-- illustrative -->
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File $script
+Remove-Item $script
+```
+
+From a checkout, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1`; set `$env:TRAJECTDB_BUILD_LOCAL = '1'` first to build with `cargo` instead of downloading.
+
+Add the install directory to `PATH` with the command the script prints, open a new terminal and run `trajectdb --version`. See [Windows](../operations/windows.md) for running TrajectDB on Windows.
 
 ---
 

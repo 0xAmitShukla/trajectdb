@@ -2832,9 +2832,7 @@ impl SeenSstHandle {
         out_file.sync_all()?;
         drop(out_file);
         fs::rename(&tmp_path, &final_path)?;
-        if let Ok(dir_f) = fs::File::open(states_dir) {
-            let _ = dir_f.sync_all();
-        }
+        let _ = crate::storage::kernel_io::sync_dir(states_dir);
         Ok(Self {
             mv_name: mv_name.to_string(),
             path: final_path,

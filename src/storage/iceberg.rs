@@ -1055,7 +1055,7 @@ fn create_iceberg_v2_local(
     let ts_ms = (now_ns / 1_000_000) as i64;
     let snapshot_id = next_unique_snapshot_id(None);
     let seq = 1;
-    let location = format!("file://{}", dir.display());
+    let location = local_file_uri(dir);
 
     let bundle = build_iceberg_v2_bundle(
         &location,
@@ -1455,6 +1455,104 @@ fn current_manifest_list(meta: &JsonValue) -> Result<(i64, &JsonValue, &str)> {
     Ok((id, snap, uri))
 }
 
+/// `file://` URI for the local absolute path `path`.
+///
+/// On every target except Windows this is `file://` followed by the path, exactly as earlier
+/// releases wrote it (`file:///data/t`), so existing tables and the `table-uuid` derived from
+/// their location are unchanged. On Windows the drive path `C:\data\t` becomes
+/// `file:///C:/data/t`, as RFC 8089 specifies: an empty authority, a `/` before the drive and
+/// forward slashes. The verbatim prefix that `fs::canonicalize` adds (`\\?\C:\data\t`) is
+/// dropped first. Any other Windows path (a UNC share or a device path) keeps its own form
+/// after `file://`; every reader refuses it, as they accept only a drive after the `/`.
+pub(crate) fn local_file_uri(path: &Path) -> String {
+    #[cfg(not(windows))]
+    {
+        format!("file://{}", path.display())
+    }
+    #[cfg(windows)]
+    {
+        let lossy = path.to_string_lossy();
+        let text: &str = match lossy.strip_prefix(r"\\?\") {
+            Some(rest) if windows_drive_absolute(rest) => rest,
+            _ => &lossy,
+        };
+        let slashed = text.replace('\\', "/");
+        if windows_drive_absolute(&slashed) {
+            format!("file:///{slashed}")
+        } else {
+            format!("file://{slashed}")
+        }
+    }
+}
+
+/// Local path named by the path part of a `file://` URI: the text after `file://` (or
+/// `file://localhost`), which starts with `/`.
+///
+/// On every target except Windows that text is the local path, unchanged. On Windows
+/// `/C:/data/t` names the drive path `C:/data/t`. Any other text is returned unchanged; the
+/// caller must not open a network share or device path from untrusted input, and must keep
+/// everything else inside its allowed directory.
+pub(crate) fn file_uri_local_path(uri_path: &str) -> &str {
+    #[cfg(windows)]
+    if let Some(rest) = uri_path.strip_prefix('/')
+        && windows_drive_absolute(rest)
+    {
+        return rest;
+    }
+    uri_path
+}
+
+/// Windows: `s` starts with a drive letter, `:` and a separator (`C:\` or `C:/`).
+#[cfg(windows)]
+fn windows_drive_absolute(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+/// Windows: `true` when `path` names a network share or a device rather than a file on a
+/// drive: `\\server\share\...`, `\\?\UNC\...`, `\\.\...`, and `\\?\` paths without a drive.
+/// Opening such a path can connect to another host, so local artifact checks refuse it before
+/// any filesystem call. Drive paths, verbatim drive paths (`\\?\C:\`, as `fs::canonicalize`
+/// returns them) and paths without a prefix return `false`.
+#[cfg(windows)]
+pub(crate) fn windows_network_or_device_path(path: &Path) -> bool {
+    use std::path::Prefix;
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(p)) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    )
+}
+
+/// Form check for a local Iceberg artifact path on Windows, where backslashes are separators.
+///
+/// Accepted: a relative path, or an absolute drive path (`C:\t\f`, `C:/t/f`, or the verbatim
+/// `\\?\C:\t\f`). Rejected: network shares and device paths, a drive without a root (`C:f`,
+/// relative to that drive's current directory), a root without a drive (`\t\f`), and a `:`
+/// after the drive (an NTFS alternate data stream). The caller then rejects `..` and keeps the
+/// canonical path inside the table directory, as on every other target.
+#[cfg(windows)]
+fn check_windows_artifact_path_form(raw: &str) -> std::result::Result<(), &'static str> {
+    let path = Path::new(raw);
+    if windows_network_or_device_path(path) {
+        return Err("a network share or device path");
+    }
+    let mut comps = path.components();
+    let rest_start = match comps.next() {
+        Some(Component::Prefix(prefix)) => {
+            if comps.next() != Some(Component::RootDir) {
+                return Err("a drive-relative path");
+            }
+            prefix.as_os_str().len()
+        }
+        Some(Component::RootDir) => return Err("a path rooted without a drive"),
+        _ => 0,
+    };
+    if raw[rest_start..].contains(':') {
+        return Err("an NTFS alternate data stream");
+    }
+    Ok(())
+}
+
 /// Strictly resolve a local Iceberg artifact URI inside canonical `table_dir`, rejecting `..`,
 /// symlinks (leaf or intermediate inside `table_dir`), non-`file://` schemes, and oversized files
 /// via bounded `O_NOFOLLOW` read.
@@ -1498,11 +1596,22 @@ fn read_local_iceberg_artifact_bounded(
         }
         trimmed
     };
+    // A backslash is a path separator on Windows only; there the form of the path is checked
+    // instead, after `/C:/...` from a URI is turned into the drive path `C:/...`.
+    #[cfg(not(windows))]
     if raw_local.contains('\\') {
         return Err(DbError::InvalidArgument(format!(
             "Iceberg local artifact path cannot contain backslashes: '{trimmed}'"
         )));
     }
+    #[cfg(windows)]
+    let raw_local = file_uri_local_path(raw_local);
+    #[cfg(windows)]
+    check_windows_artifact_path_form(raw_local).map_err(|what| {
+        DbError::InvalidArgument(format!(
+            "Iceberg local artifact path cannot be {what}: '{trimmed}'"
+        ))
+    })?;
     let rel_or_abs = Path::new(raw_local);
     for comp in rel_or_abs.components() {
         if matches!(comp, Component::ParentDir) {
@@ -1764,7 +1873,7 @@ pub fn append_iceberg_v2_data_local(
         .get("location")
         .and_then(|v| v.as_str())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("file://{}", dir.display()));
+        .unwrap_or_else(|| local_file_uri(dir));
     let base = location.trim_end_matches('/');
 
     let data_rel = format!("data/part-{snapshot_id:016x}-s{new_seq}-zstd.parquet");
@@ -1852,7 +1961,7 @@ pub fn append_iceberg_v2_data_local(
 
     let new_meta_json = build_incremental_metadata(
         &existing_meta,
-        &format!("file://{}", prev_meta_path.display()),
+        &local_file_uri(&prev_meta_path),
         snapshot_id,
         new_seq,
         ts_ms,
@@ -2117,7 +2226,8 @@ pub fn write_iceberg_v2_position_deletes_local(
             } else if d.file_path.starts_with('/') {
                 format!("file://{}", d.file_path)
             } else {
-                format!("file://{}", dir.join(&d.file_path).display())
+                // A relative path, or on Windows a drive path, which `join` keeps whole.
+                local_file_uri(&dir.join(&d.file_path))
             };
             IcebergPositionDelete {
                 file_path: fp,
@@ -2135,7 +2245,7 @@ pub fn write_iceberg_v2_position_deletes_local(
         .get("location")
         .and_then(|v| v.as_str())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("file://{}", dir.display()));
+        .unwrap_or_else(|| local_file_uri(dir));
     let base = location.trim_end_matches('/');
 
     let del_rel = format!("data/pos-del-{snapshot_id:016x}-s{new_seq}-zstd.parquet");
@@ -2242,7 +2352,7 @@ pub fn write_iceberg_v2_position_deletes_local(
 
     let new_meta_json = build_incremental_metadata(
         &existing_meta,
-        &format!("file://{}", prev_meta_path.display()),
+        &local_file_uri(&prev_meta_path),
         snapshot_id,
         new_seq,
         ts_ms,
@@ -2563,7 +2673,7 @@ pub fn write_iceberg_v2_equality_deletes_local(
         .get("location")
         .and_then(|v| v.as_str())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("file://{}", dir.display()));
+        .unwrap_or_else(|| local_file_uri(dir));
     let base = location.trim_end_matches('/');
 
     let del_rel = format!("data/eq-del-{snapshot_id:016x}-s{new_seq}-zstd.parquet");
@@ -2670,7 +2780,7 @@ pub fn write_iceberg_v2_equality_deletes_local(
 
     let new_meta_json = build_incremental_metadata(
         &existing_meta,
-        &format!("file://{}", prev_meta_path.display()),
+        &local_file_uri(&prev_meta_path),
         snapshot_id,
         new_seq,
         ts_ms,
@@ -3027,7 +3137,7 @@ fn publish_local(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     match result {
-        Ok(()) => fs::File::open(parent)?.sync_all().map_err(DbError::Io),
+        Ok(()) => crate::storage::kernel_io::sync_dir(parent).map_err(DbError::Io),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(commit_conflict(&path.to_string_lossy()))
         }
@@ -3090,7 +3200,7 @@ mod tests {
         let current = fs::read(&rep2.manifest_list_path).unwrap();
         let entries = decode_manifest_list_entries_from_avro(&current).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].manifest_path, format!("file://{}", rep.manifest_path));
+        assert_eq!(entries[0].manifest_path, local_file_uri(Path::new(&rep.manifest_path)));
         assert_eq!(entries[0].added_rows_count, 2);
         let (_, records) = crate::storage::iceberg_catalog::read_iceberg_table_to_rows(
             &rep2.table_location, &dir, None, None,

@@ -19,8 +19,22 @@ impl Directory {
         Self(std::env::temp_dir().join(format!("tra369-{}", SpanId::new_random().to_hex())))
     }
     fn open(&self) -> TrajectDb {
+        TrajectDb::open(self.config()).unwrap()
+    }
+    fn config(&self) -> DbConfig {
         let mut config = DbConfig::new(&self.0);
         config.wal_sync_mode = SyncMode::Buffered;
+        config
+    }
+    /// A database that can save an HS256 secret in its OIDC settings. Unix writes the settings
+    /// file owner-only (`0600`), so no key ring is needed there. Windows cannot create the file
+    /// owner-only, so saving a symmetric secret needs an encryption key ring
+    /// (`oidc_settings.rs`, `Settings::save`).
+    fn open_for_symmetric_oidc(&self) -> TrajectDb {
+        let mut config = self.config();
+        if cfg!(windows) {
+            config.key_ring = Some(crate::crypto::aead::KeyRing::new(1, [0x69; 32]));
+        }
         TrajectDb::open(config).unwrap()
     }
 }
@@ -410,13 +424,35 @@ const OIDC_AUDIENCE: &str = "trajectdb-tra369";
 const OIDC_SECRET: &str = "tra369-hs256-test-secret-of-at-least-32-bytes";
 
 /// HS256 OIDC whose tenant claim and RLS column are both `project_id`, like `claims` above.
-fn configure_signed_oidc(db: &TrajectDb) {
+fn signed_oidc_config() -> OidcConfig {
     let mut cfg = OidcConfig::new(OIDC_ISSUER, OIDC_AUDIENCE);
     cfg.allowed_algs = vec!["HS256".into()];
     cfg.hs256_secret = Some(OIDC_SECRET.into());
     cfg.tenant_claim = "project_id".into();
     cfg.tenant_rls_column = "project_id".into();
-    db.configure_oidc(cfg).unwrap();
+    cfg
+}
+
+fn configure_signed_oidc(db: &TrajectDb) {
+    db.configure_oidc(signed_oidc_config()).unwrap();
+}
+
+/// Windows cannot make the local OIDC settings file owner-only, so without a key ring an HS256
+/// secret is refused instead of being saved in plaintext, and the previous settings stay.
+#[cfg(windows)]
+#[test]
+fn windows_refuses_plaintext_symmetric_oidc_settings_without_a_key_ring() {
+    let dir = Directory::new();
+    let db = dir.open();
+    let err = db
+        .configure_oidc(signed_oidc_config())
+        .expect_err("an HS256 secret must not be saved in plaintext on Windows");
+    assert!(
+        matches!(&err, DbError::InvalidArgument(m) if m.contains("encryption key ring")),
+        "{err:?}"
+    );
+    assert!(!dir.0.join("oidc_settings.bin").exists());
+    assert!(!db.has_oidc_configured());
 }
 
 fn signed_token(tenant: usize) -> String {
@@ -456,7 +492,7 @@ fn authenticate_signed(db: &TrajectDb, tenant: usize) -> String {
 #[test]
 fn signed_tokens_first_use_and_onboarding_through_bearer_auth() {
     let dir = Directory::new();
-    let db = dir.open();
+    let db = dir.open_for_symmetric_oidc();
     configure_signed_oidc(&db);
     let before = db.wal_last_lsn();
     let gate = Barrier::new(17);

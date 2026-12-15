@@ -31,7 +31,7 @@
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -642,8 +642,8 @@ fn atomic_write_file(path: &Path, bytes: &[u8], do_fsync: bool) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(DbError::Io(e));
     }
-    if do_fsync && let Ok(dir_file) = File::open(parent) {
-        let _ = dir_file.sync_all();
+    if do_fsync {
+        let _ = crate::storage::kernel_io::sync_dir(parent);
     }
     Ok(())
 }
@@ -678,6 +678,13 @@ fn read_file_bounded_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
         if flags != 0 {
             opts.custom_flags(flags);
         }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT opens a symlink itself rather than its target, so the
+        // regular-file check below rejects it, as O_NOFOLLOW does on Unix.
+        opts.custom_flags(0x0020_0000);
     }
     let file = opts.open(path).map_err(DbError::Io)?;
     let meta = file.metadata().map_err(DbError::Io)?;

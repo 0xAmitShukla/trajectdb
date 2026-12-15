@@ -475,9 +475,7 @@ fn write_atomic_0600_staged(
         let _ = fs::remove_file(&tmp);
         return Err(DbError::Io(e));
     }
-    if let Ok(dir_file) = File::open(parent) {
-        let _ = dir_file.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(parent);
     Ok(())
 }
 

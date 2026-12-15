@@ -1239,10 +1239,17 @@ fn open_regular_file_under_root(root: &Path, target: &Path) -> Result<File> {
     #[cfg(not(unix))]
     {
         let (safe_target, _) = validate_local_target_under_root(target, root)?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .open(&safe_target)
-            .map_err(DbError::Io)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        // A symlink swapped in at the leaf after the check above is opened itself rather than
+        // followed (FILE_FLAG_OPEN_REPARSE_POINT), so the regular-file check below rejects it.
+        // Intermediate directories are not re-checked here; see docs/operations/windows.md.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(0x0020_0000);
+        }
+        let file = opts.open(&safe_target).map_err(DbError::Io)?;
         let meta = file.metadata().map_err(DbError::Io)?;
         if !meta.is_file() {
             return Err(DbError::InvalidArgument(format!(
@@ -3996,7 +4003,7 @@ impl ExternalParquetScanner {
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| base_path.to_string_lossy().replace('\\', "/"));
             out.push(DiscoveredParquetFile {
-                display_uri: format!("file://{}", base_path.display()),
+                display_uri: crate::storage::iceberg::local_file_uri(base_path),
                 source: DiscoveredParquetSource::Local(base_path.to_path_buf()),
                 partitions: extract_hive_partitions(&rel_for_hive),
             });
@@ -4430,7 +4437,7 @@ fn walk_local_parquet_dir(
                 continue;
             }
             out.push(DiscoveredParquetFile {
-                display_uri: format!("file://{}", canon.display()),
+                display_uri: crate::storage::iceberg::local_file_uri(&canon),
                 source: DiscoveredParquetSource::Local(canon),
                 partitions: extract_hive_partitions(&rel),
             });
@@ -5861,12 +5868,22 @@ impl IcebergDomain {
                 } else {
                     trimmed
                 };
+                let stripped = crate::storage::iceberg::file_uri_local_path(stripped);
                 let raw_path = Path::new(stripped);
                 let joined = if raw_path.is_absolute() {
                     raw_path.to_path_buf()
                 } else {
                     table_root.join(raw_path)
                 };
+                // Windows: the path comes from untrusted metadata, and canonicalizing a network
+                // share or device path connects to another host. Such a path is keyed as given,
+                // without touching the filesystem, unless the table itself is on a share.
+                #[cfg(windows)]
+                if crate::storage::iceberg::windows_network_or_device_path(&joined)
+                    && !crate::storage::iceberg::windows_network_or_device_path(table_root)
+                {
+                    return joined.to_string_lossy().into_owned();
+                }
                 fs::canonicalize(&joined)
                     .unwrap_or(joined)
                     .to_string_lossy()
@@ -7311,9 +7328,7 @@ fn atomic_write_file_0600(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(DbError::Io(e));
     }
-    if let Ok(dir_file) = File::open(parent) {
-        let _ = dir_file.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(parent);
     Ok(())
 }
 

@@ -1302,14 +1302,11 @@ fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> Result<[
 
 fn generate_scram_nonce() -> Result<String> {
     let mut raw = [0u8; 18];
-    let mut f = std::fs::File::open("/dev/urandom").map_err(|e| {
+    // The OS CSPRNG through `getrandom`, as the rest of the crate uses (`/dev/urandom` does not
+    // exist on Windows).
+    getrandom::getrandom(&mut raw).map_err(|e| {
         DbError::PermissionDenied(format!(
-            "OS CSPRNG (/dev/urandom) unavailable for SCRAM-SHA-256 nonce generation: {e}"
-        ))
-    })?;
-    f.read_exact(&mut raw).map_err(|e| {
-        DbError::PermissionDenied(format!(
-            "OS CSPRNG (/dev/urandom) read failed for SCRAM-SHA-256 nonce generation: {e}"
+            "OS CSPRNG (getrandom) failed for SCRAM-SHA-256 nonce generation: {e}"
         ))
     })?;
     Ok(b64_encode(&raw))

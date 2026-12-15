@@ -148,6 +148,7 @@ nav:
       - Deploy:
           - Overview: operations/production-deployment.md
           - Bare metal (systemd): operations/systemd.md
+          - Windows: operations/windows.md
           - Deploy Any Cloud: DEPLOY_ANY_CLOUD.md
       - Kubernetes prerequisites: operations/kubernetes.md
       - Shard scale-out: operations/scale-out.md

@@ -3178,6 +3178,162 @@ pub fn run_custom_health_probe_listener(
     }
 }
 
+/// Worker threads that read requests on each non-Unix health probe listener.
+#[cfg(not(unix))]
+const HEALTH_NON_UNIX_WORKERS: usize = 8;
+/// Accepted connections that can wait for a worker on each non-Unix health probe listener. A
+/// connection that arrives while the queue is full is closed.
+#[cfg(not(unix))]
+const HEALTH_NON_UNIX_QUEUE: usize = 64;
+
+/// Per-address cap on a non-Unix health probe listener. At most `HEALTH_NON_UNIX_QUEUE +
+/// HEALTH_NON_UNIX_WORKERS` connections are open there at once, so with the Unix caps (64 per
+/// address, 512 for loopback) one address could fill the queue and every other peer's
+/// connection would be closed. One address is held to a quarter of the queue, or half of it
+/// for a loopback address, and never more than the Unix cap.
+#[cfg(not(unix))]
+fn non_unix_health_ip_cap(ip: IpAddr) -> usize {
+    if ip.is_loopback() {
+        HEALTH_MAX_CONNS_LOOPBACK_IP.min(HEALTH_NON_UNIX_QUEUE / 2)
+    } else {
+        HEALTH_MAX_CONNS_PER_IP.min(HEALTH_NON_UNIX_QUEUE / 4)
+    }
+}
+
+/// Per-peer and total connection counts for the non-Unix health probe listeners. They apply
+/// the per-address cap from [`non_unix_health_ip_cap`] and the Unix total cap
+/// (`HEALTH_MAX_TOTAL_CONNS`) to a connection from accept until it is closed or handed to the
+/// metrics pool.
+#[cfg(not(unix))]
+#[derive(Default)]
+struct HealthConnLimits {
+    /// Open connections per peer address, and the total.
+    counts: Mutex<(HashMap<IpAddr, usize>, usize)>,
+}
+
+/// One counted health probe connection. Dropping it releases the slot.
+#[cfg(not(unix))]
+struct HealthConnSlot {
+    limits: Arc<HealthConnLimits>,
+    ip: IpAddr,
+}
+
+#[cfg(not(unix))]
+impl Drop for HealthConnSlot {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.limits.counts.lock() {
+            let (per_ip, total) = &mut *guard;
+            *total = total.saturating_sub(1);
+            if let Some(count) = per_ip.get_mut(&self.ip) {
+                if *count <= 1 {
+                    per_ip.remove(&self.ip);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
+/// Count a newly accepted connection from `ip`, or return `None` when that address or the
+/// listener is at its cap. At a cap the Unix reactor first evicts an idle connection that has
+/// sent no bytes; here waiting connections sit in a channel or in a worker's blocking read and
+/// cannot be evicted, so the caller closes the new connection, which is what Unix does when
+/// there is nothing to evict.
+#[cfg(not(unix))]
+fn try_acquire_health_slot(limits: &Arc<HealthConnLimits>, ip: IpAddr) -> Option<HealthConnSlot> {
+    let ip_cap = non_unix_health_ip_cap(ip);
+    let mut guard = limits.counts.lock().ok()?;
+    let (per_ip, total) = &mut *guard;
+    let for_ip = per_ip.get(&ip).copied().unwrap_or(0);
+    if for_ip >= ip_cap || *total >= HEALTH_MAX_TOTAL_CONNS {
+        return None;
+    }
+    per_ip.insert(ip, for_ip + 1);
+    *total += 1;
+    drop(guard);
+    Some(HealthConnSlot {
+        limits: Arc::clone(limits),
+        ip,
+    })
+}
+
+/// A connection accepted by a non-Unix health probe listener, waiting for a worker.
+#[cfg(not(unix))]
+struct HealthProbeConn {
+    stream: TcpStream,
+    accepted_at: Instant,
+    slot: HealthConnSlot,
+}
+
+/// Outcome of reading a probe request's headers on a non-Unix listener.
+#[cfg(not(unix))]
+enum HealthHeaders {
+    Complete(Vec<u8>),
+    /// `HEALTH_MAX_HEADER_BYTES` read without the end of the headers.
+    TooLarge,
+    /// EOF, a read error, or a missed deadline.
+    Closed,
+}
+
+/// Read a probe request's headers with the Unix reactor's deadlines, measured from accept: the
+/// first byte within `HEALTH_FIRST_BYTE_TIMEOUT` and the complete headers within
+/// `HEALTH_HEADER_TIMEOUT`, at most `HEALTH_MAX_HEADER_BYTES`. A connection reaches a worker
+/// only when one is free, so after a missed deadline the bytes that have already arrived are
+/// still read (without blocking), and a connection that waited in the queue gets at least
+/// `HEALTH_HEADER_TIMEOUT - HEALTH_FIRST_BYTE_TIMEOUT` to complete its headers.
+#[cfg(not(unix))]
+fn read_health_probe_headers(stream: &mut TcpStream, accepted_at: Instant) -> HealthHeaders {
+    let first_byte_deadline = accepted_at + HEALTH_FIRST_BYTE_TIMEOUT;
+    let header_deadline = (accepted_at + HEALTH_HEADER_TIMEOUT)
+        .max(Instant::now() + HEALTH_HEADER_TIMEOUT.saturating_sub(HEALTH_FIRST_BYTE_TIMEOUT));
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+    let mut tmp = [0u8; 2048];
+    loop {
+        let cap = HEALTH_MAX_HEADER_BYTES.saturating_sub(buf.len()).min(tmp.len());
+        if cap == 0 {
+            return HealthHeaders::TooLarge;
+        }
+        let deadline = if buf.is_empty() {
+            first_byte_deadline
+        } else {
+            header_deadline
+        };
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let read = if wait.is_zero() {
+            if stream.set_nonblocking(true).is_err() {
+                return HealthHeaders::Closed;
+            }
+            let read = stream.read(&mut tmp[..cap]);
+            if stream.set_nonblocking(false).is_err() {
+                return HealthHeaders::Closed;
+            }
+            read
+        } else {
+            if stream.set_read_timeout(Some(wait)).is_err() {
+                return HealthHeaders::Closed;
+            }
+            stream.read(&mut tmp[..cap])
+        };
+        match read {
+            Ok(0) => return HealthHeaders::Closed,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if find_http_header_end(&buf).is_some() {
+                    return HealthHeaders::Complete(buf);
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return HealthHeaders::Closed,
+        }
+    }
+}
+
+/// Thread-pool health/readiness/metrics probe listener for auxiliary listeners (Coordinator,
+/// Stateless Reader) on targets without the Unix `poll(2)` reactor. It applies the same total
+/// connection cap, first-byte and header deadlines, and bounded `/metrics` pool as the Unix
+/// listener, and a lower per-address cap (`non_unix_health_ip_cap`); see
+/// `docs/operations/windows.md` for what still differs.
 #[cfg(not(unix))]
 pub fn run_custom_health_probe_listener(
     h_listener: TcpListener,
@@ -3185,62 +3341,98 @@ pub fn run_custom_health_probe_listener(
     handler: Arc<dyn Fn(&HttpRequest) -> HttpResponse + Send + Sync>,
 ) {
     let _ = h_listener.set_nonblocking(false);
-    let (h_tx, h_rx) = mpsc::sync_channel::<TcpStream>(64);
+
+    // `/metrics` scrapes go to their own bounded pool, as on Unix, so slow scrapes never hold
+    // the probe workers.
+    let (m_tx, m_rx) = mpsc::sync_channel::<(TcpStream, HttpRequest, bool)>(HEALTH_METRICS_QUEUE);
+    let m_rx = Arc::new(Mutex::new(m_rx));
+    let mut m_workers = Vec::with_capacity(HEALTH_METRICS_WORKERS);
+    for wi in 0..HEALTH_METRICS_WORKERS {
+        let rx_w = m_rx.clone();
+        let h_w = handler.clone();
+        if let Ok(j) = thread::Builder::new()
+            .name(format!("trajectdb-chealth-metrics-w{wi}"))
+            .spawn(move || loop {
+                let item = {
+                    let Ok(lock) = rx_w.lock() else {
+                        break;
+                    };
+                    lock.recv()
+                };
+                match item {
+                    Ok((mut stream, req, is_head)) => {
+                        let h_c = h_w.clone();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let resp = (h_c)(&req);
+                            let wire = serialize_health_response(resp, is_head);
+                            let _ = stream.write_all(&wire);
+                            let _ = stream.flush();
+                        }));
+                    }
+                    Err(_) => break,
+                }
+            })
+        {
+            m_workers.push(j);
+        }
+    }
+
+    let limits = Arc::new(HealthConnLimits::default());
+    let (h_tx, h_rx) = mpsc::sync_channel::<HealthProbeConn>(HEALTH_NON_UNIX_QUEUE);
     let h_rx = Arc::new(Mutex::new(h_rx));
-    let mut workers = Vec::with_capacity(8);
-    for wi in 0..8 {
+    let mut workers = Vec::with_capacity(HEALTH_NON_UNIX_WORKERS);
+    for wi in 0..HEALTH_NON_UNIX_WORKERS {
         let rx_w = h_rx.clone();
         let h_w = handler.clone();
+        let m_tx_w = m_tx.clone();
         if let Ok(j) = thread::Builder::new()
             .name(format!("trajectdb-chealth-w{wi}"))
             .spawn(move || loop {
-                let Ok(mut s) = (match rx_w.lock() {
+                let Ok(conn) = (match rx_w.lock() {
                     Ok(lock) => lock.recv(),
                     Err(_) => break,
                 }) else {
                     break;
                 };
                 let h_c = h_w.clone();
+                let m_tx_c = m_tx_w.clone();
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    let deadline = Instant::now() + HEALTH_HEADER_TIMEOUT;
-                    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = Vec::with_capacity(512);
-                    let mut tmp = [0u8; 1024];
-                    let mut complete = false;
-                    while buf.len() < HEALTH_MAX_HEADER_BYTES {
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        let _ = s.set_read_timeout(Some(rem));
-                        match s.read(&mut tmp) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                let take = n.min(HEALTH_MAX_HEADER_BYTES - buf.len());
-                                buf.extend_from_slice(&tmp[..take]);
-                                if find_http_header_end(&buf).is_some() {
-                                    complete = true;
-                                    break;
-                                }
-                            }
-                            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => break,
-                        }
-                    }
-                    if !complete {
+                    let HealthProbeConn {
+                        mut stream,
+                        accepted_at,
+                        slot,
+                    } = conn;
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    // Like Unix, an oversized or incomplete request is closed without a response.
+                    let HealthHeaders::Complete(buf) = read_health_probe_headers(&mut stream, accepted_at)
+                    else {
                         return;
-                    }
+                    };
                     let (path, query, _ae, is_head) = parse_health_probe_request(&buf);
                     let req = HttpRequest {
                         method: if is_head { "HEAD" } else { "GET" }.into(),
-                        path,
+                        path: path.clone(),
                         query,
                         headers: HashMap::new(),
                         body: Vec::new(),
                     };
+                    if path == "/metrics" {
+                        // As on Unix, a connection handed to the metrics pool leaves the caps.
+                        drop(slot);
+                        if let Err(mpsc::TrySendError::Full((mut s, _, is_h))) =
+                            m_tx_c.try_send((stream, req, is_head))
+                        {
+                            let busy = HttpResponse::error_json(503, "metrics scrape queue full")
+                                .with_header("Retry-After", "1");
+                            let wire = serialize_health_response(busy, is_h);
+                            let _ = s.write_all(&wire);
+                        }
+                        return;
+                    }
                     let wire = serialize_health_response((h_c)(&req), is_head);
-                    let _ = s.write_all(&wire);
-                    let _ = s.flush();
+                    let _ = stream.write_all(&wire);
+                    let _ = stream.flush();
                 }));
             })
         {
@@ -3249,11 +3441,20 @@ pub fn run_custom_health_probe_listener(
     }
     while !shutdown.load(Ordering::Acquire) {
         match h_listener.accept() {
-            Ok((s, _)) => {
+            Ok((s, peer)) => {
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                let _ = h_tx.try_send(s);
+                let Some(slot) = try_acquire_health_slot(&limits, peer.ip()) else {
+                    drop(s);
+                    continue;
+                };
+                crate::storage::kernel_io::tune_tcp_stream(&s);
+                let _ = h_tx.try_send(HealthProbeConn {
+                    stream: s,
+                    accepted_at: Instant::now(),
+                    slot,
+                });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => thread::sleep(Duration::from_millis(20)),
@@ -3261,6 +3462,10 @@ pub fn run_custom_health_probe_listener(
     }
     drop(h_tx);
     for j in workers {
+        let _ = j.join();
+    }
+    drop(m_tx);
+    for j in m_workers {
         let _ = j.join();
     }
 }
@@ -3273,17 +3478,50 @@ fn run_health_probe_listener(
     draining: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
 ) {
-    const HEALTH_PROBE_WORKERS: usize = 8;
-    const HEALTH_PROBE_QUEUE: usize = 64;
     let _ = h_listener.set_nonblocking(false);
-    let (h_tx, h_rx) = mpsc::sync_channel::<TcpStream>(HEALTH_PROBE_QUEUE);
+
+    // Bounded pool for `/metrics` scrapes, as on Unix, so slow scrapes never hold the probe
+    // workers that answer `/healthz` and `/readyz`.
+    let (m_tx, m_rx) = mpsc::sync_channel::<HealthMetricsJob>(HEALTH_METRICS_QUEUE);
+    let m_rx = Arc::new(Mutex::new(m_rx));
+    let mut m_workers = Vec::with_capacity(HEALTH_METRICS_WORKERS);
+    for wi in 0..HEALTH_METRICS_WORKERS {
+        let rx_w = m_rx.clone();
+        let db_w = db_slot.clone();
+        let dr_w = draining.clone();
+        if let Ok(j) = thread::Builder::new()
+            .name(format!("trajectdb-health-metrics-w{wi}"))
+            .spawn(move || loop {
+                let item = {
+                    let Ok(lock) = rx_w.lock() else {
+                        break;
+                    };
+                    lock.recv()
+                };
+                match item {
+                    Ok(job) => {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            serve_health_metrics_job(job, &db_w, &dr_w);
+                        }));
+                    }
+                    Err(_) => break,
+                }
+            })
+        {
+            m_workers.push(j);
+        }
+    }
+
+    let limits = Arc::new(HealthConnLimits::default());
+    let (h_tx, h_rx) = mpsc::sync_channel::<HealthProbeConn>(HEALTH_NON_UNIX_QUEUE);
     let h_rx = Arc::new(Mutex::new(h_rx));
-    let mut h_workers = Vec::with_capacity(HEALTH_PROBE_WORKERS);
-    for wi in 0..HEALTH_PROBE_WORKERS {
+    let mut h_workers = Vec::with_capacity(HEALTH_NON_UNIX_WORKERS);
+    for wi in 0..HEALTH_NON_UNIX_WORKERS {
         let rx_w = h_rx.clone();
         let db_w = db_slot.clone();
         let dr_w = draining.clone();
         let r_w = ready.clone();
+        let m_tx_w = m_tx.clone();
         if let Ok(j) = thread::Builder::new()
             .name(format!("trajectdb-health-w{wi}"))
             .spawn(move || loop {
@@ -3294,9 +3532,9 @@ fn run_health_probe_listener(
                     lock.recv()
                 };
                 match item {
-                    Ok(stream) => {
+                    Ok(conn) => {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            handle_health_probe_connection(stream, &db_w, &dr_w, &r_w);
+                            handle_health_probe_connection(conn, &db_w, &dr_w, &r_w, &m_tx_w);
                         }));
                     }
                     Err(_) => break,
@@ -3308,13 +3546,23 @@ fn run_health_probe_listener(
     }
     while !shutdown.load(Ordering::SeqCst) {
         match h_listener.accept() {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
                 if shutdown.load(Ordering::SeqCst) {
                     drop(stream);
                     break;
                 }
+                // The per-address cap from `non_unix_health_ip_cap` and the Unix total cap; a
+                // connection over a cap is closed.
+                let Some(slot) = try_acquire_health_slot(&limits, peer.ip()) else {
+                    drop(stream);
+                    continue;
+                };
                 crate::storage::kernel_io::tune_tcp_stream(&stream);
-                let _ = h_tx.try_send(stream);
+                let _ = h_tx.try_send(HealthProbeConn {
+                    stream,
+                    accepted_at: Instant::now(),
+                    slot,
+                });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => {
@@ -3329,56 +3577,60 @@ fn run_health_probe_listener(
     for j in h_workers {
         let _ = j.join();
     }
+    drop(m_tx);
+    for j in m_workers {
+        let _ = j.join();
+    }
 }
 
+/// Serve one connection of the non-Unix `--health-bind` listener with the Unix reactor's
+/// request handling: the same deadlines and header limit (`431` when exceeded), `/metrics`
+/// handed to the bounded metrics pool (`503` + `Retry-After: 1` when it is full), and the same
+/// response bytes, including `HEAD`.
 #[cfg(not(unix))]
 fn handle_health_probe_connection(
-    stream: TcpStream,
+    conn: HealthProbeConn,
     db_slot: &std::sync::OnceLock<TrajectDb>,
     draining: &AtomicBool,
     ready: &AtomicBool,
+    metrics_tx: &mpsc::SyncSender<HealthMetricsJob>,
 ) {
-    let _ = stream.set_read_timeout(Some(HEALTH_FIRST_BYTE_TIMEOUT));
+    let HealthProbeConn {
+        mut stream,
+        accepted_at,
+        slot,
+    } = conn;
     let _ = stream.set_write_timeout(Some(HEALTH_HEADER_TIMEOUT));
-    let deadline = Instant::now() + HEALTH_HEADER_TIMEOUT;
-    let mut transport = MaybeTlsStream::Plain(stream);
-    let mut reader = BufReader::new(&mut transport);
-    let Ok(line) = read_bounded_line(&mut reader, 4096, deadline) else {
-        return;
-    };
-    let raw_target = line.split_whitespace().nth(1).unwrap_or("/");
-    let (path, query) = match raw_target.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (raw_target, ""),
-    };
-    let mut accept_encoding: Option<String> = None;
-    for _ in 0..32 {
-        if Instant::now() >= deadline {
+    let buf = match read_health_probe_headers(&mut stream, accepted_at) {
+        HealthHeaders::Complete(buf) => buf,
+        HealthHeaders::TooLarge => {
+            let resp = HttpResponse::error_json(431, "probe request headers too large");
+            let _ = stream.write_all(&serialize_health_response(resp, false));
+            let _ = stream.flush();
             return;
         }
-        match read_bounded_line(&mut reader, 4096, deadline) {
-            Ok(l) if l.is_empty() || l == "\r\n" || l == "\n" => break,
-            Ok(l) => {
-                if let Some((k, v)) = l.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("accept-encoding")
-                {
-                    let val = v.trim();
-                    if !val.is_empty() {
-                        match &mut accept_encoding {
-                            Some(existing) => {
-                                existing.push_str(", ");
-                                existing.push_str(val);
-                            }
-                            None => accept_encoding = Some(val.to_string()),
-                        }
-                    }
-                }
-            }
-            Err(_) => return,
+        HealthHeaders::Closed => return,
+    };
+    let end = find_http_header_end(&buf).unwrap_or(buf.len());
+    let (path, query, accept_encoding, is_head) = parse_health_probe_request(&buf[..end]);
+    if path == "/metrics" {
+        // As on Unix, a connection handed to the metrics pool leaves the connection caps.
+        drop(slot);
+        let job = HealthMetricsJob {
+            stream,
+            query,
+            accept_encoding,
+            is_head,
+        };
+        if let Err(mpsc::TrySendError::Full(mut rejected)) = metrics_tx.try_send(job) {
+            let resp = HttpResponse::error_json(503, "metrics scrape concurrency limit reached")
+                .with_header("Retry-After", "1");
+            let wire = serialize_health_response(resp, rejected.is_head);
+            let _ = rejected.stream.write_all(&wire);
         }
+        return;
     }
-    drop(reader);
-    let mut resp = match path {
+    let mut resp = match path.as_str() {
         "/health" | "/healthz" | "/ping" => HttpResponse::json(200, "{\"status\":\"ok\"}".into()),
         "/readyz" | "/ready" => {
             if draining.load(Ordering::Acquire) {
@@ -3404,27 +3656,15 @@ fn handle_health_probe_connection(
                 HttpResponse::json(200, "{\"status\":\"ready\"}".into())
             }
         }
-        "/metrics" => match db_slot.get() {
-            Some(db) => match db.prometheus_metrics() {
-                Ok(mut body) => {
-                    append_server_prometheus_metrics(&mut body, draining.load(Ordering::Acquire));
-                    HttpResponse::bytes(
-                        200,
-                        "text/plain; version=0.0.4; charset=utf-8",
-                        body.into_bytes(),
-                    )
-                }
-                Err(e) => HttpResponse::error_json(500, &e.to_string()),
-            },
-            None => HttpResponse::error_json(503, "starting: metrics not yet available")
-                .with_header("Retry-After", "2"),
-        },
         _ => HttpResponse::error_json(404, "probe listener serves /healthz, /readyz, /metrics only"),
     };
-    if let Some(enc) = negotiate_response_encoding(accept_encoding.as_deref(), query) {
+    if !is_head
+        && let Some(enc) = negotiate_response_encoding(accept_encoding.as_deref(), &query)
+    {
         maybe_compress_http_response(&mut resp, enc);
     }
-    let _ = write_http_response(&mut transport, resp, false, None);
+    let _ = stream.write_all(&serialize_health_response(resp, is_head));
+    let _ = stream.flush();
 }
 
 fn append_server_prometheus_metrics_with_role(
@@ -3954,6 +4194,28 @@ fn handle_connection_fair_unix(
     }
 }
 
+/// How long a worker waits for the next request line on a connection when there is no Unix
+/// readiness reactor (`handle_connection_non_unix` and the coordinator's non-Unix handler).
+/// A new connection gets the header deadline. Between keep-alive requests the worker waits at
+/// most 500 ms (25 ms when other connections are queued) and then closes the connection, so an
+/// idle client never holds a worker for long. `KEEPALIVE_IDLE_TIMEOUT`, which `KeepAliveMux`
+/// enforces on Unix, also bounds the total idle time since the last response (`idle_since`),
+/// including time spent queued after `WorkQueue::push_ready`; once it has passed, the worker
+/// waits 1 ms, so it only takes a request that has already arrived.
+#[cfg(not(unix))]
+pub(crate) fn non_unix_first_line_timeout(conn: &KeepAliveConn, work_queue: &WorkQueue) -> Duration {
+    if conn.requests_served == 0 {
+        return Duration::from_secs(HEADER_DEADLINE_SECS);
+    }
+    let slice = if work_queue.is_empty() {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_millis(25)
+    };
+    let idle_left = KEEPALIVE_IDLE_TIMEOUT.saturating_sub(conn.idle_since.elapsed());
+    slice.min(idle_left).max(Duration::from_millis(1))
+}
+
 #[cfg(not(unix))]
 #[allow(clippy::too_many_arguments)]
 fn handle_connection_non_unix(
@@ -3968,15 +4230,7 @@ fn handle_connection_non_unix(
     work_queue: &WorkQueue,
 ) {
     loop {
-        let first_line_timeout = if conn.requests_served > 0 {
-            if work_queue.is_empty() {
-                Duration::from_millis(500)
-            } else {
-                Duration::from_millis(25)
-            }
-        } else {
-            Duration::from_secs(HEADER_DEADLINE_SECS)
-        };
+        let first_line_timeout = non_unix_first_line_timeout(&conn, work_queue);
         let keep_alive = serve_single_http_request(
             &mut conn,
             db,
@@ -3991,6 +4245,9 @@ fn handle_connection_non_unix(
         if !keep_alive {
             return;
         }
+        // The connection is idle from here until its next request (see
+        // `non_unix_first_line_timeout`).
+        conn.idle_since = Instant::now();
         if !work_queue.is_empty() {
             work_queue.push_ready(conn);
             return;
@@ -5749,5 +6006,169 @@ mod http_admission_limit_tests {
             mux.register_new(server, "127.0.0.1".into()).is_ok(),
             "a released slot must be reusable"
         );
+    }
+}
+
+/// The thread-pool health probe listeners and the keep-alive wait used on targets without the
+/// Unix readiness reactor. Each test builds its own `HealthConnLimits`, so they share no state.
+#[cfg(all(test, not(unix)))]
+mod non_unix_listener_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// Connected `(client, server)` pair on loopback.
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn health_ip_cap_keeps_one_address_below_the_queue() {
+        let remote = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
+        let loopback_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let remote_cap = non_unix_health_ip_cap(remote);
+        let loopback_cap = non_unix_health_ip_cap(loopback_v4);
+        assert_eq!(remote_cap, HEALTH_MAX_CONNS_PER_IP.min(HEALTH_NON_UNIX_QUEUE / 4));
+        assert_eq!(loopback_cap, HEALTH_MAX_CONNS_LOOPBACK_IP.min(HEALTH_NON_UNIX_QUEUE / 2));
+        assert_eq!(non_unix_health_ip_cap(loopback_v6), loopback_cap);
+        for cap in [remote_cap, loopback_cap] {
+            assert!(cap > 0, "a probe must be admitted");
+            assert!(cap < HEALTH_NON_UNIX_QUEUE, "one address must not fill the queue");
+        }
+    }
+
+    #[test]
+    fn health_slots_enforce_per_address_caps_and_release_on_drop() {
+        let limits = Arc::new(HealthConnLimits::default());
+        let remote = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
+        let other = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 4));
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let remote_cap = non_unix_health_ip_cap(remote);
+        let loopback_cap = non_unix_health_ip_cap(loopback);
+
+        let mut remote_slots = Vec::new();
+        for _ in 0..remote_cap {
+            remote_slots.push(try_acquire_health_slot(&limits, remote).expect("under the per-address cap"));
+        }
+        assert!(try_acquire_health_slot(&limits, remote).is_none(), "per-address cap");
+        let other_slot = try_acquire_health_slot(&limits, other).expect("another address has its own count");
+        let mut loopback_slots = Vec::new();
+        for _ in 0..loopback_cap {
+            loopback_slots.push(try_acquire_health_slot(&limits, loopback).expect("under the loopback cap"));
+        }
+        assert!(try_acquire_health_slot(&limits, loopback).is_none(), "loopback cap");
+        {
+            let counts = limits.counts.lock().unwrap();
+            assert_eq!(counts.0.get(&remote), Some(&remote_cap));
+            assert_eq!(counts.0.get(&loopback), Some(&loopback_cap));
+            assert_eq!(counts.0.get(&other), Some(&1));
+            assert_eq!(counts.1, remote_cap + loopback_cap + 1);
+        }
+
+        // A released slot can be taken again.
+        drop(remote_slots.pop());
+        remote_slots.push(try_acquire_health_slot(&limits, remote).expect("a released slot is reusable"));
+
+        // A worker that panics while it holds a slot still releases it.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slot = other_slot;
+            panic!("injected worker panic while holding a health slot");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(limits.counts.lock().unwrap().0.get(&other), None);
+
+        drop(remote_slots);
+        drop(loopback_slots);
+        let counts = limits.counts.lock().unwrap();
+        assert!(counts.0.is_empty(), "every per-address count returns to zero");
+        assert_eq!(counts.1, 0, "the total returns to zero");
+    }
+
+    #[test]
+    fn health_slots_enforce_the_total_cap() {
+        let limits = Arc::new(HealthConnLimits::default());
+        let per_ip = non_unix_health_ip_cap(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        let mut held = Vec::with_capacity(HEALTH_MAX_TOTAL_CONNS);
+        for i in 0..HEALTH_MAX_TOTAL_CONNS {
+            let ip = IpAddr::V4(Ipv4Addr::from(0x0a00_0000u32 + (i / per_ip) as u32));
+            held.push(try_acquire_health_slot(&limits, ip).expect("under both caps"));
+        }
+        let fresh = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        assert!(try_acquire_health_slot(&limits, fresh).is_none(), "total cap");
+        drop(held.pop());
+        assert!(try_acquire_health_slot(&limits, fresh).is_some(), "a released slot is reusable");
+        drop(held);
+        assert_eq!(limits.counts.lock().unwrap().1, 0);
+    }
+
+    #[test]
+    fn probe_headers_follow_the_deadlines_and_size_limit() {
+        // Complete headers that are already there are returned.
+        let (mut client, mut server) = socket_pair();
+        client.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        match read_health_probe_headers(&mut server, Instant::now()) {
+            HealthHeaders::Complete(buf) => assert!(buf.ends_with(b"\r\n\r\n")),
+            _ => panic!("complete headers must be returned"),
+        }
+
+        // A connection that waited in the queue past both deadlines is still served when its
+        // request has already arrived.
+        let (mut client, mut server) = socket_pair();
+        client.write_all(b"GET /readyz HTTP/1.1\r\n\r\n").unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let long_ago = Instant::now()
+            .checked_sub(HEALTH_HEADER_TIMEOUT * 2)
+            .expect("the clock is past twice the header deadline");
+        assert!(matches!(
+            read_health_probe_headers(&mut server, long_ago),
+            HealthHeaders::Complete(_)
+        ));
+
+        // A silent connection is closed at the first-byte deadline.
+        let (_silent, mut server) = socket_pair();
+        let accepted = Instant::now();
+        assert!(matches!(
+            read_health_probe_headers(&mut server, accepted),
+            HealthHeaders::Closed
+        ));
+        let waited = accepted.elapsed();
+        assert!(waited + Duration::from_millis(50) >= HEALTH_FIRST_BYTE_TIMEOUT, "{waited:?}");
+        assert!(waited < HEALTH_HEADER_TIMEOUT + Duration::from_secs(2), "{waited:?}");
+
+        // Headers that do not end within `HEALTH_MAX_HEADER_BYTES` are refused.
+        let (mut client, mut server) = socket_pair();
+        client.write_all(&[b'a'; HEALTH_MAX_HEADER_BYTES]).unwrap();
+        assert!(matches!(
+            read_health_probe_headers(&mut server, Instant::now()),
+            HealthHeaders::TooLarge
+        ));
+    }
+
+    #[test]
+    fn first_line_timeout_is_clamped_by_the_idle_limit() {
+        let (_client, server) = socket_pair();
+        let queue = WorkQueue::new(16);
+        let mut conn = KeepAliveConn {
+            reader: BufReader::new(MaybeTlsStream::Plain(server)),
+            peer_ip: "127.0.0.1".into(),
+            requests_served: 0,
+            idle_since: Instant::now(),
+        };
+        // A new connection gets the header deadline.
+        assert_eq!(
+            non_unix_first_line_timeout(&conn, &queue),
+            Duration::from_secs(HEADER_DEADLINE_SECS)
+        );
+        // Between keep-alive requests, with nothing else queued, the wait is 500 ms.
+        conn.requests_served = 1;
+        assert_eq!(non_unix_first_line_timeout(&conn, &queue), Duration::from_millis(500));
+        // Once `KEEPALIVE_IDLE_TIMEOUT` has passed since the last response, the wait is 1 ms.
+        conn.idle_since = Instant::now()
+            .checked_sub(KEEPALIVE_IDLE_TIMEOUT + Duration::from_secs(1))
+            .expect("the clock is past the keep-alive idle timeout");
+        assert_eq!(non_unix_first_line_timeout(&conn, &queue), Duration::from_millis(1));
     }
 }

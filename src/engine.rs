@@ -2235,9 +2235,7 @@ fn persist_builtin_schema_extensions(
         f.sync_data()?;
     }
     fs::rename(&tmp, &path)?;
-    if let Ok(df) = fs::File::open(storage_root) {
-        let _ = df.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(storage_root);
     Ok(bytes)
 }
 
@@ -2356,9 +2354,7 @@ fn persist_databases_file(storage_root: &Path, dbs: &BTreeSet<String>) -> Result
         f.sync_data()?;
     }
     fs::rename(&tmp, &path)?;
-    if let Ok(df) = fs::File::open(storage_root) {
-        let _ = df.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(storage_root);
     Ok(bytes)
 }
 
@@ -2831,7 +2827,7 @@ impl TrajectDb {
                     &identity,
                     config.node_id.as_bytes(),
                 )?;
-                fs::File::open(&storage_root)?.sync_all()?;
+                crate::storage::kernel_io::sync_dir(&storage_root)?;
             }
         }
         // Sweep any orphaned `.backup-pins-*.tmp` directories and `.spill/q_*` query spill dirs
@@ -2995,7 +2991,7 @@ impl TrajectDb {
             key_ring.as_ref(),
         )?;
         let iceberg_dir = storage_root.join("iceberg_catalog");
-        let warehouse_uri = format!("file://{}", iceberg_dir.display());
+        let warehouse_uri = crate::storage::iceberg::local_file_uri(&iceberg_dir);
         let iceberg_catalog = Arc::new(IcebergRestCatalog::open(&iceberg_dir, warehouse_uri)?);
         let external_tables = Arc::new(ExternalTableRegistry::open(&storage_root)?);
 
@@ -3766,9 +3762,8 @@ impl TrajectDb {
             // `lww_reconciled` so disk state is always strictly consistent.
             if fs::remove_file(&lww_reconciled_path).is_ok()
                 && let Some(parent) = lww_reconciled_path.parent()
-                && let Ok(dir) = fs::File::open(parent)
             {
-                let _ = dir.sync_all();
+                let _ = crate::storage::kernel_io::sync_dir(parent);
             }
         }
         let lww_derive_needed = !lww_reconciled_path.exists()
@@ -9737,15 +9732,27 @@ impl TrajectDb {
                                                 _ => false,
                                             };
                                         if matched {
+                                            // Names are JSON-escaped; the output is unchanged
+                                            // for names that need no escaping.
+                                            let mut trigger = String::new();
+                                            crate::codec::json::write_escaped_str(
+                                                &trig.trigger_name,
+                                                &mut trigger,
+                                            );
+                                            let mut tool = String::new();
+                                            crate::codec::json::write_escaped_str(
+                                                &sp.tool_name,
+                                                &mut tool,
+                                            );
                                             pending_cdc.push((
                                                 trig.notify_channel.clone(),
                                                 format!(
-                                                    r#"{{"trigger":"{}","trace_id":"{}","span_id":"{}","status":"{}","tool":"{}"}}"#,
-                                                    trig.trigger_name,
+                                                    r#"{{"trigger":{},"trace_id":"{}","span_id":"{}","status":"{}","tool":{}}}"#,
+                                                    trigger,
                                                     sp.trace_id.to_hex(),
                                                     sp.span_id.to_hex(),
                                                     sp.status.as_str(),
-                                                    sp.tool_name
+                                                    tool
                                                 ),
                                             ));
                                         }
@@ -9851,15 +9858,24 @@ impl TrajectDb {
                                     _ => false,
                                 };
                                 if matched {
+                                    // Names are JSON-escaped; the output is unchanged for
+                                    // names that need no escaping.
+                                    let mut trigger = String::new();
+                                    crate::codec::json::write_escaped_str(
+                                        &trig.trigger_name,
+                                        &mut trigger,
+                                    );
+                                    let mut tool = String::new();
+                                    crate::codec::json::write_escaped_str(&sp.tool_name, &mut tool);
                                     pending_cdc.push((
                                         trig.notify_channel.clone(),
                                         format!(
-                                            r#"{{"trigger":"{}","trace_id":"{}","span_id":"{}","status":"{}","tool":"{}"}}"#,
-                                            trig.trigger_name,
+                                            r#"{{"trigger":{},"trace_id":"{}","span_id":"{}","status":"{}","tool":{}}}"#,
+                                            trigger,
                                             sp.trace_id.to_hex(),
                                             sp.span_id.to_hex(),
                                             sp.status.as_str(),
-                                            sp.tool_name
+                                            tool
                                         ),
                                     ));
                                 }
@@ -18659,12 +18675,11 @@ impl TrajectDb {
                 }
             }
             drop(restored_db);
-            fs::File::open(&stage)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(&stage)?;
             // A directory rename cannot overwrite a non-empty destination, even if another
             // process populated it after validation.
             fs::rename(&stage, &dst)?;
-            #[cfg(unix)]
-            fs::File::open(parent)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(parent)?;
             Ok(replayed)
         })();
         if result.is_err() {
@@ -19437,9 +19452,7 @@ impl TrajectDb {
                 save_ivf_exclusions_atomic(&data_dir, &pending, journal_kr.as_ref())?;
             }
             fs::rename(&tmp_tivf_path, &tivf_path)?;
-            if let Ok(df) = fs::File::open(&idx_dir) {
-                let _ = df.sync_all();
-            }
+            let _ = crate::storage::kernel_io::sync_dir(&idx_dir);
             let built = Arc::new(IvfVectorIndex::open_with_keyring(
                 &tivf_path,
                 eff_cfg.key_ring.clone(),
@@ -24730,7 +24743,7 @@ fn persist_replicated_lsn(wal_dir: &Path, lsn: u64) -> Result<()> {
         f.sync_data()?;
     }
     fs::rename(&tmp, &dst)?;
-    fs::File::open(wal_dir)?.sync_all()?;
+    crate::storage::kernel_io::sync_dir(wal_dir)?;
     Ok(())
 }
 
@@ -25346,8 +25359,7 @@ fn snapshot_pitr_base_locked(data_dir: &Path, base_lsn: u64) -> Result<()> {
         if had_prev {
             let _ = fs::remove_dir_all(&backup_dir);
         }
-        #[cfg(unix)]
-        let _ = fs::File::open(data_dir).and_then(|d| d.sync_all());
+        let _ = crate::storage::kernel_io::sync_dir(data_dir);
         Ok(())
     })();
     if res.is_err() {
@@ -25381,10 +25393,7 @@ fn write_watermark_atomic(path: &Path, value: &str) -> Result<()> {
         f.sync_data()?;
     }
     fs::rename(&tmp_path, path)?;
-    #[cfg(unix)]
-    if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(parent);
     Ok(())
 }
 
@@ -25421,10 +25430,8 @@ fn save_secondary_fulltext_index(
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Some(p) = path.parent()
-        && let Ok(df) = fs::File::open(p)
-    {
-        let _ = df.sync_all();
+    if let Some(p) = path.parent() {
+        let _ = crate::storage::kernel_io::sync_dir(p);
     }
     Ok(())
 }
@@ -25486,10 +25493,8 @@ fn save_secondary_vector_index(
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Some(p) = path.parent()
-        && let Ok(df) = fs::File::open(p)
-    {
-        let _ = df.sync_all();
+    if let Some(p) = path.parent() {
+        let _ = crate::storage::kernel_io::sync_dir(p);
     }
     Ok(())
 }
@@ -25855,10 +25860,8 @@ fn write_lww_marker_durable(path: &Path) -> std::io::Result<()> {
         std::io::Write::write_all(&mut f, b"1")?;
         f.sync_all()?;
     }
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
+    if let Some(parent) = path.parent() {
+        let _ = crate::storage::kernel_io::sync_dir(parent);
     }
     Ok(())
 }
@@ -25894,9 +25897,8 @@ fn persist_lww_unreconciled_marker(unreconciled_path: &Path, reconciled_path: &P
     if reconciled_path.exists()
         && fs::remove_file(reconciled_path).is_ok()
         && let Some(parent) = reconciled_path.parent()
-        && let Ok(dir) = fs::File::open(parent)
     {
-        let _ = dir.sync_all();
+        let _ = crate::storage::kernel_io::sync_dir(parent);
     }
 }
 
@@ -25934,10 +25936,8 @@ fn clear_lww_dedup_after_full_reconcile(db: &DbInner) {
     }
     match fs::remove_file(&db.lww_unreconciled_path) {
         Ok(()) => {
-            if let Some(parent) = db.lww_unreconciled_path.parent()
-                && let Ok(dir) = fs::File::open(parent)
-            {
-                let _ = dir.sync_all();
+            if let Some(parent) = db.lww_unreconciled_path.parent() {
+                let _ = crate::storage::kernel_io::sync_dir(parent);
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -26875,9 +26875,7 @@ fn save_ivf_exclusions_atomic(
             f.sync_data()?;
         }
         fs::rename(&tmp_path, &path)?;
-        if let Ok(dir_f) = fs::File::open(data_dir) {
-            let _ = dir_f.sync_all();
-        }
+        let _ = crate::storage::kernel_io::sync_dir(data_dir);
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -27161,9 +27159,7 @@ fn save_ivf_coverage_with_lsn(
         f.sync_all()?;
     }
     fs::rename(&tmp, &path)?;
-    if let Ok(dir_f) = fs::File::open(&idx_dir) {
-        let _ = dir_f.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(&idx_dir);
     Ok(())
 }
 
@@ -27257,9 +27253,7 @@ fn clear_ivf_exclusions(data_dir: &Path) -> Result<()> {
     let path = ivf_exclusions_path(data_dir);
     if path.exists() {
         fs::remove_file(&path)?;
-        if let Ok(dir_f) = fs::File::open(data_dir) {
-            let _ = dir_f.sync_all();
-        }
+        let _ = crate::storage::kernel_io::sync_dir(data_dir);
     }
     Ok(())
 }
@@ -27873,6 +27867,17 @@ fn restore_stateless_catalog_bundle(
             if rel.is_empty() || rel.contains("..") || rel.starts_with('/') {
                 continue;
             }
+            // On Windows `join` replaces `storage_root` when `rel` names a drive (`C:\x`, `C:x`),
+            // a share (`\\srv\share\x`) or a path rooted at `\`, and `:` also names an NTFS
+            // stream, so only plain relative components are restored there.
+            #[cfg(windows)]
+            if rel.contains(':')
+                || !Path::new(rel)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                continue;
+            }
             let Some(b64) = b64_val.as_str() else {
                 continue;
             };
@@ -27892,6 +27897,12 @@ fn restore_stateless_catalog_bundle(
                 continue;
             };
             if fname.is_empty() || fname.contains("..") || fname.contains('/') {
+                continue;
+            }
+            // Windows also reads `\` as a separator and `:` as a drive or an NTFS stream, so
+            // either would let the write leave `mv_states` or land in a stream.
+            #[cfg(windows)]
+            if fname.contains('\\') || fname.contains(':') {
                 continue;
             }
             let dest = mv_states_dir.join(fname);
@@ -29166,9 +29177,7 @@ fn atomic_write_kms_file(dir: &Path, dst: &Path, data: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Ok(df) = fs::File::open(dir) {
-        let _ = df.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(dir);
     Ok(())
 }
 
@@ -37286,6 +37295,36 @@ mod tests {
             status: SpanStatus::Ok,
             ..Span::default()
         }
+    }
+
+    /// A new data directory is created, written, flushed, closed and reopened, which runs the
+    /// directory flushes on that path (WAL segment creation, segment and manifest publish). Only
+    /// portable APIs are used, so the Windows unit-test job runs it as well.
+    #[test]
+    fn fresh_data_dir_write_flush_reopen_reads_back() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "fresh_data_dir_reopen_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let trace_id = TraceId::new_random();
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir))?;
+            db.ingest_spans(vec![make_test_span(trace_id, "reopen", 1)])?;
+            // The first span reaches a segment before the reopen; the second is written after
+            // the flush.
+            db.flush()?;
+            db.ingest_spans(vec![make_test_span(trace_id, "reopen", 2)])?;
+        }
+        let db = TrajectDb::open(DbConfig::new(&dir))?;
+        let res = db.query("SELECT name FROM spans")?;
+        let mut names: Vec<&str> =
+            res.rows.iter().filter_map(|row| row.first()?.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["op_1", "op_2"]);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// TRA-53: stateless mode uploads each `.seen.<seq>.sst` once, keyed by its file name plus

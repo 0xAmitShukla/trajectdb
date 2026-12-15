@@ -333,7 +333,7 @@ impl TrajectDb {
             for file in ["fulltext.tidx", "vectors.thnsw", "watermark.lsn"] {
                 fs::rename(stage.0.join(file), dir.join(file))?;
             }
-            fs::File::open(dir)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(dir)?;
             indexes.dirty = false;
             drop(indexes);
             drop(db);

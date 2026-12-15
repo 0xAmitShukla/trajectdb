@@ -6887,9 +6887,7 @@ impl MerkleDagStore {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
-        if let Ok(df) = File::open(&self.dir) {
-            let _ = df.sync_all();
-        }
+        let _ = crate::storage::kernel_io::sync_dir(&self.dir);
         self.compaction_log = OpenOptions::new()
             .create(true)
             .read(true)
@@ -7878,7 +7876,7 @@ impl MerkleDagStore {
                 .read(true)
                 .write(true)
                 .open(p)?;
-            File::open(&self.dir)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(&self.dir)?;
             self.active_pack_len = 0;
         }
         Ok(())
@@ -8211,7 +8209,7 @@ fn write_pack_idx_from_packfile(dir: &Path, pack_id: u32) -> Result<()> {
         out.sync_data()?;
     }
     fs::rename(&tmp, &dst)?;
-    if let Ok(df) = File::open(dir) {
+    if let Ok(df) = crate::storage::kernel_io::DirSync::open(dir) {
         df.sync_all()?;
     }
     Ok(())
@@ -8974,7 +8972,7 @@ fn write_checkpoint_meta(dir: &Path, cp: &MerkleIndexCheckpoint) -> Result<()> {
         f.sync_data()?;
     }
     fs::rename(&tmp_path, &final_path)?;
-    let _ = File::open(&idx_dir).and_then(|d| d.sync_all());
+    let _ = crate::storage::kernel_io::sync_dir(&idx_dir);
     Ok(())
 }
 

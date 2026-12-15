@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+
+#[path = "support/file_id.rs"]
+mod file_id;
+use file_id::file_id;
 
 struct TempDirGuard(PathBuf);
 
@@ -133,7 +136,7 @@ fn tra279_checkpoint_cadence_unrelated_tenant_and_crash_wal_replay() {
             created_ns: 1,
         };
         db.create_rollup_view(def).expect("create tenant-a view");
-        let ino_before = fs::metadata(&timv_path).expect("timv exists").ino();
+        let ino_before = file_id(&timv_path).expect("timv exists");
 
         // 3. Spans from `tenant-b` (no rollup view) MUST NOT rewrite `incremental_mvs.timv` at all.
         for i in 0..10u64 {
@@ -146,7 +149,7 @@ fn tra279_checkpoint_cadence_unrelated_tenant_and_crash_wal_replay() {
             )])
             .expect("ingest tenant-b");
         }
-        let ino_after_tb = fs::metadata(&timv_path).expect("timv exists").ino();
+        let ino_after_tb = file_id(&timv_path).expect("timv exists");
         assert_eq!(
             ino_before, ino_after_tb,
             "unrelated tenant ingest must not rewrite incremental_mvs.timv"
@@ -164,7 +167,7 @@ fn tra279_checkpoint_cadence_unrelated_tenant_and_crash_wal_replay() {
                 2.0,
             )])
             .expect("ingest tenant-a");
-            let cur_ino = fs::metadata(&timv_path).expect("timv exists").ino();
+            let cur_ino = file_id(&timv_path).expect("timv exists");
             if cur_ino != prev_ino {
                 rewrites += 1;
                 prev_ino = cur_ino;

@@ -1139,7 +1139,12 @@ fn open_copy_write_nofollow(path: &Path) -> Result<File> {
             opts.custom_flags(flags);
         }
     }
-    Ok(opts.open(path)?)
+    #[cfg(windows)]
+    windows_open_reparse_point(&mut opts);
+    let file = opts.open(path)?;
+    #[cfg(windows)]
+    reject_opened_symlink(&file)?;
+    Ok(file)
 }
 
 fn open_copy_read_nofollow(path: &Path) -> Result<File> {
@@ -1153,7 +1158,32 @@ fn open_copy_read_nofollow(path: &Path) -> Result<File> {
             opts.custom_flags(flags);
         }
     }
-    Ok(opts.open(path)?)
+    #[cfg(windows)]
+    windows_open_reparse_point(&mut opts);
+    let file = opts.open(path)?;
+    #[cfg(windows)]
+    reject_opened_symlink(&file)?;
+    Ok(file)
+}
+
+/// Windows counterpart of `O_NOFOLLOW` for `COPY`: `FILE_FLAG_OPEN_REPARSE_POINT` opens a
+/// symlink at the path itself instead of its target, so `COPY` never reads or writes a file
+/// outside the allowed directory through a symlink created after `validate_copy_path`.
+#[cfg(windows)]
+fn windows_open_reparse_point(opts: &mut fs::OpenOptions) {
+    use std::os::windows::fs::OpenOptionsExt;
+    opts.custom_flags(0x0020_0000);
+}
+
+/// Fail when the handle opened with `windows_open_reparse_point` is a symlink.
+#[cfg(windows)]
+fn reject_opened_symlink(file: &File) -> Result<()> {
+    if file.metadata()?.file_type().is_symlink() {
+        return Err(DbError::InvalidArgument(
+            "COPY cannot follow symlinks".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Write query rows to CSV or JSONL file (`COPY ... TO`), strictly confined inside `allowed_dir` with `O_NOFOLLOW`.

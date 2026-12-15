@@ -40,7 +40,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -197,9 +197,7 @@ fn atomic_write_file_0600(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
-    if let Ok(dir_file) = File::open(parent) {
-        let _ = dir_file.sync_all();
-    }
+    let _ = crate::storage::kernel_io::sync_dir(parent);
     Ok(())
 }
 
@@ -233,6 +231,13 @@ fn read_file_bounded_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>> 
         if flags != 0 {
             opts.custom_flags(flags);
         }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT opens a symlink itself rather than its target, so the
+        // regular-file check below rejects it, as O_NOFOLLOW does on Unix.
+        opts.custom_flags(0x0020_0000);
     }
     let mut file = opts.open(path).map_err(DbError::Io)?;
     let meta = file.metadata().map_err(DbError::Io)?;

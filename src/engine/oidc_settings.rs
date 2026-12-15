@@ -35,8 +35,7 @@ impl Location {
         match self {
             Self::Local(path) => {
                 write_atomic_0600(path, bytes)?;
-                #[cfg(unix)]
-                fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
+                crate::storage::kernel_io::sync_dir(path.parent().unwrap_or(Path::new(".")))?;
                 Ok(())
             }
             Self::Object(store, key) => store.put(key, bytes),

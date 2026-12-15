@@ -979,7 +979,7 @@ impl RaftNode {
         self.current_term = term;
         self.voted_for = voted_for;
         if let Some(dir) = &self.persist_dir {
-            File::open(dir)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(dir)?;
         }
         Ok(())
     }
@@ -1027,7 +1027,7 @@ impl RaftNode {
             return Err(e.into());
         }
         if !existed {
-            File::open(dir)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(dir)?;
         }
         Ok(())
     }
@@ -1052,7 +1052,7 @@ impl RaftNode {
             f.sync_data()?;
         }
         fs::rename(&tmp, &dst)?;
-        File::open(dir)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(dir)?;
         Ok(())
     }
 
@@ -1088,7 +1088,7 @@ impl RaftNode {
             f.sync_data()?;
         }
         fs::rename(&tmp, &dst)?;
-        File::open(dir)?.sync_all()?;
+        crate::storage::kernel_io::sync_dir(dir)?;
         Ok(())
     }
 

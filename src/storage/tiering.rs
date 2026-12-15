@@ -282,7 +282,7 @@ impl TierManager {
         }
         fs::rename(&tmp, &self.manifest_path)?;
         if let Some(parent) = self.manifest_path.parent() {
-            File::open(parent)?.sync_all()?;
+            crate::storage::kernel_io::sync_dir(parent)?;
         }
         Ok(())
     }
@@ -420,7 +420,7 @@ pub(crate) fn write_tape_archive_with_hashes(
     }
     fs::rename(&tmp, path)?;
     if let Some(parent) = path.parent()
-        && let Ok(df) = File::open(parent)
+        && let Ok(df) = crate::storage::kernel_io::DirSync::open(parent)
     {
         df.sync_all()?;
     }
@@ -763,7 +763,7 @@ pub(crate) fn restore_tape_archive_checked_with_keyring(
             any_chunk_written = true;
         }
         if let Some(p) = full.parent()
-            && let Err(e) = File::open(p).and_then(|d| d.sync_all())
+            && let Err(e) = crate::storage::kernel_io::sync_dir(p)
         {
             return (Err(e.into()), any_chunk_written, files_written);
         }
