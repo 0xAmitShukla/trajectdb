@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 LOG = logging.getLogger("clickhouse_to_trajectdb")
 
@@ -1417,6 +1417,7 @@ class ClickHouseClient:
         custom_keyset_col: str = "",
         custom_order_cols: Sequence[str] = (),
         custom_tiebreak_cols: Sequence[Tuple[str, str]] = (),
+        custom_order_col_types: Optional[Mapping[str, str]] = None,
     ) -> List[Dict[str, Any]]:
         """Fetch the next batch using ClickHouse `FINAL` and drift-free keyset/deterministic pagination.
 
@@ -1481,7 +1482,11 @@ class ClickHouseClient:
                 order_clause = "ORDER BY " + ", ".join(order_terms)
                 cursor_vals, tie_skip = _parse_custom_order_cursor(last_id, len(order_cols))
                 if cursor_vals is not None:
-                    predicates.append(_build_keyset_ge_predicate(order_cols, cursor_vals))
+                    predicates.append(
+                        _build_keyset_ge_predicate(
+                            order_cols, cursor_vals, col_types=custom_order_col_types
+                        )
+                    )
                     if tie_skip > 0:
                         offset_clause = f"OFFSET {int(tie_skip)}"
                 elif batch_offset > 0:
@@ -1511,6 +1516,10 @@ _CH_TEXT_ORDER_TYPE_RE = re.compile(
 )
 # Plain identifiers, plus dotted `Nested` sub-columns (`n.key`), which are safe inside backticks.
 _CH_TIEBREAK_COL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+# Scalar DateTime / DateTime64 columns (including Nullable / LowCardinality wrappers).
+_CH_DATETIME_TYPE_RE = re.compile(
+    r"^(?:(?:Nullable|LowCardinality)\s*\(\s*)*DateTime(?:64)?\b"
+)
 
 
 def _render_tiebreak_order_term(name: str, ch_type: str) -> str:
@@ -1546,7 +1555,7 @@ def custom_tiebreak_columns(
     return out
 
 
-def _sql_literal_for_keyset(val: Any) -> str:
+def _sql_literal_for_keyset(val: Any, col_type: str = "") -> str:
     """Format a non-NULL Python cursor value as a safe ClickHouse SQL literal."""
     if isinstance(val, bool):
         return "1" if val else "0"
@@ -1556,36 +1565,52 @@ def _sql_literal_for_keyset(val: Any) -> str:
         if math.isnan(val) or math.isinf(val):
             return f"'{escape_sql_literal(str(val))}'"
         return repr(val)
+    if (
+        isinstance(val, str)
+        and col_type
+        and _CH_DATETIME_TYPE_RE.match(col_type.strip())
+    ):
+        parsed_ns = parse_timestamp_to_ns(val)
+        if parsed_ns is not None:
+            utc_ts_lit = escape_sql_literal(format_ns_to_utc_ch_timestamp(parsed_ns))
+            return f"toDateTime64('{utc_ts_lit}', 9, 'UTC')"
     return f"'{escape_sql_literal(str(val))}'"
 
 
-def _build_keyset_ge_predicate(order_cols: Sequence[str], cursor_vals: Sequence[Any]) -> str:
+def _build_keyset_ge_predicate(
+    order_cols: Sequence[str],
+    cursor_vals: Sequence[Any],
+    col_types: Optional[Mapping[str, str]] = None,
+) -> str:
     """Build a NULL-safe lexicographic `>=` predicate matching `ORDER BY c1 ASC NULLS LAST, ...`."""
     if not order_cols or len(order_cols) != len(cursor_vals):
         raise ValueError("order_cols and cursor_vals must be non-empty and have equal length")
 
+    types_map = col_types or {}
+
     def eq_expr(col: str, val: Any) -> str:
         if val is None:
             return f"`{col}` IS NULL"
-        return f"`{col}` = {_sql_literal_for_keyset(val)}"
+        return f"`{col}` = {_sql_literal_for_keyset(val, types_map.get(col, ''))}"
 
     branches: List[str] = []
     n = len(order_cols)
     for i in range(n):
         col = order_cols[i]
         val = cursor_vals[i]
+        col_ty = types_map.get(col, "")
         prefix = [eq_expr(order_cols[j], cursor_vals[j]) for j in range(i)]
         if i == n - 1:
             if val is None:
                 leaf = f"`{col}` IS NULL"
             else:
-                leaf = f"(`{col}` >= {_sql_literal_for_keyset(val)} OR `{col}` IS NULL)"
+                leaf = f"(`{col}` >= {_sql_literal_for_keyset(val, col_ty)} OR `{col}` IS NULL)"
             terms = prefix + [leaf]
             branches.append("(" + " AND ".join(terms) + ")" if len(terms) > 1 else leaf)
         else:
             if val is None:
                 continue
-            leaf = f"(`{col}` > {_sql_literal_for_keyset(val)} OR `{col}` IS NULL)"
+            leaf = f"(`{col}` > {_sql_literal_for_keyset(val, col_ty)} OR `{col}` IS NULL)"
             terms = prefix + [leaf]
             branches.append("(" + " AND ".join(terms) + ")" if len(terms) > 1 else leaf)
 
@@ -1816,6 +1841,7 @@ def migrate_partition(
     custom_keyset_col: str = "",
     custom_order_cols: Sequence[str] = (),
     custom_tiebreak_cols: Sequence[Tuple[str, str]] = (),
+    custom_order_col_types: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, int]:
     kind = table_kind(table)
     stats = {
@@ -1874,6 +1900,7 @@ def migrate_partition(
             custom_keyset_col=custom_keyset_col,
             custom_order_cols=custom_order_cols,
             custom_tiebreak_cols=custom_tiebreak_cols,
+            custom_order_col_types=custom_order_col_types,
         )
         if not raw_rows:
             break
@@ -2131,6 +2158,7 @@ def run_migration(
         custom_keyset_col = ""
         custom_order_cols: List[str] = []
         custom_tiebreak_cols: List[Tuple[str, str]] = []
+        custom_order_col_types: Dict[str, str] = {}
         if kind == "custom":
             col_info = ch.get_table_column_types(table)
             cols = [name for name, _, _ in col_info]
@@ -2160,6 +2188,10 @@ def run_migration(
                         "no 'id' column and no usable sorting-key or identifier columns"
                     )
                 custom_tiebreak_cols = custom_tiebreak_columns(col_info, custom_order_cols)
+                order_col_set = set(custom_order_cols)
+                custom_order_col_types = {
+                    name: ch_type for name, ch_type, _ in col_info if name in order_col_set
+                }
         partition_mode, partitions = ch.discover_partitions(
             table,
             effective_cutoff_ts=effective_cutoff_ts,
@@ -2196,6 +2228,7 @@ def run_migration(
                     custom_keyset_col=custom_keyset_col,
                     custom_order_cols=custom_order_cols,
                     custom_tiebreak_cols=custom_tiebreak_cols,
+                    custom_order_col_types=custom_order_col_types,
                 )
                 t_rows_mig += st["rows_migrated"]
                 t_rows_skip += st["rows_skipped"]
@@ -2220,6 +2253,7 @@ def run_migration(
                         custom_keyset_col,
                         custom_order_cols,
                         custom_tiebreak_cols,
+                        custom_order_col_types,
                     ): pk
                     for pk, nrows in partitions
                 }

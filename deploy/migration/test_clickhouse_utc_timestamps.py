@@ -14,7 +14,9 @@ import datetime as dt
 import http.server
 import importlib.util
 import json
+import re
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.parse
@@ -257,6 +259,316 @@ class TestKeysetPaginationAndCutoffUtc(unittest.TestCase):
             mig.cutoff_predicate_for_table("spans", eff_ns),
             "`start_time` <= toDateTime64('2026-01-02 00:00:00.123456789', 9, 'UTC')",
         )
+
+    def test_custom_table_datetime_keyset_uses_explicit_utc_datetime64_literal(self):
+        captured: List[str] = []
+
+        class StubCustomCH(mig.ClickHouseClient):
+            def query_json_each_row(self, sql: str) -> List[Dict[str, Any]]:
+                captured.append(sql)
+                return []
+
+        ch = StubCustomCH("http://127.0.0.1:8123")
+        for col_type, cursor_ts, expected_lit in [
+            ("DateTime('Asia/Kolkata')", "2026-01-02T00:00:00Z", "2026-01-02 00:00:00.000000000"),
+            (
+                "DateTime64(3, 'Asia/Kolkata')",
+                "2026-01-02T00:00:00.123Z",
+                "2026-01-02 00:00:00.123000000",
+            ),
+            (
+                "Nullable(DateTime64(9, 'Asia/Kolkata'))",
+                "2026-01-02T00:00:00.123456789Z",
+                "2026-01-02 00:00:00.123456789",
+            ),
+        ]:
+            with self.subTest(col_type=col_type):
+                captured.clear()
+                cursor = json.dumps({"k": ["acme", cursor_ts, 7], "s": 1})
+                ch.fetch_batch_keyset(
+                    table="custom_events",
+                    partition_mode="all",
+                    partition_key="all",
+                    batch_size=50,
+                    last_id=cursor,
+                    custom_order_cols=("tenant_id", "event_time", "seq"),
+                    custom_order_col_types={
+                        "tenant_id": "String",
+                        "event_time": col_type,
+                        "seq": "UInt64",
+                    },
+                )
+                self.assertEqual(len(captured), 1)
+                expected_expr = f"toDateTime64('{expected_lit}', 9, 'UTC')"
+                self.assertIn(f"`event_time` > {expected_expr}", captured[0])
+                self.assertIn(f"`event_time` = {expected_expr}", captured[0])
+                self.assertNotIn(f"'{cursor_ts}'", captured[0])
+                self.assertIn("`tenant_id` = 'acme'", captured[0])
+                self.assertIn("`seq` >= 7", captured[0])
+
+    def test_cutoff_ts_end_to_end_include_exclude_parity_with_non_utc_source(self):
+        # Rows stored at exact UTC instants on a simulated Asia/Kolkata ClickHouse server:
+        # 1 ns before cutoff, exactly at cutoff, 1 ns after cutoff, and +5h30m later.
+        cutoff_ns = BASE_NS + 123_456_789
+        source_rows = [
+            {
+                "id": "0000000000000001",
+                "trace_id": "00000000000000000000000000000001",
+                "model": "gpt-4o",
+                "status": "OK",
+                "cost": 0.1,
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "start_ns": cutoff_ns - 1,
+                "end_ns": cutoff_ns + 1_000,
+            },
+            {
+                "id": "0000000000000002",
+                "trace_id": "00000000000000000000000000000002",
+                "model": "gpt-4o",
+                "status": "ERROR",
+                "cost": 0.2,
+                "prompt_tokens": 20,
+                "completion_tokens": 10,
+                "start_ns": cutoff_ns,
+                "end_ns": cutoff_ns + 2_000,
+            },
+            {
+                "id": "0000000000000003",
+                "trace_id": "00000000000000000000000000000003",
+                "model": "gpt-4o",
+                "status": "ERROR",
+                "cost": 0.3,
+                "prompt_tokens": 30,
+                "completion_tokens": 15,
+                "start_ns": cutoff_ns + 1,
+                "end_ns": cutoff_ns + 3_000,
+            },
+            {
+                "id": "0000000000000004",
+                "trace_id": "00000000000000000000000000000004",
+                "model": "gpt-4o",
+                "status": "OK",
+                "cost": 0.4,
+                "prompt_tokens": 40,
+                "completion_tokens": 20,
+                "start_ns": cutoff_ns + IST_SHIFT_NS,
+                "end_ns": cutoff_ns + IST_SHIFT_NS + 4_000,
+            },
+        ]
+
+        def fmt_ch_ts(ns: int, iso_utc: bool) -> str:
+            if iso_utc:
+                return mig.format_ns_to_utc_ch_timestamp(ns).replace(" ", "T") + "Z"
+            return mig.format_ns_to_utc_ch_timestamp(ns + IST_SHIFT_NS)
+
+        class CutoffParityHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                sql = self.rfile.read(length).decode("utf-8")
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                iso_utc = qs.get("date_time_output_format") == ["iso"]
+
+                if "FROM system.parts" in sql:
+                    rows_out: List[Dict[str, Any]] = [
+                        {"partition_key": "all", "total_rows": len(source_rows)}
+                    ]
+                elif "FROM system.columns" in sql:
+                    rows_out = [
+                        {"name": "id", "type": "String", "default_kind": ""},
+                        {"name": "trace_id", "type": "String", "default_kind": ""},
+                        {"name": "start_time", "type": "DateTime64(9, 'Asia/Kolkata')", "default_kind": ""},
+                        {"name": "end_time", "type": "DateTime64(9, 'Asia/Kolkata')", "default_kind": ""},
+                        {"name": "model", "type": "String", "default_kind": ""},
+                    ]
+                else:
+                    matched = list(source_rows)
+                    m_cut = re.search(
+                        r"`start_time` <= toDateTime64\('([^']+)', (\d+), 'UTC'\)", sql
+                    )
+                    if m_cut:
+                        cut_ns = mig.parse_timestamp_to_ns(m_cut.group(1))
+                        assert cut_ns is not None
+                        matched = [r for r in matched if r["start_ns"] <= cut_ns]
+                    m_key = re.search(
+                        r"\(start_time > toDateTime64\('([^']+)', 9, 'UTC'\) OR "
+                        r"\(start_time = toDateTime64\('([^']+)', 9, 'UTC'\) AND id > '([^']+)'\)\)",
+                        sql,
+                    )
+                    if m_key:
+                        c_ns = mig.parse_timestamp_to_ns(m_key.group(1))
+                        assert c_ns is not None and m_key.group(1) == m_key.group(2)
+                        c_id = m_key.group(3)
+                        matched = [
+                            r for r in matched if (r["start_ns"], r["id"]) > (c_ns, c_id)
+                        ]
+                    matched.sort(key=lambda r: (r["start_ns"], r["id"]))
+
+                    if "AS total_rows" in sql:
+                        rows_out = [{"total_rows": len(matched)}]
+                    elif "AS error_count" in sql:
+                        rows_out = [
+                            {"error_count": sum(1 for r in matched if r["status"] == "ERROR")}
+                        ]
+                    elif "AS distinct_traces" in sql:
+                        rows_out = [
+                            {"distinct_traces": len({r["trace_id"] for r in matched})}
+                        ]
+                    elif "GROUP BY model" in sql:
+                        rows_out = (
+                            [
+                                {
+                                    "model": "gpt-4o",
+                                    "cnt": len(matched),
+                                    "total_cost": sum(r["cost"] for r in matched),
+                                    "total_input_tokens": sum(r["prompt_tokens"] for r in matched),
+                                    "total_output_tokens": sum(
+                                        r["completion_tokens"] for r in matched
+                                    ),
+                                }
+                            ]
+                            if matched
+                            else []
+                        )
+                    elif sql.startswith("SELECT * FROM"):
+                        m_lim = re.search(r"\bLIMIT\s+(\d+)", sql)
+                        lim = int(m_lim.group(1)) if m_lim else len(matched)
+                        rows_out = [
+                            {
+                                "id": r["id"],
+                                "trace_id": r["trace_id"],
+                                "model": r["model"],
+                                "status": r["status"],
+                                "cost": r["cost"],
+                                "prompt_tokens": r["prompt_tokens"],
+                                "completion_tokens": r["completion_tokens"],
+                                "start_time": fmt_ch_ts(r["start_ns"], iso_utc),
+                                "end_time": fmt_ch_ts(r["end_ns"], iso_utc),
+                            }
+                            for r in matched[:lim]
+                        ]
+                    else:
+                        rows_out = [
+                            {
+                                "id": r["id"],
+                                "trace_id": r["trace_id"],
+                                "model": r["model"],
+                                "status": r["status"],
+                                "cost": r["cost"],
+                                "prompt_tokens": r["prompt_tokens"],
+                                "completion_tokens": r["completion_tokens"],
+                                "start_ns": str(r["start_ns"]),
+                                "end_ns": str(r["end_ns"]),
+                            }
+                            for r in matched
+                        ]
+
+                payload = (
+                    "\n".join(json.dumps(r) for r in rows_out) + ("\n" if rows_out else "")
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        class InMemoryTDB(mig.TrajectDbClient):
+            def __init__(self) -> None:
+                super().__init__("http://127.0.0.1:4318")
+                self.spans: Dict[str, Dict[str, Any]] = {}
+
+            def ingest_spans_batch(
+                self, spans: Sequence[Dict[str, Any]], idempotency_key: str
+            ) -> Tuple[str, str]:
+                for sp in spans:
+                    self.spans[sp["span_id"]] = dict(sp)
+                return ("", "ok")
+
+            def query_sql(self, sql: str) -> List[Dict[str, Any]]:
+                rows = list(self.spans.values())
+                m_cut = re.search(r"start_time <= '([^']+)'", sql)
+                if m_cut:
+                    cut_ns = mig.parse_timestamp_to_ns(m_cut.group(1))
+                    assert cut_ns is not None
+                    rows = [r for r in rows if r["start_ns"] <= cut_ns]
+                if "AS total_rows" in sql:
+                    return [{"total_rows": len(rows)}]
+                if "AS error_count" in sql:
+                    return [{"error_count": sum(1 for r in rows if r["status"] == "ERROR")}]
+                if "AS distinct_traces" in sql:
+                    return [{"distinct_traces": len({r["trace_id"] for r in rows})}]
+                if "GROUP BY model" in sql:
+                    return (
+                        [
+                            {
+                                "model": "gpt-4o",
+                                "cnt": len(rows),
+                                "total_cost": sum(r["cost_usd"] for r in rows),
+                                "total_input_tokens": sum(r["input_tokens"] for r in rows),
+                                "total_output_tokens": sum(r["output_tokens"] for r in rows),
+                            }
+                        ]
+                        if rows
+                        else []
+                    )
+                m_sid = re.search(r"span_id = '([^']+)'", sql)
+                if m_sid and m_sid.group(1) in self.spans:
+                    return [self.spans[m_sid.group(1)]]
+                return []
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CutoffParityHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            ch = mig.ClickHouseClient(
+                f"http://127.0.0.1:{srv.server_address[1]}", max_retries=1, timeout_secs=5.0
+            )
+            tdb = InMemoryTDB()
+            ist_cutoff = "2026-01-02T05:30:00.123456789+05:30"
+            with tempfile.TemporaryDirectory() as td:
+                journal = mig.CheckpointJournal(Path(td) / "ckpt.sqlite")
+                try:
+                    mig_report = mig.run_migration(
+                        ch=ch,
+                        tdb=tdb,
+                        journal=journal,
+                        tables=["spans"],
+                        batch_size=1,
+                        workers=1,
+                        resume=False,
+                        cutoff_ts=ist_cutoff,
+                        overlap_secs=0,
+                    )
+                finally:
+                    journal.close()
+            self.assertEqual(mig_report["rows_migrated"], 2)
+            self.assertEqual(
+                sorted(tdb.spans.keys()),
+                ["0000000000000001", "0000000000000002"],
+            )
+            self.assertEqual(tdb.spans["0000000000000001"]["start_ns"], cutoff_ns - 1)
+            self.assertEqual(tdb.spans["0000000000000002"]["start_ns"], cutoff_ns)
+
+            diff_report = mig.run_shadow_diff(
+                ch=ch,
+                tdb=tdb,
+                tables=["spans"],
+                sample_size=5,
+                cutoff_ts=ist_cutoff,
+                overlap_secs=0,
+            )
+            self.assertTrue(diff_report["parity_ok"], diff_report)
+            self.assertEqual(diff_report["checks"]["total_row_count"]["clickhouse"], 2)
+            self.assertEqual(diff_report["checks"]["total_row_count"]["trajectdb"], 2)
+            self.assertEqual(diff_report["checks"]["sample_point_lookups"]["matched"], 2)
+            self.assertEqual(diff_report["checks"]["sample_point_lookups"]["mismatches"], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5)
 
 
 class StubShadowCH(mig.ClickHouseClient):
