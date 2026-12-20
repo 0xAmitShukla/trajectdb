@@ -781,6 +781,183 @@ async function testTypedReadHelpersPreserveInt64BigInt(): Promise<void> {
   }
 }
 
+async function testUInt64AboveI64MaxAndSignedStringSerialization(): Promise<void> {
+  const captured: Array<{ url: string; raw: string }> = [];
+  const mock = await startMockServer(async (req, res) => {
+    const raw = (await readBody(req)).toString("utf8");
+    const url = req.url ?? "/";
+    captured.push({ url, raw });
+    if (url.startsWith("/api/v1/alerts/stream")) {
+      const sse = Buffer.from(`event: alert\ndata: {"seq":5}\n\n`);
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Content-Length": sse.length });
+      res.end(sse);
+      return;
+    }
+    const body = Buffer.from(`{"ok":true,"events":[]}`);
+    res.writeHead(200, { "Content-Type": "application/json", "Content-Length": body.length });
+    res.end(body);
+  });
+
+  const clients = [
+    new TrajectClient({ baseUrl: mock.url, maxRetries: 0 }),
+    new DistTrajectClient({ baseUrl: mock.url, maxRetries: 0 }) as unknown as TrajectClient,
+  ];
+  try {
+    for (const client of clients) {
+      captured.length = 0;
+
+      // 1. ingestSpatial4d: UInt64 record_id above i64::MAX must serialize as JSON string,
+      //    while values <= i64::MAX (including leading '+') serialize as exact bare integers.
+      await client.ingestSpatial4d([
+        { record_id: "18446744073709551615", timestamp_ns: "1766000000123456789", x: 1, y: 2, z: 3 },
+        { record_id: 18446744073709551615n, timestamp_ns: 1766000000123456789n, x: 1, y: 2, z: 3 },
+        { record_id: "9223372036854775808", timestamp_ns: "+1766000000123456789", x: 1, y: 2, z: 3 },
+        { record_id: "9223372036854775807", timestamp_ns: "1766000000123456789", x: 1, y: 2, z: 3 },
+        { record_id: "+5", timestamp_ns: "+42", x: 1, y: 2, z: 3 },
+        { record_id: "+18446744073709551615", timestamp_ns: "1766000000123456789", x: 1, y: 2, z: 3 },
+      ]);
+      const spatialIngest = captured.pop()!;
+      assert.equal(spatialIngest.url, "/api/v1/robotics/spatial/ingest");
+      assert.equal(
+        spatialIngest.raw.split(`"record_id":"18446744073709551615"`).length - 1,
+        3,
+        `expected 3 quoted u64::MAX record_id values, got: ${spatialIngest.raw}`
+      );
+      assert.ok(
+        spatialIngest.raw.includes(`"record_id":"9223372036854775808"`),
+        `expected quoted i64::MAX+1 record_id, got: ${spatialIngest.raw}`
+      );
+      assert.ok(
+        spatialIngest.raw.includes(`"record_id":9223372036854775807`),
+        `expected bare i64::MAX record_id, got: ${spatialIngest.raw}`
+      );
+      assert.ok(
+        spatialIngest.raw.includes(`"record_id":5`),
+        `expected '+5' record_id as integer 5, got: ${spatialIngest.raw}`
+      );
+      assert.ok(
+        spatialIngest.raw.includes(`"timestamp_ns":42`),
+        `expected '+42' timestamp_ns as integer 42, got: ${spatialIngest.raw}`
+      );
+      assert.ok(
+        !spatialIngest.raw.includes(`"record_id":18446744073709551615`),
+        `must not emit bare JSON number above i64::MAX: ${spatialIngest.raw}`
+      );
+      assert.ok(
+        !spatialIngest.raw.includes(`"record_id":9223372036854775808`),
+        `must not emit bare JSON number at i64::MAX+1: ${spatialIngest.raw}`
+      );
+
+      // 2. querySpatial4d: t_start_ns / t_end_ns above i64::MAX serialize as JSON strings.
+      await client.querySpatial4d({
+        t_start_ns: "+0",
+        t_end_ns: "18446744073709551615",
+        min_xyz: [0, 0, 0],
+        max_xyz: [1, 1, 1],
+      });
+      const spatialQ1 = captured.pop()!;
+      assert.equal(spatialQ1.url, "/api/v1/robotics/spatial/query");
+      assert.ok(spatialQ1.raw.includes(`"t_start_ns":0`), spatialQ1.raw);
+      assert.ok(spatialQ1.raw.includes(`"t_end_ns":"18446744073709551615"`), spatialQ1.raw);
+
+      await client.querySpatial4d({
+        t_start_ns: "9223372036854775808",
+        t_end_ns: 18446744073709551615n,
+        min_xyz: [0, 0, 0],
+        max_xyz: [1, 1, 1],
+      });
+      const spatialQ2 = captured.pop()!;
+      assert.ok(spatialQ2.raw.includes(`"t_start_ns":"9223372036854775808"`), spatialQ2.raw);
+      assert.ok(spatialQ2.raw.includes(`"t_end_ns":"18446744073709551615"`), spatialQ2.raw);
+
+      // 3. Sibling UInt64 JSON routes: sliceVideo, ingestVideoTrack, and ingestSpan.
+      await client.sliceVideo("cam_0", "+5", "18446744073709551615");
+      const slice1 = captured.pop()!;
+      assert.equal(slice1.url, "/api/v1/robotics/video/slice");
+      assert.ok(slice1.raw.includes(`"start_ns":5`), slice1.raw);
+      assert.ok(slice1.raw.includes(`"end_ns":"18446744073709551615"`), slice1.raw);
+
+      await client.sliceVideo("cam_0", 9223372036854775807n, 18446744073709551615n);
+      const slice2 = captured.pop()!;
+      assert.ok(slice2.raw.includes(`"start_ns":9223372036854775807`), slice2.raw);
+      assert.ok(slice2.raw.includes(`"end_ns":"18446744073709551615"`), slice2.raw);
+
+      await client.ingestVideoTrack("cam_0", "front", Buffer.from([0]), {
+        frame_timestamps_ns: [
+          "+5",
+          "9223372036854775807",
+          "9223372036854775808",
+          "18446744073709551615",
+          18446744073709551615n,
+        ],
+      });
+      const vidIngest = captured.pop()!;
+      assert.equal(vidIngest.url, "/api/v1/robotics/video/ingest");
+      assert.ok(
+        vidIngest.raw.includes(
+          `"frame_timestamps_ns":[5,9223372036854775807,"9223372036854775808","18446744073709551615","18446744073709551615"]`
+        ),
+        vidIngest.raw
+      );
+
+      await client.ingestSpan({
+        trace_id: "3".repeat(32),
+        name: "u64_max_span",
+        start_ns: "18446744073709551615",
+        end_ns: 18446744073709551615n,
+      });
+      const spanReq = captured.pop()!;
+      assert.equal(spanReq.url, "/api/v1/spans");
+      assert.ok(spanReq.raw.includes(`"start_ns":"18446744073709551615"`), spanReq.raw);
+      assert.ok(spanReq.raw.includes(`"end_ns":"18446744073709551615"`), spanReq.raw);
+
+      // 4. Leading '+' decimal strings accepted across other int64/u64 fields.
+      await client.icebergSetRef("ns", "tbl", "b", "+42");
+      const iceReq = captured.pop()!;
+      assert.ok(iceReq.raw.includes(`"snapshot_id":42`), iceReq.raw);
+
+      await client.alertHistory({ since_seq: "+5" });
+      const alertReq = captured.pop()!;
+      assert.ok(alertReq.url.includes("since_seq=5"), alertReq.url);
+
+      await client.queryRollupView("mv", { start_ns: "+10", end_ns: "+18446744073709551615" });
+      const rollupReq = captured.pop()!;
+      assert.ok(
+        rollupReq.url.includes("start_ns=10&end_ns=18446744073709551615"),
+        rollupReq.url
+      );
+
+      await client.recordCompaction({
+        trace_id: "0".repeat(32),
+        compaction_seq: 1,
+        pre_compaction_head: "a".repeat(64),
+        compacted_turn_hashes: ["a".repeat(64)],
+        summary_node_hash: "b".repeat(64),
+        timestamp_ns: "+1766000000123456789",
+      });
+      const compReq = captured.pop()!;
+      assert.ok(compReq.raw.includes(`"timestamp_ns":1766000000123456789`), compReq.raw);
+
+      await client.queryExternalLake({ table_name: "evals", snapshot_id: "+99" });
+      const lakeReq = captured.pop()!;
+      assert.ok(lakeReq.raw.includes(`"snapshot_id":"99"`), lakeReq.raw);
+
+      // 5. Malformed strings still throw RangeError.
+      for (const bad of ["+", "-", "+1.5", "abc"]) {
+        await assert.rejects(
+          () => client.ingestSpatial4d([{ record_id: bad, timestamp_ns: 1, x: 0, y: 0, z: 0 }]),
+          RangeError
+        );
+      }
+    }
+  } finally {
+    for (const client of clients) {
+      client.close();
+    }
+    await mock.close();
+  }
+}
+
 export async function runRetryAndBatchSafetyTests(): Promise<void> {
   await testSlowFirstAttemptThen409ThenReplayCommitsOnce();
   await testExhausted409RaisesAmbiguousWriteError();
@@ -791,6 +968,7 @@ export async function runRetryAndBatchSafetyTests(): Promise<void> {
   await testBatchExportFailureCounterCallbacksAndBoundedClose();
   await testInt64LosslessRoundTripAndReFilter();
   await testTypedReadHelpersPreserveInt64BigInt();
+  await testUInt64AboveI64MaxAndSignedStringSerialization();
   await testEmbeddedQueryRowShapeNormalization();
 }
 

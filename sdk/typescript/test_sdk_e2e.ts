@@ -6,6 +6,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { TrajectClient, newTraceId, openEmbedded, stringifyJsonLossless } from "./trajectdb.ts";
+import { TrajectClient as DistTrajectClient } from "./dist/trajectdb.js";
 // Synchronous and evaluated first: it swaps TMPDIR while it runs (TRA-303).
 import "./test_embedded_limits.ts";
 import "../../tests/embedded_bundle.mts";
@@ -237,6 +238,58 @@ async function main(): Promise<void> {
         `SELECT id, s, u FROM ts_int64_exact WHERE s = ${row.s} AND u = ${row.u}`
       );
       assert.deepEqual(refiltered.rows, [row]);
+    }
+
+    // Live-server UInt64 spatial 4D ingest/query round-trip above i64::MAX (src and dist)
+    const distClient = new DistTrajectClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+      maxRetries: 2,
+    }) as unknown as TrajectClient;
+    try {
+      for (const c of [client, distClient]) {
+        const spatialIngest = await c.ingestSpatial4d([
+          {
+            record_id: "18446744073709551615",
+            timestamp_ns: "1766000000123456789",
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+          },
+          {
+            record_id: 18446744073709551615n,
+            timestamp_ns: 1766000000123456789n,
+            x: 1.5,
+            y: 2.5,
+            z: 3.5,
+          },
+          {
+            record_id: "+5",
+            timestamp_ns: "+1766000000123456789",
+            x: 2.0,
+            y: 3.0,
+            z: 4.0,
+          },
+        ]);
+        assert.equal(spatialIngest.ingested, 3);
+
+        const spatialStr = await c.querySpatial4d({
+          min_xyz: [0, 0, 0],
+          max_xyz: [5, 5, 5],
+          t_start_ns: "+0",
+          t_end_ns: "18446744073709551615",
+        });
+        assert.ok(Number(spatialStr.count) >= 3, `expected >= 3 spatial hits, got: ${stringifyJsonLossless(spatialStr)}`);
+
+        const spatialBig = await c.querySpatial4d({
+          min_xyz: [0, 0, 0],
+          max_xyz: [5, 5, 5],
+          t_start_ns: 0n,
+          t_end_ns: 18446744073709551615n,
+        });
+        assert.ok(Number(spatialBig.count) >= 3, `expected >= 3 spatial hits, got: ${stringifyJsonLossless(spatialBig)}`);
+      }
+    } finally {
+      distClient.close();
     }
 
     // Embedded vs HTTP row-shape parity (:memory: and directory): scalars, GROUP BY, repeated labels

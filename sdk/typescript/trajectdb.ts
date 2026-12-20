@@ -819,6 +819,8 @@ export function stringifyJsonLossless(value: unknown): string {
   return out === undefined ? "null" : out;
 }
 
+const I64_MAX = 9223372036854775807n;
+
 function normalizeInt64Field(value: unknown, field: string): number | bigint | undefined {
   if (value === undefined) return undefined;
   if (typeof value === "bigint") return value;
@@ -830,25 +832,42 @@ function normalizeInt64Field(value: unknown, field: string): number | bigint | u
   }
   if (typeof value === "string") {
     const trimmed = value.trim();
-    if (!/^-?\d+$/.test(trimmed)) {
+    if (!/^[+-]?\d+$/.test(trimmed)) {
       throw new RangeError(
         `${field} must be a decimal integer string, got ${JSON.stringify(value)}`
       );
     }
-    return BigInt(trimmed);
+    return BigInt(trimmed.startsWith("+") ? trimmed.slice(1) : trimmed);
   }
   throw new TypeError(
     `${field} must be a bigint, decimal integer string, or finite number`
   );
 }
 
+/**
+ * Normalize a JSON-body UInt64 field. Values up to `i64::MAX` serialize as
+ * exact unquoted JSON integers, while values above `i64::MAX` serialize as
+ * exact decimal strings so servers whose JSON integer representation is signed
+ * 64-bit parse the full unsigned 64-bit range without float widening.
+ */
+function normalizeUInt64JsonField(
+  value: unknown,
+  field: string
+): number | bigint | string | undefined {
+  const normalized = normalizeInt64Field(value, field);
+  if (typeof normalized === "bigint" && normalized > I64_MAX) {
+    return normalized.toString();
+  }
+  return normalized;
+}
+
 function normalizeSpanPayload(span: SpanPayload): SpanPayload {
   const out: SpanPayload = { ...span };
   if (out.start_ns !== undefined) {
-    out.start_ns = normalizeInt64Field(out.start_ns, "SpanPayload.start_ns");
+    out.start_ns = normalizeUInt64JsonField(out.start_ns, "SpanPayload.start_ns");
   }
   if (out.end_ns !== undefined) {
-    out.end_ns = normalizeInt64Field(out.end_ns, "SpanPayload.end_ns");
+    out.end_ns = normalizeUInt64JsonField(out.end_ns, "SpanPayload.end_ns");
   }
   return out;
 }
@@ -1953,7 +1972,7 @@ export class TrajectClient {
     if (opts.rig_id !== undefined) body.rig_id = opts.rig_id;
     if (opts.frame_timestamps_ns !== undefined) {
       body.frame_timestamps_ns = opts.frame_timestamps_ns.map((ts, i) =>
-        normalizeInt64Field(ts, `IngestVideoTrackOptions.frame_timestamps_ns[${i}]`)
+        normalizeUInt64JsonField(ts, `IngestVideoTrackOptions.frame_timestamps_ns[${i}]`)
       );
     }
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
@@ -1969,8 +1988,8 @@ export class TrajectClient {
   ): Promise<Record<string, unknown>> {
     const body: Record<string, unknown> = {
       track_or_rig: trackOrRig,
-      start_ns: normalizeInt64Field(startNs, "sliceVideo.startNs"),
-      end_ns: normalizeInt64Field(endNs, "sliceVideo.endNs"),
+      start_ns: normalizeUInt64JsonField(startNs, "sliceVideo.startNs"),
+      end_ns: normalizeUInt64JsonField(endNs, "sliceVideo.endNs"),
       format: opts.format ?? "mp4",
     };
     if (opts.tenant_id !== undefined) body.tenant_id = opts.tenant_id;
@@ -1984,7 +2003,7 @@ export class TrajectClient {
   ): Promise<Record<string, unknown>> {
     const normalizedEntries = entries.map((entry, i) => ({
       ...entry,
-      record_id: normalizeInt64Field(entry.record_id, `Spatial4dEntryInput[${i}].record_id`),
+      record_id: normalizeUInt64JsonField(entry.record_id, `Spatial4dEntryInput[${i}].record_id`),
       timestamp_ns: normalizeInt64Field(entry.timestamp_ns, `Spatial4dEntryInput[${i}].timestamp_ns`),
     }));
     const body: Record<string, unknown> = { entries: normalizedEntries };
@@ -1997,12 +2016,12 @@ export class TrajectClient {
     const body: Record<string, unknown> = {
       t_start_ns:
         opts.t_start_ns !== undefined
-          ? normalizeInt64Field(opts.t_start_ns, "QuerySpatial4dOptions.t_start_ns")
+          ? normalizeUInt64JsonField(opts.t_start_ns, "QuerySpatial4dOptions.t_start_ns")
           : 0,
       limit: opts.limit ?? 100,
     };
     if (opts.t_end_ns !== undefined) {
-      body.t_end_ns = normalizeInt64Field(opts.t_end_ns, "QuerySpatial4dOptions.t_end_ns");
+      body.t_end_ns = normalizeUInt64JsonField(opts.t_end_ns, "QuerySpatial4dOptions.t_end_ns");
     }
     if (opts.lat !== undefined) body.lat = opts.lat;
     if (opts.lon !== undefined) body.lon = opts.lon;
