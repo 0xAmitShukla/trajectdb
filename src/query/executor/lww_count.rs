@@ -446,7 +446,7 @@ impl GroupCol {
     }
 
     #[inline]
-    fn read_from_span<'a>(self, sp: &'a Span) -> &'a str {
+    fn read_from_span(self, sp: &Span) -> &str {
         match self {
             Self::Model => sp.model.as_str(),
             Self::Provider => sp.provider.as_str(),
