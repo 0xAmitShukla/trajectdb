@@ -3507,11 +3507,61 @@ pub(crate) fn parse_view_sql_with_dialect(sql: &str) -> Result<(Statement, bool)
     ))
 }
 
+/// Deadline and cancel flag handed to the regex engine so a long match loop stops near
+/// `max_query_ms` or on `KILL QUERY` instead of running to completion. Disabled during
+/// replicated log apply so mixed-timing replicas never diverge on committed entries.
+fn regex_abort_hook_from_qctx(qctx: &QueryExecutionContext) -> Option<RegexAbortHook> {
+    if crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+    {
+        return None;
+    }
+    Some((qctx.deadline, Arc::clone(&qctx.cancel)))
+}
+
+type RegexAbortHook = (Option<Instant>, Arc<AtomicBool>);
+
+/// Install the query's deadline / cancel hook for the current thread (and any scoped pool
+/// helpers spawned from it).
+fn regex_abort_scope_from_qctx(
+    qctx: &QueryExecutionContext,
+) -> Option<crate::query::regex::AbortGuard> {
+    let (deadline, cancel) = regex_abort_hook_from_qctx(qctx)?;
+    Some(crate::query::regex::install_abort(deadline, cancel))
+}
+
+/// Install the query's deadline / cancel hook for one regex call.
+fn regex_abort_scope(ctx: &EvalContext) -> Option<crate::query::regex::AbortGuard> {
+    let (deadline, cancel) = ctx.extras.as_deref()?.regex_abort.as_ref()?;
+    Some(crate::query::regex::install_abort(*deadline, Arc::clone(cancel)))
+}
+
+/// If the regex call was cut short by the deadline or cancel flag, record the matching error
+/// on `ctx` and return true; the caller then discards its partial result.
+fn regex_abort_tripped(ctx: &EvalContext, guard: &Option<crate::query::regex::AbortGuard>) -> bool {
+    if !guard.as_ref().is_some_and(|g| g.tripped()) {
+        return false;
+    }
+    let cancelled = ctx
+        .extras
+        .as_deref()
+        .and_then(|e| e.regex_abort.as_ref())
+        .is_some_and(|(_, c)| c.load(AtomicOrdering::Relaxed));
+    ctx.record_eval_error(if cancelled {
+        DbError::QueryExec("query cancelled by client request".into())
+    } else {
+        DbError::Timeout("query exceeded max_query_ms deadline during regex evaluation".into())
+    });
+    true
+}
+
 fn eval_ctx_extras_from_qctx(qctx: &QueryExecutionContext) -> Option<Box<EvalContextExtras>> {
-    if qctx.pg_dialect || qctx.clickhouse_dialect {
+    let regex_abort = regex_abort_hook_from_qctx(qctx);
+    if qctx.pg_dialect || qctx.clickhouse_dialect || regex_abort.is_some() {
         Some(Box::new(EvalContextExtras {
             pg_dialect: qctx.pg_dialect,
             clickhouse_dialect: qctx.clickhouse_dialect,
+            regex_abort,
             ..EvalContextExtras::default()
         }))
     } else {
@@ -4754,6 +4804,26 @@ pub(crate) enum BindMode {
 
 pub(crate) fn execute_statement_inner(
     db: &TrajectDb,
+    stmt: Statement,
+    active_role: Option<&str>,
+    session_id: &str,
+    qctx: &QueryExecutionContext,
+    binding: BindMode,
+) -> Result<QueryResult> {
+    let _regex_abort_guard = regex_abort_scope_from_qctx(qctx);
+    let res = execute_statement_inner_body(db, stmt, active_role, session_id, qctx, binding)?;
+    if _regex_abort_guard.as_ref().is_some_and(|g| g.tripped()) {
+        return Err(if qctx.cancel.load(AtomicOrdering::Relaxed) {
+            DbError::QueryExec("query cancelled by client request".into())
+        } else {
+            DbError::Timeout("query exceeded max_query_ms deadline during regex evaluation".into())
+        });
+    }
+    Ok(res)
+}
+
+fn execute_statement_inner_body(
+    db: &TrajectDb,
     mut stmt: Statement,
     active_role: Option<&str>,
     session_id: &str,
@@ -4881,6 +4951,7 @@ pub(crate) fn execute_statement_inner(
                     db: Some(db.clone()),
                     active_role: active_role.map(str::to_string),
                     normalize_otel_trace_id: false,
+                    extras: eval_ctx_extras_from_qctx(qctx),
                     ..EvalContext::default()
                 };
                 let eval_setop_ob = |ob: &OrderByItem, row: &[JsonValue]| -> JsonValue {
@@ -5289,6 +5360,14 @@ pub(crate) fn execute_statement_inner(
                         (action_idx + 1) as u32,
                     );
                     let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
+                    // After action 0 commits, clear the regex deadline in both the thread hook
+                    // and `ctx.extras` so a later action is never aborted as a retryable timeout.
+                    let _post_commit_regex_guard = (action_idx > 0)
+                        .then(|| regex_abort_scope_from_qctx(action_qctx))
+                        .flatten();
+                    if action_idx > 0 {
+                        ctx.extras = eval_ctx_extras_from_qctx(action_qctx);
+                    }
                     match action {
                         AlterTableAction::AddColumn {
                             if_not_exists,
@@ -5683,6 +5762,14 @@ pub(crate) fn execute_statement_inner(
                         (action_idx + 1) as u32,
                     );
                     let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
+                    // After action 0 commits, clear the regex deadline in both the thread hook
+                    // and `ctx.extras` so a later action is never aborted as a retryable timeout.
+                    let _post_commit_regex_guard = (action_idx > 0)
+                        .then(|| regex_abort_scope_from_qctx(action_qctx))
+                        .flatten();
+                    if action_idx > 0 {
+                        ctx.extras = eval_ctx_extras_from_qctx(action_qctx);
+                    }
                     match action {
                         AlterTableAction::AddColumn {
                             if_not_exists,
@@ -5873,6 +5960,14 @@ pub(crate) fn execute_statement_inner(
             let mut affected = 0usize;
             for (action_idx, action) in actions.into_iter().enumerate() {
                 let action_qctx = if action_idx == 0 { qctx } else { &post_commit_qctx };
+                // After action 0 commits, clear the regex deadline in both the thread hook
+                // and `ctx.extras` so a later action is never aborted as a retryable timeout.
+                let _post_commit_regex_guard = (action_idx > 0)
+                    .then(|| regex_abort_scope_from_qctx(action_qctx))
+                    .flatten();
+                if action_idx > 0 {
+                    ctx.extras = eval_ctx_extras_from_qctx(action_qctx);
+                }
                 match action {
                     AlterTableAction::AddColumn {
                         column,
@@ -12272,6 +12367,8 @@ struct EvalContextExtras {
     active_actor: Option<String>,
     pg_dialect: bool,
     clickhouse_dialect: bool,
+    /// Query deadline and cancel flag for cooperative regex evaluation.
+    regex_abort: Option<RegexAbortHook>,
     /// `(canonical_rrf_args_key, (trace_id, span_id) -> fused_rrf_score)`
     hybrid_rrf_scores: Option<HybridScoreCache>,
     /// One complete vector of scores per hybrid expression, indexed by filtered row.
@@ -19947,6 +20044,14 @@ fn precompute_dml_subqueries(
     }
     ctx.has_correlated_subqueries = false;
     precompute_subqueries(db, expr, &empty_ctes, ctx, start, active_role, session_id, qctx, 0)?;
+    if crate::query::regex::is_tripped() {
+        return Err(if qctx.cancel.load(AtomicOrdering::Relaxed) {
+            DbError::QueryExec("query cancelled by client request".into())
+        } else {
+            DbError::Timeout("query exceeded max_query_ms deadline during regex evaluation".into())
+        });
+    }
+    qctx.check()?;
     if ctx.has_correlated_subqueries {
         return Err(DbError::InvalidArgument(
             "correlated subqueries are not supported in DELETE/UPDATE/ALTER TABLE DML predicates or assignments"
@@ -28530,12 +28635,15 @@ fn execute_select_leaf_inner(
     }
 
     let caller_id = resolve_caller_identity(db, active_role)?;
+    let regex_abort = regex_abort_hook_from_qctx(qctx);
     let extras = if qctx.active_database.is_some()
         || qctx.active_actor.is_some()
         || qctx.pg_dialect
         || qctx.clickhouse_dialect
+        || regex_abort.is_some()
     {
         Some(Box::new(EvalContextExtras {
+            regex_abort,
             active_database: qctx.active_database.clone(),
             active_actor: qctx.active_actor.clone(),
             pg_dialect: qctx.pg_dialect,
@@ -34109,12 +34217,16 @@ fn execute_select_leaf_inner(
                                         }
                                     }
                                 }
+                                let (_, seg_pruned, seg_scanned) = db
+                                    .custom_tables()
+                                    .explain_segment_counts(&actual_name, &ct_preds, apply_final)
+                                    .unwrap_or((1, 0, 1));
                                 return Ok(QueryResult {
                                     columns: vec![out_col_name],
                                     rows: out_rows,
                                     elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                                    segments_scanned: 1,
-                                    segments_pruned: 0,
+                                    segments_scanned: seg_scanned,
+                                    segments_pruned: seg_pruned,
                                     text_output: None,
                                     extra_json: None,
                                 });
@@ -34798,6 +34910,14 @@ fn execute_select_leaf_inner(
                 };
                 if all_where_pushed && stmt.joins.is_empty() && stmt.array_joins.is_empty() {
                     streamed_where_applied = true;
+                }
+                if let Ok((total, pruned, scanned)) = db
+                    .custom_tables()
+                    .explain_segment_counts(&actual_name, &ct_preds, apply_final)
+                {
+                    plan.segments_total = total;
+                    plan.segments_pruned = pruned;
+                    plan.segments_scanned = scanned;
                 }
                 if schema.allow_extra_columns {
                     let declared: HashSet<String> = cols.iter().cloned().collect();
@@ -38452,7 +38572,11 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         return JsonValue::Null;
                     }
                 };
+                let guard = regex_abort_scope(ctx);
                 let hit = re.is_match(&format_cell(&lv));
+                if regex_abort_tripped(ctx, &guard) {
+                    return JsonValue::Null;
+                }
                 JsonValue::Bool(if negated { !hit } else { hit })
             }
             BinOp::Concat => {
@@ -39153,7 +39277,12 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     ctx.record_eval_error(err);
                     return JsonValue::Null;
                 }
-                JsonValue::String(eval_regexp_replace(&s, &pat, &repl, replace_all, ci))
+                let guard = regex_abort_scope(ctx);
+                let replaced = eval_regexp_replace(&s, &pat, &repl, replace_all, ci);
+                if regex_abort_tripped(ctx, &guard) {
+                    return JsonValue::Null;
+                }
+                JsonValue::String(replaced)
             }
             "IS_DISTINCT_FROM" => {
                 if args.len() < 2 {
@@ -40048,7 +40177,12 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                         return JsonValue::Null;
                     }
                 };
-                JsonValue::Bool(re.is_match(&format_cell(&av)))
+                let guard = regex_abort_scope(ctx);
+                let hit = re.is_match(&format_cell(&av));
+                if regex_abort_tripped(ctx, &guard) {
+                    return JsonValue::Null;
+                }
+                JsonValue::Bool(hit)
             }
             "HASTOKEN" => {
                 if args.len() < 2 {
@@ -41596,12 +41730,12 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     ctx.record_eval_error(err);
                     return JsonValue::Null;
                 }
-                JsonValue::String(
-                    extract_regex_matches(&hay, &pat, 1)
-                        .into_iter()
-                        .next()
-                        .unwrap_or_default(),
-                )
+                let guard = regex_abort_scope(ctx);
+                let found = extract_regex_matches(&hay, &pat, 1);
+                if regex_abort_tripped(ctx, &guard) {
+                    return JsonValue::Null;
+                }
+                JsonValue::String(found.into_iter().next().unwrap_or_default())
             }
             "EXTRACTALL" => {
                 if args.len() < 2 {
@@ -41615,12 +41749,12 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     ctx.record_eval_error(err);
                     return JsonValue::Null;
                 }
-                JsonValue::Array(
-                    extract_regex_matches(&hay, &pat, 1024)
-                        .into_iter()
-                        .map(JsonValue::String)
-                        .collect(),
-                )
+                let guard = regex_abort_scope(ctx);
+                let found = extract_regex_matches(&hay, &pat, 1024);
+                if regex_abort_tripped(ctx, &guard) {
+                    return JsonValue::Null;
+                }
+                JsonValue::Array(found.into_iter().map(JsonValue::String).collect())
             }
             "COUNTMATCHES" => {
                 if args.len() < 2 {
@@ -41634,7 +41768,12 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     ctx.record_eval_error(err);
                     return JsonValue::Null;
                 }
-                JsonValue::Int(extract_regex_matches(&hay, &pat, 10_000).len() as i64)
+                let guard = regex_abort_scope(ctx);
+                let found = extract_regex_matches(&hay, &pat, 10_000);
+                if regex_abort_tripped(ctx, &guard) {
+                    return JsonValue::Null;
+                }
+                JsonValue::Int(found.len() as i64)
             }
             "NOTLIKE" | "NOTILIKE" => {
                 if args.len() < 2 {
@@ -48979,7 +49118,16 @@ fn eval_agg_expr(
                         let ci = matches!(op, BinOp::IRegex | BinOp::NotIRegex);
                         let neg = matches!(op, BinOp::NotRegex | BinOp::NotIRegex);
                         let re = crate::query::regex::LinearRegex::compile(&format_cell(&rv), ci)?;
+                        let guard = regex_abort_scope(ctx);
                         let hit = re.is_match(&format_cell(&lv));
+                        if regex_abort_tripped(ctx, &guard) {
+                            return Err(ctx.take_eval_error().unwrap_or_else(|| {
+                                DbError::Timeout(
+                                    "query exceeded max_query_ms deadline during regex evaluation"
+                                        .into(),
+                                )
+                            }));
+                        }
                         JsonValue::Bool(if neg { !hit } else { hit })
                     }
                 }
@@ -55370,12 +55518,16 @@ fn try_custom_table_fast_agg(
         rows.truncate(lim);
     }
 
+    let (_, seg_pruned, seg_scanned) = db
+        .custom_tables()
+        .explain_segment_counts(table, ct_preds, apply_final)
+        .unwrap_or((1, 0, 1));
     Ok(Some(QueryResult {
         columns: out_names,
         rows,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-        segments_scanned: 1,
-        segments_pruned: 0,
+        segments_scanned: seg_scanned,
+        segments_pruned: seg_pruned,
         text_output: None,
         extra_json: None,
     }))
@@ -55734,12 +55886,16 @@ fn try_execute_ctseg_substr_group_agg(
         rows.truncate(lim);
     }
 
+    let (_, seg_pruned, seg_scanned) = db
+        .custom_tables()
+        .explain_segment_counts(table, ct_preds, apply_final)
+        .unwrap_or((1, 0, 1));
     Ok(Some(QueryResult {
         columns: out_names,
         rows,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-        segments_scanned: 1,
-        segments_pruned: 0,
+        segments_scanned: seg_scanned,
+        segments_pruned: seg_pruned,
         text_output: None,
         extra_json: None,
     }))
@@ -99422,6 +99578,36 @@ fn compute_explain_estimate(
     Ok((actual_name, parts, visible_rows, marks))
 }
 
+/// Real `(total, pruned, scanned)` segment counts of the custom table a `SELECT` reads, from the
+/// same zone-map / bloom decision the scan uses. `None` for `spans` and unknown tables.
+/// `EXPLAIN` and `EXPLAIN ANALYZE` both report these, so the two always agree.
+fn custom_table_explain_segment_counts(
+    db: &TrajectDb,
+    sel: &SelectStmt,
+) -> Option<(usize, usize, usize)> {
+    if matches!(sel.from, TableRef::Spans) {
+        return None;
+    }
+    let tname = sel
+        .from_raw_name
+        .clone()
+        .unwrap_or_else(|| table_ref_name_lower(&sel.from));
+    let actual = resolve_custom_table_name(db, &tname)?;
+    let schema = db.custom_tables().describe_table(&actual).ok()?;
+    let where_clause = sel.where_clause.clone().map(|w| {
+        let query_now_ns = crate::model::ids::now_unix_nanos() as i64;
+        let folded = crate::query::planner::fold_constant_expr(fold_const_vec_casts_and_dt(
+            fold_query_clock_consts(w, query_now_ns),
+        ));
+        factor_common_or_conjuncts(folded)
+    });
+    let (preds, _) =
+        extract_custom_ct_predicates(where_clause.as_ref(), sel.from_alias.as_deref(), &schema);
+    db.custom_tables()
+        .explain_segment_counts(&actual, &preds, sel.final_modifier)
+        .ok()
+}
+
 /// Out-of-line SQL `EXPLAIN` renderer using live corpus statistics, `TIV2` / `.tidx` availability,
 /// and `QueryPlanner::plan_with_stats` so `HybridSearchPlan::explain_summary()` is surfaced cleanly.
 /// For non-admin / RLS-scoped callers, injects RLS predicates and redacts global/segment stats so
@@ -99497,6 +99683,17 @@ fn render_explain_statement(
             );
             plan.uses_columnar_fast_path = fast;
             plan.uses_shredded_attr_subcolumns = !attr_keys.is_empty();
+            if caller.is_admin
+                && let Some((total, pruned, scanned)) =
+                    custom_table_explain_segment_counts(db, &effective_sel)
+            {
+                plan.segments_total = total;
+                plan.segments_pruned = pruned;
+                plan.segments_scanned = scanned;
+                if pruned > 0 {
+                    plan.uses_zonemap = true;
+                }
+            }
             let mut rendered = if caller.is_admin {
                 plan.render_explain()
             } else {

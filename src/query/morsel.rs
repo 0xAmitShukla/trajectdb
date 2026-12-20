@@ -314,10 +314,24 @@ impl ScopedWorkerPool {
         // override (or a test cap) is active, carry the caller's resolved cap over to every task
         // so nested `ct_worker_count()` calls agree with the caller. In the default configuration
         // nothing is pinned and `f` runs unwrapped.
-        match crate::storage::custom_tables::ct_worker_cap_to_pin() {
-            None => self.dispatch_to_helpers(eff_workers, num_tasks, f),
-            Some(cap) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || f(task_idx))
+        let cap = crate::storage::custom_tables::ct_worker_cap_to_pin();
+        let regex_hook = crate::query::regex::current_abort_hook();
+        match (cap, regex_hook) {
+            (None, None) => self.dispatch_to_helpers(eff_workers, num_tasks, f),
+            (cap, regex_hook) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                let _regex_guard = regex_hook.as_ref().map(|(dl, cancel, tripped)| {
+                    crate::query::regex::install_abort_shared(
+                        *dl,
+                        Arc::clone(cancel),
+                        Arc::clone(tripped),
+                    )
+                });
+                match cap {
+                    Some(c) => {
+                        crate::storage::custom_tables::with_pinned_ct_worker_cap(c, || f(task_idx))
+                    }
+                    None => f(task_idx),
+                }
             }),
         }
     }

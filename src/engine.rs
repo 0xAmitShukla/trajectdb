@@ -42149,6 +42149,41 @@ fn select_uses_time_travel_or_external_table(
     false
 }
 
+/// True when `stmt` (looking through `EXPLAIN` wrappers) has no AST-specific credential
+/// formatter, so its log text is the redacted raw SQL, which already carries any `EXPLAIN`
+/// prefix the caller submitted.
+pub(crate) fn explain_leaf_logs_raw_sql(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::Statement;
+    match stmt {
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => explain_leaf_logs_raw_sql(inner),
+        Statement::CreateContinuousAlert { .. }
+        | Statement::CreateRole { .. }
+        | Statement::CreateEncryptionKey { .. }
+        | Statement::RotateEncryptionKey { .. }
+        | Statement::PrepareStmt { .. }
+        | Statement::ExecutePrepared { .. } => false,
+        _ => true,
+    }
+}
+
+/// Log text for an `EXPLAIN` wrapper: the submitted SQL exactly once. A leaf without its own
+/// formatter already yields the full redacted raw SQL (prefix included), so the wrapper prefix
+/// is added only when the leaf was rebuilt from the AST.
+pub(crate) fn explain_wrapped_log_text(
+    prefix: &str,
+    inner: &crate::query::ast::Statement,
+    _raw_sql: &str,
+    inner_text: String,
+) -> String {
+    if explain_leaf_logs_raw_sql(inner) {
+        inner_text
+    } else {
+        format!("{prefix}{inner_text}")
+    }
+}
+
 /// Reconstruct a credential-safe `query_log` string from the parsed AST, unwrapping `EXPLAIN`
 /// and `EXPLAIN ANALYZE` recursively so credentials inside wrapped DDL/prepared statements are
 /// NEVER copied verbatim into `query_log`.
@@ -42158,19 +42193,13 @@ pub(crate) fn format_safe_query_log_full(
 ) -> String {
     match stmt {
         crate::query::ast::Statement::Explain(inner) => {
-            format!("EXPLAIN {}", format_safe_query_log_full(inner, raw_sql))
+            explain_wrapped_log_text("EXPLAIN ", inner, raw_sql, format_safe_query_log_full(inner, raw_sql))
         }
         crate::query::ast::Statement::ExplainAnalyze(inner) => {
-            format!(
-                "EXPLAIN ANALYZE {}",
-                format_safe_query_log_full(inner, raw_sql)
-            )
+            explain_wrapped_log_text("EXPLAIN ANALYZE ", inner, raw_sql, format_safe_query_log_full(inner, raw_sql))
         }
         crate::query::ast::Statement::ExplainEstimate(inner) => {
-            format!(
-                "EXPLAIN ESTIMATE {}",
-                format_safe_query_log_full(inner, raw_sql)
-            )
+            explain_wrapped_log_text("EXPLAIN ESTIMATE ", inner, raw_sql, format_safe_query_log_full(inner, raw_sql))
         }
         crate::query::ast::Statement::CreateContinuousAlert {
             name,

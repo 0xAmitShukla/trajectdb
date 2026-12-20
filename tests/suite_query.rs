@@ -177,3 +177,5 @@ mod tra195_create_retry;
 mod tra287_mv_ingest;
 #[path = "tra287_mv_work_stats.rs"]
 mod tra287_mv_work_stats;
+#[path = "e2e_regex_deadline_explain_and_guardrails.rs"]
+mod e2e_regex_deadline_explain_and_guardrails;

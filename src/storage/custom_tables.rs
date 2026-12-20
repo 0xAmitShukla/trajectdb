@@ -13279,6 +13279,43 @@ impl CustomTableStore {
         Ok(())
     }
 
+    /// Segment totals for `EXPLAIN`: `(total, pruned, scanned)` over the active `.ctseg` segments
+    /// plus a non-empty memtable (always scanned). `pruned` uses the same zone-map / bloom
+    /// decision the scan makes for `preds`; `final_modifier` restricts pruning to `ORDER BY`
+    /// columns for engines with `FINAL` merge semantics, as the real scan does.
+    pub fn explain_segment_counts(
+        &self,
+        table: &str,
+        preds: &[CtColPred],
+        final_modifier: bool,
+    ) -> Result<(usize, usize, usize)> {
+        let guard = self.tables.get(table)?;
+        let state = &*guard;
+        let is_final = final_modifier && state.schema.engine.has_final_merge_semantics();
+        let order_by_low: HashSet<String> = if is_final {
+            state
+                .schema
+                .order_by
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let mem = usize::from(!state.memtable.is_empty());
+        let total = state.segments.len() + mem;
+        if !is_final && !preds.is_empty() && compile_ct_pred_plan(&state.schema, preds).is_none() {
+            return Ok((total, total, 0));
+        }
+        let mut pruned = 0usize;
+        for seg in &state.segments {
+            if !segment_may_match_ct_preds(seg, &state.schema, preds, is_final, &order_by_low) {
+                pruned += 1;
+            }
+        }
+        Ok((total, pruned, total - pruned))
+    }
+
     /// Count how many active `.ctseg` segments of `table` carry a loaded `PgmIndex` sidecar.
     pub fn table_pgm_indexed_segments(&self, table: &str) -> Result<usize> {
         let guard = self.tables.get(table)?;
