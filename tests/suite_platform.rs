@@ -14,6 +14,8 @@ mod concurrency_stress;
 #[cfg(unix)]
 #[path = "e2e_http_scale_admission.rs"]
 mod e2e_http_scale_admission;
+#[path = "e2e_sdk_idempotency_routes.rs"]
+mod e2e_sdk_idempotency_routes;
 #[cfg(unix)]
 #[path = "e2e_tra01_soak_vm_isolation.rs"]
 mod e2e_tra01_soak_vm_isolation;

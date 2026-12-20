@@ -65,6 +65,157 @@ fn request_is_read_only(req: &HttpRequest) -> bool {
     })
 }
 
+/// Allowlist of mutating REST `POST` paths covered by the in-memory `Idempotency-Key` receipt
+/// cache (both on standalone HTTP servers and on Multi-Raft shard-leader proposals).
+pub(crate) fn is_allowlisted_mutating_rest_post(norm_path: &str) -> bool {
+    matches!(
+        norm_path,
+        "/v1/traces"
+            | "/api/v1/spans"
+            | "/api/v1/spans/batch"
+            | "/api/v1/scores"
+            | "/api/v1/annotations"
+            | "/api/v1/memories"
+            | "/api/v1/blobs"
+            | "/api/v1/media"
+            | "/api/v1/media/image"
+            | "/api/v1/computer-use"
+            | "/api/v1/voice/sessions"
+            | "/api/v1/voice/turns"
+            | "/api/v1/robotics/frames"
+            | "/api/v1/robotics/plans"
+            | "/api/v1/robotics/mcap"
+            | "/api/v1/robotics/video/ingest"
+            | "/api/v1/robotics/spatial/ingest"
+            | "/api/v1/robotics/flight-recorder/policy"
+            | "/api/v1/training/per/priorities"
+            | "/api/v1/training/dlpack/export"
+            | "/api/v1/rl/generations"
+            | "/api/v1/rl/signals"
+            | "/api/v1/datasets"
+            | "/api/v1/datasets/promote"
+            | "/api/v1/experiments"
+            | "/api/v1/edge/sync"
+            | "/api/v1/compaction/record"
+            | "/api/v1/branches"
+            | "/api/v1/branches/merge"
+            | "/api/v1/branches/drop"
+            | "/api/v1/alerts"
+            | "/api/v1/alerts/drop"
+            | "/api/v1/streaming/rollups"
+            | "/api/v1/streaming/sources"
+            | "/api/v1/streaming/cdc-sinks"
+            | "/api/v1/cluster/geo/policies"
+            | "/api/v1/lake/external-tables"
+            | "/api/v1/vectors/build"
+            | "/api/v1/admin/flush"
+            | "/api/v1/admin/compact"
+            | "/api/v1/admin/vacuum"
+            | "/api/v1/admin/scrub"
+    ) || norm_path.starts_with("/api/v1/media/tracks")
+        || norm_path.starts_with("/api/v1/replay/")
+        || (norm_path.starts_with("/api/v1/dictionaries/") && norm_path.ends_with("/rows"))
+        || (norm_path.starts_with("/api/v1/iceberg/v1/namespaces/")
+            && norm_path.ends_with("/refs"))
+}
+
+/// Whether replicated apply should bypass the process-local in-memory HTTP receipt cache.
+/// Gated by [`crate::cluster::apply_level::LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS`] so level-1
+/// entries keep exact legacy semantics during mixed-version rolling upgrades.
+#[inline]
+pub(crate) fn skip_process_local_http_receipt(db: &TrajectDb) -> bool {
+    (db.is_multi_raft_replica_guard() || crate::engine::in_replicated_apply())
+        && crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS,
+        )
+}
+
+/// Build the role- and endpoint-scoped `Idempotency-Key` receipt key for a Multi-Raft shard-leader
+/// `ApplyLocalHttpWrite` proposal. Returns `None` for unkeyed, non-POST, read-only SQL, or
+/// non-allowlisted requests.
+pub(crate) fn proposer_http_idempotency_key(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    resolved_role: Option<&str>,
+) -> Option<String> {
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return None;
+    }
+    let raw_key = req
+        .headers
+        .get("idempotency-key")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && s.len() <= 256)?;
+    let role_tag = resolved_role.unwrap_or("_");
+    let norm_path = req.path.trim_end_matches('/');
+    if norm_path == "/mcp" {
+        return Some(format!("{role_tag}|POST|/mcp|{raw_key}"));
+    }
+    if is_allowlisted_mutating_rest_post(norm_path) {
+        if norm_path == "/v1/traces" && req.is_otlp_protobuf() {
+            return Some(format!("{role_tag}|POST|/v1/traces|pb|{raw_key}"));
+        }
+        return Some(format!("{role_tag}|POST|{norm_path}|{raw_key}"));
+    }
+    if request_is_read_only(req) {
+        return None;
+    }
+    if norm_path == "/api/v1/query" {
+        let body_str = std::str::from_utf8(&req.body).ok()?;
+        let val = json::parse(body_str).ok()?;
+        let sql = val.get("query").and_then(|v| v.as_str())?;
+        let stmt = crate::query::parser::parse_query_with_dialect(
+            sql,
+            crate::query::lexer::SqlDialect::Standard,
+        );
+        if stmt
+            .as_ref()
+            .is_ok_and(crate::query::executor::is_read_only_sql_stmt)
+        {
+            return None;
+        }
+        let database = val
+            .get("database")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| parse_query_param(&req.query, "database"))
+            .unwrap_or_else(|| "default".to_string());
+        return Some(format!("{role_tag}|POST|/api/v1/query|{database}|{raw_key}"));
+    }
+    if norm_path.is_empty() {
+        let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
+        if let Some(parsed_insert) = parse_clickhouse_http_insert(&q_param, &req.body) {
+            let table_gen = db.table_idempotency_generation(&parsed_insert.target);
+            return Some(format!(
+                "{role_tag}|POST|/ch-insert/{}|g{table_gen}|{raw_key}",
+                parsed_insert.target
+            ));
+        }
+        let body_str = std::str::from_utf8(&req.body).ok().unwrap_or("");
+        let sql = join_clickhouse_http_sql(q_param, body_str);
+        if sql.trim().is_empty() {
+            return None;
+        }
+        let stmt = crate::query::parser::parse_query_with_dialect(
+            &sql,
+            crate::query::lexer::SqlDialect::ClickHouse,
+        );
+        if stmt
+            .as_ref()
+            .is_ok_and(crate::query::executor::is_read_only_sql_stmt)
+        {
+            return None;
+        }
+        let database = parse_query_param(&req.query, "database")
+            .or_else(|| req.headers.get("x-clickhouse-database").cloned())
+            .unwrap_or_else(|| "default".to_string());
+        return Some(format!("{role_tag}|POST|/ch-sql|{database}|{raw_key}"));
+    }
+    None
+}
+
 pub(crate) fn extract_supplied_api_key(
     req: &HttpRequest,
     is_clickhouse_sql: bool,
@@ -678,16 +829,22 @@ pub fn handle_request_with_principal(
     }
 
     // Native Model Context Protocol (MCP) JSON-RPC 2.0 server (`POST /mcp`) — enforces per-tool RBAC, RLS & Idempotency-Key!
+    // At apply level >= LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS, process-local in-memory receipts are
+    // skipped inside Multi-Raft replicas/replicated apply so committed Raft entries always execute
+    // deterministically across restarts and snapshots (proposer-side receipts deduplicate retries).
     if req.method == "POST" && req.path == "/mcp" {
-        let mcp_idemp = req
-            .headers
-            .get("idempotency-key")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .map(|raw_key| {
-                let role_tag = resolved_role.as_deref().unwrap_or("_");
-                format!("{role_tag}|POST|/mcp|{raw_key}")
-            });
+        let mcp_idemp = if !skip_process_local_http_receipt(db) {
+            req.headers
+                .get("idempotency-key")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .map(|raw_key| {
+                    let role_tag = resolved_role.as_deref().unwrap_or("_");
+                    format!("{role_tag}|POST|/mcp|{raw_key}")
+                })
+        } else {
+            None
+        };
         if let Some(ref ck) = mcp_idemp {
             match db.begin_idempotency(ck) {
                 IdempCheck::Replay(cached) => {
@@ -862,48 +1019,12 @@ pub fn handle_request_with_principal(
         return HttpResponse::error_json(403, "read-only replica: writes are not permitted");
     }
 
-    // Supported ingest POSTs share a bounded in-memory receipt cache with
+    // Supported mutating POSTs share a bounded in-memory receipt cache with
     // SQL writes and MCP. Receipts are neither replicated nor persisted.
-    let is_mutating_post = req.method == "POST"
-        && (matches!(
-            req.path.as_str(),
-            "/v1/traces"
-                | "/api/v1/spans"
-                | "/api/v1/spans/batch"
-                | "/api/v1/scores"
-                | "/api/v1/annotations"
-                | "/api/v1/memories"
-                | "/api/v1/blobs"
-                | "/api/v1/media"
-                | "/api/v1/media/image"
-                | "/api/v1/computer-use"
-                | "/api/v1/voice/sessions"
-                | "/api/v1/voice/turns"
-                | "/api/v1/robotics/frames"
-                | "/api/v1/robotics/plans"
-                | "/api/v1/robotics/mcap"
-                | "/api/v1/robotics/video/ingest"
-                | "/api/v1/robotics/spatial/ingest"
-                | "/api/v1/training/per/priorities"
-                | "/api/v1/rl/signals"
-                | "/api/v1/edge/sync"
-                | "/api/v1/compaction/record"
-                | "/api/v1/branches"
-                | "/api/v1/branches/merge"
-                | "/api/v1/alerts"
-                | "/api/v1/streaming/rollups"
-                | "/api/v1/streaming/sources"
-                | "/api/v1/streaming/cdc-sinks"
-                | "/api/v1/cluster/geo/policies"
-                | "/api/v1/lake/external-tables"
-        ) || req.path.starts_with("/api/v1/media/tracks")
-            || {
-                let np = req.path.trim_end_matches('/');
-                np.starts_with("/api/v1/dictionaries/") && np.ends_with("/rows")
-            }
-            || (req.path.starts_with("/api/v1/iceberg/v1/namespaces/")
-                && req.path.ends_with("/refs")));
+    let norm_path = req.path.trim_end_matches('/');
+    let is_mutating_post = req.method == "POST" && is_allowlisted_mutating_rest_post(norm_path);
     let idemp_composite = if is_mutating_post
+        && !skip_process_local_http_receipt(db)
         && let Some(raw_key) = req
             .headers
             .get("idempotency-key")
@@ -911,7 +1032,7 @@ pub fn handle_request_with_principal(
             .filter(|s| !s.is_empty() && s.len() <= 256)
     {
         let role_tag = resolved_role.as_deref().unwrap_or("_");
-        let ck = format!("{role_tag}|{}|{}|{raw_key}", req.method, req.path);
+        let ck = format!("{role_tag}|{}|{}|{raw_key}", req.method, norm_path);
         match db.begin_idempotency(&ck) {
             IdempCheck::Replay(cached) => {
                 // Reusing an OTLP receipt across encodings must neither ingest again
@@ -5400,7 +5521,11 @@ impl<'a> SqlWriteReceipt<'a> {
         else {
             return Ok(receipt);
         };
-        if req.method != "POST" || db.is_multi_raft_replica_guard() || request_is_read_only(req) {
+        if req.method != "POST"
+            || db.is_multi_raft_replica_guard()
+            || skip_process_local_http_receipt(db)
+            || request_is_read_only(req)
+        {
             return Ok(receipt);
         }
         let stmt = crate::query::parser::parse_query_with_dialect(sql, dialect);
@@ -8870,17 +8995,20 @@ fn handle_clickhouse_http(
         }
 
         let table_gen = db.table_idempotency_generation(&target);
-        let idemp_ck = req
-            .headers
-            .get("idempotency-key")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .map(|k| {
-                format!(
-                    "{}|POST|/ch-insert/{target}|g{table_gen}|{k}",
-                    role.unwrap_or("_")
-                )
-            });
+        let idemp_ck = if !skip_process_local_http_receipt(db) {
+            req.headers
+                .get("idempotency-key")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .map(|k| {
+                    format!(
+                        "{}|POST|/ch-insert/{target}|g{table_gen}|{k}",
+                        role.unwrap_or("_")
+                    )
+                })
+        } else {
+            None
+        };
         if let Some(ref ck) = idemp_ck {
             match db.begin_idempotency(ck) {
                 IdempCheck::Replay(cached) => {

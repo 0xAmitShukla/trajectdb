@@ -5185,6 +5185,24 @@ fn propose_http_write_via_multiraft(
             Ok((400, b))
         }
         Err(DbError::NotFound(msg)) => Ok(multiraft_not_found_reply(msg)),
+        Err(DbError::Conflict(msg)) => {
+            let b = if msg.trim().starts_with('{') {
+                msg.into_bytes()
+            } else if msg.contains("Idempotency-Key") {
+                format!(
+                    r#"{{"error":{},"retry_after_ms":1000}}"#,
+                    JsonValue::String(msg).to_canonical_string()
+                )
+                .into_bytes()
+            } else {
+                format!(
+                    r#"{{"error":{}}}"#,
+                    JsonValue::String(msg).to_canonical_string()
+                )
+                .into_bytes()
+            };
+            Ok((409, b))
+        }
         Err(DbError::PayloadTooLarge(msg)) => Ok((
             413,
             format!(r#"{{"error":{}}}"#, JsonValue::String(msg).to_canonical_string())
@@ -5230,7 +5248,7 @@ fn retry_after_secs(retry_after_ms: u64) -> u64 {
 /// Add a `Retry-After` header to an HTTP 503 whose JSON body has a top-level `retry_after_ms`
 /// and that has no `Retry-After` yet.
 fn add_retry_after_from_json_body(resp: &mut HttpResponse) {
-    if resp.status != 503
+    if (resp.status != 503 && resp.status != 409)
         || resp.stream.is_some()
         || resp.body.first() != Some(&b'{')
         || resp

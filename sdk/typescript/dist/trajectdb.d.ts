@@ -9,16 +9,30 @@
  * - Native spans (10,000+ attributes), OTLP/JSON, Voice, BotX/Robotics, SQL/ATQL,
  *   streaming Arrow IPC (`/api/v1/flight/query`), and Zstd Parquet v2 export!
  */
+export interface BatchSpanProcessorOptions {
+    maxBatchSize?: number;
+    flushIntervalMs?: number;
+    maxQueueSize?: number;
+    onDrop?: (span: SpanPayload) => void;
+    onExportError?: (batch: SpanPayload[], error: unknown) => void;
+}
 export interface TrajectClientOptions {
     baseUrl?: string;
     apiKey?: string;
     timeoutMs?: number;
     maxRetries?: number;
     backoffBaseMs?: number;
+    backoffMaxMs?: number;
     caCertPath?: string;
     clientCertPath?: string;
     clientKeyPath?: string;
     rejectUnauthorized?: boolean;
+    batchExport?: boolean;
+    batchSize?: number;
+    batchFlushMs?: number;
+    maxQueueSize?: number;
+    onDrop?: (span: SpanPayload) => void;
+    onExportError?: (batch: SpanPayload[], error: unknown) => void;
 }
 export interface SpanPayload {
     trace_id: string;
@@ -33,8 +47,8 @@ export interface SpanPayload {
     kind?: string;
     model?: string;
     tool_name?: string;
-    start_ns?: number;
-    end_ns?: number;
+    start_ns?: number | bigint | string;
+    end_ns?: number | bigint | string;
     status?: "OK" | "ERROR" | "UNSET";
     input_tokens?: number;
     output_tokens?: number;
@@ -136,7 +150,7 @@ export interface CompactionEdgePayload {
     post_compaction_first_hash?: string | null;
     pre_tokens?: number;
     summary_tokens?: number;
-    timestamp_ns?: number;
+    timestamp_ns?: number | bigint | string;
     strategy?: string;
     metadata?: Record<string, string>;
 }
@@ -175,7 +189,7 @@ export interface CreateContinuousAlertOptions {
 }
 export interface AlertHistoryOptions {
     limit?: number;
-    since_seq?: number;
+    since_seq?: number | bigint | string;
     tenant_id?: string;
 }
 export interface IngestMcapOptions {
@@ -214,7 +228,7 @@ export interface DlpackExportOptions {
 export interface IngestVideoTrackOptions {
     rig_id?: string;
     codec?: "h264" | "h265" | "av1" | string;
-    frame_timestamps_ns?: (number | string)[];
+    frame_timestamps_ns?: (number | bigint | string)[];
     tenant_id?: string;
 }
 export interface SliceVideoOptions {
@@ -228,8 +242,8 @@ export interface Spatial4dBBoxInput {
     max_xyz?: [number, number, number];
 }
 export interface Spatial4dEntryInput {
-    record_id: number | string;
-    timestamp_ns: number | string;
+    record_id: number | bigint | string;
+    timestamp_ns: number | bigint | string;
     lat?: number;
     lon?: number;
     alt_m?: number;
@@ -245,8 +259,8 @@ export interface QuerySpatial4dOptions {
     radius_m?: number;
     min_xyz?: [number, number, number];
     max_xyz?: [number, number, number];
-    t_start_ns?: number | string;
-    t_end_ns?: number | string;
+    t_start_ns?: number | bigint | string;
+    t_end_ns?: number | bigint | string;
     limit?: number;
     tenant_id?: string;
 }
@@ -295,8 +309,8 @@ export interface CreateRollupViewOptions {
     if_not_exists?: boolean;
 }
 export interface QueryRollupViewOptions {
-    start_ns?: number | string;
-    end_ns?: number | string;
+    start_ns?: number | bigint | string;
+    end_ns?: number | bigint | string;
     tenant_id?: string;
 }
 export interface RegisterStreamSourceOptions {
@@ -339,6 +353,10 @@ export interface QueryExternalLakeOptions {
     as_of_timestamp_ms?: number | string | bigint;
     tenant_id?: string;
 }
+export declare function parseRetryAfterMs(value: string | string[] | undefined, maxMs?: number, nowMs?: number): number | undefined;
+export declare function parseJsonLossless(raw: string): unknown;
+export declare function stringifyJsonLossless(value: unknown): string;
+export declare function normalizeQueryResponseRows<Row = Record<string, unknown>>(resp: QueryResponse<unknown>): QueryResponse<Row>;
 export declare function newTraceId(): string;
 export declare function newSpanId(): string;
 export declare class TrajectHttpError extends Error {
@@ -347,16 +365,66 @@ export declare class TrajectHttpError extends Error {
     readonly path: string;
     constructor(status: number, body: string, path: string);
 }
+export declare class AmbiguousWriteError extends Error {
+    readonly idempotencyKey: string;
+    readonly idempotency_key: string;
+    readonly path: string;
+    readonly status?: number;
+    readonly body?: string;
+    readonly cause?: unknown;
+    constructor(message: string, opts: {
+        idempotencyKey: string;
+        path: string;
+        status?: number;
+        body?: string;
+        cause?: unknown;
+    });
+}
+export declare class BatchSpanProcessor {
+    private readonly client;
+    private readonly maxBatchSize;
+    private readonly flushIntervalMs;
+    private readonly maxQueueSize;
+    private readonly onDrop?;
+    private readonly onExportError?;
+    private readonly queue;
+    private timer?;
+    private activeDrain?;
+    private activeAbort?;
+    private closed;
+    exportedSpans: number;
+    droppedSpans: number;
+    failedSpans: number;
+    constructor(client: TrajectClient, opts?: BatchSpanProcessorOptions);
+    get exported_spans(): number;
+    get dropped_spans(): number;
+    get failed_spans(): number;
+    enqueue(span: SpanPayload): boolean;
+    flush(timeoutMs?: number): Promise<void>;
+    close(timeoutMs?: number): Promise<void>;
+    shutdown(timeoutMs?: number): Promise<void>;
+}
 export declare class TrajectClient {
     private readonly url;
     private readonly apiKey?;
     private readonly timeoutMs;
     private readonly maxRetries;
     private readonly backoffBaseMs;
+    private readonly backoffMaxMs;
     private readonly httpAgent?;
     private readonly httpsAgent?;
+    readonly batchProcessor?: BatchSpanProcessor;
     constructor(opts?: TrajectClientOptions);
+    get failedSpans(): number;
+    get droppedSpans(): number;
+    enqueueSpan(span: SpanPayload): boolean;
     close(): void;
+    closeAsync(timeoutMs?: number): Promise<void>;
+    /** @internal */
+    _ingestSpansInternal(spans: SpanPayload[], opts?: {
+        signal?: AbortSignal;
+        timeoutMs?: number;
+    }): Promise<Record<string, unknown>>;
     private requestRaw;
     health(): Promise<Record<string, unknown>>;
     ingestSpan(span: SpanPayload): Promise<Record<string, unknown>>;
@@ -402,14 +470,14 @@ export declare class TrajectClient {
     exportRlvrDlpackShm(ringPath: string, opts?: DlpackExportOptions): Promise<Record<string, unknown>>;
     getAttestationPublicKey(): Promise<Record<string, unknown>>;
     ingestVideoTrack(trackId: string, cameraName: string, rawData: Buffer | Uint8Array | string, opts?: IngestVideoTrackOptions): Promise<Record<string, unknown>>;
-    sliceVideo(trackOrRig: string, startNs: number | string, endNs: number | string, opts?: SliceVideoOptions): Promise<Record<string, unknown>>;
+    sliceVideo(trackOrRig: string, startNs: number | bigint | string, endNs: number | bigint | string, opts?: SliceVideoOptions): Promise<Record<string, unknown>>;
     ingestSpatial4d(entries: Spatial4dEntryInput[], tenantId?: string): Promise<Record<string, unknown>>;
     querySpatial4d(opts: QuerySpatial4dOptions): Promise<Record<string, unknown>>;
     updateTrainingPriorities(updatesOrOpts: TrainingPriorityUpdate[] | UpdateTrainingPrioritiesOptions, tenantId?: string): Promise<Record<string, unknown>>;
     samplePerBatch(opts?: SamplePerBatchOptions): Promise<Record<string, unknown>>;
     streamGrpoBatches(opts?: StreamGrpoBatchesOptions): Promise<Record<string, unknown>>;
     trainingStreamStats(tenantId?: string): Promise<Record<string, unknown>>;
-    icebergSetRef(namespace: string, table: string, refName: string, snapshotId: number | string, opts?: IcebergSetRefOptions): Promise<Record<string, unknown>>;
+    icebergSetRef(namespace: string, table: string, refName: string, snapshotId: number | bigint | string, opts?: IcebergSetRefOptions): Promise<Record<string, unknown>>;
     icebergRemoveRef(namespace: string, table: string, refName: string): Promise<Record<string, unknown>>;
     verifyCompliance(): Promise<Record<string, unknown>>;
     createRollupView(name: string, opts: CreateRollupViewOptions): Promise<Record<string, unknown>>;
@@ -509,8 +577,8 @@ export declare class EmbeddedTrajectDb {
     private assertOpen;
     private runCli;
     ingestSpans(spans: SpanPayload[]): void;
-    query(sql: string): QueryResponse;
-    stats(): QueryResponse;
+    query<Row = unknown[]>(sql: string): QueryResponse<Row>;
+    stats(): QueryResponse<unknown[]>;
     save(): void;
     close(): void;
 }
