@@ -1464,9 +1464,14 @@ fn test_th13528_legacy_manifest_deferred_purge_migrates_to_encrypted_ledger() {
         ],
     );
 
-    // Inject legacy plaintext `deferred_purge_*` lines into MANIFEST as produced by pre-v1.10.0.
+    // Inject legacy plaintext `deferred_purge_*` lines into a genuine footerless pre-v1.10.0 MANIFEST.
     let manifest_p = dir.join("segments").join("MANIFEST");
-    let mut m = fs::read_to_string(&manifest_p).unwrap();
+    let mut m: String = fs::read_to_string(&manifest_p)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("checksum_blake3="))
+        .map(|l| format!("{l}\n"))
+        .collect();
     m.push_str(&format!(
         "deferred_purge_user={victim_user}\ndeferred_purge_trace={}\n",
         victim_trace.to_hex()
