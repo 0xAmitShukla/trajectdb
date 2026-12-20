@@ -3977,6 +3977,8 @@ impl SnapshotCatalogPart {
 struct StreamCatalogImport {
     mv: Option<crate::storage::materialized_views::MvStateImport>,
     dict: Option<crate::storage::dictionaries::DictStateImport>,
+    table_id_remap: HashMap<String, String>,
+    dict_json_installed: bool,
 }
 
 impl SnapshotStreamChunk {
@@ -5797,10 +5799,106 @@ fn classify_local_http_write_response(
 /// schema-evolution post-condition was already applied locally (e.g. crash/restart replay
 /// before `applied_index.state` was checkpointed, or follower log catch-up replay).
 fn is_idempotent_ddl_replay_applied(db: &TrajectDb, sql: &str, err: &DbError) -> bool {
-    use crate::query::ast::{AlterTableAction, Statement};
     let Ok(stmt) = crate::query::parser::parse_query(sql) else {
         return false;
     };
+    is_idempotent_ddl_replay_applied_stmt(db, stmt, err)
+}
+
+fn extract_local_http_sql(req: &HttpRequest) -> Option<(String, crate::query::lexer::SqlDialect)> {
+    let method = req.method.to_ascii_uppercase();
+    let path = req.path.trim_end_matches('/');
+    let is_clickhouse_sql = (method == "POST" || method == "GET") && path.is_empty();
+    let is_rest_sql = method == "POST" && path == "/api/v1/query";
+    if !is_rest_sql && !is_clickhouse_sql {
+        return None;
+    }
+    let sql_text = if is_rest_sql {
+        std::str::from_utf8(&req.body)
+            .ok()
+            .map(|s| match json::parse(s) {
+                Ok(v) => v
+                    .get("query")
+                    .or_else(|| v.get("sql"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                Err(_) => s.trim().to_string(),
+            })
+            .unwrap_or_default()
+    } else {
+        let qp = crate::server::routes::parse_query_param(&req.query, "query");
+        let body_txt = std::str::from_utf8(&req.body).unwrap_or("").trim();
+        match qp {
+            Some(q) if body_txt.is_empty() => q,
+            Some(q) => format!("{q}\n{body_txt}"),
+            None => body_txt.to_string(),
+        }
+    };
+    let trimmed = sql_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dialect = if is_clickhouse_sql
+        || req.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                && v.trim().eq_ignore_ascii_case("clickhouse")
+        })
+    {
+        crate::query::lexer::SqlDialect::ClickHouse
+    } else {
+        crate::query::lexer::SqlDialect::Standard
+    };
+    Some((trimmed.to_string(), dialect))
+}
+
+fn is_idempotent_http_ddl_replay_applied(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    resp_status: u16,
+    err: &DbError,
+) -> bool {
+    if !matches!(resp_status, 403 | 404) {
+        return false;
+    }
+    let Some((sql, dialect)) = extract_local_http_sql(req) else {
+        return false;
+    };
+    let Ok(crate::query::ast::Statement::DropDictionary { name, .. }) =
+        crate::query::parser::parse_query_with_dialect(&sql, dialect)
+    else {
+        return false;
+    };
+    let qualified_name = if !name.contains('.') {
+        match crate::server::routes::parse_query_param(&req.query, "database") {
+            Some(db_name) if !db_name.is_empty() && !db_name.eq_ignore_ascii_case("default") => {
+                format!("{db_name}.{name}")
+            }
+            _ => name.clone(),
+        }
+    } else {
+        name.clone()
+    };
+    let err_low = err.to_string().to_ascii_lowercase();
+    let is_missing_or_denied = matches!(err, DbError::NotFound(_))
+        || (matches!(err, DbError::PermissionDenied(_))
+            && !err_low.contains("unknown role")
+            && !err_low.contains("unknown caller_role"));
+    is_missing_or_denied
+        && matches!(db.dictionaries().get_dictionary(&qualified_name), Ok(None))
+        && matches!(
+            db.dictionaries()
+                .get_dictionary(&qualified_name.to_ascii_lowercase()),
+            Ok(None)
+        )
+}
+
+fn is_idempotent_ddl_replay_applied_stmt(
+    db: &TrajectDb,
+    stmt: crate::query::ast::Statement,
+    err: &DbError,
+) -> bool {
+    use crate::query::ast::{AlterTableAction, Statement};
     let err_low = err.to_string().to_ascii_lowercase();
     match stmt {
         Statement::CreateTable { .. }
@@ -5818,9 +5916,19 @@ fn is_idempotent_ddl_replay_applied(db: &TrajectDb, sql: &str, err: &DbError) ->
                     matches!(guard.eval_lsm.get_user_table(&name.to_ascii_lowercase()), Ok(None))
                 })
         }
-        Statement::DropMaterializedView { .. }
-        | Statement::DropDictionary { .. }
-        | Statement::DropDatabase { .. } => {
+        Statement::DropDictionary { name, .. } => {
+            let is_missing_or_denied = matches!(err, DbError::NotFound(_))
+                || (matches!(err, DbError::PermissionDenied(_))
+                    && !err_low.contains("unknown role")
+                    && !err_low.contains("unknown caller_role"));
+            is_missing_or_denied
+                && matches!(db.dictionaries().get_dictionary(&name), Ok(None))
+                && matches!(
+                    db.dictionaries().get_dictionary(&name.to_ascii_lowercase()),
+                    Ok(None)
+                )
+        }
+        Statement::DropMaterializedView { .. } | Statement::DropDatabase { .. } => {
             matches!(err, DbError::NotFound(_))
                 || err_low.contains("not found")
                 || err_low.contains("does not exist")
@@ -8144,13 +8252,31 @@ impl ShardRaftGroup {
             }
         }
         if let Some(ref ct_json) = part.custom_tables_json {
-            self.db.custom_tables().import_state_bytes(ct_json.as_bytes())?;
+            let remap = self
+                .db
+                .custom_tables()
+                .import_state_bytes_with_id_remap(ct_json.as_bytes())?;
+            if !remap.is_empty() && import.dict_json_installed {
+                self.db
+                    .dictionaries()
+                    .remap_source_table_identities(&remap)?;
+            }
+            import.table_id_remap = remap;
             self.db.bump_data_generation();
         }
         if let Some(ref ct_chunk) = part.custom_tables_chunk_json {
-            self.db
+            if let Some(remap) = self
+                .db
                 .custom_tables()
-                .import_snapshot_chunk_bytes(ct_chunk.as_bytes())?;
+                .import_snapshot_chunk_bytes_with_id_remap(ct_chunk.as_bytes())?
+            {
+                if !remap.is_empty() && import.dict_json_installed {
+                    self.db
+                        .dictionaries()
+                        .remap_source_table_identities(&remap)?;
+                }
+                import.table_id_remap = remap;
+            }
             self.db.bump_data_generation();
         }
         if let Some(ref ext_json) = part.builtin_schema_extensions_json {
@@ -8165,9 +8291,11 @@ impl ShardRaftGroup {
             self.db.bump_data_generation();
         }
         if let Some(ref dict_json) = part.dictionaries_json {
-            self.db
-                .dictionaries()
-                .import_state_bytes(dict_json.as_bytes())?;
+            self.db.dictionaries().import_state_bytes_with_id_remap(
+                dict_json.as_bytes(),
+                &import.table_id_remap,
+            )?;
+            import.dict_json_installed = true;
             self.db.bump_data_generation();
         }
         Ok(())
@@ -8181,7 +8309,9 @@ impl ShardRaftGroup {
             self.db.bump_data_generation();
         }
         if let Some(dict) = import.dict {
-            self.db.dictionaries().finish_state_import(dict)?;
+            self.db
+                .dictionaries()
+                .finish_state_import_with_id_remap(dict, &import.table_id_remap)?;
             self.db.bump_data_generation();
         }
         Ok(())
@@ -8288,8 +8418,12 @@ impl ShardRaftGroup {
         if !snap.scores.is_empty() {
             self.db.put_scores(snap.scores.clone())?;
         }
+        let mut table_id_remap = HashMap::new();
         if let Some(ref ct_json) = snap.custom_tables_json {
-            self.db.custom_tables().import_state_bytes(ct_json.as_bytes())?;
+            table_id_remap = self
+                .db
+                .custom_tables()
+                .import_state_bytes_with_id_remap(ct_json.as_bytes())?;
             self.db.bump_data_generation();
         }
         if let Some(ref ext_json) = snap.builtin_schema_extensions_json {
@@ -8306,7 +8440,7 @@ impl ShardRaftGroup {
         if let Some(ref dict_json) = snap.dictionaries_json {
             self.db
                 .dictionaries()
-                .import_state_bytes(dict_json.as_bytes())?;
+                .import_state_bytes_with_id_remap(dict_json.as_bytes(), &table_id_remap)?;
             self.db.bump_data_generation();
         }
         Ok(snap_all_traces)
@@ -9106,13 +9240,31 @@ impl ShardRaftGroup {
                     &local_req,
                     principal_for_apply,
                 );
-                classify_local_http_write_response(
+                if let Err(err) = classify_local_http_write_response(
                     &local_req.method,
                     &local_req.path,
                     &resp,
                     (principal_can_write, principal_is_admin, principal_is_superuser),
                     is_locally_proposed,
-                )?;
+                ) {
+                    if is_idempotent_http_ddl_replay_applied(
+                        &self.db,
+                        &local_req,
+                        resp.status,
+                        &err,
+                    ) {
+                        return Ok(ApplyEntryOutcome {
+                            applied_count: 0,
+                            fence_bump: None,
+                            added_traces: Vec::new(),
+                            removed_trace: None,
+                            apply_error: None,
+                            http_response: None,
+                            idempotency_replayed: false,
+                        });
+                    }
+                    return Err(err);
+                }
                 let added_traces = if (200..300).contains(&resp.status) {
                     extract_trace_ids_from_local_http_write(
                         &local_req.path,
@@ -9963,6 +10115,42 @@ impl ShardRaftGroup {
             return Ok(());
         }
 
+        // Migration endpoints execute statements via replicated apply, which takes the legacy
+        // dictionary path below `LEVEL_DICTIONARY_READ_ACCESS_CONTROL`. Pre-check every SQL
+        // statement here on the leader before proposing so unauthorized dictionary reads never
+        // enter the Raft log.
+        if method == "POST"
+            && matches!(
+                path,
+                "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback"
+            )
+            && let Ok(body_text) = std::str::from_utf8(&req.body)
+            && let Ok(body_json) = json::parse(body_text)
+        {
+            let require_no_row_policies = self.apply_level()
+                < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
+            let listed = ["statements", "down", "inverse_sqls"]
+                .into_iter()
+                .filter_map(|key| body_json.get(key).and_then(|v| v.as_array()))
+                .flatten()
+                .filter_map(|v| v.as_str());
+            for sql in body_json
+                .get("sql")
+                .and_then(|v| v.as_str())
+                .into_iter()
+                .chain(listed)
+            {
+                if let Ok(stmt) = crate::query::parser::parse_query(sql) {
+                    crate::query::executor::pre_check_statement_dict_reads(
+                        &self.db,
+                        &stmt,
+                        principal.resolved_role.as_deref(),
+                        require_no_row_policies,
+                    )?;
+                }
+            }
+        }
+
         // Any remaining mutating REST method/path requires `can_write`.
         if matches!(method, "DELETE" | "PUT" | "PATCH") && !principal.can_write {
             return Err(DbError::PermissionDenied(
@@ -10184,19 +10372,36 @@ impl ShardRaftGroup {
                 } else if let Some(t) = principal_tenant {
                     Some(t.to_string())
                 } else {
-                    guard.eval_lsm.all_policies()?.into_iter().find_map(|p| {
+                    let oidc_col = self
+                        .db
+                        .oidc_verifier()
+                        .config_snapshot()
+                        .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
+                    let mut best: Option<String> = None;
+                    let mut best_priority = usize::MAX;
+                    for p in guard.all_policies_effective()? {
                         if p.role_name.eq_ignore_ascii_case(rn)
-                            && matches!(
-                                p.filter_column.trim().to_ascii_lowercase().as_str(),
-                                "tenant_id" | "project_id"
-                            )
-                            && !p.filter_value.trim().is_empty()
+                            && (p.table_name == "spans" || p.table_name == "*")
                         {
-                            Some(p.filter_value.trim().to_string())
-                        } else {
-                            None
+                            let col_low = p.filter_column.trim().to_ascii_lowercase();
+                            let prio = match col_low.as_str() {
+                                "tenant_id" => 0,
+                                "project_id" => 1,
+                                "org_id" => 2,
+                                "workspace_id" => 3,
+                                "customer_id" => 4,
+                                "user_id" => 5,
+                                c if oidc_col.as_deref() == Some(c) => 6,
+                                _ => continue,
+                            };
+                            if prio < best_priority && !p.filter_value.trim().is_empty() {
+                                best_priority = prio;
+                                best = Some(p.filter_value.trim().to_string());
+                            }
                         }
-                    })
+                    }
+                    best
                 };
                 (is_adm, t_scope)
             }
@@ -10348,16 +10553,45 @@ impl ShardRaftGroup {
                     return Err(DbError::NotFound(format!("database '{clean}' not found")));
                 }
             }
-            Statement::DropDictionary {
-                name,
-                if_exists: false,
-            } => {
+            Statement::DropDictionary { name, if_exists } => {
                 let dicts = self.db.dictionaries();
-                if self.leader_ready_for_catalog_check()?
-                    && dicts.get_dictionary(name)?.is_none()
-                    && dicts.get_dictionary(&name.to_ascii_lowercase())?.is_none()
-                {
-                    return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
+                let lookup = || -> Result<Option<crate::storage::dictionaries::DictionaryDef>> {
+                    Ok(dicts
+                        .get_dictionary(name)?
+                        .or_else(|| dicts.get_dictionary(&name.to_ascii_lowercase()).ok().flatten()))
+                };
+                if let Some(def) = lookup()? {
+                    if !is_admin
+                        && def
+                            .check_owner_access(active_role, false, tenant_scope.as_deref())
+                            .is_err()
+                    {
+                        return Err(DbError::PermissionDenied(format!(
+                            "permission denied for role '{}' on dictionary '{name}'",
+                            active_role.unwrap_or("")
+                        )));
+                    }
+                } else if self.leader_ready_for_catalog_check()? {
+                    if let Some(def) = lookup()? {
+                        if !is_admin
+                            && def
+                                .check_owner_access(active_role, false, tenant_scope.as_deref())
+                                .is_err()
+                        {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied for role '{}' on dictionary '{name}'",
+                                active_role.unwrap_or("")
+                            )));
+                        }
+                    } else if !*if_exists {
+                        if !is_admin {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied for role '{}' on dictionary '{name}'",
+                                active_role.unwrap_or("")
+                            )));
+                        }
+                        return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
+                    }
                 }
             }
             Statement::DropMaterializedView {
@@ -10462,9 +10696,17 @@ impl ShardRaftGroup {
                     .as_deref()
                     .or(active_database)
                     .unwrap_or("default");
+                let is_inline_dict = matches!(stmt, Statement::InsertInto { .. })
+                    && eff_db.eq_ignore_ascii_case("default")
+                    && (self.db.dictionaries().get_dictionary(table)?.is_some()
+                        || self
+                            .db
+                            .dictionaries()
+                            .get_dictionary(&table.to_ascii_lowercase())?
+                            .is_some());
                 if self.db.custom_tables().resolve_table_name(table).is_some() {
                     self.db.custom_tables().check_table_database(table, eff_db)?;
-                } else if !is_known_builtin_or_non_custom(table)? {
+                } else if !is_inline_dict && !is_known_builtin_or_non_custom(table)? {
                     return Err(DbError::NotFound(format!(
                         "table '{table}' does not exist"
                     )));
@@ -10472,6 +10714,19 @@ impl ShardRaftGroup {
             }
             _ => {}
         }
+        // Pre-authorize all dictionary lookup expressions (`dictGet*`, `dictHas`) on the leader
+        // BEFORE proposing to Raft, so denied or missing dictionaries never enter consensus and
+        // halt followers. While the shard apply level is below
+        // `LEVEL_DICTIONARY_READ_ACCESS_CONTROL`, also refuse non-superuser writes referencing
+        // row-policy-scoped dictionaries so level-1 legacy apply cannot bypass row policies.
+        let require_no_row_policies =
+            self.apply_level() < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
+        crate::query::executor::pre_check_statement_dict_reads(
+            &self.db,
+            stmt,
+            active_role,
+            require_no_row_policies,
+        )?;
         Ok(())
     }
 
@@ -38550,6 +38805,834 @@ mod routed_replication_tests {
 
         node.set_partitioned(false);
         node.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_admin_drop_dictionary_replay_is_idempotent_without_halting() {
+        let dir = temp_dir("drop_dict_replay");
+        let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
+        db.query("CREATE ROLE owner_a WRITE API_KEY 'k-mr-owner-a'")
+            .unwrap();
+        db.query("CREATE ROLE peer_b WRITE API_KEY 'k-mr-peer-b'")
+            .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY owner_a_dict (id UInt64, v String DEFAULT '') \
+             PRIMARY KEY id SOURCE(INLINE()) LIFETIME(0) LAYOUT(HASHED())",
+            Some("owner_a"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY peer_b_dict (id UInt64, v String DEFAULT '') \
+             PRIMARY KEY id SOURCE(INLINE()) LIFETIME(0) LAYOUT(HASHED())",
+            Some("peer_b"),
+        )
+        .unwrap();
+
+        // First replicated apply drops owner_a_dict cleanly.
+        db.query_as_role_replicated_apply("DROP DICTIONARY owner_a_dict", Some("owner_a"))
+            .expect("first non-admin DROP DICTIONARY succeeds");
+
+        // Replaying DROP DICTIONARY (without IF EXISTS) as non-admin owner returns
+        // PermissionDenied (no existence oracle), and Multi-Raft MUST classify it as an already-
+        // applied idempotent replay instead of halting apply! Meanwhile IF EXISTS returns Ok.
+        let Err(err) =
+            db.query_as_role_replicated_apply("DROP DICTIONARY owner_a_dict", Some("owner_a"))
+        else {
+            panic!("replay of `DROP DICTIONARY owner_a_dict` after drop must return PermissionDenied");
+        };
+        assert!(
+            matches!(err, DbError::PermissionDenied(_)),
+            "expected PermissionDenied on `DROP DICTIONARY owner_a_dict`, got {err:?}"
+        );
+        assert!(
+            is_idempotent_ddl_replay_applied(&db, "DROP DICTIONARY owner_a_dict", &err),
+            "Multi-Raft MUST treat absent non-admin `DROP DICTIONARY owner_a_dict` as idempotent replay"
+        );
+        db.query_as_role_replicated_apply(
+            "DROP DICTIONARY IF EXISTS owner_a_dict",
+            Some("owner_a"),
+        )
+        .expect("DROP DICTIONARY IF EXISTS on absent dict must return Ok (v1.12.0 compat)");
+
+        // Negative control 1: dictionary still exists (owned by peer_b) -> MUST NOT be treated as replay.
+        let Err(other_err) =
+            db.query_as_role_replicated_apply("DROP DICTIONARY peer_b_dict", Some("owner_a"))
+        else {
+            panic!("owner_a must not drop peer_b_dict");
+        };
+        assert!(
+            !is_idempotent_ddl_replay_applied(&db, "DROP DICTIONARY peer_b_dict", &other_err),
+            "existing dictionary owned by another role must never pass idempotent replay"
+        );
+
+        // Negative control 2: unknown role error -> MUST NOT be treated as replay even when absent.
+        let unknown_role_err = DbError::PermissionDenied(
+            "permission denied: unknown role 'ghost_role'".into(),
+        );
+        assert!(
+            !is_idempotent_ddl_replay_applied(
+                &db,
+                "DROP DICTIONARY owner_a_dict",
+                &unknown_role_err,
+            ),
+            "unknown role must not be swallowed as idempotent replay"
+        );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_node_replicated_dml_with_denied_and_missing_dict_never_halts_followers() {
+        let dir = temp_dir("three_node_dict_dml");
+        let mut dbs = Vec::new();
+        for nid in 1..=3u64 {
+            let mut cfg = DbConfig::new(dir.join(format!("db_{nid}")));
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            dbs.push(Arc::new(TrajectDb::open(cfg).unwrap()));
+        }
+        let mut nodes = Vec::new();
+        for nid in 1..=3u64 {
+            let mut ncfg =
+                MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("node_{nid}")));
+            ncfg.heartbeat_ms = 30;
+            ncfg.election_timeout_ms = 180;
+            nodes.push(MultiRaftClusterNode::spawn(ncfg).unwrap());
+        }
+        let mut groups = Vec::new();
+        for (n, db) in nodes.iter().zip(&dbs) {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|p| p.node_id() != n.node_id())
+                .map(|p| (p.node_id(), p.addr().to_string()))
+                .collect();
+            groups.push(n.add_shard(0, peers, db.clone(), None).unwrap());
+        }
+
+        let wait_leader = || -> usize {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(Instant::now() < deadline, "3-node cluster elected no leader");
+                if let Some(i) = groups
+                    .iter()
+                    .position(|g| g.status().is_ok_and(|s| s.role == RaftRole::Leader))
+                {
+                    return i;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let commit_cmd = |cmd: MultiRaftCmd| -> u64 {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(Instant::now() < deadline, "timed out committing command");
+                let l = wait_leader();
+                match groups[l].propose_cmd_local(cmd.clone(), None) {
+                    Ok(Ok((idx, term, _))) => {
+                        if groups[l]
+                            .wait_for_commit(idx, term, 0, Duration::from_secs(10))
+                            .is_ok()
+                        {
+                            return idx;
+                        }
+                    }
+                    Ok(Err(_)) => thread::sleep(Duration::from_millis(25)),
+                    Err(DbError::Unavailable { .. }) | Err(DbError::Timeout(_)) => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => panic!("unexpected propose error: {e:?}"),
+                }
+            }
+        };
+
+        // Replicate RBAC, source table, public target table, owner's own INLINE dict, and admin
+        // dictionary to all 3 replicas.
+        for sql in [
+            "CREATE ROLE writer WRITE API_KEY 'k-3n-dict-writer'",
+            "CREATE TABLE payroll (emp_id UInt64, salary String) ENGINE = MergeTree() ORDER BY emp_id",
+            "INSERT INTO payroll VALUES (1, 'secret_250k')",
+            "CREATE TABLE pub_tbl (id UInt64, v String) ENGINE = MergeTree() ORDER BY id",
+            "GRANT SELECT ON pub_tbl TO writer",
+            "CREATE DICTIONARY payroll_dict (emp_id UInt64, salary String DEFAULT '') \
+             PRIMARY KEY emp_id SOURCE(CLICKHOUSE(TABLE 'payroll')) LIFETIME(0) LAYOUT(HASHED())",
+        ] {
+            let _ = commit_cmd(MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: sql.to_string(),
+                caller_role: None,
+            });
+        }
+        // Register a non-superuser `can_admin` role lacking SELECT ON payroll on all 3 replicas.
+        for db in &dbs {
+            db.create_role(crate::security::RoleDef {
+                role_name: "can_admin_mig".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["pub_tbl".into()]),
+                api_key: Some("k-3n-dict-canadmin".into()),
+                created_ns: 0,
+            })
+            .unwrap();
+        }
+        // Seed writer's own inline dictionary so dynamic-name bypass attempts can reference it.
+        let _ = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "CREATE DICTIONARY own_dict (id UInt64, salary String DEFAULT '') \
+                  PRIMARY KEY id SOURCE(INLINE()) LIFETIME(0) LAYOUT(HASHED())"
+                .into(),
+            caller_role: Some("writer".into()),
+        });
+        let last_idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "INSERT INTO own_dict VALUES (1, 'own_val')".into(),
+            caller_role: Some("writer".into()),
+        });
+
+        let wait_all_applied = |target_idx: u64| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline, "followers did not catch up to {target_idx}");
+                if groups
+                    .iter()
+                    .all(|g| g.status().is_ok_and(|s| s.last_applied >= target_idx))
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_all_applied(last_idx);
+
+        // Propose denied, missing, and dynamic-name dictionary DML via ExecuteDdl AND
+        // ApplyLocalHttpWrite as `writer`: leader MUST reject before consensus with
+        // PermissionDenied, leaving zero halted followers and zero leaked values.
+        for bad_sql in [
+            "INSERT INTO pub_tbl VALUES (10, dictGet('payroll_dict','salary',toUInt64(1)))",
+            "INSERT INTO pub_tbl VALUES (11, dictGet('no_such_dict_999','salary',toUInt64(1)))",
+            "UPDATE pub_tbl SET v = dictGet(if(currentUser()='writer','payroll_dict','own_dict'),'salary',toUInt64(1)) WHERE id=12",
+            "INSERT INTO pub_tbl VALUES (13, dictGet(if(dictHas('own_dict',toUInt64(1)),'payroll_dict','own_dict'),'salary',toUInt64(1)))",
+        ] {
+            let l = wait_leader();
+            let res = groups[l].propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: bad_sql.to_string(),
+                    caller_role: Some("writer".into()),
+                },
+                None,
+            );
+            assert!(
+                matches!(res, Err(DbError::PermissionDenied(_))),
+                "ExecuteDdl `{bad_sql}` must be rejected with PermissionDenied on leader, got {res:?}"
+            );
+
+            let body = format!(r#"{{"query":"{bad_sql}"}}"#);
+            let http_res = groups[l].propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                    headers: BTreeMap::from([(
+                        "x-api-key".to_string(),
+                        "k-3n-dict-writer".to_string(),
+                    )]),
+                    auth_token: Some("k-3n-dict-writer".into()),
+                    principal: None,
+                },
+                None,
+            );
+            assert!(
+                matches!(http_res, Err(DbError::PermissionDenied(_))),
+                "ApplyLocalHttpWrite `{bad_sql}` must be rejected with PermissionDenied on leader, got {http_res:?}"
+            );
+        }
+
+        // Migration submitted by a can_admin role lacking SELECT ON payroll must be refused on
+        // the leader before entering consensus.
+        {
+            let mig_body = r#"{"version":"v999_dict_leak","statements":["INSERT INTO pub_tbl VALUES (99, dictGet('payroll_dict','salary',toUInt64(1)))"]}"#;
+            let l = wait_leader();
+            let mig_res = groups[l].propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(mig_body.as_bytes()),
+                    headers: BTreeMap::from([(
+                        "x-api-key".to_string(),
+                        "k-3n-dict-canadmin".to_string(),
+                    )]),
+                    auth_token: Some("k-3n-dict-canadmin".into()),
+                    principal: None,
+                },
+                None,
+            );
+            assert!(
+                matches!(mig_res, Err(DbError::PermissionDenied(_))),
+                "migration referencing denied dict must be refused on leader, got {mig_res:?}"
+            );
+        }
+
+        // REFRESH MATERIALIZED VIEW must be pre-checked under the view owner's current grants.
+        let mv_idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "GRANT SELECT ON payroll TO writer".into(),
+            caller_role: None,
+        });
+        wait_all_applied(mv_idx);
+        let mv_idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "CREATE MATERIALIZED VIEW mv_dict_guard AS SELECT id, dictGet('payroll_dict','salary',id) AS s FROM pub_tbl".into(),
+            caller_role: Some("writer".into()),
+        });
+        wait_all_applied(mv_idx);
+        let mv_idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "REVOKE SELECT ON payroll FROM writer".into(),
+            caller_role: None,
+        });
+        wait_all_applied(mv_idx);
+        {
+            let l = wait_leader();
+            let ref_res = groups[l].propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: "REFRESH MATERIALIZED VIEW mv_dict_guard".into(),
+                    caller_role: Some("writer".into()),
+                },
+                None,
+            );
+            assert!(
+                matches!(ref_res, Err(DbError::PermissionDenied(_))),
+                "REFRESH MATERIALIZED VIEW after grant revoke must be refused on leader, got {ref_res:?}"
+            );
+        }
+
+        // Subsequent legitimate write commits and replicates cleanly to all 3 replicas.
+        let ok_idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "INSERT INTO pub_tbl VALUES (12, 'after_denied_ok')".into(),
+            caller_role: Some("writer".into()),
+        });
+        wait_all_applied(ok_idx);
+
+        for (i, (g, db)) in groups.iter().zip(&dbs).enumerate() {
+            let st = g.status().unwrap();
+            assert!(
+                st.last_apply_error.is_none(),
+                "replica {i} halted unexpectedly: {:?}",
+                st.last_apply_error
+            );
+            assert!(!db.is_multi_raft_apply_halted(), "replica {i} reported halted");
+            let q = db.query("SELECT id, v FROM pub_tbl ORDER BY id").unwrap();
+            assert_eq!(q.rows.len(), 1, "replica {i} rows: {:?}", q.rows);
+            assert_eq!(q.rows[0][0], JsonValue::Int(12));
+            assert_eq!(q.rows[0][1], JsonValue::String("after_denied_ok".into()));
+        }
+
+        // Verify apply-level gating directly: level-1 replicated apply preserves legacy behavior
+        // while level-2 replicated apply enforces full dictionary RBAC.
+        {
+            let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+            );
+            let res_l1 = dbs[0].query_as_role_replicated_apply(
+                "INSERT INTO pub_tbl VALUES (20, dictGet('payroll_dict','salary',toUInt64(1)))",
+                Some("writer"),
+            );
+            assert!(
+                res_l1.is_ok(),
+                "level-1 replicated apply must preserve legacy lookup semantics: {res_l1:?}"
+            );
+        }
+        {
+            let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            );
+            let res_l2 = dbs[0].query_as_role_replicated_apply(
+                "INSERT INTO pub_tbl VALUES (21, dictGet('payroll_dict','salary',toUInt64(1)))",
+                Some("writer"),
+            );
+            assert!(
+                matches!(res_l2, Err(DbError::PermissionDenied(_))),
+                "level-2 replicated apply must enforce dictionary RBAC: {res_l2:?}"
+            );
+        }
+
+        for n in &nodes {
+            n.stop();
+        }
+        drop(groups);
+        drop(dbs);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_replicated_non_admin_drop_dictionary_if_exists_replay_never_halts_follower() {
+        let dir = temp_dir("http_drop_dict_replay");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        db.query("CREATE ROLE owner_a WRITE API_KEY 'k-http-owner-a'")
+            .unwrap();
+        db.query("CREATE DATABASE analytics").unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY owner_a_dict (id UInt64, v String DEFAULT '') \
+             PRIMARY KEY id SOURCE(INLINE()) LIFETIME(0) LAYOUT(HASHED())",
+            Some("owner_a"),
+        )
+        .unwrap();
+
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_string());
+        let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:2",
+            peers,
+            dir.join("raft"),
+            db.clone(),
+        ))
+        .unwrap();
+
+        let owner_principal = ReplicatedPrincipal {
+            actor: "role:owner_a".into(),
+            resolved_role: Some("owner_a".into()),
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "api_key".into(),
+        };
+
+        // Replicated ClickHouse HTTP write (`POST /?database=analytics&...`) with non-default DB
+        // and ClickHouse dialect, delivered twice without IF EXISTS (initial drop + duplicate
+        // replay that fails with 403/404 on dev), followed by a REST `/api/v1/query` replay and a
+        // subsequent valid write.
+        let ch_drop_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: "database=default&query=DROP%20DICTIONARY%20owner_a_dict".into(),
+            body_b64: String::new(),
+            headers: BTreeMap::new(),
+            auth_token: None,
+            principal: Some(owner_principal.clone()),
+        };
+        let rest_drop_body = r#"{"query":"DROP DICTIONARY owner_a_dict"}"#;
+        let rest_drop_cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(rest_drop_body.as_bytes()),
+            headers: BTreeMap::from([(
+                "x-trajectdb-sql-dialect".to_string(),
+                "clickhouse".to_string(),
+            )]),
+            auth_token: None,
+            principal: Some(owner_principal),
+        };
+        let followup_cmd = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "CREATE TABLE after_http_replay (id UInt64) ENGINE = MergeTree() ORDER BY id"
+                .into(),
+            caller_role: None,
+        };
+
+        let level = crate::cluster::apply_level::APPLY_LEVEL_MAX;
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: ch_drop_cmd.to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: ch_drop_cmd.to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: rest_drop_cmd.to_log_bytes(level),
+                },
+                RaftLogEntry {
+                    index: 4,
+                    term: 1,
+                    command: followup_cmd.to_log_bytes(level),
+                },
+            ],
+            leader_commit: 4,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae).unwrap();
+        assert!(resp.success);
+        assert!(should_apply);
+        follower
+            .apply_committed()
+            .expect("HTTP-replicated DROP DICTIONARY IF EXISTS replay must not halt follower");
+
+        let st = follower.status().unwrap();
+        assert_eq!(st.last_applied, 4);
+        assert!(st.last_apply_error.is_none(), "{:?}", st.last_apply_error);
+        assert!(!db.is_multi_raft_apply_halted());
+        assert!(db.dictionaries().get_dictionary("owner_a_dict").unwrap().is_none());
+        assert!(db.custom_tables().resolve_table_name("after_http_replay").is_some());
+
+        drop(follower);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_replay_classifier_rejects_503_and_non_drop_dict_ddl() {
+        let dir = temp_dir("http_replay_narrow");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        let make_req = |sql: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: format!(r#"{{"query":"{sql}"}}"#).into_bytes(),
+        };
+        let err_503 = DbError::unavailable(
+            "read_only_latched",
+            1000,
+            false,
+            "read-only replica",
+        );
+        for sql in [
+            "ALTER TABLE t REMOVE TTL",
+            "DROP DATABASE analytics",
+            "DROP DICTIONARY missing_dict",
+        ] {
+            let req = make_req(sql);
+            assert!(
+                !is_idempotent_http_ddl_replay_applied(&db, &req, 503, &err_503),
+                "503 on `{sql}` must never be swallowed as idempotent replay"
+            );
+        }
+        // Only DROP DICTIONARY with 403/404 and absent post-condition is accepted.
+        let drop_req = make_req("DROP DICTIONARY missing_dict");
+        assert!(is_idempotent_http_ddl_replay_applied(
+            &db,
+            &drop_req,
+            404,
+            &DbError::NotFound("dictionary 'missing_dict' not found".into()),
+        ));
+        assert!(is_idempotent_http_ddl_replay_applied(
+            &db,
+            &drop_req,
+            403,
+            &DbError::PermissionDenied("permission denied".into()),
+        ));
+        assert!(!is_idempotent_http_ddl_replay_applied(
+            &db,
+            &make_req("DROP DATABASE analytics"),
+            404,
+            &DbError::NotFound("database 'analytics' not found".into()),
+        ));
+
+        // Follower set read-only: ApplyLocalHttpWrite for REMOVE TTL and DROP DATABASE MUST halt
+        // with last_apply_error Some and last_applied below the entry.
+        for sql in ["ALTER TABLE t REMOVE TTL", "DROP DATABASE analytics"] {
+            let sub = dir.join(sql.replace(' ', "_"));
+            let fdb = Arc::new(TrajectDb::open(DbConfig::new(sub.join("db"))).unwrap());
+            fdb.query("CREATE DATABASE analytics").unwrap();
+            fdb.query("CREATE TABLE t (id UInt64) ENGINE = MergeTree() ORDER BY id").unwrap();
+            fdb.set_forced_read_only_for_test(true);
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:1".to_string());
+            let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:2",
+                peers,
+                sub.join("raft"),
+                fdb.clone(),
+            ))
+            .unwrap();
+            let admin_principal = ReplicatedPrincipal {
+                actor: "admin".into(),
+                resolved_role: None,
+                is_admin: true,
+                is_superuser: true,
+                can_write: true,
+                tenant_scopes: Vec::new(),
+                unscoped_single_tenant: false,
+                auth_method: "api_key".into(),
+            };
+            let body = format!(r#"{{"query":"{sql}"}}"#);
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin_principal),
+            };
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: cmd.to_log_bytes(crate::cluster::apply_level::APPLY_LEVEL_MAX),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success);
+            let _ = follower.apply_committed();
+            let st = follower.status().unwrap();
+            assert_eq!(st.last_applied, 0, "503 on `{sql}` must halt before entry 1");
+            assert!(st.last_apply_error.is_some(), "503 on `{sql}` must record last_apply_error");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_preserves_live_dictionary_source_table_binding() {
+        let dir = temp_dir("snap_dict_binding");
+        let src_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("src"))).unwrap());
+        src_db.query("CREATE ROLE analyst API_KEY 'k-snap-analyst'").unwrap();
+        src_db
+            .query("CREATE TABLE payroll (emp_id UInt64, salary String) ENGINE = MergeTree() ORDER BY emp_id")
+            .unwrap();
+        src_db.query("INSERT INTO payroll VALUES (1, 'snap_secret')").unwrap();
+        src_db.query("GRANT SELECT ON payroll TO analyst").unwrap();
+        src_db
+            .query(
+                "CREATE DICTIONARY payroll_dict (emp_id UInt64, salary String DEFAULT '') \
+                 PRIMARY KEY emp_id SOURCE(CLICKHOUSE(TABLE 'payroll')) LIFETIME(0) LAYOUT(HASHED())",
+            )
+            .unwrap();
+
+        let src_val = src_db
+            .query_as_role("SELECT dictGet('payroll_dict','salary',toUInt64(1))", Some("analyst"))
+            .unwrap();
+        assert_eq!(src_val.rows[0][0], JsonValue::String("snap_secret".into()));
+
+        // Single-chunk snapshot install.
+        let dst_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("dst_single"))).unwrap());
+        dst_db.query("CREATE ROLE analyst API_KEY 'k-snap-analyst'").unwrap();
+        dst_db.query("GRANT SELECT ON payroll TO analyst").unwrap();
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_string());
+        let group = ShardRaftGroup::open(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:2",
+            peers,
+            dir.join("raft_single"),
+            dst_db.clone(),
+        ))
+        .unwrap();
+        let snap = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 0,
+            applied_index: 1,
+            fencing_term: 1,
+            fencing_leader_id: 1,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: Some(
+                String::from_utf8(src_db.custom_tables().export_state_bytes().unwrap()).unwrap(),
+            ),
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: Some(
+                String::from_utf8(src_db.dictionaries().export_state_bytes().unwrap()).unwrap(),
+            ),
+        };
+        group.install_snapshot_into_db(&snap, &HashSet::new()).unwrap();
+        let installed_val = dst_db
+            .query_as_role("SELECT dictGet('payroll_dict','salary',toUInt64(1))", Some("analyst"))
+            .unwrap();
+        assert_eq!(installed_val.rows, src_val.rows);
+        let scope = dst_db.dict_read_scope(Some("analyst"), None).unwrap().unwrap();
+        assert!(dst_db.dictionaries().authorize_dictionary_read("payroll_dict", &scope).is_ok());
+        drop(group);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level_1_replicated_apply_matches_dev_dictionary_semantics() {
+        let dir = temp_dir("lvl1_dict_dev_parity");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        db.query("CREATE ROLE writer WRITE API_KEY 'k-l1-writer'").unwrap();
+        db.query("CREATE ROLE tenant_a WRITE API_KEY 'k-l1-ta'").unwrap();
+        db.query("GRANT WRITE ON t_del TO writer").unwrap();
+        db.query("GRANT WRITE ON orders TO tenant_a").unwrap();
+        db.query_as_role(
+            "CREATE TABLE orders (id UInt64, customer String) ENGINE = MergeTree() ORDER BY id",
+            Some("tenant_a"),
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO orders VALUES (1, 'A'), (2, 'B')", Some("tenant_a"))
+            .unwrap();
+        db.query("GRANT SELECT ON orders TO tenant_a").unwrap();
+        db.inner
+            .write()
+            .unwrap()
+            .ephemeral_policies
+            .insert(
+                "p_case".into(),
+                crate::security::RlsPolicy {
+                    policy_name: "p_case".into(),
+                    table_name: "orders".into(),
+                    role_name: "Tenant_A".into(),
+                    filter_column: "customer".into(),
+                    filter_value: "A".into(),
+                    created_ns: 1,
+                },
+            );
+        db.query("CREATE TABLE src_case (id UInt64, Salary String) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO src_case VALUES (1, 'x')").unwrap();
+        db.query(
+            "CREATE DICTIONARY d_case (id UInt64, salary String DEFAULT '') \
+             PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src_case')) LIFETIME(0) LAYOUT(HASHED())",
+        )
+        .unwrap();
+        db.query("CREATE TABLE a (id UInt64) ENGINE = MergeTree() ORDER BY id").unwrap();
+        db.query("CREATE TABLE b (id UInt64) ENGINE = MergeTree() ORDER BY id").unwrap();
+        db.query("INSERT INTO a VALUES (1)").unwrap();
+        db.query("INSERT INTO b VALUES (2)").unwrap();
+        db.query("GRANT SELECT ON a TO writer").unwrap();
+        db.query("GRANT SELECT ON b TO writer").unwrap();
+        db.query("CREATE TABLE payroll (emp_id UInt64, salary String) ENGINE = MergeTree() ORDER BY emp_id")
+            .unwrap();
+        db.query("INSERT INTO payroll VALUES (1, 'secret')").unwrap();
+        db.query(
+            "CREATE DICTIONARY payroll_dict (emp_id UInt64, salary String DEFAULT '') \
+             PRIMARY KEY emp_id SOURCE(CLICKHOUSE(TABLE 'payroll')) LIFETIME(0) LAYOUT(HASHED())",
+        )
+        .unwrap();
+        db.query("CREATE TABLE t_fast (id UInt64) ENGINE = MergeTree() ORDER BY id").unwrap();
+        db.query("INSERT INTO t_fast VALUES (1)").unwrap();
+        db.query("GRANT SELECT ON t_fast TO writer").unwrap();
+        db.query_as_role(
+            "CREATE DICTIONARY own_d (id UInt64, v String DEFAULT '') \
+             PRIMARY KEY id SOURCE(INLINE()) LIFETIME(0) LAYOUT(HASHED())",
+            Some("writer"),
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO own_d VALUES (1, 'ok')", Some("writer")).unwrap();
+        db.query_as_role(
+            "CREATE TABLE t_del (id UInt64) ENGINE = MergeTree() ORDER BY id",
+            Some("writer"),
+        )
+        .unwrap();
+        db.query_as_role("INSERT INTO t_del VALUES (1)", Some("writer")).unwrap();
+        db.query("GRANT SELECT ON t_del TO writer").unwrap();
+        // A8 fixture: cross-tenant legacy dictionary + table with DateTime column.
+        db.query("CREATE ROLE role_ta WRITE API_KEY 'k-l1-rta'").unwrap();
+        db.query("CREATE POLICY p_rta ON spans FOR role_ta USING (tenant_id = 'tenantA')").unwrap();
+        db.query(
+            "CREATE DICTIONARY tb_dict (id UInt64, tenant_id String DEFAULT '', v String DEFAULT '') \
+             PRIMARY KEY id SOURCE(INLINE()) LIFETIME(0) LAYOUT(HASHED())",
+        )
+        .unwrap();
+        db.query("INSERT INTO tb_dict VALUES (1, 'tenantB', 'hidden')").unwrap();
+        db.query("GRANT WRITE ON * TO role_ta").unwrap();
+        db.query_as_role(
+            "CREATE TABLE t_a8 (id UInt64, a String, b String, ts DateTime) ENGINE = MergeTree() ORDER BY id",
+            Some("role_ta"),
+        )
+        .unwrap();
+        db.query_as_role(
+            "INSERT INTO t_a8 VALUES (1, '', '', '2024-01-01 00:00:00')",
+            Some("role_ta"),
+        )
+        .unwrap();
+        db.query("GRANT SELECT ON t_a8 TO role_ta").unwrap();
+
+        with_raft_apply_entry_for_test(0, 1, || {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+            );
+            // A7(1): exact column matching on RELOAD DICTIONARY at level 1.
+            db.query_as_role_replicated_apply("RELOAD DICTIONARY d_case", None)
+                .unwrap();
+            let got = db
+                .query("SELECT dictGet('d_case','salary',toUInt64(1))")
+                .unwrap();
+            assert_eq!(got.rows[0][0], JsonValue::String(String::new()));
+
+            // A8: legacy dictionary PermissionDenied does not preempt InvalidArgument from DATE_TRUNC.
+            let a8_err = db
+                .query_as_role_replicated_apply(
+                    "UPDATE t_a8 SET a = dictGet('tb_dict','v',toUInt64(1)), b = toString(DATE_TRUNC('fortnight', ts))",
+                    Some("role_ta"),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(a8_err, DbError::InvalidArgument(_)),
+                "expected InvalidArgument to win over legacy dict permission_error at level 1, got {a8_err:?}"
+            );
+
+            // A9: set-op ORDER BY skips upfront dict check at level 1.
+            let setop = db
+                .query_as_role(
+                    "SELECT id FROM a UNION ALL SELECT id FROM b ORDER BY dictGet('payroll_dict','salary',id)",
+                    Some("writer"),
+                )
+                .unwrap();
+            assert_eq!(setop.rows.len(), 2);
+
+            // B2: CREATE TABLE with failing non-permission DEFAULT succeeds at level 1 (and single node).
+            db.query_as_role_replicated_apply(
+                "CREATE TABLE t_def_l1 (id UInt64, d Int64 DEFAULT DATE_TRUNC('fortnight', toDateTime('2024-01-01 00:00:00'))) ENGINE = MergeTree() ORDER BY id",
+                None,
+            )
+            .unwrap();
+
+            // B5: fast-agg HAVING does not see dict store at level 1, so 0 rows deleted.
+            db.query_as_role_replicated_apply(
+                "DELETE FROM t_del WHERE id IN (SELECT id FROM t_fast GROUP BY id HAVING dictHas('own_d', id) = 1)",
+                Some("writer"),
+            )
+            .unwrap();
+            assert_eq!(db.query("SELECT id FROM t_del").unwrap().rows.len(), 1);
+
+            // A7(2): exact policy role matching on DELETE at level 1 deletes both rows
+            // when a stored in-memory/ephemeral policy has mixed-case role_name.
+            db.query_as_role_replicated_apply("DELETE FROM orders", Some("tenant_a"))
+                .unwrap();
+            assert_eq!(db.query("SELECT id FROM orders").unwrap().rows.len(), 0);
+        });
+
+        // Level 2: set-op ORDER BY denies unauthorized dictGet again.
+        assert!(matches!(
+            db.query_as_role(
+                "SELECT id FROM a UNION ALL SELECT id FROM b ORDER BY dictGet('payroll_dict','salary',id)",
+                Some("writer"),
+            ),
+            Err(DbError::PermissionDenied(_))
+        ));
+        // Single node (B2): CREATE TABLE with DATE_TRUNC('fortnight', ...) DEFAULT succeeds.
+        db.query(
+            "CREATE TABLE t_def_single (id UInt64, d Int64 DEFAULT DATE_TRUNC('fortnight', toDateTime('2024-01-01 00:00:00'))) ENGINE = MergeTree() ORDER BY id",
+        )
+        .unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -12915,7 +12915,18 @@ fn handle_admin_record_migration(
         // a later statement fails, so every non-empty `down` entry is checked too, including one
         // that this run may not need. A replicated copy of this request applies as before.
         if !replicated {
+            let require_no_row_policies = !crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            );
             for parsed_stmt in &parsed_stmts {
+                if let Err(e) = crate::query::executor::pre_check_statement_dict_reads(
+                    db,
+                    parsed_stmt,
+                    role,
+                    require_no_row_policies,
+                ) {
+                    return HttpResponse::error_json(e.http_status(), &e.to_string());
+                }
                 match crate::query::executor::replicated_write_reads_masked_media_track_stats(
                     db,
                     parsed_stmt,
@@ -12943,6 +12954,14 @@ fn handle_admin_record_migration(
                         );
                     }
                 };
+                if let Err(e) = crate::query::executor::pre_check_statement_dict_reads(
+                    db,
+                    &parsed_down,
+                    role,
+                    require_no_row_policies,
+                ) {
+                    return HttpResponse::error_json(e.http_status(), &e.to_string());
+                }
                 match crate::query::executor::replicated_write_reads_masked_media_track_stats(
                     db,
                     &parsed_down,
@@ -13965,6 +13984,25 @@ fn handle_admin_rollback_migration(
     // One intent before any inverse statement runs or the record is removed (`TRA-88`).
     if let Err(e) = db.require_audit_intent(role, &format!("migration.rollback:{version}")) {
         return HttpResponse::error_json(e.http_status(), &e.to_string());
+    }
+    if !crate::engine::in_replicated_apply()
+        && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+    {
+        let require_no_row_policies = !crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        );
+        for sql in &inverse_sqls {
+            if let Ok(parsed) = crate::query::parser::parse_query(sql)
+                && let Err(e) = crate::query::executor::pre_check_statement_dict_reads(
+                    db,
+                    &parsed,
+                    role,
+                    require_no_row_policies,
+                )
+            {
+                return HttpResponse::error_json(e.http_status(), &e.to_string());
+            }
+        }
     }
     let mut rolled_back_stmts = 0usize;
     let rb_session = format!(

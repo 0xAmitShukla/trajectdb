@@ -6382,6 +6382,9 @@ impl TrajectDb {
                     );
                     // File removal can fail after the table catalog was updated.
                     self.bump_data_generation();
+                    if matches!(dropped, Ok(true)) {
+                        self.dictionaries.invalidate_table_source(&schema.name);
+                    }
                     dropped?;
                 }
             }
@@ -9153,6 +9156,11 @@ impl TrajectDb {
         self.read_only
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_forced_read_only_for_test(&self, ro: bool) {
+        self.forced_read_only.store(ro, Ordering::Release);
+    }
+
     /// Why this writer refuses every append to its main write-ahead log, span ingest included:
     /// its database key ring is vault-only, so it has no master key to seal WAL records with.
     /// `None` when no such refusal applies, including after a TDE upgrade restored a master key
@@ -9234,7 +9242,7 @@ impl TrajectDb {
     }
 
     #[inline]
-    fn ensure_writable(&self) -> Result<()> {
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
         if self.read_only {
             return Err(DbError::PermissionDenied(
                 "read-only replica: writes are not permitted".into(),
@@ -19094,6 +19102,42 @@ impl TrajectDb {
         Ok(self
             .lookup_cached_role_by_name(role_name)?
             .map(|r| (r.is_superuser || r.can_admin, r.grants.allowed_tables.clone())))
+    }
+
+    /// Capture a lock-free RBAC + RLS authorization snapshot for dictionary reads (`dictGet*`,
+    /// `dictHas`). Returns `Ok(None)` for unauthenticated or superuser callers and fails closed
+    /// with `DbError::PermissionDenied` if `active_role` does not exist.
+    ///
+    /// Source-table metadata is loaded lazily on the first dictionary lookup so queries that do
+    /// not touch dictionaries incur zero custom-table catalog reads; callers about to hold a
+    /// custom-table write lock should call `warm_source_table_meta()` when dictionaries exist.
+    pub(crate) fn dict_read_scope(
+        &self,
+        active_role: Option<&str>,
+        caller_tenant: Option<String>,
+    ) -> Result<Option<Arc<crate::storage::dictionaries::DictReadScope>>> {
+        let Some(role_name) = active_role else {
+            return Ok(None);
+        };
+        let Some(info) = self.lookup_cached_role_by_name(role_name)? else {
+            return Err(DbError::PermissionDenied(format!(
+                "permission denied: unknown role '{role_name}'"
+            )));
+        };
+        if info.is_superuser {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(
+            crate::storage::dictionaries::DictReadScope::new(
+                info.role_name,
+                false,
+                info.can_admin,
+                caller_tenant,
+                info.grants,
+                info.rls_policies,
+                Some(Arc::clone(&self.custom_tables)),
+            ),
+        )))
     }
 
     /// Check every affected table against one live ACL snapshot. An operation without

@@ -12,24 +12,151 @@
 //!   `dict_get_or_default_scoped`, `dict_has_scoped`, `reload_dictionary_from_table_scoped`)
 //! - Single-file corrupt quarantine on startup so one bad file never bricks DB open.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::codec::json::{self, JsonValue};
 use crate::crypto::aead::{is_aead_envelope, KeyRing};
 use crate::error::{DbError, Result};
 use crate::model::ids::now_unix_nanos;
+use crate::security::{GrantedRole, RlsPolicy};
 use crate::storage::custom_tables::{
     atomic_write_bytes, check_create_owner, check_owner_access, quarantine_corrupt_file,
     remove_file_if_exists, validate_identifier, CustomTableStore,
 };
 
+/// Ownership, schema, and unique identity metadata for a custom table backing a dictionary source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceTableMeta {
+    pub owner_role: Option<String>,
+    pub tenant_scope: Option<String>,
+    pub declared_columns_lower: HashSet<String>,
+    pub allow_extra_columns: bool,
+    pub table_uuid: String,
+    pub created_ns: u64,
+}
+
+impl SourceTableMeta {
+    /// Stable identity string disambiguating `DROP TABLE` + `CREATE TABLE` recreations under the
+    /// same table name (even on legacy pre-UUID metadata via `created_ns`).
+    pub fn identity(&self) -> String {
+        source_table_identity(&self.table_uuid, self.created_ns)
+    }
+}
+
+#[inline]
+fn source_table_identity(table_uuid: &str, created_ns: u64) -> String {
+    if !table_uuid.is_empty() {
+        table_uuid.to_string()
+    } else {
+        format!("legacy:{created_ns}")
+    }
+}
+
+/// Sentinel identity recorded when a backing source table is dropped or renamed so stale cached
+/// dictionary rows can never be re-exposed if a different table is created under the same name.
+const INVALIDATED_SOURCE_IDENTITY: &str = "__invalidated__";
+
+/// Caller RBAC + RLS authorization snapshot for dictionary reads (`dictGet*`, `dictHas`).
+///
+/// Captured once per query from the auth cache so per-row lookups take no database locks
+/// and enforce source-table `SELECT` grants, dictionary/source ownership, and row policies.
+/// Source-table metadata is populated lazily on first dictionary access (or warmed ahead of
+/// DML write locks via [`Self::warm_source_table_meta`]).
+pub struct DictReadScope {
+    pub role_name: String,
+    pub is_superuser: bool,
+    pub is_admin: bool,
+    pub tenant_scope: Option<String>,
+    pub grants: Arc<GrantedRole>,
+    /// Active RLS policies bound to this role (table-specific, `spans`, and wildcard `*`).
+    pub rls_policies: Vec<RlsPolicy>,
+    source_table_meta: OnceLock<HashMap<String, SourceTableMeta>>,
+    custom_tables: Option<Arc<CustomTableStore>>,
+}
+
+impl DictReadScope {
+    pub fn new(
+        role_name: String,
+        is_superuser: bool,
+        is_admin: bool,
+        tenant_scope: Option<String>,
+        grants: Arc<GrantedRole>,
+        rls_policies: Vec<RlsPolicy>,
+        custom_tables: Option<Arc<CustomTableStore>>,
+    ) -> Self {
+        Self {
+            role_name,
+            is_superuser,
+            is_admin,
+            tenant_scope,
+            grants,
+            rls_policies,
+            source_table_meta: OnceLock::new(),
+            custom_tables,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_static_meta(
+        role_name: String,
+        is_superuser: bool,
+        is_admin: bool,
+        tenant_scope: Option<String>,
+        grants: Arc<GrantedRole>,
+        rls_policies: Vec<RlsPolicy>,
+        meta: HashMap<String, SourceTableMeta>,
+    ) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(meta);
+        Self {
+            role_name,
+            is_superuser,
+            is_admin,
+            tenant_scope,
+            grants,
+            rls_policies,
+            source_table_meta: cell,
+            custom_tables: None,
+        }
+    }
+
+    /// Populate the source-table metadata cache eagerly (call before entering DML table write locks).
+    pub fn warm_source_table_meta(&self) {
+        let _ = self.source_table_meta_map();
+    }
+
+    fn source_table_meta_map(&self) -> &HashMap<String, SourceTableMeta> {
+        self.source_table_meta.get_or_init(|| {
+            self.custom_tables
+                .as_ref()
+                .and_then(|ct| ct.source_table_meta_snapshot().ok())
+                .unwrap_or_default()
+        })
+    }
+
+    fn source_table_meta(&self, table_low: &str) -> Option<&SourceTableMeta> {
+        self.source_table_meta_map().get(table_low)
+    }
+}
+
+#[inline]
+fn dict_read_denied(role_name: &str, dict_name: &str) -> DbError {
+    DbError::PermissionDenied(format!(
+        "permission denied for role '{role_name}' on dictionary '{dict_name}'"
+    ))
+}
+
 /// Maximum file size permitted for `FILE` (`JsonFile`) dictionary sources (32 MiB, P0 #8).
 pub const MAX_DICT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Maximum distinct undeclared source column names tracked per table-backed dictionary for
+/// `ON spans` policy matching. Exceeding this cap marks the dictionary overflowed (fail-closed).
+const MAX_OBSERVED_EXTRA_COLS: usize = 1024;
 
 /// ClickHouse dictionary memory layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -671,10 +798,38 @@ struct LoadedDictionary {
     def: DictionaryDef,
     /// Map of attribute name -> index in `def.attributes` for O(1) validation.
     attr_index: HashMap<String, usize>,
+    /// Map of lowercased attribute name -> index in `def.attributes` for O(1) RLS evaluation.
+    attr_index_lower: HashMap<String, usize>,
     /// Canonical encoded key -> (attribute name -> typed value).
     entries: HashMap<String, HashMap<String, DictValue>>,
     /// Preserved primary key column values per canonical key for lossless persistence + RLS.
     key_columns: HashMap<String, Vec<String>>,
+    /// Sparse per-row overrides for declared columns (primary keys or attributes) whose raw
+    /// source value was absent (`None`), SQL `NULL` (`Some(DictValue::Null)`), or altered by
+    /// attribute coercion / `DEFAULT` substitution. Empty in the common case where every declared
+    /// column is present, non-null, and unaltered; never duplicates undeclared source columns.
+    raw_attr_overrides: HashMap<String, HashMap<String, Option<DictValue>>>,
+    /// Lowercased undeclared extra column names observed on rows loaded from a custom table
+    /// with `allow_extra_columns = true`. Bounded to [`MAX_OBSERVED_EXTRA_COLS`] distinct names
+    /// and persisted so `ON spans` policy applicability matches table `SELECT` across restarts
+    /// and snapshots.
+    observed_source_extra_cols: BTreeSet<String>,
+    /// `true` when the loaded source rows carried more than [`MAX_OBSERVED_EXTRA_COLS`] distinct
+    /// extra column names (causes `ON spans` applicability to fail closed for safety).
+    observed_extra_cols_overflowed: bool,
+    /// Unique identity of the backing custom table (`table_uuid` or `legacy:<created_ns>`) at the
+    /// time rows were loaded, or [`INVALIDATED_SOURCE_IDENTITY`] after `DROP TABLE`/`RENAME TABLE`.
+    /// Prevents stale cached rows from being re-exposed if a different table is created under the
+    /// same name before an explicit `RELOAD DICTIONARY`.
+    source_table_identity: Option<String>,
+    /// `true` when `raw_attr_overrides` faithfully reflects source values (false only for legacy
+    /// v1 persisted files loaded from disk before `raw_rls_v = 2`).
+    has_raw_rls_values: bool,
+    /// `true` when `observed_source_extra_cols` was populated from source rows (`raw_rls_v >= 3`
+    /// for table-backed dictionaries, or non-table dictionaries). `false` for pre-v3 persisted
+    /// table dictionaries so `allow_extra_columns = true` sources fail closed on `ON spans` until
+    /// reloaded.
+    has_observed_extra_cols: bool,
 }
 
 impl LoadedDictionary {
@@ -685,11 +840,24 @@ impl LoadedDictionary {
             .enumerate()
             .map(|(i, a)| (a.name.clone(), i))
             .collect();
+        let attr_index_lower = def
+            .attributes
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.name.to_ascii_lowercase(), i))
+            .collect();
         Self {
             def,
             attr_index,
+            attr_index_lower,
             entries: HashMap::new(),
             key_columns: HashMap::new(),
+            raw_attr_overrides: HashMap::new(),
+            observed_source_extra_cols: BTreeSet::new(),
+            observed_extra_cols_overflowed: false,
+            source_table_identity: None,
+            has_raw_rls_values: true,
+            has_observed_extra_cols: true,
         }
     }
 
@@ -714,10 +882,8 @@ impl LoadedDictionary {
         }
         if let Some(pk_vals) = self.key_columns.get(canon_key) {
             for (pk_name, pk_val) in self.def.primary_keys.iter().zip(pk_vals.iter()) {
-                if matches!(
-                    pk_name.as_str(),
-                    "project_id" | "tenant_id" | "org_id"
-                ) && !pk_val.is_empty()
+                if matches!(pk_name.as_str(), "project_id" | "tenant_id" | "org_id")
+                    && !pk_val.is_empty()
                     && !pk_val.eq_ignore_ascii_case(caller_tenant)
                 {
                     return false;
@@ -725,6 +891,192 @@ impl LoadedDictionary {
             }
         }
         true
+    }
+
+    fn row_column_matches_policy(&self, canon_key: &str, col_low: &str, expected: &str) -> bool {
+        if let Some(ov) = self
+            .raw_attr_overrides
+            .get(canon_key)
+            .and_then(|m| m.get(col_low))
+        {
+            return match ov {
+                None => false,
+                Some(raw_val) => !raw_val.is_null() && raw_val.to_key_string() == expected,
+            };
+        }
+        if let Some(&idx) = self.attr_index_lower.get(col_low) {
+            let attr_name = &self.def.attributes[idx].name;
+            return self
+                .entries
+                .get(canon_key)
+                .and_then(|m| m.get(attr_name))
+                .is_some_and(|v| !v.is_null() && v.to_key_string() == expected);
+        }
+        if let Some(pk_idx) = self
+            .def
+            .primary_keys
+            .iter()
+            .position(|pk| pk.eq_ignore_ascii_case(col_low))
+        {
+            return self
+                .key_columns
+                .get(canon_key)
+                .and_then(|vals| vals.get(pk_idx))
+                .is_some_and(|s| s == expected);
+        }
+        false
+    }
+
+    fn row_satisfies_rls_policies(&self, canon_key: &str, policies: &[&RlsPolicy]) -> bool {
+        if !self.has_raw_rls_values || !self.entries.contains_key(canon_key) {
+            return false;
+        }
+        for pol in policies {
+            if pol.filter_value.eq_ignore_ascii_case("NULL") {
+                return false;
+            }
+            let col_low = pol.filter_column.to_ascii_lowercase();
+            if !self.row_column_matches_policy(canon_key, &col_low, &pol.filter_value) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn authorize_read<'a>(
+        &self,
+        dict_name: &str,
+        scope: &'a DictReadScope,
+    ) -> Result<Vec<&'a RlsPolicy>> {
+        if scope.is_superuser {
+            return Ok(Vec::new());
+        }
+        let def = &self.def;
+        if (def.owner_role.is_some() || def.tenant_scope.is_some())
+            && def
+                .check_owner_access(
+                    Some(&scope.role_name),
+                    scope.is_admin,
+                    scope.tenant_scope.as_deref(),
+                )
+                .is_err()
+        {
+            return Err(dict_read_denied(&scope.role_name, dict_name));
+        }
+
+        let dict_low = def.name.to_ascii_lowercase();
+        let applicable_policies: Vec<&RlsPolicy> = match &def.source {
+            DictionarySource::Table(src_table) => {
+                let src_bare = src_table
+                    .rsplit_once('.')
+                    .map(|(_, bare)| bare)
+                    .unwrap_or(src_table.as_str());
+                let src_low = src_bare.to_ascii_lowercase();
+                if !scope.grants.allows_table(&src_low) {
+                    return Err(dict_read_denied(&scope.role_name, dict_name));
+                }
+                let Some(src_meta) = scope.source_table_meta(&src_low) else {
+                    // Fail closed when the backing source table has been dropped, renamed, or
+                    // cannot be inspected so ownership and `ON spans` RLS are never bypassed.
+                    return Err(dict_read_denied(&scope.role_name, dict_name));
+                };
+                if let Some(ref bound_id) = self.source_table_identity
+                    && bound_id != &src_meta.identity()
+                {
+                    // Backing source table was dropped/renamed (and possibly recreated under a
+                    // different table identity). Fail closed until explicitly reloaded.
+                    return Err(dict_read_denied(&scope.role_name, dict_name));
+                }
+                if !scope.is_admin
+                    && (src_meta.owner_role.is_some() || src_meta.tenant_scope.is_some())
+                    && check_owner_access(
+                        src_meta.owner_role.as_deref(),
+                        src_meta.tenant_scope.as_deref(),
+                        Some(&scope.role_name),
+                        false,
+                        scope.tenant_scope.as_deref(),
+                    )
+                    .is_err()
+                {
+                    return Err(dict_read_denied(&scope.role_name, dict_name));
+                }
+                scope
+                    .rls_policies
+                    .iter()
+                    .filter(|p| {
+                        if p.table_name.eq_ignore_ascii_case(&src_low)
+                            || p.table_name.eq_ignore_ascii_case(&dict_low)
+                            || p.table_name == "*"
+                        {
+                            return true;
+                        }
+                        // Match table SELECT: non-admin `ON spans` policies apply to
+                        // custom-table-backed dictionaries whenever the source table declares the
+                        // policy column, any loaded source row carried it as an extra column, or
+                        // extra-column tracking overflowed / predates `raw_rls_v = 3` on an
+                        // `allow_extra_columns = true` source (fail-closed on legacy files).
+                        if !scope.is_admin && p.table_name.eq_ignore_ascii_case("spans") {
+                            let col_low = p.filter_column.to_ascii_lowercase();
+                            return src_meta.declared_columns_lower.contains(&col_low)
+                                || self.observed_source_extra_cols.contains(&col_low)
+                                || self.observed_extra_cols_overflowed
+                                || (!self.has_observed_extra_cols && src_meta.allow_extra_columns);
+                        }
+                        false
+                    })
+                    .collect()
+            }
+            DictionarySource::Inline | DictionarySource::JsonFile(_) => {
+                let is_owner = def
+                    .owner_role
+                    .as_deref()
+                    .is_some_and(|o| o.eq_ignore_ascii_case(&scope.role_name));
+                if !is_owner && !scope.grants.allows_table(&dict_low) {
+                    return Err(dict_read_denied(&scope.role_name, dict_name));
+                }
+                scope
+                    .rls_policies
+                    .iter()
+                    .filter(|p| {
+                        if p.table_name.eq_ignore_ascii_case(&dict_low) || p.table_name == "*" {
+                            return true;
+                        }
+                        if !scope.is_admin && p.table_name.eq_ignore_ascii_case("spans") {
+                            return def
+                                .primary_keys
+                                .iter()
+                                .any(|pk| pk.eq_ignore_ascii_case(&p.filter_column))
+                                || def
+                                    .attributes
+                                    .iter()
+                                    .any(|a| a.name.eq_ignore_ascii_case(&p.filter_column));
+                        }
+                        false
+                    })
+                    .collect()
+            }
+        };
+
+        if !applicable_policies.is_empty() && !self.has_raw_rls_values {
+            return Err(dict_read_denied(&scope.role_name, dict_name));
+        }
+
+        // Fail closed if any applicable row policy references a column absent from the dictionary.
+        for pol in &applicable_policies {
+            let has_col = def
+                .primary_keys
+                .iter()
+                .any(|pk| pk.eq_ignore_ascii_case(&pol.filter_column))
+                || def
+                    .attributes
+                    .iter()
+                    .any(|a| a.name.eq_ignore_ascii_case(&pol.filter_column));
+            if !has_col {
+                return Err(dict_read_denied(&scope.role_name, dict_name));
+            }
+        }
+
+        Ok(applicable_policies)
     }
 
     fn canonicalize_lookup_key(&self, key: &DictKey) -> Result<String> {
@@ -772,14 +1124,30 @@ impl LoadedDictionary {
     }
 
     fn upsert_row(&mut self, row: &BTreeMap<String, DictValue>) -> Result<()> {
+        let case_insensitive_match = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        );
         let mut pk_vals = Vec::with_capacity(self.def.primary_keys.len());
+        let mut overrides: HashMap<String, Option<DictValue>> = HashMap::new();
         for pk in &self.def.primary_keys {
-            let v = row.get(pk).ok_or_else(|| {
-                DbError::InvalidArgument(format!(
-                    "row for dictionary '{}' missing primary key column '{pk}'",
-                    self.def.name
-                ))
-            })?;
+            let v = row
+                .get(pk)
+                .or_else(|| {
+                    case_insensitive_match.then(|| {
+                        row.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(pk))
+                            .map(|(_, val)| val)
+                    })?
+                })
+                .ok_or_else(|| {
+                    DbError::InvalidArgument(format!(
+                        "row for dictionary '{}' missing primary key column '{pk}'",
+                        self.def.name
+                    ))
+                })?;
+            if v.is_null() {
+                overrides.insert(pk.to_ascii_lowercase(), Some(DictValue::Null));
+            }
             pk_vals.push(v.to_key_string());
         }
         let dict_key = if pk_vals.len() == 1 {
@@ -791,28 +1159,71 @@ impl LoadedDictionary {
 
         let mut attrs = HashMap::with_capacity(self.def.attributes.len());
         for attr in &self.def.attributes {
-            let val = match row.get(&attr.name) {
+            let raw_val = row.get(&attr.name).or_else(|| {
+                case_insensitive_match.then(|| {
+                    row.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&attr.name))
+                        .map(|(_, val)| val)
+                })?
+            });
+            let val = match raw_val {
                 Some(DictValue::Null) => {
                     if attr.attr_type.is_nullable() {
                         DictValue::Null
                     } else {
+                        overrides.insert(attr.name.to_ascii_lowercase(), Some(DictValue::Null));
                         attr.default_value.clone()
                     }
                 }
-                Some(v) => attr.attr_type.coerce(&v.to_json()),
-                None => attr.default_value.clone(),
+                Some(v) => {
+                    let coerced = attr.attr_type.coerce(&v.to_json());
+                    if coerced.is_null() || coerced.to_key_string() != v.to_key_string() {
+                        overrides.insert(attr.name.to_ascii_lowercase(), Some(v.clone()));
+                    }
+                    coerced
+                }
+                None => {
+                    overrides.insert(attr.name.to_ascii_lowercase(), None);
+                    attr.default_value.clone()
+                }
             };
             attrs.insert(attr.name.clone(), val);
         }
 
         self.entries.insert(canonical.clone(), attrs);
-        self.key_columns.insert(canonical, pk_vals);
+        self.key_columns.insert(canonical.clone(), pk_vals);
+        if overrides.is_empty() {
+            self.raw_attr_overrides.remove(&canonical);
+        } else {
+            self.raw_attr_overrides.insert(canonical, overrides);
+        }
         Ok(())
     }
 
     fn to_persisted_json(&self) -> JsonValue {
         let mut root = BTreeMap::new();
         root.insert("version".into(), JsonValue::Int(1));
+        if self.has_raw_rls_values {
+            let v = if self.has_observed_extra_cols { 3 } else { 2 };
+            root.insert("raw_rls_v".into(), JsonValue::Int(v));
+        }
+        if !self.observed_source_extra_cols.is_empty() {
+            root.insert(
+                "observed_extra_cols".into(),
+                JsonValue::Array(
+                    self.observed_source_extra_cols
+                        .iter()
+                        .map(|c| JsonValue::String(c.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        if self.observed_extra_cols_overflowed {
+            root.insert("observed_extra_cols_overflowed".into(), JsonValue::Bool(true));
+        }
+        if let Some(ref src_id) = self.source_table_identity {
+            root.insert("source_table_id".into(), JsonValue::String(src_id.clone()));
+        }
         root.insert("def".into(), self.def.to_json());
 
         let mut sorted_keys: Vec<&String> = self.entries.keys().collect();
@@ -820,13 +1231,31 @@ impl LoadedDictionary {
         let mut rows = Vec::with_capacity(sorted_keys.len());
         for canon_key in sorted_keys {
             let mut row_obj = BTreeMap::new();
+            let overrides = if self.has_raw_rls_values {
+                self.raw_attr_overrides.get(canon_key)
+            } else {
+                None
+            };
             if let Some(pk_vals) = self.key_columns.get(canon_key) {
                 for (pk_name, pk_val) in self.def.primary_keys.iter().zip(pk_vals.iter()) {
-                    row_obj.insert(pk_name.clone(), JsonValue::String(pk_val.clone()));
+                    let pk_low = pk_name.to_ascii_lowercase();
+                    let val = if let Some(Some(raw)) = overrides.and_then(|m| m.get(&pk_low)) {
+                        raw.to_json()
+                    } else {
+                        JsonValue::String(pk_val.clone())
+                    };
+                    row_obj.insert(pk_name.clone(), val);
                 }
             }
             if let Some(attrs) = self.entries.get(canon_key) {
                 for attr in &self.def.attributes {
+                    let attr_low = attr.name.to_ascii_lowercase();
+                    if let Some(ov) = overrides.and_then(|m| m.get(&attr_low)) {
+                        if let Some(raw) = ov {
+                            row_obj.insert(attr.name.clone(), raw.to_json());
+                        }
+                        continue;
+                    }
                     if let Some(val) = attrs.get(&attr.name) {
                         row_obj.insert(attr.name.clone(), val.to_json());
                     }
@@ -843,7 +1272,41 @@ impl LoadedDictionary {
             .get("def")
             .ok_or_else(|| DbError::Corruption("dictionary file missing 'def'".into()))?;
         let def = DictionaryDef::from_json(def_val)?;
+        let raw_rls_v = v
+            .get("raw_rls_v")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let has_raw_rls_values = raw_rls_v >= 2;
+        let is_table_source = matches!(def.source, DictionarySource::Table(_));
+        let has_observed_extra_cols = !is_table_source || raw_rls_v >= 3;
         let mut loaded = Self::new(def);
+        if let Some(arr) = v.get("observed_extra_cols").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(col) = item.as_str()
+                    && !col.is_empty()
+                {
+                    let low = col.to_ascii_lowercase();
+                    if loaded.observed_source_extra_cols.len() < MAX_OBSERVED_EXTRA_COLS {
+                        loaded.observed_source_extra_cols.insert(low);
+                    } else if !loaded.observed_source_extra_cols.contains(&low) {
+                        loaded.observed_extra_cols_overflowed = true;
+                    }
+                }
+            }
+        }
+        if v.get("observed_extra_cols_overflowed")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+        {
+            loaded.observed_extra_cols_overflowed = true;
+        }
+        if let Some(src_id) = v
+            .get("source_table_id")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            loaded.source_table_identity = Some(src_id.to_string());
+        }
         if let Some(arr) = v.get("rows").and_then(|x| x.as_array()) {
             for item in arr {
                 if let JsonValue::Object(map) = item {
@@ -852,6 +1315,8 @@ impl LoadedDictionary {
                 }
             }
         }
+        loaded.has_raw_rls_values = has_raw_rls_values;
+        loaded.has_observed_extra_cols = has_observed_extra_cols;
         Ok(loaded)
     }
 }
@@ -1402,6 +1867,179 @@ impl DictionaryStore {
         }
     }
 
+    /// Verify upfront whether `scope` is permitted to read `dict_name` (enforcing source-table
+    /// `SELECT` grants, dictionary/source ownership, source-table identity, row-policy
+    /// applicability, and no-enumeration for missing dictionaries for all non-superusers).
+    pub fn authorize_dictionary_read(&self, dict_name: &str, scope: &DictReadScope) -> Result<()> {
+        self.authorize_dictionary_read_for_replicated_write(dict_name, scope, false)
+    }
+
+    /// Authorize a dictionary read, optionally requiring that no row policies apply (used on a
+    /// Multi-Raft leader while the shard apply level is below
+    /// `LEVEL_DICTIONARY_READ_ACCESS_CONTROL`, so level-1 legacy apply cannot bypass row policies).
+    pub fn authorize_dictionary_read_for_replicated_write(
+        &self,
+        dict_name: &str,
+        scope: &DictReadScope,
+        require_no_row_policies: bool,
+    ) -> Result<()> {
+        if scope.is_superuser {
+            return Ok(());
+        }
+        let guard = self
+            .dicts
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(loaded) = guard.get(dict_name) else {
+            return Err(dict_read_denied(&scope.role_name, dict_name));
+        };
+        let policies = loaded.authorize_read(dict_name, scope)?;
+        if require_no_row_policies && !policies.is_empty() {
+            return Err(dict_read_denied(&scope.role_name, dict_name));
+        }
+        Ok(())
+    }
+
+    /// Invalidate every table-backed dictionary bound to `table_name` (called on `DROP TABLE` /
+    /// `RENAME TABLE`) so stale cached rows can never be re-exposed if a different table is later
+    /// created under the same name before an explicit `RELOAD DICTIONARY`.
+    pub fn invalidate_table_source(&self, table_name: &str) {
+        if self.is_read_only() {
+            return;
+        }
+        let target_low = table_name
+            .rsplit_once('.')
+            .map(|(_, bare)| bare)
+            .unwrap_or(table_name)
+            .to_ascii_lowercase();
+        let Ok(mut guard) = self.dicts.write() else {
+            return;
+        };
+        for loaded in guard.values_mut() {
+            if let DictionarySource::Table(ref src) = loaded.def.source {
+                let src_low = src
+                    .rsplit_once('.')
+                    .map(|(_, bare)| bare)
+                    .unwrap_or(src.as_str())
+                    .to_ascii_lowercase();
+                if src_low == target_low {
+                    loaded.source_table_identity = Some(INVALIDATED_SOURCE_IDENTITY.to_string());
+                    let _ = self.persist_dict_file(loaded);
+                }
+            }
+        }
+    }
+
+    /// Full RBAC + RLS authorized `dictGet` lookup.
+    ///
+    /// Single read-lock hot path: authorizes dictionary ownership, source-table `SELECT`
+    /// privilege, source-table ownership, and row-policy applicability BEFORE any file refresh,
+    /// schema validation, or key lookup. Only drops and re-acquires the lock on the rare expired
+    /// `JsonFile` refresh path. Rows excluded by applicable row policies return `Ok(None)`,
+    /// indistinguishable from missing keys.
+    pub fn dict_get_authorized(
+        &self,
+        dict_name: &str,
+        attr_name: &str,
+        key: &DictKey,
+        scope: &DictReadScope,
+    ) -> Result<Option<DictValue>> {
+        if scope.is_superuser {
+            return self.dict_get_scoped(dict_name, attr_name, key, None, true);
+        }
+        self.dict_get_authorized_inner(dict_name, attr_name, key, scope, true)
+    }
+
+    fn dict_get_authorized_inner(
+        &self,
+        dict_name: &str,
+        attr_name: &str,
+        key: &DictKey,
+        scope: &DictReadScope,
+        allow_file_refresh: bool,
+    ) -> Result<Option<DictValue>> {
+        let guard = self
+            .dicts
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(loaded) = guard.get(dict_name) else {
+            return Err(dict_read_denied(&scope.role_name, dict_name));
+        };
+        let policies = loaded.authorize_read(dict_name, scope)?;
+        if allow_file_refresh
+            && !self.is_read_only()
+            && matches!(loaded.def.source, DictionarySource::JsonFile(_))
+            && loaded.is_expired()
+        {
+            drop(guard);
+            let _ = self.reload_dictionary(dict_name);
+            return self.dict_get_authorized_inner(dict_name, attr_name, key, scope, false);
+        }
+        if !loaded.attr_index.contains_key(attr_name) {
+            return Err(DbError::NotFound(format!(
+                "attribute '{attr_name}' not found in dictionary '{dict_name}'"
+            )));
+        }
+        let canon = loaded.canonicalize_lookup_key(key)?;
+        if !loaded.entries.contains_key(&canon) {
+            return Ok(None);
+        }
+        if !policies.is_empty() && !loaded.row_satisfies_rls_policies(&canon, &policies) {
+            return Ok(None);
+        }
+        Ok(loaded
+            .entries
+            .get(&canon)
+            .and_then(|row| row.get(attr_name).cloned()))
+    }
+
+    /// Full RBAC + RLS authorized `dictHas` lookup.
+    ///
+    /// Single read-lock hot path: checks authorization BEFORE any file refresh or key
+    /// canonicalization; rows excluded by applicable row policies return `Ok(false)`.
+    pub fn dict_has_authorized(
+        &self,
+        dict_name: &str,
+        key: &DictKey,
+        scope: &DictReadScope,
+    ) -> Result<bool> {
+        if scope.is_superuser {
+            return self.dict_has_scoped(dict_name, key, None, true);
+        }
+        self.dict_has_authorized_inner(dict_name, key, scope, true)
+    }
+
+    fn dict_has_authorized_inner(
+        &self,
+        dict_name: &str,
+        key: &DictKey,
+        scope: &DictReadScope,
+        allow_file_refresh: bool,
+    ) -> Result<bool> {
+        let guard = self
+            .dicts
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(loaded) = guard.get(dict_name) else {
+            return Err(dict_read_denied(&scope.role_name, dict_name));
+        };
+        let policies = loaded.authorize_read(dict_name, scope)?;
+        if allow_file_refresh
+            && !self.is_read_only()
+            && matches!(loaded.def.source, DictionarySource::JsonFile(_))
+            && loaded.is_expired()
+        {
+            drop(guard);
+            let _ = self.reload_dictionary(dict_name);
+            return self.dict_has_authorized_inner(dict_name, key, scope, false);
+        }
+        let canon = loaded.canonicalize_lookup_key(key)?;
+        if !loaded.entries.contains_key(&canon) {
+            return Ok(false);
+        }
+        Ok(policies.is_empty() || loaded.row_satisfies_rls_policies(&canon, &policies))
+    }
+
     /// ClickHouse `dictGet(dict_name, attr_name, key)`.
     ///
     /// Returns `Ok(None)` when `key` is absent from the dictionary, or
@@ -1688,8 +2326,8 @@ impl DictionaryStore {
                 .or_else(|| def_snapshot.tenant_scope.clone())
         };
 
+        let src_schema = custom_tables.describe_table(&table_name)?;
         if !is_admin {
-            let src_schema = custom_tables.describe_table(&table_name)?;
             if src_schema.owner_role.is_some() || src_schema.tenant_scope.is_some() {
                 src_schema.check_owner_access(
                     caller_role.or(def_snapshot.owner_role.as_deref()),
@@ -1708,9 +2346,21 @@ impl DictionaryStore {
             }
         }
 
+        let declared_lower: HashSet<String> = if src_schema.allow_extra_columns {
+            src_schema
+                .columns
+                .iter()
+                .map(|c| c.name.to_ascii_lowercase())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
         // Scan and build fresh dictionary OUTSIDE store write lock!
+        let src_identity = source_table_identity(&src_schema.table_uuid, src_schema.created_ns);
         let rows = custom_tables.scan_rows_arc(&table_name, true)?;
         let mut fresh = LoadedDictionary::new(def_snapshot);
+        fresh.source_table_identity = Some(src_identity);
         for row in rows {
             if let Some(ref tenant) = effective_tenant
                 && !custom_row_matches_tenant(&row, tenant)
@@ -1719,6 +2369,24 @@ impl DictionaryStore {
             }
             if !is_admin && !rls_filters.is_empty() && !custom_row_matches_rls_filters(&row, rls_filters) {
                 continue;
+            }
+            if src_schema.allow_extra_columns && !fresh.observed_extra_cols_overflowed {
+                for col_name in row.keys() {
+                    if col_name.starts_with("__trajectdb_") {
+                        continue;
+                    }
+                    let low = col_name.to_ascii_lowercase();
+                    if !declared_lower.contains(&low)
+                        && !fresh.observed_source_extra_cols.contains(&low)
+                    {
+                        if fresh.observed_source_extra_cols.len() < MAX_OBSERVED_EXTRA_COLS {
+                            fresh.observed_source_extra_cols.insert(low);
+                        } else {
+                            fresh.observed_extra_cols_overflowed = true;
+                            break;
+                        }
+                    }
+                }
             }
             let dict_row = json_object_to_dict_row(&row);
             fresh.upsert_row(&dict_row)?;
@@ -1749,6 +2417,11 @@ impl DictionaryStore {
         let mut out: Vec<DictionaryDef> = guard.values().map(|d| d.def.clone()).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
+    }
+
+    /// Returns `true` when no dictionaries are registered in the store.
+    pub fn is_empty(&self) -> bool {
+        self.dicts.read().map(|g| g.is_empty()).unwrap_or(false)
     }
 
     /// Fetch metadata definition of a single dictionary.
@@ -1845,6 +2518,17 @@ impl DictionaryStore {
 
     /// Hydrate dictionaries from bytes produced by [`Self::export_state_bytes`].
     pub fn import_state_bytes(&self, bytes: &[u8]) -> Result<()> {
+        self.import_state_bytes_with_id_remap(bytes, &HashMap::new())
+    }
+
+    /// Hydrate dictionaries from bytes produced by [`Self::export_state_bytes`], remapping any
+    /// live `source_table_id` entries through `id_remap` so snapshot-installed replicas stay bound
+    /// to freshly assigned local table UUIDs while stale/invalidated bindings remain fail-closed.
+    pub fn import_state_bytes_with_id_remap(
+        &self,
+        bytes: &[u8],
+        id_remap: &HashMap<String, String>,
+    ) -> Result<()> {
         self.ensure_writable()?;
         let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
         let parsed = json::parse(text)?;
@@ -1856,19 +2540,66 @@ impl DictionaryStore {
                 fresh.insert(loaded.def.name.clone(), loaded);
             }
         }
-        self.install_imported(fresh)
+        self.install_imported_with_remap(fresh, id_remap)
     }
 
     /// Install the dictionaries that `import` rebuilt from [`Self::export_state_parts`],
     /// replacing every loaded dictionary exactly as [`Self::import_state_bytes`] does. An
     /// import with no dictionaries removes every local one.
     pub fn finish_state_import(&self, import: DictStateImport) -> Result<()> {
+        self.finish_state_import_with_id_remap(import, &HashMap::new())
+    }
+
+    /// Variant of [`Self::finish_state_import`] that remaps live `source_table_id` bindings
+    /// through `id_remap` before persisting dictionary files.
+    pub fn finish_state_import_with_id_remap(
+        &self,
+        import: DictStateImport,
+        id_remap: &HashMap<String, String>,
+    ) -> Result<()> {
         self.ensure_writable()?;
-        self.install_imported(import.dicts)
+        self.install_imported_with_remap(import.dicts, id_remap)
+    }
+
+    /// Remap currently loaded dictionaries' `source_table_identity` bindings through `id_remap`
+    /// and persist any updated dictionary files. Used when a snapshot stream delivers custom
+    /// table schemas after dictionary state.
+    pub fn remap_source_table_identities(&self, id_remap: &HashMap<String, String>) -> Result<()> {
+        if id_remap.is_empty() {
+            return Ok(());
+        }
+        self.ensure_writable()?;
+        let mut guard = self
+            .dicts
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        for loaded in guard.values_mut() {
+            if let Some(ref cur) = loaded.source_table_identity
+                && let Some(new_id) = id_remap.get(cur)
+                && new_id != cur
+            {
+                loaded.source_table_identity = Some(new_id.clone());
+                self.persist_dict_file(loaded)?;
+            }
+        }
+        Ok(())
     }
 
     /// Replace every loaded dictionary with `fresh` and rewrite the dictionary files.
-    fn install_imported(&self, fresh: HashMap<String, LoadedDictionary>) -> Result<()> {
+    fn install_imported_with_remap(
+        &self,
+        mut fresh: HashMap<String, LoadedDictionary>,
+        id_remap: &HashMap<String, String>,
+    ) -> Result<()> {
+        if !id_remap.is_empty() {
+            for loaded in fresh.values_mut() {
+                if let Some(ref cur) = loaded.source_table_identity
+                    && let Some(new_id) = id_remap.get(cur)
+                {
+                    loaded.source_table_identity = Some(new_id.clone());
+                }
+            }
+        }
         let mut guard = self
             .dicts
             .write()
@@ -2208,6 +2939,805 @@ mod state_parts_tests {
             &[r#"{"dict":"ghost","rows":[]}"#.to_string()]
         )
         .is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod access_control_tests {
+    use super::*;
+    use crate::security::RoleDef;
+
+    fn temp_store(tag: &str) -> (PathBuf, DictionaryStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_dict_acl_{tag}_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let store = DictionaryStore::open(&dir).unwrap();
+        (dir, store)
+    }
+
+    fn src_meta(table: &str, cols: &[&str]) -> HashMap<String, SourceTableMeta> {
+        HashMap::from([(
+            table.to_ascii_lowercase(),
+            SourceTableMeta {
+                owner_role: None,
+                tenant_scope: None,
+                declared_columns_lower: cols.iter().map(|c| c.to_ascii_lowercase()).collect(),
+                allow_extra_columns: true,
+                table_uuid: format!("uuid_{}", table.to_ascii_lowercase()),
+                created_ns: 1,
+            },
+        )])
+    }
+
+    fn make_scope(
+        role_name: &str,
+        is_superuser: bool,
+        allowed_tables: &[&str],
+        rls_policies: Vec<RlsPolicy>,
+        source_meta: HashMap<String, SourceTableMeta>,
+    ) -> DictReadScope {
+        make_scope_full(role_name, is_superuser, is_superuser, None, allowed_tables, rls_policies, source_meta)
+    }
+
+    fn make_scope_full(
+        role_name: &str,
+        is_superuser: bool,
+        is_admin: bool,
+        tenant_scope: Option<&str>,
+        allowed_tables: &[&str],
+        rls_policies: Vec<RlsPolicy>,
+        source_meta: HashMap<String, SourceTableMeta>,
+    ) -> DictReadScope {
+        let grants = Arc::new(GrantedRole::from(RoleDef {
+            role_name: role_name.to_string(),
+            is_superuser,
+            can_write: false,
+            can_admin: is_admin && !is_superuser,
+            allowed_tables: allowed_tables.iter().map(|s| s.to_string()).collect::<HashSet<_>>(),
+            api_key: None,
+            created_ns: 0,
+        }));
+        DictReadScope::with_static_meta(
+            role_name.to_string(),
+            is_superuser,
+            is_admin,
+            tenant_scope.map(str::to_string),
+            grants,
+            rls_policies,
+            source_meta,
+        )
+    }
+
+    #[test]
+    fn table_dictionary_enforces_source_select_grant_and_hides_missing_names() {
+        let (dir, store) = temp_store("select_grant");
+        let def = DictionaryDef::new(
+            "payroll_dict",
+            DictionaryLayout::Hashed,
+            vec!["emp_id".into()],
+            vec![DictionaryAttrDef::new(
+                "salary",
+                DictionaryAttrType::String,
+                DictValue::String(String::new()),
+            )],
+            DictionarySource::Table("payroll".into()),
+            0,
+        );
+        store.create_dictionary(def, false).unwrap();
+        store
+            .upsert_rows(
+                "payroll_dict",
+                vec![BTreeMap::from([
+                    ("emp_id".to_string(), DictValue::UInt64(2)),
+                    ("salary".to_string(), DictValue::String("250000".into())),
+                ])],
+            )
+            .unwrap();
+
+        let analyst = make_scope("analyst", false, &["public_info"], Vec::new(), HashMap::new());
+        let err_existing = store
+            .dict_get_authorized("payroll_dict", "salary", &DictKey::from_u64(2), &analyst)
+            .unwrap_err();
+        let err_missing = store
+            .dict_get_authorized("ghost_dict", "salary", &DictKey::from_u64(2), &analyst)
+            .unwrap_err();
+        assert!(matches!(err_existing, DbError::PermissionDenied(_)));
+        assert!(matches!(err_missing, DbError::PermissionDenied(_)));
+        assert!(matches!(
+            store.dict_has_authorized("payroll_dict", &DictKey::from_u64(2), &analyst),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        let payroll_reader = make_scope(
+            "hr",
+            false,
+            &["payroll"],
+            Vec::new(),
+            src_meta("payroll", &["emp_id", "salary"]),
+        );
+        assert_eq!(
+            store
+                .dict_get_authorized("payroll_dict", "salary", &DictKey::from_u64(2), &payroll_reader)
+                .unwrap(),
+            Some(DictValue::String("250000".into()))
+        );
+        assert!(store
+            .dict_has_authorized("payroll_dict", &DictKey::from_u64(2), &payroll_reader)
+            .unwrap());
+
+        // Missing source-table metadata (dropped/renamed source) fails closed for non-superusers.
+        let orphaned_reader = make_scope("hr", false, &["payroll"], Vec::new(), HashMap::new());
+        assert!(matches!(
+            store.dict_get_authorized("payroll_dict", "salary", &DictKey::from_u64(2), &orphaned_reader),
+            Err(DbError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            store.dict_has_authorized("payroll_dict", &DictKey::from_u64(2), &orphaned_reader),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn table_dictionary_enforces_rls_filtering_and_fails_closed_when_column_absent() {
+        let (dir, store) = temp_store("rls");
+        let with_col = DictionaryDef::new(
+            "orders_dict",
+            DictionaryLayout::Hashed,
+            vec!["id".into()],
+            vec![
+                DictionaryAttrDef::new(
+                    "customer",
+                    DictionaryAttrType::String,
+                    DictValue::String(String::new()),
+                ),
+                DictionaryAttrDef::new(
+                    "note",
+                    DictionaryAttrType::String,
+                    DictValue::String(String::new()),
+                ),
+            ],
+            DictionarySource::Table("orders".into()),
+            0,
+        );
+        let without_col = DictionaryDef::new(
+            "orders_notes_only",
+            DictionaryLayout::Hashed,
+            vec!["id".into()],
+            vec![DictionaryAttrDef::new(
+                "note",
+                DictionaryAttrType::String,
+                DictValue::String(String::new()),
+            )],
+            DictionarySource::Table("orders".into()),
+            0,
+        );
+        store.create_dictionary(with_col, false).unwrap();
+        store.create_dictionary(without_col, false).unwrap();
+        store
+            .upsert_rows(
+                "orders_dict",
+                vec![
+                    BTreeMap::from([
+                        ("id".to_string(), DictValue::UInt64(1)),
+                        ("customer".to_string(), DictValue::String("A".into())),
+                        ("note".to_string(), DictValue::String("alpha".into())),
+                    ]),
+                    BTreeMap::from([
+                        ("id".to_string(), DictValue::UInt64(2)),
+                        ("customer".to_string(), DictValue::String("B".into())),
+                        ("note".to_string(), DictValue::String("beta_secret".into())),
+                    ]),
+                ],
+            )
+            .unwrap();
+        store
+            .upsert_rows(
+                "orders_notes_only",
+                vec![BTreeMap::from([
+                    ("id".to_string(), DictValue::UInt64(2)),
+                    ("note".to_string(), DictValue::String("beta_secret".into())),
+                ])],
+            )
+            .unwrap();
+
+        let policy = RlsPolicy {
+            policy_name: "orders_a".into(),
+            table_name: "orders".into(),
+            role_name: "tenant_a".into(),
+            filter_column: "customer".into(),
+            filter_value: "A".into(),
+            created_ns: 0,
+        };
+        let tenant_a = make_scope(
+            "tenant_a",
+            false,
+            &["orders"],
+            vec![policy],
+            src_meta("orders", &["id", "customer", "note"]),
+        );
+        let admin = make_scope("admin", true, &[], Vec::new(), HashMap::new());
+
+        assert_eq!(
+            store
+                .dict_get_authorized("orders_dict", "note", &DictKey::from_u64(1), &tenant_a)
+                .unwrap(),
+            Some(DictValue::String("alpha".into()))
+        );
+        assert_eq!(
+            store
+                .dict_get_authorized("orders_dict", "note", &DictKey::from_u64(2), &tenant_a)
+                .unwrap(),
+            None
+        );
+        assert!(!store
+            .dict_has_authorized("orders_dict", &DictKey::from_u64(2), &tenant_a)
+            .unwrap());
+
+        assert!(matches!(
+            store.dict_get_authorized("orders_notes_only", "note", &DictKey::from_u64(2), &tenant_a),
+            Err(DbError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            store.dict_has_authorized("orders_notes_only", &DictKey::from_u64(2), &tenant_a),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        assert_eq!(
+            store
+                .dict_get_authorized("orders_notes_only", "note", &DictKey::from_u64(2), &admin)
+                .unwrap(),
+            Some(DictValue::String("beta_secret".into()))
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn owner_and_inline_dictionary_access_checks_block_other_roles() {
+        let (dir, store) = temp_store("owner_inline");
+        let owned = DictionaryDef::new(
+            "role_a_dict",
+            DictionaryLayout::Hashed,
+            vec!["id".into()],
+            vec![DictionaryAttrDef::new(
+                "val",
+                DictionaryAttrType::String,
+                DictValue::String(String::new()),
+            )],
+            DictionarySource::Table("shared_src".into()),
+            0,
+        )
+        .with_owner_role(Some("role_a".into()));
+        let inline_admin = DictionaryDef::new(
+            "secret_inline",
+            DictionaryLayout::Hashed,
+            vec!["id".into()],
+            vec![DictionaryAttrDef::new(
+                "val",
+                DictionaryAttrType::String,
+                DictValue::String(String::new()),
+            )],
+            DictionarySource::Inline,
+            0,
+        );
+        store.create_dictionary(owned, false).unwrap();
+        store.create_dictionary(inline_admin, false).unwrap();
+        for name in ["role_a_dict", "secret_inline"] {
+            store
+                .upsert_rows(
+                    name,
+                    vec![BTreeMap::from([
+                        ("id".to_string(), DictValue::UInt64(1)),
+                        ("val".to_string(), DictValue::String("top_secret".into())),
+                    ])],
+                )
+                .unwrap();
+        }
+
+        let role_a = make_scope(
+            "role_a",
+            false,
+            &["shared_src"],
+            Vec::new(),
+            src_meta("shared_src", &["id", "val"]),
+        );
+        let role_b = make_scope(
+            "role_b",
+            false,
+            &["shared_src"],
+            Vec::new(),
+            src_meta("shared_src", &["id", "val"]),
+        );
+        assert_eq!(
+            store
+                .dict_get_authorized("role_a_dict", "val", &DictKey::from_u64(1), &role_a)
+                .unwrap(),
+            Some(DictValue::String("top_secret".into()))
+        );
+        assert!(matches!(
+            store.dict_get_authorized("role_a_dict", "val", &DictKey::from_u64(1), &role_b),
+            Err(DbError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            store.dict_get_authorized("secret_inline", "val", &DictKey::from_u64(1), &role_b),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        let inline_reader =
+            make_scope("reader", false, &["secret_inline"], Vec::new(), HashMap::new());
+        assert_eq!(
+            store
+                .dict_get_authorized("secret_inline", "val", &DictKey::from_u64(1), &inline_reader)
+                .unwrap(),
+            Some(DictValue::String("top_secret".into()))
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rls_uses_raw_source_values_over_defaults_and_blocks_wildcard_enumeration() {
+        let (dir, store) = temp_store("raw_rls_and_enum");
+        let def = DictionaryDef::new(
+            "orders_default_a",
+            DictionaryLayout::Hashed,
+            vec!["id".into()],
+            vec![
+                DictionaryAttrDef::new(
+                    "customer",
+                    DictionaryAttrType::String,
+                    DictValue::String("A".into()),
+                ),
+                DictionaryAttrDef::new(
+                    "note",
+                    DictionaryAttrType::String,
+                    DictValue::String(String::new()),
+                ),
+            ],
+            DictionarySource::Table("orders".into()),
+            0,
+        );
+        store.create_dictionary(def, false).unwrap();
+        // Uppercase `Customer` key in source + NULL customer row must NOT inherit DEFAULT 'A'.
+        store
+            .upsert_rows(
+                "orders_default_a",
+                vec![
+                    BTreeMap::from([
+                        ("id".to_string(), DictValue::UInt64(1)),
+                        ("Customer".to_string(), DictValue::String("A".into())),
+                        ("note".to_string(), DictValue::String("ok_a".into())),
+                    ]),
+                    BTreeMap::from([
+                        ("id".to_string(), DictValue::UInt64(2)),
+                        ("Customer".to_string(), DictValue::String("B".into())),
+                        ("note".to_string(), DictValue::String("secret_b".into())),
+                    ]),
+                    BTreeMap::from([
+                        ("id".to_string(), DictValue::UInt64(3)),
+                        ("Customer".to_string(), DictValue::Null),
+                        ("note".to_string(), DictValue::String("secret_null".into())),
+                    ]),
+                ],
+            )
+            .unwrap();
+
+        let pol = RlsPolicy {
+            policy_name: "orders_a".into(),
+            table_name: "orders".into(),
+            role_name: "tenant_a".into(),
+            filter_column: "customer".into(),
+            filter_value: "A".into(),
+            created_ns: 0,
+        };
+        let tenant_a = make_scope(
+            "tenant_a",
+            false,
+            &["orders"],
+            vec![pol],
+            src_meta("orders", &["id", "customer", "note"]),
+        );
+        assert_eq!(
+            store
+                .dict_get_authorized("orders_default_a", "note", &DictKey::from_u64(1), &tenant_a)
+                .unwrap(),
+            Some(DictValue::String("ok_a".into()))
+        );
+        assert_eq!(
+            store
+                .dict_get_authorized("orders_default_a", "note", &DictKey::from_u64(2), &tenant_a)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .dict_get_authorized("orders_default_a", "note", &DictKey::from_u64(3), &tenant_a)
+                .unwrap(),
+            None
+        );
+
+        // Non-superuser with wildcard SELECT ON * gets identical PermissionDenied for missing dict.
+        let wildcard = make_scope("wild", false, &["*"], Vec::new(), HashMap::new());
+        assert!(matches!(
+            store.authorize_dictionary_read("missing_dict", &wildcard),
+            Err(DbError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            store.dict_get_authorized("missing_dict", "note", &DictKey::from_u64(1), &wildcard),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        // `can_admin` non-superuser with an `ON spans` policy is NOT tenant-filtered.
+        let spans_pol = RlsPolicy {
+            policy_name: "spans_a".into(),
+            table_name: "spans".into(),
+            role_name: "ops_admin".into(),
+            filter_column: "customer".into(),
+            filter_value: "A".into(),
+            created_ns: 0,
+        };
+        let ops_admin = make_scope_full(
+            "ops_admin",
+            false,
+            true,
+            Some("proj_a"),
+            &["*"],
+            vec![spans_pol],
+            src_meta("orders", &["id", "customer", "note"]),
+        );
+        assert_eq!(
+            store
+                .dict_get_authorized("orders_default_a", "note", &DictKey::from_u64(2), &ops_admin)
+                .unwrap(),
+            Some(DictValue::String("secret_b".into()))
+        );
+
+        // Restart / reopen preserves raw RLS override semantics identically (NULL still denied).
+        let reopened = DictionaryStore::open(&dir).unwrap();
+        assert_eq!(
+            reopened
+                .dict_get_authorized("orders_default_a", "note", &DictKey::from_u64(1), &tenant_a)
+                .unwrap(),
+            Some(DictValue::String("ok_a".into()))
+        );
+        assert_eq!(
+            reopened
+                .dict_get_authorized("orders_default_a", "note", &DictKey::from_u64(3), &tenant_a)
+                .unwrap(),
+            None
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dual_tenant_columns_enforce_only_policy_column_and_match_after_reopen() {
+        let (dir, store) = temp_store("dual_tenant_cols");
+        let def = DictionaryDef::new(
+            "dual_dict",
+            DictionaryLayout::Hashed,
+            vec!["id".into()],
+            vec![
+                DictionaryAttrDef::new(
+                    "project_id",
+                    DictionaryAttrType::String,
+                    DictValue::String(String::new()),
+                ),
+                DictionaryAttrDef::new(
+                    "val",
+                    DictionaryAttrType::String,
+                    DictValue::String(String::new()),
+                ),
+            ],
+            DictionarySource::Table("dual_tbl".into()),
+            0,
+        );
+        store.create_dictionary(def, false).unwrap();
+        // Source rows carry both `project_id` and an undeclared `org_id` with a different value.
+        store
+            .upsert_rows(
+                "dual_dict",
+                vec![
+                    BTreeMap::from([
+                        ("id".to_string(), DictValue::UInt64(1)),
+                        ("project_id".to_string(), DictValue::String("proj_a".into())),
+                        ("org_id".to_string(), DictValue::String("org_shared".into())),
+                        ("val".to_string(), DictValue::String("visible_a".into())),
+                    ]),
+                    BTreeMap::from([
+                        ("id".to_string(), DictValue::UInt64(2)),
+                        ("project_id".to_string(), DictValue::String("proj_b".into())),
+                        ("org_id".to_string(), DictValue::String("org_shared".into())),
+                        ("val".to_string(), DictValue::String("hidden_b".into())),
+                    ]),
+                ],
+            )
+            .unwrap();
+
+        let pol = RlsPolicy {
+            policy_name: "spans_proj_a".into(),
+            table_name: "spans".into(),
+            role_name: "tenant_a".into(),
+            filter_column: "project_id".into(),
+            filter_value: "proj_a".into(),
+            created_ns: 0,
+        };
+        let meta = HashMap::from([(
+            "dual_tbl".to_string(),
+            SourceTableMeta {
+                owner_role: None,
+                tenant_scope: None,
+                declared_columns_lower: HashSet::from([
+                    "id".into(),
+                    "project_id".into(),
+                    "org_id".into(),
+                    "val".into(),
+                ]),
+                allow_extra_columns: true,
+                table_uuid: "uuid_dual_tbl".into(),
+                created_ns: 1,
+            },
+        )]);
+        let tenant_a = make_scope_full(
+            "tenant_a",
+            false,
+            false,
+            Some("proj_a"),
+            &["dual_tbl"],
+            vec![pol],
+            meta,
+        );
+
+        // Before reopen, after reopen, and after snapshot parts import: row 1 matches
+        // `project_id = 'proj_a'` even though undeclared `org_id` differs.
+        let reopened = DictionaryStore::open(&dir).unwrap();
+        let (snap_dir, snap_store) = temp_store("dual_tenant_snap");
+        let mut defs_doc = String::new();
+        let mut parts = Vec::new();
+        store
+            .export_state_parts(64, |p| {
+                match p {
+                    DictStateExportPart::Defs(d) => defs_doc = d,
+                    DictStateExportPart::Part(s) => parts.push(s),
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut imp = DictStateImport::begin(defs_doc.as_bytes()).unwrap();
+        for p in &parts {
+            imp.add_part(p.as_bytes()).unwrap();
+        }
+        snap_store.finish_state_import(imp).unwrap();
+
+        for s in [&store, &reopened, &snap_store] {
+            assert_eq!(
+                s.dict_get_authorized("dual_dict", "val", &DictKey::from_u64(1), &tenant_a)
+                    .unwrap(),
+                Some(DictValue::String("visible_a".into()))
+            );
+            assert_eq!(
+                s.dict_get_authorized("dual_dict", "val", &DictKey::from_u64(2), &tenant_a)
+                    .unwrap(),
+                None
+            );
+            assert!(s
+                .dict_has_authorized("dual_dict", &DictKey::from_u64(1), &tenant_a)
+                .unwrap());
+            assert!(!s
+                .dict_has_authorized("dual_dict", &DictKey::from_u64(2), &tenant_a)
+                .unwrap());
+        }
+
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(snap_dir);
+    }
+
+    #[test]
+    fn recreated_source_table_with_new_identity_fails_closed_until_reloaded() {
+        let (dir, store) = temp_store("recreated_source_id");
+        let def = DictionaryDef::new(
+            "bound_dict",
+            DictionaryLayout::Hashed,
+            vec!["id".into()],
+            vec![DictionaryAttrDef::new(
+                "secret",
+                DictionaryAttrType::String,
+                DictValue::String(String::new()),
+            )],
+            DictionarySource::Table("src_tbl".into()),
+            0,
+        );
+        store.create_dictionary(def, false).unwrap();
+        store
+            .upsert_rows(
+                "bound_dict",
+                vec![BTreeMap::from([
+                    ("id".to_string(), DictValue::UInt64(1)),
+                    ("secret".to_string(), DictValue::String("old_tenant_secret".into())),
+                ])],
+            )
+            .unwrap();
+        // Bind dictionary to original table UUID `uuid_old`.
+        {
+            let mut guard = store.dicts.write().unwrap();
+            let loaded = guard.get_mut("bound_dict").unwrap();
+            loaded.source_table_identity = Some("uuid_old".into());
+            store.persist_dict_file(loaded).unwrap();
+        }
+
+        let old_meta = HashMap::from([(
+            "src_tbl".to_string(),
+            SourceTableMeta {
+                owner_role: None,
+                tenant_scope: None,
+                declared_columns_lower: HashSet::from(["id".into(), "secret".into()]),
+                allow_extra_columns: true,
+                table_uuid: "uuid_old".into(),
+                created_ns: 1,
+            },
+        )]);
+        let new_meta = HashMap::from([(
+            "src_tbl".to_string(),
+            SourceTableMeta {
+                owner_role: None,
+                tenant_scope: None,
+                declared_columns_lower: HashSet::from(["id".into(), "secret".into()]),
+                allow_extra_columns: true,
+                table_uuid: "uuid_new_recreated".into(),
+                created_ns: 2,
+            },
+        )]);
+
+        let reader_old = make_scope("reader", false, &["src_tbl"], Vec::new(), old_meta);
+        let reader_new = make_scope("reader", false, &["src_tbl"], Vec::new(), new_meta);
+        assert_eq!(
+            store
+                .dict_get_authorized("bound_dict", "secret", &DictKey::from_u64(1), &reader_old)
+                .unwrap(),
+            Some(DictValue::String("old_tenant_secret".into()))
+        );
+        // Recreated table with different identity MUST fail closed before AND after reopen.
+        let reopened = DictionaryStore::open(&dir).unwrap();
+        for s in [&store, &reopened] {
+            assert!(matches!(
+                s.dict_get_authorized("bound_dict", "secret", &DictKey::from_u64(1), &reader_new),
+                Err(DbError::PermissionDenied(_))
+            ));
+            assert!(matches!(
+                s.dict_has_authorized("bound_dict", &DictKey::from_u64(1), &reader_new),
+                Err(DbError::PermissionDenied(_))
+            ));
+        }
+        // `invalidate_table_source` also invalidates even against `old_meta`.
+        store.invalidate_table_source("src_tbl");
+        assert!(matches!(
+            store.dict_get_authorized("bound_dict", "secret", &DictKey::from_u64(1), &reader_old),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_row_visible_to_tenant_ignores_workspace_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_dict_ws_legacy_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = DictionaryStore::open(&dir).unwrap();
+        let def = DictionaryDef::new(
+            "ws_dict",
+            DictionaryLayout::Hashed,
+            vec!["id".into()],
+            vec![
+                DictionaryAttrDef::new(
+                    "workspace_id",
+                    DictionaryAttrType::String,
+                    DictValue::String(String::new()),
+                ),
+                DictionaryAttrDef::new(
+                    "v",
+                    DictionaryAttrType::String,
+                    DictValue::String(String::new()),
+                ),
+            ],
+            DictionarySource::Inline,
+            0,
+        );
+        store.create_dictionary(def, true).unwrap();
+        store
+            .upsert_rows(
+                "ws_dict",
+                vec![BTreeMap::from([
+                    ("id".to_string(), DictValue::UInt64(1)),
+                    ("workspace_id".to_string(), DictValue::String("wsB".into())),
+                    ("v".to_string(), DictValue::String("x".into())),
+                ])],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .dict_get_scoped("ws_dict", "v", &DictKey::Single("1".into()), Some("wsA"), false)
+                .unwrap(),
+            Some(DictValue::String("x".into()))
+        );
+        assert!(
+            store
+                .dict_has_scoped("ws_dict", &DictKey::Single("1".into()), Some("wsA"), false)
+                .unwrap()
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn import_id_remap_preserves_live_binding_and_keeps_invalidated_binding_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_dict_id_remap_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let src = DictionaryStore::open(dir.join("src")).unwrap();
+        let dst = DictionaryStore::open(dir.join("dst")).unwrap();
+        for name in ["live_dict", "stale_dict"] {
+            let def = DictionaryDef::new(
+                name,
+                DictionaryLayout::Hashed,
+                vec!["id".into()],
+                vec![DictionaryAttrDef::new(
+                    "secret",
+                    DictionaryAttrType::String,
+                    DictValue::String(String::new()),
+                )],
+                DictionarySource::Table("src_tbl".into()),
+                0,
+            );
+            src.create_dictionary(def, true).unwrap();
+            src.upsert_rows(
+                name,
+                vec![BTreeMap::from([
+                    ("id".to_string(), DictValue::UInt64(1)),
+                    ("secret".to_string(), DictValue::String("val".into())),
+                ])],
+            )
+            .unwrap();
+        }
+        {
+            let mut guard = src.dicts.write().unwrap();
+            guard.get_mut("live_dict").unwrap().source_table_identity = Some("old_live_uuid".into());
+            guard.get_mut("stale_dict").unwrap().source_table_identity = Some("old_dropped_uuid".into());
+        }
+        let exported = src.export_state_bytes().unwrap();
+        let remap = HashMap::from([("old_live_uuid".to_string(), "new_snap_uuid".to_string())]);
+        dst.import_state_bytes_with_id_remap(&exported, &remap).unwrap();
+
+        let dst_meta = HashMap::from([(
+            "src_tbl".to_string(),
+            SourceTableMeta {
+                owner_role: None,
+                tenant_scope: None,
+                declared_columns_lower: HashSet::from(["id".into(), "secret".into()]),
+                allow_extra_columns: true,
+                table_uuid: "new_snap_uuid".into(),
+                created_ns: 1,
+            },
+        )]);
+        let scope = make_scope("reader", false, &["src_tbl"], Vec::new(), dst_meta);
+        assert_eq!(
+            dst.dict_get_authorized("live_dict", "secret", &DictKey::from_u64(1), &scope)
+                .unwrap(),
+            Some(DictValue::String("val".into()))
+        );
+        assert!(matches!(
+            dst.dict_get_authorized("stale_dict", "secret", &DictKey::from_u64(1), &scope),
+            Err(DbError::PermissionDenied(_))
+        ));
         let _ = fs::remove_dir_all(dir);
     }
 }

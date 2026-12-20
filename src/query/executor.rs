@@ -41,8 +41,8 @@ use crate::storage::custom_tables::{
     CustomTableEngine, CustomTableSchema, TableCheckPartReport,
 };
 use crate::storage::dictionaries::{
-    DictKey, DictValue, DictionaryAttrDef, DictionaryAttrType, DictionaryDef, DictionaryLayout,
-    DictionarySource, DictionaryStore,
+    DictKey, DictReadScope, DictValue, DictionaryAttrDef, DictionaryAttrType, DictionaryDef,
+    DictionaryLayout, DictionarySource, DictionaryStore,
 };
 use crate::storage::materialized_views::{
     merge_states, AggregateState, MaterializedViewDef, MvAggregateFunc, MvAggregateSpec, MvFilter,
@@ -2530,7 +2530,26 @@ fn enforce_statement_privileges(
         _ => None,
     };
     if let Some(tbl) = dml_target_table {
-        if !role.allows_write(tbl) {
+        let is_owned_inline_dict = matches!(stmt, Statement::InsertInto { .. })
+            && role.can_write
+            && db.custom_tables().describe_table(tbl).is_err()
+            && db
+                .custom_tables()
+                .describe_table(&tbl.to_ascii_lowercase())
+                .is_err()
+            && !db
+                .list_user_tables()
+                .unwrap_or_default()
+                .iter()
+                .any(|t| t.name.eq_ignore_ascii_case(tbl))
+            && (db.dictionaries().get_dictionary(tbl).ok().flatten().is_some()
+                || db
+                    .dictionaries()
+                    .get_dictionary(&tbl.to_ascii_lowercase())
+                    .ok()
+                    .flatten()
+                    .is_some());
+        if !role.allows_write(tbl) && !is_owned_inline_dict {
             return Err(DbError::InvalidArgument(format!(
                 "permission denied for role '{role_name}' on table '{tbl}'"
             )));
@@ -3391,8 +3410,16 @@ fn check_table_and_rls(
         )));
     }
     let mut pols = Vec::new();
+    let case_insensitive_role = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    );
     for p in guard.all_policies_effective()? {
-        if p.role_name == role_name && (p.table_name == table_lower || p.table_name == "*") {
+        let role_matches = if case_insensitive_role {
+            p.role_name.eq_ignore_ascii_case(role_name)
+        } else {
+            p.role_name == role_name
+        };
+        if role_matches && (p.table_name == table_lower || p.table_name == "*") {
             pols.push(p);
         }
     }
@@ -4258,6 +4285,10 @@ fn enforce_explain_select_access(
     if active_role.is_none() {
         return Ok(());
     }
+    let caller = resolve_caller_identity(db, active_role)?;
+    if let Some(scope) = db.dict_read_scope(active_role, caller.tenant_scope)? {
+        authorize_select_dict_reads(db, sel, &scope)?;
+    }
     let mut ctes = parent_ctes.clone();
     for cte in &sel.ctes {
         enforce_explain_select_access(db, &cte.query, active_role, &ctes)?;
@@ -4796,7 +4827,7 @@ pub(crate) fn execute_statement_inner(
         }
         return Err(err);
     }
-    ensure_tx_writable_if_mutating(db, session_id, &stmt)?;
+    ensure_tx_writable_if_mutating(db, session_id, &stmt, active_role)?;
     // Ensure custom_tables shares the database master `KeyRing` (if whole-DB TDE is enabled).
     if db.custom_tables().key_ring_clone().is_none()
         && db.has_key_ring()
@@ -4876,8 +4907,30 @@ pub(crate) fn execute_statement_inner(
                         validate_constant_regexes_in_expr(e)?;
                     }
                 }
+                let caller = resolve_caller_identity(db, active_role)?;
+                let dict_access =
+                    db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+                if crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                ) && let Some(ref scope) = dict_access
+                {
+                    for ob in &order_by {
+                        if let Some(ref e) = ob.expr {
+                            authorize_expr_dict_reads_with_mode(
+                                db,
+                                e,
+                                scope,
+                                DictPrecheckMode::SelectUpfront,
+                            )?;
+                        }
+                    }
+                }
                 let eval_ctx = EvalContext {
                     dictionaries: Some(Arc::clone(db.dictionaries())),
+                    caller_tenant: caller.tenant_scope,
+                    is_admin: caller.is_admin,
+                    is_superuser: caller.is_superuser,
+                    dict_access,
                     db: Some(db.clone()),
                     active_role: active_role.map(str::to_string),
                     normalize_otel_trace_id: false,
@@ -5065,10 +5118,14 @@ pub(crate) fn execute_statement_inner(
                 let caller = resolve_caller_identity(db, active_role)?;
                 let mut registered = 0usize;
                 if let Some(builtin_tbl) = normalize_builtin_extensible_table(&name) {
+                    let dict_access =
+                        db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
                     let empty_ctx = EvalContext {
                         dictionaries: Some(Arc::clone(db.dictionaries())),
                         caller_tenant: caller.tenant_scope.clone(),
                         is_admin: caller.is_admin,
+                        is_superuser: caller.is_superuser,
+                        dict_access,
                         ..EvalContext::default()
                     };
                     let empty_row = BTreeMap::new();
@@ -5079,7 +5136,14 @@ pub(crate) fn execute_statement_inner(
                                 (None, Some(expr_to_sql(dexpr)))
                             }
                             Some(ref dexpr) => {
-                                (Some(eval_expr(dexpr, &empty_row, &empty_ctx)), None)
+                                let val = eval_expr(dexpr, &empty_row, &empty_ctx);
+                                if crate::cluster::apply_level::apply_semantics_at_least(
+                                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                                ) && let Some(msg) = empty_ctx.permission_error.get()
+                                {
+                                    return Err(DbError::PermissionDenied(msg.clone()));
+                                }
+                                (Some(val), None)
                             }
                             None => (None, None),
                         };
@@ -5125,10 +5189,13 @@ pub(crate) fn execute_statement_inner(
                     allow_shared_retry = if_not_exists && role.allows_table(&table_lower);
                 }
             }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -5140,7 +5207,14 @@ pub(crate) fn execute_statement_inner(
                     if expr_is_dynamic_default(dexpr) {
                         def = def.with_default_expr(expr_to_sql(dexpr));
                     } else {
-                        def = def.with_default(eval_expr(dexpr, &empty_row, &empty_ctx));
+                        let val = eval_expr(dexpr, &empty_row, &empty_ctx);
+                        if crate::cluster::apply_level::apply_semantics_at_least(
+                            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                        ) && let Some(msg) = empty_ctx.permission_error.get()
+                        {
+                            return Err(DbError::PermissionDenied(msg.clone()));
+                        }
+                        def = def.with_default(val);
                     }
                 }
                 if let Some(ref mexpr) = c.materialized_expr {
@@ -5258,6 +5332,12 @@ pub(crate) fn execute_statement_inner(
             let database = database.as_deref().unwrap_or(active_db);
             let caller = resolve_caller_identity(db, active_role)?;
             let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
             // Keep `db: None` during DML row evaluation so scalar helpers such as
             // `MERKLE_LCA`/`DIVERGENCE_POINT`/`MERKLE_PREFIX_SHARE` never re-enter
             // `db.inner.read()` while this thread holds `db.inner.write()` (`TRA-181`).
@@ -5265,6 +5345,8 @@ pub(crate) fn execute_statement_inner(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 active_role: active_role.map(str::to_string),
                 normalize_otel_trace_id: is_spans_table_alias(&table),
                 comparison_sources: ComparisonSources {
@@ -6026,6 +6108,7 @@ pub(crate) fn execute_statement_inner(
                 caller.is_admin,
                 caller.tenant_scope.as_deref(),
             )?;
+            db.dictionaries().invalidate_table_source(&actual_old);
             db.bump_table_idempotency_generation(&actual_old);
             if !old_name.eq_ignore_ascii_case(&actual_old) {
                 db.bump_table_idempotency_generation(&old_name);
@@ -6105,6 +6188,7 @@ pub(crate) fn execute_statement_inner(
                     return Err(DbError::NotFound(format!("table '{database}.{name}' not found")));
                 }
                 if dropped {
+                    db.dictionaries().invalidate_table_source(&actual_name);
                     db.bump_table_idempotency_generation(&actual_name);
                     if !name.eq_ignore_ascii_case(&actual_name) {
                         db.bump_table_idempotency_generation(&name);
@@ -6145,11 +6229,25 @@ pub(crate) fn execute_statement_inner(
         } => {
             let database = database.as_deref().unwrap_or(active_db);
             let caller = resolve_caller_identity(db, active_role)?;
-            let rls_policies = check_dml_table_and_rls(db, active_role, &table)?;
+            let is_inline_dict_target = resolve_custom_table_name(db, &table).is_none()
+                && database.eq_ignore_ascii_case("default")
+                && (db.dictionaries().get_dictionary(&table)?.is_some()
+                    || db
+                        .dictionaries()
+                        .get_dictionary(&table.to_ascii_lowercase())?
+                        .is_some());
+            let rls_policies = if is_inline_dict_target {
+                Vec::new()
+            } else {
+                check_dml_table_and_rls(db, active_role, &table)?
+            };
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -6203,11 +6301,17 @@ pub(crate) fn execute_statement_inner(
                         .flatten()
                 })
             {
-                dict_def.check_owner_access(
-                    caller.role_name.as_deref(),
-                    caller.is_admin,
-                    caller.tenant_scope.as_deref(),
-                )?;
+                if !caller.is_admin
+                    && dict_def
+                        .check_owner_access(
+                            caller.role_name.as_deref(),
+                            false,
+                            caller.tenant_scope.as_deref(),
+                        )
+                        .is_err()
+                {
+                    return Err(DbError::NotFound(format!("table '{table}' not found")));
+                }
                 let target_cols: Vec<String> = if columns.is_empty() {
                     let mut all = dict_def.primary_keys.clone();
                     for a in &dict_def.attributes {
@@ -6323,12 +6427,20 @@ pub(crate) fn execute_statement_inner(
             for (_, expr) in &assignments {
                 validate_constant_regexes_in_expr(expr)?;
             }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
             // Keep `db: None` during DML evaluation so Merkle functions never take
             // `db.inner.read()` while holding `db.inner.write()` (`TRA-181`).
             let mut ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 active_role: active_role.map(str::to_string),
                 normalize_otel_trace_id: false,
                 comparison_sources,
@@ -6455,6 +6567,12 @@ pub(crate) fn execute_statement_inner(
             if let Some(ref wc) = where_clause {
                 validate_constant_regexes_in_expr(wc)?;
             }
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
+            if let Some(ref scope) = dict_access
+                && !db.dictionaries().is_empty()
+            {
+                scope.warm_source_table_meta();
+            }
             // Keep `db: None` during DML evaluation so Merkle functions never take
             // `db.inner.read()` while holding `db.inner.write()`; restore `normalize_otel_trace_id`
             // for `DELETE FROM spans` so uppercase/dashed trace IDs match and flush (`TRA-181`).
@@ -6462,6 +6580,8 @@ pub(crate) fn execute_statement_inner(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 active_role: active_role.map(str::to_string),
                 normalize_otel_trace_id: is_spans,
                 comparison_sources: ComparisonSources { bare_spans: is_spans, ..comparison_sources },
@@ -8683,10 +8803,13 @@ pub(crate) fn execute_statement_inner(
                 .iter()
                 .map(|k| k.to_ascii_lowercase())
                 .collect();
+            let dict_access = db.dict_read_scope(active_role, caller.tenant_scope.clone())?;
             let empty_ctx = EvalContext {
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                is_superuser: caller.is_superuser,
+                dict_access,
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -8698,6 +8821,12 @@ pub(crate) fn execute_statement_inner(
                 let attr_type = DictionaryAttrType::parse(&col.ch_type)?;
                 let default_value = if let Some(ref dexpr) = col.default_expr {
                     let jv = eval_expr(dexpr, &empty_row, &empty_ctx);
+                    if crate::cluster::apply_level::apply_semantics_at_least(
+                        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                    ) && let Some(msg) = empty_ctx.permission_error.get()
+                    {
+                        return Err(DbError::PermissionDenied(msg.clone()));
+                    }
                     DictValue::from_json(&jv)
                 } else {
                     default_dict_value_for_type(&attr_type)
@@ -8755,13 +8884,22 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::DropDictionary { name, if_exists } => {
             let caller = resolve_caller_identity(db, active_role)?;
-            let existed = db.dictionaries().drop_dictionary_checked(
+            let existed = match db.dictionaries().drop_dictionary_checked(
                 &name,
                 caller.role_name.as_deref(),
                 caller.is_admin,
                 caller.tenant_scope.as_deref(),
-            )?;
+            ) {
+                Ok(existed) => existed,
+                Err(DbError::PermissionDenied(_)) if !caller.is_admin => {
+                    return Err(dict_ddl_denied(&caller, &name));
+                }
+                Err(e) => return Err(e),
+            };
             if !existed && !if_exists {
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(&caller, &name));
+                }
                 return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
             }
             Ok(ok_status_res(&format!("DROP DICTIONARY {name}"), 0, start))
@@ -8770,13 +8908,21 @@ pub(crate) fn execute_statement_inner(
             let caller = resolve_caller_identity(db, active_role)?;
             let dict_opt = db.dictionaries().get_dictionary(&name)?;
             let Some(def) = dict_opt else {
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(&caller, &name));
+                }
                 return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
             };
-            def.check_owner_access(
-                caller.role_name.as_deref(),
-                caller.is_admin,
-                caller.tenant_scope.as_deref(),
-            )?;
+            if def
+                .check_owner_access(
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                )
+                .is_err()
+            {
+                return Err(dict_ddl_denied(&caller, &name));
+            }
             let count = match &def.source {
                 DictionarySource::JsonFile(_) => {
                     if !caller.is_admin {
@@ -12389,6 +12535,8 @@ pub(crate) struct EvalContext {
     dictionaries: Option<Arc<DictionaryStore>>,
     caller_tenant: Option<String>,
     is_admin: bool,
+    is_superuser: bool,
+    dict_access: Option<Arc<DictReadScope>>,
     permission_error: Arc<std::sync::OnceLock<String>>,
     /// First evaluation error (correlated subquery error, unsupported regex escape, invalid
     /// `DATE_TRUNC` unit, etc.) recorded during expression evaluation so outer queries always fail
@@ -12416,6 +12564,8 @@ impl Default for EvalContext {
             dictionaries: None,
             caller_tenant: None,
             is_admin: true,
+            is_superuser: true,
+            dict_access: None,
             permission_error: Arc::new(std::sync::OnceLock::new()),
             eval_error: Arc::new(std::sync::Mutex::new(None)),
             db: None,
@@ -12606,6 +12756,474 @@ struct CallerIdentity {
     is_admin: bool,
     is_superuser: bool,
     tenant_scope: Option<String>,
+}
+
+#[inline]
+fn dict_ddl_denied(caller: &CallerIdentity, name: &str) -> DbError {
+    DbError::PermissionDenied(format!(
+        "permission denied for role '{}' on dictionary '{name}'",
+        caller.role_name.as_deref().unwrap_or("")
+    ))
+}
+
+fn is_dict_lookup_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "DICTHAS"
+            | "DICTGET"
+            | "DICTGETSTRING"
+            | "DICTGETINT64"
+            | "DICTGETINT32"
+            | "DICTGETUINT64"
+            | "DICTGETUINT32"
+            | "DICTGETUINT8"
+            | "DICTGETFLOAT64"
+            | "DICTGETFLOAT32"
+            | "DICTGETUUID"
+            | "DICTGETDATETIME"
+            | "DICTGETORDEFAULT"
+            | "DICTGETSTRINGORDEFAULT"
+            | "DICTGETINT64ORDEFAULT"
+            | "DICTGETUINT64ORDEFAULT"
+            | "DICTGETFLOAT64ORDEFAULT"
+            | "DICTGETORNULL"
+    )
+}
+
+#[derive(Clone, Copy)]
+enum DictPrecheckMode {
+    SelectUpfront,
+    ReplicatedWrite { require_no_row_policies: bool },
+}
+
+fn authorize_expr_dict_reads_with_mode(
+    db: &TrajectDb,
+    expr: &Expr,
+    scope: &DictReadScope,
+    mode: DictPrecheckMode,
+) -> Result<()> {
+    match expr {
+        Expr::Function { name, args } => {
+            if is_dict_lookup_function(name) {
+                match mode {
+                    DictPrecheckMode::SelectUpfront => {
+                        if let Some(Expr::Literal(Literal::Str(dict_name))) = args.first() {
+                            db.dictionaries()
+                                .authorize_dictionary_read(dict_name, scope)?;
+                        }
+                    }
+                    DictPrecheckMode::ReplicatedWrite {
+                        require_no_row_policies,
+                    } => {
+                        let Some(Expr::Literal(Literal::Str(dict_name))) = args.first() else {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied for role '{}': non-literal dictionary name is not permitted in replicated DML",
+                                scope.role_name
+                            )));
+                        };
+                        db.dictionaries()
+                            .authorize_dictionary_read_for_replicated_write(
+                                dict_name,
+                                scope,
+                                require_no_row_policies,
+                            )?;
+                    }
+                }
+            }
+            for arg in args {
+                authorize_expr_dict_reads_with_mode(db, arg, scope, mode)?;
+            }
+        }
+        Expr::Lambda { body, .. }
+        | Expr::CountDistinct(body)
+        | Expr::UnaryNeg(body)
+        | Expr::Cast { expr: body, .. }
+        | Expr::Not(body)
+        | Expr::InList { expr: body, .. }
+        | Expr::NotInList { expr: body, .. }
+        | Expr::IsNull { expr: body, .. } => {
+            authorize_expr_dict_reads_with_mode(db, body, scope, mode)?;
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            for arg in args {
+                authorize_expr_dict_reads_with_mode(db, arg, scope, mode)?;
+            }
+            for pe in partition_by_exprs {
+                authorize_expr_dict_reads_with_mode(db, pe, scope, mode)?;
+            }
+            for ob in order_by {
+                if let Some(ref e) = ob.expr {
+                    authorize_expr_dict_reads_with_mode(db, e, scope, mode)?;
+                }
+            }
+        }
+        Expr::InSubquery { expr: inner, subquery }
+        | Expr::NotInSubquery { expr: inner, subquery } => {
+            authorize_expr_dict_reads_with_mode(db, inner, scope, mode)?;
+            authorize_select_dict_reads_with_mode(db, subquery, scope, mode)?;
+        }
+        Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
+            authorize_select_dict_reads_with_mode(db, subquery, scope, mode)?;
+        }
+        Expr::Binary { left, right, .. } => {
+            authorize_expr_dict_reads_with_mode(db, left, scope, mode)?;
+            authorize_expr_dict_reads_with_mode(db, right, scope, mode)?;
+        }
+        Expr::Between { expr: e, low, high, .. } => {
+            authorize_expr_dict_reads_with_mode(db, e, scope, mode)?;
+            authorize_expr_dict_reads_with_mode(db, low, scope, mode)?;
+            authorize_expr_dict_reads_with_mode(db, high, scope, mode)?;
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                authorize_expr_dict_reads_with_mode(db, op, scope, mode)?;
+            }
+            for (cond, val) in branches {
+                authorize_expr_dict_reads_with_mode(db, cond, scope, mode)?;
+                authorize_expr_dict_reads_with_mode(db, val, scope, mode)?;
+            }
+            if let Some(el) = else_expr {
+                authorize_expr_dict_reads_with_mode(db, el, scope, mode)?;
+            }
+        }
+        Expr::Literal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => {}
+    }
+    Ok(())
+}
+
+fn authorize_select_dict_reads(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    scope: &DictReadScope,
+) -> Result<()> {
+    if !crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    ) {
+        return Ok(());
+    }
+    authorize_select_dict_reads_with_mode(db, stmt, scope, DictPrecheckMode::SelectUpfront)
+}
+
+fn authorize_select_dict_reads_with_mode(
+    db: &TrajectDb,
+    stmt: &SelectStmt,
+    scope: &DictReadScope,
+    mode: DictPrecheckMode,
+) -> Result<()> {
+    for cte in &stmt.ctes {
+        authorize_select_dict_reads_with_mode(db, &cte.query, scope, mode)?;
+    }
+    if let TableRef::Subquery(sub) = &stmt.from {
+        authorize_select_dict_reads_with_mode(db, sub, scope, mode)?;
+    }
+    for jc in &stmt.joins {
+        if let TableRef::Subquery(sub) = &jc.table {
+            authorize_select_dict_reads_with_mode(db, sub, scope, mode)?;
+        }
+        if let Some(ref on_e) = jc.on {
+            authorize_expr_dict_reads_with_mode(db, on_e, scope, mode)?;
+        }
+    }
+    if let Some(ref w) = stmt.where_clause {
+        authorize_expr_dict_reads_with_mode(db, w, scope, mode)?;
+    }
+    if let Some(ref h) = stmt.having {
+        authorize_expr_dict_reads_with_mode(db, h, scope, mode)?;
+    }
+    for p in &stmt.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+        }
+    }
+    for ge in &stmt.group_by_exprs {
+        authorize_expr_dict_reads_with_mode(db, ge, scope, mode)?;
+    }
+    for ob in &stmt.order_by {
+        if let Some(ref e) = ob.expr {
+            authorize_expr_dict_reads_with_mode(db, e, scope, mode)?;
+        }
+    }
+    if let Some((_, ref lb_exprs)) = stmt.limit_by {
+        for le in lb_exprs {
+            authorize_expr_dict_reads_with_mode(db, le, scope, mode)?;
+        }
+    }
+    for (_, branch) in &stmt.set_ops {
+        authorize_select_dict_reads_with_mode(db, branch, scope, mode)?;
+    }
+    Ok(())
+}
+
+/// Pre-authorize every dictionary lookup inside a SQL statement on the Multi-Raft leader before
+/// proposing to the Raft log, preventing unauthorized or missing dictionary references from
+/// entering consensus and halting followers.
+pub(crate) fn pre_check_statement_dict_reads(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    require_no_row_policies: bool,
+) -> Result<()> {
+    let mode = DictPrecheckMode::ReplicatedWrite {
+        require_no_row_policies,
+    };
+    if let Statement::RefreshMaterializedView { name } = stmt {
+        return pre_check_refresh_mv_dict_reads(db, name, mode);
+    }
+    let caller = resolve_caller_identity(db, active_role)?;
+    if caller.is_superuser {
+        return Ok(());
+    }
+    let Some(scope) = db.dict_read_scope(active_role, caller.tenant_scope)? else {
+        return Ok(());
+    };
+    pre_check_statement_dict_reads_inner(db, stmt, &scope, mode)
+}
+
+fn pre_check_refresh_mv_dict_reads(
+    db: &TrajectDb,
+    name: &str,
+    mode: DictPrecheckMode,
+) -> Result<()> {
+    let existing = {
+        let guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard
+            .eval_lsm
+            .get_materialized_view(name)?
+            .or_else(|| {
+                guard
+                    .eval_lsm
+                    .get_materialized_view(&name.to_ascii_lowercase())
+                    .ok()
+                    .flatten()
+            })
+    };
+    let Some(mv) = existing else {
+        return Ok(());
+    };
+    let Some(owner_role) = mv.owner_role.as_deref() else {
+        // Admin/superuser-owned views run with superuser DEFINER semantics on refresh.
+        return Ok(());
+    };
+    let owner_caller = resolve_caller_identity(db, Some(owner_role))?;
+    if owner_caller.is_superuser {
+        return Ok(());
+    }
+    let Some(owner_scope) = db.dict_read_scope(Some(owner_role), owner_caller.tenant_scope)? else {
+        return Ok(());
+    };
+    let (parsed, _) = parse_view_sql_with_dialect(&mv.query_sql)?;
+    pre_check_statement_dict_reads_inner(db, &parsed, &owner_scope, mode)
+}
+
+fn pre_check_statement_dict_reads_inner(
+    db: &TrajectDb,
+    stmt: &Statement,
+    scope: &DictReadScope,
+    mode: DictPrecheckMode,
+) -> Result<()> {
+    match stmt {
+        Statement::Select(s) => authorize_select_dict_reads_with_mode(db, s, scope, mode),
+        Statement::SetOp { left, right, .. } => {
+            pre_check_statement_dict_reads_inner(db, left, scope, mode)?;
+            pre_check_statement_dict_reads_inner(db, right, scope, mode)
+        }
+        Statement::InsertInto { values, .. } => {
+            for row in values {
+                for expr in row {
+                    authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::UpdateTable {
+            assignments,
+            where_clause,
+            ..
+        } => {
+            for (_, expr) in assignments {
+                authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+            }
+            if let Some(w) = where_clause {
+                authorize_expr_dict_reads_with_mode(db, w, scope, mode)?;
+            }
+            Ok(())
+        }
+        Statement::DeleteFrom { where_clause, .. }
+        | Statement::PromoteDataset { where_clause, .. } => {
+            if let Some(w) = where_clause {
+                authorize_expr_dict_reads_with_mode(db, w, scope, mode)?;
+            }
+            Ok(())
+        }
+        Statement::AlterTable { actions, .. } => {
+            for action in actions {
+                match action {
+                    AlterTableAction::Update {
+                        assignments,
+                        where_clause,
+                    } => {
+                        for (_, expr) in assignments {
+                            authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+                        }
+                        authorize_expr_dict_reads_with_mode(db, where_clause, scope, mode)?;
+                    }
+                    AlterTableAction::DeleteWhere { where_clause } => {
+                        authorize_expr_dict_reads_with_mode(db, where_clause, scope, mode)?;
+                    }
+                    AlterTableAction::AddColumn { column, .. } => {
+                        for expr in column
+                            .default_expr
+                            .iter()
+                            .chain(column.materialized_expr.iter())
+                            .chain(column.alias_expr.iter())
+                        {
+                            authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+                        }
+                    }
+                    AlterTableAction::ModifyColumn {
+                        default_expr,
+                        materialized_expr,
+                        alias_expr,
+                        ..
+                    } => {
+                        for expr in default_expr
+                            .iter()
+                            .chain(materialized_expr.iter())
+                            .chain(alias_expr.iter())
+                        {
+                            authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        Statement::CreateCustomTable { columns, .. } | Statement::CreateDictionary { columns, .. } => {
+            for col in columns {
+                for expr in col
+                    .default_expr
+                    .iter()
+                    .chain(col.materialized_expr.iter())
+                    .chain(col.alias_expr.iter())
+                {
+                    authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+                }
+            }
+            Ok(())
+        }
+        Statement::CreateClickHouseMv { select, .. } => {
+            authorize_select_dict_reads_with_mode(db, select, scope, mode)
+        }
+        Statement::CreateView { query_sql, .. }
+        | Statement::CreateMaterializedView { query_sql, .. } => {
+            let (inner, _) = parse_view_sql_with_dialect(query_sql)?;
+            pre_check_statement_dict_reads_inner(db, &inner, scope, mode)
+        }
+        Statement::RefreshMaterializedView { name } => {
+            pre_check_refresh_mv_dict_reads(db, name, mode)
+        }
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => {
+            pre_check_statement_dict_reads_inner(db, inner, scope, mode)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn eval_dict_has_lookup(
+    store: &DictionaryStore,
+    dict_name: &str,
+    dict_key: &DictKey,
+    ctx: &EvalContext,
+) -> bool {
+    let enforce_lvl2 = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    );
+    let res = if !enforce_lvl2 {
+        store.dict_has_scoped(
+            dict_name,
+            dict_key,
+            ctx.caller_tenant.as_deref(),
+            ctx.is_admin,
+        )
+    } else if let Some(ref scope) = ctx.dict_access {
+        store.dict_has_authorized(dict_name, dict_key, scope)
+    } else if !ctx.is_superuser {
+        Err(DbError::PermissionDenied(format!(
+            "permission denied on dictionary '{dict_name}'"
+        )))
+    } else {
+        store.dict_has_scoped(dict_name, dict_key, None, true)
+    };
+    match res {
+        Ok(v) => v,
+        Err(DbError::PermissionDenied(msg)) => {
+            if enforce_lvl2 {
+                ctx.record_eval_error(DbError::PermissionDenied(msg));
+            } else {
+                let _ = ctx.permission_error.set(msg);
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+fn eval_dict_get_lookup(
+    store: &DictionaryStore,
+    dict_name: &str,
+    attr_name: &str,
+    dict_key: &DictKey,
+    ctx: &EvalContext,
+) -> Result<Option<DictValue>> {
+    let enforce_lvl2 = crate::cluster::apply_level::apply_semantics_at_least(
+        crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+    );
+    let res = if !enforce_lvl2 {
+        store.dict_get_scoped(
+            dict_name,
+            attr_name,
+            dict_key,
+            ctx.caller_tenant.as_deref(),
+            ctx.is_admin,
+        )
+    } else if let Some(ref scope) = ctx.dict_access {
+        store.dict_get_authorized(dict_name, attr_name, dict_key, scope)
+    } else if !ctx.is_superuser {
+        Err(DbError::PermissionDenied(format!(
+            "permission denied on dictionary '{dict_name}'"
+        )))
+    } else {
+        store.dict_get_scoped(dict_name, attr_name, dict_key, None, true)
+    };
+    if let Err(DbError::PermissionDenied(ref msg)) = res {
+        if enforce_lvl2 {
+            ctx.record_eval_error(DbError::PermissionDenied(msg.clone()));
+        } else {
+            let _ = ctx.permission_error.set(msg.clone());
+        }
+    }
+    res
 }
 
 fn resolve_caller_identity(db: &TrajectDb, active_role: Option<&str>) -> Result<CallerIdentity> {
@@ -17447,7 +18065,11 @@ fn inspect_expr_for_fast_path(
                     | "ARG_MAX_MERGE"
                     | "ARGMINMERGE"
                     | "ARG_MIN_MERGE"
-            ) || (name == "INTERVAL" && !args.iter().all(expr_is_pure_vec_const))
+            ) || (name == "DICTGETORNULL"
+                && crate::cluster::apply_level::apply_semantics_at_least(
+                    crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                ))
+                || (name == "INTERVAL" && !args.iter().all(expr_is_pure_vec_const))
                 || (name == "TOSTARTOFINTERVAL"
                     && (args.len() < 2 || !expr_is_pure_vec_const(&args[1])))
             {
@@ -28530,6 +29152,10 @@ fn execute_select_leaf_inner(
     }
 
     let caller_id = resolve_caller_identity(db, active_role)?;
+    let dict_access = db.dict_read_scope(active_role, caller_id.tenant_scope.clone())?;
+    if let Some(ref scope) = dict_access {
+        authorize_select_dict_reads(db, &stmt, scope)?;
+    }
     let extras = if qctx.active_database.is_some()
         || qctx.active_actor.is_some()
         || qctx.pg_dialect
@@ -28549,6 +29175,8 @@ fn execute_select_leaf_inner(
         dictionaries: Some(Arc::clone(db.dictionaries())),
         caller_tenant: caller_id.tenant_scope.clone(),
         is_admin: caller_id.is_admin,
+        is_superuser: caller_id.is_superuser,
+        dict_access,
         db: Some(db.clone()),
         active_role: active_role.map(str::to_string),
         extras,
@@ -29659,6 +30287,12 @@ fn execute_select_leaf_inner(
                     let _ = crate::engine::hydrate_attr_value(cell, &merkle_handle_fast)?;
                 }
             }
+            if crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            ) && let Some(msg) = ctx.permission_error.get()
+            {
+                return Err(DbError::PermissionDenied(msg.clone()));
+            }
             return Ok(scan_res);
         }
         let needs_payload_fallback = stream_array_agg
@@ -29767,6 +30401,12 @@ fn execute_select_leaf_inner(
                 for cell in row.iter_mut() {
                     let _ = crate::engine::hydrate_attr_value(cell, &merkle_handle_fast)?;
                 }
+            }
+            if crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            ) && let Some(msg) = ctx.permission_error.get()
+            {
+                return Err(DbError::PermissionDenied(msg.clone()));
             }
             return Ok(scan_res);
         }
@@ -33805,6 +34445,7 @@ fn execute_select_leaf_inner(
                             apply_final,
                             fast_preds_slice,
                             &stmt,
+                            &ctx,
                             qctx,
                             start,
                         )? {
@@ -40905,19 +41546,7 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let dict_name = format_cell(&eval_expr(d_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                let has = match store.dict_has_scoped(
-                    &dict_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
-                    Ok(v) => v,
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        false
-                    }
-                    Err(_) => false,
-                };
+                let has = eval_dict_has_lookup(store, &dict_name, &dict_key, ctx);
                 JsonValue::Int(if has { 1 } else { 0 })
             }
             "DICTGET"
@@ -40940,13 +41569,8 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                let raw = match store.dict_get_scoped(
-                    &dict_name,
-                    &attr_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
+                let raw = match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx)
+                {
                     Ok(Some(dv)) => dv.to_json(),
                     Ok(None) => store
                         .get_dictionary(&dict_name)
@@ -40959,10 +41583,6 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                                 .map(|a| a.default_value.to_json())
                         })
                         .unwrap_or(JsonValue::Null),
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        JsonValue::Null
-                    }
                     Err(_) => JsonValue::Null,
                 };
                 coerce_dict_get_result(name.as_str(), raw)
@@ -40985,19 +41605,11 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                let raw = match store.dict_get_scoped(
-                    &dict_name,
-                    &attr_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
+                let raw = match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx)
+                {
                     Ok(Some(dv)) => dv.to_json(),
                     Ok(None) => eval_expr(def_arg, row, ctx),
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        JsonValue::Null
-                    }
+                    Err(DbError::PermissionDenied(_)) => JsonValue::Null,
                     Err(_) => eval_expr(def_arg, row, ctx),
                 };
                 coerce_dict_get_result(name.as_str(), raw)
@@ -41012,20 +41624,9 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 let attr_name = format_cell(&eval_expr(a_arg, row, ctx));
                 let key_val = eval_expr(k_arg, row, ctx);
                 let dict_key = json_to_dict_key(&key_val);
-                match store.dict_get_scoped(
-                    &dict_name,
-                    &attr_name,
-                    &dict_key,
-                    ctx.caller_tenant.as_deref(),
-                    ctx.is_admin,
-                ) {
+                match eval_dict_get_lookup(store, &dict_name, &attr_name, &dict_key, ctx) {
                     Ok(Some(dv)) => dv.to_json(),
-                    Ok(None) => JsonValue::Null,
-                    Err(DbError::PermissionDenied(msg)) => {
-                        let _ = ctx.permission_error.set(msg);
-                        JsonValue::Null
-                    }
-                    Err(_) => JsonValue::Null,
+                    Ok(None) | Err(_) => JsonValue::Null,
                 }
             }
             "__IN_EXPR_LIST__" | "__NOT_IN_EXPR_LIST__" => {
@@ -54012,6 +54613,7 @@ fn try_custom_table_fast_agg(
     apply_final: bool,
     ct_preds: &[CtColPred],
     stmt: &SelectStmt,
+    eval_ctx: &EvalContext,
     qctx: &QueryExecutionContext,
     start: Instant,
 ) -> Result<Option<QueryResult>> {
@@ -55206,10 +55808,26 @@ fn try_custom_table_fast_agg(
                 .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
-        let hav_ctx = EvalContext {
-            normalize_otel_trace_id: false,
-            extras: hav_extras,
-            ..EvalContext::default()
+        let hav_ctx = if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        ) {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                dictionaries: eval_ctx.dictionaries.clone(),
+                caller_tenant: eval_ctx.caller_tenant.clone(),
+                is_admin: eval_ctx.is_admin,
+                is_superuser: eval_ctx.is_superuser,
+                dict_access: eval_ctx.dict_access.clone(),
+                active_role: eval_ctx.active_role.clone(),
+                extras: hav_extras,
+                ..EvalContext::default()
+            }
+        } else {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                extras: hav_extras,
+                ..EvalContext::default()
+            }
         };
         let mut synth = BTreeMap::new();
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
@@ -55286,10 +55904,26 @@ fn try_custom_table_fast_agg(
                 .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
                 .raw_ns_columns = Some(Arc::clone(ns_cols));
         }
-        let proj_ctx = EvalContext {
-            normalize_otel_trace_id: false,
-            extras: proj_extras,
-            ..EvalContext::default()
+        let proj_ctx = if crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        ) {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                dictionaries: eval_ctx.dictionaries.clone(),
+                caller_tenant: eval_ctx.caller_tenant.clone(),
+                is_admin: eval_ctx.is_admin,
+                is_superuser: eval_ctx.is_superuser,
+                dict_access: eval_ctx.dict_access.clone(),
+                active_role: eval_ctx.active_role.clone(),
+                extras: proj_extras,
+                ..EvalContext::default()
+            }
+        } else {
+            EvalContext {
+                normalize_otel_trace_id: false,
+                extras: proj_extras,
+                ..EvalContext::default()
+            }
         };
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
         let a_names: Vec<String> = (0..fast_aggs.len()).map(|i| format!("__fa_{i}")).collect();
@@ -56185,6 +56819,8 @@ fn try_custom_table_bm25_topk(
         dictionaries: ctx.dictionaries.clone(),
         caller_tenant: ctx.caller_tenant.clone(),
         is_admin: ctx.is_admin,
+        is_superuser: ctx.is_superuser,
+        dict_access: ctx.dict_access.clone(),
         permission_error: Arc::clone(&ctx.permission_error),
         eval_error: Arc::clone(&ctx.eval_error),
         db: ctx.db.clone(),
@@ -96984,16 +97620,26 @@ fn build_show_create_ddl(
     let low = name.to_ascii_lowercase();
     match kind {
         ShowCreateKind::Dictionary => {
-            let def = db
+            let dict_opt = db
                 .dictionaries()
                 .get_dictionary(name)?
-                .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten())
-                .ok_or_else(|| DbError::NotFound(format!("dictionary '{name}' not found")))?;
-            def.check_owner_access(
-                caller.role_name.as_deref(),
-                caller.is_admin,
-                caller.tenant_scope.as_deref(),
-            )?;
+                .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten());
+            let Some(def) = dict_opt else {
+                if !caller.is_admin {
+                    return Err(dict_ddl_denied(caller, name));
+                }
+                return Err(DbError::NotFound(format!("dictionary '{name}' not found")));
+            };
+            if def
+                .check_owner_access(
+                    caller.role_name.as_deref(),
+                    caller.is_admin,
+                    caller.tenant_scope.as_deref(),
+                )
+                .is_err()
+            {
+                return Err(dict_ddl_denied(caller, name));
+            }
             let mut cols_sql: Vec<String> = Vec::new();
             for pk in &def.primary_keys {
                 cols_sql.push(format!("    {pk} String"));
@@ -97106,11 +97752,18 @@ fn build_show_create_ddl(
             {
                 return build_show_create_ddl(db, ShowCreateKind::View, name, caller);
             }
-            if db
+            if let Some(def) = db
                 .dictionaries()
                 .get_dictionary(name)?
                 .or_else(|| db.dictionaries().get_dictionary(&low).ok().flatten())
-                .is_some()
+                && (caller.is_admin
+                    || def
+                        .check_owner_access(
+                            caller.role_name.as_deref(),
+                            false,
+                            caller.tenant_scope.as_deref(),
+                        )
+                        .is_ok())
             {
                 return build_show_create_ddl(db, ShowCreateKind::Dictionary, name, caller);
             }
@@ -99163,18 +99816,15 @@ fn ensure_sql_writable_if_mutating(
     stmt: &Statement,
     qctx: &QueryExecutionContext,
 ) -> Result<()> {
-    if !db.is_read_only() && !qctx.read_only_request {
+    if is_read_only_stmt(stmt) {
         return Ok(());
     }
-    if !is_read_only_stmt(stmt) {
-        let msg = if qctx.read_only_request && !db.is_read_only() {
-            "read-only request: write and DDL statements are not permitted"
-        } else {
-            "read-only replica: writes are not permitted"
-        };
-        return Err(DbError::PermissionDenied(msg.into()));
+    if qctx.read_only_request && !db.is_read_only() {
+        return Err(DbError::PermissionDenied(
+            "read-only request: write and DDL statements are not permitted".into(),
+        ));
     }
-    Ok(())
+    db.ensure_writable()
 }
 
 /// Reject multi-statement transaction control (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`) on
@@ -99232,6 +99882,7 @@ fn ensure_tx_writable_if_mutating(
     db: &TrajectDb,
     session_id: &str,
     stmt: &Statement,
+    active_role: Option<&str>,
 ) -> Result<()> {
     if !db.in_transaction_in(session_id) {
         return Ok(());
@@ -99250,21 +99901,33 @@ fn ensure_tx_writable_if_mutating(
     let is_staged_relational_op = match stmt {
         Statement::CreateTable { name, .. } => !name.eq_ignore_ascii_case("traces"),
         Statement::InsertInto { table, .. } => {
-            let is_dict = db
+            let dict_opt = db
                 .dictionaries()
                 .get_dictionary(table)
                 .ok()
                 .flatten()
-                .is_some()
-                || db
-                    .dictionaries()
-                    .get_dictionary(&table.to_ascii_lowercase())
-                    .ok()
-                    .flatten()
-                    .is_some();
+                .or_else(|| {
+                    db.dictionaries()
+                        .get_dictionary(&table.to_ascii_lowercase())
+                        .ok()
+                        .flatten()
+                });
+            let is_accessible_dict = dict_opt.is_some_and(|dict_def| {
+                active_role.is_none()
+                    || resolve_caller_identity(db, active_role).is_ok_and(|caller| {
+                        caller.is_admin
+                            || dict_def
+                                .check_owner_access(
+                                    caller.role_name.as_deref(),
+                                    false,
+                                    caller.tenant_scope.as_deref(),
+                                )
+                                .is_ok()
+                    })
+            });
             !table.eq_ignore_ascii_case("spans")
                 && resolve_custom_table_name(db, table).is_none()
-                && !is_dict
+                && !is_accessible_dict
         }
         Statement::UpdateTable { table, .. } | Statement::DeleteFrom { table, .. } => {
             !table.eq_ignore_ascii_case("spans")
