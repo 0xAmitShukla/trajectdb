@@ -3914,10 +3914,14 @@ fn execute_local_insert_in_session(
                 }
                 value_tuples.push(format!("({})", vals.join(", ")));
             }
+            let quoted_cols: Vec<String> = col_names
+                .iter()
+                .map(|c| format!("`{}`", c.replace('`', "``")))
+                .collect();
             let sql = format!(
                 "INSERT INTO {} ({}) VALUES {}",
                 table,
-                col_names.join(", "),
+                quoted_cols.join(", "),
                 value_tuples.join(", ")
             );
             db.query_in_session(&sql, role, session_id)?;
