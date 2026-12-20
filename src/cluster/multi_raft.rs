@@ -7953,8 +7953,14 @@ impl ShardRaftGroup {
                 }
             }
 
-            for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
-                self.db.purge_trace_except(tid, Some(&session.seen_eval_keys))?;
+            // Snapshot reconciliation runs under the shard's recorded apply level so level-1
+            // replicas emit literal dev-format V3 records and handle zero-trace scores.
+            {
+                let _apply_level =
+                    crate::cluster::apply_level::ApplyLevelScope::enter(self.apply_level_max());
+                for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
+                    self.db.purge_trace_except(tid, Some(&session.seen_eval_keys))?;
+                }
             }
 
             // Spans and scores replay after the purge, so the surviving spans of a partially
@@ -8266,6 +8272,10 @@ impl ShardRaftGroup {
         }
         if reconcile {
             seen_eval_keys.extend(snap.scores.iter().map(snapshot_score_key));
+            // Snapshot reconciliation runs under the shard's recorded apply level so level-1
+            // replicas emit literal dev-format V3 records and handle zero-trace scores.
+            let _apply_level =
+                crate::cluster::apply_level::ApplyLevelScope::enter(self.apply_level_max());
             for tid in stale_full_traces.iter().chain(&partially_deleted_traces) {
                 self.db.purge_trace_except(tid, Some(&seen_eval_keys))?;
             }
@@ -21191,6 +21201,101 @@ mod tests {
             drop(group);
             let _ = fs::remove_dir_all(dir);
         }
+        Ok(())
+    }
+
+    /// Reconciling a snapshot that drops a previously owned zero-trace score must succeed on
+    /// level-1 replicas, erase the zero-trace score, emit no `RebalancePruneAux(TDB_EVAL_DEL_V1)`
+    /// or `V4` frame, and write a literal dev-format V3 `GdprPurgeTrace` payload.
+    #[test]
+    fn snapshot_install_reconciles_zero_trace_score_with_dev_v3_wal() -> Result<()> {
+        let dir = temp_dir("snapshot_zero_trace_score");
+        let group = purge_test_group(&dir)?;
+        let now = now_unix_nanos();
+        let zero_score = EvalScore {
+            score_id: "sc-zero-snap".into(),
+            trace_id: TraceId::ZERO,
+            span_id: None,
+            name: "q".into(),
+            value_num: Some(1.0),
+            value_bool: None,
+            value_cat: None,
+            source: crate::model::eval::ScoreSource::Human,
+            evaluator_version: String::new(),
+            rationale: "snap".into(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: now,
+            version_ns: now,
+        };
+        let snap1 = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 7,
+            applied_index: 1,
+            fencing_term: 1,
+            fencing_leader_id: 2,
+            spans: Vec::new(),
+            scores: vec![zero_score.clone()],
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+        };
+        let owned = group.install_snapshot_into_db(&snap1, &HashSet::new())?;
+        assert!(owned.contains(&TraceId::ZERO));
+        assert_eq!(group.db.query("SELECT score_id FROM scores")?.rows.len(), 1);
+
+        let before_install = group.db.wal_last_lsn();
+        let snap2 = ShardSnapshotPayload {
+            snapshot_format_version: SNAPSHOT_FORMAT_VERSION,
+            shard_id: 7,
+            applied_index: 2,
+            fencing_term: 1,
+            fencing_leader_id: 2,
+            spans: Vec::new(),
+            scores: Vec::new(),
+            custom_tables_json: None,
+            keyed_tables_json: None,
+            builtin_schema_extensions_json: None,
+            databases_json: None,
+            mv_catalog_json: None,
+            dictionaries_json: None,
+        };
+        group.install_snapshot_into_db(&snap2, &owned)?;
+        assert!(
+            group.db.query("SELECT score_id FROM scores")?.rows.is_empty(),
+            "zero-trace score dropped by snap2 must be purged"
+        );
+        let entries = group.db.wal_entries_since(before_install, 100)?;
+        assert!(
+            !entries.iter().any(|e| {
+                e.record_type == crate::storage::wal::WalRecordType::RebalancePruneAux
+                    && e.payload.starts_with(b"TDB_EVAL_DEL_V1\0")
+            }),
+            "snapshot install must not emit TDB_EVAL_DEL_V1 RebalancePruneAux"
+        );
+        let purge_entries: Vec<_> = entries
+            .iter()
+            .filter(|e| e.record_type == crate::storage::wal::WalRecordType::GdprPurgeTrace)
+            .collect();
+        assert_eq!(purge_entries.len(), 1);
+        let mut expected = b"V3\0".to_vec();
+        crate::codec::varint::encode_u64(0, &mut expected);
+        let target_hex = TraceId::ZERO.to_hex();
+        crate::codec::varint::encode_u64(target_hex.len() as u64, &mut expected);
+        expected.extend_from_slice(target_hex.as_bytes());
+        let expected_key = format!("1:{}", zero_score.lsm_key());
+        crate::codec::varint::encode_u64(zero_score.version_ns.saturating_add(1), &mut expected);
+        crate::codec::varint::encode_u64(expected_key.len() as u64, &mut expected);
+        expected.extend_from_slice(expected_key.as_bytes());
+        assert_eq!(
+            purge_entries[0].payload, expected,
+            "snapshot install GdprPurgeTrace payload must match literal dev V3 format"
+        );
+        drop(group);
+        let _ = fs::remove_dir_all(dir);
         Ok(())
     }
 
