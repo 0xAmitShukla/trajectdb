@@ -1978,12 +1978,12 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
     let single_seg_maps = collect_ctseg_col_maps(&counting, prefix, "/otel_inv3_single/");
     assert_eq!(single_seg_maps.len(), 1);
     let total_inv3_ctseg_bytes: u64 = seg_maps
-        .keys()
-        .map(|k| counting.head_size(k).unwrap().unwrap_or(0))
+        .iter()
+        .map(|(k, _)| counting.head_size(k).unwrap().unwrap_or(0))
         .sum();
     let total_single_ctseg_bytes: u64 = single_seg_maps
-        .keys()
-        .map(|k| counting.head_size(k).unwrap().unwrap_or(0))
+        .iter()
+        .map(|(k, _)| counting.head_size(k).unwrap().unwrap_or(0))
         .sum();
 
     // 1. Q55 (`hasToken(Body, 'charge') GROUP BY SeverityText`, multi-seg):
@@ -2464,8 +2464,8 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
     let v3_seg_maps = collect_ctseg_col_maps(&counting, prefix, "/otel_v3/");
     assert_eq!(v3_seg_maps.len(), NUM_SEGS);
     let total_v3_ctseg_bytes: u64 = v3_seg_maps
-        .keys()
-        .map(|k| counting.head_size(k).unwrap().unwrap_or(0))
+        .iter()
+        .map(|(k, _)| counting.head_size(k).unwrap().unwrap_or(0))
         .sum();
 
     // 1. Q31 (`ServiceName = 'frontend' AND hasToken(Body, 'failed')` + interior Timestamp):
