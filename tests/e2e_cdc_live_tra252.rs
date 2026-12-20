@@ -999,6 +999,112 @@ fn test_live_pg_drop_readd_recopy_reconciles_columns_changed_after_it() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The mirror restarts behind a non-binary-coercible `ALTER COLUMN TYPE ... USING`, and a later
+/// transaction adds one column and drops another before the mirror resumes. The re-copy introspects
+/// inside its REPEATABLE READ snapshot, and the later transaction's relation message is skipped as
+/// covered by the copy, so the destination schema, copied values, and checkpoint must already match
+/// the snapshot layout.
+#[test]
+fn test_live_pg_retype_recopy_reconciles_columns_changed_after_it() {
+    let dir = temp_dir("retype_recopy_reconcile");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        if require_live_pg() {
+            panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
+        }
+        eprintln!(
+            "SKIPPING test_live_pg_retype_recopy_reconciles_columns_changed_after_it: local postgres unavailable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    pg.exec_sql(
+        r#"
+        CREATE TABLE o_rec(id int PRIMARY KEY, amount int, note text, gone text);
+        INSERT INTO o_rec SELECT g, 10, '', 'g' FROM generate_series(1, 20) g;
+        CREATE PUBLICATION p_retype_recopy_reconcile FOR TABLE o_rec;
+        "#,
+    );
+    let (db, shutdown, handle) = start_retype_mirror(
+        &pg,
+        &dir,
+        "slot_retype_recopy_reconcile",
+        "p_retype_recopy_reconcile",
+        "o_rec",
+        Duration::from_millis(50),
+    );
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    drop(db);
+
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE o_rec SET amount = 77 WHERE id = 5; \
+         ALTER TABLE o_rec ALTER COLUMN amount TYPE bigint USING amount::bigint * 100; \
+         UPDATE o_rec SET note = 'post' WHERE id = 1; \
+         COMMIT;",
+    );
+    pg.exec_sql(
+        "BEGIN; \
+         ALTER TABLE o_rec ADD COLUMN extra text; \
+         UPDATE o_rec SET extra = 'e' WHERE id = 2; \
+         ALTER TABLE o_rec DROP COLUMN gone; \
+         COMMIT;",
+    );
+    pg.exec_sql("INSERT INTO o_rec (id, amount, note, extra) VALUES (21, 500, 'after', 'e21');");
+
+    let (db, shutdown, handle) = start_retype_mirror(
+        &pg,
+        &dir,
+        "slot_retype_recopy_reconcile",
+        "p_retype_recopy_reconcile",
+        "o_rec",
+        Duration::from_millis(50),
+    );
+    wait_until(Duration::from_secs(30), "post-DDL commits applied", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `o_rec` FINAL WHERE `id` = 21") == 1
+    });
+    assert!(
+        !handle.is_finished(),
+        "mirror stopped unexpectedly while re-copying behind a retype and later column changes"
+    );
+    let cols: Vec<String> = db
+        .custom_tables()
+        .describe_table("o_rec")
+        .unwrap()
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    assert!(
+        cols.iter().any(|c| c == "extra"),
+        "the column PostgreSQL added after the retype must exist on the destination: {cols:?}"
+    );
+    assert!(
+        !cols.iter().any(|c| c == "gone"),
+        "the column PostgreSQL dropped after the retype must be gone from the destination: {cols:?}"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT amount FROM `o_rec` FINAL WHERE `id` = 5"),
+        7700,
+        "the retyped column value must reflect the USING expression"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `o_rec` FINAL WHERE `extra` = 'e'"),
+        1,
+        "the copied value of the added column must be present"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `o_rec` FINAL WHERE `extra` = 'e21'"),
+        1,
+        "the row inserted after the column changes must carry the added column"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A same-transaction DROP + re-ADD on one source of a destination shared through
 /// `table_route_overrides` cannot be re-copied without wiping the sibling source's rows: the
 /// mirror stops with an error naming the column and the shared destination, applies nothing of
