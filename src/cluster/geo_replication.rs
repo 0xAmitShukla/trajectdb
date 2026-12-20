@@ -9848,8 +9848,11 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            reg.upsert_policy(GeoResidencyPolicy::strict_pinned("us-strict", us.clone()).unwrap())
-                .unwrap();
+            reg.upsert_policy(
+                GeoResidencyPolicy::strict_pinned("us-strict", us.clone(), vec![us.clone()])
+                    .unwrap(),
+            )
+            .unwrap();
             reg
         };
 
@@ -10012,7 +10015,7 @@ mod tests {
                     Arc::clone(&db_a),
                     tra85_registry(&us, &eu),
                     WanStreamConfig::new(us.clone())
-                        .with_checkpoint_path(&ckpt_a)
+                        .with_checkpoint(&ckpt_a, None)
                         .with_outbound_log_dir(&out_a),
                     WanAuthConfig::default(),
                 )
@@ -10087,6 +10090,7 @@ mod tests {
                 !log_contains_secret(),
                 "durable outbound log segments must not retain erased payload after DELETE USER"
             );
+            db_a.detach_wan_mesh();
         }
 
         // Restart sender A from disk, reconnect to B, and sync: B must receive ONLY offline_kept
@@ -10098,7 +10102,7 @@ mod tests {
                 Arc::clone(&db_a2),
                 tra85_registry(&us, &eu),
                 WanStreamConfig::new(us.clone())
-                    .with_checkpoint_path(&ckpt_a)
+                    .with_checkpoint(&ckpt_a, None)
                     .with_outbound_log_dir(&out_a),
                 WanAuthConfig::default(),
             )

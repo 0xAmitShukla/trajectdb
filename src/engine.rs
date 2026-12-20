@@ -41488,6 +41488,14 @@ impl TrajectDb {
         self.wan_mesh.read().ok().and_then(|g| g.clone())
     }
 
+    /// Detach any attached [`WanReplicationMesh`], breaking the `TrajectDb <-> WanReplicationMesh`
+    /// reference cycle so both the database lock and WAN listener shut down cleanly.
+    pub fn detach_wan_mesh(&self) {
+        if let Ok(mut g) = self.wan_mesh.write() {
+            *g = None;
+        }
+    }
+
     pub fn geo_replication_status(&self) -> Result<JsonValue> {
         let reg = self
             .geo_residency
