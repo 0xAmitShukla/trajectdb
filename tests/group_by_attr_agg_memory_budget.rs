@@ -391,27 +391,18 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
             // Memtable holds the second value of each test group plus 40 more padding groups.
             // Because only 1 flushed segment exists, segment 0 always runs before memtable in
             // deterministic order both in-memory and across ExternalHashAggregator spill merges.
-            let mut mem = Vec::new();
-            mem.push(make_span(5_000, "tie_if", "val", JsonValue::Float(5.0)));
-            mem.push(make_span(5_001, "tie_fi", "val", JsonValue::Int(5)));
-            mem.push(make_span(
-                5_002,
-                "exact_cmp",
-                "val",
-                JsonValue::Int(big_int_plus_one),
-            ));
-            mem.push(make_span(
-                5_003,
-                "cross_type",
-                "val",
-                JsonValue::String("2".into()),
-            ));
-            mem.push(make_span(
-                5_004,
-                "cdc_str",
-                "cdc_val",
-                JsonValue::String(large_z.clone()),
-            ));
+            let mut mem = vec![
+                make_span(5_000, "tie_if", "val", JsonValue::Float(5.0)),
+                make_span(5_001, "tie_fi", "val", JsonValue::Int(5)),
+                make_span(
+                    5_002,
+                    "exact_cmp",
+                    "val",
+                    JsonValue::Int(big_int_plus_one),
+                ),
+                make_span(5_003, "cross_type", "val", JsonValue::String("2".into())),
+                make_span(5_004, "cdc_str", "cdc_val", JsonValue::String(large_z.clone())),
+            ];
             for p in 40..80u64 {
                 mem.push(make_span(
                     5_010 + p,
@@ -492,6 +483,9 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
     {
         let mut cfg = DbConfig::new(&g_budget.0);
         cfg.max_query_memory_bytes = 256 * 1024;
+        // Disable auto-spill (which defaults to max_query_memory_bytes / 2 when None) so we
+        // strictly verify that MinJson string heap bytes are charged against max_query_memory_bytes.
+        cfg.query_spill_threshold_bytes = Some(16 * 1024 * 1024);
         cfg.enable_query_cache = false;
         let db = TrajectDb::open(cfg).unwrap();
 
