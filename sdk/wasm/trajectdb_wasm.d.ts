@@ -629,10 +629,47 @@ export interface EdgeFlightRecorderStats {
   clips_acked: number;
 }
 
+export type OpfsLockErrorCode = "OPFS_LOCK_HELD" | "OPFS_CONCURRENT_WRITE";
+
+export class OpfsLockError extends Error {
+  readonly code: OpfsLockErrorCode;
+  readonly filename: string;
+  constructor(
+    filename: string,
+    message: string,
+    options?: { code?: OpfsLockErrorCode; cause?: unknown }
+  );
+}
+
+export type OpfsCheckpointErrorCode = "OPFS_SNAPSHOT_REQUIRED";
+
+export class OpfsCheckpointError extends Error {
+  readonly code: OpfsCheckpointErrorCode;
+  readonly filename: string;
+  constructor(
+    filename: string,
+    message: string,
+    options?: { code?: OpfsCheckpointErrorCode; cause?: unknown }
+  );
+}
+
+export type OpfsSnapshotCorruptErrorCode = "OPFS_CORRUPT_SNAPSHOT";
+
+export class OpfsSnapshotCorruptError extends Error {
+  readonly code: OpfsSnapshotCorruptErrorCode;
+  readonly filename: string;
+  constructor(
+    filename: string,
+    message: string,
+    options?: { code?: OpfsSnapshotCorruptErrorCode; cause?: unknown }
+  );
+}
+
 export class TrajectEdgeWasm {
   static init(
     wasmSource: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module
   ): Promise<TrajectEdgeWasm>;
+  static deleteFromOpfs(filename?: string): Promise<void>;
 
   readonly version: string;
 
@@ -771,6 +808,7 @@ export class TrajectEdgeInstance {
 
   stats(): EdgeStats;
   close(): void;
+  free(): void;
 }
 
 export { TrajectEdgeInstance as TrajectEdgeDb };
