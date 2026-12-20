@@ -56,7 +56,8 @@ use crate::server::http::non_unix_first_line_timeout;
 #[cfg(unix)]
 use crate::server::http::{run_keepalive_mux, KeepAliveMux, HEADER_DEADLINE_SECS};
 use crate::server::http::{
-    admission_503_response, decompress_http_request_body_owned, read_http_request_from_reader_raw,
+    admission_503_response, close_http_error_conn, decompress_http_request_body_owned,
+    read_http_request_from_reader_raw,
     update_socket_deadline, wake_blocking_listener, write_http_response, write_ready_overload_503,
     HttpRequest, HttpResponse, KeepAliveConn, RefusedNewConn, WorkItem, WorkQueue,
     DEFAULT_ADMISSION_QUEUE_TIMEOUT, MAX_DECOMPRESSED_HTTP_BODY_BYTES, OVERLOADED_HEADER,
@@ -4358,6 +4359,7 @@ fn serve_single_coord_request(
         Err((status, msg)) => {
             let resp = HttpResponse::error_json(status, &msg);
             let _ = write_http_response(conn.reader.get_mut(), resp, false, None);
+            close_http_error_conn(conn.reader.get_mut());
             return false;
         }
     };
@@ -34933,20 +34935,33 @@ fn format_clickhouse_param_value(
         });
     }
     match t_low.as_str() {
-        "int8" | "int16" | "int32" | "int64" | "int128" | "int256" | "int" | "integer"
-        | "bigint" => {
+        "int8" | "int16" | "int32" | "int64" | "int" | "integer" | "bigint" => {
             let v = raw
                 .trim()
                 .parse::<i64>()
                 .map_err(|_| format!("invalid integer parameter value '{raw}' for type {ch_type}"))?;
             Ok(v.to_string())
         }
-        "uint8" | "uint16" | "uint32" | "uint64" | "uint128" | "uint256" => {
+        "int128" | "int256" => {
+            let v = raw
+                .trim()
+                .parse::<i128>()
+                .map_err(|_| format!("invalid integer parameter value '{raw}' for type {ch_type}"))?;
+            Ok(crate::server::routes::wide_int_param_literal(v))
+        }
+        "uint8" | "uint16" | "uint32" | "uint64" => {
             let v = raw
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| format!("invalid unsigned integer value '{raw}' for type {ch_type}"))?;
             Ok(v.to_string())
+        }
+        "uint128" | "uint256" => {
+            let v = raw
+                .trim()
+                .parse::<u128>()
+                .map_err(|_| format!("invalid unsigned integer value '{raw}' for type {ch_type}"))?;
+            Ok(crate::server::routes::wide_uint_param_literal(v))
         }
         "float32" | "float64" | "float" | "double" => {
             let v = raw
@@ -41986,5 +42001,98 @@ mod route_fence_cutover_tests {
         assert!(seen[0].contains(r#""trace_id":"aa""#) && seen[0].contains(r#""trace_id":"bb""#));
         assert!(!seen[0].contains(r#""trace_id":"cc""#));
         drop(coord);
+    }
+
+    #[test]
+    fn coordinator_clickhouse_wide_int_params_parse_and_execute_losslessly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tdb_coord_wide_int_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = crate::engine::TrajectDb::open(crate::engine::DbConfig::new(&tmp_dir))
+            .expect("open temp db");
+        let i128_max = "170141183460469231731687303715884105727";
+        let i128_min = "-170141183460469231731687303715884105728";
+        let u128_max = "340282366920938463463374607431768211455";
+        let two_63 = "9223372036854775808";
+
+        db.query("CREATE TABLE coord_wide_ints (id Int64, i Int128, u UInt128) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query(&format!(
+            "INSERT INTO coord_wide_ints VALUES \
+             (1, '{i128_max}', '{u128_max}'), \
+             (2, '{i128_min}', '{two_63}'), \
+             (3, '{two_63}', 42)"
+        ))
+        .unwrap();
+
+        let bind_and_run = |sql: &str, val: &str| {
+            let mut params = BTreeMap::new();
+            params.insert("x".to_string(), val.to_string());
+            let bound = substitute_clickhouse_params(sql, &params)
+                .unwrap_or_else(|e| panic!("bind failed for `{sql}` with {val:?}: {e}"));
+            let _ = crate::query::parser::parse_query(&bound)
+                .unwrap_or_else(|e| panic!("lexer/parser rejected bound SQL `{bound}`: {e}"));
+            db.query(&bound)
+                .unwrap_or_else(|e| panic!("query failed for bound SQL `{bound}`: {e}"))
+        };
+
+        // 1. SELECT {x:Int128} / {x:UInt128} / {x:Int256} (including leading '+' and wide bounds)
+        for (sql, val, expected_str) in [
+            ("SELECT {x:Int128}", i128_max, i128_max),
+            ("SELECT {x:Int128}", i128_min, i128_min),
+            ("SELECT {x:Int128}", two_63, two_63),
+            ("SELECT {x:Int128}", "42", "42"),
+            ("SELECT {x:Int128}", "+5", "5"),
+            ("SELECT {x:Int256}", "+5", "5"),
+            ("SELECT {x:UInt128}", u128_max, u128_max),
+            ("SELECT {x:UInt128}", two_63, two_63),
+            ("SELECT {x:UInt128}", "0", "0"),
+            ("SELECT {x:UInt256}", u128_max, u128_max),
+        ] {
+            let res = bind_and_run(sql, val);
+            let got = match &res.rows[0][0] {
+                JsonValue::String(s) => s.clone(),
+                JsonValue::Int(i) => i.to_string(),
+                other => panic!("unexpected result for `{sql}` with {val:?}: {other:?}"),
+            };
+            assert_eq!(got, expected_str, "`{sql}` with {val:?}");
+        }
+
+        // 2. WHERE i = {x:Int128} and WHERE u = {x:UInt128}
+        for (sql, val, expected_id) in [
+            ("SELECT id FROM coord_wide_ints WHERE i = {x:Int128}", i128_max, 1),
+            ("SELECT id FROM coord_wide_ints WHERE i = {x:Int128}", i128_min, 2),
+            ("SELECT id FROM coord_wide_ints WHERE i = {x:Int128}", two_63, 3),
+            ("SELECT id FROM coord_wide_ints WHERE u = {x:UInt128}", u128_max, 1),
+            ("SELECT id FROM coord_wide_ints WHERE u = {x:UInt128}", two_63, 2),
+            ("SELECT id FROM coord_wide_ints WHERE u = {x:UInt128}", "42", 3),
+        ] {
+            let res = bind_and_run(sql, val);
+            assert_eq!(res.rows.len(), 1, "`{sql}` with {val:?}");
+            assert_eq!(res.rows[0][0].as_i64(), Some(expected_id), "`{sql}` with {val:?}");
+        }
+
+        // 3. Out-of-range and non-numeric values are rejected by the binder (Code 456)
+        for (sql, bad) in [
+            ("SELECT {x:Int128}", "170141183460469231731687303715884105728"),
+            ("SELECT {x:Int128}", "-170141183460469231731687303715884105729"),
+            ("SELECT {x:Int256}", "170141183460469231731687303715884105728"),
+            ("SELECT {x:UInt128}", "-1"),
+            ("SELECT {x:UInt128}", "340282366920938463463374607431768211456"),
+            ("SELECT {x:UInt256}", "340282366920938463463374607431768211456"),
+            ("SELECT {x:Int128}", "1 OR 1=1"),
+        ] {
+            let mut params = BTreeMap::new();
+            params.insert("x".to_string(), bad.to_string());
+            assert!(
+                substitute_clickhouse_params(sql, &params).is_err(),
+                "expected binder rejection for `{sql}` with {bad:?}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(tmp_dir);
     }
 }

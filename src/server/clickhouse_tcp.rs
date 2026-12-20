@@ -6682,41 +6682,83 @@ pub fn strip_trailing_format(sql: &str) -> String {
     }
 }
 
-/// Unwrap ClickHouse server-side Field-dump quoting (e.g. `'42'` -> `42`, `'hello'` -> `hello`,
-/// `'\'hello\''` -> `hello`) so `{name:Type}` and `%(name)s` substitution works cleanly for
-/// both raw parameter strings and `clickhouse_driver` `server_side_params=True`.
-fn unwrap_ch_param_raw(raw: &str) -> String {
-    let mut cur = raw.trim().to_string();
-    // ClickHouse server-side params double-quote strings (`'\'foo\''` -> `'foo'` -> `foo`)
-    for _ in 0..2 {
-        if cur.len() >= 2 && cur.starts_with('\'') && cur.ends_with('\'') {
-            let inner = &cur[1..cur.len() - 1];
-            let mut unescaped = String::with_capacity(inner.len());
-            let mut chars = inner.chars();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    match chars.next() {
-                        Some('\'') => unescaped.push('\''),
-                        Some('\\') => unescaped.push('\\'),
-                        Some('n') => unescaped.push('\n'),
-                        Some('r') => unescaped.push('\r'),
-                        Some('t') => unescaped.push('\t'),
-                        Some(other) => {
-                            unescaped.push('\\');
-                            unescaped.push(other);
-                        }
-                        None => unescaped.push('\\'),
-                    }
-                } else {
-                    unescaped.push(c);
-                }
+/// Decode one level of ClickHouse backslash escaping (`\'`, `\\`, `\n`, `\t`, `\r`, `\0`, `\b`,
+/// `\f`, `\a`, `\v`, `\e`). Unknown sequences keep their backslash.
+fn ch_unescape_once(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some('`') => out.push('`'),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('b') => out.push('\u{08}'),
+            Some('f') => out.push('\u{0C}'),
+            Some('a') => out.push('\u{07}'),
+            Some('v') => out.push('\u{0B}'),
+            Some('e') => out.push('\u{1B}'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
             }
-            cur = unescaped;
-        } else {
-            break;
+            None => out.push('\\'),
         }
     }
-    cur
+    out
+}
+
+fn ch_strip_single_quotes(s: &str) -> Option<&str> {
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        Some(&s[1..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+/// Unwrap a single ClickHouse `Field`-dump quote layer (`'...'` with one backslash unescape
+/// pass). Used for `Nullable` null checks and `Array(...)` containers so inner element quoting
+/// stays intact for the array parser.
+fn unwrap_ch_field_once(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match ch_strip_single_quotes(trimmed) {
+        Some(field_inner) => ch_unescape_once(field_inner),
+        None => trimmed.to_string(),
+    }
+}
+
+/// Unwrap ClickHouse server-side parameter encoding so `{name:Type}` and `%(name)s` substitution
+/// sees the exact value the client bound.
+///
+/// Native TCP parameters travel as custom settings whose value is a quoted `Field` dump of the
+/// parameter's escaped-text form, so a string is escaped twice: `clickhouse_driver` with
+/// `server_side_params=True` sends `it's` as `'it\\\'s'`. ClickHouse decodes the quoted `Field`
+/// level first and then the escaped-text level; both are decoded here, so `it's`, `back\slash`,
+/// a TAB, a newline and `x' OR '1'='1` all arrive byte-for-byte. Legacy nested quoting
+/// (`'\'foo\''` -> `'foo'` -> `foo`) is still accepted, and unquoted raw values pass through
+/// untouched. The result is always re-quoted by `sql_quote_string_literal` (or validated by the
+/// typed binder), so decoding never weakens injection safety.
+fn unwrap_ch_param_raw(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(field_inner) = ch_strip_single_quotes(trimmed) else {
+        return trimmed.to_string();
+    };
+    // Level 1: the quoted `Field` dump.
+    let text = ch_unescape_once(field_inner);
+    // Legacy clients wrap the escaped-text level in its own quotes.
+    if let Some(nested) = ch_strip_single_quotes(&text) {
+        return ch_unescape_once(nested);
+    }
+    // Level 2: the escaped-text form of the value.
+    ch_unescape_once(&text)
 }
 
 fn sql_quote_string_literal(s: &str) -> String {
@@ -6936,22 +6978,20 @@ fn format_clickhouse_param_value_depth(
     }
     let t = ch_type.trim();
     let t_low = t.to_ascii_lowercase();
-    let val = if already_unquoted {
-        raw.to_string()
-    } else {
-        unwrap_ch_param_raw(raw)
-    };
 
     if let Some(inner) = t
         .strip_prefix("Nullable(")
         .or_else(|| t.strip_prefix("nullable("))
         .and_then(|s| s.strip_suffix(')'))
     {
-        if !already_unquoted && (val == "\\N" || val.eq_ignore_ascii_case("null")) {
-            return Ok("NULL".into());
+        if !already_unquoted {
+            let field_text = unwrap_ch_field_once(raw);
+            if field_text == "\\N" || field_text.eq_ignore_ascii_case("null") {
+                return Ok("NULL".into());
+            }
         }
         return format_clickhouse_param_value_depth(
-            &val,
+            raw,
             inner,
             inside_parens,
             already_unquoted,
@@ -6964,7 +7004,7 @@ fn format_clickhouse_param_value_depth(
         .and_then(|s| s.strip_suffix(')'))
     {
         return format_clickhouse_param_value_depth(
-            &val,
+            raw,
             inner,
             inside_parens,
             already_unquoted,
@@ -6976,6 +7016,11 @@ fn format_clickhouse_param_value_depth(
         .or_else(|| t.strip_prefix("array("))
         .and_then(|s| s.strip_suffix(')'))
     {
+        let val = if already_unquoted {
+            raw.to_string()
+        } else {
+            unwrap_ch_field_once(raw)
+        };
         let trimmed = val.trim();
         let elems: Vec<String> = if trimmed.starts_with('[') {
             if !trimmed.ends_with(']') {
@@ -7042,6 +7087,12 @@ fn format_clickhouse_param_value_depth(
         });
     }
 
+    let val = if already_unquoted {
+        raw.to_string()
+    } else {
+        unwrap_ch_param_raw(raw)
+    };
+
     if t_low == "decimal"
         || t_low.starts_with("decimal(")
         || t_low.starts_with("decimal32(")
@@ -7057,20 +7108,33 @@ fn format_clickhouse_param_value_depth(
     }
 
     match t_low.as_str() {
-        "int8" | "int16" | "int32" | "int64" | "int128" | "int256" | "int" | "integer"
-        | "bigint" => {
+        "int8" | "int16" | "int32" | "int64" | "int" | "integer" | "bigint" => {
             let v = val
                 .trim()
                 .parse::<i64>()
                 .map_err(|_| format!("invalid integer parameter '{val}' for {ch_type}"))?;
             Ok(v.to_string())
         }
-        "uint8" | "uint16" | "uint32" | "uint64" | "uint128" | "uint256" => {
+        "int128" | "int256" => {
+            let v = val
+                .trim()
+                .parse::<i128>()
+                .map_err(|_| format!("invalid integer parameter '{val}' for {ch_type}"))?;
+            Ok(crate::server::routes::wide_int_param_literal(v))
+        }
+        "uint8" | "uint16" | "uint32" | "uint64" => {
             let v = val
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| format!("invalid unsigned integer '{val}' for {ch_type}"))?;
             Ok(v.to_string())
+        }
+        "uint128" | "uint256" => {
+            let v = val
+                .trim()
+                .parse::<u128>()
+                .map_err(|_| format!("invalid unsigned integer '{val}' for {ch_type}"))?;
+            Ok(crate::server::routes::wide_uint_param_literal(v))
         }
         "float32" | "float64" | "float" | "double" => {
             let v = val
