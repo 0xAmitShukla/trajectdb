@@ -14,6 +14,8 @@ mod concurrency_stress;
 #[cfg(unix)]
 #[path = "e2e_http_scale_admission.rs"]
 mod e2e_http_scale_admission;
+#[path = "e2e_streaming_kafka_compressed_and_nats_checkpoints.rs"]
+mod e2e_streaming_kafka_compressed_and_nats_checkpoints;
 #[cfg(unix)]
 #[path = "e2e_tra01_soak_vm_isolation.rs"]
 mod e2e_tra01_soak_vm_isolation;
