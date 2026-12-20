@@ -47252,7 +47252,7 @@ mod tests {
                 .unwrap();
             wal.append(WalRecordType::UserTablePut, &old_tbl.encode_bin())
                 .unwrap();
-            let drop_ver = legacy.updated_ns.saturating_add(10);
+            let drop_ver = legacy.updated_ns.max(old_tbl.updated_ns).saturating_add(10);
             let mut drop_payload = Vec::with_capacity(8 + "old_tbl".len());
             drop_payload.extend_from_slice(&drop_ver.to_le_bytes());
             drop_payload.extend_from_slice(b"old_tbl");
