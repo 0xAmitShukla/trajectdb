@@ -309,11 +309,13 @@ fn group_by_attr_min_max_sum_avg_stay_within_memory_budget_and_preserve_types() 
 #[test]
 fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
     // Part A: Tie-breaking parity (MIN keeps first equal, MAX keeps last equal), exact >2^53 Int
-    // vs Float ordering, cross-type ordering parity between in-memory and spilled execution, and
-    // CDC-interned large string (>= 2 KiB) content ordering.
+    // vs Float ordering, and cross-type ordering parity between in-memory and spilled vectorized
+    // execution (proven vectorized via >1,200 spans under a 512 KiB budget), plus CDC-interned
+    // large string (>= 2 KiB) content ordering on a separate attribute key.
     let g_parity = DirGuard(temp_dir("parity"));
     let run_parity_queries = |spill_thresh: Option<usize>| {
         let mut cfg = DbConfig::new(&g_parity.0);
+        cfg.max_query_memory_bytes = 512 * 1024;
         cfg.enable_query_cache = false;
         cfg.query_spill_threshold_bytes = spill_thresh;
         let db = TrajectDb::open(cfg).unwrap();
@@ -341,9 +343,10 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
                 sp
             };
 
-            // Segment 0 holds the first value of each test group plus 40 padding groups so the
-            // 2 KiB spill threshold flushes segment 0 partials to disk before memtable merges.
-            let mut seg0 = Vec::new();
+            // Segment 0 holds the first value of each test group plus 40 padding groups and 1,200
+            // extra spans on `pad_000` (> 512 KiB / 512 B = 1,024 spans) so any full-span fallback
+            // would exceed the 512 KiB query budget.
+            let mut seg0 = Vec::with_capacity(1_300);
             // Group `tie_if`: Int(5) in seg 0, Float(5.0) in memtable -> min keeps Int(5), max keeps Float(5.0).
             seg0.push(make_span(0, "tie_if", "val", JsonValue::Int(5)));
             // Group `tie_fi`: Float(5.0) in seg 0, Int(5) in memtable -> min keeps Float(5.0), max keeps Int(5).
@@ -357,17 +360,18 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
             ));
             // Group `cross_type`: Numeric(10) in seg 0, String("2") in memtable -> Numeric < String.
             seg0.push(make_span(3, "cross_type", "val", JsonValue::Int(10)));
-            // Group `cdc_str`: "b_mid" and CDC-interned "a_..." in seg 0, CDC-interned "z_..." in memtable.
+            // Separate CDC-interned attribute key so `attributes.val` stays strictly indexed on
+            // the vectorized path while `attributes.cdc_val` verifies >= 2 KiB content ordering.
             seg0.push(make_span(
                 4,
                 "cdc_str",
-                "val",
+                "cdc_val",
                 JsonValue::String("b_mid".into()),
             ));
             seg0.push(make_span(
                 5,
                 "cdc_str",
-                "val",
+                "cdc_val",
                 JsonValue::String(large_a.clone()),
             ));
             for p in 0..40u64 {
@@ -378,6 +382,9 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
                     JsonValue::Int(p as i64),
                 ));
             }
+            for r in 0..1_200u64 {
+                seg0.push(make_span(1_000 + r, "pad_000", "val", JsonValue::Int(0)));
+            }
             db.ingest_spans(seg0).unwrap();
             db.flush().unwrap();
 
@@ -385,29 +392,29 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
             // Because only 1 flushed segment exists, segment 0 always runs before memtable in
             // deterministic order both in-memory and across ExternalHashAggregator spill merges.
             let mut mem = Vec::new();
-            mem.push(make_span(100, "tie_if", "val", JsonValue::Float(5.0)));
-            mem.push(make_span(101, "tie_fi", "val", JsonValue::Int(5)));
+            mem.push(make_span(5_000, "tie_if", "val", JsonValue::Float(5.0)));
+            mem.push(make_span(5_001, "tie_fi", "val", JsonValue::Int(5)));
             mem.push(make_span(
-                102,
+                5_002,
                 "exact_cmp",
                 "val",
                 JsonValue::Int(big_int_plus_one),
             ));
             mem.push(make_span(
-                103,
+                5_003,
                 "cross_type",
                 "val",
                 JsonValue::String("2".into()),
             ));
             mem.push(make_span(
-                104,
+                5_004,
                 "cdc_str",
-                "val",
+                "cdc_val",
                 JsonValue::String(large_z.clone()),
             ));
             for p in 40..80u64 {
                 mem.push(make_span(
-                    110 + p,
+                    5_010 + p,
                     &format!("pad_{p:03}"),
                     "val",
                     JsonValue::Int(p as i64),
@@ -457,8 +464,16 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
             (JsonValue::Int(10), JsonValue::String("2".into())),
             "spill_thresh={spill_thresh:?}: Numeric < String type rank"
         );
+
+        let res_cdc = db
+            .query(
+                "SELECT model, min(attributes.cdc_val), max(attributes.cdc_val) \
+                 FROM spans WHERE model = 'cdc_str' GROUP BY model",
+            )
+            .unwrap();
+        assert_eq!(res_cdc.rows.len(), 1);
         assert_eq!(
-            map["cdc_str"],
+            (res_cdc.rows[0][1].clone(), res_cdc.rows[0][2].clone()),
             (JsonValue::String(large_a), JsonValue::String(large_z)),
             "spill_thresh={spill_thresh:?}: CDC-interned strings compare hydrated content"
         );
@@ -467,10 +482,12 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
     run_parity_queries(None);
     run_parity_queries(Some(2 * 1024));
 
-    // Part B: String values held by MinJson/MaxJson are charged to max_query_memory_bytes.
-    // 600 groups x 1,500 B un-interned strings = ~900 KiB of string heap (base group metadata
-    // alone is only ~120 KiB, well under 256 KiB). Without spill, the query must be rejected;
-    // with spill enabled at 64 KiB, it must spill and return exact results for all 600 groups.
+    // Part B: String values held by MinJson/MaxJson on the vectorized path are charged to
+    // max_query_memory_bytes. Use 450 B strings (<= 512 B value-Bloom length limit) across 800
+    // groups (<= 1,024 unique values per key) so `big_label` stays strictly on the vectorized
+    // path. Base group metadata for 800 groups is ~160-200 KiB (< 256 KiB), while adding 800 x
+    // 450 B = 360 KiB of string heap exceeds 256 KiB without spill. Enabling a 64 KiB spill
+    // threshold drains and releases MinJson string heap bytes incrementally so all 800 groups pass.
     let g_budget = DirGuard(temp_dir("str_budget"));
     {
         let mut cfg = DbConfig::new(&g_budget.0);
@@ -478,9 +495,9 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
         cfg.enable_query_cache = false;
         let db = TrajectDb::open(cfg).unwrap();
 
-        let payload = "s".repeat(1_500);
-        let mut batch = Vec::with_capacity(600);
-        for i in 0..600usize {
+        let payload = "s".repeat(445);
+        let mut batch = Vec::with_capacity(800);
+        for i in 0..800usize {
             let start_ns = 1_700_000_000_000_000_000u64 + (i as u64) * 1_000_000;
             let mut sp = Span {
                 trace_id: TraceId::new_random(),
@@ -504,7 +521,7 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
 
         let err = db
             .query("SELECT model, min(attributes.big_label) FROM spans GROUP BY model")
-            .expect_err("600 groups x 1,500 B string MinJson must exceed 256 KiB budget");
+            .expect_err("800 groups x 450 B string MinJson must exceed 256 KiB budget");
         let msg = err.to_string();
         assert!(
             msg.contains("max_query_memory_bytes"),
@@ -523,10 +540,13 @@ fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
             .query(
                 "SELECT model, min(attributes.big_label) FROM spans GROUP BY model ORDER BY model",
             )
-            .expect("with 64 KiB spill threshold, 600 groups x 1,500 B string MinJson must pass");
-        assert_eq!(res.rows.len(), 600);
+            .expect("with 64 KiB spill threshold, 800 groups x 450 B string MinJson must pass");
+        assert_eq!(res.rows.len(), 800);
         assert_eq!(res.rows[0][0], JsonValue::String("grp_0000".into()));
-        let expected_first = format!("0000_{}", "s".repeat(1_500));
+        let expected_first = format!("0000_{}", "s".repeat(445));
         assert_eq!(res.rows[0][1], JsonValue::String(expected_first));
+        assert_eq!(res.rows[799][0], JsonValue::String("grp_0799".into()));
+        let expected_last = format!("0799_{}", "s".repeat(445));
+        assert_eq!(res.rows[799][1], JsonValue::String(expected_last));
     }
 }

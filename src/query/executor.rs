@@ -81202,6 +81202,7 @@ fn try_vectorized_span_aggregation(
             if let Some(DecodedStringCol::Fsst(fcol)) = proj.str_col(gc)
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
+                        || has_json_extremum
                         || (selected_cnt as usize).saturating_mul(per_group_acc_bytes) >= t
                 })
             {
@@ -81278,6 +81279,7 @@ fn try_vectorized_span_aggregation(
             if let Some(DecodedStringCol::Direct(vals)) = proj.str_col(gc)
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
+                        || has_json_extremum
                         || (selected_cnt as usize).saturating_mul(per_group_acc_bytes) >= t
                 })
             {
@@ -85212,13 +85214,17 @@ fn try_vectorized_span_aggregation(
     if let Some(mut agg) = ext_agg {
         if !groups.is_empty() {
             let est = groups.len().saturating_mul(per_group_acc_bytes);
+            let extra_cap = extra_cap_bytes_of(&groups);
             let mut drained_key_bytes = 0usize;
             for (gk, a) in groups.drain() {
                 drained_key_bytes = drained_key_bytes.saturating_add(group_key_bytes(&gk));
                 let sk = gk.iter().map(typed_group_key_to_spill).collect();
                 agg.merge_group(sk, acc_vec_to_spill(a))?;
             }
-            qctx.release_memory(est.saturating_add(drained_key_bytes));
+            qctx.release_memory(
+                est.saturating_add(drained_key_bytes)
+                    .saturating_add(extra_cap),
+            );
         }
         let columns: Vec<String> = proj_rewrites.iter().map(|(c, _)| c.clone()).collect();
         let mut sorter_opt = if !order_rewrites.is_empty()
