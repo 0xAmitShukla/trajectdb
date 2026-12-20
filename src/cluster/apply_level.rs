@@ -114,10 +114,10 @@ pub const LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP: u32 = 2;
 pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
 
 /// First level at which replicated `POST /v1/traces` skips an incoming span whose canonical
-/// content matches the latest stored local row for the same tenant scope and `(trace_id, span_id)`
-/// (`#306`). Below this level, replicated `POST /v1/traces` appends every span just as earlier
-/// releases do, so replicas agree on row counts, token sums, and cost sums and do not probe
-/// existing segments during apply.
+/// content matches the latest stored local row for the same tenant scope and `(trace_id, span_id)`.
+/// Below this level, replicated `POST /v1/traces` appends every span just as earlier releases do,
+/// so replicas agree on row counts, token sums, and cost sums and do not probe existing segments
+/// during apply.
 pub const LEVEL_OTLP_IDENTICAL_RETRY_DEDUP: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement

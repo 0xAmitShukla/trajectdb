@@ -3955,7 +3955,7 @@ fn handle_otlp_traces(
         // OTLP exports are retried whole by exporters: skip only identical retries so an
         // identical retry never stores a second row or doubles token and cost sums, while a
         // corrected payload for the same `(trace_id, span_id)` is still stored. Replicated
-        // apply stays append-only below `LEVEL_OTLP_IDENTICAL_RETRY_DEDUP` (#306).
+        // apply stays append-only below `LEVEL_OTLP_IDENTICAL_RETRY_DEDUP`.
         (true, Some(scope)) => db.ingest_spans_otlp_idempotent_in_lww_scope(spans, scope),
         (true, None) => db.ingest_spans_otlp_idempotent_as_role(spans, effective_role),
         (false, Some(scope)) => db.ingest_spans_in_lww_scope(spans, scope),
@@ -4133,7 +4133,7 @@ mod otlp_decoder_error_mapping_tests {
         assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
         assert_eq!(count(&db), 2);
 
-        // Below level 2 (#306): replicated apply stays append-only to match earlier releases.
+        // Below `LEVEL_OTLP_IDENTICAL_RETRY_DEDUP`: replicated apply stays append-only.
         {
             let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP - 1);
             assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
