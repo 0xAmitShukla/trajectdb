@@ -1541,6 +1541,7 @@ impl EvalLsmLinkedSnapshot {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum LiveUserTableState {
     Live(LiveUserTable),
     Deleted(u64),
