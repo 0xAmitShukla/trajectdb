@@ -1360,3 +1360,255 @@ fn test_cli_migrate_validate_missing_and_renamed_files_live_http() {
     drop(_srv);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_cli_migrate_skips_down_sql_preserves_populated_table_offline_and_online() {
+    let root = temp_dir("mig_skip_down");
+    let mig_dir = root.join("migrations");
+    fs::create_dir_all(&mig_dir).unwrap();
+    fs::write(
+        mig_dir.join("000001_events.up.sql"),
+        "CREATE TABLE IF NOT EXISTS events (id Int64, label String) ENGINE = MergeTree() ORDER BY id;\n",
+    )
+    .unwrap();
+    fs::write(
+        mig_dir.join("000001_events.down.sql"),
+        "DROP TABLE IF EXISTS events;\n",
+    )
+    .unwrap();
+    fs::write(
+        mig_dir.join("000002_events_extra.DOWN.SQL"),
+        "DROP TABLE IF EXISTS events;\n",
+    )
+    .unwrap();
+    let mig_s = mig_dir.to_str().unwrap();
+
+    let seed_sql = "INSERT INTO events (id, label) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')";
+
+    // 1. Offline mode (--data-dir): populated table survives migrate up, zero .down entries.
+    let offline_dir = root.join("offline_data");
+    {
+        let db = TrajectDb::open(DbConfig::new(&offline_dir)).expect("open offline db");
+        db.query("CREATE TABLE IF NOT EXISTS events (id Int64, label String) ENGINE = MergeTree() ORDER BY id")
+            .expect("create events");
+        db.query(seed_sql).expect("seed 5 events");
+        db.flush().expect("flush");
+        db.custom_tables().flush_all().expect("flush custom tables");
+    }
+    let offline_s = offline_dir.to_str().unwrap();
+
+    let plan_off = run_cli(&["migrate", "plan", "--dir", mig_s, "--data-dir", offline_s, "--json"]);
+    assert!(
+        plan_off.status.success(),
+        "offline migrate plan failed: {}",
+        String::from_utf8_lossy(&plan_off.stderr)
+    );
+    let plan_off_raw = String::from_utf8_lossy(&plan_off.stdout);
+    assert!(!plan_off_raw.to_ascii_lowercase().contains(".down"), "plan must skip .down.sql: {plan_off_raw}");
+    let plan_off_json = json::parse(plan_off_raw.trim()).expect("plan json");
+    let pending_off = plan_off_json.get("pending").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(pending_off.len(), 1, "expected only 000001_events pending: {plan_off_json:?}");
+    assert_eq!(
+        pending_off[0].get("version").and_then(|v| v.as_str()),
+        Some("000001_events")
+    );
+
+    let up_off = run_cli(&["migrate", "up", "--dir", mig_s, "--data-dir", offline_s]);
+    assert!(
+        up_off.status.success(),
+        "offline migrate up failed: {}",
+        String::from_utf8_lossy(&up_off.stderr)
+    );
+
+    let st_off = run_cli(&["migrate", "status", "--dir", mig_s, "--data-dir", offline_s, "--json"]);
+    assert!(
+        st_off.status.success(),
+        "offline migrate status failed: {}",
+        String::from_utf8_lossy(&st_off.stderr)
+    );
+    let st_off_raw = String::from_utf8_lossy(&st_off.stdout);
+    assert!(!st_off_raw.to_ascii_lowercase().contains(".down"), "status must have zero .down entries: {st_off_raw}");
+    let st_off_json = json::parse(st_off_raw.trim()).expect("status json");
+    assert_eq!(st_off_json.get("applied_count").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(st_off_json.get("pending_count").and_then(|v| v.as_u64()), Some(0));
+    let applied_off = st_off_json.get("applied").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(
+        applied_off[0].get("version").and_then(|v| v.as_str()),
+        Some("000001_events")
+    );
+
+    let val_off = run_cli(&["migrate", "validate", "--dir", mig_s, "--data-dir", offline_s]);
+    assert!(
+        val_off.status.success(),
+        "offline migrate validate failed: {}",
+        String::from_utf8_lossy(&val_off.stderr)
+    );
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&offline_dir)).expect("reopen offline db");
+        let res = db
+            .query("SELECT id, label FROM events ORDER BY id")
+            .expect("query events after offline migrate up");
+        assert_eq!(res.rows.len(), 5, "all 5 rows must remain intact: {:?}", res.rows);
+        let ids: Vec<Option<i64>> = res.rows.iter().map(|r| r[0].as_i64()).collect();
+        assert_eq!(ids, vec![Some(1), Some(2), Some(3), Some(4), Some(5)]);
+    }
+
+    // 2. Online mode (--url): populated table survives migrate up, zero .down entries.
+    let online_dir = root.join("online_data");
+    {
+        let db = TrajectDb::open(DbConfig::new(&online_dir)).expect("open online db");
+        db.query("CREATE TABLE IF NOT EXISTS events (id Int64, label String) ENGINE = MergeTree() ORDER BY id")
+            .expect("create events");
+        db.query(seed_sql).expect("seed 5 events");
+        db.flush().expect("flush");
+        db.custom_tables().flush_all().expect("flush custom tables");
+    }
+    let addr = free_addr();
+    let url = format!("http://{addr}");
+    let _srv = spawn_serve_proc(&online_dir, &addr);
+
+    let up_on = run_cli(&["migrate", "up", "--dir", mig_s, "--url", &url]);
+    assert!(
+        up_on.status.success(),
+        "online migrate up failed: {}",
+        String::from_utf8_lossy(&up_on.stderr)
+    );
+
+    let st_on = run_cli(&["migrate", "status", "--dir", mig_s, "--url", &url, "--json"]);
+    assert!(
+        st_on.status.success(),
+        "online migrate status failed: {}",
+        String::from_utf8_lossy(&st_on.stderr)
+    );
+    let st_on_raw = String::from_utf8_lossy(&st_on.stdout);
+    assert!(!st_on_raw.to_ascii_lowercase().contains(".down"), "online status must have zero .down entries: {st_on_raw}");
+    let st_on_json = json::parse(st_on_raw.trim()).expect("online status json");
+    assert_eq!(st_on_json.get("applied_count").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(st_on_json.get("pending_count").and_then(|v| v.as_u64()), Some(0));
+    let applied_on = st_on_json.get("applied").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(
+        applied_on[0].get("version").and_then(|v| v.as_str()),
+        Some("000001_events")
+    );
+
+    let q_on = run_cli(&[
+        "query",
+        "--url",
+        &url,
+        "--format",
+        "json",
+        "SELECT id, label FROM events ORDER BY id",
+    ]);
+    assert!(
+        q_on.status.success(),
+        "online query failed: {}",
+        String::from_utf8_lossy(&q_on.stderr)
+    );
+    let q_on_json = json::parse(String::from_utf8_lossy(&q_on.stdout).trim()).expect("query json");
+    assert_eq!(
+        q_on_json.get("row_count").and_then(|v| v.as_u64()),
+        Some(5),
+        "all 5 rows must remain intact online: {q_on_json:?}"
+    );
+
+    drop(_srv);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_cli_migrate_golang_migrate_dir_applies_cleanly() {
+    let root = temp_dir("mig_golang_migrate");
+    let data_dir = root.join("data");
+    let mig_dir = root.join("migrations");
+    fs::create_dir_all(&mig_dir).unwrap();
+
+    fs::write(
+        mig_dir.join("000001_init.sql"),
+        "CREATE TABLE IF NOT EXISTS gm_init (id Int64) ENGINE = MergeTree() ORDER BY id;\n",
+    )
+    .unwrap();
+    fs::write(
+        mig_dir.join("000002_note.sql"),
+        "CREATE TABLE IF NOT EXISTS gm_note (id Int64, body String) ENGINE = MergeTree() ORDER BY id;\n",
+    )
+    .unwrap();
+    fs::write(
+        mig_dir.join("000003_u.sql"),
+        "ALTER TABLE gm_note ADD COLUMN IF NOT EXISTS author String DEFAULT '';\n",
+    )
+    .unwrap();
+    fs::write(
+        mig_dir.join("000004_score.up.sql"),
+        "CREATE TABLE IF NOT EXISTS gm_score (id Int64, val Float64) ENGINE = MergeTree() ORDER BY id;\n",
+    )
+    .unwrap();
+    fs::write(
+        mig_dir.join("000004_score.down.sql"),
+        "DROP TABLE IF EXISTS gm_score;\n",
+    )
+    .unwrap();
+
+    let data_s = data_dir.to_str().unwrap();
+    let mig_s = mig_dir.to_str().unwrap();
+
+    let up = run_cli(&["migrate", "up", "--dir", mig_s, "--data-dir", data_s]);
+    assert!(
+        up.status.success(),
+        "migrate up failed: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&up.stdout).contains("Applied 4 migration(s)"),
+        "expected 4 forward migrations applied: {}",
+        String::from_utf8_lossy(&up.stdout)
+    );
+
+    let st = run_cli(&["migrate", "status", "--dir", mig_s, "--data-dir", data_s, "--json"]);
+    assert!(
+        st.status.success(),
+        "migrate status failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let st_raw = String::from_utf8_lossy(&st.stdout);
+    assert!(!st_raw.to_ascii_lowercase().contains(".down"), "status must exclude .down.sql: {st_raw}");
+    let st_json = json::parse(st_raw.trim()).expect("status json");
+    assert_eq!(st_json.get("applied_count").and_then(|v| v.as_u64()), Some(4));
+    assert_eq!(st_json.get("pending_count").and_then(|v| v.as_u64()), Some(0));
+    assert_eq!(st_json.get("drifted_count").and_then(|v| v.as_u64()), Some(0));
+    let versions: Vec<&str> = st_json
+        .get("applied")
+        .and_then(|v| v.as_array())
+        .unwrap()
+        .iter()
+        .map(|r| r.get("version").and_then(|v| v.as_str()).unwrap())
+        .collect();
+    assert_eq!(
+        versions,
+        vec!["000001_init", "000002_note", "000003_u", "000004_score"]
+    );
+
+    let val = run_cli(&["migrate", "validate", "--dir", mig_s, "--data-dir", data_s]);
+    assert!(
+        val.status.success(),
+        "migrate validate failed: {}",
+        String::from_utf8_lossy(&val.stderr)
+    );
+
+    let rerun = run_cli(&["migrate", "up", "--dir", mig_s, "--data-dir", data_s]);
+    assert!(rerun.status.success());
+    assert!(
+        String::from_utf8_lossy(&rerun.stdout).contains("0 pending"),
+        "expected idempotent no-op: {}",
+        String::from_utf8_lossy(&rerun.stdout)
+    );
+
+    let db = TrajectDb::open(DbConfig::new(&data_dir)).expect("reopen db");
+    db.query("INSERT INTO gm_score (id, val) VALUES (1, 9.5)")
+        .expect("gm_score must exist after migrate up");
+    let rows = db.query("SELECT id, val FROM gm_score").expect("query gm_score").rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_i64(), Some(1));
+
+    let _ = fs::remove_dir_all(&root);
+}

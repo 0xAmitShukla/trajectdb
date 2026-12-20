@@ -92,7 +92,8 @@ impl MigrationRecord {
 /// A `.sql` migration file discovered on disk, hashed with BLAKE3.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredMigration {
-    /// Unique migration version key (full file stem, e.g. `021_dashboard_attr_rollup`),
+    /// Unique migration version key (full file stem, e.g. `021_dashboard_attr_rollup`,
+    /// with any trailing `.up` suffix stripped for `*.up.sql` pairs),
     /// so duplicate numeric prefixes like `021_a.sql` & `021_b.sql` never collide.
     pub version: String,
     /// Human-readable migration name (stem with leading numeric prefix stripped if present).
@@ -609,11 +610,28 @@ fn compare_migration_versions(a: &str, b: &str) -> std::cmp::Ordering {
     key(a).cmp(&key(b))
 }
 
-/// Discover all `*.sql` migration files in `dir`, sorted numerically by leading
-/// integer version (e.g. `9_y` before `10_x`) and tie-breaking lexicographically
-/// by unique full-stem `version` (cleanly handling duplicate numeric prefixes
-/// such as `021_dashboard_attr_rollup.sql` and `021_session_and_user_projections.sql`),
-/// and hash each file's contents with BLAKE3 hex.
+fn is_down_migration_stem(stem: &str) -> bool {
+    let bytes = stem.as_bytes();
+    bytes.len() > 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".down")
+}
+
+fn strip_up_migration_suffix(stem: &str) -> &str {
+    let bytes = stem.as_bytes();
+    if bytes.len() > 3 && bytes[bytes.len() - 3..].eq_ignore_ascii_case(b".up") {
+        &stem[..bytes.len() - 3]
+    } else {
+        stem
+    }
+}
+
+/// Discover forward `*.sql` migration files in `dir`, ignoring rollback
+/// `*.down.sql` files (case-insensitive) and normalizing `*.up.sql` stems by
+/// stripping the trailing `.up` suffix. Results are sorted numerically by
+/// leading integer version (e.g. `9_y` before `10_x`) and tie-broken
+/// lexicographically by unique full-stem `version` (cleanly handling duplicate
+/// numeric prefixes such as `021_dashboard_attr_rollup.sql` and
+/// `021_session_and_user_projections.sql`), with each file's contents hashed
+/// with BLAKE3 hex.
 pub fn discover_migrations(dir: &Path) -> Result<Vec<DiscoveredMigration>> {
     if !dir.exists() {
         return Err(DbError::NotFound(format!(
@@ -642,7 +660,7 @@ pub fn discover_migrations(dir: &Path) -> Result<Vec<DiscoveredMigration>> {
         if !is_sql {
             continue;
         }
-        let stem = path
+        let raw_stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or_else(|| {
@@ -650,8 +668,14 @@ pub fn discover_migrations(dir: &Path) -> Result<Vec<DiscoveredMigration>> {
                     "migration file '{}' has non-UTF8 filename",
                     path.display()
                 ))
-            })?
-            .to_string();
+            })?;
+        if raw_stem.is_empty() || raw_stem.starts_with('.') {
+            continue;
+        }
+        if is_down_migration_stem(raw_stem) {
+            continue;
+        }
+        let stem = strip_up_migration_suffix(raw_stem).to_string();
         if stem.is_empty() || stem.starts_with('.') {
             continue;
         }
@@ -666,7 +690,19 @@ pub fn discover_migrations(dir: &Path) -> Result<Vec<DiscoveredMigration>> {
             checksum,
         });
     }
-    out.sort_by(|a, b| compare_migration_versions(&a.version, &b.version));
+    out.sort_by(|a, b| {
+        compare_migration_versions(&a.version, &b.version).then_with(|| a.path.cmp(&b.path))
+    });
+    for pair in out.windows(2) {
+        if pair[0].version == pair[1].version {
+            return Err(DbError::InvalidArgument(format!(
+                "duplicate migration version '{}' from '{}' and '{}'",
+                pair[0].version,
+                pair[0].path.display(),
+                pair[1].path.display()
+            )));
+        }
+    }
     Ok(out)
 }
 
@@ -897,6 +933,63 @@ mod progress_tests {
         // Deleting the file, as the error says, opens the store with no progress.
         fs::remove_file(dir.join(MIGRATION_PROGRESS_FILE)).unwrap();
         assert!(MigrationStore::open(&dir).unwrap().progress("v").unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_migrations_skips_down_sql_and_normalizes_up_sql() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_discover_up_down_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("000001_init.sql"), "SELECT 1;").unwrap();
+        fs::write(dir.join("000002_note.sql"), "SELECT 2;").unwrap();
+        fs::write(dir.join("000003_u.sql"), "SELECT 3;").unwrap();
+        fs::write(dir.join("000004_score.up.sql"), "SELECT 4;").unwrap();
+        fs::write(dir.join("000004_score.down.sql"), "DROP TABLE IF EXISTS score;").unwrap();
+        fs::write(dir.join("000005_mixed.DOWN.SQL"), "DROP TABLE IF EXISTS mixed;").unwrap();
+        fs::write(dir.join("000006_case.Down.Sql"), "DROP TABLE IF EXISTS case_t;").unwrap();
+        fs::write(dir.join("000007_upper.UP.SQL"), "SELECT 7;").unwrap();
+        // Plain stems ending with `_down` or `_up` are normal forward migrations.
+        fs::write(dir.join("000008_down.sql"), "SELECT 8;").unwrap();
+        fs::write(dir.join("000009_up.sql"), "SELECT 9;").unwrap();
+        // Multi-byte UTF-8 stem before `.up.sql` / `.down.sql`.
+        fs::write(dir.join("000010_caf\u{00e9}.up.sql"), "SELECT 10;").unwrap();
+        fs::write(dir.join("000010_caf\u{00e9}.down.sql"), "DROP TABLE IF EXISTS cafe;").unwrap();
+        // Hidden dotfiles including `.down.sql` / `.up.sql` are skipped.
+        fs::write(dir.join(".down.sql"), "DROP TABLE IF EXISTS nope;").unwrap();
+        fs::write(dir.join(".up.sql"), "SELECT 0;").unwrap();
+
+        let discovered = discover_migrations(&dir).unwrap();
+        let pairs: Vec<(&str, &str)> = discovered
+            .iter()
+            .map(|m| (m.version.as_str(), m.name.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("000001_init", "init"),
+                ("000002_note", "note"),
+                ("000003_u", "u"),
+                ("000004_score", "score"),
+                ("000007_upper", "upper"),
+                ("000008_down", "down"),
+                ("000009_up", "up"),
+                ("000010_caf\u{00e9}", "caf\u{00e9}"),
+            ]
+        );
+        assert_eq!(discovered[3].checksum, blake3_hex(b"SELECT 4;"));
+        assert_eq!(discovered[3].version_prefix(), "000004");
+
+        // Adding a `.sql` file that collides with a normalized `.up.sql` fails clearly.
+        fs::write(dir.join("000004_score.sql"), "SELECT 40;").unwrap();
+        let err = discover_migrations(&dir).unwrap_err();
+        assert!(matches!(err, DbError::InvalidArgument(_)), "{err}");
+        assert!(err.to_string().contains("000004_score"), "{err}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
