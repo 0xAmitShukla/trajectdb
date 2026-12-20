@@ -1639,3 +1639,224 @@ fn unretired_purged_memtable_still_refuses_flush() {
         "purged-but-not-retired memtable must still refuse flush with Corruption"
     );
 }
+
+// =============================================================================
+// 13. Coordinator keyed-write routing keeps nil trace_id on deterministic shard
+// =============================================================================
+
+#[test]
+fn coordinator_keyed_write_nil_trace_id_routes_deterministically_to_nil_shard() {
+    use trajectdb::cluster::sharding::canonical_shard_key;
+    use trajectdb::model::eval::derive_session_trace_id;
+
+    let dir = TempDirGuard::new("coord_nil_trace_route");
+    let mut dbs = Vec::new();
+    let mut srvs = Vec::new();
+    let mut spec_parts = Vec::new();
+    for sid in 0..4usize {
+        let db = TrajectDb::open(DbConfig::new(dir.path().join(format!("s{sid}"))))
+            .unwrap_or_else(|e| panic!("open shard {sid}: {e}"));
+        let srv = spawn_server(db.clone(), "127.0.0.1:0", 4)
+            .unwrap_or_else(|e| panic!("spawn shard {sid}: {e}"));
+        spec_parts.push(format!("{sid}=http://{}", srv.addr));
+        dbs.push(db);
+        srvs.push(srv);
+    }
+    let spec = spec_parts.join(",");
+    let ring = parse_shard_spec(&spec).expect("parse 4-shard ring");
+
+    let nil_tid = "00000000-0000-0000-0000-000000000000";
+    let expected_nil_shard = ring
+        .route(&canonical_shard_key(nil_tid))
+        .expect("route nil trace_id")
+        .shard_id as usize;
+
+    // Pick a session_id whose derived trace_id hashes to a DIFFERENT shard than the nil trace_id,
+    // so falling back to session-derived routing would immediately misroute the write.
+    let mut diff_session = None;
+    for i in 0..1000usize {
+        let cand = format!("nil-route-sess-{i}");
+        let sess_shard = ring
+            .route(&derive_session_trace_id(&cand).to_hex())
+            .expect("route session")
+            .shard_id as usize;
+        if sess_shard != expected_nil_shard {
+            diff_session = Some(cand);
+            break;
+        }
+    }
+    let diff_session = diff_session.expect("find session_id routing to a distinct shard");
+
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0"))
+        .expect("spawn coordinator");
+    let c_addr = coord.addr.to_string();
+
+    // Send 8 nil-trace annotations (4 without session_id, 4 with diff_session) and 8 nil-trace
+    // RL signals (4 without session_id, 4 with diff_session). Every write must land on
+    // expected_nil_shard — never on a random shard or diff_session's shard.
+    for i in 0..4usize {
+        let ann_plain = format!(
+            r#"{{"trace_id":"{nil_tid}","label":"nil_plain_{i}","annotator":"u1"}}"#
+        );
+        let (st, b) = http_req(&c_addr, "POST", "/api/v1/annotations", &[], ann_plain.as_bytes());
+        assert!(
+            (200..=299).contains(&st),
+            "nil-trace annotation #{i} failed ({st}): {b}"
+        );
+
+        let ann_sess = format!(
+            r#"{{"trace_id":"{nil_tid}","session_id":"{diff_session}","label":"nil_sess_{i}","annotator":"u1"}}"#
+        );
+        let (st, b) = http_req(&c_addr, "POST", "/api/v1/annotations", &[], ann_sess.as_bytes());
+        assert!(
+            (200..=299).contains(&st),
+            "nil-trace+session annotation #{i} failed ({st}): {b}"
+        );
+
+        let sig_plain = format!(
+            r#"{{"signal_id":"nil_sig_plain_{i}","trace_id":"{nil_tid}","outcome_reward":1.0}}"#
+        );
+        let (st, b) = http_req(&c_addr, "POST", "/api/v1/rl/signals", &[], sig_plain.as_bytes());
+        assert!(
+            (200..=299).contains(&st),
+            "nil-trace rl/signal #{i} failed ({st}): {b}"
+        );
+
+        let sig_sess = format!(
+            r#"{{"signal_id":"nil_sig_sess_{i}","trace_id":"{nil_tid}","session_id":"{diff_session}","outcome_reward":1.0}}"#
+        );
+        let (st, b) = http_req(&c_addr, "POST", "/api/v1/rl/signals", &[], sig_sess.as_bytes());
+        assert!(
+            (200..=299).contains(&st),
+            "nil-trace+session rl/signal #{i} failed ({st}): {b}"
+        );
+    }
+
+    for (sid, db) in dbs.iter().enumerate() {
+        let ann_rows = db
+            .query("SELECT score_id FROM scores")
+            .unwrap()
+            .rows
+            .len();
+        let sig_rows = db
+            .query("SELECT signal_id FROM rl_signals")
+            .unwrap()
+            .rows
+            .len();
+        if sid == expected_nil_shard {
+            assert_eq!(
+                ann_rows, 8,
+                "expected all 8 nil-trace annotations on shard {expected_nil_shard}, found {ann_rows}"
+            );
+            assert_eq!(
+                sig_rows, 8,
+                "expected all 8 nil-trace rl_signals on shard {expected_nil_shard}, found {sig_rows}"
+            );
+        } else {
+            assert_eq!(
+                ann_rows, 0,
+                "non-owner shard {sid} must have 0 nil-trace annotations, found {ann_rows}"
+            );
+            assert_eq!(
+                sig_rows, 0,
+                "non-owner shard {sid} must have 0 nil-trace rl_signals, found {sig_rows}"
+            );
+        }
+    }
+
+    coord.stop();
+    for srv in srvs {
+        srv.stop();
+    }
+}
+
+// =============================================================================
+// 14. Coordinator span probe pins Standard SQL dialect regardless of caller header
+// =============================================================================
+
+#[test]
+fn coordinator_span_probe_pins_standard_dialect_against_clickhouse_header() {
+    let dir0 = TempDirGuard::new("coord_probe_dialect_s0");
+    let dir1 = TempDirGuard::new("coord_probe_dialect_s1");
+    let db0 = TrajectDb::open(DbConfig::new(dir0.path())).expect("open s0");
+    let db1 = TrajectDb::open(DbConfig::new(dir1.path())).expect("open s1");
+    let srv0 = spawn_server(db0, "127.0.0.1:0", 4).expect("spawn s0");
+    let srv1 = spawn_server(db1, "127.0.0.1:0", 4).expect("spawn s1");
+    let spec = format!("0=http://{},1=http://{}", srv0.addr, srv1.addr);
+    let ring = parse_shard_spec(&spec).expect("parse ring");
+    let policies = vec![
+        CoordinatorApiKeyPolicy::new("admin", "sk-dial-adm", true, true, BTreeMap::new()),
+        CoordinatorApiKeyPolicy::new("ta", "sk-dial-ta", false, true, BTreeMap::new())
+            .with_scope("project_id", "ta"),
+        CoordinatorApiKeyPolicy::new("tb", "sk-dial-tb", false, true, BTreeMap::new())
+            .with_scope("project_id", "tb"),
+    ];
+    let coord = spawn_coordinator_with_config(
+        ring,
+        CoordinatorConfig::new("127.0.0.1:0").with_api_key_policies(policies),
+    )
+    .expect("spawn coord");
+    let c_addr = coord.addr.to_string();
+
+    // Seed one span for ta and one span for tb on a trace.
+    let tid = TraceId::new_random().to_hex();
+    let s_ta = SpanId::new_random().to_hex();
+    let s_tb = SpanId::new_random().to_hex();
+    let sp_body = format!(
+        r#"[
+            {{"trace_id":"{tid}","span_id":"{s_ta}","name":"s_a","attributes":{{"project_id":"ta"}}}},
+            {{"trace_id":"{tid}","span_id":"{s_tb}","name":"s_b","attributes":{{"project_id":"tb"}}}}
+        ]"#
+    );
+    let (st, b) = http_req(
+        &c_addr,
+        "POST",
+        "/api/v1/spans/batch",
+        &[("X-API-Key", "sk-dial-adm")],
+        sp_body.as_bytes(),
+    );
+    assert!((200..=299).contains(&st), "seed spans failed ({st}): {b}");
+
+    // Forwarding X-TrajectDB-Sql-Dialect: clickhouse with a backslash-quote span_id must be
+    // rejected 403 (never parsed as a ClickHouse escape in the internal probe).
+    let raw_span_body = format!(
+        r#"{{"score_id":"dial_probe_1","trace_id":"{tid}","span_id":"\\' OR 1=1 --","name":"q","value_num":0.5}}"#
+    );
+    let (st, b) = http_req(
+        &c_addr,
+        "POST",
+        "/api/v1/scores",
+        &[
+            ("X-API-Key", "sk-dial-ta"),
+            ("X-TrajectDB-Sql-Dialect", "clickhouse"),
+        ],
+        raw_span_body.as_bytes(),
+    );
+    assert_eq!(
+        st, 403,
+        "non-existent span_id with clickhouse dialect header must be rejected 403: {b}"
+    );
+
+    // Valid own span with X-TrajectDB-Sql-Dialect: clickhouse still succeeds.
+    let ok_body = format!(
+        r#"{{"score_id":"dial_probe_ok","trace_id":"{tid}","span_id":"{s_ta}","name":"q","value_num":1.0}}"#
+    );
+    let (st, b) = http_req(
+        &c_addr,
+        "POST",
+        "/api/v1/scores",
+        &[
+            ("X-API-Key", "sk-dial-ta"),
+            ("X-TrajectDB-Sql-Dialect", "clickhouse"),
+        ],
+        ok_body.as_bytes(),
+    );
+    assert!(
+        (200..=299).contains(&st),
+        "own span with clickhouse dialect header must succeed ({st}): {b}"
+    );
+
+    coord.stop();
+    srv0.stop();
+    srv1.stop();
+}

@@ -2651,7 +2651,10 @@ impl CoordinatorState {
             };
             let check_hdrs: Vec<(String, String)> = fwd_hdrs
                 .iter()
-                .filter(|(k, _)| !k.eq_ignore_ascii_case("idempotency-key"))
+                .filter(|(k, _)| {
+                    !k.eq_ignore_ascii_case("idempotency-key")
+                        && !k.eq_ignore_ascii_case("x-trajectdb-sql-dialect")
+                })
                 .cloned()
                 .collect();
             let escaped_tid = tid_raw.replace('\'', "''");
@@ -9017,12 +9020,7 @@ fn route_keyed_write(
         .and_then(|v| {
             v.get(key_field)
                 .and_then(|x| x.as_str())
-                .filter(|st| {
-                    let t = st.trim();
-                    !t.is_empty()
-                        && (key_field != "trace_id"
-                            || !crate::model::span::is_nil_uuid_or_zero_hex(t))
-                })
+                .filter(|st| !st.is_empty())
                 .map(canonical_shard_key)
                 .or_else(|| {
                     if key_field == "trace_id" {

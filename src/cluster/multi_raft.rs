@@ -8938,12 +8938,11 @@ impl ShardRaftGroup {
                             "unknown caller_role '{role_name}' rejected for IngestScoreBatch"
                         )));
                     }
-                    self.db.validate_score_write_scope_with_trace_mode(
-                        &mut scores,
-                        Some(role_name),
-                        self.apply_level()
-                            >= crate::cluster::apply_level::LEVEL_STRICT_SCORE_TRACE_RLS,
-                    )?;
+                    // Follow the entry's stamped apply level (`ApplyLevelScope`), not this
+                    // shard's recorded runtime level, so a level-1 entry replays identically
+                    // on a level-2 replica.
+                    self.db
+                        .validate_score_write_scope(&mut scores, Some(role_name))?;
                 }
                 let count = scores.len();
                 let tids: Vec<TraceId> = scores.iter().map(|s| s.trace_id).collect();
@@ -10698,7 +10697,7 @@ impl ShardRaftGroup {
                 sql, caller_role, ..
             } => {
                 let stmt = crate::query::parser::parse_query(sql)?;
-                pre_check_replicated_kms_stmt(&stmt, self.apply_level_max())?;
+                pre_check_replicated_kms_stmt(&stmt, self.apply_level())?;
                 compaction_stmt = crate::query::executor::compaction_statement_cleanup(&stmt);
                 erasure = is_erasure_statement(&stmt);
                 // Fail closed at leader propose time on unknown `caller_role` so replicas never
@@ -10849,6 +10848,8 @@ impl ShardRaftGroup {
                             "unknown caller_role '{role_name}' rejected for Multi-Raft IngestScoreBatch"
                         )));
                     }
+                    // Pre-check using this shard's active level (the level the entry will be
+                    // stamped with) so propose matches apply on every replica.
                     self.db.validate_score_write_scope_with_trace_mode(
                         &mut scores,
                         Some(role_name),
@@ -11058,52 +11059,16 @@ impl ShardRaftGroup {
                     .filter(|_| !verified.is_admin)
                     .map(str::to_ascii_lowercase);
                 pre_check_http_write_dml_correlation(&self.db, &auth_req, dml_role.as_deref())?;
+                pre_check_http_write_kms_ddl(&auth_req, self.apply_level())?;
                 // A replayed SQL request runs on every replica; refuse volatile functions here
                 // exactly as the `ExecuteDdl` arm does (TRA-290).
-                if method.eq_ignore_ascii_case("POST") && path == "/api/v1/query" {
-                    if let Some((sql, dialect)) = replicated_query_body_sql(&auth_req)
-                        && let Ok(stmt) =
-                            crate::query::parser::parse_query_with_dialect(&sql, dialect)
-                    {
-                        pre_check_replicated_kms_stmt(&stmt, self.apply_level_max())?;
-                    }
-                    if replicated_query_body_evaluates_volatile_function(&auth_req) {
-                        return Err(DbError::InvalidArgument(
-                            crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
-                        ));
-                    }
-                }
-                if method.eq_ignore_ascii_case("POST") && path == "/" {
-                    let param = crate::server::routes::parse_query_param(&auth_req.query, "query")
-                        .unwrap_or_default();
-                    let body = std::str::from_utf8(&auth_req.body).unwrap_or("").trim();
-                    let head = if param.is_empty() {
-                        body
-                    } else {
-                        param.as_str()
-                    };
-                    let head_bytes = head.as_bytes();
-                    let prefix = &head_bytes[..head_bytes.len().min(4096)];
-                    if prefix
-                        .windows(10)
-                        .any(|w| w.eq_ignore_ascii_case(b"encryption"))
-                    {
-                        let mut sql = param;
-                        if !body.is_empty() {
-                            if !sql.is_empty() {
-                                sql.push(' ');
-                            }
-                            sql.push_str(body);
-                        }
-                        let (handler_sql, _) =
-                            crate::server::routes::strip_trailing_clickhouse_format(&sql);
-                        if let Ok(stmt) = crate::query::parser::parse_query_with_dialect(
-                            &handler_sql,
-                            crate::query::lexer::SqlDialect::ClickHouse,
-                        ) {
-                            pre_check_replicated_kms_stmt(&stmt, self.apply_level_max())?;
-                        }
-                    }
+                if method.eq_ignore_ascii_case("POST")
+                    && path == "/api/v1/query"
+                    && replicated_query_body_evaluates_volatile_function(&auth_req)
+                {
+                    return Err(DbError::InvalidArgument(
+                        crate::query::executor::REPLICATED_VOLATILE_FUNCTION_MSG.into(),
+                    ));
                 }
                 // An `INSERT ... VALUES` replayed as SQL (the coordinator's fallback for values
                 // it cannot fold, e.g. `now() - INTERVAL 1 HOUR` or `concat(...)`) leaves each
@@ -17236,14 +17201,12 @@ fn replicated_migration_body_statements(req: &HttpRequest) -> Vec<crate::query::
         .collect()
 }
 
-/// `true` when a replayed `POST /api/v1/query` body is SQL that every replica would evaluate
-/// with its own clock or random generator (TRA-290), after the leader materializes the calls
-/// `rewrite_volatile_sql_calls` covers. Reads the body the way `handle_query` does: a JSON
-/// `query`/`sql` field, otherwise the raw text. SQL that does not parse here is left to the
-/// replica handler, which rejects it the same way on every replica.
+/// Refuse encryption-key DDL before it enters the Multi-Raft log: `CREATE`/`ROTATE ENCRYPTION KEY`
+/// are never replicated (their key material is non-deterministic or secret), and `SHRED ENCRYPTION
+/// KEY` requires the shard's active stamped apply level to be at least `LEVEL_REPLICATED_KMS_SHRED`.
 fn pre_check_replicated_kms_stmt(
     stmt: &crate::query::ast::Statement,
-    apply_level_max: u32,
+    apply_level: u32,
 ) -> Result<()> {
     use crate::query::ast::Statement;
     match stmt {
@@ -17253,10 +17216,10 @@ fn pre_check_replicated_kms_stmt(
             ))
         }
         Statement::ShredEncryptionKey { .. }
-            if apply_level_max < crate::cluster::apply_level::LEVEL_REPLICATED_KMS_SHRED =>
+            if apply_level < crate::cluster::apply_level::LEVEL_REPLICATED_KMS_SHRED =>
         {
             Err(DbError::InvalidArgument(format!(
-                "SHRED ENCRYPTION KEY requires Multi-Raft apply level {} (current max {apply_level_max}): issue it directly on each shard or upgrade the cluster",
+                "SHRED ENCRYPTION KEY requires Multi-Raft apply level {} (current level {apply_level}): issue it directly on each shard or upgrade the cluster",
                 crate::cluster::apply_level::LEVEL_REPLICATED_KMS_SHRED
             )))
         }
@@ -17264,6 +17227,73 @@ fn pre_check_replicated_kms_stmt(
     }
 }
 
+/// Refuse encryption-key DDL on any SQL-executing replicated HTTP write (`/api/v1/query`, ClickHouse
+/// `POST /` including query-param + body and compressed payloads, and admin migration record /
+/// rollback payloads) before the command enters the Multi-Raft log.
+fn pre_check_http_write_kms_ddl(req: &HttpRequest, apply_level: u32) -> Result<()> {
+    use crate::query::lexer::SqlDialect;
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return Ok(());
+    }
+    let check_sql = |sql: &str, dialect: SqlDialect| -> Result<()> {
+        if !sql
+            .as_bytes()
+            .windows(10)
+            .any(|w| w.eq_ignore_ascii_case(b"encryption"))
+        {
+            return Ok(());
+        }
+        if let Ok(stmt) = crate::query::parser::parse_query_with_dialect(sql, dialect) {
+            pre_check_replicated_kms_stmt(&stmt, apply_level)?;
+            return Ok(());
+        }
+        for piece in crate::storage::migrations::split_sql_statements(sql) {
+            if let Ok(stmt) = crate::query::parser::parse_query_with_dialect(&piece, dialect) {
+                pre_check_replicated_kms_stmt(&stmt, apply_level)?;
+            }
+        }
+        Ok(())
+    };
+    match req.path.as_str() {
+        "/api/v1/query" => {
+            if let Some((sql, dialect)) = replicated_query_body_sql(req) {
+                check_sql(&sql, dialect)?;
+            }
+        }
+        "/" => {
+            if let Some(handler_sql) = crate::server::routes::clickhouse_http_handler_sql(req) {
+                check_sql(&handler_sql, SqlDialect::ClickHouse)?;
+            }
+        }
+        "/api/v1/admin/migrations/record" | "/api/v1/admin/migrations/rollback" => {
+            if let Some(v) = std::str::from_utf8(&req.body)
+                .ok()
+                .and_then(|s| json::parse(s).ok())
+            {
+                for field in ["statements", "down", "inverse_sqls"] {
+                    if let Some(arr) = v.get(field).and_then(|x| x.as_array()) {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                check_sql(s, SqlDialect::Standard)?;
+                            }
+                        }
+                    }
+                }
+                if let Some(sql) = v.get("sql").and_then(|x| x.as_str()) {
+                    check_sql(sql, SqlDialect::Standard)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `true` when a replayed `POST /api/v1/query` body is SQL that every replica would evaluate
+/// with its own clock or random generator (TRA-290), after the leader materializes the calls
+/// `rewrite_volatile_sql_calls` covers. Reads the body the way `handle_query` does: a JSON
+/// `query`/`sql` field, otherwise the raw text. SQL that does not parse here is left to the
+/// replica handler, which rejects it the same way on every replica.
 fn replicated_query_body_evaluates_volatile_function(req: &HttpRequest) -> bool {
     let Some((sql, dialect)) = replicated_query_body_sql(req) else {
         return false;
@@ -38859,6 +38889,318 @@ mod routed_replication_tests {
             );
         });
 
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kms_propose_gate_uses_active_apply_level_not_build_max_and_checks_split_ch_http() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_REPLICATED_KMS_SHRED,
+        };
+        use crate::crypto::aead::{derive_key_from_secret, KeyRing};
+
+        // Shard recorded at apply level 1 running on a build whose max override is 2:
+        // SHRED must STILL be refused before entering the log because the leader stamps
+        // entries with its active level (1), not its build max (2).
+        let dir = temp_dir("kms_active_level_vs_max");
+        let mut cfg = DbConfig::new(dir.join("db_l1"));
+        cfg.api_keys = vec!["sk_kms_lvl_adm".into()];
+        cfg.key_ring = Some(KeyRing::new(1, derive_key_from_secret("kms-lvl-master")));
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+        db.query("CREATE ENCRYPTION KEY pii_gate").unwrap();
+
+        let raft_dir = dir.join("raft_l1");
+        let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&persist_dir).unwrap();
+        fs::write(
+            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(1),
+        )
+        .unwrap();
+        let mut rcfg = ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), raft_dir, db.clone());
+        rcfg.apply_level_max_override = Some(LEVEL_REPLICATED_KMS_SHRED);
+        let group = ShardRaftGroup::open(rcfg).unwrap();
+        assert_eq!(group.apply_level(), 1);
+        assert_eq!(group.apply_level_max(), LEVEL_REPLICATED_KMS_SHRED);
+        let _ = group.trigger_election().unwrap();
+
+        let log_len_before = group.status().unwrap().log_len;
+
+        // Direct ExecuteDdl SHRED must be refused when active level == 1 even with max == 2.
+        let err = group
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(0, "SHRED ENCRYPTION KEY pii_gate".into(), None),
+                None,
+            )
+            .expect_err("SHRED must be refused when shard active apply level is 1");
+        assert!(matches!(err, DbError::InvalidArgument(_)), "got {err:?}");
+
+        // HTTP /api/v1/query SHRED must be refused when active level == 1.
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), "Bearer sk_kms_lvl_adm".into());
+        let err_q = group
+            .propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(
+                        br#"{"query":"SHRED ENCRYPTION KEY pii_gate"}"#,
+                    ),
+                    headers: hdrs.clone(),
+                    auth_token: Some("sk_kms_lvl_adm".into()),
+                    principal: None,
+                },
+                None,
+            )
+            .expect_err("HTTP /api/v1/query SHRED must be refused at active level 1");
+        assert!(matches!(err_q, DbError::InvalidArgument(_)), "got {err_q:?}");
+
+        // ClickHouse POST / split across query param + body must catch both SHRED and CREATE SECRET.
+        for (qp, body, label) in [
+            ("query=SHRED", "ENCRYPTION KEY pii_gate", "split CH SHRED"),
+            (
+                "query=CREATE",
+                "ENCRYPTION KEY pii_split FROM SECRET 'split_secret_never_logged'",
+                "split CH CREATE SECRET",
+            ),
+        ] {
+            let err_ch = group
+                .propose_cmd_local(
+                    MultiRaftCmd::ApplyLocalHttpWrite {
+                        fencing_term: 0,
+                        method: "POST".into(),
+                        path: "/".into(),
+                        query: qp.into(),
+                        body_b64: crate::codec::base64::base64_encode(body.as_bytes()),
+                        headers: hdrs.clone(),
+                        auth_token: Some("sk_kms_lvl_adm".into()),
+                        principal: None,
+                    },
+                    None,
+                )
+                .expect_err(&format!("{label} must be refused before log"));
+            assert!(
+                matches!(err_ch, DbError::InvalidArgument(_)),
+                "{label}: expected InvalidArgument, got {err_ch:?}"
+            );
+        }
+
+        // Admin migration record carrying KMS DDL must also be refused before log.
+        let mig_body = r#"{"version":"v_kms_1","statements":["CREATE ENCRYPTION KEY pii_mig FROM SECRET 'mig_secret_never_logged'"]}"#;
+        let err_mig = group
+            .propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(mig_body.as_bytes()),
+                    headers: hdrs.clone(),
+                    auth_token: Some("sk_kms_lvl_adm".into()),
+                    principal: None,
+                },
+                None,
+            )
+            .expect_err("migration carrying CREATE ENCRYPTION KEY must be refused before log");
+        assert!(matches!(err_mig, DbError::InvalidArgument(_)), "got {err_mig:?}");
+
+        assert_eq!(
+            group.status().unwrap().log_len,
+            log_len_before,
+            "refused KMS DDL must not append anything to the Raft log"
+        );
+        drop(group);
+
+        // Now open a shard whose recorded active apply level IS 2 (with max override 2):
+        // SHRED ENCRYPTION KEY is accepted, stamped with level 2, applied, and replay-idempotent.
+        let raft_dir2 = dir.join("raft_l2");
+        let persist_dir2 = raft_dir2.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&persist_dir2).unwrap();
+        fs::write(
+            persist_dir2.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_REPLICATED_KMS_SHRED),
+        )
+        .unwrap();
+        let mut rcfg2 = ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), raft_dir2, db.clone());
+        rcfg2.apply_level_max_override = Some(LEVEL_REPLICATED_KMS_SHRED);
+        let group2 = ShardRaftGroup::open(rcfg2).unwrap();
+        assert_eq!(group2.apply_level(), LEVEL_REPLICATED_KMS_SHRED);
+        let _ = group2.trigger_election().unwrap();
+
+        let (idx, term, _) = group2
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(0, "SHRED ENCRYPTION KEY pii_gate".into(), None),
+                None,
+            )
+            .expect("SHRED must be accepted when shard active apply level is 2")
+            .expect("leader accepted");
+        group2
+            .wait_for_commit(idx, term, 1, Duration::from_secs(5))
+            .expect("level-2 SHRED commits and applies cleanly");
+        assert!(db.is_named_key_retired("pii_gate"));
+
+        // Replaying the same level-2 SHRED entry is idempotent and does not fail.
+        let replay_entry = RaftLogEntry {
+            index: idx + 1,
+            term,
+            command: MultiRaftCmd::execute_ddl(term, "SHRED ENCRYPTION KEY pii_gate".into(), None)
+                .to_log_bytes(LEVEL_REPLICATED_KMS_SHRED),
+        };
+        let replay_out = group2
+            .apply_single_entry(&replay_entry, false)
+            .expect("level-2 SHRED replay must succeed idempotently");
+        assert!(
+            replay_out.apply_error.is_none(),
+            "level-2 SHRED replay must not record an error: {:?}",
+            replay_out.apply_error
+        );
+
+        // CREATE/ROTATE remain unconditionally refused even at active level 2.
+        let err_create = group2
+            .propose_cmd_local(
+                MultiRaftCmd::execute_ddl(
+                    0,
+                    "CREATE ENCRYPTION KEY pii_l2_deny FROM SECRET 'still_denied'".into(),
+                    None,
+                ),
+                None,
+            )
+            .expect_err("CREATE ENCRYPTION KEY must remain refused at level 2");
+        assert!(matches!(err_create, DbError::InvalidArgument(_)), "got {err_create:?}");
+
+        drop(group2);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ingest_score_batch_apply_follows_entry_stamped_level_not_shard_runtime_level() {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_STRICT_SCORE_TRACE_RLS,
+        };
+        use crate::model::eval::{EvalScore, ScoreSource};
+
+        let dir = temp_dir("score_batch_stamped_level");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap());
+        for q in [
+            "CREATE ROLE ta WRITE API_KEY 'sk_ta_stamped'",
+            "GRANT ALL ON spans TO ta",
+            "GRANT ALL ON scores TO ta",
+            "CREATE POLICY p_ta_spans ON spans FOR ta USING (project_id = 'ta')",
+        ] {
+            db.query(q).unwrap();
+        }
+
+        // Open a replica whose recorded runtime apply level is already 2.
+        let raft_dir = dir.join("raft");
+        let persist_dir = raft_dir.join("multi_raft").join("shard_0");
+        fs::create_dir_all(&persist_dir).unwrap();
+        fs::write(
+            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(LEVEL_STRICT_SCORE_TRACE_RLS),
+        )
+        .unwrap();
+        let mut rcfg = ShardRaftConfig::new(0, 1, "127.0.0.1:0", HashMap::new(), raft_dir, db.clone());
+        rcfg.apply_level_max_override = Some(LEVEL_STRICT_SCORE_TRACE_RLS);
+        let group = ShardRaftGroup::open(rcfg).unwrap();
+        assert_eq!(group.apply_level(), LEVEL_STRICT_SCORE_TRACE_RLS);
+
+        // A level-1-stamped IngestScoreBatch entry targeting an unknown trace MUST succeed on
+        // this level-2 replica, following envelope.apply_level (1) rather than self.apply_level() (2).
+        let tid_l1 = TraceId::new_random();
+        let sc_l1 = EvalScore {
+            score_id: "stamped_l1_on_l2_replica".into(),
+            trace_id: tid_l1,
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.95),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 1,
+        };
+        let cmd_l1 = MultiRaftCmd::from_scores_scoped(1, &[sc_l1], Some("ta".into()), None);
+        let entry_l1 = RaftLogEntry {
+            index: 10,
+            term: 1,
+            command: cmd_l1.to_log_bytes(1),
+        };
+        let out_l1 = group
+            .apply_single_entry(&entry_l1, false)
+            .expect("level-1 entry must apply without halting");
+        assert!(
+            out_l1.apply_error.is_none(),
+            "level-1 stamped score entry must not be rejected on a level-2 replica: {:?}",
+            out_l1.apply_error
+        );
+        assert_eq!(out_l1.applied_count, 1);
+        let persisted_l1 = db
+            .query(&format!(
+                "SELECT score_id FROM scores WHERE trace_id = '{}'",
+                tid_l1.to_hex()
+            ))
+            .unwrap();
+        assert_eq!(
+            persisted_l1.rows.len(),
+            1,
+            "level-1 stamped score must be persisted on a level-2 replica"
+        );
+
+        // A level-2-stamped IngestScoreBatch entry targeting an unknown trace MUST be rejected
+        // under active span RLS and not persisted.
+        let tid_l2 = TraceId::new_random();
+        let sc_l2 = EvalScore {
+            score_id: "stamped_l2_on_l2_replica".into(),
+            trace_id: tid_l2,
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.5),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_780_000_000_000_000_000,
+            version_ns: 1,
+        };
+        let cmd_l2 = MultiRaftCmd::from_scores_scoped(1, &[sc_l2], Some("ta".into()), None);
+        let entry_l2 = RaftLogEntry {
+            index: 11,
+            term: 1,
+            command: cmd_l2.to_log_bytes(LEVEL_STRICT_SCORE_TRACE_RLS),
+        };
+        let out_l2 = group
+            .apply_single_entry(&entry_l2, false)
+            .expect("level-2 unknown-trace refusal is recorded deterministically");
+        assert!(
+            matches!(out_l2.apply_error, Some(AppliedEntryError::PermissionDenied(_))),
+            "level-2 stamped unknown-trace score must record PermissionDenied, got {:?}",
+            out_l2.apply_error
+        );
+        assert_eq!(out_l2.applied_count, 0);
+        let persisted_l2 = db
+            .query(&format!(
+                "SELECT score_id FROM scores WHERE trace_id = '{}'",
+                tid_l2.to_hex()
+            ))
+            .unwrap();
+        assert_eq!(
+            persisted_l2.rows.len(),
+            0,
+            "level-2 stamped unknown-trace score must not be persisted"
+        );
+
+        drop(group);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
