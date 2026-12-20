@@ -13616,7 +13616,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
                 .expr
                 .as_ref()
                 .and_then(|e| format_expr_sql_with_dialect(e, sql_dialect))
-                .unwrap_or_else(|| ob.column.clone());
+                .unwrap_or_else(|| format_sql_column_ref(&ob.column));
             let alias = format!("__tdb_ord_{ob_idx}");
             extras.push(format!("{expr_sql} AS {alias}"));
             hidden_order_aliases.push((ob_idx, alias));
@@ -14608,10 +14608,17 @@ fn execute_scatter_gather_sql_depth_cancellable(
             let by_indices: Vec<Option<usize>> = by_exprs
                 .iter()
                 .map(|be| {
-                    let key_name = format_expr_sql(be)?;
+                    let key_name = match be {
+                        crate::query::ast::Expr::Column(c) => c.clone(),
+                        _ => format_expr_sql(be)?,
+                    };
                     columns
                         .iter()
                         .position(|c| c.eq_ignore_ascii_case(&key_name))
+                        .or_else(|| {
+                            let bare = key_name.rsplit('.').next()?;
+                            columns.iter().position(|c| c.eq_ignore_ascii_case(bare))
+                        })
                 })
                 .collect();
             let mut by_counts: HashMap<Vec<String>, usize> = HashMap::new();
@@ -21538,6 +21545,7 @@ fn strip_trailing_limit_offset_with_dialect(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut cut_at: Option<usize> = None;
     let mut i = 0usize;
@@ -21569,9 +21577,21 @@ fn strip_trailing_limit_offset_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -21617,6 +21637,7 @@ fn strip_trailing_order_limit_offset_with_dialect(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut cut_at: Option<usize> = None;
     let mut i = 0usize;
@@ -21648,6 +21669,17 @@ fn strip_trailing_order_limit_offset_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
@@ -21666,6 +21698,7 @@ fn strip_trailing_order_limit_offset_with_dialect(
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -22335,6 +22368,125 @@ struct DremelPlan {
     sql_dialect: crate::query::lexer::SqlDialect,
 }
 
+fn sql_ident_needs_quoting(seg: &str) -> bool {
+    if seg.is_empty() {
+        return true;
+    }
+    let bytes = seg.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return true;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return true;
+    }
+    if crate::query::parser::is_clause_keyword(seg) {
+        return true;
+    }
+    matches!(
+        seg.to_ascii_uppercase().as_str(),
+        "SELECT"
+            | "DISTINCT"
+            | "ALL"
+            | "AS"
+            | "ASC"
+            | "DESC"
+            | "NULL"
+            | "TRUE"
+            | "FALSE"
+            | "CASE"
+            | "CAST"
+            | "NOT"
+            | "IS"
+            | "IN"
+            | "BETWEEN"
+            | "LIKE"
+            | "ILIKE"
+            | "SIMILAR"
+            | "TO"
+            | "ESCAPE"
+            | "EXISTS"
+            | "ANY"
+            | "SOME"
+            | "ARRAY"
+            | "DATE"
+            | "TIMESTAMP"
+            | "INTERVAL"
+            | "EXTRACT"
+            | "POSITION"
+            | "SUBSTRING"
+            | "SUBSTR"
+            | "DEFAULT"
+            | "PRIMARY"
+            | "KEY"
+            | "INDEX"
+            | "CONSTRAINT"
+            | "CHECK"
+            | "FOREIGN"
+            | "REFERENCES"
+            | "UNIQUE"
+            | "TABLE"
+            | "VIEW"
+            | "DATABASE"
+            | "CREATE"
+            | "DROP"
+            | "ALTER"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "REPLACE"
+            | "TRUNCATE"
+            | "SHOW"
+            | "DESCRIBE"
+            | "EXPLAIN"
+            | "NULLS"
+            | "FIRST"
+            | "LAST"
+            | "FILTER"
+            | "WINDOW"
+            | "GLOBAL"
+            | "FORMAT"
+            | "BEGIN"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "SAVEPOINT"
+            | "PREPARE"
+            | "EXECUTE"
+            | "DEALLOCATE"
+            | "OPTIMIZE"
+            | "USE"
+            | "ENGINE"
+            | "TTL"
+            | "CODEC"
+            | "PROJECTION"
+            | "PARTITION"
+    )
+}
+
+fn format_sql_ident(ident: &str) -> String {
+    if ident == "*" {
+        return "*".to_string();
+    }
+    if sql_ident_needs_quoting(ident) {
+        format!("`{}`", ident.replace('`', "``"))
+    } else {
+        ident.to_string()
+    }
+}
+
+fn format_sql_column_ref(col: &str) -> String {
+    if col.contains('.') {
+        col.split('.')
+            .map(format_sql_ident)
+            .collect::<Vec<_>>()
+            .join(".")
+    } else {
+        format_sql_ident(col)
+    }
+}
+
 fn format_expr_sql(e: &crate::query::ast::Expr) -> Option<String> {
     format_expr_sql_with_dialect(e, crate::query::lexer::SqlDialect::Standard)
 }
@@ -22345,7 +22497,7 @@ fn format_expr_sql_with_dialect(
 ) -> Option<String> {
     use crate::query::ast::{BinOp, Expr, Literal};
     match e {
-        Expr::Column(c) => Some(c.clone()),
+        Expr::Column(c) => Some(format_sql_column_ref(c)),
         Expr::Literal(lit) => Some(match lit {
             Literal::Null => "NULL".into(),
             Literal::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
@@ -22363,8 +22515,8 @@ fn format_expr_sql_with_dialect(
             // a custom table's own `Map` column of that name. A shard on an earlier release
             // parses `attrs_string['k']` as the same span lookup as `attributes->'k'`.
             Some(match source_column.written_column(column) {
-                Some(written) => format!("{written}[{key}]"),
-                None => format!("{column}->{key}"),
+                Some(written) => format!("{}[{key}]", format_sql_column_ref(&written)),
+                None => format!("{}->{key}", format_sql_column_ref(column)),
             })
         }
         Expr::CountDistinct(inner) => Some(format!(
@@ -22401,8 +22553,8 @@ fn format_expr_sql_with_dialect(
             };
             let key = sql_quote_string_literal_for_dialect(path, dialect);
             Some(match source_column.written_column(column) {
-                Some(written) => format!("mapContains({written}, {key})"),
-                None => format!("({column}->{key} IS NOT NULL)"),
+                Some(written) => format!("mapContains({}, {key})", format_sql_column_ref(&written)),
+                None => format!("({}->{key} IS NOT NULL)", format_sql_column_ref(column)),
             })
         }
         Expr::IsNull { expr, negated } => Some(if *negated {
@@ -22522,6 +22674,7 @@ fn inject_extra_select_items_with_dialect(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut from_pos: Option<usize> = None;
     let mut i = 0usize;
@@ -22553,9 +22706,21 @@ fn inject_extra_select_items_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -22797,6 +22962,7 @@ fn extract_from_to_where_slice_with_dialect(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut from_pos: Option<usize> = None;
     let mut end_pos = trimmed.len();
@@ -22829,9 +22995,21 @@ fn extract_from_to_where_slice_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -24466,7 +24644,7 @@ fn detect_late_payload_plan(
     let Expr::Column(ref gb_col) = resolved_gb else {
         return None;
     };
-    let group_col_sql = gb_col.clone();
+    let group_col_sql = format_sql_column_ref(gb_col);
     // Group column must be directly projected so Pass-1 winning rows carry its value!
     let group_out_idx = sel.projections.iter().position(|p| match p {
         SelectItem::Expr {
@@ -24612,7 +24790,10 @@ fn build_dremel_plan_with_dialect(
         };
         let col_name = alias
             .clone()
-            .or_else(|| format_expr_sql(expr))
+            .or_else(|| match expr {
+                Expr::Column(c) => Some(c.clone()),
+                _ => format_expr_sql(expr),
+            })
             .unwrap_or_else(|| "expr".into());
         if let Some((_, _, ref defer_set)) = late_payload_info
             && defer_set.contains(&proj_idx)
@@ -24653,7 +24834,7 @@ fn build_dremel_plan_with_dialect(
             let expr_sql = format_expr_sql_with_dialect(expr, sql_dialect)?;
             let map_idx = map_items.len();
             if let Some(al) = alias {
-                map_items.push(format!("{expr_sql} AS {al}"));
+                map_items.push(format!("{expr_sql} AS {}", format_sql_ident(al)));
                 group_key_map.push((al.to_ascii_lowercase(), map_idx));
             } else {
                 map_items.push(expr_sql.clone());
@@ -24781,6 +24962,7 @@ fn split_from_and_where_with_dialect(
     let bytes = from_where_slice.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -24811,9 +24993,21 @@ fn split_from_and_where_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -28829,6 +29023,7 @@ fn execute_distributed_set_op(
     let bytes = trimmed.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut depth = 0usize;
     let mut parts: Vec<(Option<SetOpKind>, String)> = Vec::new();
     let mut seg_start = 0usize;
@@ -28862,9 +29057,21 @@ fn execute_distributed_set_op(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         match b {
             b'\'' => in_single = true,
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
@@ -29182,6 +29389,7 @@ fn extract_derived_subquery_sql_with_dialect(
     let mut in_single = false;
     let mut bs_esc = false;
     let mut in_double = false;
+    let mut in_backtick = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
 
@@ -29232,6 +29440,17 @@ fn extract_derived_subquery_sql_with_dialect(
             i += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if i + 1 < n && bytes[i + 1] == b'`' {
+                    i += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
         if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
             in_line_comment = true;
             i += 2;
@@ -29251,6 +29470,7 @@ fn extract_derived_subquery_sql_with_dialect(
                         && (i < 2 || !is_ident(bytes[i - 2])));
             }
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             _ if depth == 0 => {
@@ -29297,6 +29517,7 @@ fn extract_derived_subquery_sql_with_dialect(
     let mut sub_depth = 1usize;
     in_single = false;
     in_double = false;
+    in_backtick = false;
     in_line_comment = false;
     in_block_comment = false;
 
@@ -29344,6 +29565,17 @@ fn extract_derived_subquery_sql_with_dialect(
             k += 1;
             continue;
         }
+        if in_backtick {
+            if b == b'`' {
+                if k + 1 < n && bytes[k + 1] == b'`' {
+                    k += 2;
+                    continue;
+                }
+                in_backtick = false;
+            }
+            k += 1;
+            continue;
+        }
         if b == b'-' && k + 1 < n && bytes[k + 1] == b'-' {
             in_line_comment = true;
             k += 2;
@@ -29363,6 +29595,7 @@ fn extract_derived_subquery_sql_with_dialect(
                         && (k < 2 || !is_ident(bytes[k - 2])));
             }
             b'"' => in_double = true,
+            b'`' => in_backtick = true,
             b'(' => sub_depth += 1,
             b')' => {
                 sub_depth -= 1;
@@ -30425,7 +30658,10 @@ fn eval_select_over_derived_table_with_dialect(
             SelectItem::Expr { expr, alias } => {
                 let name = alias
                     .clone()
-                    .or_else(|| format_expr_sql(expr))
+                    .or_else(|| match expr {
+                        Expr::Column(c) => Some(c.clone()),
+                        _ => format_expr_sql(expr),
+                    })
                     .unwrap_or_else(|| "expr".into());
                 out_cols.push(name.clone());
                 proj_expr_sqls.push(format_expr_sql(expr).map(|s| s.to_ascii_lowercase()));
@@ -37777,6 +38013,74 @@ mod tests {
             !matches!(plan_self, CoordinatorQueryPlanKind::ShuffleJoin),
             "trace-colocated spans self-join should stay shard-local"
         );
+    }
+
+    #[test]
+    fn test_coordinator_dremel_and_hidden_order_by_preserve_backtick_keyword_columns() {
+        let sql = "SELECT `group`, SUM(`from`) AS total_from, COUNT(`order`) AS cnt \
+                   FROM kw_bt GROUP BY `group` HAVING SUM(`from`) >= 300";
+        let plan = validate_coordinator_multi_shard_sql(sql)
+            .unwrap_or_else(|e| panic!("expected valid Dremel plan for backtick keywords: {e}"));
+        let CoordinatorQueryPlanKind::DremelMapReduce { map_sql } = plan else {
+            panic!("expected DremelMapReduce for HAVING query, got {plan:?}");
+        };
+        assert!(
+            map_sql.contains("`group`"),
+            "map_sql must keep `group` quoted: {map_sql}"
+        );
+        assert!(
+            map_sql.contains("`from`"),
+            "map_sql must keep `from` quoted: {map_sql}"
+        );
+        assert!(
+            map_sql.contains("`order`"),
+            "map_sql must keep `order` quoted: {map_sql}"
+        );
+        crate::query::parser::parse_query(&map_sql)
+            .unwrap_or_else(|e| panic!("map_sql must parse on shards: {e}\nSQL: {map_sql}"));
+
+        // Literal keyword columns (`null`, `true`, `false`) must stay quoted so shards do not
+        // re-parse them as literals.
+        let lit_sql =
+            "SELECT `null`, count() FROM kw_bt GROUP BY `null` HAVING count() >= 1";
+        let lit_plan = validate_coordinator_multi_shard_sql(lit_sql)
+            .unwrap_or_else(|e| panic!("expected valid Dremel plan for `null` column: {e}"));
+        let CoordinatorQueryPlanKind::DremelMapReduce {
+            map_sql: lit_map_sql,
+        } = lit_plan
+        else {
+            panic!("expected DremelMapReduce for `null` query, got {lit_plan:?}");
+        };
+        assert!(
+            lit_map_sql.contains("`null`"),
+            "map_sql must keep `null` quoted: {lit_map_sql}"
+        );
+        let crate::query::ast::Statement::Select(parsed_map) =
+            crate::query::parser::parse_query(&lit_map_sql).unwrap()
+        else {
+            panic!("expected Select from lit_map_sql: {lit_map_sql}");
+        };
+        assert!(matches!(
+            &parsed_map.projections[0],
+            crate::query::ast::SelectItem::Expr {
+                expr: crate::query::ast::Expr::Column(c),
+                ..
+            } if c == "null"
+        ));
+
+        // Hidden ORDER BY injection keeps keyword columns quoted and ignores backticked `from`.
+        let injected = inject_extra_select_items_with_dialect(
+            "SELECT `from`, `group` FROM kw_bt ORDER BY `order` DESC LIMIT 2",
+            &[format!("{} AS __tdb_ord_0", format_sql_column_ref("order"))],
+            crate::query::lexer::SqlDialect::Standard,
+        )
+        .expect("inject hidden ORDER BY");
+        assert!(
+            injected.contains("`order` AS __tdb_ord_0 FROM kw_bt"),
+            "hidden ORDER BY projection must keep `order` quoted: {injected}"
+        );
+        crate::query::parser::parse_query(&injected)
+            .unwrap_or_else(|e| panic!("injected SQL must parse: {e}\nSQL: {injected}"));
     }
 
     #[test]

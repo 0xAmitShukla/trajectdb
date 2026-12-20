@@ -1,14 +1,19 @@
 //! End-to-end tests for backtick-quoted (ClickHouse style) reserved SQL keyword
 //! identifiers across CREATE TABLE, INSERT, SELECT, WHERE, GROUP BY, HAVING,
-//! ORDER BY, LIMIT BY, UPDATE, and ALTER TABLE, while preserving double-quoted
-//! strings as string literals per the v1.12.0 SQL contract.
+//! ORDER BY, LIMIT BY, UPDATE, ALTER TABLE, PGwire, ClickHouse Native TCP
+//! (both MergeTree custom tables and legacy relational UserTables), and the
+//! 2-shard distributed coordinator (Dremel MapReduce and hidden ORDER BY
+//! projection), while preserving double-quoted strings as string literals per
+//! the v1.12.0 SQL contract.
 
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::server::clickhouse_tcp::{
     read_ch_string, read_varint, spawn_clickhouse_tcp_server, write_ch_string, write_varint,
@@ -540,6 +545,30 @@ fn ch_read_block<R: Read>(r: &mut R, rev: u64) -> (Vec<(String, String)>, Vec<Ve
                         });
                     }
                 }
+                "UInt64" => {
+                    for i in 0..n_rows {
+                        let mut b = [0u8; 8];
+                        r.read_exact(&mut b).unwrap();
+                        let is_null = nulls.as_ref().is_some_and(|n| n[i] != 0);
+                        vals.push(if is_null {
+                            "NULL".into()
+                        } else {
+                            u64::from_le_bytes(b).to_string()
+                        });
+                    }
+                }
+                "Float64" => {
+                    for i in 0..n_rows {
+                        let mut b = [0u8; 8];
+                        r.read_exact(&mut b).unwrap();
+                        let is_null = nulls.as_ref().is_some_and(|n| n[i] != 0);
+                        vals.push(if is_null {
+                            "NULL".into()
+                        } else {
+                            f64::from_le_bytes(b).to_string()
+                        });
+                    }
+                }
                 "String" => {
                     for i in 0..n_rows {
                         let s = read_ch_string(r, 64 * 1024).unwrap();
@@ -632,13 +661,18 @@ fn ch_send_data_block(w: &mut BufWriter<TcpStream>, rev: u64, body: &[u8]) {
 fn clickhouse_native_tcp_backtick_keyword_identifiers_round_trip() {
     let g = DirGuard(temp_dir("ch_tcp"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    // 1. MergeTree custom table (InsertTargetKind::CustomTable).
     db.query(
         "CREATE TABLE kw_tcp (`order` Int64, `group` String, `from` Int64) \
          ENGINE = MergeTree ORDER BY (`order`, `group`)",
     )
     .unwrap();
+    // 2. Legacy relational UserTable without ENGINE (InsertTargetKind::UserTable) so streaming
+    //    Native TCP INSERT exercises the SQL-synthesis backtick-quoting path in clickhouse_tcp.rs.
+    db.query("CREATE TABLE kw_user (`order` BIGINT, `group` TEXT, `from` BIGINT)")
+        .unwrap();
 
-    let srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db).expect("spawn ch tcp");
+    let srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).expect("spawn ch tcp");
     let stream = TcpStream::connect(srv.addr).expect("connect ch tcp");
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -678,84 +712,415 @@ fn clickhouse_native_tcp_backtick_keyword_identifiers_round_trip() {
         w.flush().unwrap();
     }
 
-    // Streaming INSERT with keyword column names exercises backtick quoting in clickhouse_tcp.rs.
-    ch_send_query(
-        &mut w,
-        rev,
-        "INSERT INTO kw_tcp (`order`, `group`, `from`) VALUES",
-    );
-    let sample_pkt = read_varint(&mut r).unwrap();
-    if sample_pkt == 2 {
-        panic!("Native TCP INSERT sample failed: {}", ch_skip_exception(&mut r));
-    }
-    assert_eq!(sample_pkt, 1, "expected sample Data block");
-    let (sample_cols, sample_rows) = ch_read_block(&mut r, rev);
-    assert!(sample_rows.is_empty());
-    let sample_names: Vec<&str> = sample_cols.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(sample_names, vec!["order", "group", "from"]);
-
-    let mut ins_block = Vec::new();
-    ch_write_block_header(&mut ins_block, rev, 3, 2);
-    ch_write_col_meta(&mut ins_block, rev, "order", "Int64");
-    ins_block.extend_from_slice(&10i64.to_le_bytes());
-    ins_block.extend_from_slice(&20i64.to_le_bytes());
-    ch_write_col_meta(&mut ins_block, rev, "group", "String");
-    write_ch_string(&mut ins_block, "alpha").unwrap();
-    write_ch_string(&mut ins_block, "beta").unwrap();
-    ch_write_col_meta(&mut ins_block, rev, "from", "Int64");
-    ins_block.extend_from_slice(&100i64.to_le_bytes());
-    ins_block.extend_from_slice(&200i64.to_le_bytes());
-    ch_send_data_block(&mut w, rev, &ins_block);
-    if rev >= 54456 {
-        assert_eq!(read_varint(&mut r).unwrap(), 14);
-        let _ = ch_read_block(&mut r, rev);
-    }
-    ch_send_data_block(&mut w, rev, &[]);
-    if rev >= 54456 {
-        assert_eq!(read_varint(&mut r).unwrap(), 14);
-        let _ = ch_read_block(&mut r, rev);
-    }
-    loop {
-        match read_varint(&mut r).unwrap() {
-            2 => panic!("Native TCP INSERT failed: {}", ch_skip_exception(&mut r)),
-            3 => ch_skip_progress(&mut r, rev),
-            5 => break,
-            14 => {
-                let _ = ch_read_block(&mut r, rev);
-            }
-            other => panic!("unexpected packet {other} ending INSERT"),
-        }
-    }
-
-    // SELECT backtick-quoted keyword columns + double-quoted string literal over Native TCP.
-    ch_send_query(
-        &mut w,
-        rev,
-        "SELECT \"order\" AS lit, `order`, `group`, `from` FROM kw_tcp WHERE `from` >= 100 ORDER BY `order` DESC",
-    );
-    let mut col_names = Vec::new();
-    let mut all_rows = Vec::new();
-    loop {
-        match read_varint(&mut r).unwrap() {
-            1 => {
-                let (cols, rows) = ch_read_block(&mut r, rev);
-                if col_names.is_empty() && !cols.is_empty() {
-                    col_names = cols.into_iter().map(|(n, _)| n).collect();
+    let run_ch_select =
+        |w: &mut BufWriter<TcpStream>, r: &mut BufReader<TcpStream>, sql: &str| {
+            ch_send_query(w, rev, sql);
+            let mut col_names = Vec::new();
+            let mut all_rows = Vec::new();
+            loop {
+                match read_varint(r).unwrap() {
+                    1 => {
+                        let (cols, rows) = ch_read_block(r, rev);
+                        if col_names.is_empty() && !cols.is_empty() {
+                            col_names = cols.into_iter().map(|(n, _)| n).collect();
+                        }
+                        all_rows.extend(rows);
+                    }
+                    2 => panic!("Native TCP SELECT `{sql}` failed: {}", ch_skip_exception(r)),
+                    3 => ch_skip_progress(r, rev),
+                    5 => break,
+                    6 => ch_skip_profile_info(r),
+                    14 => {
+                        let _ = ch_read_block(r, rev);
+                    }
+                    other => panic!("unexpected packet {other} in SELECT `{sql}`"),
                 }
-                all_rows.extend(rows);
             }
-            2 => panic!("Native TCP SELECT failed: {}", ch_skip_exception(&mut r)),
-            3 => ch_skip_progress(&mut r, rev),
-            5 => break,
-            6 => ch_skip_profile_info(&mut r),
-            14 => {
-                let _ = ch_read_block(&mut r, rev);
+            (col_names, all_rows)
+        };
+
+    let run_ch_insert_3rows =
+        |w: &mut BufWriter<TcpStream>, r: &mut BufReader<TcpStream>, table: &str| {
+            ch_send_query(
+                w,
+                rev,
+                &format!("INSERT INTO {table} (`order`, `group`, `from`) VALUES"),
+            );
+            let sample_pkt = read_varint(r).unwrap();
+            if sample_pkt == 2 {
+                panic!(
+                    "Native TCP INSERT sample ({table}) failed: {}",
+                    ch_skip_exception(r)
+                );
             }
-            other => panic!("unexpected packet {other} in SELECT"),
+            assert_eq!(sample_pkt, 1, "expected sample Data block for {table}");
+            let (sample_cols, sample_rows) = ch_read_block(r, rev);
+            assert!(sample_rows.is_empty());
+            let sample_names: Vec<&str> = sample_cols.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(sample_names, vec!["order", "group", "from"]);
+
+            let mut ins_block = Vec::new();
+            ch_write_block_header(&mut ins_block, rev, 3, 3);
+            ch_write_col_meta(&mut ins_block, rev, "order", "Int64");
+            ins_block.extend_from_slice(&10i64.to_le_bytes());
+            ins_block.extend_from_slice(&20i64.to_le_bytes());
+            ins_block.extend_from_slice(&30i64.to_le_bytes());
+            ch_write_col_meta(&mut ins_block, rev, "group", "String");
+            write_ch_string(&mut ins_block, "alpha").unwrap();
+            write_ch_string(&mut ins_block, "alpha").unwrap();
+            write_ch_string(&mut ins_block, "beta").unwrap();
+            ch_write_col_meta(&mut ins_block, rev, "from", "Int64");
+            ins_block.extend_from_slice(&100i64.to_le_bytes());
+            ins_block.extend_from_slice(&200i64.to_le_bytes());
+            ins_block.extend_from_slice(&150i64.to_le_bytes());
+            ch_send_data_block(w, rev, &ins_block);
+            if rev >= 54456 {
+                assert_eq!(read_varint(r).unwrap(), 14);
+                let _ = ch_read_block(r, rev);
+            }
+            ch_send_data_block(w, rev, &[]);
+            if rev >= 54456 {
+                assert_eq!(read_varint(r).unwrap(), 14);
+                let _ = ch_read_block(r, rev);
+            }
+            loop {
+                match read_varint(r).unwrap() {
+                    2 => panic!(
+                        "Native TCP INSERT ({table}) failed: {}",
+                        ch_skip_exception(r)
+                    ),
+                    3 => ch_skip_progress(r, rev),
+                    5 => break,
+                    14 => {
+                        let _ = ch_read_block(r, rev);
+                    }
+                    other => panic!("unexpected packet {other} ending INSERT ({table})"),
+                }
+            }
+        };
+
+    // Streaming INSERT into BOTH MergeTree CustomTable AND legacy relational UserTable.
+    run_ch_insert_3rows(&mut w, &mut r, "kw_tcp");
+    run_ch_insert_3rows(&mut w, &mut r, "kw_user");
+
+    for table in ["kw_tcp", "kw_user"] {
+        // SELECT + WHERE + ORDER BY + double-quoted string literal over Native TCP.
+        let (col_names, all_rows) = run_ch_select(
+            &mut w,
+            &mut r,
+            &format!(
+                "SELECT \"order\" AS lit, `order`, `group`, `from` FROM {table} \
+                 WHERE `from` >= 100 ORDER BY `order` DESC"
+            ),
+        );
+        assert_eq!(col_names, vec!["lit", "order", "group", "from"], "{table}");
+        assert_eq!(all_rows.len(), 3, "{table}");
+        assert_eq!(all_rows[0], vec!["order", "30", "beta", "150"], "{table}");
+        assert_eq!(all_rows[1], vec!["order", "20", "alpha", "200"], "{table}");
+        assert_eq!(all_rows[2], vec!["order", "10", "alpha", "100"], "{table}");
+
+        // SELECT + WHERE + GROUP BY + HAVING + ORDER BY over Native TCP.
+        let (grp_cols, grp_rows) = run_ch_select(
+            &mut w,
+            &mut r,
+            &format!(
+                "SELECT `group`, SUM(`from`) AS total_from, COUNT(`order`) AS cnt \
+                 FROM {table} \
+                 WHERE `from` >= 100 \
+                 GROUP BY `group` \
+                 HAVING SUM(`from`) >= 200 \
+                 ORDER BY `group` ASC"
+            ),
+        );
+        assert_eq!(grp_cols, vec!["group", "total_from", "cnt"], "{table}");
+        assert_eq!(grp_rows.len(), 1, "{table}: only alpha has SUM(from) = 300 >= 200");
+        assert_eq!(grp_rows[0], vec!["alpha", "300", "2"], "{table}");
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 2-Shard Distributed Coordinator e2e: backtick keyword columns parity
+// ═══════════════════════════════════════════════════════════════════════════
+
+fn pick_free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+struct ChildGuard(Option<Child>);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
         }
     }
-    assert_eq!(col_names, vec!["lit", "order", "group", "from"]);
-    assert_eq!(all_rows.len(), 2);
-    assert_eq!(all_rows[0], vec!["order", "20", "beta", "200"]);
-    assert_eq!(all_rows[1], vec!["order", "10", "alpha", "100"]);
+}
+
+fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
+        let sz_str = std::str::from_utf8(&input[..pos]).unwrap_or("0").trim();
+        let sz = usize::from_str_radix(sz_str.split(';').next().unwrap_or("0"), 16).unwrap_or(0);
+        input = &input[pos + 2..];
+        if sz == 0 || sz > input.len() {
+            break;
+        }
+        out.extend_from_slice(&input[..sz]);
+        input = if input.len() >= sz + 2 {
+            &input[sz + 2..]
+        } else {
+            &[]
+        };
+    }
+    out
+}
+
+fn send_http(
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String) {
+    let mut s = TcpStream::connect(addr).expect("connect http");
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).unwrap();
+    s.write_all(body).unwrap();
+    s.flush().unwrap();
+
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let head_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let head_str = String::from_utf8_lossy(&raw[..head_end]).to_string();
+    let status = head_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body_raw = if head_end + 4 <= raw.len() {
+        &raw[head_end + 4..]
+    } else {
+        &[]
+    };
+    let is_chunked = head_str
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let body_bytes = if is_chunked {
+        decode_chunked(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+    (status, String::from_utf8_lossy(&body_bytes).to_string())
+}
+
+fn wait_ready(addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok(mut s) = TcpStream::connect(addr) {
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = s.write_all(
+                b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            let mut buf = [0u8; 64];
+            if let Ok(n) = s.read(&mut buf)
+                && n > 0
+                && std::str::from_utf8(&buf[..n]).unwrap_or("").contains("200")
+            {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("server at {addr} did not become ready within 20s");
+}
+
+fn http_sql_query(addr: &str, sql: &str) -> (Vec<String>, Vec<Vec<JsonValue>>) {
+    let mut payload = std::collections::BTreeMap::new();
+    payload.insert("query".to_string(), JsonValue::String(sql.to_string()));
+    let body = JsonValue::Object(payload).to_canonical_string();
+    let (status, resp) = send_http(
+        addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        body.as_bytes(),
+    );
+    assert_eq!(status, 200, "HTTP SQL query failed ({status}) for `{sql}`: {resp}");
+    let parsed = json::parse(&resp).unwrap_or_else(|e| panic!("invalid JSON for `{sql}`: {e}\n{resp}"));
+    let cols: Vec<String> = parsed
+        .get("columns")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let rows: Vec<Vec<JsonValue>> = parsed
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|r| {
+                    if let Some(a) = r.as_array() {
+                        a.clone()
+                    } else if let Some(obj) = r.as_object() {
+                        cols.iter()
+                            .map(|c| obj.get(c).cloned().unwrap_or(JsonValue::Null))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (cols, rows)
+}
+
+#[test]
+fn coordinator_2shard_backtick_keyword_identifiers_match_single_node() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let root = DirGuard(temp_dir("coord_2shard"));
+    let s0_dir = root.0.join("s0");
+    let s1_dir = root.0.join("s1");
+    let single_dir = root.0.join("single");
+    std::fs::create_dir_all(&s0_dir).unwrap();
+    std::fs::create_dir_all(&s1_dir).unwrap();
+    std::fs::create_dir_all(&single_dir).unwrap();
+
+    let s0_port = pick_free_port();
+    let s1_port = pick_free_port();
+    let coord_port = pick_free_port();
+    let s0_addr = format!("127.0.0.1:{s0_port}");
+    let s1_addr = format!("127.0.0.1:{s1_port}");
+    let coord_addr = format!("127.0.0.1:{coord_port}");
+
+    let _s0 = ChildGuard(Some(
+        Command::new(bin)
+            .args([
+                "serve",
+                "--data-dir",
+                s0_dir.to_str().unwrap(),
+                "--bind",
+                &s0_addr,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn shard 0"),
+    ));
+    let _s1 = ChildGuard(Some(
+        Command::new(bin)
+            .args([
+                "serve",
+                "--data-dir",
+                s1_dir.to_str().unwrap(),
+                "--bind",
+                &s1_addr,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn shard 1"),
+    ));
+    wait_ready(&s0_addr);
+    wait_ready(&s1_addr);
+
+    let shards_arg = format!("0=http://{s0_addr},1=http://{s1_addr}");
+    let _coord = ChildGuard(Some(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--shards",
+                &shards_arg,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn coordinator"),
+    ));
+    wait_ready(&coord_addr);
+
+    let ddl = "CREATE TABLE kw_bt ( \
+            `order` Int64, \
+            `group` String, \
+            `from` Int64, \
+            `null` Int64, \
+            `true` Int64, \
+            `false` Int64, \
+            `desc` Int64 \
+        ) ENGINE = MergeTree ORDER BY (`order`, `group`)";
+
+    // Broadcast CREATE TABLE via coordinator so both shards have the schema, and mirror on single-node.
+    http_sql_query(&coord_addr, ddl);
+    let single_db = TrajectDb::open(DbConfig::new(&single_dir)).unwrap();
+    single_db.query(ddl).unwrap();
+
+    // Split rows across shard 0 and shard 1 so Dremel MapReduce and global Top-K merge must
+    // aggregate across both shards.
+    let ins_s0 = "INSERT INTO kw_bt (`order`, `group`, `from`, `null`, `true`, `false`, `desc`) VALUES \
+                  (10, 'alpha', 100, 5, 1, 0, 20), \
+                  (30, 'beta', 300, 25, 2, 1, 22)";
+    let ins_s1 = "INSERT INTO kw_bt (`order`, `group`, `from`, `null`, `true`, `false`, `desc`) VALUES \
+                  (20, 'alpha', 200, 5, 1, 0, 21), \
+                  (40, 'gamma', 50, 35, 3, 1, 19)";
+    http_sql_query(&s0_addr, ins_s0);
+    http_sql_query(&s1_addr, ins_s1);
+    single_db.query(ins_s0).unwrap();
+    single_db.query(ins_s1).unwrap();
+
+    let queries = [
+        // Dremel MapReduce + HAVING across both shards with keyword columns.
+        "SELECT `group`, SUM(`from`) AS total_from, COUNT(`order`) AS cnt \
+         FROM kw_bt \
+         GROUP BY `group` \
+         HAVING SUM(`from`) >= 300 \
+         ORDER BY `group` ASC",
+        // Hidden ORDER BY projection (`order` is not in the SELECT list).
+        "SELECT `group` FROM kw_bt ORDER BY `order` DESC LIMIT 2",
+        // Literal keyword column `null` must NOT be rewritten to SQL literal NULL on shards.
+        "SELECT `null`, count() FROM kw_bt GROUP BY `null` HAVING count() >= 1 ORDER BY `null` ASC",
+        // Additional literal keyword columns `true` and `false` through Dremel MapReduce.
+        "SELECT `true`, `false`, SUM(`from`) AS total_from \
+         FROM kw_bt \
+         GROUP BY `true`, `false` \
+         HAVING SUM(`from`) >= 100 \
+         ORDER BY `true` ASC",
+        // Qualified keyword columns + LIMIT 1 BY keyword column across shards.
+        "SELECT t.`order`, t.`group`, t.`desc` \
+         FROM kw_bt AS t \
+         ORDER BY t.`desc` DESC \
+         LIMIT 1 BY t.`group`",
+    ];
+
+    for sql in queries {
+        let single_res = single_db
+            .query(sql)
+            .unwrap_or_else(|e| panic!("single-node failed for `{sql}`: {e}"));
+        let (coord_cols, coord_rows) = http_sql_query(&coord_addr, sql);
+        assert_eq!(
+            coord_cols, single_res.columns,
+            "2-shard coordinator columns diverged from single-node for `{sql}`"
+        );
+        assert_eq!(
+            coord_rows, single_res.rows,
+            "2-shard coordinator rows diverged from single-node for `{sql}`"
+        );
+    }
 }

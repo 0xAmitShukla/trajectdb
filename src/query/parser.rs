@@ -7979,7 +7979,7 @@ impl Parser<'_> {
     }
 }
 
-fn is_clause_keyword(s: &str) -> bool {
+pub(crate) fn is_clause_keyword(s: &str) -> bool {
     matches!(
         s.to_ascii_uppercase().as_str(),
         "FROM"

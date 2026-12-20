@@ -67,6 +67,11 @@ pub enum SqlDialect {
 
 thread_local! {
     static LEGACY_CLICKHOUSE_ESCAPES: Cell<bool> = const { Cell::new(false) };
+    /// Worker-side copy of whether backtick-quoted SQL text must keep the earlier
+    /// `Token::Ident` reading (and skip backtick header trimming) while a scoped worker pool
+    /// executes a task on behalf of a replicated-apply caller below
+    /// [`crate::cluster::apply_level::LEVEL_BACKTICK_QUOTED_IDENT`].
+    static BACKTICK_QUOTED_IDENT_LEGACY_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Scope guard: while it lives, this thread lexes ClickHouse string literals with the escape
@@ -102,13 +107,29 @@ fn legacy_clickhouse_escapes() -> bool {
 
 /// `true` when backtick-quoted SQL text should lex as [`Token::QuotedIdent`] (and header
 /// trimming strips backticks on `PREPARE`, `CREATE MATERIALIZED VIEW` and tuple `ENGINE(...)`
-/// arguments). Outside Multi-Raft apply and at apply level 2+, this returns `true`; below level
-/// 2 during Multi-Raft apply (unstamped or level 1) or migration replay, it returns `false` so
-/// committed entries parse as plain [`Token::Ident`] (`#306`).
+/// arguments). Outside Multi-Raft apply and at apply level
+/// [`crate::cluster::apply_level::LEVEL_BACKTICK_QUOTED_IDENT`] or higher, this returns `true`.
+/// Below that level during Multi-Raft apply (unstamped or level 1), on a scoped pool worker
+/// acting for such a caller, or during migration replay, it returns `false` so committed entries
+/// keep the earlier [`Token::Ident`] reading.
 pub(crate) fn backtick_quoted_ident_enabled() -> bool {
-    !crate::cluster::apply_level::replicated_apply_below(
-        crate::cluster::apply_level::LEVEL_BACKTICK_QUOTED_IDENT,
-    )
+    !BACKTICK_QUOTED_IDENT_LEGACY_WORKER.get()
+        && !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_BACKTICK_QUOTED_IDENT,
+        )
+}
+
+/// Run `f` with this thread's worker-forwarded legacy-backtick flag set to `legacy`, restoring
+/// the previous value afterwards (including on unwind).
+pub(crate) fn with_backtick_quoted_ident_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BACKTICK_QUOTED_IDENT_LEGACY_WORKER.set(self.0);
+        }
+    }
+    let _restore = Restore(BACKTICK_QUOTED_IDENT_LEGACY_WORKER.replace(legacy));
+    f()
 }
 
 /// Scan a ClickHouse quoted literal starting at byte offset `start` (`sql.as_bytes()[start] == quote`)
@@ -536,8 +557,14 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                 tokens.push(Token::StringLit(s));
             }
             // ClickHouse backtick-quoted identifiers (`col_name`). Doubled backticks escape.
-            // Double-quoted strings remain `Token::StringLit` to preserve the v1.12.0 SQL contract,
-            // stored views/MVs, and Multi-Raft replay compatibility.
+            // Double-quoted strings remain `Token::StringLit` to preserve the v1.12.0 SQL string
+            // contract. Backtick-quoted text emits `Token::QuotedIdent` outside Multi-Raft apply
+            // and at `LEVEL_BACKTICK_QUOTED_IDENT` (2)+; below that level during Multi-Raft apply
+            // (including scoped worker pool tasks acting for the apply thread) and migration
+            // replay, it emits plain `Token::Ident` so committed entries keep earlier replay
+            // semantics. Stored views/MVs are re-parsed outside apply, so stored v1.12.0 view
+            // bodies containing backticked keywords such as `true`, `null`, or `case` are read as
+            // column identifiers outside apply.
             b'`' => {
                 let quote = b;
                 i += 1;
@@ -775,6 +802,17 @@ mod tests {
                 assert_eq!(tok("`true`"), Token::QuotedIdent("true".into()));
             }
             assert_eq!(tok("`order`"), Token::Ident("order".into()));
+        });
+        assert_eq!(tok("`order`"), Token::QuotedIdent("order".into()));
+
+        // Worker-forwarded flag keeps the earlier Ident reading without forwarding the full apply
+        // context, and restores cleanly afterwards.
+        with_backtick_quoted_ident_legacy(true, || {
+            assert!(!crate::cluster::apply_level::replicated_apply_below(
+                LEVEL_BACKTICK_QUOTED_IDENT
+            ));
+            assert_eq!(tok("`order`"), Token::Ident("order".into()));
+            assert_eq!(tok("`true`"), Token::Ident("true".into()));
         });
         assert_eq!(tok("`order`"), Token::QuotedIdent("order".into()));
     }
