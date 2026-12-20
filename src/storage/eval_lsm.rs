@@ -2733,30 +2733,50 @@ impl EvalLsmStore {
                 full_prefix,
                 start_after,
                 self.key_ring.as_ref(),
-                |k, entry| {
-                    if !k.starts_with(full_prefix) {
-                        // Past the prefix: nothing later in this SST matches.
-                        return Ok(k.as_str() < full_prefix);
+                |event| match event {
+                    SstScanEvent::BeforeBlock(blk_min_key) => {
+                        if !blk_min_key.starts_with(full_prefix) && blk_min_key > full_prefix {
+                            return Ok(false);
+                        }
+                        if let Some(ref b) = bound
+                            && blk_min_key > b.as_str()
+                        {
+                            return Ok(false);
+                        }
+                        if taken >= max_keys || bytes >= max_source_bytes {
+                            // `max_keys >= 1` and `max_source_bytes >= 1`, so an earlier block
+                            // already yielded a matching key `< blk_min_key`; reading this block
+                            // would immediately cut, so cut here without extra disk or LZ4 I/O.
+                            cut = true;
+                            return Ok(false);
+                        }
+                        Ok(true)
                     }
-                    if !after(k.as_str()) {
-                        return Ok(true);
+                    SstScanEvent::Entry(k, entry) => {
+                        if !k.starts_with(full_prefix) {
+                            // Past the prefix: nothing later in this SST matches.
+                            return Ok(k.as_str() < full_prefix);
+                        }
+                        if !after(k.as_str()) {
+                            return Ok(true);
+                        }
+                        if let Some(ref b) = bound
+                            && k.as_str() > b.as_str()
+                        {
+                            return Ok(false);
+                        }
+                        if taken >= max_keys || bytes >= max_source_bytes {
+                            cut = true;
+                            return Ok(false);
+                        }
+                        taken += 1;
+                        let entry_bytes = k.len() + entry.payload.len();
+                        bytes = bytes.saturating_add(entry_bytes);
+                        merged_bytes = merged_bytes.saturating_add(entry_bytes);
+                        last = Some(k.clone());
+                        merge(&mut merged, k, entry);
+                        Ok(true)
                     }
-                    if let Some(ref b) = bound
-                        && k.as_str() > b.as_str()
-                    {
-                        return Ok(false);
-                    }
-                    if taken >= max_keys || bytes >= max_source_bytes {
-                        cut = true;
-                        return Ok(false);
-                    }
-                    taken += 1;
-                    let entry_bytes = k.len() + entry.payload.len();
-                    bytes = bytes.saturating_add(entry_bytes);
-                    merged_bytes = merged_bytes.saturating_add(entry_bytes);
-                    last = Some(k.clone());
-                    merge(&mut merged, k, entry);
-                    Ok(true)
                 },
             )?;
             if cut
@@ -2778,9 +2798,12 @@ impl EvalLsmStore {
             if !k.starts_with(full_prefix) {
                 break;
             }
+            if let Some(ref b) = bound
+                && k.as_str() > b.as_str()
+            {
+                break;
+            }
             if taken >= max_keys || bytes >= max_source_bytes {
-                #[cfg(test)]
-                add_snapshot_scan_bytes_read(k.len() + entry.payload.len());
                 cut = true;
                 break;
             }
@@ -6092,6 +6115,10 @@ fn reencrypted_remote_sst_key(old_key: &str, level: u8, new_id: u64) -> String {
 }
 
 const SST_BLOCK_ENTRIES: usize = 64;
+/// Soft uncompressed byte cap per SST data block so small entries still pack up to
+/// `SST_BLOCK_ENTRIES` per block while large values (such as multi-MiB UserTable snapshots)
+/// occupy their own blocks for O(1) point seeks and O(N) paged snapshot scans.
+const SST_BLOCK_MAX_RAW_BYTES: usize = 256 * 1024;
 
 fn decode_entries_raw(raw: &[u8]) -> Result<Vec<(String, LsmEntry)>> {
     let mut pos = 0;
@@ -6156,10 +6183,27 @@ fn write_sst(
 
     let active_kr = key_ring.filter(|k| k.has_master_key());
 
-    // Encode entries in sorted 64-entry LZ4 (+ optional AEAD KeyRing) blocks with per-block index!
+    // Encode entries in sorted LZ4 (+ optional AEAD KeyRing) blocks capped by both entry count
+    // (`SST_BLOCK_ENTRIES`) and uncompressed byte size (`SST_BLOCK_MAX_RAW_BYTES`), with a
+    // per-block key-range index!
     let mut blocks_body = Vec::new();
     let mut blocks = Vec::new();
-    for (blk_idx, chunk) in all_items.chunks(SST_BLOCK_ENTRIES).enumerate() {
+    let mut start = 0usize;
+    while start < all_items.len() {
+        let mut end = start;
+        let mut block_raw_bytes = 0usize;
+        while end < all_items.len() && (end - start) < SST_BLOCK_ENTRIES {
+            let (k, e) = all_items[end];
+            let entry_bytes = k.len().saturating_add(e.payload.len()).saturating_add(16);
+            if end > start && block_raw_bytes.saturating_add(entry_bytes) > SST_BLOCK_MAX_RAW_BYTES
+            {
+                break;
+            }
+            block_raw_bytes = block_raw_bytes.saturating_add(entry_bytes);
+            end += 1;
+        }
+        let chunk = &all_items[start..end];
+        let blk_idx = blocks.len();
         let b_min = chunk.first().unwrap().0.clone();
         let b_max = chunk.last().unwrap().0.clone();
         let mut raw_blk = Vec::new();
@@ -6189,6 +6233,7 @@ fn write_sst(
             rel_offset,
             byte_len,
         });
+        start = end;
     }
 
     let bloom_bytes = bloom.encode();
@@ -6763,8 +6808,13 @@ fn read_sst_point(
     Ok(None)
 }
 
+enum SstScanEvent<'a> {
+    BeforeBlock(&'a str),
+    Entry(String, LsmEntry),
+}
+
 /// Stream a contiguous range of blocks `[start_idx..end_idx)` from a cold remote `.tsst` in
-/// `8 MiB` contiguous slabs (replacing 1,000+ serial 64-entry HTTP Range GETs with 1–3 slab GETs!).
+/// `8 MiB` contiguous slabs (replacing 1,000+ serial HTTP Range GETs with 1–3 slab GETs!).
 fn visit_remote_sst_block_range<F>(
     sst: &SstMeta,
     rkey: &str,
@@ -6772,14 +6822,17 @@ fn visit_remote_sst_block_range<F>(
     start_idx: usize,
     end_idx: usize,
     key_ring: Option<&KeyRing>,
-    mut on_entry: F,
+    mut on_event: F,
 ) -> Result<()>
 where
-    F: FnMut(String, LsmEntry) -> Result<bool>,
+    F: FnMut(SstScanEvent<'_>) -> Result<bool>,
 {
     const REMOTE_SST_SLAB_BYTES: u64 = 8 * 1024 * 1024;
     let mut bi = start_idx;
     while bi < end_idx {
+        if !on_event(SstScanEvent::BeforeBlock(sst.blocks[bi].min_key.as_str()))? {
+            return Ok(());
+        }
         let slab_start_off = sst
             .data_base_offset
             .checked_add(sst.blocks[bi].rel_offset)
@@ -6819,6 +6872,11 @@ where
             got
         };
         for cur in bi..slab_end_idx {
+            if cur > bi
+                && !on_event(SstScanEvent::BeforeBlock(sst.blocks[cur].min_key.as_str()))?
+            {
+                return Ok(());
+            }
             let blk = &sst.blocks[cur];
             let blk_off = sst
                 .data_base_offset
@@ -6837,7 +6895,7 @@ where
             }
             let entries = decode_sst_block_buf(sst.id, cur, &slab[rel..end], key_ring)?;
             for (k, e) in entries {
-                if !on_entry(k, e)? {
+                if !on_event(SstScanEvent::Entry(k, e))? {
                     return Ok(());
                 }
             }
@@ -7096,12 +7154,15 @@ fn visit_sst_prefix_streaming<F>(
     sst: &SstMeta,
     prefix: &str,
     key_ring: Option<&KeyRing>,
-    on_entry: F,
+    mut on_entry: F,
 ) -> Result<()>
 where
     F: FnMut(String, LsmEntry) -> Result<bool>,
 {
-    visit_sst_prefix_streaming_after(sst, prefix, None, key_ring, on_entry)
+    visit_sst_prefix_streaming_after(sst, prefix, None, key_ring, |event| match event {
+        SstScanEvent::BeforeBlock(_) => Ok(true),
+        SstScanEvent::Entry(k, e) => on_entry(k, e),
+    })
 }
 
 /// [`visit_sst_prefix_streaming`] that also skips every block whose keys all sort at or before
@@ -7112,14 +7173,14 @@ fn visit_sst_prefix_streaming_after<F>(
     prefix: &str,
     start_after: Option<&str>,
     key_ring: Option<&KeyRing>,
-    mut on_entry: F,
+    mut on_event: F,
 ) -> Result<()>
 where
-    F: FnMut(String, LsmEntry) -> Result<bool>,
+    F: FnMut(SstScanEvent<'_>) -> Result<bool>,
 {
     if sst.blocks.is_empty() {
         for (k, e) in read_sst_all(sst, key_ring)? {
-            if !on_entry(k, e)? {
+            if !on_event(SstScanEvent::Entry(k, e))? {
                 break;
             }
         }
@@ -7143,10 +7204,17 @@ where
         return Ok(());
     }
     if sst.path.exists() {
-        let mut f = File::open(&sst.path)?;
+        let mut file: Option<File> = None;
         for bi in start_idx..end_idx {
-            for (k, e) in read_sst_block_from_file(&mut f, sst, bi, key_ring)? {
-                if !on_entry(k, e)? {
+            if !on_event(SstScanEvent::BeforeBlock(sst.blocks[bi].min_key.as_str()))? {
+                return Ok(());
+            }
+            if file.is_none() {
+                file = Some(File::open(&sst.path)?);
+            }
+            let f = file.as_mut().unwrap();
+            for (k, e) in read_sst_block_from_file(f, sst, bi, key_ring)? {
+                if !on_event(SstScanEvent::Entry(k, e))? {
                     return Ok(());
                 }
             }
@@ -7161,7 +7229,7 @@ where
             start_idx,
             end_idx,
             key_ring,
-            on_entry,
+            on_event,
         );
     }
     Err(DbError::NotFound(format!(
@@ -7204,9 +7272,12 @@ fn read_sst_all(
                 0,
                 sst.blocks.len(),
                 key_ring,
-                |k, e| {
-                    out.push((k, e));
-                    Ok(true)
+                |event| match event {
+                    SstScanEvent::BeforeBlock(_) => Ok(true),
+                    SstScanEvent::Entry(k, e) => {
+                        out.push((k, e));
+                        Ok(true)
+                    }
                 },
             )?;
             return Ok(out);
