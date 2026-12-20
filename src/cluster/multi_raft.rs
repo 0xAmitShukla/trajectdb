@@ -20934,6 +20934,109 @@ mod tests {
         Ok(())
     }
 
+    /// A missing local Merkle payload chunk during a replicated payload-predicate
+    /// `DELETE FROM spans` must halt Multi-Raft apply with `DbError::Storage` on
+    /// both proposer (`locally_proposed = true`) and follower (`locally_proposed = false`)
+    /// rather than advancing `applied_index` as a deterministic `NotFound`/404 error.
+    #[test]
+    fn missing_span_payload_chunk_delete_halts_apply_instead_of_skipping() -> Result<()> {
+        let dir = temp_dir("span_delete_missing_chunk");
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+        let delete_sql = "DELETE FROM spans WHERE output_text LIKE '%delete-raft-needle%'";
+        let query_body = format!(r#"{{"sql":"{delete_sql}"}}"#);
+        let commands = [
+            MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: delete_sql.into(),
+                caller_role: None,
+            },
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(query_body.as_bytes()),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin),
+            },
+        ];
+
+        for flush in [false, true] {
+            let sub = dir.join(if flush { "flushed" } else { "memtable" });
+            let db_dir = sub.join("db");
+            {
+                let db = TrajectDb::open(DbConfig::new(&db_dir))?;
+                db.ingest_span(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    user_id: "u-missing-blob".into(),
+                    name: "call".into(),
+                    start_ns: base_ns,
+                    end_ns: base_ns + 1000,
+                    output_text: format!("{}delete-raft-needle", "alpha ".repeat(1500)),
+                    ..Span::default()
+                })?;
+                if flush {
+                    db.flush()?;
+                }
+            }
+            let chunks_dir = db_dir.join("chunks");
+            let mut removed_any = false;
+            for entry in fs::read_dir(chunks_dir)? {
+                let p = entry?.path();
+                if p.is_file() {
+                    fs::remove_file(p)?;
+                    removed_any = true;
+                }
+            }
+            assert!(removed_any, "expected at least one chunk file to remove");
+
+            let group = purge_test_group(&sub)?;
+            for (i, cmd) in commands.iter().enumerate() {
+                for locally_proposed in [false, true] {
+                    let entry = RaftLogEntry {
+                        index: i as u64 + 1,
+                        term: 1,
+                        command: cmd.to_json().to_canonical_string().into_bytes(),
+                    };
+                    match group.apply_single_entry(&entry, locally_proposed) {
+                        Ok(outcome) => panic!(
+                            "flush={flush} cmd={i} (proposer={locally_proposed}) advanced apply \
+                             on missing payload chunk: apply_error={:?} http={:?}",
+                            outcome.apply_error,
+                            outcome.http_response.map(|(status, _)| status)
+                        ),
+                        Err(err) => assert!(
+                            matches!(err, DbError::Storage(_)),
+                            "flush={flush} cmd={i} (proposer={locally_proposed}) must halt with \
+                             Storage: {err:?}"
+                        ),
+                    }
+                }
+            }
+            assert_eq!(
+                group.db.query("SELECT COUNT(*) FROM spans")?.rows[0][0].as_i64(),
+                Some(1),
+                "halted DELETE must leave the span intact (flush={flush})"
+            );
+            drop(group);
+        }
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     /// TRA-207: the same node-local blocker through the follower apply loop. A committed DELETE
     /// USER that this replica cannot run halts the shard with `applied_index` unchanged, and the
     /// same committed entry applies once the operator attaches the cold store.

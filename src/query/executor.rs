@@ -88912,23 +88912,24 @@ fn expr_needs_payload_hydration(expr: &Expr) -> bool {
         Expr::Function { name, .. } if name == "__WILDCARD_EXCEPT__" => true,
         Expr::Column(c) => {
             let low = c.to_ascii_lowercase();
-            let bare = low.rsplit('.').next().unwrap_or(&low);
-            matches!(
-                bare,
-                "output_text"
-                    | "output"
-                    | "input_text"
-                    | "input"
-                    | "input_messages"
-                    | "tool_args"
-                    | "tool_result"
-                    | "messages"
-                    | "attributes"
-                    | "attributes_extra"
-                    | "metadata"
-                    | "resource_attrs"
-                    | "embedding"
-            ) || low.starts_with("attributes.")
+            low.split('.').any(|seg| {
+                matches!(
+                    seg,
+                    "output_text"
+                        | "output"
+                        | "input_text"
+                        | "input"
+                        | "input_messages"
+                        | "tool_args"
+                        | "tool_result"
+                        | "messages"
+                        | "attributes"
+                        | "attributes_extra"
+                        | "metadata"
+                        | "resource_attrs"
+                        | "embedding"
+                )
+            })
         }
         Expr::JsonExtract { .. } => true,
         Expr::Binary { left, right, .. } => {
@@ -89000,6 +89001,130 @@ fn expr_needs_payload_hydration(expr: &Expr) -> bool {
             expr_needs_payload_hydration(expr)
         }
         _ => false,
+    }
+}
+
+/// Conservative check for whether evaluating `expr` against a `Span` row may
+/// observe Merkle-DAG hydrated payload fields (`input_messages`, `output_text`,
+/// `tool_args`, `tool_result`, or FastCDC-interned `attributes` values).
+/// Returns `false` only when every referenced column is a fixed inline metadata
+/// field on `Span` and no payload-scanning operator/function is used.
+pub(crate) fn span_where_needs_payload_hydration(expr: &Expr) -> bool {
+    if expr_needs_payload_hydration(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Literal(_) => false,
+        Expr::Column(c) => {
+            let low = c.to_ascii_lowercase();
+            // Only an exact bare metadata column or `spans.<metadata>` may skip
+            // hydration. Any other dotted path (e.g. `tool_args.user_id`,
+            // `output_text.status`, `attributes.meta.user_id`, or a dotted JSON
+            // attribute path) must hydrate first.
+            let col = match low.split_once('.') {
+                None => low.as_str(),
+                Some(("spans", rest)) if !rest.contains('.') => rest,
+                Some(_) => return true,
+            };
+            !matches!(
+                col,
+                "trace_id"
+                    | "span_id"
+                    | "id"
+                    | "parent_span_id"
+                    | "session_id"
+                    | "trace_session_id"
+                    | "conversation_id"
+                    | "user_id"
+                    | "end_user_id"
+                    | "agent_name"
+                    | "agent_version"
+                    | "generation_id"
+                    | "rollout_group_id"
+                    | "embodiment_id"
+                    | "name"
+                    | "operation_name"
+                    | "kind"
+                    | "observation_type"
+                    | "provider"
+                    | "model"
+                    | "start_ns"
+                    | "start_time"
+                    | "end_ns"
+                    | "end_time"
+                    | "duration_ns"
+                    | "duration_ms"
+                    | "latency_ms"
+                    | "status"
+                    | "status_message"
+                    | "finish_reason"
+                    | "input_tokens"
+                    | "prompt_tokens"
+                    | "output_tokens"
+                    | "completion_tokens"
+                    | "cache_read_tokens"
+                    | "cache_write_tokens"
+                    | "reasoning_tokens"
+                    | "total_tokens"
+                    | "cost_usd"
+                    | "cost"
+                    | "step_index"
+                    | "tool_name"
+                    | "mcp_method"
+                    | "mcp_resource_uri"
+                    | "context_depth"
+                    | "tags"
+                    | "events"
+                    | "experiment_id"
+                    | "dataset_item_id"
+                    | "embedding"
+            )
+        }
+        Expr::Binary { left, right, .. } => {
+            span_where_needs_payload_hydration(left) || span_where_needs_payload_hydration(right)
+        }
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull { expr: e, .. }
+        | Expr::CountDistinct(e)
+        | Expr::Lambda { body: e, .. } => span_where_needs_payload_hydration(e),
+        Expr::Function { args, .. } => args.iter().any(span_where_needs_payload_hydration),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            span_where_needs_payload_hydration(expr)
+                || span_where_needs_payload_hydration(low)
+                || span_where_needs_payload_hydration(high)
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand
+                .as_ref()
+                .is_some_and(|op| span_where_needs_payload_hydration(op))
+                || branches.iter().any(|(c, v)| {
+                    span_where_needs_payload_hydration(c) || span_where_needs_payload_hydration(v)
+                })
+                || else_expr
+                    .as_ref()
+                    .is_some_and(|e| span_where_needs_payload_hydration(e))
+        }
+        Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
+            span_where_needs_payload_hydration(expr)
+        }
+        Expr::InSubquery { .. }
+        | Expr::NotInSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Window { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => true,
     }
 }
 

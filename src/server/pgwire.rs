@@ -3759,7 +3759,7 @@ pub fn pg_sqlstate(error: &DbError, cancelled: bool) -> &'static str {
         DbError::Io(e) if crate::error::is_storage_full_io(e) => "53100",
         // A local read or write that did not complete, or an object store or peer that kept
         // failing: PostgreSQL's io_error. A code decoded from a relayed shard body wins.
-        DbError::Io(_) => "58030",
+        DbError::Io(_) | DbError::Storage(_) => "58030",
         DbError::Http(msg) => match pg_shard_sqlstate(msg) {
             Some(state) if state != "42000" => state,
             _ => "58030",
@@ -3925,7 +3925,10 @@ fn pg_relayed_error_state(status: Option<&str>, error: &str, retry_hint: bool) -
         "57P03"
     } else if error.starts_with("Data corruption: ") {
         "XX001"
-    } else if error.starts_with("I/O error: ") || error.starts_with("HTTP error: ") {
+    } else if error.starts_with("I/O error: ")
+        || error.starts_with("HTTP error: ")
+        || error.starts_with("Storage error: ")
+    {
         "58030"
     } else {
         pg_statement_state(

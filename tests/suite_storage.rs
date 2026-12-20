@@ -22,6 +22,8 @@ mod e2e_object_store_timed_publisher;
 mod e2e_remote_ctseg_mount_round_trips;
 #[path = "e2e_remote_ctseg_refresh_parallel.rs"]
 mod e2e_remote_ctseg_refresh_parallel;
+#[path = "e2e_span_hydration_errors.rs"]
+mod e2e_span_hydration_errors;
 #[path = "e2e_stateless_custom_insert_durability.rs"]
 mod e2e_stateless_custom_insert_durability;
 #[path = "e2e_stateless_retired_segment_queue.rs"]

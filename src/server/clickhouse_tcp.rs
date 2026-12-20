@@ -7349,8 +7349,10 @@ fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
         DbError::Corruption(_) | DbError::Codec(_) => CH_ERR_CORRUPTED_DATA,
         DbError::StorageFull(_) => CH_ERR_NOT_ENOUGH_SPACE,
         DbError::Io(e) if crate::error::is_storage_full_io(e) => CH_ERR_NOT_ENOUGH_SPACE,
-        // A node fault the client should retry, not a query to fix.
-        DbError::Unavailable { .. } => CH_ERR_UNKNOWN_EXCEPTION,
+        // A node fault or storage error the client should not treat as a syntax error.
+        DbError::Unavailable { .. } | DbError::Storage(_) | DbError::Io(_) => {
+            CH_ERR_UNKNOWN_EXCEPTION
+        }
         _ => CH_ERR_SYNTAX_ERROR,
     }
 }
