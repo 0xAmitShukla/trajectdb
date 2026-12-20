@@ -14427,6 +14427,325 @@ mod tests {
     }
 
     #[test]
+    fn test_pg_cdc_replication_loop_refuses_uncovered_dml_after_covered_reserved_relation() {
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc;
+
+        fn push_xlog_frame(wire: &mut Vec<u8>, wal_start: u64, wal_end: u64, payload: &[u8]) {
+            wire.push(b'd');
+            wire.extend_from_slice(&((25 + payload.len() + 4) as u32).to_be_bytes());
+            wire.push(b'w');
+            wire.extend_from_slice(&wal_start.to_be_bytes());
+            wire.extend_from_slice(&wal_end.to_be_bytes());
+            wire.extend_from_slice(&0i64.to_be_bytes());
+            wire.extend_from_slice(payload);
+        }
+
+        fn encode_begin(final_lsn: u64, xid: u32) -> Vec<u8> {
+            let mut out = vec![b'B'];
+            out.extend_from_slice(&final_lsn.to_be_bytes());
+            out.extend_from_slice(&0i64.to_be_bytes());
+            out.extend_from_slice(&xid.to_be_bytes());
+            out
+        }
+
+        fn encode_commit(end_lsn: u64) -> Vec<u8> {
+            let mut out = vec![b'C', 0u8];
+            out.extend_from_slice(&end_lsn.to_be_bytes());
+            out.extend_from_slice(&end_lsn.to_be_bytes());
+            out.extend_from_slice(&0i64.to_be_bytes());
+            out
+        }
+
+        fn encode_relation(
+            rel_id: u32,
+            namespace: &str,
+            name: &str,
+            cols: &[(bool, &str, u32)],
+        ) -> Vec<u8> {
+            let mut out = vec![b'R'];
+            out.extend_from_slice(&rel_id.to_be_bytes());
+            out.extend_from_slice(namespace.as_bytes());
+            out.push(0);
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            out.push(b'd');
+            out.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+            for &(is_key, col_name, type_oid) in cols {
+                out.push(u8::from(is_key));
+                out.extend_from_slice(col_name.as_bytes());
+                out.push(0);
+                out.extend_from_slice(&type_oid.to_be_bytes());
+                out.extend_from_slice(&(-1i32).to_be_bytes());
+            }
+            out
+        }
+
+        fn push_tuple(out: &mut Vec<u8>, vals: &[&str]) {
+            out.extend_from_slice(&(vals.len() as u16).to_be_bytes());
+            for val in vals {
+                out.push(b't');
+                out.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                out.extend_from_slice(val.as_bytes());
+            }
+        }
+
+        fn encode_insert(rel_id: u32, vals: &[&str]) -> Vec<u8> {
+            let mut out = vec![b'I'];
+            out.extend_from_slice(&rel_id.to_be_bytes());
+            out.push(b'N');
+            push_tuple(&mut out, vals);
+            out
+        }
+
+        fn encode_update(rel_id: u32, vals: &[&str]) -> Vec<u8> {
+            let mut out = vec![b'U'];
+            out.extend_from_slice(&rel_id.to_be_bytes());
+            out.push(b'N');
+            push_tuple(&mut out, vals);
+            out
+        }
+
+        fn encode_delete(rel_id: u32, vals: &[&str]) -> Vec<u8> {
+            let mut out = vec![b'D'];
+            out.extend_from_slice(&rel_id.to_be_bytes());
+            out.push(b'K');
+            push_tuple(&mut out, vals);
+            out
+        }
+
+        fn make_loop_checkpoint() -> PgMirrorCheckpoint {
+            let mut ck = PgMirrorCheckpoint {
+                slot_name: "slot_loop_reserved".into(),
+                publication_name: "pub_loop_reserved".into(),
+                confirmed_flush_lsn: 100,
+                applied_end_lsn: 100,
+                snapshot_complete: true,
+                ..PgMirrorCheckpoint::default()
+            };
+            ck.tables.insert(
+                "public.covered_events".into(),
+                PgMirroredTableMeta {
+                    schema: "public".into(),
+                    pg_table: "covered_events".into(),
+                    target_table: "covered_events".into(),
+                    pk_columns: vec!["id".into()],
+                    columns: vec![
+                        ("id".into(), 20, false),
+                        ("source_is_deleted".into(), 20, true),
+                    ],
+                    snapshot_completed: true,
+                    snapshot_rows: 1,
+                },
+            );
+            // Snapshot covers xid 100 (`xmin == 101`, `xmax == 101`) and does not cover xid 101.
+            ck.backfill_snapshots.insert(
+                "public.covered_events".into(),
+                PgBackfillSnapshot {
+                    xmin: 101,
+                    xmax: 101,
+                    xip: Vec::new(),
+                    wal_lsn: 500,
+                },
+            );
+            ck
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_loop_covered_reserved_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let reserved_rel = encode_relation(
+            12,
+            "public",
+            "covered_events",
+            &[(true, "id", 20), (false, "_peerdb_is_deleted", 20)],
+        );
+        let clean_rel = encode_relation(
+            12,
+            "public",
+            "covered_events",
+            &[(true, "id", 20), (false, "source_is_deleted", 20)],
+        );
+
+        // 1. Covered tx 100 caches a reserved-name Relation and its covered DML is skipped.
+        //    Then uncovered tx 101 sends INSERT, UPDATE, or DELETE without a new Relation:
+        //    run_replication_loop must refuse every uncovered DML arm before writing to the sink.
+        for (label, uncovered_dml) in [
+            ("INSERT", encode_insert(12, &["2", "1"])),
+            ("UPDATE", encode_update(12, &["2", "1"])),
+            ("DELETE", encode_delete(12, &["2", "1"])),
+        ] {
+            let sink = Arc::new(DdlRecordingSink::default());
+            let mut cfg = PgMirrorConfig::new(
+                "127.0.0.1",
+                5432,
+                "postgres",
+                "u",
+                "p",
+                "slot_loop_reserved",
+                "pub_loop_reserved",
+                dir.join(format!("ck_{label}.pgcd")),
+            );
+            cfg.flush_max_rows = 1;
+            cfg.flush_interval = Duration::from_secs(60);
+            let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+            let mut ck = make_loop_checkpoint();
+            let shutdown = AtomicBool::new(false);
+
+            let mut wire = Vec::new();
+            // Covered transaction (xid 100): reserved-name Relation + covered Insert + Commit.
+            push_xlog_frame(&mut wire, 150, 200, &encode_begin(200, 100));
+            push_xlog_frame(&mut wire, 160, 200, &reserved_rel);
+            push_xlog_frame(&mut wire, 170, 200, &encode_insert(12, &["1", "0"]));
+            push_xlog_frame(&mut wire, 200, 200, &encode_commit(200));
+            // Uncovered transaction (xid 101): DML reuses cached reserved-name Relation 12.
+            push_xlog_frame(&mut wire, 250, 300, &encode_begin(300, 101));
+            push_xlog_frame(&mut wire, 260, 300, &uncovered_dml);
+            push_xlog_frame(&mut wire, 300, 300, &encode_commit(300));
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let srv = std::thread::spawn(move || {
+                let (mut server_tcp, _) = listener.accept().unwrap();
+                server_tcp.write_all(&wire).unwrap();
+                server_tcp.flush().unwrap();
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let client_tcp = TcpStream::connect(addr).unwrap();
+            let mut repl_conn = PgWireClient {
+                stream: Some(MaybeTlsStream::Plain(client_tcp)),
+                timeout: Duration::from_secs(5),
+                backend_key: None,
+                server_version_num: 170_000,
+                copy_out_aborted: false,
+                max_message_bytes: MAX_PG_WIRE_FRAME_BYTES,
+                max_copy_row_bytes: MAX_PG_COPY_LINE_BYTES,
+            };
+
+            let err = runner
+                .run_replication_loop(&mut repl_conn, &mut ck, &shutdown)
+                .expect_err("uncovered DML using a covered reserved-name Relation must fail");
+            let _ = done_tx.send(());
+            srv.join().unwrap();
+
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "{label}: expected InvalidArgument, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("public.covered_events"),
+                "{label}: error must name table, got {err}"
+            );
+            assert!(
+                err.to_string().contains("_peerdb_is_deleted"),
+                "{label}: error must name reserved column, got {err}"
+            );
+            assert!(
+                sink.ddl.lock().unwrap().is_empty(),
+                "{label}: no destination DDL before rejection"
+            );
+            assert!(
+                sink.rows.lock().unwrap().is_empty(),
+                "{label}: no rows must be written before rejection"
+            );
+            assert!(
+                ck.confirmed_flush_lsn < 300,
+                "{label}: checkpoint must not advance past the refused transaction"
+            );
+        }
+
+        // 2. When a clean Relation supersedes the covered reserved-name Relation before uncovered
+        //    DML, run_replication_loop skips the covered DML and applies the uncovered DML.
+        let sink = Arc::new(DdlRecordingSink::default());
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_loop_reserved",
+            "pub_loop_reserved",
+            dir.join("ck_clean_replacement.pgcd"),
+        );
+        cfg.flush_max_rows = 1;
+        cfg.flush_interval = Duration::from_secs(60);
+        let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+        let mut ck = make_loop_checkpoint();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+
+        let mut wire = Vec::new();
+        // Covered transaction (xid 100): historic reserved-name Relation + covered Insert + Commit.
+        push_xlog_frame(&mut wire, 150, 200, &encode_begin(200, 100));
+        push_xlog_frame(&mut wire, 160, 200, &reserved_rel);
+        push_xlog_frame(&mut wire, 170, 200, &encode_insert(12, &["1", "0"]));
+        push_xlog_frame(&mut wire, 200, 200, &encode_commit(200));
+        // Uncovered transaction (xid 101): clean Relation clears the reserved mark, then Insert.
+        push_xlog_frame(&mut wire, 250, 300, &encode_begin(300, 101));
+        push_xlog_frame(&mut wire, 255, 300, &clean_rel);
+        push_xlog_frame(&mut wire, 260, 300, &encode_insert(12, &["2", "7"]));
+        push_xlog_frame(&mut wire, 300, 300, &encode_commit(300));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut server_tcp, _) = listener.accept().unwrap();
+            server_tcp
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            server_tcp.write_all(&wire).unwrap();
+            server_tcp.flush().unwrap();
+            // Wait for the client's StandbyStatusUpdate acknowledging flush_lsn >= 300.
+            loop {
+                let mut status_frame = [0u8; 39];
+                server_tcp.read_exact(&mut status_frame).unwrap();
+                assert_eq!(status_frame[0], b'd');
+                assert_eq!(status_frame[5], b'r');
+                let flush_lsn = u64::from_be_bytes(status_frame[14..22].try_into().unwrap());
+                if flush_lsn >= 300 {
+                    break;
+                }
+            }
+            shutdown_srv.store(true, Ordering::Release);
+            let _ = server_tcp.write_all(&[b'c', 0, 0, 0, 4]);
+            let _ = server_tcp.flush();
+        });
+
+        let client_tcp = TcpStream::connect(addr).unwrap();
+        let mut repl_conn = PgWireClient {
+            stream: Some(MaybeTlsStream::Plain(client_tcp)),
+            timeout: Duration::from_secs(5),
+            backend_key: None,
+            server_version_num: 170_000,
+            copy_out_aborted: false,
+            max_message_bytes: MAX_PG_WIRE_FRAME_BYTES,
+            max_copy_row_bytes: MAX_PG_COPY_LINE_BYTES,
+        };
+
+        runner
+            .run_replication_loop(&mut repl_conn, &mut ck, &shutdown)
+            .expect("clean Relation replacing a covered reserved-name Relation must succeed");
+        srv.join().unwrap();
+
+        assert_eq!(ck.confirmed_flush_lsn, 300);
+        let written = sink.rows.lock().unwrap();
+        assert_eq!(written.len(), 1, "only uncovered tx 101 must be applied");
+        assert_eq!(written[0].0, "covered_events");
+        assert_eq!(written[0].1.len(), 1);
+        let row = &written[0].1[0];
+        assert_eq!(row.get("id"), Some(&JsonValue::Int(2)));
+        assert_eq!(row.get("source_is_deleted"), Some(&JsonValue::Int(7)));
+        assert_eq!(row.get("_peerdb_is_deleted"), Some(&JsonValue::Int(0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_pg_cdc_catalog_queries_include_generated_attributes() {
         let preflight = pg_cdc_attribute_query("public", "events", "a.attname");
         let introspection = pg_cdc_attribute_query(
