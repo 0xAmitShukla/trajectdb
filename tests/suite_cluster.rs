@@ -10,6 +10,8 @@ mod require;
 mod distributed_cluster;
 #[path = "dst_fault_injection.rs"]
 mod dst_fault_injection;
+#[path = "e2e_apply_level_2_adoption.rs"]
+mod e2e_apply_level_2_adoption;
 #[path = "e2e_cdc_live_tra250.rs"]
 mod e2e_cdc_live_tra250;
 #[path = "e2e_cdc_live_tra251.rs"]

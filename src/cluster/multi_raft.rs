@@ -1821,6 +1821,7 @@ pub const MULTI_RAFT_SUPPORTED_OPS: &[&str] = &[
     "epoch_fence",
     "noop",
     "activate_feature",
+    ADOPT_APPLY_LEVEL_OP,
     ROUTED_REPLICATION_BARRIER_OP,
     EXECUTE_DDL_AT_OP,
     APPLY_LOCAL_HTTP_WRITE_AT_OP,
@@ -1831,6 +1832,14 @@ pub const MULTI_RAFT_SUPPORTED_OPS: &[&str] = &[
     SNAPSHOT_FORMAT_V3_CAPABILITY,
     STRICT_WRITE_VALUES_CAPABILITY,
 ];
+
+/// Log op of a replicated apply-level adoption entry ([`MultiRaftCmd::AdoptApplyLevel`]).
+///
+/// Only the shard leader appends it, once it has applied its current-term no-op, every voting peer
+/// has reported support for the target level in the current term, and
+/// [`ShardRaftConfig::preserve_downgrade`] is off. It is outside [`LEGACY_MULTI_RAFT_OPS`], so it
+/// always travels on [`APPEND_ENTRIES_ROUTED_ACTION`] behind the term's routed-replication barrier.
+pub const ADOPT_APPLY_LEVEL_OP: &str = "adopt_apply_level";
 
 /// Log op of an `ExecuteDdl` entry whose statement compacts custom tables (`OPTIMIZE TABLE`,
 /// `VACUUM [TABLE]`, `SYSTEM COMPACT`) under the stamped rules: the TTL cutoff is the leader's
@@ -2153,6 +2162,8 @@ struct LogCommandHead<'a> {
     /// Whether a key of [`POST_1_12_0_ENVELOPE_KEYS`] is present: the entry was proposed by a
     /// leader on a build after 1.12.0.
     post_1_12_0_envelope: bool,
+    /// Apply level stamped at the top level, or `APPLY_LEVEL_UNSTAMPED` when absent.
+    apply_level: u32,
 }
 
 /// Top-level `op` of a Raft log command, read without decoding the command.
@@ -2160,14 +2171,16 @@ struct LogCommandHead<'a> {
 /// Returns `None` unless the bytes are one JSON object with exactly one top-level `op` key that
 /// holds a plain string and no escaped top-level key. Callers treat `None` as "not legacy", so
 /// anything unusual goes on the routed action.
+#[cfg(test)]
 fn log_command_op_name(bytes: &[u8]) -> Option<&str> {
     log_command_head(bytes).map(|head| head.op)
 }
 
-/// [`log_command_op_name`], and whether the command's top level holds a key of
+/// Top-level `op`, apply level, and whether the command's top level holds a key of
 /// [`POST_1_12_0_ENVELOPE_KEYS`]. Only top-level keys count, so a key of that name inside a
-/// field (a header, a principal, a request body) does not. `None` in the same cases as
-/// [`log_command_op_name`].
+/// field (a header, a principal, a request body) does not. Returns `None` unless the bytes are
+/// one JSON object with a single plain-string `op`, no escaped top-level key, and a valid
+/// integer `apply_level` if present.
 fn log_command_head(bytes: &[u8]) -> Option<LogCommandHead<'_>> {
     let mut i = skip_json_ws(bytes, 0);
     if bytes.get(i) != Some(&b'{') {
@@ -2176,6 +2189,7 @@ fn log_command_head(bytes: &[u8]) -> Option<LogCommandHead<'_>> {
     i = skip_json_ws(bytes, i + 1);
     let mut op: Option<&str> = None;
     let mut post_1_12_0_envelope = false;
+    let mut apply_level = crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED;
     loop {
         let key_end = skip_json_string(bytes, i)?;
         let key = &bytes[i + 1..key_end - 1];
@@ -2198,6 +2212,10 @@ fn log_command_head(bytes: &[u8]) -> Option<LogCommandHead<'_>> {
             }
             op = Some(std::str::from_utf8(raw).ok()?);
         }
+        if key == crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY.as_bytes() {
+            let raw = std::str::from_utf8(&bytes[i..value_end]).ok()?;
+            apply_level = raw.parse::<u32>().ok()?;
+        }
         if POST_1_12_0_ENVELOPE_KEYS.iter().any(|k| key == k.as_bytes()) {
             post_1_12_0_envelope = true;
         }
@@ -2208,6 +2226,7 @@ fn log_command_head(bytes: &[u8]) -> Option<LogCommandHead<'_>> {
                 return op.map(|op| LogCommandHead {
                     op,
                     post_1_12_0_envelope,
+                    apply_level,
                 });
             }
             _ => return None,
@@ -2215,9 +2234,13 @@ fn log_command_head(bytes: &[u8]) -> Option<LogCommandHead<'_>> {
     }
 }
 
-/// Whether every legacy replica decodes the op of the log bytes of a command.
+/// Whether every legacy replica decodes the op of the log bytes of a command and can apply it
+/// under level-1 semantics.
 fn log_command_is_legacy(bytes: &[u8]) -> bool {
-    log_command_op_name(bytes).is_some_and(MultiRaftCmd::is_legacy_op)
+    log_command_head(bytes).is_some_and(|head| {
+        MultiRaftCmd::is_legacy_op(head.op)
+            && head.apply_level <= crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+    })
 }
 
 /// Whether log bytes hold a [`ROUTED_REPLICATION_BARRIER_OP`] entry, classified from the bytes,
@@ -2267,6 +2290,11 @@ fn log_entry_goes_on_legacy_action(entry: &RaftLogEntry, commit_index: u64) -> b
         // (b), never (c): only leaders on this build write barriers.
         return entry.index <= commit_index;
     }
+    // Entries stamped above level 1 require newer apply semantics that builds before protocol
+    // version 3 ignore, so they must travel only on the routed action.
+    if head.apply_level > crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED {
+        return false;
+    }
     // (a), or (c): no envelope key of a later build, so a leader on 1.12.0 or earlier wrote it.
     // 1.12.0 is the earliest supported other side of a mixed-version window with this build.
     MultiRaftCmd::is_legacy_op(head.op) || !head.post_1_12_0_envelope
@@ -2299,6 +2327,35 @@ fn route_append_batch(mut req: AppendEntriesReq) -> (AppendEntriesReq, bool) {
             (req, false)
         }
     }
+}
+
+/// Route an AppendEntries request for `peer_id` and cap `leader_commit` whenever it will travel
+/// on the legacy action (`append_entries`) so a replica rolled back in place to 1.12.0 cannot
+/// receive a `leader_commit` that commits stored routed-only or apply-level-above-1 entries.
+///
+/// When an empty heartbeat or legacy-only batch targets a peer that takes routed replication and
+/// would commit past a routed-only or apply-level-above-1 entry (`last_new_index > safe_commit`
+/// and `leader_commit > safe_commit`), it is promoted onto [`APPEND_ENTRIES_ROUTED_ACTION`] so an
+/// upgraded peer commits normally while a silently rolled-back 1.12.0 peer immediately answers
+/// HTTP 405 and falls back to a capped legacy probe.
+fn prepare_append_for_peer(
+    group: &ShardRaftGroup,
+    peer_id: u64,
+    req: AppendEntriesReq,
+) -> (AppendEntriesReq, bool) {
+    let (mut req, mut routed) = route_append_batch(req);
+    if !routed {
+        let safe_commit = group.legacy_safe_commit_index(&req, false);
+        if req.leader_commit > safe_commit {
+            let last_new_index = req.prev_log_index.saturating_add(req.entries.len() as u64);
+            if last_new_index > safe_commit && group.peer_takes_routed_replication(peer_id) {
+                routed = true;
+            } else {
+                req.leader_commit = safe_commit;
+            }
+        }
+    }
+    (req, routed)
 }
 
 /// Return `Err` with a readable summary when `reports` (replica address, reported binary version)
@@ -2386,6 +2443,13 @@ pub enum MultiRaftCmd {
     /// replica has advertised the feature. Applying it changes no data: each replica records the
     /// feature durably. A build that does not know this op or the feature halts apply here.
     ActivateFeature { feature: String },
+    /// Advance the shard's recorded apply level (`apply_level.state`) to `level` from this log
+    /// index on. Only the shard leader appends it, by itself, once it has applied its no-op for
+    /// the current term, every voting peer has reported support for `level` in the current term,
+    /// and [`ShardRaftConfig::preserve_downgrade`] is off. Applying it changes no data: each
+    /// replica durably records the higher level. A build that does not know this op or does not
+    /// support `level` halts apply here.
+    AdoptApplyLevel { level: u32 },
     /// Data-free marker ([`ROUTED_REPLICATION_BARRIER_OP`]) that only the shard leader appends,
     /// by itself, right before the first non-legacy entry of its term. Applying it changes no
     /// data. A build that does not know the op, such as 1.12.0, halts apply here, which makes
@@ -2406,6 +2470,7 @@ impl MultiRaftCmd {
             Self::EpochFence { .. } => "epoch_fence",
             Self::Noop => "noop",
             Self::ActivateFeature { .. } => "activate_feature",
+            Self::AdoptApplyLevel { .. } => ADOPT_APPLY_LEVEL_OP,
             Self::RoutedReplicationBarrier => ROUTED_REPLICATION_BARRIER_OP,
         }
     }
@@ -2563,7 +2628,10 @@ impl MultiRaftCmd {
             | Self::DeleteByFilter { fencing_term, .. }
             | Self::ApplyLocalHttpWrite { fencing_term, .. } => Some(*fencing_term),
             Self::EpochFence { new_term } => Some(*new_term),
-            Self::Noop | Self::ActivateFeature { .. } | Self::RoutedReplicationBarrier => None,
+            Self::Noop
+            | Self::ActivateFeature { .. }
+            | Self::AdoptApplyLevel { .. }
+            | Self::RoutedReplicationBarrier => None,
         }
     }
 
@@ -2653,6 +2721,7 @@ impl MultiRaftCmd {
             },
             Self::Noop => Self::Noop,
             Self::ActivateFeature { feature } => Self::ActivateFeature { feature },
+            Self::AdoptApplyLevel { level } => Self::AdoptApplyLevel { level },
             Self::RoutedReplicationBarrier => Self::RoutedReplicationBarrier,
         }
     }
@@ -2769,6 +2838,10 @@ impl MultiRaftCmd {
             Self::ActivateFeature { feature } => {
                 m.insert("op".into(), JsonValue::String("activate_feature".into()));
                 m.insert("feature".into(), JsonValue::String(feature.clone()));
+            }
+            Self::AdoptApplyLevel { level } => {
+                m.insert("op".into(), JsonValue::String(ADOPT_APPLY_LEVEL_OP.into()));
+                m.insert("level".into(), JsonValue::Int(i64::from(*level)));
             }
             Self::RoutedReplicationBarrier => {
                 m.insert(
@@ -2976,6 +3049,21 @@ impl MultiRaftCmd {
                     feature: feature.to_string(),
                 })
             }
+            ADOPT_APPLY_LEVEL_OP => {
+                let level = v
+                    .get("level")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        DbError::InvalidArgument("adopt_apply_level missing valid level".into())
+                    })?;
+                // An adoption above this build's supported range halts apply here, like an unknown op.
+                crate::cluster::apply_level::check_apply_level_supported(
+                    level,
+                    "adopt_apply_level entry",
+                )?;
+                Ok(Self::AdoptApplyLevel { level })
+            }
             // Carries no payload; extra keys, such as the leader's envelope, are ignored.
             ROUTED_REPLICATION_BARRIER_OP => Ok(Self::RoutedReplicationBarrier),
             other => Err(DbError::InvalidArgument(format!(
@@ -3081,12 +3169,13 @@ impl MultiRaftCmd {
             | Self::InsertCustomRows { caller_role, .. }
             | Self::IngestScoreBatch { caller_role, .. } => caller_role.is_none(),
             Self::DeleteByFilter { .. } | Self::EpochFence { .. } => true,
-            // The propose path refuses `ActivateFeature` and `RoutedReplicationBarrier`; only
-            // the shard leader appends them.
+            // The propose path refuses `ActivateFeature`, `AdoptApplyLevel` and
+            // `RoutedReplicationBarrier`; only the shard leader appends them.
             Self::IngestSpanBatch { .. }
             | Self::ApplyLocalHttpWrite { .. }
             | Self::Noop
             | Self::ActivateFeature { .. }
+            | Self::AdoptApplyLevel { .. }
             | Self::RoutedReplicationBarrier => false,
         }
     }
@@ -3689,6 +3778,10 @@ impl ShardSnapshotPayload {
     }
 
     fn from_bytes(bytes: &[u8], expected_shard_id: u32) -> Result<Self> {
+        Self::from_bytes_with_level(bytes, expected_shard_id).map(|(payload, _)| payload)
+    }
+
+    fn from_bytes_with_level(bytes: &[u8], expected_shard_id: u32) -> Result<(Self, u32)> {
         let decompressed: std::borrow::Cow<'_, [u8]> = if bytes.starts_with(SNAPSHOT_LZ4_MAGIC) {
             let raw = crate::codec::lz4::decompress_bounded(
                 &bytes[SNAPSHOT_LZ4_MAGIC.len()..],
@@ -3728,7 +3821,8 @@ impl ShardSnapshotPayload {
         // anything is installed. A snapshot without a level reads as level 1. A snapshot sent in
         // several legacy chunks is parsed only once all chunks are assembled, after the earlier
         // chunks have gone through the usual term handling.
-        crate::cluster::apply_level::parse_apply_level_field(&v, "multi-raft snapshot")?;
+        let apply_level =
+            crate::cluster::apply_level::parse_apply_level_field(&v, "multi-raft snapshot")?;
         let applied_index = v.get("applied_index").and_then(|x| x.as_u64()).unwrap_or(0);
         // Leaders write their own term here as a plain integer; anything else is refused like
         // any other malformed Raft term (`TRA-65`).
@@ -3777,21 +3871,24 @@ impl ShardSnapshotPayload {
             .get("dictionaries_state")
             .and_then(|x| x.as_str())
             .map(|s| s.to_string());
-        Ok(Self {
-            snapshot_format_version,
-            shard_id,
-            applied_index,
-            fencing_term,
-            fencing_leader_id,
-            spans,
-            scores,
-            custom_tables_json,
-            keyed_tables_json,
-            builtin_schema_extensions_json,
-            databases_json,
-            mv_catalog_json,
-            dictionaries_json,
-        })
+        Ok((
+            Self {
+                snapshot_format_version,
+                shard_id,
+                applied_index,
+                fencing_term,
+                fencing_leader_id,
+                spans,
+                scores,
+                custom_tables_json,
+                keyed_tables_json,
+                builtin_schema_extensions_json,
+                databases_json,
+                mv_catalog_json,
+                dictionaries_json,
+            },
+            apply_level,
+        ))
     }
 }
 
@@ -5040,6 +5137,9 @@ struct ShardRaftRuntime {
     /// Apply level recorded for this shard in `apply_level.state`. The leader stamps it on every
     /// entry it proposes (`crate::cluster::apply_level`).
     active_apply_level: u32,
+    /// `(level, index, term)` of an [`MultiRaftCmd::AdoptApplyLevel`] entry in this leader's
+    /// unapplied log that raises the shard's level above `active_apply_level` once applied.
+    apply_level_proposed: Option<(u32, u64, u64)>,
     /// Lowest and highest apply level each peer reported in a Raft reply, with the term in which
     /// they were recorded: `(min, max, term)`. Kept in memory only.
     peer_apply_levels: HashMap<u64, (u32, u32, u64)>,
@@ -5049,6 +5149,19 @@ struct ShardRaftRuntime {
 }
 
 impl ShardRaftRuntime {
+    /// Apply level this leader stamps on newly proposed entries: the highest of its durably
+    /// recorded `active_apply_level` and any still-present [`MultiRaftCmd::AdoptApplyLevel`]
+    /// entry already in its log. Because Raft commits and applies entries in index order, a later
+    /// entry stamped at the adopted level can only apply after that adoption entry has applied.
+    fn effective_apply_level(&self) -> u32 {
+        match self.apply_level_proposed {
+            Some((level, index, term)) if self.node.term_at(index) == term => {
+                self.active_apply_level.max(level)
+            }
+            _ => self.active_apply_level,
+        }
+    }
+
     /// Whether this leader may append span batches whose input messages keep their `parts`.
     /// True once the group has applied the `span_parts_v1` activation, or while this leader's own
     /// activation entry is still in its log at the term it was appended in: Raft commits a later
@@ -5198,39 +5311,76 @@ impl ShardRaftRuntime {
         // applied yet stays in this leader's log and commits before anything it appends, so
         // span batches keep their `parts` without waiting for the activation to apply.
         self.span_parts_proposed = None;
+        self.apply_level_proposed = None;
         // Each term gets its own routed-replication barrier before its first non-legacy entry
         // (see `ShardRaftGroup::propose_cmd_local_within`).
         self.routed_barrier_term = None;
+        let applied = self.persisted_applied_index;
+        // Recover any unapplied `adopt_apply_level` entry from an earlier leader so this leader
+        // neither appends a duplicate adoption entry nor regresses the stamp of later entries.
+        // Pre-filter with `log_command_head` so large span/row entries are never JSON-parsed
+        // while holding the runtime lock.
+        for e in self.node.log.iter().rev().take_while(|e| e.index > applied) {
+            if let Some(head) = log_command_head(&e.command)
+                && head.op == ADOPT_APPLY_LEVEL_OP
+                && let Ok(v) = parse_json_bytes(&e.command)
+                && let Some(level) = v
+                    .get("level")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                && level > self.active_apply_level
+                && self
+                    .apply_level_proposed
+                    .is_none_or(|(prev_level, _, _)| level > prev_level)
+            {
+                self.apply_level_proposed = Some((level, e.index, e.term));
+            }
+        }
+        let stamp_level = self.effective_apply_level();
         if !self.active_features.contains_key(SPAN_PARTS_FEATURE) {
             // A leader stamps the activation entry with its shard's apply level; a leader on a
-            // build that predates apply levels leaves it unstamped. Both encodings are matched,
-            // the stamped one at this node's level. An entry stamped with another level is not
-            // found: this leader then treats the feature as inactive until that entry applies.
+            // build that predates apply levels leaves it unstamped. Match stamped encodings at
+            // both the recorded and effective level, plus the unstamped encoding.
             let activation = MultiRaftCmd::ActivateFeature {
                 feature: SPAN_PARTS_FEATURE.to_string(),
             };
-            let stamped = activation.to_log_bytes(self.active_apply_level);
+            let stamped_active = activation.to_log_bytes(self.active_apply_level);
+            let stamped_effective = activation.to_log_bytes(stamp_level);
             let unstamped = activation.to_bytes();
-            let applied = self.persisted_applied_index;
             self.span_parts_proposed = self
                 .node
                 .log
                 .iter()
                 .rev()
                 .take_while(|e| e.index > applied)
-                .find(|e| e.command == stamped || e.command == unstamped)
+                .find(|e| {
+                    e.command == stamped_effective
+                        || e.command == stamped_active
+                        || e.command == unstamped
+                })
                 .map(|e| (e.index, e.term));
         }
         // Snapshot holds from an earlier leadership are stale: every peer is offered the
         // snapshot afresh.
         self.peer_snapshot_holds.clear();
         self.peer_snapshot_error_logged.clear();
+        // When the shard has already adopted (or has an unapplied adoption to) a level above 1,
+        // the current-term no-op itself carries `apply_level > 1` and therefore travels only on
+        // the routed action. Prepend the term's routed-replication barrier right before it so
+        // every log holding any non-legacy entry of this term holds the barrier at a lower index.
+        if stamp_level > crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED {
+            let cur_term = self.node.current_term;
+            self.node
+                .propose(MultiRaftCmd::RoutedReplicationBarrier.to_log_bytes(stamp_level))
+                .inspect_err(|_| self.node.step_down_quorum_lost())?;
+            self.routed_barrier_term = Some(cur_term);
+        }
         // Raft §5.4.2: immediately append a current-term no-op so prior-term entries commit cleanly!
         // A leader that cannot append it (disk error, log range exhausted) steps down instead of
-        // leading without its barrier (`TRA-65`).
+        // leading without its barrier.
         self.leader_noop_index = self
             .node
-            .propose(MultiRaftCmd::Noop.to_log_bytes(self.active_apply_level))
+            .propose(MultiRaftCmd::Noop.to_log_bytes(stamp_level))
             .inspect_err(|_| self.node.step_down_quorum_lost())?;
         Ok(())
     }
@@ -5522,6 +5672,7 @@ fn catalog_effect(cmd: &MultiRaftCmd) -> CatalogEffect {
         | MultiRaftCmd::EpochFence { .. }
         | MultiRaftCmd::Noop
         | MultiRaftCmd::ActivateFeature { .. }
+        | MultiRaftCmd::AdoptApplyLevel { .. }
         | MultiRaftCmd::RoutedReplicationBarrier => CatalogEffect::None,
     }
 }
@@ -5931,6 +6082,7 @@ struct PendingStreamInstall {
     data_chunks: Vec<usize>,
     fencing_term: u64,
     fencing_leader_id: u64,
+    apply_level: u32,
     seen_traces: HashSet<TraceId>,
     seen_span_traces: HashSet<TraceId>,
     seen_span_keys: HashSet<SpanLwwKey>,
@@ -6203,6 +6355,7 @@ impl ShardRaftGroup {
             election_deadline: now,
             jitter_nonce: seed,
             active_apply_level,
+            apply_level_proposed: None,
             peer_apply_levels: HashMap::new(),
             snapshot_level_refusal_logged_at: None,
         };
@@ -6596,11 +6749,15 @@ impl ShardRaftGroup {
         }
     }
 
-    /// Record only the ops `peer_id` showed (the legacy op set for `None`), leaving the apply
-    /// levels its last reply reported as they are: for an answer that lists no capabilities,
-    /// such as an HTTP 405 to a routed action.
+    /// Record the ops `peer_id` showed (the legacy op set for `None`). When `ops` is `None` (e.g.
+    /// HTTP 405 `PeerNotCapable` to a routed action, proving the peer runs a build below protocol
+    /// version 3), also clear any stale recorded apply levels for `peer_id` before clearing
+    /// `snapshot_caps_unconfirmed` so a rolled-back voter can never pass the apply-level gate.
     fn record_peer_ops(&self, peer_id: u64, ops: Option<Vec<String>>) {
         if let Ok(mut rt) = self.runtime.lock() {
+            if ops.is_none() {
+                rt.peer_apply_levels.remove(&peer_id);
+            }
             Self::record_peer_ops_locked(&mut rt, peer_id, ops);
         }
     }
@@ -6666,6 +6823,10 @@ impl ShardRaftGroup {
         let term = rt.node.current_term;
         let mut missing = Vec::new();
         for &peer_id in &rt.node.peers {
+            if rt.snapshot_caps_unconfirmed.contains(&peer_id) {
+                missing.push(peer_id);
+                continue;
+            }
             match rt.peer_apply_levels.get(&peer_id) {
                 Some(&(min, max, seen_term))
                     if seen_term == term && (min..=max).contains(&level) => {}
@@ -6683,6 +6844,62 @@ impl ShardRaftGroup {
             ));
         }
         Ok(())
+    }
+
+    /// If this replica is the shard leader, `preserve_downgrade` is off, the shard's effective
+    /// apply level is below this replica's highest supported level, and every voting peer has
+    /// reported support for that level in the current term (with the leader's current-term no-op
+    /// applied and no unconfirmed peer RPC failure), append a replicated
+    /// [`MultiRaftCmd::AdoptApplyLevel`] entry (preceded by a routed-replication barrier if this
+    /// term has not written one yet). Returns `Ok(true)` when an adoption entry was appended.
+    pub fn maybe_propose_apply_level_adoption(&self) -> Result<bool> {
+        if self.preserve_downgrade || self.shutdown.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let target = self.apply_level_max();
+        let is_single_node = {
+            let mut rt = self
+                .runtime
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if rt.node.role != RaftRole::Leader || rt.apply_halted {
+                return Ok(false);
+            }
+            let current = rt.effective_apply_level();
+            if target <= current {
+                return Ok(false);
+            }
+            if Self::check_voters_support_apply_level_locked(&rt, target).is_err() {
+                return Ok(false);
+            }
+            let cur_term = rt.node.current_term;
+            if self
+                .validate_fencing_term(cur_term, Some(self.node_id))
+                .is_err()
+            {
+                return Ok(false);
+            }
+            if rt.routed_barrier_term != Some(cur_term) {
+                let barrier_bytes =
+                    MultiRaftCmd::RoutedReplicationBarrier.to_log_bytes(current);
+                rt.node
+                    .propose(barrier_bytes)
+                    .inspect_err(|_| self.commit_cv.notify_all())?;
+                rt.routed_barrier_term = Some(cur_term);
+            }
+            let adoption_bytes =
+                MultiRaftCmd::AdoptApplyLevel { level: target }.to_log_bytes(target);
+            let idx = rt
+                .node
+                .propose(adoption_bytes)
+                .inspect_err(|_| self.commit_cv.notify_all())?;
+            rt.apply_level_proposed = Some((target, idx, cur_term));
+            rt.node.quorum() == 1
+        };
+        if is_single_node {
+            let _ = self.apply_committed()?;
+        }
+        Ok(true)
     }
 
     /// Whether the leader should try the routed replication actions on `peer_id`: `false` only
@@ -6706,6 +6923,59 @@ impl ShardRaftGroup {
         }
     }
 
+    /// Cap `raw_commit` for an `AppendEntries` sent on the legacy action (`append_entries`) so a
+    /// peer that ran this release and was rolled back in place to 1.12.0 can never receive a
+    /// `leader_commit` that commits stored routed-only or apply-level-above-1 entries in its log.
+    ///
+    /// A committed [`ROUTED_REPLICATION_BARRIER_OP`] still passes [`log_entry_goes_on_legacy_action`]
+    /// so a 1.12.0 follower that has not applied the barrier still commits and halts on it; the
+    /// cap stops strictly before the first entry in `rt.node.log` that does not go on the legacy
+    /// action. If the leader's snapshot already covers a compacted apply-level-above-1 state (no
+    /// `adopt_apply_level` entry remains in the in-memory log) or the request is a snapshot-point
+    /// probe (`is_snapshot_probe`), return `0` so the probe never advances the peer's commit index.
+    fn legacy_safe_commit_index_locked(
+        rt: &ShardRaftRuntime,
+        raw_commit: u64,
+        is_snapshot_probe: bool,
+    ) -> u64 {
+        if raw_commit == 0 || is_snapshot_probe {
+            return 0;
+        }
+        if rt.node.snapshot_index > 0
+            && rt.active_apply_level > crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+        {
+            let adoption_still_in_log = rt.node.log.iter().any(|e| {
+                log_command_head(&e.command).is_some_and(|h| {
+                    h.op == ADOPT_APPLY_LEVEL_OP
+                        && h.apply_level > crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED
+                })
+            });
+            if !adoption_still_in_log {
+                return 0;
+            }
+        }
+        for entry in &rt.node.log {
+            if entry.index > raw_commit {
+                break;
+            }
+            if !log_entry_goes_on_legacy_action(entry, raw_commit) {
+                return raw_commit.min(entry.index.saturating_sub(1));
+            }
+        }
+        raw_commit
+    }
+
+    fn legacy_safe_commit_index(&self, req: &AppendEntriesReq, is_snapshot_probe: bool) -> u64 {
+        let Ok(rt) = self.runtime.lock() else {
+            return 0;
+        };
+        Self::legacy_safe_commit_index_locked(&rt, req.leader_commit, is_snapshot_probe)
+    }
+
+    fn cap_legacy_append_commit(&self, req: &mut AppendEntriesReq, is_snapshot_probe: bool) {
+        req.leader_commit = self.legacy_safe_commit_index(req, is_snapshot_probe);
+    }
+
     /// For a peer recorded as a build without the routed actions, the empty AppendEntries the
     /// leader sends instead of a batch or snapshot that build cannot take: at the snapshot point
     /// when the peer needs a snapshot, or just before `next_index` when the entry there is not
@@ -6719,23 +6989,26 @@ impl ShardRaftGroup {
         }
         let node = &rt.node;
         let next_idx = *node.next_index.get(&peer_id).unwrap_or(&1);
-        let prev_log_index = if node.snapshot_index > 0 && next_idx <= node.snapshot_index {
-            node.snapshot_index
-        } else {
-            let pos = next_idx.checked_sub(node.snapshot_index + 1)?;
-            let entry = node.log.get(usize::try_from(pos).ok()?)?;
-            if log_entry_goes_on_legacy_action(entry, node.commit_index) {
-                return None;
-            }
-            next_idx - 1
-        };
+        let (prev_log_index, is_snapshot_probe) =
+            if node.snapshot_index > 0 && next_idx <= node.snapshot_index {
+                (node.snapshot_index, true)
+            } else {
+                let pos = next_idx.checked_sub(node.snapshot_index + 1)?;
+                let entry = node.log.get(usize::try_from(pos).ok()?)?;
+                if log_entry_goes_on_legacy_action(entry, node.commit_index) {
+                    return None;
+                }
+                (next_idx - 1, false)
+            };
+        let leader_commit =
+            Self::legacy_safe_commit_index_locked(rt, node.commit_index, is_snapshot_probe);
         Some(AppendEntriesReq {
             term: node.current_term,
             leader_id: node.node_id,
             prev_log_index,
             prev_log_term: node.term_at(prev_log_index),
             entries: Vec::new(),
-            leader_commit: node.commit_index,
+            leader_commit,
         })
     }
 
@@ -7296,11 +7569,13 @@ impl ShardRaftGroup {
         let _supported_levels = self.supported_apply_level_scope();
         // Streaming chunk: every chunk is staged on receipt and the whole payload applies with
         // the last chunk.
-        match SnapshotStreamChunk::decode(&req.data, self.shard_id) {
-            Ok(Some(stream_chunk)) => {
+        match SnapshotStreamChunk::decode_with_level(&req.data, self.shard_id) {
+            Ok(Some((stream_chunk, chunk_apply_level))) => {
                 return self.handle_install_stream_snapshot_chunk(
                     req,
                     stream_chunk,
+                    chunk_apply_level
+                        .unwrap_or(crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED),
                     total_len,
                     done,
                     installed_index,
@@ -7520,26 +7795,27 @@ impl ShardRaftGroup {
     ) -> Result<(InstallSnapshotResp, Option<u64>)> {
         let _supported_levels = self.supported_apply_level_scope();
         // 1. Validate snapshot bytes BEFORE acquiring locks or mutating Raft/DB state!
-        let parsed = match ShardSnapshotPayload::from_bytes(&req.data, self.shard_id) {
-            Ok(p) => p,
-            Err(e) if crate::cluster::apply_level::is_apply_level_refusal(&e) => {
-                return Ok((self.refuse_snapshot_apply_level(&e), None));
-            }
-            Err(_) => {
-                let cur_term = self
-                    .runtime
-                    .lock()
-                    .map(|rt| rt.node.current_term)
-                    .unwrap_or(0);
-                return Ok((
-                    InstallSnapshotResp {
-                        term: cur_term,
-                        success: false,
-                    },
-                    None,
-                ));
-            }
-        };
+        let (parsed, snap_apply_level) =
+            match ShardSnapshotPayload::from_bytes_with_level(&req.data, self.shard_id) {
+                Ok(p) => p,
+                Err(e) if crate::cluster::apply_level::is_apply_level_refusal(&e) => {
+                    return Ok((self.refuse_snapshot_apply_level(&e), None));
+                }
+                Err(_) => {
+                    let cur_term = self
+                        .runtime
+                        .lock()
+                        .map(|rt| rt.node.current_term)
+                        .unwrap_or(0);
+                    return Ok((
+                        InstallSnapshotResp {
+                            term: cur_term,
+                            success: false,
+                        },
+                        None,
+                    ));
+                }
+            };
         // 2. Acquire apply_lock -> runtime lock (strict lock order!) and HOLD `rt` across the
         // term check, DB reconciliation, and `handle_install_snapshot` so NO concurrent higher-term
         // RPC can interleave and leave `self.db` overwritten by a stale snapshot (Audit #6)!
@@ -7610,6 +7886,12 @@ impl ShardRaftGroup {
                         None,
                     ));
                 }
+                // Crash-monotonicity: persist any raised `apply_level.state` BEFORE writing
+                // snapshot state into the DB or committing Raft snapshot metadata so disk state
+                // can never hold higher-level snapshot state with a lower recorded apply level.
+                if snap_apply_level > rt.active_apply_level {
+                    persist_apply_level(&self.persist_dir, snap_apply_level)?;
+                }
                 // 3. Reconcile ONLY this shard's owned traces in local TrajectDb atomically under
                 // both locks BEFORE committing Raft snapshot metadata (if DB install fails, Raft
                 // state remains untouched; other shard groups sharing `self.db` are NEVER touched!).
@@ -7620,6 +7902,7 @@ impl ShardRaftGroup {
                 }
                 let ok = resp.success;
                 let persisted_owned = if ok {
+                    rt.active_apply_level = rt.active_apply_level.max(snap_apply_level);
                     rt.persisted_applied_index =
                         rt.persisted_applied_index.max(req.last_included_index);
                     rt.applied_terms
@@ -7685,6 +7968,7 @@ impl ShardRaftGroup {
         &self,
         req: &InstallSnapshotReq,
         chunk: SnapshotStreamChunk,
+        chunk_apply_level: u32,
         total_chunks_hint: usize,
         done: bool,
         installed_index: &mut Option<u64>,
@@ -7790,6 +8074,7 @@ impl ShardRaftGroup {
                     data_chunks: Vec::new(),
                     fencing_term: chunk.fencing_term,
                     fencing_leader_id: chunk.fencing_leader_id,
+                    apply_level: chunk_apply_level,
                     seen_traces: HashSet::new(),
                     seen_span_traces: HashSet::new(),
                     seen_span_keys: HashSet::new(),
@@ -7866,7 +8151,9 @@ impl ShardRaftGroup {
             session.seen_traces.insert(sc.trace_id);
             session.seen_eval_keys.insert(snapshot_score_key(sc));
         }
-        // Every chunk of a stream carries the same activated features; the last one installs them.
+        // Every chunk of a stream carries the same activated features and shard apply level;
+        // the last one installs them.
+        session.apply_level = session.apply_level.max(chunk_apply_level);
         let carried_features = chunk.active_features.clone();
         // The rows are on disk; free the decoded chunk before any replay below.
         drop(chunk);
@@ -7896,6 +8183,13 @@ impl ShardRaftGroup {
                     term: rt.node.current_term.max(floor),
                     success: false,
                 });
+            }
+
+            // Crash-monotonicity: persist any raised `apply_level.state` BEFORE writing
+            // snapshot state into the DB or committing Raft snapshot metadata so disk state
+            // can never hold higher-level snapshot state with a lower recorded apply level.
+            if session.apply_level > rt.active_apply_level {
+                persist_apply_level(&self.persist_dir, session.apply_level)?;
             }
 
             // Every chunk is now staged and the term has been rechecked, so the payload is
@@ -8010,6 +8304,7 @@ impl ShardRaftGroup {
             let ok = resp.success;
             let mut features_to_persist = None;
             if ok {
+                rt.active_apply_level = rt.active_apply_level.max(session.apply_level);
                 rt.persisted_applied_index =
                     rt.persisted_applied_index.max(req.last_included_index);
                 rt.applied_terms
@@ -9185,7 +9480,45 @@ impl ShardRaftGroup {
                     idempotency_replayed: false,
                 })
             }
+            MultiRaftCmd::AdoptApplyLevel { level } => {
+                // Changes no data, so every replica's state stays the same. A failed write of
+                // `apply_level.state` halts apply here instead of advancing past the adoption.
+                self.record_active_apply_level(level)?;
+                Ok(ApplyEntryOutcome {
+                    applied_count: 0,
+                    fence_bump: None,
+                    added_traces: Vec::new(),
+                    removed_trace: None,
+                    apply_error: None,
+                    http_response: None,
+                    idempotency_replayed: false,
+                })
+            }
         }
+    }
+
+    /// Durably advance the shard's recorded apply level to `level`: write `apply_level.state`,
+    /// then update the runtime. Never lowers a shard already at or above `level`. Called under
+    /// `apply_lock`, so no other apply or snapshot install changes the level meanwhile.
+    fn record_active_apply_level(&self, level: u32) -> Result<()> {
+        {
+            let rt = self
+                .runtime
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if level <= rt.active_apply_level {
+                return Ok(());
+            }
+        }
+        persist_apply_level(&self.persist_dir, level)?;
+        let mut rt = self
+            .runtime
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if level > rt.active_apply_level {
+            rt.active_apply_level = level;
+        }
+        Ok(())
     }
 
     /// Record `feature` as active from log index `index`: write `features.state`, then the
@@ -11189,6 +11522,12 @@ impl ShardRaftGroup {
                     "activate_feature entries are appended only by the shard leader itself".into(),
                 ));
             }
+            MultiRaftCmd::AdoptApplyLevel { .. } => {
+                // Only the leader decides apply-level adoption, after its own all-voter check.
+                return Err(DbError::InvalidArgument(
+                    "adopt_apply_level entries are appended only by the shard leader itself".into(),
+                ));
+            }
             MultiRaftCmd::RoutedReplicationBarrier => {
                 // Only the leader places barriers, right before its own non-legacy entries.
                 return Err(DbError::InvalidArgument(
@@ -11386,12 +11725,14 @@ impl ShardRaftGroup {
             let strict_write_values =
                 Self::all_peers_advertise_locked(&rt, STRICT_WRITE_VALUES_CAPABILITY);
             refuse_unverified_vector_unless_stamped(strict_write_values, unverified_vector)?;
-            // Stamp the shard's recorded apply level, read under the runtime lock, who issued a
-            // role-less command, and, when the gate above allowed it, the stamped compaction op.
-            // Also mark the owner the leader resolved, after its capability check passed above.
-            // An owned entry keeps the strict value stamp like any other entry.
+            // Stamp the shard's effective apply level (its recorded level, or an already-appended
+            // `adopt_apply_level` entry ahead of this entry in the log), read under the runtime
+            // lock, who issued a role-less command, and, when the gate above allowed it, the
+            // stamped compaction op. Also mark the owner the leader resolved, after its capability
+            // check passed above. An owned entry keeps the strict value stamp like any other entry.
+            let stamp_level = rt.effective_apply_level();
             let cmd_bytes = stamped.to_log_bytes_issued(
-                rt.active_apply_level,
+                stamp_level,
                 issuer,
                 stamped_compaction,
                 strict_write_values,
@@ -11417,7 +11758,7 @@ impl ShardRaftGroup {
             let needs_routed_barrier = activate_span_parts || !log_command_is_legacy(&cmd_bytes);
             if needs_routed_barrier && rt.routed_barrier_term != Some(cur_term) {
                 let barrier_bytes =
-                    MultiRaftCmd::RoutedReplicationBarrier.to_log_bytes(rt.active_apply_level);
+                    MultiRaftCmd::RoutedReplicationBarrier.to_log_bytes(stamp_level);
                 rt.node
                     .propose(barrier_bytes)
                     .inspect_err(|_| self.commit_cv.notify_all())?;
@@ -11429,7 +11770,7 @@ impl ShardRaftGroup {
                     feature: SPAN_PARTS_FEATURE.to_string(),
                 };
                 // Stamped with the batch's level, which `on_became_leader` matches it by.
-                let activation_bytes = activation.to_log_bytes(rt.active_apply_level);
+                let activation_bytes = activation.to_log_bytes(stamp_level);
                 let activation_idx = rt
                     .node
                     .propose(activation_bytes)
@@ -11871,6 +12212,9 @@ impl ShardRaftGroup {
         if let Some(term) = became_single_leader_term {
             self.record_observed_term(term, self.node_id, self.commit_index());
             let _ = self.apply_committed();
+        }
+        if self.maybe_propose_apply_level_adoption().unwrap_or(false) {
+            wake_peers = true;
         }
         if notify_commit {
             self.commit_cv.notify_all();
@@ -14550,6 +14894,8 @@ impl MultiRaftClusterNode {
                         // A leader whose own apply halted hands the shard to a replica that can
                         // apply, so writes do not wait for this replica's repair.
                         me_apply.hand_off_halted_leadership(&group);
+                    } else if group.maybe_propose_apply_level_adoption().unwrap_or(false) {
+                        me_apply.manager.wake_peers();
                     }
                 }
                 me_apply
@@ -14655,11 +15001,14 @@ impl MultiRaftClusterNode {
         peer_id: u64,
         peer_addr: &str,
         probe: &AppendEntriesReq,
+        is_snapshot_probe: bool,
     ) -> Option<bool> {
+        let mut probe = probe.clone();
+        group.cap_legacy_append_commit(&mut probe, is_snapshot_probe);
         let sent_at = Instant::now();
         match self
             .transport
-            .send_append_entries_on(peer_addr, group.shard_id, probe, false)
+            .send_append_entries_on(peer_addr, group.shard_id, &probe, false)
         {
             // Recorded and checked like any AppendEntries reply (`on_append_reply`).
             Ok(AppendDelivery::Delivered(resp, caps, apply_results)) => Some(
@@ -14755,8 +15104,10 @@ impl MultiRaftClusterNode {
                                     let sent_at = Instant::now();
                                     // Classify from the entries' own bytes, never from applied
                                     // state, so a new leader with committed but unapplied
-                                    // entries still routes them.
-                                    let (req, routed) = route_append_batch(req);
+                                    // entries still routes them, and cap `leader_commit` on
+                                    // legacy-action sends below any routed-only or level > 1 entry.
+                                    let (req, routed) =
+                                        prepare_append_for_peer(&group, peer_id, req);
                                     // A peer whose last reply came from a build without the
                                     // routed action gets only the probe below, so a large
                                     // batch is not sent just to be refused.
@@ -14787,6 +15138,12 @@ impl MultiRaftClusterNode {
                                                 me.manager.notify_applier();
                                                 wake_all = true;
                                             }
+                                            if group
+                                                .maybe_propose_apply_level_adoption()
+                                                .unwrap_or(false)
+                                            {
+                                                wake_all = true;
+                                            }
                                             if !cont {
                                                 break;
                                             }
@@ -14795,16 +15152,17 @@ impl MultiRaftClusterNode {
                                             // The peer's build cannot store this batch and stored
                                             // nothing. `next_index` stays where it is; an empty
                                             // AppendEntries on the legacy action keeps leader
-                                            // contact and reports when the peer is upgraded. The
-                                            // 405 says nothing about apply levels, so the levels
-                                            // its last reply reported stay recorded.
+                                            // contact and reports when the peer is upgraded.
+                                            // Clear any stale apply-level report along with
+                                            // recording legacy ops so a rolled-back voter cannot
+                                            // satisfy the apply-level voter gate.
                                             group.record_peer_ops(peer_id, None);
                                             let probe = AppendEntriesReq {
                                                 entries: Vec::new(),
                                                 ..req
                                             };
                                             match me.send_legacy_probe(
-                                                &group, peer_id, &peer_addr, &probe,
+                                                &group, peer_id, &peer_addr, &probe, false,
                                             ) {
                                                 Some(commit_adv) => {
                                                     had_transport_ok = true;
@@ -14867,10 +15225,10 @@ impl MultiRaftClusterNode {
                                             prev_log_index: last_inc,
                                             prev_log_term: req.last_included_term,
                                             entries: Vec::new(),
-                                            leader_commit: group.commit_index(),
+                                            leader_commit: 0,
                                         };
                                         match me.send_legacy_probe(
-                                            &group, peer_id, &peer_addr, &probe,
+                                            &group, peer_id, &peer_addr, &probe, true,
                                         ) {
                                             Some(commit_adv) => {
                                                 had_transport_ok = true;
@@ -14893,8 +15251,9 @@ impl MultiRaftClusterNode {
                                     // not one it can take. Send only the empty AppendEntries the
                                     // refused batch or snapshot above would have led to; its
                                     // reply reports when the peer is upgraded.
-                                    match me.send_legacy_probe(&group, peer_id, &peer_addr, &probe)
-                                    {
+                                    match me.send_legacy_probe(
+                                        &group, peer_id, &peer_addr, &probe, false,
+                                    ) {
                                         Some(commit_adv) => {
                                             had_transport_ok = true;
                                             if commit_adv {
@@ -14922,6 +15281,12 @@ impl MultiRaftClusterNode {
                                             group.on_probe_response(
                                                 peer_id, req_term, sent_at, &resp,
                                             );
+                                            if group
+                                                .maybe_propose_apply_level_adoption()
+                                                .unwrap_or(false)
+                                            {
+                                                wake_all = true;
+                                            }
                                         }
                                         Err(_) => {
                                             had_transport_error = true;
@@ -18595,6 +18960,14 @@ fn check_recorded_apply_level(persist_dir: &Path, shard_id: u32) -> Result<Optio
     Ok(Some(level))
 }
 
+fn persist_apply_level(persist_dir: &Path, level: u32) -> Result<()> {
+    use crate::cluster::apply_level as al;
+    atomic_write_file(
+        &persist_dir.join(al::APPLY_LEVEL_STATE_FILE),
+        al::encode_apply_level_state(level).as_bytes(),
+    )
+}
+
 /// Mark a shard's Raft directory that has no `apply_level.state` with the level its contents
 /// imply: the lowest supported level when it is empty (`fresh`), otherwise the level of
 /// unstamped entries, since its entries were written by a build that predates apply levels.
@@ -18602,10 +18975,7 @@ fn record_missing_apply_level(persist_dir: &Path, shard_id: u32, fresh: bool) ->
     use crate::cluster::apply_level as al;
     let level = if fresh { al::APPLY_LEVEL_MIN } else { al::APPLY_LEVEL_UNSTAMPED };
     al::check_apply_level_supported(level, &apply_level_state_what(shard_id))?;
-    atomic_write_file(
-        &persist_dir.join(al::APPLY_LEVEL_STATE_FILE),
-        al::encode_apply_level_state(level).as_bytes(),
-    )?;
+    persist_apply_level(persist_dir, level)?;
     Ok(level)
 }
 
@@ -36517,6 +36887,870 @@ mod tests {
         drop(leader);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Voter-gated adoption of apply level 2:
+    /// - requires the leader's current-term no-op to be applied;
+    /// - stays at level 1 while any voter is unreported, advertises only level 1, or has an
+    ///   unconfirmed RPC failure (down/restarting peer);
+    /// - appends a single `adopt_apply_level` entry (preceded by the term's routed barrier) once
+    ///   every voter reports support for level 2 in the current term, without duplicating it;
+    /// - stamps subsequent proposed entries at level 2 even before the adoption entry applies;
+    /// - refuses external client proposals of `adopt_apply_level`;
+    /// - persists `active_level=2` to `apply_level.state` on apply and restores it across reopen.
+    #[test]
+    fn apply_level_2_voter_gated_adoption_and_stamping() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
+        };
+        assert_eq!(APPLY_LEVEL_MAX, 2);
+        let dir = temp_dir("apply_level_2_voter_gated");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19972".to_string());
+        peers.insert(3u64, "127.0.0.1:19973".to_string());
+        let open_leader = |db: Arc<TrajectDb>| -> Result<Arc<ShardRaftGroup>> {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:19971",
+                peers.clone(),
+                dir.join("raft"),
+                db,
+            );
+            cfg.preserve_downgrade = false;
+            ShardRaftGroup::open(cfg)
+        };
+        let leader = open_leader(Arc::clone(&db))?;
+        let rv = leader.trigger_election()?.expect("3-voter RequestVote");
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        let caps = |min: u32, max: u32| PeerCaps {
+            ops: Some(advertised_capabilities()),
+            apply_level_min: min,
+            apply_level_max: max,
+        };
+
+        // 1. Before current-term no-op is applied, adoption is blocked even if all voters report 2.
+        leader.record_peer_supported_ops(2, caps(APPLY_LEVEL_MIN, APPLY_LEVEL_MAX));
+        leader.record_peer_supported_ops(3, caps(APPLY_LEVEL_MIN, APPLY_LEVEL_MAX));
+        assert!(!leader.maybe_propose_apply_level_adoption()?);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
+
+        // Apply leader no-op, then test every voter gate failure mode.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = rt.leader_noop_index;
+            rt.peer_apply_levels.clear();
+        }
+        leader.apply_committed()?;
+
+        // Unreported voters block adoption.
+        assert!(!leader.maybe_propose_apply_level_adoption()?);
+
+        // Mixed version (peer 3 advertises level 1 only) blocks adoption.
+        leader.record_peer_supported_ops(2, caps(APPLY_LEVEL_MIN, APPLY_LEVEL_MAX));
+        leader.record_peer_supported_ops(3, caps(APPLY_LEVEL_MIN, APPLY_LEVEL_MIN));
+        assert!(!leader.maybe_propose_apply_level_adoption()?);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
+
+        // Prior-term report for peer 3 does not count.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            let term = rt.node.current_term;
+            rt.peer_apply_levels
+                .insert(3, (APPLY_LEVEL_MIN, APPLY_LEVEL_MAX, term.saturating_sub(1)));
+        }
+        assert!(!leader.maybe_propose_apply_level_adoption()?);
+
+        // Unconfirmed RPC failure (down/restarting peer) blocks adoption even after a current-term report.
+        leader.record_peer_supported_ops(3, caps(APPLY_LEVEL_MIN, APPLY_LEVEL_MAX));
+        leader.unconfirm_peer_snapshot_caps(3);
+        assert!(leader.check_voters_support_apply_level(APPLY_LEVEL_MAX).is_err());
+        assert!(!leader.maybe_propose_apply_level_adoption()?);
+
+        // External client proposal of AdoptApplyLevel is always refused.
+        let client_err = leader
+            .propose_cmd_local(MultiRaftCmd::AdoptApplyLevel { level: APPLY_LEVEL_MAX }, None)
+            .expect_err("clients must not propose adopt_apply_level");
+        assert!(client_err.to_string().contains("adopt_apply_level"), "{client_err}");
+
+        // Fresh current-term report from peer 3 clears the hold and triggers adoption once.
+        leader.record_peer_supported_ops(3, caps(APPLY_LEVEL_MIN, APPLY_LEVEL_MAX));
+        assert_eq!(leader.check_voters_support_apply_level(APPLY_LEVEL_MAX), Ok(()));
+        assert!(leader.maybe_propose_apply_level_adoption()?);
+        // Calling again before apply must NOT append a duplicate adoption entry.
+        assert!(!leader.maybe_propose_apply_level_adoption()?);
+
+        // A write proposed right after the unapplied adoption entry is stamped at level 2.
+        let (span_idx, _, _) = leader
+            .propose_cmd_local(
+                MultiRaftCmd::from_spans(0, &[apply_level_test_span("post_adopt")]),
+                None,
+            )?
+            .expect("leader");
+        {
+            let rt = leader.runtime.lock().unwrap();
+            let adopt_count = rt
+                .node
+                .log
+                .iter()
+                .filter(|e| log_command_op_name(&e.command) == Some(ADOPT_APPLY_LEVEL_OP))
+                .count();
+            assert_eq!(adopt_count, 1, "exactly one adopt_apply_level entry must be appended");
+            let span_entry = rt
+                .node
+                .log
+                .iter()
+                .find(|e| e.index == span_idx)
+                .expect("span entry");
+            let parsed = parse_json_bytes(&span_entry.command)?;
+            assert_eq!(
+                parsed.get("apply_level").and_then(JsonValue::as_u64),
+                Some(u64::from(APPLY_LEVEL_MAX))
+            );
+        }
+
+        // Commit and apply: active level advances to 2 and persists in `apply_level.state`.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = span_idx;
+        }
+        leader.apply_committed()?;
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
+        let state_path = leader.persist_dir.join(APPLY_LEVEL_STATE_FILE);
+        assert_eq!(
+            fs::read_to_string(&state_path)?,
+            encode_apply_level_state(APPLY_LEVEL_MAX)
+        );
+
+        // Restart persistence: reopening loads level 2; a level-1 binary refuses to open it.
+        drop(leader);
+        let reopened = open_leader(Arc::clone(&db))?;
+        assert_eq!(reopened.apply_level(), APPLY_LEVEL_MAX);
+        assert_eq!(reopened.status()?.apply_level, APPLY_LEVEL_MAX);
+        drop(reopened);
+
+        let mut downgraded_cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:19971",
+            peers,
+            dir.join("raft"),
+            db,
+        );
+        downgraded_cfg.apply_level_max_override = Some(APPLY_LEVEL_MIN);
+        let err = ShardRaftGroup::open(downgraded_cfg)
+            .err()
+            .expect("a level-1 build must refuse a shard directory recorded at level 2");
+        assert!(err.to_string().contains("apply level"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// `preserve_downgrade` holds a shard at apply level 1 even when every voter advertises
+    /// level 2; once cleared, the shard adopts level 2, and re-enabling `preserve_downgrade`
+    /// afterward never undoes the adoption.
+    #[test]
+    fn apply_level_2_preserve_downgrade_holds_at_level_1_until_released() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
+        };
+        let dir = temp_dir("apply_level_2_preserve_downgrade");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let open_group = |preserve_downgrade: bool| -> Result<Arc<ShardRaftGroup>> {
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                1,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("raft"),
+                Arc::clone(&db),
+            );
+            cfg.preserve_downgrade = preserve_downgrade;
+            ShardRaftGroup::open(cfg)
+        };
+
+        // 1. Held at level 1 while preserve_downgrade is on.
+        let held = open_group(true)?;
+        assert!(held.trigger_election()?.is_none());
+        assert!(!held.maybe_propose_apply_level_adoption()?);
+        let (idx1, _, _) = held
+            .propose_cmd_local(
+                MultiRaftCmd::from_spans(0, &[apply_level_test_span("held_l1")]),
+                None,
+            )?
+            .expect("leader");
+        assert_eq!(held.apply_level(), APPLY_LEVEL_MIN);
+        {
+            let rt = held.runtime.lock().unwrap();
+            let e = rt.node.log.iter().find(|e| e.index == idx1).unwrap();
+            let v = parse_json_bytes(&e.command)?;
+            assert_eq!(
+                v.get("apply_level").and_then(JsonValue::as_u64),
+                Some(u64::from(APPLY_LEVEL_MIN))
+            );
+        }
+        let state_path = held.persist_dir.join(APPLY_LEVEL_STATE_FILE);
+        assert_eq!(
+            fs::read_to_string(&state_path)?,
+            encode_apply_level_state(APPLY_LEVEL_MIN)
+        );
+        drop(held);
+
+        // 2. Released: adopts level 2 and stamps new entries at level 2.
+        let released = open_group(false)?;
+        assert_eq!(released.apply_level(), APPLY_LEVEL_MIN);
+        assert!(released.trigger_election()?.is_none());
+        assert!(released.maybe_propose_apply_level_adoption()?);
+        assert_eq!(released.apply_level(), APPLY_LEVEL_MAX);
+        let (idx2, _, _) = released
+            .propose_cmd_local(
+                MultiRaftCmd::from_spans(0, &[apply_level_test_span("adopted_l2")]),
+                None,
+            )?
+            .expect("leader");
+        {
+            let rt = released.runtime.lock().unwrap();
+            let e = rt.node.log.iter().find(|e| e.index == idx2).unwrap();
+            let v = parse_json_bytes(&e.command)?;
+            assert_eq!(
+                v.get("apply_level").and_then(JsonValue::as_u64),
+                Some(u64::from(APPLY_LEVEL_MAX))
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&state_path)?,
+            encode_apply_level_state(APPLY_LEVEL_MAX)
+        );
+        drop(released);
+
+        // 3. Re-enabling preserve_downgrade never undoes an already-adopted level 2.
+        let pinned_after = open_group(true)?;
+        assert_eq!(pinned_after.apply_level(), APPLY_LEVEL_MAX);
+        drop(pinned_after);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Entries stamped at level 2 and `adopt_apply_level` never go on the legacy AppendEntries
+    /// action (protecting pre-apply-level `1.12.0` replicas from silent divergence), and a
+    /// simulated level-1 replica (`apply_level_max_override = Some(1)`) halts cleanly before
+    /// applying them without advancing its applied index.
+    #[test]
+    fn apply_level_2_entries_stay_off_legacy_action_and_halt_level_1_node() -> Result<()> {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
+        let ddl_l1 = MultiRaftCmd::execute_ddl(1, "SELECT 1".into(), None)
+            .to_log_bytes(APPLY_LEVEL_MIN);
+        let ddl_l2 = MultiRaftCmd::execute_ddl(1, "SELECT 1".into(), None)
+            .to_log_bytes(APPLY_LEVEL_MAX);
+        let adopt_l2 = MultiRaftCmd::AdoptApplyLevel {
+            level: APPLY_LEVEL_MAX,
+        }
+        .to_log_bytes(APPLY_LEVEL_MAX);
+        assert!(log_command_is_legacy(&ddl_l1));
+        assert!(!log_command_is_legacy(&ddl_l2));
+        assert!(!log_command_is_legacy(&adopt_l2));
+
+        let req = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                RaftLogEntry { index: 1, term: 1, command: ddl_l1.clone() },
+                RaftLogEntry { index: 2, term: 1, command: adopt_l2.clone() },
+                RaftLogEntry { index: 3, term: 1, command: ddl_l2.clone() },
+            ],
+            leader_commit: 3,
+        };
+        let (prefix, routed) = route_append_batch(req);
+        assert!(!routed);
+        assert_eq!(
+            prefix.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            vec![1],
+            "legacy prefix must stop before adopt_apply_level and level-2 entries"
+        );
+        let (routed_req, routed) = route_append_batch(AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 1,
+            prev_log_term: 1,
+            entries: vec![RaftLogEntry { index: 2, term: 1, command: ddl_l2 }],
+            leader_commit: 2,
+        });
+        assert!(routed, "a level-2 baseline entry must travel on the routed action");
+        assert_eq!(routed_req.entries.len(), 1);
+
+        // A simulated level-1 follower halts cleanly on adopt_apply_level(2) and level-2 entries.
+        let dir = temp_dir("apply_level_2_halts_level_1");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_string());
+        let mut cfg = ShardRaftConfig::new(0, 2, "127.0.0.1:2", peers, dir.join("raft"), db.clone());
+        cfg.apply_level_max_override = Some(APPLY_LEVEL_MIN);
+        let follower = ShardRaftGroup::open(cfg)?;
+
+        let span_l1 = MultiRaftCmd::from_spans(1, &[apply_level_test_span("before_l2")])
+            .to_log_bytes(APPLY_LEVEL_MIN);
+        let span_l2 = MultiRaftCmd::from_spans(1, &[apply_level_test_span("at_l2")])
+            .to_log_bytes(APPLY_LEVEL_MAX);
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                RaftLogEntry { index: 1, term: 1, command: span_l1 },
+                RaftLogEntry { index: 2, term: 1, command: adopt_l2 },
+                RaftLogEntry { index: 3, term: 1, command: span_l2 },
+            ],
+            leader_commit: 3,
+        };
+        let (resp, _) = follower.handle_append_entries_deferred(&ae)?;
+        assert!(resp.success);
+        let err = follower
+            .apply_committed()
+            .expect_err("a level-1 replica must halt before level-2 adoption");
+        assert!(err.to_string().contains("apply level"), "{err}");
+        let st = follower.status()?;
+        assert_eq!(st.last_applied, 1, "level-1 entry applies; apply stops before index 2");
+        assert_eq!(st.apply_level, APPLY_LEVEL_MIN);
+        assert!(db.is_multi_raft_apply_halted(), "/readyz must report 503");
+        assert_eq!(db.stats()?.total_spans, 1, "level-2 span must not apply");
+
+        drop(follower);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Installing a single-shot or streamed snapshot taken at apply level 2 advances a fresh
+    /// level-2 follower's `apply_level.state` to 2 (persisting across reopen), while a simulated
+    /// level-1 follower refuses the snapshot before installing anything.
+    #[test]
+    fn apply_level_2_snapshot_install_advances_recorded_level() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
+        };
+        for streamed in [false, true] {
+            let dir = temp_dir(if streamed {
+                "apply_level_2_snap_stream"
+            } else {
+                "apply_level_2_snap_single"
+            });
+            let tag = if streamed {
+                SNAPSHOT_STREAM_CHUNK_TAG
+            } else {
+                SNAPSHOT_FORMAT_TAG
+            };
+            let data = format!(
+                r#"{{"format":"{tag}","snapshot_format_version":{SNAPSHOT_FORMAT_VERSION},"shard_id":7,"chunk_seq":0,"total_chunks":1,"applied_index":5,"fencing_term":2,"fencing_leader_id":1,"spans":[],"apply_level":{APPLY_LEVEL_MAX}}}"#
+            )
+            .into_bytes();
+            let total_len = if streamed { 1 } else { data.len() };
+            let req = InstallSnapshotReq {
+                term: 2,
+                leader_id: 1,
+                last_included_index: 5,
+                last_included_term: 2,
+                data,
+            };
+
+            // Level-1 follower refuses the level-2 snapshot before installing anything.
+            let db1 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db1")))?);
+            let mut cfg1 = ShardRaftConfig::new(7, 2, "127.0.0.1:0", HashMap::new(), dir.join("r1"), db1);
+            cfg1.apply_level_max_override = Some(APPLY_LEVEL_MIN);
+            let follower_l1 = ShardRaftGroup::open(cfg1)?;
+            let resp1 = follower_l1.handle_install_snapshot_chunk(&req, 0, total_len, true)?;
+            assert!(!resp1.success, "streamed={streamed}: level-1 must refuse level-2 snapshot");
+            assert_eq!(follower_l1.apply_level(), APPLY_LEVEL_MIN);
+            assert_eq!(follower_l1.status()?.snapshot_index, 0);
+            drop(follower_l1);
+
+            // Fresh level-2 follower installs the level-2 snapshot and persists active_level=2.
+            let db2 = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db2")))?);
+            let cfg2 = ShardRaftConfig::new(7, 2, "127.0.0.1:0", HashMap::new(), dir.join("r2"), Arc::clone(&db2));
+            let follower_l2 = ShardRaftGroup::open(cfg2)?;
+            assert_eq!(follower_l2.apply_level(), APPLY_LEVEL_MIN);
+            let resp2 = follower_l2.handle_install_snapshot_chunk(&req, 0, total_len, true)?;
+            assert!(resp2.success, "streamed={streamed}: level-2 must install level-2 snapshot");
+            assert_eq!(follower_l2.apply_level(), APPLY_LEVEL_MAX);
+            let state_path = follower_l2.persist_dir.join(APPLY_LEVEL_STATE_FILE);
+            assert_eq!(
+                fs::read_to_string(&state_path)?,
+                encode_apply_level_state(APPLY_LEVEL_MAX)
+            );
+            drop(follower_l2);
+
+            let reopened = ShardRaftGroup::open(ShardRaftConfig::new(
+                7,
+                2,
+                "127.0.0.1:0",
+                HashMap::new(),
+                dir.join("r2"),
+                db2,
+            ))?;
+            assert_eq!(reopened.apply_level(), APPLY_LEVEL_MAX);
+            drop(reopened);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// After apply level 2 is adopted, a leader elected in a new term appends the term's
+    /// `routed_replication_barrier` BEFORE its level-2 election `noop`, so every log holding any
+    /// non-legacy entry of the term holds that term's barrier at a strictly lower index, legacy
+    /// routing stops right after the committed barrier before the level-2 `noop`, and later
+    /// non-legacy entries in the same term do not append a second barrier.
+    #[test]
+    fn apply_level_2_new_term_appends_routed_barrier_before_level_2_noop() -> Result<()> {
+        use crate::cluster::apply_level::{
+            encode_apply_level_state, APPLY_LEVEL_MAX, APPLY_LEVEL_STATE_FILE,
+        };
+        let dir = temp_dir("apply_level_2_new_term_barrier");
+        let persist_dir = dir.join("raft").join("multi_raft").join("shard_0");
+        fs::create_dir_all(&persist_dir)?;
+        fs::write(
+            persist_dir.join(APPLY_LEVEL_STATE_FILE),
+            encode_apply_level_state(APPLY_LEVEL_MAX),
+        )?;
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut cfg = ShardRaftConfig::new(
+            0,
+            1,
+            "127.0.0.1:0",
+            HashMap::new(),
+            dir.join("raft"),
+            db,
+        );
+        cfg.preserve_downgrade = false;
+        let leader = ShardRaftGroup::open(cfg)?;
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
+        assert!(leader.trigger_election()?.is_none());
+
+        let (term, entries) = {
+            let rt = leader.runtime.lock().unwrap();
+            (rt.node.current_term, rt.node.log.clone())
+        };
+        assert_eq!(entries.len(), 2, "new term at level 2 must append barrier then noop");
+        assert_eq!(
+            log_command_op_name(&entries[0].command),
+            Some(ROUTED_REPLICATION_BARRIER_OP)
+        );
+        assert_eq!(log_command_op_name(&entries[1].command), Some("noop"));
+        for e in &entries {
+            let v = parse_json_bytes(&e.command)?;
+            assert_eq!(
+                v.get("apply_level").and_then(JsonValue::as_u64),
+                Some(u64::from(APPLY_LEVEL_MAX))
+            );
+        }
+
+        // Legacy routing delivers only the committed barrier on the legacy action and stops
+        // before the level-2 noop.
+        let (prefix, routed) = route_append_batch(AppendEntriesReq {
+            term,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: entries.clone(),
+            leader_commit: entries[1].index,
+        });
+        assert!(!routed);
+        assert_eq!(
+            prefix.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            vec![entries[0].index],
+            "legacy prefix must stop right after the committed barrier before the level-2 noop"
+        );
+        let (_, routed_noop) = route_append_batch(AppendEntriesReq {
+            term,
+            leader_id: 1,
+            prev_log_index: entries[0].index,
+            prev_log_term: term,
+            entries: vec![entries[1].clone()],
+            leader_commit: entries[1].index,
+        });
+        assert!(routed_noop, "the level-2 noop must go on the routed action");
+
+        // A subsequent write in the same term must NOT append a second barrier.
+        leader
+            .propose_cmd_local(
+                MultiRaftCmd::from_spans(0, &[apply_level_test_span("same_term")]),
+                None,
+            )?
+            .expect("leader");
+        let barrier_count = {
+            let rt = leader.runtime.lock().unwrap();
+            rt.node
+                .log
+                .iter()
+                .filter(|e| e.term == term && log_command_is_routed_barrier(&e.command))
+                .count()
+        };
+        assert_eq!(barrier_count, 1, "at most one routed barrier per term");
+
+        drop(leader);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// When a voter that previously reported level 2 is rolled back to a pre-protocol-v3 build
+    /// and answers routed HTTP 405 (`PeerNotCapable`), `record_peer_ops(peer, None)` must clear
+    /// its stale apply-level report so it cannot satisfy the voter gate and trigger level-2
+    /// adoption.
+    #[test]
+    fn apply_level_2_peer_not_capable_clears_stale_level_2_report() -> Result<()> {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
+        let dir = temp_dir("apply_level_2_peer_not_capable");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19982".to_string());
+        peers.insert(3u64, "127.0.0.1:19983".to_string());
+        let mut cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:19981", peers, dir.join("raft"), db);
+        cfg.preserve_downgrade = false;
+        let leader = ShardRaftGroup::open(cfg)?;
+        let rv = leader.trigger_election()?.expect("3-voter RequestVote");
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.commit_index = rt.leader_noop_index;
+        }
+        leader.apply_committed()?;
+
+        let caps_l2 = PeerCaps {
+            ops: Some(advertised_capabilities()),
+            apply_level_min: APPLY_LEVEL_MIN,
+            apply_level_max: APPLY_LEVEL_MAX,
+        };
+        leader.record_peer_supported_ops(2, caps_l2.clone());
+        leader.record_peer_supported_ops(3, caps_l2);
+        assert_eq!(leader.check_voters_support_apply_level(APPLY_LEVEL_MAX), Ok(()));
+
+        // Peer 3 drops out (failed RPC) and comes back on 1.12.0 answering 405 `PeerNotCapable`.
+        leader.unconfirm_peer_snapshot_caps(3);
+        leader.record_peer_ops(3, None);
+        assert!(
+            !leader.peer_apply_levels().contains_key(&3),
+            "PeerNotCapable must clear stale apply-level reports for peer 3"
+        );
+        let err = leader
+            .check_voters_support_apply_level(APPLY_LEVEL_MAX)
+            .expect_err("rolled-back voter must block level-2 adoption");
+        assert!(err.contains("3"), "{err}");
+        assert!(!leader.maybe_propose_apply_level_adoption()?);
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MIN);
+
+        drop(leader);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Every legacy-action `AppendEntries` request and probe must cap `leader_commit` strictly
+    /// below stored routed-only or apply-level-above-1 entries (and to `0` on snapshot-point
+    /// probes or once a level-2 adoption entry has been compacted), so a replica rolled back in
+    /// place to 1.12.0 after storing unapplied level-2 entries never receives a legacy-action
+    /// `leader_commit` that commits them. Upgraded routed-capable peers still receive full
+    /// `leader_commit` on `append_entries_v2` for empty heartbeats.
+    #[test]
+    fn apply_level_2_legacy_probe_caps_commit_below_stored_level_2_entries() -> Result<()> {
+        use crate::cluster::apply_level::{APPLY_LEVEL_MAX, APPLY_LEVEL_MIN};
+        let dir = temp_dir("apply_level_2_legacy_commit_cap");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:19992".to_string());
+        peers.insert(3u64, "127.0.0.1:19993".to_string());
+        let mut cfg = ShardRaftConfig::new(0, 1, "127.0.0.1:19991", peers, dir.join("raft"), db);
+        cfg.preserve_downgrade = false;
+        let leader = ShardRaftGroup::open(cfg)?;
+        let rv = leader.trigger_election()?.expect("3-voter RequestVote");
+        assert!(leader.on_vote_response(
+            2,
+            &RequestVoteResp {
+                term: rv.term,
+                vote_granted: true,
+            },
+        ));
+        let noop_idx = {
+            let mut rt = leader.runtime.lock().unwrap();
+            let idx = rt.leader_noop_index;
+            rt.node.commit_index = idx;
+            idx
+        };
+        leader.apply_committed()?;
+
+        // Both voting peers report level 2 -> leader proposes `[barrier, adopt_apply_level(2)]`.
+        let caps_l2 = PeerCaps {
+            ops: Some(advertised_capabilities()),
+            apply_level_min: APPLY_LEVEL_MIN,
+            apply_level_max: APPLY_LEVEL_MAX,
+        };
+        leader.record_peer_supported_ops(2, caps_l2.clone());
+        leader.record_peer_supported_ops(3, caps_l2);
+        assert!(leader.maybe_propose_apply_level_adoption()?);
+
+        // Append two level-2 entries after `adopt_apply_level(2)` and commit everything.
+        let (barrier_idx, adopt_idx, l2_first_idx, l2_second_idx, term) = {
+            let mut rt = leader.runtime.lock().unwrap();
+            let term = rt.node.current_term;
+            let barrier_idx = noop_idx + 1;
+            let adopt_idx = noop_idx + 2;
+            assert_eq!(rt.node.last_log_index(), adopt_idx);
+            let l2_first_idx = rt
+                .node
+                .propose(MultiRaftCmd::Noop.to_log_bytes(APPLY_LEVEL_MAX))?;
+            let l2_second_idx = rt
+                .node
+                .propose(MultiRaftCmd::Noop.to_log_bytes(APPLY_LEVEL_MAX))?;
+            rt.node.commit_index = l2_second_idx;
+            (barrier_idx, adopt_idx, l2_first_idx, l2_second_idx, term)
+        };
+        leader.apply_committed()?;
+        assert_eq!(leader.apply_level(), APPLY_LEVEL_MAX);
+
+        // 1. Upgraded peer 2 receiving an empty heartbeat at `l2_second_idx` keeps full
+        //    `leader_commit` by promoting onto `append_entries_v2`.
+        let empty_hb = AppendEntriesReq {
+            term,
+            leader_id: 1,
+            prev_log_index: l2_second_idx,
+            prev_log_term: term,
+            entries: Vec::new(),
+            leader_commit: l2_second_idx,
+        };
+        let (upgraded_hb, upgraded_routed) = prepare_append_for_peer(&leader, 2, empty_hb.clone());
+        assert!(
+            upgraded_routed,
+            "empty heartbeat committing past level-2 entry must route on append_entries_v2 for v3 peer"
+        );
+        assert_eq!(upgraded_hb.leader_commit, l2_second_idx);
+
+        // 2. Peer 3 had stored entries up to `l2_second_idx` (e.g. unapplied past the barrier)
+        //    and is rolled back in place to 1.12.0 (answers 405 -> recorded as legacy).
+        leader.record_peer_ops(3, None);
+        assert!(!leader.peer_takes_routed_replication(3));
+
+        // 2a. `prepare_append_for_peer` for legacy peer 3 stays on the legacy action and caps
+        //     `leader_commit` strictly below `adopt_idx` (at `barrier_idx`).
+        let (legacy_hb, legacy_routed) = prepare_append_for_peer(&leader, 3, empty_hb.clone());
+        assert!(!legacy_routed);
+        assert_eq!(legacy_hb.leader_commit, barrier_idx);
+        assert!(legacy_hb.leader_commit < adopt_idx);
+
+        // 2b. `cap_legacy_append_commit` (used by `send_legacy_probe` for PeerNotCapable
+        //     fallbacks) caps `leader_commit` strictly below `adopt_idx`.
+        let mut fallback_probe = empty_hb;
+        leader.cap_legacy_append_commit(&mut fallback_probe, false);
+        assert_eq!(fallback_probe.leader_commit, barrier_idx);
+
+        // 2c. `legacy_peer_probe_locked` (via `next_peer_rpc`) when peer 3's next_index points
+        //     at a level-2 entry (`l2_second_idx`) also caps `leader_commit` to `barrier_idx`.
+        leader
+            .runtime
+            .lock()
+            .unwrap()
+            .node
+            .next_index
+            .insert(3, l2_second_idx);
+        match leader.next_peer_rpc(3) {
+            Some(PeerGroupRpc::LegacyProbe(probe)) => {
+                assert!(probe.entries.is_empty());
+                assert_eq!(probe.prev_log_index, l2_first_idx);
+                assert_eq!(probe.leader_commit, barrier_idx);
+            }
+            _ => panic!("expected capped LegacyProbe for rolled-back peer 3"),
+        }
+
+        // 2d. A legacy prefix `[noop, barrier]` for an unheard peer still travels on the legacy
+        //     action with `leader_commit == barrier_idx` so 1.12.0 commits the barrier and halts.
+        let prefix_entries = {
+            let rt = leader.runtime.lock().unwrap();
+            rt.node.log.clone()
+        };
+        let (prefix_req, prefix_routed) = prepare_append_for_peer(
+            &leader,
+            2,
+            AppendEntriesReq {
+                term,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: prefix_entries,
+                leader_commit: l2_second_idx,
+            },
+        );
+        assert!(!prefix_routed);
+        assert_eq!(
+            prefix_req.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            vec![noop_idx, barrier_idx]
+        );
+        assert_eq!(prefix_req.leader_commit, barrier_idx);
+
+        // 3. Once the leader compacts past `adopt_apply_level(2)`, snapshot-point probes and any
+        //    post-compaction legacy probes cap `leader_commit` to 0 because the compacted prefix
+        //    already contains level-2 state.
+        let post_compact_idx = {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.compact_log(l2_second_idx, b"snapshot".to_vec())?;
+            let next_idx = rt
+                .node
+                .propose(MultiRaftCmd::Noop.to_log_bytes(APPLY_LEVEL_MAX))?;
+            rt.node.commit_index = next_idx;
+            rt.node.next_index.insert(3, 1);
+            next_idx
+        };
+        match leader.next_peer_rpc(3) {
+            Some(PeerGroupRpc::LegacyProbe(probe)) => {
+                assert!(probe.entries.is_empty());
+                assert_eq!(probe.prev_log_index, l2_second_idx);
+                assert_eq!(probe.leader_commit, 0);
+            }
+            _ => panic!("expected snapshot-point LegacyProbe with leader_commit 0"),
+        }
+        let mut post_compact_probe = AppendEntriesReq {
+            term,
+            leader_id: 1,
+            prev_log_index: post_compact_idx,
+            prev_log_term: term,
+            entries: Vec::new(),
+            leader_commit: post_compact_idx,
+        };
+        leader.cap_legacy_append_commit(&mut post_compact_probe, false);
+        assert_eq!(post_compact_probe.leader_commit, 0);
+
+        drop(leader);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn level1_compacted_tip_empty_heartbeat_preserves_leader_commit_for_legacy_peer() -> Result<()>
+    {
+        use crate::cluster::apply_level::APPLY_LEVEL_MIN;
+        let dir = temp_dir("level1_tip_hb");
+        let _ = fs::remove_dir_all(&dir);
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut lpeers = HashMap::new();
+        lpeers.insert(2u64, "127.0.0.1:19995".to_string());
+        let lcfg = ShardRaftConfig::new(0, 1, "127.0.0.1:19994", lpeers, dir.join("raft"), db);
+        let leader = ShardRaftGroup::open(lcfg)?;
+
+        let fdir = temp_dir("level1_tip_hb_follower");
+        let _ = fs::remove_dir_all(&fdir);
+        let fdb = Arc::new(TrajectDb::open(DbConfig::new(fdir.join("db")))?);
+        let mut fpeers = HashMap::new();
+        fpeers.insert(1u64, "127.0.0.1:19994".to_string());
+        let fcfg = ShardRaftConfig::new(0, 2, "127.0.0.1:19995", fpeers, fdir.join("raft"), fdb);
+        let follower = ShardRaftGroup::open(fcfg)?;
+
+        let (term, noop_idx, entry_idx) = {
+            let mut rt = leader.runtime.lock().unwrap();
+            assert_eq!(rt.active_apply_level, APPLY_LEVEL_MIN);
+            rt.node.role = RaftRole::Leader;
+            rt.node.current_term = 2;
+            let noop = rt
+                .node
+                .propose(MultiRaftCmd::Noop.to_log_bytes(APPLY_LEVEL_MIN))?;
+            let entry = rt
+                .node
+                .propose(MultiRaftCmd::Noop.to_log_bytes(APPLY_LEVEL_MIN))?;
+            rt.node.commit_index = entry;
+            rt.node.last_applied = entry;
+            (rt.node.current_term, noop, entry)
+        };
+        let initial_entries = {
+            let rt = leader.runtime.lock().unwrap();
+            rt.node.log.clone()
+        };
+        // Follower receives both baseline entries with an older commit_index (noop_idx).
+        let first_resp = follower.handle_append_entries(&AppendEntriesReq {
+            term,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: initial_entries,
+            leader_commit: noop_idx,
+        })?;
+        assert!(first_resp.success);
+        assert_eq!(follower.runtime.lock().unwrap().node.commit_index, noop_idx);
+
+        // Leader compacts right up to its tip (`snapshot_index == entry_idx`, `log` empty) while
+        // still at apply level 1.
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.node.compact_log(entry_idx, b"snapshot".to_vec())?;
+            assert!(rt.node.log.is_empty());
+            assert_eq!(rt.node.snapshot_index, entry_idx);
+            rt.node.next_index.insert(2, entry_idx + 1);
+            rt.node.match_index.insert(2, entry_idx);
+        }
+
+        // Peer 2 is a 1.12.0 legacy follower (`!peer_takes_routed_replication(2)`).
+        leader.record_peer_ops(2, None);
+        assert!(!leader.peer_takes_routed_replication(2));
+
+        let idle_hb = AppendEntriesReq {
+            term,
+            leader_id: 1,
+            prev_log_index: entry_idx,
+            prev_log_term: term,
+            entries: Vec::new(),
+            leader_commit: entry_idx,
+        };
+        let (hb_out, routed) = prepare_append_for_peer(&leader, 2, idle_hb.clone());
+        assert!(
+            !routed,
+            "level-1 idle heartbeat at compacted tip must stay on legacy action"
+        );
+        assert_eq!(
+            hb_out.leader_commit, entry_idx,
+            "level-1 idle heartbeat at compacted tip must preserve real leader_commit"
+        );
+
+        // Follower advances its commit_index to `entry_idx` upon receiving the idle heartbeat.
+        let hb_resp = follower.handle_append_entries(&hb_out)?;
+        assert!(hb_resp.success);
+        assert_eq!(
+            follower.runtime.lock().unwrap().node.commit_index,
+            entry_idx
+        );
+
+        // Even for a routed-capable peer, level-1 idle heartbeat at the compacted tip stays on the
+        // ordinary legacy action with the real leader_commit.
+        leader.record_peer_ops(2, Some(advertised_capabilities()));
+        let (v3_hb, v3_routed) = prepare_append_for_peer(&leader, 2, idle_hb);
+        assert!(!v3_routed);
+        assert_eq!(v3_hb.leader_commit, entry_idx);
+
+        // By contrast, a true snapshot-point probe (`next_index <= snapshot_index`) still zeroes
+        // `leader_commit`.
+        leader.record_peer_ops(2, None);
+        leader.runtime.lock().unwrap().node.next_index.insert(2, 1);
+        match leader.next_peer_rpc(2) {
+            Some(PeerGroupRpc::LegacyProbe(probe)) => {
+                assert!(probe.entries.is_empty());
+                assert_eq!(probe.prev_log_index, entry_idx);
+                assert_eq!(probe.leader_commit, 0);
+            }
+            _ => panic!("expected snapshot-point LegacyProbe with leader_commit 0"),
+        }
+
+        drop(follower);
+        drop(leader);
+        let _ = fs::remove_dir_all(&fdir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
 
 /// Routed replication of non-legacy Raft ops, and how the router reads propose refusals.
@@ -37004,6 +38238,9 @@ mod routed_replication_tests {
         let activation = MultiRaftCmd::ActivateFeature {
             feature: SPAN_PARTS_FEATURE.to_string(),
         };
+        let adoption = MultiRaftCmd::AdoptApplyLevel {
+            level: crate::cluster::apply_level::APPLY_LEVEL_MAX,
+        };
         let compaction = MultiRaftCmd::execute_ddl(0, "OPTIMIZE TABLE t FINAL".into(), None);
         for (bytes, op) in [
             (MultiRaftCmd::Noop.to_log_bytes(level), "noop"),
@@ -37012,6 +38249,10 @@ mod routed_replication_tests {
                 ROUTED_REPLICATION_BARRIER_OP,
             ),
             (activation.to_log_bytes(level), "activate_feature"),
+            (
+                adoption.to_log_bytes(crate::cluster::apply_level::APPLY_LEVEL_MAX),
+                ADOPT_APPLY_LEVEL_OP,
+            ),
             (
                 compaction.to_log_bytes_issued(level, None, true, false, false),
                 EXECUTE_DDL_AT_OP,
