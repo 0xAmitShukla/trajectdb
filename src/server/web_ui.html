@@ -414,7 +414,7 @@ const MAX_SAVED_SEARCHES = 60;
 
 function readSavedSearches() {
   try {
-    const raw = localStorage.getItem(SAVED_SEARCHES_KEY);
+    const raw = sessionStorage.getItem(SAVED_SEARCHES_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? parsed.filter(x => x && typeof x.name === "string" && typeof x.query === "string") : [];
   } catch (_) {
@@ -424,7 +424,7 @@ function readSavedSearches() {
 
 function writeSavedSearches(items) {
   try {
-    localStorage.setItem(SAVED_SEARCHES_KEY, JSON.stringify(items.slice(0, MAX_SAVED_SEARCHES)));
+    sessionStorage.setItem(SAVED_SEARCHES_KEY, JSON.stringify(items.slice(0, MAX_SAVED_SEARCHES)));
   } catch (_) {}
 }
 
