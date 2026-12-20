@@ -29,7 +29,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use crate::cluster::geo_replication::{
-    GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanReplicationMesh,
+    GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanOutboundScrubFilter, WanReplicationMesh,
+    WanSpanDeleteTarget,
 };
 use crate::codec::arrow_parquet::{
     encode_arrow_ipc_stream, encode_zstd_parquet_bytes, write_zstd_parquet_file,
@@ -10760,25 +10761,21 @@ impl TrajectDb {
             {
                 eprintln!("[trajectdb] post-commit stateless catalog sync error (spans already accepted): {e}");
             }
-            // The WAN stream applies peer records through the engine while it holds its state
-            // lock, so its state lock is never taken while an engine lock or gate is held.
-            // A checkpoint excludes span writers, and a late-fed batch takes the rollup guard
-            // to save, so both also run after this batch's guards drop. The rollup guard was
-            // released above.
+            // Stage the committed batch before releasing the shared flush gate so any subsequent
+            // erasure that acquires the exclusive gate orders strictly after this batch in the
+            // WAN outbound stream. The stream state lock itself is taken only after engine locks
+            // drop.
+            let flush_wan = !already_lww_reconciled && self.wan_feed_enabled();
+            if flush_wan {
+                self.stage_wan_lww_feed(prepared_spans);
+            }
             drop(flush_read);
             drop(cut);
             // A stateless node has no local WAL to rebuild a lost WAN tail from, so the
             // already-redacted spans are queued (and synced to a durable outbound log) before
             // the ingest is acknowledged.
-            if !already_lww_reconciled
-                && self.wan_feed_enabled()
-                && let Some(mesh) = self.attached_wan_mesh()
-                && let Err(e) = mesh.enqueue_local_spans(&prepared_spans)
-            {
-                eprintln!(
-                    "[trajectdb] WAN replication enqueue error (stateless S3 spans already accepted; {} span(s) in this batch may not reach peers): {e}",
-                    prepared_spans.len()
-                );
+            if flush_wan {
+                self.flush_wan_feed();
             }
             let publish_snapshot = if checkpoint_due {
                 !self.publish_stateless_rollup_checkpoint() && !covered
@@ -11222,6 +11219,15 @@ impl TrajectDb {
             let _ = self.streaming_alerts.evaluate_batch(events);
         }
 
+        // Stage committed spans before releasing the shared flush barrier so concurrent
+        // erasures (which take the exclusive flush barrier) order strictly after this batch.
+        let flush_wan = if let Some(wan_spans) = wan_outbound_spans {
+            self.stage_wan_lww_feed(wan_spans);
+            true
+        } else {
+            false
+        };
+
         // Release shared flush barrier BEFORE checking flush thresholds!
         drop(flush_read_guard);
 
@@ -11238,15 +11244,9 @@ impl TrajectDb {
         }
 
         // The local write is already committed, so a WAN queueing failure must not fail the
-        // ingest; report it instead of dropping it silently (`TRA-85`).
-        if let Some(wan_spans) = wan_outbound_spans
-            && let Some(mesh) = self.attached_wan_mesh()
-            && let Err(e) = mesh.enqueue_local_spans(&wan_spans)
-        {
-            eprintln!(
-                "[trajectdb] WAN replication enqueue error (local spans already accepted={accepted}; {} span(s) in this batch may not reach peers): {e}",
-                wan_spans.len()
-            );
+        // ingest; report it instead of dropping it silently.
+        if flush_wan {
+            self.flush_wan_feed();
         }
 
         Ok(out)
@@ -16328,9 +16328,6 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
-        let is_replicated =
-            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
-        self.ensure_no_wan_peers_for_erasure("DELETE USER", is_replicated)?;
         self.require_audit_intent(None, "gdpr.delete")?;
         self.sync_secondary_indexes();
         let _s3_pub = self
@@ -16344,6 +16341,8 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
+        let is_replicated =
+            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         if db.columnar.has_pending_cold() {
             let msg = "cannot complete GDPR purge while cold segment(s) are detached; attach cold object store first".to_string();
             return Err(if is_replicated {
@@ -16380,7 +16379,10 @@ impl TrajectDb {
         // Bloom. Check before anything is logged.
         verify_legacy_segment_crcs(&db.columnar.segments)?;
         let retry = self.mv_catalog.span_rebuild_pending();
-        let remote_removed = self.begin_user_erasure(&mut db, user_id)?;
+        let wan_feed_on = self.wan_feed_enabled();
+        let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
+        let remote_removed =
+            self.begin_user_erasure(&mut db, user_id, wan_feed_on.then_some(&mut wan_targets))?;
         if score_bound == 0 {
             // Preserve deferred cold purge on read failure when no score links are needed.
             let purge_lsn = db.wal.append(WalRecordType::GdprPurgeUser, &wal_payload)?;
@@ -16395,9 +16397,19 @@ impl TrajectDb {
         for sp in &mem_spans {
             if target.matches(sp) {
                 ivf_excluded_ids.insert(pack_ivf_id(sp.trace_id, sp.span_id));
+                if wan_feed_on
+                    && let Some(t) = WanSpanDeleteTarget::from_span(sp)
+                {
+                    wan_targets.push(t);
+                }
             }
         }
-        let plan = plan_user_segment_deletes(&db.columnar, target, &mut ivf_excluded_ids)?;
+        let plan = plan_user_segment_deletes(
+            &db.columnar,
+            target,
+            &mut ivf_excluded_ids,
+            wan_feed_on.then_some(&mut wan_targets),
+        )?;
         let mut lsm_deleted = 0usize;
         // Raw score keys erased below, retracted from score MVs after the inner lock is
         // released (`TRA-310`).
@@ -16480,6 +16492,14 @@ impl TrajectDb {
         let rebuild_res = self.complete_span_erasure(&db, mem_removed + seg_removed, retry)
             .and(rebuild_res);
         self.clear_rebalance_export_snapshots();
+        if wan_feed_on {
+            self.stage_wan_erasure(
+                WanOutboundScrubFilter::User {
+                    user_id: user_id.to_string(),
+                },
+                wan_targets,
+            );
+        }
 
         let mut m = BTreeMap::new();
         m.insert("user_id".into(), JsonValue::String(user_id.into()));
@@ -16507,7 +16527,11 @@ impl TrajectDb {
             .map(|_| ());
         let rebuild_res = rebuild_res.and(mv_res);
         drop(_flush_write_guard);
+        drop(_mv_erasure);
         drop(_s3_pub);
+        if wan_feed_on {
+            self.flush_wan_feed();
+        }
         self.clear_rebalance_export_snapshots();
         let audit_outcome = if rebuild_res.is_ok() { "success" } else { "partial_index_error" };
         let _ = self.audit_logger.log_event(
@@ -16597,20 +16621,45 @@ impl TrajectDb {
             db.columnar.ensure_tape_purges_ready()?;
         }
         let retry = self.mv_catalog.span_rebuild_pending();
+        let wan_feed_on = self.wan_feed_enabled();
         if self.stateless_s3.is_some() {
+            let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
             let removed = self.begin_span_erasure(&db, |span| {
                 if !rls_policies.is_empty() && !span_matches_rls_policies(span, rls_policies) {
                     return Ok(false);
                 }
-                let Some(wc) = where_clause else {
-                    return Ok(true);
+                let matched = match where_clause {
+                    None => true,
+                    Some(wc) => {
+                        restore_stateless_inline_payloads(span);
+                        crate::query::executor::eval_where_on_span_with_ctx_checked(
+                            wc, span, eval_ctx,
+                        )?
+                    }
                 };
-                restore_stateless_inline_payloads(span);
-                crate::query::executor::eval_where_on_span_with_ctx_checked(wc, span, eval_ctx)
+                if matched
+                    && wan_feed_on
+                    && let Some(t) = WanSpanDeleteTarget::from_span(span)
+                {
+                    wan_targets.push(t);
+                }
+                Ok(matched)
             })?;
             db.data_generation.fetch_add(1, Ordering::Relaxed);
             self.clear_rebalance_export_snapshots();
-            self.complete_span_erasure(&db, removed, retry)?;
+            if wan_feed_on && !wan_targets.is_empty() {
+                let keys = wan_targets.iter().map(|t| t.lww_key.clone()).collect();
+                self.stage_wan_erasure(WanOutboundScrubFilter::SpanKeys { keys }, wan_targets);
+            }
+            let erase_res = self.complete_span_erasure(&db, removed, retry);
+            drop(db);
+            drop(_flush_write_guard);
+            drop(_mv_erasure);
+            drop(_s3_pub);
+            if wan_feed_on {
+                self.flush_wan_feed();
+            }
+            erase_res?;
             return Ok(removed);
         }
         // TRA-80: a live erasure must not skip a legacy segment on an unverified zonemap or
@@ -16648,6 +16697,8 @@ impl TrajectDb {
         // Fast-path: simple `user_id = '...'` or `trace_id = '...'` without RLS skips full span decode!
         let mut ivf_excluded_ids: HashSet<[u8; 24]> = HashSet::new();
         let mut ivf_excluded_traces: HashSet<TraceId> = HashSet::new();
+        let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
+        let mut wan_scrub_trace: Option<TraceId> = None;
         let removed = if rls_policies.is_empty()
             && let Some(wc) = where_clause
             && let Some(simple_uid) = extract_simple_col_eq_str(wc, "user_id")
@@ -16656,6 +16707,7 @@ impl TrajectDb {
                 &db.columnar,
                 SpanUserMatch::column(&simple_uid),
                 &mut ivf_excluded_ids,
+                wan_feed_on.then_some(&mut wan_targets),
             )?;
             log_span_delete(&mut db, &delete_user_selector(&simple_uid))?;
             record_ivf_exclusions_durable(
@@ -16680,6 +16732,10 @@ impl TrajectDb {
             let mut set = HashSet::new();
             set.insert(tid);
             ivf_excluded_traces.insert(tid);
+            wan_scrub_trace = Some(tid);
+            if wan_feed_on {
+                collect_wan_targets_for_traces(&db.columnar, &set, &mut wan_targets)?;
+            }
             let mut payload = [DELETE_TRACE; 17];
             payload[1..].copy_from_slice(&tid.0);
             log_span_delete(&mut db, &payload)?;
@@ -16743,6 +16799,15 @@ impl TrajectDb {
                                     }
                                 }
                             }
+                            if wan_feed_on {
+                                seg.visit_live_span_bytes(|_, row| {
+                                    let sp = Span::decode_bin(row)?;
+                                    if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                                        wan_targets.push(t);
+                                    }
+                                    Ok(())
+                                })?;
+                            }
                             if self.branches.is_segment_pinned(sid) {
                                 let live_row_ids = (0..n)
                                     .filter(|&i| !seg.is_row_deleted(i))
@@ -16760,6 +16825,12 @@ impl TrajectDb {
                         seg.visit_live_span_bytes(|idx, row| {
                             if delete_all {
                                 plan.ids.insert(*span_row_id(row)?);
+                                if wan_feed_on {
+                                    let sp = Span::decode_bin(row)?;
+                                    if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                                        wan_targets.push(t);
+                                    }
+                                }
                                 cold_removed += 1;
                                 return Ok(());
                             }
@@ -16789,6 +16860,11 @@ impl TrajectDb {
                                 }
                             }
                             plan.add_row(pack_ivf_id(sp.trace_id, sp.span_id), row);
+                            if wan_feed_on
+                                && let Some(t) = WanSpanDeleteTarget::from_span(&sp)
+                            {
+                                wan_targets.push(t);
+                            }
                             if cold {
                                 cold_removed += 1;
                             } else {
@@ -16864,8 +16940,25 @@ impl TrajectDb {
             );
             db.data_generation.fetch_add(1, Ordering::Relaxed);
         }
+        if wan_feed_on && (!wan_targets.is_empty() || wan_scrub_trace.is_some()) {
+            let scrub = match wan_scrub_trace {
+                Some(trace_id) => WanOutboundScrubFilter::Trace { trace_id },
+                None => WanOutboundScrubFilter::SpanKeys {
+                    keys: wan_targets.iter().map(|t| t.lww_key.clone()).collect(),
+                },
+            };
+            self.stage_wan_erasure(scrub, wan_targets);
+        }
         self.clear_rebalance_export_snapshots();
-        self.complete_span_erasure(&db, removed, retry)?;
+        let erase_res = self.complete_span_erasure(&db, removed, retry);
+        drop(db);
+        drop(_flush_write_guard);
+        drop(_mv_erasure);
+        drop(_s3_pub);
+        if wan_feed_on {
+            self.flush_wan_feed();
+        }
+        erase_res?;
         rebuild_res?;
         Ok(removed)
     }
@@ -17071,12 +17164,9 @@ impl TrajectDb {
         trace_id: &TraceId,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<JsonValue> {
-        let is_replicated =
-            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         let labels = audit::AuditLabels::current(None, None);
         let result = self
-            .ensure_no_wan_peers_for_erasure("PURGE TRACE", is_replicated)
-            .and_then(|()| self.require_audit_intent(None, "trace.purge"))
+            .require_audit_intent(None, "trace.purge")
             .and_then(|()| self.purge_trace_except_with_ctx(trace_id, None, qctx));
         let action = if in_replicated_apply() {
             "trace.purge.apply"
@@ -17097,11 +17187,6 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
-        let is_replicated =
-            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
-        if snapshot_keys.is_none() {
-            self.ensure_no_wan_peers_for_erasure("PURGE TRACE", is_replicated)?;
-        }
         self.sync_secondary_indexes();
         let _s3_pub = self
             .s3_publish_lock
@@ -17114,6 +17199,8 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
+        let is_replicated =
+            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         if db.columnar.has_pending_cold() {
             let msg = "cannot complete trace purge while cold segment(s) are detached; attach cold object store first".to_string();
             return Err(if is_replicated {
@@ -17142,7 +17229,18 @@ impl TrajectDb {
             && keys.iter().any(|(key, _)| key.starts_with(crate::storage::eval_lsm::SCORE_NS_PREFIX));
         let wal_payload = encode_gdpr_wal_payload(ver, &hex, &keys)?;
         let retry = self.mv_catalog.span_rebuild_pending();
-        let remote_removed = self.begin_span_erasure(&db, |sp| Ok(sp.trace_id == *trace_id))?;
+        let wan_feed_on = snapshot_keys.is_none() && self.wan_feed_enabled();
+        let mut wan_targets: Vec<WanSpanDeleteTarget> = Vec::new();
+        let remote_removed = self.begin_span_erasure(&db, |sp| {
+            let matched = sp.trace_id == *trace_id;
+            if matched
+                && wan_feed_on
+                && let Some(t) = WanSpanDeleteTarget::from_span(sp)
+            {
+                wan_targets.push(t);
+            }
+            Ok(matched)
+        })?;
         let purge_lsn = db.wal.append(WalRecordType::GdprPurgeTrace, &wal_payload)?;
         // A torn ledger append is cut on reopen only while retained WAL holds its record.
         db.wal.sync_pending()?;
@@ -17150,6 +17248,14 @@ impl TrajectDb {
 
         let mut tset = HashSet::new();
         tset.insert(*trace_id);
+        if wan_feed_on {
+            for sp in db.span_memtable.spans_for_trace(trace_id) {
+                if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                    wan_targets.push(t);
+                }
+            }
+            collect_wan_targets_for_traces(&db.columnar, &tset, &mut wan_targets)?;
+        }
         record_ivf_exclusions_durable(
             &db.config.data_dir,
             &HashSet::new(),
@@ -17189,6 +17295,14 @@ impl TrajectDb {
         );
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         self.clear_rebalance_export_snapshots();
+        if wan_feed_on {
+            self.stage_wan_erasure(
+                WanOutboundScrubFilter::Trace {
+                    trace_id: *trace_id,
+                },
+                wan_targets,
+            );
+        }
         let seg_removed = seg_removed + remote_removed;
         let erase_res = self.complete_span_erasure(&db, mem_removed + seg_removed, retry);
         drop(db);
@@ -17203,10 +17317,19 @@ impl TrajectDb {
                 .on_score_deletes(&purged_score_deletes)
                 .map(|_| ())
         };
-        erase_res?;
-        if scores_changed {
-            self.sync_stateless_scores_state()?;
+        let stateless_score_res = if erase_res.is_ok() && scores_changed {
+            self.sync_stateless_scores_state()
+        } else {
+            Ok(())
+        };
+        drop(_flush_write_guard);
+        drop(_mv_erasure);
+        drop(_s3_pub);
+        if wan_feed_on {
+            self.flush_wan_feed();
         }
+        erase_res?;
+        stateless_score_res?;
         rebuild_res?;
         mv_res?;
 
@@ -20165,7 +20288,7 @@ impl TrajectDb {
                             &HashSet::new(),
                             db.config.resolved_key_ring().as_ref(),
                         )?;
-                        self.begin_user_erasure(&mut db, uid)?;
+                        self.begin_user_erasure(&mut db, uid, None)?;
                         let wal_lsn = purge.append_on_follower(&mut db, &entry, target)?;
                         if pending_score_deletes {
                             // Make the score keys durable before erasing their span links.
@@ -26243,10 +26366,22 @@ impl TrajectDb {
         }
     }
 
-    /// Stamp and queue the staged LWW winners before the write is acknowledged,
-    /// after `dedup_import_lock` is released. The local write is already committed, so a
-    /// queueing failure is reported, not returned.
-    fn flush_wan_lww_feed(&self) {
+    /// Hold a committed local erasure for the WAN stream. Called while the exclusive flush gate
+    /// is held, so erasures and writes linearize in exact commit order; never waits on stream state.
+    fn stage_wan_erasure(
+        &self,
+        scrub: WanOutboundScrubFilter,
+        deletes: Vec<WanSpanDeleteTarget>,
+    ) {
+        if let Some(mesh) = self.attached_wan_mesh() {
+            mesh.stage_local_erasure(scrub, deletes);
+        }
+    }
+
+    /// Stamp and queue all staged local span changes and erasures before the write is acknowledged,
+    /// after all engine locks have been dropped. The local write is already committed, so a
+    /// queueing failure is reported rather than returned.
+    fn flush_wan_feed(&self) {
         if in_replicated_apply()
             || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
             || crate::cluster::geo_replication::wan_feed_suppressed()
@@ -26257,9 +26392,16 @@ impl TrajectDb {
             && let Err(e) = mesh.flush_staged_local_spans()
         {
             eprintln!(
-                "[trajectdb] WAN replication enqueue error (LWW changes already committed; they may not reach peers): {e}"
+                "[trajectdb] WAN replication enqueue error (local changes already committed; they may not reach peers): {e}"
             );
         }
+    }
+
+    /// Stamp and queue the staged LWW winners before the write is acknowledged,
+    /// after `dedup_import_lock` is released. The local write is already committed, so a
+    /// queueing failure is reported, not returned.
+    fn flush_wan_lww_feed(&self) {
+        self.flush_wan_feed();
     }
 
     /// Role-scoped LWW span ingest (`TRA-13`): resolves the writer's span RLS policies,
@@ -29475,6 +29617,7 @@ fn plan_user_segment_deletes<'a>(
     columnar: &ColumnarStore,
     target: SpanUserMatch<'a>,
     out: &mut HashSet<[u8; 24]>,
+    mut wan_targets: Option<&mut Vec<WanSpanDeleteTarget>>,
 ) -> Result<UserSegmentDeletes<'a>> {
     use crate::storage::columnar_seg::ColMask;
     let mut plan = UserSegmentDeletes {
@@ -29515,6 +29658,15 @@ fn plan_user_segment_deletes<'a>(
                     out.insert(pack_ivf_id(tids[i], sids[i]));
                 }
             }
+            if let Some(out_wan) = wan_targets.as_deref_mut()
+                && !matching.is_empty()
+            {
+                for sp in seg.read_spans_at_rows(&matching)? {
+                    if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                        out_wan.push(t);
+                    }
+                }
+            }
         }
         if check_legacy {
             // Verify original types and alias precedence; shredded mixed columns can be lossy.
@@ -29528,6 +29680,11 @@ fn plan_user_segment_deletes<'a>(
                 if target.matches(&sp) {
                     matching.push(row as u32);
                     out.insert(pack_ivf_id(sp.trace_id, sp.span_id));
+                    if let Some(out_wan) = wan_targets.as_deref_mut()
+                        && let Some(t) = WanSpanDeleteTarget::from_span(&sp)
+                    {
+                        out_wan.push(t);
+                    }
                 }
             })?;
             if visited != candidates.len() {
@@ -29548,6 +29705,45 @@ fn plan_user_segment_deletes<'a>(
         }
     }
     Ok(plan)
+}
+
+/// Collect compact WAN delete targets for every live span in `columnar` whose `trace_id` is in
+/// `target_set` (covering both local and cold segments).
+fn collect_wan_targets_for_traces(
+    columnar: &ColumnarStore,
+    target_set: &HashSet<TraceId>,
+    out: &mut Vec<WanSpanDeleteTarget>,
+) -> Result<()> {
+    use crate::storage::columnar_seg::ColMask;
+    let mut cm = ColMask::default();
+    cm.add(ColMask::TRACE_ID);
+    for seg in &columnar.segments {
+        let n = seg.zonemap.row_count as usize;
+        if n == 0
+            || seg.live_row_count() == 0
+            || !target_set.iter().any(|t| seg.zonemap.may_match_trace(t))
+        {
+            continue;
+        }
+        let proj = seg.read_projected_columns(cm)?;
+        let Some(ref tids) = proj.trace_ids else {
+            continue;
+        };
+        let mut matching: Vec<u32> = Vec::new();
+        for (i, tid) in tids.iter().enumerate().take(n) {
+            if !seg.is_row_deleted(i) && target_set.contains(tid) {
+                matching.push(i as u32);
+            }
+        }
+        if !matching.is_empty() {
+            for sp in seg.read_spans_at_rows(&matching)? {
+                if let Some(t) = WanSpanDeleteTarget::from_span(&sp) {
+                    out.push(t);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve links under the purge write guard, before any span disappears. The IVF
@@ -41290,34 +41486,6 @@ impl TrajectDb {
     /// Return the currently attached [`WanReplicationMesh`], if WAN replication is active.
     pub fn attached_wan_mesh(&self) -> Option<Arc<WanReplicationMesh>> {
         self.wan_mesh.read().ok().and_then(|g| g.clone())
-    }
-
-    /// Fail closed for GDPR erasure statements when outbound WAN peers are configured,
-    /// because erasure records are not shipped to WAN peers. Returns `DbError::Storage`
-    /// during replicated apply so a replica halts rather than skipping the erasure.
-    pub(crate) fn ensure_no_wan_peers_for_erasure(
-        &self,
-        op: &str,
-        is_replicated: bool,
-    ) -> Result<()> {
-        let mesh = self
-            .wan_mesh
-            .read()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-            .clone();
-        if let Some(mesh) = mesh
-            && mesh.has_peers()
-        {
-            let msg = format!(
-                "{op} refused while WAN peers are configured: GDPR erasure is not replicated to WAN peers"
-            );
-            return Err(if is_replicated {
-                DbError::Storage(msg)
-            } else {
-                DbError::InvalidArgument(msg)
-            });
-        }
-        Ok(())
     }
 
     pub fn geo_replication_status(&self) -> Result<JsonValue> {

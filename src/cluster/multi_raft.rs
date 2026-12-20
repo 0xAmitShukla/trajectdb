@@ -11262,12 +11262,6 @@ impl ShardRaftGroup {
                 }
                 _ => false,
             };
-            // Refuse GDPR erasures before appending when outbound WAN peers are configured,
-            // because erasure records are not replicated to WAN peers.
-            if erasure {
-                self.db
-                    .ensure_no_wan_peers_for_erasure("GDPR erasure", false)?;
-            }
             // An older build records a node-local erasure blocker as the entry's outcome and
             // skips the erasure, where this build halts and erases once the blocker clears.
             // Pause erasures, retryably, until every replica that answered runs this build.
