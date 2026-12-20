@@ -2090,3 +2090,106 @@ fn nats_legacy_checkpoint_stream_info_timeout_naks_and_sets_recoverable_error() 
     drop(broker);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nats_recreated_stream_v112_rollback_roundtrip_restores_epoch_and_avoids_id_collision() {
+    // 2026-04-12T10:00:00Z / 10:05:00Z / 10:10:00Z in Unix nanoseconds.
+    let t0 = 1_775_988_000_000_000_000u64;
+    let t1 = t0 + 300_000_000_000;
+    let t2 = t0 + 600_000_000_000;
+
+    let mut streams = HashMap::new();
+    let mut orig = MockJsStream::new("2026-04-12T10:00:00Z", true);
+    orig.push_idless_spans("orig", 100, t0, 1_000);
+    streams.insert("ORDERS_RB_EP".to_string(), orig);
+    let broker = MockNatsBroker::spawn(streams);
+
+    let dir = unique_temp_dir("recreated_v112_epoch_rb");
+    let catalog_path = dir.join("streaming").join("stream_sources.tsof");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.set_allow_private_stream_brokers(true);
+
+    // 1. Ingest seq 1..=100 from the original stream incarnation (stream_epoch = 0).
+    db.register_stream_source(nats_source_def("src_rb_ep", &broker.addr, "ORDERS_RB_EP", "c1"))
+        .unwrap();
+    assert!(db.poll_stream_sources_once().unwrap().errors.is_empty());
+    assert_eq!(query_span_count(&db), 100);
+
+    // 2. Delete & recreate ORDERS_RB_EP and ingest seq 1..=30 under stream_epoch = 1.
+    {
+        let mut rec1 = MockJsStream::new("2026-04-12T10:05:00Z", true);
+        rec1.push_idless_spans("rec1", 30, t1, 1_000);
+        broker
+            .streams
+            .lock()
+            .unwrap()
+            .insert("ORDERS_RB_EP".to_string(), rec1);
+    }
+    assert!(db.poll_stream_sources_once().unwrap().errors.is_empty());
+    assert_eq!(query_span_count(&db), 130);
+    let pre_rb = StreamSourceCatalog::load_from_path(&catalog_path, None).unwrap();
+    let pre_cp = pre_rb.checkpoints().get("src_rb_ep", 0).unwrap();
+    assert_eq!(pre_cp.stream_epoch, 1);
+    assert_eq!(pre_cp.next_offset, 31);
+    drop(db);
+
+    // 3. Simulate a v1.12.0 rollback round trip that advances the checkpoint on the same recreated
+    //    stream (consuming seq 31..=50 and rewriting stream_sources.tsof without stream_epoch or
+    //    stream_created) while stream_generations.tsof retains stream_epoch = 1 from step 2.
+    {
+        let mut guard = broker.streams.lock().unwrap();
+        let st = guard.get_mut("ORDERS_RB_EP").unwrap();
+        st.push_idless_spans("rec1_v112", 20, t1 + 10_000_000_000, 1_000);
+        st.pending.clear();
+        st.push_idless_spans("rec1_post_rb", 30, t1 + 20_000_000_000, 1_000);
+    }
+    write_v112_catalog(
+        &catalog_path,
+        vec![nats_source_def("src_rb_ep", &broker.addr, "ORDERS_RB_EP", "c1")],
+        vec![("src_rb_ep", 0, 51, t1 + 60_000_000_000)],
+    );
+
+    // 4. Roll forward and poll seq 51..=80 from the recreated stream. Restoring stream_epoch = 1
+    //    from the sidecar prevents deterministic ID reuse against the deleted stream's epoch-0
+    //    seq 51..=80 while still re-verifying stream_created via STREAM.INFO.
+    let db2 = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db2.set_allow_private_stream_brokers(true);
+    let s2 = db2.poll_stream_sources_once().unwrap();
+    assert!(s2.errors.is_empty(), "post-rollback poll errors: {:?}", s2.errors);
+    assert_eq!(
+        query_span_count(&db2),
+        160,
+        "seq 51..=80 on the recreated stream after v1.12.0 rollback must keep stream_epoch = 1 and not collide with deleted epoch-0 spans"
+    );
+    let post_rb = StreamSourceCatalog::load_from_path(&catalog_path, None).unwrap();
+    let post_cp = post_rb.checkpoints().get("src_rb_ep", 0).unwrap();
+    assert_eq!(post_cp.stream_epoch, 1);
+    assert_eq!(
+        post_cp.stream_created.as_deref(),
+        Some("2026-04-12T10:05:00Z")
+    );
+    assert_eq!(post_cp.next_offset, 81);
+
+    // 5. A subsequent stream delete & recreate advances stream_epoch to 2 cleanly.
+    {
+        let mut rec2 = MockJsStream::new("2026-04-12T10:10:00Z", true);
+        rec2.push_idless_spans("rec2", 20, t2, 1_000);
+        broker
+            .streams
+            .lock()
+            .unwrap()
+            .insert("ORDERS_RB_EP".to_string(), rec2);
+    }
+    let s3 = db2.poll_stream_sources_once().unwrap();
+    assert!(s3.errors.is_empty(), "second recreate poll errors: {:?}", s3.errors);
+    assert_eq!(query_span_count(&db2), 180);
+    let post_rec2 = StreamSourceCatalog::load_from_path(&catalog_path, None).unwrap();
+    assert_eq!(
+        post_rec2.checkpoints().get("src_rb_ep", 0).unwrap().stream_epoch,
+        2
+    );
+
+    drop(db2);
+    drop(broker);
+    let _ = std::fs::remove_dir_all(&dir);
+}

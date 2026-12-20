@@ -5867,21 +5867,29 @@ impl StreamSourceCatalog {
                         let target_matches = sources
                             .get(sid)
                             .is_some_and(|d| d.kind.target_key() == ep.target_key);
-                        // Only backfill stream identity metadata when the sidecar entry matches
-                        // this exact catalog checkpoint (same target, next_offset, updated_ns, and
-                        // compatible epoch); otherwise leave stream_created unset so the first
-                        // poll re-verifies identity against STREAM.INFO.
+                        // Always restore `stream_epoch` when the source still targets the same
+                        // stream so a v1.12.0 rollback round trip (which drops `stream_epoch` and
+                        // may advance `next_offset`/`updated_ns`) never reverts a recreated stream
+                        // back to epoch 0 and reuses the deleted stream's deterministic IDs.
+                        //
+                        // Only backfill stream identity metadata (`stream_created`,
+                        // `stream_first_seq`) when the sidecar entry matches this exact catalog
+                        // checkpoint (same target, next_offset, updated_ns, and compatible epoch);
+                        // otherwise leave `stream_created` unset so the first poll re-verifies
+                        // identity against STREAM.INFO.
                         let checkpoint_matches = ep.next_offset == Some(cp.next_offset)
                             && cp.updated_ns > 0
                             && ep.updated_ns == Some(cp.updated_ns)
                             && (cp.stream_epoch == 0 || cp.stream_epoch == ep.stream_epoch);
-                        if target_matches && checkpoint_matches {
+                        if target_matches {
                             cp.stream_epoch = cp.stream_epoch.max(ep.stream_epoch);
-                            if cp.stream_created.is_none() {
-                                cp.stream_created = ep.stream_created.clone();
-                            }
-                            if cp.stream_first_seq.is_none() {
-                                cp.stream_first_seq = ep.stream_first_seq;
+                            if checkpoint_matches {
+                                if cp.stream_created.is_none() {
+                                    cp.stream_created = ep.stream_created.clone();
+                                }
+                                if cp.stream_first_seq.is_none() {
+                                    cp.stream_first_seq = ep.stream_first_seq;
+                                }
                             }
                         }
                     }
@@ -7155,19 +7163,56 @@ mod tests {
         rolled_forward.register_source(mk_nats("STREAM_B", 300)).unwrap();
         assert_eq!(rolled_forward.registration_gen("src_rb"), Some(3));
 
-        // 2. Diverged checkpoint (e.g., v1.12.0 advanced next_offset/updated_ns, or sidecar was
-        //    ahead of a legacy checkpoint): sidecar still preserves monotonic generations and
-        //    stream_epoch_hwm, but MUST NOT backfill stream_created/stream_first_seq onto the
-        //    mismatched checkpoint.
+        // 2. Diverged checkpoint on the same target (e.g., v1.12.0 advanced
+        //    next_offset/updated_ns, or sidecar was ahead of a legacy checkpoint): sidecar still
+        //    preserves monotonic generations, stream_epoch_hwm, and cp.stream_epoch (so new
+        //    messages on the recreated stream never collide with epoch-0 IDs), while MUST NOT
+        //    backfill stream_created/stream_first_seq onto the mismatched checkpoint.
         write_v112(501, 1_000, None);
         let diverged = StreamSourceCatalog::load_from_path(&path, None).unwrap();
         assert_eq!(diverged.registration_gen("src_rb"), Some(2));
         assert_eq!(diverged.next_registration_gen(), 3);
         assert_eq!(diverged.stream_epoch_hwm.get(&("src_rb".into(), 0)), Some(&1));
         let dcp = diverged.checkpoints().get("src_rb", 0).unwrap();
-        assert_eq!(dcp.stream_epoch, 0);
+        assert_eq!(dcp.stream_epoch, 1);
         assert!(dcp.stream_created.is_none());
         assert!(dcp.stream_first_seq.is_none());
+
+        // 2b. Retargeted source during v1.12.0 rollback (different target stream): sidecar MUST
+        //     NOT copy the old stream's epoch/metadata onto the new target's checkpoint, and must
+        //     assign a fresh monotonic registration_gen.
+        {
+            let mut retarget_root = BTreeMap::new();
+            retarget_root.insert("kind".into(), JsonValue::String("stream_catalog_v1".into()));
+            retarget_root.insert(
+                "sources".into(),
+                JsonValue::Array(vec![mk_nats("STREAM_C", 200).to_json_inner(false)]),
+            );
+            let mut retarget_cp = BTreeMap::new();
+            retarget_cp.insert("next_offset".into(), JsonValue::Int(10));
+            retarget_cp.insert("last_timestamp_ns".into(), JsonValue::Int(60));
+            retarget_cp.insert("records_consumed".into(), JsonValue::Int(9));
+            retarget_cp.insert("updated_ns".into(), JsonValue::Int(2_000));
+            let mut retarget_entry = BTreeMap::new();
+            retarget_entry.insert("source_id".into(), JsonValue::String("src_rb".into()));
+            retarget_entry.insert("partition".into(), JsonValue::Int(0));
+            retarget_entry.insert("checkpoint".into(), JsonValue::Object(retarget_cp));
+            retarget_root.insert(
+                "checkpoints".into(),
+                JsonValue::Array(vec![JsonValue::Object(retarget_entry)]),
+            );
+            let raw = JsonValue::Object(retarget_root)
+                .to_canonical_string()
+                .into_bytes();
+            save_sealed_envelope(&path, OFFSET_STORE_MAGIC, OFFSET_STORE_AAD, &raw, None, false)
+                .unwrap();
+            let retargeted = StreamSourceCatalog::load_from_path(&path, None).unwrap();
+            assert_eq!(retargeted.registration_gen("src_rb"), Some(3));
+            let rcp = retargeted.checkpoints().get("src_rb", 0).unwrap();
+            assert_eq!(rcp.stream_epoch, 0);
+            assert!(rcp.stream_created.is_none());
+            assert!(rcp.stream_first_seq.is_none());
+        }
 
         // 3. Failing `before_publish` leaves the sidecar untouched on disk.
         let sidecar_before = std::fs::read(generations_sidecar_path(&path)).unwrap();
