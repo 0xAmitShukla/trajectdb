@@ -4,7 +4,8 @@
 //! The script fails when README.md, a docs page or a `benchmarks/ann/*.md` page publishes the
 //! Qdrant or LanceDB comparison (their harnesses are not in this repository), or when a figure on a
 //! README or docs line that cites the Cohere scorecard or artifact is not a TrajectDB value in
-//! `benchmarks/ann/gcp_cohere_1m_c4a_standard_16.json`.
+//! `benchmarks/ann/gcp_cohere_1m_c4a_standard_16.json`. It also fails when a README or docs line
+//! pairs the embedded 9,738 QPS figure with a SQL-Native, RLS, LWW, GDPR or Sub-ms claim.
 
 use std::path::Path;
 use std::process::Command;

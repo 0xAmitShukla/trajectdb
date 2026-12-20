@@ -14,7 +14,6 @@ ingestion, and paired SQL shadow-diff parity verification.
 from __future__ import annotations
 
 import argparse
-import base64
 import concurrent.futures
 import datetime as dt
 from decimal import Decimal, InvalidOperation
@@ -1166,14 +1165,13 @@ class ClickHouseClient:
         self.max_retries = max(1, int(max_retries))
 
     def _headers(self) -> Dict[str, str]:
+        # Credentials go only in X-ClickHouse-User / X-ClickHouse-Key. ClickHouse rejects a request
+        # that also carries an Authorization header (Code 516), so never add HTTP Basic here.
         hdrs = {"Content-Type": "text/plain; charset=utf-8", "Accept": "application/x-ndjson"}
         if self.user:
             hdrs["X-ClickHouse-User"] = self.user
         if self.password:
             hdrs["X-ClickHouse-Key"] = self.password
-        if self.user or self.password:
-            tok = base64.b64encode(f"{self.user}:{self.password}".encode("utf-8")).decode("ascii")
-            hdrs["Authorization"] = f"Basic {tok}"
         return hdrs
 
     def query_json_each_row(self, sql: str) -> List[Dict[str, Any]]:

@@ -583,9 +583,10 @@ fn decode_snapshot_chunk_file(path: &std::path::Path) -> JsonValue {
 }
 
 /// TRA-64: the MV catalog, the dictionaries and the extensions-plus-databases catalog each go in
-/// their own snapshot chunk instead of one combined trailing chunk, and a wiped follower restores
-/// the MV state from its chunk. Each part is still one whole chunk, so this does not cover a part
-/// above the 96 MiB raw chunk cap.
+/// their own snapshot chunks instead of one combined trailing chunk, and a wiped follower restores
+/// the MV state from them. The MV catalog and the dictionaries are written as a definitions chunk
+/// plus bounded parts under the v3 chunk tag, never as one whole chunk; the unit tests in
+/// `cluster::multi_raft` cover the single-chunk form a leader rebuilds for older followers.
 #[test]
 fn test_tra64_catalog_parts_use_separate_chunks_and_restore_mv_state_on_wiped_follower() {
     let dir = make_temp_dir("catalog_parts");
@@ -657,8 +658,17 @@ fn test_tra64_catalog_parts_use_separate_chunks_and_restore_mv_state_on_wiped_fo
         .join("multi_raft")
         .join("shard_0")
         .join("snapshot_stream_v2");
-    // Check every published snapshot directory on its own.
-    let catalog_keys = ["databases_state", "mv_catalog_state", "dictionaries_state"];
+    // Check every published snapshot directory on its own. Each catalog piece has a chunk of
+    // its own; the last two keys are the single-chunk form, which the leader no longer stores.
+    let catalog_keys = [
+        "databases_state",
+        "mv_state_defs",
+        "dict_state_defs",
+        "mv_state_part",
+        "dict_state_part",
+        "mv_catalog_state",
+        "dictionaries_state",
+    ];
     let mut snapshot_dirs = 0usize;
     for entry in fs::read_dir(&snap_root).expect("read snapshot_stream_v2 dir") {
         let snap_dir = entry.unwrap().path();
@@ -679,7 +689,7 @@ fn test_tra64_catalog_parts_use_separate_chunks_and_restore_mv_state_on_wiped_fo
         }
         chunk_files.sort();
         snapshot_dirs += 1;
-        let mut chunks_with_key = [0usize; 3];
+        let mut chunks_with_key = [0usize; 7];
         for path in &chunk_files {
             let chunk = decode_snapshot_chunk_file(path);
             let present: Vec<usize> = (0..catalog_keys.len())
@@ -691,14 +701,39 @@ fn test_tra64_catalog_parts_use_separate_chunks_and_restore_mv_state_on_wiped_fo
                 present.iter().map(|&k| catalog_keys[k]).collect::<Vec<_>>(),
                 path.display()
             );
+            // A chunk that carries an MV or dictionary part uses the tag older releases do not
+            // read, so they can never install a snapshot without its MV and dictionary state.
+            if present.iter().any(|&k| (1..=4).contains(&k)) {
+                assert_eq!(
+                    chunk.get("format").and_then(|f| f.as_str()),
+                    Some("trajectdb_multi_raft_snap_stream_chunk_v3"),
+                    "MV or dictionary part without the v3 tag in {}",
+                    path.display()
+                );
+                assert_eq!(
+                    chunk.get("snapshot_format_version").and_then(|v| v.as_u64()),
+                    Some(3),
+                    "MV or dictionary part without format version 3 in {}",
+                    path.display()
+                );
+            }
             for k in present {
                 chunks_with_key[k] += 1;
             }
         }
+        // `databases_state`, `mv_state_defs` and `dict_state_defs` once each, any number of
+        // bounded parts, and never the whole MV catalog or dictionary set in one chunk.
+        let whole_and_defs = [
+            chunks_with_key[0],
+            chunks_with_key[1],
+            chunks_with_key[2],
+            chunks_with_key[5],
+            chunks_with_key[6],
+        ];
         assert_eq!(
-            chunks_with_key,
-            [1, 1, 1],
-            "TRA-64: each catalog part ({catalog_keys:?}) must appear in exactly one of the {} chunks in {}",
+            whole_and_defs,
+            [1, 1, 1, 0, 0],
+            "catalog pieces ({catalog_keys:?}) found {chunks_with_key:?} times across the {} chunks in {}",
             chunk_files.len(),
             snap_dir.display()
         );
@@ -872,7 +907,7 @@ fn test_tra199_interrupted_stream_never_installs_a_partial_catalog() {
             last_included_index: 9,
             last_included_term: 1,
             data: format!(
-                r#"{{"format":"trajectdb_multi_raft_snap_stream_chunk_v2","snapshot_format_version":2,"shard_id":0,"chunk_seq":{seq},"total_chunks":0,"applied_index":9,"spans":[{batch}]{catalog}}}"#
+                r#"{{"format":"trajectdb_multi_raft_snap_stream_chunk_v2","snapshot_format_version":3,"shard_id":0,"chunk_seq":{seq},"total_chunks":0,"applied_index":9,"spans":[{batch}]{catalog}}}"#
             )
             .into_bytes(),
         }

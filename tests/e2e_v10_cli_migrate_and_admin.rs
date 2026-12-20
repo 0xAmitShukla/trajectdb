@@ -760,6 +760,13 @@ fn test_cli_backup_verify_restore_roundtrip_and_engine_maintenance_apis() {
         "cli restore failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // A restore without an erasure ledger re-applies no later erasure and warns that it does not.
+    let restore_stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        restore_stderr.contains("are not re-applied")
+            && restore_stderr.contains("restore_from_backup_with_erasure_ledger"),
+        "cli restore must warn that later erasures are not re-applied: {restore_stderr}"
+    );
 
     // 4. Boot restored directory and assert spans + custom tables + databases + migrations intact!
     let restored = TrajectDb::open_path(&restored_dir).expect("open restored db");
@@ -939,6 +946,19 @@ fn test_audit_r4_safe_backup_restore_exclusive_lock_spans_rename_and_non_ascii_c
         bkp_dir.join("BACKUP_MANIFEST.json").is_file(),
         "backup dir MUST remain intact after refused ancestor restore"
     );
+
+    // Refuses restoring into the backup directory itself. Only `is_err` is asserted: the refusal
+    // text differs between releases.
+    assert!(
+        TrajectDb::restore_from_backup(&bkp_dir, &bkp_dir).is_err(),
+        "restore_backup MUST refuse target_dir equal to backup_dir"
+    );
+    assert!(
+        bkp_dir.join("BACKUP_MANIFEST.json").is_file(),
+        "backup dir MUST remain intact after refused equal-target restore"
+    );
+    TrajectDb::verify_backup(&bkp_dir)
+        .expect("backup still verifies after refused equal-target restore");
 
     // Refuses restoring into non-empty unrelated directory!
     assert!(

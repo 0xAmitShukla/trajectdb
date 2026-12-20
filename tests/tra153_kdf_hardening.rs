@@ -35,7 +35,10 @@ use trajectdb::crypto::xchacha20::{
     DEFAULT_KDF_ROUNDS, MIN_KDF_SALT_LEN, derive_edge_key_from_passphrase,
     derive_edge_key_from_passphrase_legacy_blake3,
 };
-use trajectdb::edge::TrajectEdgeDb;
+use trajectdb::edge::{
+    EDGE_ENCRYPTED_FLAG_KDF_BLOCK, EDGE_ENCRYPTED_HEADER_BYTES, EDGE_KDF_BLOCK_FIXED_BYTES,
+    EDGE_KDF_ID_PBKDF2_SHA256, EDGE_KDF_MAX_ROUNDS, TrajectEdgeDb,
+};
 use trajectdb::edge_flight_recorder::EdgeEncryptionKey;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::now_unix_nanos;
@@ -43,7 +46,7 @@ use trajectdb::query::executor::NAMED_KEY_SECRET_KDF_ITERATIONS;
 use trajectdb::security::enterprise::{
     AppleKeychainKmsProvider, KmsEnvelopeManager, KmsProvider, LocalKmsProvider,
 };
-use trajectdb::{Span, SpanId, SpanKind, SpanStatus, TraceId};
+use trajectdb::{DbError, Span, SpanId, SpanKind, SpanStatus, TraceId};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -504,4 +507,235 @@ fn tra153_legacy_pre_fix_local_kms_and_from_secret_data_dir_reopens_and_decrypts
 
     drop(db2);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Edge format level 1 (the default) keeps the `TEDE` layout earlier releases read: version 1,
+/// flags 0 and a 32-byte header, with no KDF parameters in the file. Passphrase-only open and
+/// generated salts are refused at this level, because the file would hold no salt.
+#[test]
+fn tra153_edge_level1_passphrase_snapshot_keeps_previous_release_layout() {
+    let salt16 = b"0123456789abcdef";
+    let mut edb = TrajectEdgeDb::new();
+    assert_eq!(edb.edge_format_level(), 1);
+    let blob = edb.put_blob(b"level-one-payload").unwrap();
+    edb.set_encryption_passphrase("strong-passphrase", salt16).unwrap();
+    assert!(edb.encryption_kdf_params().is_none());
+
+    let bytes = edb.to_bytes().unwrap();
+    assert_eq!(&bytes[0..4], b"TEDE");
+    assert_eq!(&bytes[4..6], &1u16.to_le_bytes());
+    assert_eq!(&bytes[6..8], &[0u8, 0u8], "level 1 must not set any TEDE flag");
+    assert!(matches!(
+        TrajectEdgeDb::from_snapshot_bytes_with_passphrase(&bytes, "strong-passphrase"),
+        Err(DbError::InvalidArgument(_))
+    ));
+    let key = pbkdf2_hmac_sha256(b"strong-passphrase", salt16, PBKDF2_SHA256_MIN_ITERATIONS);
+    let reopened = TrajectEdgeDb::from_snapshot_bytes_with_key(&bytes, Some(key)).unwrap();
+    assert_eq!(reopened.get_blob(&blob).unwrap(), b"level-one-payload");
+    assert_eq!(reopened.edge_format_level(), 1);
+    assert!(reopened.encryption_kdf_params().is_none());
+
+    assert!(matches!(
+        TrajectEdgeDb::new().set_encryption_passphrase_with_generated_salt("strong-passphrase"),
+        Err(DbError::InvalidArgument(_))
+    ));
+    for level in [0u8, 3] {
+        assert!(matches!(
+            TrajectEdgeDb::new().set_edge_format_level(level),
+            Err(DbError::InvalidArgument(_))
+        ));
+    }
+}
+
+/// At edge format level 2 the snapshot carries a KDF block with the KDF id, round count and a
+/// salt the SDK generated, so the passphrase alone opens it. Reopened handles keep writing the
+/// block; a raw key replaces the KDF parameters and its snapshots carry no block.
+#[test]
+fn tra153_edge_level2_generated_salt_opens_with_passphrase_only() {
+    let dir = temp_dir("edge-kdf-block");
+    let path = dir.join("kdf-block.tedge");
+    let mut edb = TrajectEdgeDb::new();
+    edb.set_edge_format_level(2).unwrap();
+    let blob = edb.put_blob(b"level-two-payload").unwrap();
+    edb.set_encryption_passphrase_with_generated_salt("strong-passphrase")
+        .unwrap();
+    let params = edb
+        .encryption_kdf_params()
+        .cloned()
+        .expect("level 2 records the KDF parameters");
+    assert_eq!(params.kdf_id, EDGE_KDF_ID_PBKDF2_SHA256);
+    assert_eq!(params.rounds, DEFAULT_KDF_ROUNDS);
+    assert_eq!(params.salt.len(), MIN_KDF_SALT_LEN);
+    edb.save_snapshot(&path).unwrap();
+
+    let raw = fs::read(&path).unwrap();
+    assert_eq!(&raw[0..4], b"TEDE");
+    assert_eq!(&raw[6..8], &EDGE_ENCRYPTED_FLAG_KDF_BLOCK.to_le_bytes());
+    let block = &raw[EDGE_ENCRYPTED_HEADER_BYTES..];
+    assert_eq!(&block[0..4], b"TKDF");
+    assert_eq!(
+        &block[EDGE_KDF_BLOCK_FIXED_BYTES..EDGE_KDF_BLOCK_FIXED_BYTES + params.salt.len()],
+        params.salt.as_slice()
+    );
+
+    let reopened = TrajectEdgeDb::open_with_passphrase(&path, "strong-passphrase").unwrap();
+    assert_eq!(reopened.get_blob(&blob).unwrap(), b"level-two-payload");
+    assert_eq!(reopened.edge_format_level(), 2);
+    assert_eq!(reopened.encryption_kdf_params(), Some(&params));
+    let resaved = reopened.to_bytes().unwrap();
+    assert_eq!(&resaved[6..8], &EDGE_ENCRYPTED_FLAG_KDF_BLOCK.to_le_bytes());
+    TrajectEdgeDb::from_snapshot_bytes_with_passphrase(&resaved, "strong-passphrase")
+        .expect("a re-saved level-2 snapshot still opens with the passphrase");
+
+    // The raw key derived from the recorded salt opens the file as well.
+    let key = pbkdf2_hmac_sha256(b"strong-passphrase", &params.salt, params.rounds);
+    TrajectEdgeDb::open_encrypted(&path, key).expect("raw key opens a level-2 snapshot");
+    assert!(matches!(
+        TrajectEdgeDb::open_with_passphrase(&path, "wrong-passphrase"),
+        Err(DbError::Corruption(_))
+    ));
+
+    let mut other = TrajectEdgeDb::new();
+    other.set_edge_format_level(2).unwrap();
+    other
+        .set_encryption_passphrase_with_generated_salt("strong-passphrase")
+        .unwrap();
+    assert_ne!(
+        other.encryption_kdf_params().unwrap().salt,
+        params.salt,
+        "each generated salt must be fresh"
+    );
+
+    let mut rekeyed = TrajectEdgeDb::open_with_passphrase(&path, "strong-passphrase").unwrap();
+    rekeyed.set_encryption_key([0x5a; 32]).unwrap();
+    assert!(rekeyed.encryption_kdf_params().is_none());
+    assert_eq!(&rekeyed.to_bytes().unwrap()[6..8], &[0u8, 0u8]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The KDF id, salt length and round count in a KDF block are bounds-checked before any key
+/// derivation, so a crafted file cannot make the reader run billions of rounds. The block is
+/// part of the AEAD additional data: an in-bounds change fails authentication even with the
+/// correct raw key, so no separate MAC is needed.
+#[test]
+fn tra153_edge_kdf_block_is_bounded_before_derivation_and_authenticated() {
+    let salt = [0x11u8; 16];
+    let mut edb = TrajectEdgeDb::new();
+    edb.set_edge_format_level(2).unwrap();
+    edb.set_encryption_passphrase("strong-passphrase", &salt).unwrap();
+    assert_eq!(edb.encryption_kdf_params().unwrap().salt, salt.to_vec());
+    let good = edb.to_bytes().unwrap();
+    let key = pbkdf2_hmac_sha256(b"strong-passphrase", &salt, PBKDF2_SHA256_MIN_ITERATIONS);
+
+    let rounds_at = EDGE_ENCRYPTED_HEADER_BYTES + 8;
+    let with_rounds = |rounds: u32| {
+        let mut bytes = good.clone();
+        bytes[rounds_at..rounds_at + 4].copy_from_slice(&rounds.to_le_bytes());
+        bytes
+    };
+    for rounds in [
+        u32::MAX,
+        EDGE_KDF_MAX_ROUNDS + 1,
+        PBKDF2_SHA256_MIN_ITERATIONS - 1,
+        0,
+    ] {
+        let bytes = with_rounds(rounds);
+        assert!(
+            matches!(
+                TrajectEdgeDb::from_snapshot_bytes_with_passphrase(&bytes, "strong-passphrase"),
+                Err(DbError::Corruption(_))
+            ),
+            "round count {rounds} must be refused before derivation"
+        );
+        assert!(matches!(
+            TrajectEdgeDb::from_snapshot_bytes_with_key(&bytes, Some(key)),
+            Err(DbError::Corruption(_))
+        ));
+    }
+    let salt_len_at = EDGE_ENCRYPTED_HEADER_BYTES + 6;
+    for len in [0u8, 8, 15, 33, 255] {
+        let mut bytes = good.clone();
+        bytes[salt_len_at] = len;
+        assert!(
+            matches!(
+                TrajectEdgeDb::from_snapshot_bytes_with_passphrase(&bytes, "strong-passphrase"),
+                Err(DbError::Corruption(_))
+            ),
+            "salt length {len} must be refused before derivation"
+        );
+    }
+    let mut unknown_kdf = good.clone();
+    unknown_kdf[EDGE_ENCRYPTED_HEADER_BYTES + 5] = 2;
+    assert!(matches!(
+        TrajectEdgeDb::from_snapshot_bytes_with_passphrase(&unknown_kdf, "strong-passphrase"),
+        Err(DbError::Corruption(_))
+    ));
+
+    let changed_rounds = with_rounds(PBKDF2_SHA256_MIN_ITERATIONS + 1);
+    assert!(matches!(
+        TrajectEdgeDb::from_snapshot_bytes_with_key(&changed_rounds, Some(key)),
+        Err(DbError::Corruption(_))
+    ));
+    let mut changed_salt = good.clone();
+    changed_salt[EDGE_ENCRYPTED_HEADER_BYTES + EDGE_KDF_BLOCK_FIXED_BYTES] ^= 0x01;
+    assert!(matches!(
+        TrajectEdgeDb::from_snapshot_bytes_with_key(&changed_salt, Some(key)),
+        Err(DbError::Corruption(_))
+    ));
+
+    TrajectEdgeDb::from_snapshot_bytes_with_key(&good, Some(key)).unwrap();
+    TrajectEdgeDb::from_snapshot_bytes_with_passphrase(&good, "strong-passphrase").unwrap();
+
+    let mut long_salt = TrajectEdgeDb::new();
+    long_salt.set_edge_format_level(2).unwrap();
+    assert!(matches!(
+        long_salt.set_encryption_passphrase("strong-passphrase", &[7u8; 33]),
+        Err(DbError::InvalidArgument(_))
+    ));
+    assert!(!long_salt.is_encrypted());
+
+    // A file cut short after the KDF block is refused by the passphrase open's own size check.
+    let block_end = EDGE_ENCRYPTED_HEADER_BYTES + EDGE_KDF_BLOCK_FIXED_BYTES + salt.len();
+    for len in [block_end, block_end + 15] {
+        assert!(
+            matches!(
+                TrajectEdgeDb::from_snapshot_bytes_with_passphrase(&good[..len], "strong-passphrase"),
+                Err(DbError::Corruption(_))
+            ),
+            "a snapshot of {len} bytes has no room for the tag and must be refused"
+        );
+    }
+}
+
+/// Lowering the format level to 1 while the active key came from a level-2 passphrase would
+/// write files with no salt, so the next save could not be opened again. It is refused and the
+/// handle keeps writing the KDF block. After rotating to a raw key, level 1 is accepted.
+#[test]
+fn edge_level_downgrade_refused_while_passphrase_kdf_block_is_active() {
+    let mut edb = TrajectEdgeDb::new();
+    edb.set_edge_format_level(2).unwrap();
+    let blob = edb.put_blob(b"downgrade-payload").unwrap();
+    edb.set_encryption_passphrase_with_generated_salt("strong-passphrase")
+        .unwrap();
+    assert!(matches!(
+        edb.set_edge_format_level(1),
+        Err(DbError::InvalidArgument(_))
+    ));
+    assert_eq!(edb.edge_format_level(), 2);
+    let bytes = edb.to_bytes().unwrap();
+    assert_eq!(&bytes[6..8], &EDGE_ENCRYPTED_FLAG_KDF_BLOCK.to_le_bytes());
+    let reopened = TrajectEdgeDb::from_snapshot_bytes_with_passphrase(&bytes, "strong-passphrase")
+        .expect("the KDF block is still written after a refused downgrade");
+    assert_eq!(reopened.get_blob(&blob).unwrap(), b"downgrade-payload");
+
+    let mut opened = TrajectEdgeDb::from_snapshot_bytes_with_passphrase(&bytes, "strong-passphrase")
+        .unwrap();
+    assert!(matches!(
+        opened.set_edge_format_level(1),
+        Err(DbError::InvalidArgument(_))
+    ));
+    opened.rotate_encryption_key([0x6b; 32]).unwrap();
+    opened.set_edge_format_level(1).unwrap();
+    assert_eq!(&opened.to_bytes().unwrap()[6..8], &[0u8, 0u8]);
+    edb.set_edge_format_level(2).unwrap();
 }

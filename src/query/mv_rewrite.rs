@@ -108,7 +108,7 @@ fn canonical_expr_key(expr: &Expr) -> Option<CanonKey> {
                 Some(CanonKey::Col(canonical_col_name(c)))
             }
         }
-        Expr::JsonExtract { column, path } => {
+        Expr::JsonExtract { column, path, .. } => {
             let cl = column.trim().to_ascii_lowercase();
             if matches!(
                 cl.as_str(),

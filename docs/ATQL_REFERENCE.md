@@ -19,7 +19,7 @@ Start with the [SQL reference](guides/sql-reference.md) to choose a query interf
 | `experiments` / `experiment('<id>')` | Registered evaluation experiments and filtered trace views |
 | `checkpoints` | Persisted forkable replay checkpoints & tool cassettes |
 | `prompt_cache_stats` | Live Merkle-DAG prefix reuse & cache-bust statistics per trace |
-| `memories` | Bi-temporal 4-tier cognitive agent memories (`valid_from_ns`, `active`, `tier`, `confidence`) |
+| `memories` | Bi-temporal cognitive agent memories in six tiers (WORKING, EPISODIC, SEMANTIC, PROCEDURAL, WORLD_MODEL, SKILL) (`valid_from_ns`, `active`, `tier`, `confidence`) |
 | `generations` | Recursive self-improvement policy generations (`gen_0 -> gen_N`) |
 | `rl_signals` | Step/outcome RL signals (`prm_reward`, `outcome_reward`, `kl_divergence`, `verifier`) |
 | `sensor_frames` | Embodied robotics kinematics, SE(3) pose, VLA latency, safety interlocks & rewards |

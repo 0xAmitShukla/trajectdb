@@ -2,11 +2,12 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use trajectdb::codec::json;
+use trajectdb::crypto::blake3::hmac_sha256;
 use trajectdb::security::enterprise::{AuditEvent, AuditLogger};
 use trajectdb::server::http::spawn_server;
 use trajectdb::{DbConfig, TrajectDb};
@@ -98,6 +99,28 @@ fn oracle_last_matching(
 
 fn seq_and_hash(evs: &[AuditEvent]) -> Vec<(u64, String)> {
     evs.iter().map(|e| (e.seq, e.entry_hash.clone())).collect()
+}
+
+/// Recompute the keyed v2 entry MAC of `ev` (HMAC-SHA256 over the length-prefixed fields).
+fn keyed_v2_hash(mac_key: &[u8; 32], ev: &AuditEvent) -> String {
+    let mut payload = Vec::with_capacity(256);
+    payload.extend_from_slice(b"trajectdb-siem-audit-v2:");
+    payload.extend_from_slice(&ev.seq.to_le_bytes());
+    payload.extend_from_slice(&ev.ts_ns.to_le_bytes());
+    for field in [
+        ev.prev_hash.as_str(),
+        ev.actor.as_str(),
+        ev.role.as_str(),
+        ev.tenant.as_str(),
+        ev.action.as_str(),
+        ev.resource.as_str(),
+        ev.outcome.as_str(),
+    ] {
+        payload.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        payload.extend_from_slice(field.as_bytes());
+    }
+    let bytes = hmac_sha256(mac_key, &payload);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[test]
@@ -292,16 +315,22 @@ fn audit_query_logs_is_bounded_for_small_limits_and_passes_positive_controls() {
 fn audit_concurrent_export_and_append_stays_valid_and_untorn() {
     let tmp = DirGuard::new("conc");
     let path = tmp.0.join("audit").join("siem_audit.jsonl");
-    let logger = Arc::new(AuditLogger::open(&path, false).unwrap());
+    const MAC_KEY: [u8; 32] = [0x5a; 32];
+    let logger = Arc::new(AuditLogger::open_with_key(&path, false, Some(MAC_KEY)).unwrap());
     let stop = Arc::new(AtomicBool::new(false));
+    // Appends started (counted before the call) and finished (counted after it returns).
+    let started = Arc::new(AtomicU64::new(0));
+    let finished = Arc::new(AtomicU64::new(0));
 
     let mut handles = Vec::new();
     for tid in 0..4 {
         let lg = Arc::clone(&logger);
         let st = Arc::clone(&stop);
+        let (started, finished) = (Arc::clone(&started), Arc::clone(&finished));
         handles.push(std::thread::spawn(move || {
             let mut n = 0u64;
             while !st.load(Ordering::Acquire) {
+                started.fetch_add(1, Ordering::AcqRel);
                 lg.log_event_buffered(
                     format!("u{tid}"),
                     "reader",
@@ -311,6 +340,7 @@ fn audit_concurrent_export_and_append_stays_valid_and_untorn() {
                     "ok",
                 )
                 .unwrap();
+                finished.fetch_add(1, Ordering::AcqRel);
                 n += 1;
             }
         }));
@@ -318,9 +348,18 @@ fn audit_concurrent_export_and_append_stays_valid_and_untorn() {
 
     let lg_exp = Arc::clone(&logger);
     let st_exp = Arc::clone(&stop);
+    let (started_exp, finished_exp) = (Arc::clone(&started), Arc::clone(&finished));
     let exporter = std::thread::spawn(move || {
+        let mut checked = 0u64;
         while !st_exp.load(Ordering::Acquire) {
+            // The call's snapshot `next_seq` is internal. On this fresh ledger it is
+            // at least `finished_before + 1` and at most `started_after + 1`. The upper
+            // bound below is a sanity check only: query_logs reads the file up to the
+            // committed length taken under the same lock as `next_seq`, so it holds by
+            // construction. The lower bound checks that the scan does not miss the tail.
+            let finished_before = finished_exp.load(Ordering::Acquire);
             let evs = lg_exp.query_logs(20, None).unwrap();
+            let started_after = started_exp.load(Ordering::Acquire);
             for w in evs.windows(2) {
                 assert_eq!(w[1].seq, w[0].seq + 1, "export must return contiguous seqs");
                 assert_eq!(
@@ -330,8 +369,28 @@ fn audit_concurrent_export_and_append_stays_valid_and_untorn() {
             }
             for ev in &evs {
                 assert!(!ev.entry_hash.is_empty());
+                assert_eq!(
+                    ev.entry_hash,
+                    keyed_v2_hash(&MAC_KEY, ev),
+                    "seq {}: returned entry_hash must equal the recomputed MAC (no rewritten line)",
+                    ev.seq
+                );
+                assert!(
+                    ev.seq <= started_after,
+                    "seq {} returned, but only {started_after} appends had started when the call returned",
+                    ev.seq
+                );
             }
+            if finished_before > 0 {
+                let last = evs.last().expect("appends finished before the call are visible").seq;
+                assert!(
+                    last >= finished_before,
+                    "last seq {last} misses appends finished before the call ({finished_before})"
+                );
+            }
+            checked += evs.len() as u64;
         }
+        checked
     });
 
     std::thread::sleep(Duration::from_secs(5));
@@ -339,7 +398,8 @@ fn audit_concurrent_export_and_append_stays_valid_and_untorn() {
     for h in handles {
         h.join().unwrap();
     }
-    exporter.join().unwrap();
+    let checked = exporter.join().unwrap();
+    assert!(checked > 0, "the exporter must have checked at least one returned event");
 
     let rep = logger.verify_chain().unwrap();
     assert!(rep.valid, "chain must be valid after concurrent export+append: {rep:?}");

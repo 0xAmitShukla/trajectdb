@@ -667,6 +667,32 @@ fn spawn_mock_pg_server_full(
     current_wal_lsn: Option<Arc<AtomicU64>>,
     captured_acks: Option<Arc<Mutex<Vec<u64>>>>,
 ) -> (u16, thread::JoinHandle<()>) {
+    spawn_mock_pg_server_gated(
+        tables,
+        wal_frames,
+        captured_start_repl,
+        parallel_copy_queries,
+        stop,
+        current_wal_lsn,
+        captured_acks,
+        None,
+    )
+}
+
+/// Same mock as [`spawn_mock_pg_server_full`]. With `wal_gate`, a replication session started
+/// while the gate is `false` gets no WAL frames (only `CopyBoth`, then `CopyDone`), so a test can
+/// take the snapshot, keep the checkpoint where it is, and deliver the scripted frames later.
+#[allow(clippy::too_many_arguments)]
+fn spawn_mock_pg_server_gated(
+    tables: Vec<MockTableSpec>,
+    wal_frames: Vec<Vec<u8>>,
+    captured_start_repl: Arc<Mutex<Vec<String>>>,
+    parallel_copy_queries: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    current_wal_lsn: Option<Arc<AtomicU64>>,
+    captured_acks: Option<Arc<Mutex<Vec<u64>>>>,
+    wal_gate: Option<Arc<AtomicBool>>,
+) -> (u16, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock pg");
     let port = listener.local_addr().unwrap().port();
     let _ = listener.set_nonblocking(true);
@@ -688,6 +714,7 @@ fn spawn_mock_pg_server_full(
                     let slot_c = Arc::clone(&slot_created);
                     let wal_lsn_c = current_wal_lsn.clone();
                     let acks_c = captured_acks.clone();
+                    let gate_c = wal_gate.clone();
                     workers.push(thread::spawn(move || {
                         if !read_startup(&mut stream) {
                             return;
@@ -935,8 +962,10 @@ fn spawn_mock_pg_server_full(
                             } else if up.starts_with("START_REPLICATION") {
                                 cap_c.lock().unwrap().push(sql.clone());
                                 let _ = stream.write_all(&pg_copy_both_response());
-                                for f in wal_c.iter() {
-                                    let _ = stream.write_all(f);
+                                if gate_c.as_ref().is_none_or(|g| g.load(Ordering::Acquire)) {
+                                    for f in wal_c.iter() {
+                                        let _ = stream.write_all(f);
+                                    }
                                 }
                                 // End stream cleanly with CopyDone after delivering frames, then drain
                                 // client StandbyStatusUpdates until client closes/terminates (no TCP RST!).
@@ -2018,6 +2047,655 @@ fn test_08_tra29_heal_never_tombstones_live_extra_pk() {
 }
 
 // ============================================================================
+// TESTS 8b-8c: repeated drift repairs while the checkpoint stays at one position
+//              each use a higher version, up to the repair window, then refuse
+// ============================================================================
+
+/// The 50-row `public.ledger` mock table shared by tests 8b and 8c.
+fn heal_window_ledger_mock(stop: &Arc<AtomicBool>) -> (u16, thread::JoinHandle<()>) {
+    let snap_rows: Vec<String> = (1..=50)
+        .map(|i| format!("{i}\tamount_{i}\t{}", i * 100))
+        .collect();
+    spawn_mock_pg_server(
+        vec![MockTableSpec {
+            schema: "public".into(),
+            table: "ledger".into(),
+            cols: vec![
+                ("id".into(), 20, false),
+                ("memo".into(), 25, true),
+                ("cents".into(), 20, false),
+            ],
+            pks: vec!["id".into()],
+            snapshot_rows: snap_rows,
+            ctid_pages: None,
+        }],
+        vec![],
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::clone(stop),
+    )
+}
+
+/// A stored `ledger` row for `id` at `version`, deleted or live.
+fn heal_window_ledger_row(id: i64, version: i64, deleted: bool) -> CustomRow {
+    let mut row: CustomRow = BTreeMap::new();
+    row.insert("id".into(), JsonValue::Int(id));
+    row.insert("memo".into(), JsonValue::Null);
+    row.insert("cents".into(), JsonValue::Int(0));
+    row.insert("_peerdb_version".into(), JsonValue::Int(version));
+    row.insert("_peerdb_is_deleted".into(), JsonValue::Int(i64::from(deleted)));
+    row.insert("_peerdb_synced_at".into(), JsonValue::String("2026-01-01T00:00:00Z".into()));
+    row
+}
+
+/// Version of the live `ledger` row for `id`, if it is live.
+fn heal_window_live_version(db: &TrajectDb, id: i64) -> Option<JsonValue> {
+    let res = db
+        .query(&format!(
+            "SELECT _peerdb_version FROM ledger FINAL WHERE id = {id} AND _peerdb_is_deleted = 0"
+        ))
+        .unwrap();
+    res.rows.first().and_then(|r| r.first()).cloned()
+}
+
+/// Local sink without stored-version reads (`max_stored_version_in_range` keeps its default),
+/// like the HTTP sink: repairs then rely on the local repair record beside the checkpoint.
+struct NoStoredVersionSink {
+    inner: LocalTrajectDbSink,
+}
+
+impl PgCdcSink for NoStoredVersionSink {
+    fn execute_ddl(&self, sql: &str) -> trajectdb::error::Result<()> {
+        self.inner.execute_ddl(sql)
+    }
+
+    fn insert_rows(
+        &self,
+        target_table: &str,
+        rows: Vec<CustomRow>,
+        idempotency_key: &str,
+    ) -> trajectdb::error::Result<usize> {
+        self.inner.insert_rows(target_table, rows, idempotency_key)
+    }
+
+    fn fetch_latest_row_by_pk(
+        &self,
+        target_table: &str,
+        pk_filters: &[(String, JsonValue)],
+    ) -> trajectdb::error::Result<Option<CustomRow>> {
+        self.inner.fetch_latest_row_by_pk(target_table, pk_filters)
+    }
+
+    fn count_live_rows(&self, target_table: &str, is_deleted_col: &str) -> trajectdb::error::Result<u64> {
+        self.inner.count_live_rows(target_table, is_deleted_col)
+    }
+
+    fn fetch_live_rows_for_parity(
+        &self,
+        target_table: &str,
+        columns: &[String],
+        is_deleted_col: &str,
+    ) -> trajectdb::error::Result<Vec<CustomRow>> {
+        self.inner
+            .fetch_live_rows_for_parity(target_table, columns, is_deleted_col)
+    }
+}
+
+#[test]
+fn test_08b_repeated_heal_at_frozen_checkpoint_outranks_earlier_heal_tombstone() {
+    let tmp = TempDir::new("heal_window_tombstone");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
+    let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (port, srv) = heal_window_ledger_mock(&stop);
+
+    let cfg = make_base_cfg(port, "slot_heal_window_tomb", "tdb_pub", &tmp);
+    let runner = PgMirrorRunner::new(cfg, sink).unwrap();
+    let _ = runner.run_single_session(&AtomicBool::new(false));
+    let clean = runner.verify_parity_deep().unwrap();
+    assert_eq!(clean.len(), 1);
+    assert!(clean[0].matched, "got {:?}", clean[0]);
+    let cfl = runner.checkpoint_snapshot().unwrap().confirmed_flush_lsn as i64;
+    assert!(cfl > 1);
+
+    // An earlier repair at this checkpoint position tombstoned PK 7 at cfl + 1, when PostgreSQL
+    // had no such row. PostgreSQL has the row again and the checkpoint has not moved.
+    db.insert_custom_rows("ledger", vec![heal_window_ledger_row(7, cfl + 1, true)])
+        .unwrap();
+    let drifted = runner.verify_parity_deep().unwrap();
+    assert_eq!(drifted[0].missing_in_trajectdb, vec!["[7]".to_string()]);
+
+    // The new repair must outrank that tombstone. At the same version the tombstone would win.
+    let healed = runner.heal_table_drift(&drifted[0]).unwrap();
+    assert_eq!(healed, 1);
+    let res = db
+        .query("SELECT memo, cents, _peerdb_version FROM ledger FINAL WHERE id = 7 AND _peerdb_is_deleted = 0")
+        .unwrap();
+    assert_eq!(res.rows.len(), 1, "repaired PK 7 must be live (got {:?})", res.rows);
+    assert_eq!(res.rows[0][0], JsonValue::String("amount_7".into()));
+    assert_eq!(res.rows[0][1], JsonValue::Int(700));
+    assert_eq!(res.rows[0][2], JsonValue::Int(cfl + 2));
+    let after = runner.verify_parity_deep().unwrap();
+    assert!(after[0].matched, "got {:?}", after[0]);
+
+    // A stored row at the top of the repair window (cfl + 16) leaves no version for another
+    // repair at this position: the repair is refused and writes nothing.
+    db.insert_custom_rows("ledger", vec![heal_window_ledger_row(4242, cfl + 16, true)])
+        .unwrap();
+    let report = PgDeepParityReport {
+        matched: false,
+        mismatched_pks: vec!["[7]".into()],
+        ..clean[0].clone()
+    };
+    let err = runner
+        .heal_table_drift(&report)
+        .expect_err("a repair past the version window must be refused");
+    assert!(
+        matches!(err, trajectdb::error::DbError::InvalidArgument(_))
+            && err.to_string().contains("resume the mirror"),
+        "expected the repair window refusal, got: {err:?}"
+    );
+    assert_eq!(heal_window_live_version(&db, 7), Some(JsonValue::Int(cfl + 2)));
+
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+}
+
+#[test]
+fn test_08c_repair_record_orders_repeated_heals_without_stored_version_reads() {
+    let tmp = TempDir::new("heal_window_record");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
+    let sink: Arc<dyn PgCdcSink> = Arc::new(NoStoredVersionSink {
+        inner: LocalTrajectDbSink::new(Arc::clone(&db)),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let (port, srv) = heal_window_ledger_mock(&stop);
+
+    let cfg = make_base_cfg(port, "slot_heal_window_rec", "tdb_pub", &tmp);
+    let record_path = tmp.0.join("slot_heal_window_rec.ck.heal");
+    let runner = PgMirrorRunner::new(cfg, sink).unwrap();
+    let _ = runner.run_single_session(&AtomicBool::new(false));
+    let clean = runner.verify_parity_deep().unwrap();
+    assert!(clean[0].matched, "got {:?}", clean[0]);
+    let cfl = runner.checkpoint_snapshot().unwrap().confirmed_flush_lsn as i64;
+    assert!(!record_path.exists(), "no repair record before the first repair");
+
+    // Sixteen repairs of PK 7 at one checkpoint position take cfl + 1 ..= cfl + 16 in order.
+    let report = PgDeepParityReport {
+        matched: false,
+        mismatched_pks: vec!["[7]".into()],
+        ..clean[0].clone()
+    };
+    for k in 1..=16i64 {
+        let healed = runner
+            .heal_table_drift(&report)
+            .unwrap_or_else(|e| panic!("repair {k} at one checkpoint position failed: {e}"));
+        assert_eq!(healed, 1);
+        assert_eq!(
+            heal_window_live_version(&db, 7),
+            Some(JsonValue::Int(cfl + k)),
+            "repair {k} must use version cfl + {k}"
+        );
+    }
+    assert!(record_path.is_file(), "repairs must keep a record beside the checkpoint");
+
+    // The 17th repair at the same position is refused and changes nothing.
+    let err = runner
+        .heal_table_drift(&report)
+        .expect_err("the 17th repair at one checkpoint position must be refused");
+    assert!(
+        matches!(err, trajectdb::error::DbError::InvalidArgument(_))
+            && err.to_string().contains("resume the mirror"),
+        "expected the repair window refusal, got: {err:?}"
+    );
+    assert_eq!(heal_window_live_version(&db, 7), Some(JsonValue::Int(cfl + 16)));
+
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+}
+
+/// Twenty destination tables repaired at one checkpoint position each get their own version
+/// window: every table's first repair takes `cfl + 1` and its second `cfl + 2`. With one window
+/// shared by every table, the 17th repair would be refused and the rest of the run would stop.
+#[test]
+fn test_08d_each_destination_table_has_its_own_repair_window() {
+    let tmp = TempDir::new("heal_window_per_table");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
+    let sink: Arc<dyn PgCdcSink> = Arc::new(NoStoredVersionSink {
+        inner: LocalTrajectDbSink::new(Arc::clone(&db)),
+    });
+    let tables: Vec<MockTableSpec> = (0..20)
+        .map(|t| MockTableSpec {
+            schema: "public".into(),
+            table: format!("heal_t{t:02}"),
+            cols: vec![
+                ("id".into(), 20, false),
+                ("memo".into(), 25, true),
+                ("cents".into(), 20, false),
+            ],
+            pks: vec!["id".into()],
+            snapshot_rows: (1..=3)
+                .map(|i| format!("{i}\tmemo_{t}_{i}\t{}", i * 10))
+                .collect(),
+            ctid_pages: None,
+        })
+        .collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (port, srv) = spawn_mock_pg_server(
+        tables,
+        vec![],
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::clone(&stop),
+    );
+
+    let cfg = make_base_cfg(port, "slot_heal_window_tables", "tdb_pub", &tmp);
+    let runner = PgMirrorRunner::new(cfg, sink).unwrap();
+    let _ = runner.run_single_session(&AtomicBool::new(false));
+    let clean = runner.verify_parity_deep().unwrap();
+    assert_eq!(clean.len(), 20);
+    assert!(clean.iter().all(|r| r.matched), "got {clean:?}");
+    let cfl = runner.checkpoint_snapshot().unwrap().confirmed_flush_lsn as i64;
+
+    let live_version = |table: &str| -> Option<JsonValue> {
+        db.query(&format!(
+            "SELECT _peerdb_version FROM {table} FINAL WHERE id = 1 AND _peerdb_is_deleted = 0"
+        ))
+        .unwrap()
+        .rows
+        .first()
+        .and_then(|r| r.first())
+        .cloned()
+    };
+    for pass in 1..=2i64 {
+        for rep in &clean {
+            let report = PgDeepParityReport {
+                matched: false,
+                mismatched_pks: vec!["[1]".into()],
+                ..rep.clone()
+            };
+            let healed = runner.heal_table_drift(&report).unwrap_or_else(|e| {
+                panic!(
+                    "repair {pass} of {} at one checkpoint position failed: {e}",
+                    rep.target_table
+                )
+            });
+            assert_eq!(healed, 1);
+            assert_eq!(
+                live_version(rep.target_table.as_str()),
+                Some(JsonValue::Int(cfl + pass)),
+                "repair {pass} of {} must use version cfl + {pass}",
+                rep.target_table
+            );
+        }
+    }
+
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+}
+
+/// Two runners with different local checkpoint directories share one object store, as one-shot
+/// `--target-url` runs on two hosts do. The sink cannot read stored versions, so only the repair
+/// records order the repairs: the second host reads the record object the first host wrote and
+/// uses the next version.
+#[test]
+fn test_08e_repair_record_object_orders_repairs_across_checkpoint_directories() {
+    use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+    let tmp = TempDir::new("heal_window_object_store");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
+    let sink = || -> Arc<dyn PgCdcSink> {
+        Arc::new(NoStoredVersionSink {
+            inner: LocalTrajectDbSink::new(Arc::clone(&db)),
+        })
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (port, srv) = heal_window_ledger_mock(&stop);
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let remote = (
+        Arc::clone(&store),
+        "pg_mirror/slot_heal_window_obj.pgcd".to_string(),
+    );
+    let mut cfg_a = make_base_cfg(port, "slot_heal_window_obj", "tdb_pub", &tmp);
+    cfg_a.checkpoint_object_store = Some(remote.clone());
+    let runner_a = PgMirrorRunner::new(cfg_a.clone(), sink()).unwrap();
+    let _ = runner_a.run_single_session(&AtomicBool::new(false));
+    let clean = runner_a.verify_parity_deep().unwrap();
+    assert!(clean[0].matched, "got {:?}", clean[0]);
+    let cfl = runner_a.checkpoint_snapshot().unwrap().confirmed_flush_lsn as i64;
+    // Host A's checkpoint is in the object store, so host B starts from the same position.
+    store
+        .put(&remote.1, &std::fs::read(&cfg_a.checkpoint_path).unwrap())
+        .unwrap();
+
+    let report = PgDeepParityReport {
+        matched: false,
+        mismatched_pks: vec!["[7]".into()],
+        ..clean[0].clone()
+    };
+    assert_eq!(runner_a.heal_table_drift(&report).unwrap(), 1);
+    assert_eq!(heal_window_live_version(&db, 7), Some(JsonValue::Int(cfl + 1)));
+    let record_key = format!("{}.heal", remote.1);
+    assert!(
+        store.get(&record_key).is_ok(),
+        "the repair must write the record object beside the checkpoint object"
+    );
+
+    // Host B: its own checkpoint directory, hydrated from the object store, no local record.
+    let host_b = tmp.0.join("host_b");
+    std::fs::create_dir_all(&host_b).unwrap();
+    let mut cfg_b = cfg_a.clone();
+    cfg_b.checkpoint_path = host_b.join("slot_heal_window_obj.ck");
+    let local_b_record = host_b.join("slot_heal_window_obj.ck.heal");
+    let runner_b = PgMirrorRunner::new(cfg_b, sink()).unwrap();
+    assert_eq!(
+        runner_b.checkpoint_snapshot().unwrap().confirmed_flush_lsn as i64,
+        cfl
+    );
+    assert!(!local_b_record.exists());
+
+    assert_eq!(runner_b.heal_table_drift(&report).unwrap(), 1);
+    assert_eq!(
+        heal_window_live_version(&db, 7),
+        Some(JsonValue::Int(cfl + 2)),
+        "the second host must read the record object and use cfl + 2"
+    );
+    assert!(local_b_record.is_file());
+
+    // A record object that cannot be read refuses the repair instead of restarting the window.
+    store.put(&record_key, b"not a repair record").unwrap();
+    let err = runner_b
+        .heal_table_drift(&report)
+        .expect_err("an unreadable record object must refuse the repair");
+    assert!(
+        matches!(err, trajectdb::error::DbError::Corruption(_))
+            && err.to_string().contains("unreadable"),
+        "got: {err:?}"
+    );
+    assert_eq!(heal_window_live_version(&db, 7), Some(JsonValue::Int(cfl + 2)));
+
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+}
+
+/// Local sink whose repair writes are slow. It records whether a repair read stored versions
+/// (the start of its version claim) while another repair's write was still running.
+struct OverlapCheckSink {
+    inner: LocalTrajectDbSink,
+    armed: AtomicBool,
+    repair_in_flight: AtomicBool,
+    overlapped: AtomicBool,
+}
+
+impl PgCdcSink for OverlapCheckSink {
+    fn execute_ddl(&self, sql: &str) -> trajectdb::error::Result<()> {
+        self.inner.execute_ddl(sql)
+    }
+
+    fn insert_rows(
+        &self,
+        target_table: &str,
+        rows: Vec<CustomRow>,
+        idempotency_key: &str,
+    ) -> trajectdb::error::Result<usize> {
+        let res = self.inner.insert_rows(target_table, rows, idempotency_key);
+        if self.armed.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(300));
+            self.repair_in_flight.store(false, Ordering::Release);
+        }
+        res
+    }
+
+    fn fetch_latest_row_by_pk(
+        &self,
+        target_table: &str,
+        pk_filters: &[(String, JsonValue)],
+    ) -> trajectdb::error::Result<Option<CustomRow>> {
+        self.inner.fetch_latest_row_by_pk(target_table, pk_filters)
+    }
+
+    fn count_live_rows(&self, target_table: &str, is_deleted_col: &str) -> trajectdb::error::Result<u64> {
+        self.inner.count_live_rows(target_table, is_deleted_col)
+    }
+
+    fn fetch_live_rows_for_parity(
+        &self,
+        target_table: &str,
+        columns: &[String],
+        is_deleted_col: &str,
+    ) -> trajectdb::error::Result<Vec<CustomRow>> {
+        self.inner
+            .fetch_live_rows_for_parity(target_table, columns, is_deleted_col)
+    }
+
+    fn max_stored_version_in_range(
+        &self,
+        target_table: &str,
+        version_col: &str,
+        above: i64,
+        at_most: i64,
+    ) -> trajectdb::error::Result<Option<i64>> {
+        if self.armed.load(Ordering::Acquire)
+            && self.repair_in_flight.swap(true, Ordering::AcqRel)
+        {
+            self.overlapped.store(true, Ordering::Release);
+        }
+        self.inner
+            .max_stored_version_in_range(target_table, version_col, above, at_most)
+    }
+}
+
+/// Two repairs of one slot started together run one after the other: the second claims its
+/// version only after the first has written its rows. A repair therefore never takes a lower
+/// version than a repair that read PostgreSQL before it.
+#[test]
+fn test_08f_repairs_of_one_slot_run_one_at_a_time() {
+    let tmp = TempDir::new("heal_window_serial");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
+    let check = Arc::new(OverlapCheckSink {
+        inner: LocalTrajectDbSink::new(Arc::clone(&db)),
+        armed: AtomicBool::new(false),
+        repair_in_flight: AtomicBool::new(false),
+        overlapped: AtomicBool::new(false),
+    });
+    let sink: Arc<dyn PgCdcSink> = check.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (port, srv) = heal_window_ledger_mock(&stop);
+
+    let cfg = make_base_cfg(port, "slot_heal_window_serial", "tdb_pub", &tmp);
+    let runner = PgMirrorRunner::new(cfg, sink).unwrap();
+    let _ = runner.run_single_session(&AtomicBool::new(false));
+    let clean = runner.verify_parity_deep().unwrap();
+    assert!(clean[0].matched, "got {:?}", clean[0]);
+    let cfl = runner.checkpoint_snapshot().unwrap().confirmed_flush_lsn as i64;
+
+    let report = PgDeepParityReport {
+        matched: false,
+        mismatched_pks: vec!["[7]".into()],
+        ..clean[0].clone()
+    };
+    check.armed.store(true, Ordering::Release);
+    let results: Vec<trajectdb::error::Result<usize>> = thread::scope(|s| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| s.spawn(|| runner.heal_table_drift(&report)))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    check.armed.store(false, Ordering::Release);
+    for res in &results {
+        assert!(matches!(res, Ok(1)), "both repairs must apply, got {results:?}");
+    }
+    assert!(
+        !check.overlapped.load(Ordering::Acquire),
+        "a repair claimed its version while another repair of the slot was still writing"
+    );
+    assert_eq!(heal_window_live_version(&db, 7), Some(JsonValue::Int(cfl + 2)));
+
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+}
+
+/// After 16 repairs at one checkpoint position, the next PostgreSQL commit ends at least one WAL
+/// record header (24 bytes) after that position. When the mirror resumes, that commit outranks
+/// every repair version, including a repair tombstone of the same key. A repair record that
+/// cannot be read refuses repairs until the resumed mirror advances the checkpoint, which deletes
+/// the record.
+#[test]
+fn test_08g_commit_after_resume_outranks_every_repair_version() {
+    let tmp = TempDir::new("heal_window_resume");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
+    let sink: Arc<dyn PgCdcSink> = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let wal_gate = Arc::new(AtomicBool::new(false));
+
+    // The snapshot leaves the checkpoint at the slot's consistent point (0/1000). The commit
+    // delivered on resume starts there and ends 24 bytes later, the smallest WAL record.
+    let cfl: u64 = 0x1000;
+    let commit_end = cfl + 24;
+    let rel_cols = [(true, "id", 20u32), (false, "memo", 25u32), (false, "cents", 20u32)];
+    let cdc_row = |id: &str, memo: &str, cents: &str| {
+        enc_insert(
+            None,
+            16500,
+            &[
+                PgTupleCol::Text(id.into()),
+                PgTupleCol::Text(memo.into()),
+                PgTupleCol::Text(cents.into()),
+            ],
+        )
+    };
+    let frames = vec![
+        pg_xlog_data(cfl, cfl, &enc_begin(cfl, 1000, 900)),
+        pg_xlog_data(cfl, cfl, &enc_relation(None, 16500, "public", "ledger", &rel_cols)),
+        pg_xlog_data(cfl, cfl, &cdc_row("7", "from_cdc", "7777")),
+        pg_xlog_data(cfl, cfl, &cdc_row("77", "cdc_77", "7700")),
+        pg_xlog_data(cfl, commit_end, &enc_commit(cfl, commit_end, 1000)),
+    ];
+    let snap_rows: Vec<String> = (1..=50)
+        .map(|i| format!("{i}\tamount_{i}\t{}", i * 100))
+        .collect();
+    let (port, srv) = spawn_mock_pg_server_gated(
+        vec![MockTableSpec {
+            schema: "public".into(),
+            table: "ledger".into(),
+            cols: vec![
+                ("id".into(), 20, false),
+                ("memo".into(), 25, true),
+                ("cents".into(), 20, false),
+            ],
+            pks: vec!["id".into()],
+            snapshot_rows: snap_rows,
+            ctid_pages: None,
+        }],
+        frames,
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::clone(&stop),
+        None,
+        None,
+        Some(Arc::clone(&wal_gate)),
+    );
+
+    let cfg = make_base_cfg(port, "slot_heal_window_resume", "tdb_pub", &tmp);
+    let record_path = tmp.0.join("slot_heal_window_resume.ck.heal");
+    let runner = PgMirrorRunner::new(cfg.clone(), Arc::clone(&sink)).unwrap();
+    let _ = runner.run_single_session(&AtomicBool::new(false));
+    assert_eq!(runner.checkpoint_snapshot().unwrap().confirmed_flush_lsn, cfl);
+    let clean = runner.verify_parity_deep().unwrap();
+    assert!(clean[0].matched, "got {:?}", clean[0]);
+
+    // Sixteen repairs at the frozen position. Each upserts PK 7 (live in PostgreSQL) and
+    // tombstones PK 77 (absent from PostgreSQL) at cfl + k.
+    let report = PgDeepParityReport {
+        matched: false,
+        mismatched_pks: vec!["[7]".into()],
+        extra_in_trajectdb: vec!["[77]".into()],
+        ..clean[0].clone()
+    };
+    for k in 1..=16i64 {
+        let healed = runner
+            .heal_table_drift(&report)
+            .unwrap_or_else(|e| panic!("repair {k} at one checkpoint position failed: {e}"));
+        assert_eq!(healed, 2);
+        assert_eq!(
+            heal_window_live_version(&db, 7),
+            Some(JsonValue::Int(cfl as i64 + k))
+        );
+    }
+    assert_eq!(heal_window_live_version(&db, 77), None);
+    let err = runner
+        .heal_table_drift(&report)
+        .expect_err("the 17th repair at one checkpoint position must be refused");
+    assert!(err.to_string().contains("resume the mirror"), "got: {err}");
+
+    // A repair record the mirror cannot read refuses the repair.
+    std::fs::write(&record_path, b"not a repair record").unwrap();
+    let err = runner
+        .heal_table_drift(&report)
+        .expect_err("an unreadable repair record must refuse the repair");
+    assert!(
+        matches!(err, trajectdb::error::DbError::Corruption(_))
+            && err.to_string().contains("resume the mirror"),
+        "got: {err:?}"
+    );
+
+    // Resume: the commit ending at cfl + 24 is applied over every repair.
+    wal_gate.store(true, Ordering::Release);
+    let resumed = PgMirrorRunner::new(cfg, Arc::clone(&sink)).unwrap();
+    let _ = resumed.run_single_session(&AtomicBool::new(false));
+    assert_eq!(
+        resumed.checkpoint_snapshot().unwrap().confirmed_flush_lsn,
+        commit_end
+    );
+    let live_row = |id: i64| {
+        db.query(&format!(
+            "SELECT memo, cents, _peerdb_version FROM ledger FINAL WHERE id = {id} AND _peerdb_is_deleted = 0"
+        ))
+        .unwrap()
+        .rows
+    };
+    assert_eq!(
+        live_row(7),
+        vec![vec![
+            JsonValue::String("from_cdc".into()),
+            JsonValue::Int(7777),
+            JsonValue::Int(commit_end as i64),
+        ]],
+        "the commit must outrank all 16 repairs of PK 7"
+    );
+    assert_eq!(
+        live_row(77),
+        vec![vec![
+            JsonValue::String("cdc_77".into()),
+            JsonValue::Int(7700),
+            JsonValue::Int(commit_end as i64),
+        ]],
+        "the commit must outrank the repair tombstone of PK 77 at cfl + 16"
+    );
+
+    // Advancing the checkpoint deleted the unreadable record, so repairs run again in the
+    // window above the new position.
+    assert!(
+        !record_path.exists(),
+        "the mirror must delete an unreadable repair record when its checkpoint advances"
+    );
+    let report_after = PgDeepParityReport {
+        matched: false,
+        mismatched_pks: vec!["[8]".into()],
+        ..clean[0].clone()
+    };
+    assert_eq!(resumed.heal_table_drift(&report_after).unwrap(), 1);
+    assert_eq!(
+        heal_window_live_version(&db, 8),
+        Some(JsonValue::Int(commit_end as i64 + 1))
+    );
+
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+}
+
+// ============================================================================
 // TEST 9 (TRA-29 Live PG): Repro 2 (5 PKs) + 50 rounds concurrent verify+heal
 // ============================================================================
 
@@ -2193,7 +2871,7 @@ impl Drop for LivePgHelper {
 fn test_09_tra29_live_pg_repro2_and_concurrent_verify_heal() {
     let tmp = TempDir::new("tra29_live_pg");
     let Some(pg) = LivePgHelper::try_spawn(&tmp.0) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
         eprintln!("SKIPPING test_09_tra29_live_pg: local postgres/initdb not found");
@@ -2792,7 +3470,7 @@ fn test_10c_tra30_keepalive_never_acks_past_pending_2pc_prepare() {
 fn test_11_tra30_live_pg_idle_publication_advances_slot_and_preserves_open_tx() {
     let tmp = TempDir::new("tra30_live_pg");
     let Some(pg) = LivePgHelper::try_spawn(&tmp.0) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
         eprintln!("SKIPPING test_11_tra30_live_pg: local postgres/initdb not found");
@@ -3040,6 +3718,153 @@ fn test_12_tra32_oversize_tx_fatal_no_reconnect_loop() {
         0,
         "TRA-32: oversize TX must NOT increment reconnects_total"
     );
+}
+
+/// A destination whose writes fail because its volume is full (`ENOSPC`).
+struct StorageFullSink {
+    inner: LocalTrajectDbSink,
+}
+
+impl PgCdcSink for StorageFullSink {
+    fn execute_ddl(&self, sql: &str) -> trajectdb::error::Result<()> {
+        self.inner.execute_ddl(sql)
+    }
+
+    fn insert_rows(
+        &self,
+        target_table: &str,
+        rows: Vec<CustomRow>,
+        idempotency_key: &str,
+    ) -> trajectdb::error::Result<usize> {
+        if rows.is_empty() {
+            return self.inner.insert_rows(target_table, rows, idempotency_key);
+        }
+        Err(trajectdb::error::DbError::Io(std::io::Error::from(
+            std::io::ErrorKind::StorageFull,
+        )))
+    }
+
+    fn fetch_latest_row_by_pk(
+        &self,
+        target_table: &str,
+        pk_filters: &[(String, JsonValue)],
+    ) -> trajectdb::error::Result<Option<CustomRow>> {
+        self.inner.fetch_latest_row_by_pk(target_table, pk_filters)
+    }
+
+    fn count_live_rows(&self, target_table: &str, is_deleted_col: &str) -> trajectdb::error::Result<u64> {
+        self.inner.count_live_rows(target_table, is_deleted_col)
+    }
+}
+
+/// A full destination volume stops the runner instead of reconnecting: the same write would
+/// fail again on every retry. The transaction is spilled first, and its spill file is removed.
+///
+/// Scope: this runner-level test covers ENOSPC from the destination write only. The spill write
+/// itself never fails here, so the error does not name a spill path. ENOSPC on the spill write
+/// (a fatal `StorageFull` error naming the spill file, with the partial file removed) is covered
+/// at the `push_op` level by the Linux `/dev/full` unit test in `src/streaming/pg_cdc.rs`
+/// (`test_spill_write_on_full_device_is_fatal_and_removes_spill_file`). No runner-level test
+/// fails a spill write yet.
+#[test]
+fn test_12b_storage_full_write_is_fatal_no_reconnect_loop_and_spill_removed() {
+    let tmp = TempDir::new("tra32_storage_full");
+    let db = Arc::new(TrajectDb::open(DbConfig::new(tmp.0.join("db"))).unwrap());
+    let sink: Arc<dyn PgCdcSink> = Arc::new(StorageFullSink {
+        inner: LocalTrajectDbSink::new(Arc::clone(&db)),
+    });
+
+    let mut frames = vec![
+        pg_xlog_data(
+            0x2100,
+            0x2100,
+            &enc_relation(
+                None,
+                100,
+                "public",
+                "big",
+                &[(true, "id", 20), (false, "v", 25)],
+            ),
+        ),
+        pg_xlog_data(0x2110, 0x2110, &enc_begin(0x2500, 1000, 601)),
+    ];
+    for i in 1..=10 {
+        frames.push(pg_xlog_data(
+            0x2110 + i * 10,
+            0x2110 + i * 10,
+            &enc_insert(
+                None,
+                100,
+                &[
+                    PgTupleCol::Text(i.to_string()),
+                    PgTupleCol::Text("x".into()),
+                ],
+            ),
+        ));
+    }
+    frames.push(pg_xlog_data(
+        0x2500,
+        0x2500,
+        &enc_commit(0x2500, 0x2500, 1000),
+    ));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (port, srv) = spawn_mock_pg_server(
+        vec![MockTableSpec {
+            schema: "public".into(),
+            table: "big".into(),
+            cols: vec![("id".into(), 20, false), ("v".into(), 25, true)],
+            pks: vec!["id".into()],
+            snapshot_rows: vec![],
+            ctid_pages: None,
+        }],
+        frames,
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::clone(&stop),
+    );
+
+    let mut cfg = make_base_cfg(port, "slot_tra32_full", "tdb_pub", &tmp);
+    // Spill every operation so a spill file exists when the destination write fails.
+    cfg.tx_spill_threshold_bytes = Some(1);
+    cfg.reconnect_base_delay = Duration::from_millis(20);
+    cfg.reconnect_max_delay = Duration::from_millis(50);
+
+    let runner = PgMirrorRunner::new(cfg, sink).unwrap();
+    let metrics = runner.metrics();
+    let sh = Arc::new(AtomicBool::new(false));
+    let sh_bg = Arc::clone(&sh);
+    let watchdog = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(5));
+        sh_bg.store(true, Ordering::Release);
+    });
+    let res = runner.run_until_shutdown(Arc::clone(&sh));
+    sh.store(true, Ordering::Release);
+    let _ = watchdog.join();
+    stop.store(true, Ordering::Release);
+    let _ = srv.join();
+    drop(runner);
+
+    let err = res.expect_err(
+        "a full destination volume must stop the runner, not reconnect until shutdown",
+    );
+    assert!(
+        matches!(&err, trajectdb::error::DbError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull)
+            || matches!(&err, trajectdb::error::DbError::StorageFull(_)),
+        "expected a storage-full error, got: {err:?}"
+    );
+    assert_eq!(
+        metrics.reconnects_total.load(Ordering::Acquire),
+        0,
+        "a full volume must not increment reconnects_total"
+    );
+    let leftover: Vec<String> = std::fs::read_dir(&tmp.0)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter(|n| n.contains(".spill.") && n.ends_with(".tmp"))
+        .collect();
+    assert!(leftover.is_empty(), "spill files left behind: {leftover:?}");
 }
 
 // ============================================================================
@@ -3563,7 +4388,7 @@ fn test_15c_tra34_live_pg_toast_hydration_spill_unset() {
 fn run_tra34_live_pg_toast_hydration(tag: &str, spill_threshold: Option<usize>) {
     let tmp = TempDir::new(&format!("tra34_live_pg_{tag}"));
     let Some(pg) = LivePgHelper::try_spawn(&tmp.0) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
         eprintln!("SKIPPING test_15_tra34_live_pg ({tag}): local postgres/initdb not found");
@@ -3665,7 +4490,7 @@ fn run_tra34_live_pg_toast_hydration(tag: &str, spill_threshold: Option<usize>) 
 fn test_16_tra35_cli_v2_flags_and_remote_http_deep_parity() {
     let tmp = TempDir::new("tra35_cli_v2");
     let Some(pg) = LivePgHelper::try_spawn(&tmp.0) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
         eprintln!("SKIPPING test_16_tra35: local postgres/initdb not found");
@@ -6156,7 +6981,7 @@ fn test_24_tra33_spill_prefix_partial_flush_and_truncate_replay_over_http() {
 fn test_21_shared_destination_deep_parity_and_heal_preserves_siblings() {
     let tmp = TempDir::new("shared_dest_heal");
     let Some(pg) = LivePgHelper::try_spawn(&tmp.0) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
         eprintln!("SKIPPING test_21_shared_dest_heal: local postgres/initdb not found");

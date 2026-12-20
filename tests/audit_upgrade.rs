@@ -102,6 +102,18 @@ fn upgrade_preserves_archived_history_and_prior_tips() {
             .contains_verified_tip(&events[1].entry_hash)
             .unwrap()
     );
+    // TRA-72: a compliance-bundle tip recorded before the upgrade must be the archived entry at
+    // its recorded count, not merely present somewhere in the archive.
+    assert!(
+        db.audit_logger()
+            .contains_verified_tip_at(&events[1].entry_hash, 2)
+            .unwrap()
+    );
+    assert!(
+        !db.audit_logger()
+            .contains_verified_tip_at(&events[1].entry_hash, 3)
+            .unwrap()
+    );
     assert_eq!(fs::read(tmp.old()).unwrap(), old_bytes);
 }
 

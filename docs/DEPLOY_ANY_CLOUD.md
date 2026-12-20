@@ -1,6 +1,6 @@
 # Deploy TrajectDB Anywhere — Local, Embedded, Docker, Any Cloud
 
-TrajectDB ships as a **single Rust binary** (`trajectdb`) with zero mandatory external services (no ZooKeeper, no Kafka, no Redis, no JVM). The default `full` build has 12 direct dependencies, compiles C code through the transitive `ring` and `zstd-sys` crates, and on Linux links `glibc` dynamically (see [installation](getting-started/installation.md)). You can run it embedded inside a Rust process, try it on a laptop, or run S3-primary Kubernetes clusters across AWS, GCP, Azure, or bare-metal GPU fleets. See [Limits](ARCHITECTURE.md#limits) for the tested scale.
+TrajectDB ships as a **single Rust binary** (`trajectdb`) with zero mandatory external services (no ZooKeeper, no Kafka, no Redis, no JVM). The default `full` build has 13 direct dependencies, compiles C code through the `ring` crate (a direct dependency used for TLS and PBKDF2) and the transitive `zstd-sys` crate, and on Linux links `glibc` dynamically (see [installation](getting-started/installation.md)). You can run it embedded inside a Rust process, try it on a laptop, or run S3-primary Kubernetes clusters across AWS, GCP, Azure, or bare-metal GPU fleets. See [Limits](ARCHITECTURE.md#limits) for the tested scale.
 
 Before the first production write, read the [production deployment guide](operations/production-deployment.md) for server and container configuration, [Helm installation](operations/kubernetes.md) for cloud settings and [key management](operations/key-management.md).
 
@@ -13,7 +13,7 @@ Before the first production write, read the [production deployment guide](operat
 # Option A: Build from source
 cargo build --locked --release --bin trajectdb
 
-# Launch instant demo with sample AI agent traces, MCP calls, wide attributes, eval scores, a memory & Web UI!
+# Launch a demo with sample agent traces, MCP calls, wide attributes, eval scores, a memory and the web UI.
 ./target/release/trajectdb quickstart
 ```
 
@@ -27,7 +27,7 @@ less /tmp/trajectdb-install.sh
 bash /tmp/trajectdb-install.sh
 rm -f /tmp/trajectdb-install.sh
 
-# Launch instant demo with sample AI agent traces, MCP calls, wide attributes, eval scores, a memory & Web UI!
+# Launch a demo with sample agent traces, MCP calls, wide attributes, eval scores, a memory and the web UI.
 "$HOME/.local/bin/trajectdb" quickstart
 ```
 
@@ -44,7 +44,7 @@ Open **`http://127.0.0.1:4318/ui`** for the built-in interactive SQL/ATQL consol
 | **REST SQL / Autocomplete** | `curl "http://127.0.0.1:4318/api/v1/autocomplete?prefix=pro"` |
 | **Claude Code / Cursor / Windsurf MCP** | `POST http://127.0.0.1:4318/mcp` (JSON-RPC 2.0 Streamable HTTP) |
 | **Python (Zero Deps)** | `from trajectdb import TrajectClient; db = TrajectClient("http://127.0.0.1:4318")` |
-| **TypeScript / Node 22+ (Zero Deps)** | `import { TrajectClient } from "./sdk/typescript/trajectdb.ts"` |
+| **TypeScript / Node.js 20+ (Zero Deps)** | `import { TrajectClient } from "./sdk/typescript/dist/trajectdb.js"` (Node.js 22.6+ with `--experimental-strip-types` to import `./sdk/typescript/trajectdb.ts` directly) |
 | **Go (Zero Deps)** | `client, _ := trajectdb.NewClient(trajectdb.ClientConfig{BaseURL: "http://127.0.0.1:4318"})` |
 
 `quickstart` binds to loopback only. For any network listener use `trajectdb serve` with TLS and API keys.
@@ -60,7 +60,7 @@ Open **`http://127.0.0.1:4318/ui`** for the built-in interactive SQL/ATQL consol
 | **Multi-Stage Docker Image** | `Dockerfile` (`debian:bookworm-slim`, non-root `uid 10001`) | ECS, Cloud Run, Fly.io, Railway, Nomad, Kubernetes |
 | **Docker Compose Cluster** | `docker-compose.yml` (MinIO S3 + 3 Shards + Compactor + Coordinator) | Local staging / full S3-primary cluster testing |
 | **Production Helm Chart** | `deploy/helm/trajectdb/` + 5 cloud value overlays | EKS, GKE, AKS, bare-metal K8s, OpenShift |
-| **Language SDKs** | `sdk/python` (PEP 621), `sdk/typescript` (ESM/Node 22+), `sdk/go` (`go.mod`) | Application instrumentation & CI eval pipelines |
+| **Language SDKs** | `sdk/python` (PEP 621), `sdk/typescript` (ESM, Node.js 20+; 22.6+ for the .ts source), `sdk/go` (`go.mod`) | Application instrumentation & CI eval pipelines |
 
 For the [local Compose cluster](operations/production-deployment.md#local-compose), create development TLS, API-key and KMS material first with [scripts/generate_compose_secrets.sh](https://github.com/future-agi/trajectdb/blob/main/scripts/generate_compose_secrets.sh).
 
@@ -129,7 +129,7 @@ helm upgrade --install trajectdb ./deploy/helm/trajectdb \
 kubectl -n trajectdb-dev port-forward svc/trajectdb 4318:4318
 ```
 
-*`values-local-dev.yaml` is for an isolated development cluster only: it disables TLS, authentication, KMS, object storage and Raft, and sets the dev-only `allowInsecureBind: true`, so the chart passes `--allow-insecure-bind` to the shard and coordinator pods and they bind `0.0.0.0` in plaintext. No extra patch is needed. Keep the Service internal, do not publish ports, and never combine it with a staging or production overlay. See [local Kubernetes](operations/kubernetes.md#local-kubernetes).*
+*`values-local-dev.yaml` is for an isolated development cluster only: it disables TLS, authentication, KMS, object storage and Raft, and sets the dev-only `allowInsecureBind: true`, so the chart passes `--allow-insecure-bind` to the shard and coordinator pods and they bind `0.0.0.0` in plaintext. The chart then also sets `TRAJECTDB_ALLOWED_HOSTS` to the in-cluster names, because a server without authentication rejects other `Host` headers. No extra patch is needed. Keep the Service internal, do not publish ports, and never combine it with a staging or production overlay. See [local Kubernetes](operations/kubernetes.md#local-kubernetes).*
 
 ### Single-Container PaaS (Fly.io / Railway / Render / ECS Fargate)
 
@@ -149,5 +149,7 @@ docker run --rm -p 127.0.0.1:4318:4318 \
   --api-keys-file /run/tdb/api-keys --kms-key-file /run/tdb/kms-keys \
   --object-store "${TDB_S3_URI:?}" --object-store-primary
 ```
+
+The command passes no `--health-bind`, and it does not need one. Both images (`Dockerfile` and `deploy/Dockerfile.prebuilt`) set `TRAJECTDB_HEALTH_BIND=0.0.0.0:8081`, so any `serve` command without its own `--health-bind` opens the plaintext probe port 8081 inside the container. The image `HEALTHCHECK` runs `trajectdb healthcheck`, which requests `http://127.0.0.1:8081/healthz` unless `TRAJECTDB_HEALTH_URL` names another URL. If you pass a different `--health-bind` port, set `TRAJECTDB_HEALTH_URL` to match. The example does not publish 8081 to the host.
 
 The example passes a fixed `--node-id`. With `TRAJECTDB_OBJECT_STORE_PRIMARY=true` and no `TRAJECTDB_NODE_ID`, the first start saves the derived node ID (`POD_NAME`, `HOSTNAME`, then `node-0`) to `object_store_node_id` under `/data`, and that ID is the shard's storage identity on its object-store prefix, so keep the `trajectdb_data` volume across redeploys or pass a fixed `TRAJECTDB_NODE_ID` (see [data directory markers](reference/data-directory.md#markers)).

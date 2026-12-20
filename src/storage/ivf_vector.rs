@@ -112,6 +112,33 @@ const MAX_BUILD_WORKERS: usize = 128;
 
 static TIVF_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Masked share of an index, in thousandths, above which [`IvfIndexSummary::needs_rebuild`]
+/// is set. The default is 200 (20%).
+static IVF_REBUILD_MASKED_PERMILLE: AtomicU32 = AtomicU32::new(200);
+
+/// Set the masked share of an IVF index above which its summary reports `needs_rebuild`.
+/// `fraction` is clamped to `0.001..=1.0`, and a value that is not finite restores the 20%
+/// default. The setting applies to every IVF index in the process.
+pub fn set_ivf_rebuild_masked_fraction(fraction: f64) {
+    let permille = if fraction.is_finite() {
+        (fraction.clamp(0.001, 1.0) * 1000.0).round() as u32
+    } else {
+        200
+    };
+    IVF_REBUILD_MASKED_PERMILLE.store(permille, AtomicOrdering::Relaxed);
+}
+
+/// The masked share of an IVF index above which its summary reports `needs_rebuild`.
+pub fn ivf_rebuild_masked_fraction() -> f64 {
+    f64::from(IVF_REBUILD_MASKED_PERMILLE.load(AtomicOrdering::Relaxed)) / 1000.0
+}
+
+/// Whether `masked` of `total` vectors is above `permille` thousandths. Masking never makes
+/// an empty index need a rebuild.
+fn masked_share_exceeds(masked: u64, total: u64, permille: u32) -> bool {
+    total > 0 && u128::from(masked) * 1000 > u128::from(total) * u128::from(permille)
+}
+
 /// Deterministic 64-bit tenant hash stored inline inside every RaBitQ posting record for
 /// zero-leak ACORN-style pre-filtering (`tenant_id == ""` maps to `0`).
 #[inline]
@@ -400,6 +427,16 @@ pub struct IvfIndexSummary {
     pub file_bytes: u64,
     pub raw_f32_bytes: u64,
     pub rabitq_bytes_on_disk: u64,
+    /// Vector ids masked in memory by deletes and updates. It estimates the dead share of the
+    /// index and does not count masks on whole traces. On a local index, each compaction check
+    /// of the file (deletes, purges, retention expiry, `VACUUM`) unmasks the ids the file does
+    /// not hold, so only masks added since the last check can name ids the index never held. On
+    /// a remote index the masks are never checked against the file.
+    pub masked_vectors: u64,
+    /// `masked_vectors` is above the rebuild threshold share of `total_vectors` (20% unless
+    /// changed with [`set_ivf_rebuild_masked_fraction`]). Rebuild the index to drop them.
+    /// Always `false` for a remote index, whose masks are not checked against the file.
+    pub needs_rebuild: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1761,6 +1798,9 @@ impl IvfVectorIndex {
     ///
     /// Returns:
     /// - `Ok(Some(None))` when 0 vectors matched any exclusion (existing file untouched; caller keeps `self`).
+    ///   When the local file was scanned, the ids and traces it was checked against are also
+    ///   unmasked on `self`: the file holds none of them, so the masks hide nothing and would
+    ///   only count toward `masked_vectors` and `needs_rebuild`.
     /// - `Ok(Some(Some(rebuilt)))` when >= 1 vectors were removed and >= 1 survive (`out_path` atomically replaced).
     /// - `Ok(None)` when ALL vectors were removed (`out_path` removed).
     pub fn compact_excluding_ids_and_traces(
@@ -1879,6 +1919,8 @@ impl IvfVectorIndex {
         }
 
         if total_removed == 0 {
+            // Pass 1 checked every vector in the file, so it holds none of these ids or traces.
+            self.unmask_absent(&all_excluded_ids, &all_excluded_traces);
             return Ok(Some(None));
         }
         if new_total == 0 {
@@ -2534,6 +2576,7 @@ impl IvfVectorIndex {
             .saturating_mul(self.dim as u64)
             .saturating_mul(4);
         let rabitq_bytes_on_disk: u64 = self.directory.iter().map(|d| d.rabitq_len as u64).sum();
+        let masked_vectors = self.deleted_count() as u64;
         IvfIndexSummary {
             dim: self.dim,
             metric: self.metric,
@@ -2547,7 +2590,27 @@ impl IvfVectorIndex {
             file_bytes: self.file_bytes,
             raw_f32_bytes,
             rabitq_bytes_on_disk,
+            masked_vectors,
+            needs_rebuild: self.masked_needs_rebuild(masked_vectors),
         }
+    }
+
+    /// Whether the masked share of this index is above the rebuild threshold. See
+    /// [`IvfIndexSummary::needs_rebuild`].
+    pub fn needs_rebuild(&self) -> bool {
+        self.masked_needs_rebuild(self.deleted_count() as u64)
+    }
+
+    /// Whether `masked` ids are above the rebuild threshold share of this index. Always `false`
+    /// for a remote index: its masks are never checked against the file, so they can name ids
+    /// the file does not hold.
+    fn masked_needs_rebuild(&self, masked: u64) -> bool {
+        !matches!(self.backing, IvfBacking::Remote { .. })
+            && masked_share_exceeds(
+                masked,
+                self.total_vectors,
+                IVF_REBUILD_MASKED_PERMILLE.load(AtomicOrdering::Relaxed),
+            )
     }
 
     /// Rebalance-filtered [`IvfIndexSummary`] (`TRA-18`): counts only live vectors whose
@@ -2763,6 +2826,83 @@ impl IvfVectorIndex {
             return 0;
         }
         self.deleted_ids.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Unmask ids and traces that a scan of every vector in this index's file found in none of
+    /// them. Only exactly those are removed; a mask on any other id, such as one a concurrent
+    /// delete adds after the scan started, is kept.
+    fn unmask_absent(&self, ids: &HashSet<[u8; 24]>, traces: &HashSet<TraceId>) {
+        if !ids.is_empty()
+            && let Ok(mut guard) = self.deleted_ids.write()
+        {
+            guard.retain(|id| !ids.contains(id));
+        }
+        if !traces.is_empty()
+            && let Ok(mut guard) = self.deleted_traces.write()
+        {
+            guard.retain(|tid| !traces.contains(tid));
+        }
+    }
+
+    /// Exact `(distance, similarity)` from `query` to `vector` in the units this index's search
+    /// results use (under cosine both are L2-normalized first, as the index does). `None` when
+    /// either length differs from the index dimension, a value is not finite, or a cosine
+    /// operand has zero norm.
+    pub fn exact_distance(&self, query: &[f32], vector: &[f32]) -> Option<(f32, f32)> {
+        if query.len() != self.dim
+            || vector.len() != self.dim
+            || query.iter().chain(vector).any(|x| !x.is_finite())
+        {
+            return None;
+        }
+        let dist = if self.metric == DistanceMetric::Cosine {
+            let mut q = Vec::new();
+            let mut v = Vec::new();
+            if !validate_and_prep_vec_into(query, self.dim, true, &mut q).ok()?
+                || !validate_and_prep_vec_into(vector, self.dim, true, &mut v).ok()?
+            {
+                return None;
+            }
+            dist_f32(&q, &v, self.metric)
+        } else {
+            dist_f32(query, vector, self.metric)
+        };
+        Some((dist, distance_to_similarity(dist, self.metric)))
+    }
+
+    /// `query` checked and, under cosine, L2-normalized once, for many
+    /// [`Self::exact_distance_prepared`] calls. `None` when [`Self::exact_distance`] would return
+    /// `None` for every vector.
+    pub fn prepare_exact_query(&self, query: &[f32]) -> Option<Vec<f32>> {
+        let mut q = Vec::new();
+        validate_and_prep_vec_into(query, self.dim, self.metric == DistanceMetric::Cosine, &mut q)
+            .ok()?
+            .then_some(q)
+    }
+
+    /// [`Self::exact_distance`] for a query from [`Self::prepare_exact_query`]. `scratch` holds
+    /// the normalized `vector` under cosine, so repeated calls do not allocate.
+    pub fn exact_distance_prepared(
+        &self,
+        prepared: &[f32],
+        vector: &[f32],
+        scratch: &mut Vec<f32>,
+    ) -> Option<(f32, f32)> {
+        if prepared.len() != self.dim {
+            return None;
+        }
+        let dist = if self.metric == DistanceMetric::Cosine {
+            if !validate_and_prep_vec_into(vector, self.dim, true, scratch).ok()? {
+                return None;
+            }
+            dist_f32(prepared, scratch.as_slice(), self.metric)
+        } else {
+            if vector.len() != self.dim || vector.iter().any(|x| !x.is_finite()) {
+                return None;
+            }
+            dist_f32(prepared, vector, self.metric)
+        };
+        Some((dist, distance_to_similarity(dist, self.metric)))
     }
 
     /// Top-K nearest-neighbor search with optional inline ACORN-style tenant pre-filter.
@@ -11393,6 +11533,242 @@ mod tests {
             let (all_hits, _) = idx.search_with_stats(&q, 5, 2, None).unwrap();
             assert_eq!(all_hits.len(), 2, "{tag}: None returns both untenanted and tenanted");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A query prepared once gives the same distances as `exact_distance`, for every metric,
+    /// with one scratch buffer reused across vectors, and rejects what `exact_distance` rejects.
+    #[test]
+    fn exact_distance_prepared_matches_exact_distance() {
+        let dir = std::env::temp_dir().join(format!(
+            "tivf_exact_prepared_{}",
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let items: Vec<IvfVectorItem> = (0..4u8)
+            .map(|i| {
+                let mut v = vec![0.1f32; 4];
+                v[usize::from(i)] = 1.0;
+                IvfVectorItem {
+                    trace_id: TraceId([i + 1; 16]),
+                    span_id: SpanId([i + 1; 8]),
+                    tenant_id: String::new(),
+                    vector: v,
+                }
+            })
+            .collect();
+        let query = [0.3f32, -2.0, 0.7, 1.5];
+        let vectors = [
+            vec![1.0f32, 2.0, 3.0, 4.0],
+            vec![-0.5, 0.25, 8.0, 0.0],
+            vec![3.0, -1.0, 0.0, 2.0],
+        ];
+        for (tag, metric) in [
+            ("cos", DistanceMetric::Cosine),
+            ("l2", DistanceMetric::L2),
+            ("dot", DistanceMetric::Dot),
+        ] {
+            let cfg = IvfBuildConfig {
+                dim: 4,
+                metric,
+                nlist: 2,
+                ..Default::default()
+            };
+            let idx =
+                IvfVectorIndex::build_and_save(&items, &cfg, &dir.join(format!("{tag}.tivf")))
+                    .unwrap();
+            let prepared = idx.prepare_exact_query(&query).expect("finite query");
+            let mut scratch = Vec::new();
+            for v in &vectors {
+                let (want_d, want_s) = idx.exact_distance(&query, v).unwrap();
+                let (got_d, got_s) = idx.exact_distance_prepared(&prepared, v, &mut scratch).unwrap();
+                assert!((want_d - got_d).abs() <= 1e-6, "{tag}: distance {got_d} vs {want_d}");
+                assert!((want_s - got_s).abs() <= 1e-6, "{tag}: similarity {got_s} vs {want_s}");
+            }
+            assert!(idx.exact_distance_prepared(&prepared, &[1.0, 2.0], &mut scratch).is_none());
+            assert!(
+                idx.exact_distance_prepared(&prepared, &[f32::NAN, 0.0, 0.0, 0.0], &mut scratch)
+                    .is_none()
+            );
+            assert!(idx.prepare_exact_query(&[1.0, 2.0]).is_none());
+        }
+        let cfg = IvfBuildConfig {
+            dim: 4,
+            metric: DistanceMetric::Cosine,
+            nlist: 2,
+            ..Default::default()
+        };
+        let idx = IvfVectorIndex::build_and_save(&items, &cfg, &dir.join("zero.tivf")).unwrap();
+        assert!(
+            idx.prepare_exact_query(&[0.0; 4]).is_none(),
+            "a zero-norm cosine query has no distance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Masked vectors set `needs_rebuild` once their share passes the threshold. Search skips
+    /// them and widens its probes, so `k` live results still come back.
+    #[test]
+    fn masked_vectors_set_needs_rebuild_and_search_still_returns_k_live_hits() {
+        assert!(!masked_share_exceeds(0, 0, 200));
+        assert!(!masked_share_exceeds(7, 0, 200));
+        assert!(!masked_share_exceeds(20, 100, 200));
+        assert!(masked_share_exceeds(21, 100, 200));
+        assert!(masked_share_exceeds(u64::MAX, u64::MAX, 999));
+        assert!(!masked_share_exceeds(u64::MAX, u64::MAX, 1000));
+
+        let pack = |tid: TraceId, sid: SpanId| {
+            let mut key = [0u8; 24];
+            key[..16].copy_from_slice(&tid.0);
+            key[16..].copy_from_slice(&sid.0);
+            key
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "tivf_masked_rebuild_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let items = make_clustered_dataset(200, 16, 1, 0x5EED);
+        for (tag, rabitq_bits) in [("tiv1", IvfQuantBits::Bits1), ("tiv2", IvfQuantBits::Bits4)] {
+            let cfg = IvfBuildConfig {
+                dim: 16,
+                metric: DistanceMetric::Cosine,
+                nlist: 8,
+                rabitq_bits,
+                ..IvfBuildConfig::default()
+            };
+            let path = dir.join(format!("{tag}.tivf"));
+            let idx = IvfVectorIndex::build_and_save(&items, &cfg, &path).unwrap();
+            let sum = idx.summary();
+            assert_eq!(sum.masked_vectors, 0, "{tag}");
+            assert!(!sum.needs_rebuild, "{tag}");
+
+            let tenth: HashSet<[u8; 24]> = items[..20]
+                .iter()
+                .map(|it| pack(it.trace_id, it.span_id))
+                .collect();
+            idx.mark_deleted_packed(&tenth);
+            let sum = idx.summary();
+            assert_eq!(sum.masked_vectors, 20, "{tag}");
+            assert!(
+                !sum.needs_rebuild && !idx.needs_rebuild(),
+                "{tag}: 10% masked is under the default 20% threshold"
+            );
+
+            let masked: HashSet<[u8; 24]> = items[..120]
+                .iter()
+                .map(|it| pack(it.trace_id, it.span_id))
+                .collect();
+            idx.mark_deleted_packed(&masked);
+            let sum = idx.summary();
+            assert_eq!(sum.masked_vectors, 120, "{tag}");
+            assert!(
+                sum.needs_rebuild && idx.needs_rebuild(),
+                "{tag}: 60% masked is above the default 20% threshold"
+            );
+
+            let (hits, _) = idx.search_with_stats(&items[0].vector, 30, 1, None).unwrap();
+            assert_eq!(hits.len(), 30, "{tag}: probes widen until k live vectors are found");
+            assert!(
+                hits.iter().all(|h| !masked.contains(&pack(h.trace_id, h.span_id))),
+                "{tag}: a masked vector was returned"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A compaction that matches nothing unmasks the ids and traces the file does not hold, so
+    /// they stop counting toward `needs_rebuild`. A compaction that removes vectors leaves the
+    /// old handle's masks in place for readers that still hold it. A remote index never
+    /// reports `needs_rebuild`, because its masks are not checked against the file.
+    #[test]
+    fn compaction_unmasks_ids_absent_from_the_file_and_remote_never_needs_rebuild() {
+        let pack = |tid: TraceId, sid: SpanId| {
+            let mut key = [0u8; 24];
+            key[..16].copy_from_slice(&tid.0);
+            key[16..].copy_from_slice(&sid.0);
+            key
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "tivf_unmask_absent_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let items = make_clustered_dataset(100, 16, 1, 0x0AB5);
+        let cfg = IvfBuildConfig {
+            dim: 16,
+            metric: DistanceMetric::Cosine,
+            nlist: 4,
+            ..IvfBuildConfig::default()
+        };
+        let path = dir.join("absent.tivf");
+        let out_path = dir.join("absent_out.tivf");
+        let idx = IvfVectorIndex::build_and_save(&items, &cfg, &path).unwrap();
+
+        // 50 ids and one trace that the file does not hold: half the index.
+        let absent: HashSet<[u8; 24]> = (0..50)
+            .map(|_| pack(TraceId::new_random(), SpanId::new_random()))
+            .collect();
+        let absent_traces: HashSet<TraceId> = [TraceId::new_random()].into_iter().collect();
+        idx.mark_deleted_packed(&absent);
+        idx.mark_deleted_traces(&absent_traces);
+        assert_eq!(idx.summary().masked_vectors, 50);
+        assert!(idx.needs_rebuild(), "masks count until the file is checked");
+
+        let res = idx
+            .compact_excluding_ids_and_traces(&HashSet::new(), &HashSet::new(), &out_path)
+            .unwrap();
+        assert!(matches!(res, Some(None)), "nothing matched, so the file is kept");
+        let sum = idx.summary();
+        assert_eq!(sum.masked_vectors, 0, "ids the file does not hold are unmasked");
+        assert!(!sum.needs_rebuild && !idx.needs_rebuild());
+        assert!(
+            idx.deleted_traces.read().unwrap().is_empty(),
+            "traces the file does not hold are unmasked"
+        );
+        let (hits, _) = idx.search_with_stats(&items[0].vector, 10, 4, None).unwrap();
+        assert_eq!(hits.len(), 10, "every vector in the file is still served");
+
+        // Ten of these ids are in the file, so the compaction removes them and rebuilds.
+        let present: HashSet<[u8; 24]> = items[..10]
+            .iter()
+            .map(|it| pack(it.trace_id, it.span_id))
+            .collect();
+        let mixed: HashSet<[u8; 24]> = present.union(&absent).copied().collect();
+        idx.mark_deleted_packed(&mixed);
+        let rebuilt = idx
+            .compact_excluding_ids_and_traces(&HashSet::new(), &HashSet::new(), &out_path)
+            .unwrap()
+            .expect("vectors survive the compaction")
+            .expect("ten vectors match, so the file is rewritten");
+        assert_eq!(rebuilt.len(), 90);
+        assert_eq!(rebuilt.summary().masked_vectors, 0);
+        assert_eq!(
+            idx.summary().masked_vectors,
+            60,
+            "the replaced handle keeps every mask for readers that still hold it"
+        );
+        let (hits, _) = idx.search_with_stats(&items[0].vector, 100, 4, None).unwrap();
+        assert!(
+            hits.iter().all(|h| !present.contains(&pack(h.trace_id, h.span_id))),
+            "the replaced handle must not serve a masked vector"
+        );
+
+        // A remote copy of the original file: masks are counted but never checked.
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFsObjectStore::new(dir.join("obj")).unwrap());
+        let file_len =
+            IvfVectorIndex::publish_file_to_object_store(&path, store.as_ref(), "absent.tivf")
+                .unwrap();
+        let remote = IvfVectorIndex::open_remote("absent.tivf", file_len, store).unwrap();
+        remote.mark_deleted_packed(&mixed);
+        let sum = remote.summary();
+        assert!(sum.is_remote);
+        assert_eq!(sum.masked_vectors, 60);
+        assert!(
+            !sum.needs_rebuild && !remote.needs_rebuild(),
+            "a remote index never reports needs_rebuild"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

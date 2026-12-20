@@ -875,9 +875,11 @@ fn run_soak(opts: &SoakOpts) -> Result<String, String> {
 
     let total_q = all_lats.len();
     let qps = (total_q as f64) / elapsed_s;
+    let git_sha = report_git_sha_json();
     let report = format!(
         "{{\n\
          \x20 \"clients\": {clients},\n\
+         \x20 \"git_sha\": {git_sha},\n\
          \x20 \"duration_s\": {elapsed_s:.3},\n\
          \x20 \"query_cache\": false,\n\
          \x20 \"errors\": {total_errors},\n\
@@ -922,8 +924,21 @@ fn run_soak(opts: &SoakOpts) -> Result<String, String> {
         percentile(&rrf_lats, 0.95),
         percentile(&rrf_lats, 0.99),
     );
+    // Close the database (the last handle: every worker thread has been joined) before its
+    // directory is removed.
+    drop(db);
     let _ = fs::remove_dir_all(&data_dir);
     Ok(report)
+}
+
+/// The report's `git_sha` value as JSON: the commit this binary was built from (set by
+/// `build.rs`), so a committed report can be tied to the version of the checks above, or `null`
+/// when the build had no commit to record.
+fn report_git_sha_json() -> String {
+    match trajectdb::engine::BUILD_GIT_SHA {
+        "unknown" | "" => "null".to_string(),
+        sha => format!("\"{sha}\""),
+    }
 }
 
 #[cfg(test)]
@@ -1254,6 +1269,26 @@ mod tests {
         let _ = fs::remove_dir_all(&clean.data_dir);
         let report = res.expect("soak without the fault must pass");
         assert!(report.contains("\"errors\": 0"), "{report}");
+        // The report names the commit the binary was built from as a full 40-hex commit id, or
+        // null without one.
+        let git_sha = report
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("\"git_sha\": "))
+            .and_then(|v| v.strip_suffix(','))
+            .unwrap_or_else(|| panic!("the report must carry git_sha: {report}"));
+        let full_sha =
+            |s: &str| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let built = trajectdb::engine::BUILD_GIT_SHA;
+        if git_sha == "null" {
+            assert!(!full_sha(built), "the build records {built} but the report says null");
+        } else {
+            let sha = git_sha
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("git_sha must be a string or null: {git_sha}"));
+            assert!(full_sha(sha), "git_sha must be a full commit id: {sha}");
+            assert_eq!(sha, built);
+        }
 
         let faulted = tra137_soak_opts("fault", true);
         let res = run_soak(&faulted);

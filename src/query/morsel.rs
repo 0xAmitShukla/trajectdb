@@ -417,7 +417,12 @@ pub fn run_scoped<F>(num_tasks: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
-    ScopedWorkerPool::global().run_scoped(num_tasks, f);
+    // Pool workers evaluate custom-table aggregates for the caller, so they inherit whether the
+    // caller applies a replicated log entry (see `ct_int_expr_legacy`).
+    let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
+        crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
+    });
 }
 
 /// Run `f(task_idx)` for `task_idx in 0..num_tasks` on the global persistent [`ScopedWorkerPool`],
@@ -429,13 +434,16 @@ pub fn run_scoped_limited<F>(max_workers: usize, num_tasks: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
+    // Same inheritance as `run_scoped`.
+    let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let task = |idx: usize| crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx));
     let cpu_pool = ScopedWorkerPool::global();
     if max_workers > cpu_pool.worker_count.saturating_add(1)
         && num_tasks > cpu_pool.worker_count.saturating_add(1)
     {
-        ScopedWorkerPool::io_global().run_scoped_limited(max_workers, num_tasks, f);
+        ScopedWorkerPool::io_global().run_scoped_limited(max_workers, num_tasks, task);
     } else {
-        cpu_pool.run_scoped_limited(max_workers, num_tasks, f);
+        cpu_pool.run_scoped_limited(max_workers, num_tasks, task);
     }
 }
 

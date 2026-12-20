@@ -328,7 +328,12 @@ fn test_tra40_case_d_chmod_000_segment_and_table_dir_fail_closed_and_recover_aft
     // Detect uid 0 (root ignores chmod 000) explicitly so it never silently passes as a no-op!
     if fs::File::open(&seg1).is_ok() {
         let _ = fs::set_permissions(&seg1, fs::Permissions::from_mode(orig_seg_mode));
-        eprintln!("SKIPPED test_tra40_case_d: running as root (uid 0 ignores chmod 000)");
+        // Panics under TDB_STRICT_SKIPS=1; otherwise prints one skip line.
+        crate::require::require_or_skip(
+            crate::require::Capability::NonRoot,
+            "chmod 000 did not block reading the segment (running as root?), so the \
+             chmod 000 fail-closed paths were not checked",
+        );
         return;
     }
 
@@ -671,6 +676,122 @@ fn test_tra40_unavailable_table_blocks_queries_rename_export_and_import() {
     assert_eq!(fs::read(&wal_path).unwrap(), orig_wal);
 }
 
+/// A table whose directory is gone after rows were flushed into it, and whose WAL rows start
+/// after those rows, is held unavailable at open instead of opening with only the WAL rows. Its
+/// WAL is left byte-identical, `CREATE TABLE` onto it is refused, and creating the directory
+/// empty (the documented way to accept the loss) opens it with the WAL rows.
+#[test]
+fn missing_table_directory_after_a_flush_holds_the_table_unavailable() {
+    let dir = TempDir::new("missing_dir_wal");
+    {
+        let store = CustomTableStore::open(&dir.0)
+            .unwrap()
+            .with_memtable_max_rows(1_000);
+        store.create_table(make_schema("t"), false).unwrap();
+        store.create_table(make_schema("keep"), false).unwrap();
+        let batch: Vec<_> = (1..=60).map(row_id).collect();
+        store.insert_rows("t", batch).unwrap();
+        store.flush_table("t").unwrap();
+        store.insert_rows("t", vec![row_id(61)]).unwrap();
+        store.insert_rows("keep", vec![row_id(1)]).unwrap();
+        // No shutdown flush: row 61 stays in the WAL only.
+        std::mem::forget(store);
+    }
+    let ct_root = dir.0.join("custom_tables");
+    let t_dir = ct_root.join("t");
+    assert!(t_dir.join("seg_000001.ctseg").exists(), "fixture: expected a flushed segment");
+    fs::remove_dir_all(&t_dir).unwrap();
+    let wal_before = fs::read(ct_root.join("t.wal")).unwrap();
+
+    let store = CustomTableStore::open(&dir.0).unwrap();
+    let held = store
+        .ensure_no_unavailable_tables("check")
+        .expect_err("a table whose flushed rows are gone must be held unavailable");
+    assert!(held.to_string().ends_with(": t"), "{held}");
+    let create_err = store
+        .create_table(make_schema("t"), true)
+        .expect_err("CREATE TABLE onto the held table must be refused");
+    assert!(create_err.to_string().contains("unavailable"), "{create_err}");
+    assert!(create_err.to_string().contains("is missing"), "{create_err}");
+    assert_eq!(store.scan_rows("keep", false).unwrap().len(), 1, "siblings still open");
+    drop(store);
+    assert_eq!(fs::read(ct_root.join("t.wal")).unwrap(), wal_before);
+    assert!(!t_dir.exists(), "the open must not recreate the directory");
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let sel_err = db
+            .query("SELECT count() FROM t")
+            .expect_err("SELECT must not return 0 or 1 rows for the held table");
+        assert!(sel_err.to_string().contains("unavailable"), "{sel_err}");
+        assert_eq!(
+            db.query("SELECT count() FROM keep").unwrap().rows[0][0].as_i64(),
+            Some(1)
+        );
+    }
+    assert_eq!(fs::read(ct_root.join("t.wal")).unwrap(), wal_before);
+
+    // Accepting the loss: an empty directory opens the table with the row in its WAL.
+    fs::create_dir_all(&t_dir).unwrap();
+    let store = CustomTableStore::open(&dir.0).unwrap();
+    store.ensure_no_unavailable_tables("after resolve").unwrap();
+    assert_eq!(store.scan_rows("t", false).unwrap().len(), 1);
+}
+
+/// The catalog entry written by a statement after a flush records the flushed sequence, so a
+/// table whose directory is gone is held even when its WAL holds no row.
+#[test]
+fn missing_table_directory_after_ddl_holds_the_table_unavailable() {
+    let dir = TempDir::new("missing_dir_ddl");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        db.query("CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO t VALUES (1), (2), (3)").unwrap();
+        // SQL `FLUSH` flushes span memtables only; a custom table's rows leave its WAL when the
+        // table itself is flushed.
+        db.custom_tables().flush_table("t").unwrap();
+        db.query("ALTER TABLE t MODIFY COMMENT 'after flush'").unwrap();
+    }
+    let t_dir = dir.0.join("custom_tables").join("t");
+    assert!(t_dir.is_dir(), "fixture: custom_tables/t/ must exist");
+    assert!(t_dir.join("seg_000001.ctseg").exists(), "fixture: expected a flushed segment");
+    fs::remove_dir_all(&t_dir).unwrap();
+
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+    let sel_err = db
+        .query("SELECT count() FROM t")
+        .expect_err("SELECT must not return 0 rows for a table whose segments are gone");
+    assert!(sel_err.to_string().contains("unavailable"), "{sel_err}");
+    assert!(sel_err.to_string().contains("flushed through sequence"), "{sel_err}");
+}
+
+/// Controls: a table that was never flushed keeps every row in its WAL, so it opens with those
+/// rows when its directory is missing (a file-based copy can drop an empty directory), and a
+/// catalog entry with no files at all opens as an empty table.
+#[test]
+fn missing_directory_of_a_never_flushed_table_opens_with_its_wal_rows() {
+    let dir = TempDir::new("missing_dir_ctl");
+    {
+        let store = CustomTableStore::open(&dir.0).unwrap();
+        store.create_table(make_schema("w"), false).unwrap();
+        store.create_table(make_schema("e"), false).unwrap();
+        for n in 1..=3 {
+            store.insert_rows("w", vec![row_id(n)]).unwrap();
+        }
+        std::mem::forget(store);
+    }
+    let ct_root = dir.0.join("custom_tables");
+    fs::remove_dir_all(ct_root.join("w")).unwrap();
+    fs::remove_dir_all(ct_root.join("e")).unwrap();
+    fs::remove_file(ct_root.join("e.wal")).unwrap();
+
+    let store = CustomTableStore::open(&dir.0).unwrap();
+    store.ensure_no_unavailable_tables("control").unwrap();
+    assert_eq!(store.scan_rows("w", false).unwrap().len(), 3);
+    assert_eq!(store.scan_rows("e", false).unwrap().len(), 0);
+}
+
 /// Name -> bytes of the regular files directly inside `dir`.
 fn file_bytes(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
@@ -789,4 +910,349 @@ fn test_tra40_unavailable_table_blocks_multi_raft_snapshot_export_and_install() 
     let reopened = CustomTableStore::open(&dir.0).unwrap();
     assert!(reopened.ensure_no_unavailable_tables("reopen").is_err());
     assert_eq!(fs::read(ct_root.join("t.wal")).unwrap(), root_before["t.wal"]);
+}
+
+/// CREATE TABLE, INSERT, then a flush and nothing else leaves the WAL empty, so only the catalog
+/// can show that rows were flushed into the directory. The first flush records that, so when
+/// the directory is lost the table is held unavailable instead of opening with 0 rows: after
+/// `flush_table`, and after `flush_all` (clean shutdown, `SYSTEM FLUSH LOGS`).
+#[test]
+fn missing_table_directory_after_only_a_flush_holds_the_table_unavailable() {
+    for mode in ["flush_table", "flush_all"] {
+        let dir = TempDir::new(&format!("missing_dir_only_{mode}"));
+        {
+            let store = CustomTableStore::open(&dir.0).unwrap();
+            store.create_table(make_schema("t"), false).unwrap();
+            store
+                .insert_rows("t", (1..=3).map(row_id).collect())
+                .unwrap();
+            if mode == "flush_all" {
+                store.flush_all().unwrap();
+            } else {
+                store.flush_table("t").unwrap();
+            }
+        }
+        let ct_root = dir.0.join("custom_tables");
+        let t_dir = ct_root.join("t");
+        assert!(
+            fs::read_dir(&t_dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with(".ctseg")),
+            "{mode}: fixture: expected a flushed segment"
+        );
+        fs::remove_dir_all(&t_dir).unwrap();
+
+        let store = CustomTableStore::open(&dir.0).unwrap();
+        let held = store
+            .ensure_no_unavailable_tables("check")
+            .expect_err("a flushed table whose directory is gone must be held unavailable");
+        assert!(held.to_string().ends_with(": t"), "{mode}: {held}");
+        let create_err = store
+            .create_table(make_schema("t"), true)
+            .expect_err("CREATE TABLE onto the held table must be refused");
+        assert!(
+            create_err.to_string().contains("flushed through sequence"),
+            "{mode}: {create_err}"
+        );
+        drop(store);
+        assert!(!t_dir.exists(), "{mode}: the open must not recreate the directory");
+
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        let sel_err = db
+            .query("SELECT count() FROM t")
+            .expect_err("SELECT must not return 0 rows for a table whose segments are gone");
+        assert!(sel_err.to_string().contains("unavailable"), "{mode}: {sel_err}");
+    }
+}
+
+/// Name -> bytes of the custom-table catalog files in `ct_root`: `catalog.json` and the
+/// `tables-*.ddl` records written after its last checkpoint.
+fn catalog_files(ct_root: &Path) -> BTreeMap<String, Vec<u8>> {
+    file_bytes(ct_root)
+        .into_iter()
+        .filter(|(name, _)| {
+            name == "catalog.json" || (name.starts_with("tables-") && name.ends_with(".ddl"))
+        })
+        .collect()
+}
+
+/// Put back exactly the catalog files in `saved`, removing any catalog record written since.
+fn restore_catalog_files(ct_root: &Path, saved: &BTreeMap<String, Vec<u8>>) {
+    for name in catalog_files(ct_root).keys() {
+        if !saved.contains_key(name) {
+            fs::remove_file(ct_root.join(name)).unwrap();
+        }
+    }
+    for (name, bytes) in saved {
+        fs::write(ct_root.join(name), bytes).unwrap();
+    }
+}
+
+/// A flush whose catalog record is missing (a crash between the flush's manifest and that
+/// record, or a flush by an earlier release that wrote no such record) leaves rows only in the
+/// table directory, with an empty WAL and a catalog entry at sequence 1. The next open that
+/// finds the directory writes the record from the manifest, so a later loss of the directory
+/// holds the table unavailable instead of opening it with 0 rows.
+#[test]
+fn flush_missing_its_catalog_record_is_recorded_at_the_next_open() {
+    let dir = TempDir::new("flush_record_at_open");
+    let ct_root = dir.0.join("custom_tables");
+    {
+        let store = CustomTableStore::open(&dir.0).unwrap();
+        store.create_table(make_schema("t"), false).unwrap();
+        store
+            .insert_rows("t", (1..=3).map(row_id).collect())
+            .unwrap();
+        let before_flush = catalog_files(&ct_root);
+        assert!(
+            before_flush.contains_key("catalog.json"),
+            "fixture: CREATE TABLE must write catalog.json"
+        );
+        store.flush_table("t").unwrap();
+        drop(store);
+        // The catalog files as a flush without its catalog record leaves them.
+        restore_catalog_files(&ct_root, &before_flush);
+    }
+    let t_dir = ct_root.join("t");
+    assert!(
+        fs::read_dir(&t_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".ctseg")),
+        "fixture: expected a flushed segment"
+    );
+    assert!(
+        parse_wal_frame_offsets(&fs::read(ct_root.join("t.wal")).unwrap()).is_empty(),
+        "fixture: the flush must leave t.wal without frames"
+    );
+    let restored = catalog_files(&ct_root);
+
+    // Opening the store alone writes nothing: a read-only opener shares the directory.
+    {
+        let store = CustomTableStore::open(&dir.0).unwrap();
+        store.ensure_no_unavailable_tables("store open").unwrap();
+        assert_eq!(store.scan_rows("t", false).unwrap().len(), 3);
+    }
+    assert_eq!(catalog_files(&ct_root), restored, "a bare store open must not write the catalog");
+
+    // The server open finds the directory: every row is there, and the flush is now recorded.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+        assert_eq!(
+            db.query("SELECT count() FROM t").unwrap().rows[0][0].as_i64(),
+            Some(3)
+        );
+    }
+    assert_ne!(
+        catalog_files(&ct_root),
+        restored,
+        "the open must write a catalog record of the flush"
+    );
+
+    fs::remove_dir_all(&t_dir).unwrap();
+    let store = CustomTableStore::open(&dir.0).unwrap();
+    let held = store
+        .ensure_no_unavailable_tables("check")
+        .expect_err("a flushed table whose directory is gone must be held unavailable");
+    assert!(held.to_string().ends_with(": t"), "{held}");
+    let create_err = store
+        .create_table(make_schema("t"), true)
+        .expect_err("CREATE TABLE onto the held table must be refused");
+    assert!(
+        create_err.to_string().contains("flushed through sequence"),
+        "{create_err}"
+    );
+    drop(store);
+    assert!(!t_dir.exists(), "the open must not recreate the directory");
+
+    // Control: a flush that wrote its catalog record is not recorded again at open.
+    let ctl = TempDir::new("flush_record_at_open_ctl");
+    let ctl_root = ctl.0.join("custom_tables");
+    {
+        let store = CustomTableStore::open(&ctl.0).unwrap();
+        store.create_table(make_schema("t"), false).unwrap();
+        store.insert_rows("t", vec![row_id(1)]).unwrap();
+        store.flush_table("t").unwrap();
+    }
+    let after_flush = catalog_files(&ctl_root);
+    for _ in 0..2 {
+        let store = CustomTableStore::open(&ctl.0).unwrap();
+        store.record_unrecorded_flushes();
+        assert_eq!(store.scan_rows("t", false).unwrap().len(), 1);
+        drop(store);
+        assert_eq!(
+            catalog_files(&ctl_root),
+            after_flush,
+            "a recorded flush must not be recorded again at open"
+        );
+    }
+}
+
+const SNAPSHOT_CHILD_SRC_ENV: &str = "TRAJECTDB_TEST_CT_SNAPSHOT_SRC";
+const SNAPSHOT_CHILD_DST_ENV: &str = "TRAJECTDB_TEST_CT_SNAPSHOT_DST";
+
+/// The Multi-Raft snapshot chunks of the store at `src`.
+fn snapshot_chunks_of(src: &Path) -> Vec<String> {
+    let store = CustomTableStore::open(src).unwrap();
+    let mut chunks = Vec::new();
+    store
+        .stream_snapshot_chunks(64 * 1024, |c| {
+            chunks.push(c);
+            Ok(())
+        })
+        .unwrap();
+    chunks
+}
+
+/// Child process of
+/// [`snapshot_install_stopped_after_its_deletes_can_be_installed_again`]: installs the
+/// snapshot of the source store into the destination with one crash point armed. Run directly
+/// by the test harness, it does nothing.
+#[test]
+fn snapshot_install_crash_child() {
+    let (Some(src), Some(dst)) = (
+        std::env::var_os(SNAPSHOT_CHILD_SRC_ENV),
+        std::env::var_os(SNAPSHOT_CHILD_DST_ENV),
+    ) else {
+        return;
+    };
+    let chunks = snapshot_chunks_of(Path::new(&src));
+    let store = CustomTableStore::open(Path::new(&dst)).unwrap();
+    for c in &chunks {
+        store.import_snapshot_chunk_bytes(c.as_bytes()).unwrap();
+    }
+    panic!("the armed crash point was not reached");
+}
+
+/// A snapshot install deletes the old tables' files before it writes the new catalog. A crash
+/// in between leaves the old catalog naming a flushed table whose directory is gone, so the
+/// next open holds that table unavailable. The leader's snapshot replaces every table, so that
+/// hold must not refuse the next install: it succeeds, clears the hold and survives a reopen.
+#[test]
+fn snapshot_install_stopped_after_its_deletes_can_be_installed_again() {
+    let src = TempDir::new("snap_crash_src");
+    {
+        let store = CustomTableStore::open(&src.0).unwrap();
+        store.create_table(make_schema("t"), false).unwrap();
+        store
+            .insert_rows("t", vec![row_id(7), row_id(8), row_id(9)])
+            .unwrap();
+    }
+    let dst = TempDir::new("snap_crash_dst");
+    {
+        let store = CustomTableStore::open(&dst.0).unwrap();
+        store.create_table(make_schema("old"), false).unwrap();
+        store.insert_rows("old", vec![row_id(1), row_id(2)]).unwrap();
+        store.flush_table("old").unwrap();
+    }
+    let ct_root = dst.0.join("custom_tables");
+    assert!(ct_root.join("old").is_dir(), "fixture: custom_tables/old/ must exist");
+
+    let point = "custom_tables_reset_after_deletes";
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::snapshot_install_crash_child"),
+        None => "snapshot_install_crash_child".to_string(),
+    };
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env(SNAPSHOT_CHILD_SRC_ENV, &src.0)
+        .env(SNAPSHOT_CHILD_DST_ENV, &dst.0)
+        .env(trajectdb::fault_hooks::ABORT_AT_ENV, point)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains(&format!("crash point '{point}' reached")),
+        "the child must abort at '{point}'; status {:?}, stderr: {stderr}",
+        out.status
+    );
+    assert!(!ct_root.join("old").exists(), "the child deleted old/ before the crash");
+    assert!(!ct_root.join("old.wal").exists(), "the child deleted old.wal before the crash");
+
+    let store = CustomTableStore::open(&dst.0).unwrap();
+    let held = store
+        .ensure_no_unavailable_tables("after crash")
+        .expect_err("the old catalog names `old`, whose directory is gone");
+    assert!(held.to_string().ends_with(": old"), "{held}");
+    // The leader side still refuses to export a snapshot that would leave `old` out.
+    assert!(store.stream_snapshot_chunks(64 * 1024, |_| Ok(())).is_err());
+
+    store
+        .ensure_snapshot_install_allowed("Multi-Raft snapshot install")
+        .unwrap();
+    for c in snapshot_chunks_of(&src.0) {
+        store.import_snapshot_chunk_bytes(c.as_bytes()).unwrap();
+    }
+    store.ensure_no_unavailable_tables("after reinstall").unwrap();
+    assert_eq!(store.scan_rows("t", false).unwrap().len(), 3);
+    assert!(store.scan_rows("old", false).is_err(), "`old` is not in the snapshot");
+    drop(store);
+
+    let reopened = CustomTableStore::open(&dst.0).unwrap();
+    reopened.ensure_no_unavailable_tables("reopen").unwrap();
+    assert_eq!(reopened.scan_rows("t", false).unwrap().len(), 3);
+}
+
+/// `import_state_bytes` (the whole-state snapshot form) clears a hold that only guards a
+/// missing directory, as the chunked install does, but still refuses, before touching any
+/// file, while another table is held because its catalog entry is corrupt.
+#[test]
+fn whole_state_import_clears_only_missing_directory_holds() {
+    let src = TempDir::new("state_src");
+    let state = {
+        let store = CustomTableStore::open(&src.0).unwrap();
+        store.create_table(make_schema("t"), false).unwrap();
+        store.insert_rows("t", vec![row_id(7), row_id(8)]).unwrap();
+        store.export_state_bytes().unwrap()
+    };
+
+    // The files an install leaves when it stops after deleting the old table's files.
+    let dst = TempDir::new("state_dst");
+    {
+        let store = CustomTableStore::open(&dst.0).unwrap();
+        store.create_table(make_schema("old"), false).unwrap();
+        store.insert_rows("old", vec![row_id(1)]).unwrap();
+        store.flush_table("old").unwrap();
+    }
+    let ct_root = dst.0.join("custom_tables");
+    fs::remove_dir_all(ct_root.join("old")).unwrap();
+    fs::remove_file(ct_root.join("old.wal")).unwrap();
+
+    let store = CustomTableStore::open(&dst.0).unwrap();
+    assert!(store.ensure_no_unavailable_tables("fixture").is_err());
+    store.import_state_bytes(&state).unwrap();
+    store.ensure_no_unavailable_tables("after import").unwrap();
+    assert_eq!(store.scan_rows("t", false).unwrap().len(), 2);
+    drop(store);
+    let reopened = CustomTableStore::open(&dst.0).unwrap();
+    reopened.ensure_no_unavailable_tables("reopen").unwrap();
+    assert_eq!(reopened.scan_rows("t", false).unwrap().len(), 2);
+    drop(reopened);
+
+    // A corrupt catalog entry is not cleared by an import: it refuses with every file untouched.
+    let bad = TempDir::new("state_bad");
+    {
+        let store = CustomTableStore::open(&bad.0).unwrap();
+        store.create_table(make_schema("c"), false).unwrap();
+        store.insert_rows("c", vec![row_id(1)]).unwrap();
+    }
+    let bad_root = bad.0.join("custom_tables");
+    let cat_path = bad_root.join("catalog.json");
+    let orig_cat = fs::read_to_string(&cat_path).unwrap();
+    let bad_cat = orig_cat.replace("\"UInt64\"", "\"TotallyInvalidType\"");
+    assert_ne!(bad_cat, orig_cat, "fixture: expected UInt64 in catalog.json: {orig_cat}");
+    fs::write(&cat_path, &bad_cat).unwrap();
+    let node = CustomTableStore::open(&bad.0).unwrap();
+    let before = file_bytes(&bad_root);
+    let err = node
+        .import_state_bytes(&state)
+        .expect_err("a corrupt-entry hold must refuse the import");
+    assert!(err.to_string().contains("unavailable"), "{err}");
+    assert_eq!(file_bytes(&bad_root), before, "custom_tables/ files must be untouched");
+    let chunk_err = node
+        .import_snapshot_chunk_bytes(br#"{"v":2,"reset":true,"schemas":[]}"#)
+        .expect_err("a corrupt-entry hold must refuse a reset chunk");
+    assert!(chunk_err.to_string().contains("unavailable"), "{chunk_err}");
+    assert_eq!(file_bytes(&bad_root), before, "custom_tables/ files must be untouched");
 }

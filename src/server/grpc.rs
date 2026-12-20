@@ -1,7 +1,7 @@
 //! Native Zero-Dependency HTTP/2 (RFC 7540) + HPACK (RFC 7541) + gRPC Server (`:4317`).
 //!
 //! Speaks standard wire-level **gRPC over HTTP/2 (`h2c` prior knowledge & TLS 1.3 ALPN `h2`)**
-//! with ZERO `tokio`/`tonic`/`hyper` transitive bloat and ZERO CVEs:
+//! with ZERO `tokio`/`tonic`/`hyper` transitive bloat:
 //! 1. **OTLP/gRPC (`:4317`)** — `/opentelemetry.proto.collector.trace.v1.TraceService/Export`
 //!    Direct binary Protobuf `ExportTraceServiceRequest` ingestion into TrajectDB's Group Commit WAL!
 //! 2. **Apache Arrow Flight & Flight SQL gRPC** — `/arrow.flight.protocol.FlightService/{GetFlightInfo,DoGet,GetSchema,ListFlights,Handshake}`
@@ -251,7 +251,9 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
 
     let (tx, rx) = mpsc::sync_channel::<GrpcWorkItem>(num_workers * 8);
     let rx = Arc::new(Mutex::new(rx));
-    let (ov_tx, ov_rx) = mpsc::sync_channel::<(OverflowTransport, bool)>(64);
+    // A refused connection keeps its descriptor budget share until the overflow pool closes it.
+    let (ov_tx, ov_rx) =
+        mpsc::sync_channel::<(OverflowTransport, bool, Option<super::ConnPermit>)>(64);
     let ov_rx = Arc::new(Mutex::new(ov_rx));
     let mut worker_joins = Vec::with_capacity(num_workers + 2);
 
@@ -270,39 +272,49 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
         let state_w = flight_state.clone();
         let j = thread::Builder::new()
             .name(format!("trajectdb-grpc-w{wi}"))
-            .spawn(move || loop {
-                let item = {
-                    let Ok(lock) = rx_w.lock() else {
-                        break;
+            .spawn(move || {
+                // Flight SQL queries wait on this shared worker, so the governor keeps at least
+                // half of this pool free of query waits.
+                super::set_thread_wait_class(super::WaitClass::BoundedPool {
+                    pool: super::WorkerPool::Grpc,
+                    size: num_workers,
+                });
+                loop {
+                    let item = {
+                        let Ok(lock) = rx_w.lock() else {
+                            break;
+                        };
+                        match lock.recv() {
+                            Ok(item) => item,
+                            Err(_) => break,
+                        }
                     };
-                    match lock.recv() {
-                        Ok(item) => item,
-                        Err(_) => break,
-                    }
-                };
-                let db_c = db_w.clone();
-                let sd_c = sd_w.clone();
-                let dr_c = dr_w.clone();
-                let reqs_c = reqs_w.clone();
-                let state_c = state_w.clone();
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    let GrpcWorkItem::Prefetched(handoff) = item;
-                    let transport = handoff.transport;
-                    let _ = transport.set_read_timeout(Some(Duration::from_secs(30)));
-                    let _ = transport.set_write_timeout(Some(Duration::from_secs(30)));
-                    handle_h2_connection(
-                        transport,
-                        &db_c,
-                        &sd_c,
-                        &dr_c,
-                        &reqs_c,
-                        &state_c,
-                        idle_timeout,
-                        pre_auth_timeout,
-                        Some(handoff.meta),
-                        handoff.pa_guard,
-                    );
-                }));
+                    let db_c = db_w.clone();
+                    let sd_c = sd_w.clone();
+                    let dr_c = dr_w.clone();
+                    let reqs_c = reqs_w.clone();
+                    let state_c = state_w.clone();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let GrpcWorkItem::Prefetched(handoff) = item;
+                        let transport = handoff.transport;
+                        // Held until the connection below has ended and its socket is closed.
+                        let _fd_permit = handoff.fd_permit;
+                        let _ = transport.set_read_timeout(Some(Duration::from_secs(30)));
+                        let _ = transport.set_write_timeout(Some(Duration::from_secs(30)));
+                        handle_h2_connection(
+                            transport,
+                            &db_c,
+                            &sd_c,
+                            &dr_c,
+                            &reqs_c,
+                            &state_c,
+                            idle_timeout,
+                            pre_auth_timeout,
+                            Some(handoff.meta),
+                            handoff.pa_guard,
+                        );
+                    }));
+                }
             })?;
         worker_joins.push(j);
     }
@@ -324,7 +336,8 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                         Err(_) => break,
                     }
                 };
-                let (transport, preface_already_done) = item;
+                // `reject_grpc_overflow_stream` closes the socket; the permit drops after it.
+                let (transport, preface_already_done, _fd_permit) = item;
                 reject_grpc_overflow_stream(transport, tls_o.as_ref(), preface_already_done);
             })?;
         worker_joins.push(j);
@@ -353,28 +366,49 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                     }
                 }
             };
+            // Whether the last accept attempt found the descriptor budget used up.
+            let mut fd_paused = false;
             while !sd_a.load(Ordering::SeqCst) {
                 let mut made_progress = false;
                 let mut accepted_this_pass = 0usize;
                 while accepted_this_pass < MAX_ACCEPTS_PER_PASS {
+                    // Take the next connection's share of the process descriptor budget before
+                    // accepting it. With the budget used up, leave new clients in the kernel
+                    // backlog and keep driving the connections already accepted.
+                    let Some(fd_admission) = super::fd_admission_now() else {
+                        if !fd_paused {
+                            fd_paused = true;
+                            super::global_fd_budget().note_accept_paused();
+                        }
+                        break;
+                    };
+                    fd_paused = false;
                     match listener.accept() {
                         Ok((stream, peer_addr)) => {
                             made_progress = true;
                             accepted_this_pass += 1;
+                            let (fd_permit, over_fd_budget) = match fd_admission {
+                                super::FdAdmission::Serve(permit) => (permit, false),
+                                super::FdAdmission::Refuse(permit) => (permit, true),
+                            };
                             let peer_ip = peer_addr.ip();
                             let peer_conns = peer_counts.get(&peer_ip).copied().unwrap_or(0);
-                            // Refuse (GOAWAY via the overflow pool) a non-loopback peer that already
+                            // Refuse (GOAWAY via the overflow pool) a connection over the serving
+                            // share of the descriptor budget, and a non-loopback peer that already
                             // holds 25% of the pre-auth gate. Loopback is exempt because sidecar
                             // proxies and local clients all share 127.0.0.1. A flood from loopback
                             // or from a proxy address shared by many clients still cannot crowd out
                             // other peers: a full gate sheds the heaviest peer's oldest connection
                             // first (see `pick_pre_auth_eviction`).
-                            if dr_a.load(Ordering::SeqCst)
+                            if over_fd_budget
+                                || dr_a.load(Ordering::SeqCst)
                                 || (!peer_ip.is_loopback() && peer_conns >= max_per_peer_remote)
                             {
-                                if let Err(mpsc::TrySendError::Full((t, _))) =
-                                    ov_tx.try_send((OverflowTransport::RawTcp(stream), false))
-                                {
+                                if let Err(mpsc::TrySendError::Full((t, _, _))) = ov_tx.try_send((
+                                    OverflowTransport::RawTcp(stream),
+                                    false,
+                                    Some(fd_permit),
+                                )) {
                                     t.close_now();
                                 }
                                 continue;
@@ -395,8 +429,12 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                                     dec_peer(&mut peer_counts, evicted.peer_ip);
                                     drop(evicted);
                                 } else {
-                                    if let Err(mpsc::TrySendError::Full((t, _))) =
-                                        ov_tx.try_send((OverflowTransport::RawTcp(stream), false))
+                                    if let Err(mpsc::TrySendError::Full((t, _, _))) = ov_tx
+                                        .try_send((
+                                            OverflowTransport::RawTcp(stream),
+                                            false,
+                                            Some(fd_permit),
+                                        ))
                                     {
                                         t.close_now();
                                     }
@@ -419,13 +457,15 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                             };
                             let requires_auth = db_a.requires_auth();
                             *peer_counts.entry(peer_ip).or_insert(0) += 1;
-                            pre_auth.push(PreAuthH2Conn::new(
+                            let mut conn = PreAuthH2Conn::new(
                                 transport,
                                 peer_ip,
                                 idle_timeout,
                                 pre_auth_timeout,
                                 requires_auth,
-                            ));
+                            );
+                            conn.fd_permit = Some(fd_permit);
+                            pre_auth.push(conn);
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -473,10 +513,11 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                                     if let Some(g) = h.pa_guard {
                                         g.fetch_sub(1, Ordering::AcqRel);
                                     }
-                                    if let Err(mpsc::TrySendError::Full((t, _))) =
+                                    if let Err(mpsc::TrySendError::Full((t, _, _))) =
                                         ov_tx.try_send((
                                             OverflowTransport::Established(h.transport),
                                             true,
+                                            h.fd_permit,
                                         ))
                                     {
                                         t.close_now();
@@ -530,10 +571,11 @@ pub fn spawn_grpc_server(db: TrajectDb, cfg: GrpcServerConfig) -> Result<GrpcSer
                                     if let Some(g) = h.pa_guard {
                                         g.fetch_sub(1, Ordering::AcqRel);
                                     }
-                                    if let Err(mpsc::TrySendError::Full((t, _))) =
+                                    if let Err(mpsc::TrySendError::Full((t, _, _))) =
                                         ov_tx.try_send((
                                             OverflowTransport::Established(h.transport),
                                             true,
+                                            h.fd_permit,
                                         ))
                                     {
                                         t.close_now();
@@ -602,6 +644,8 @@ struct PreAuthHandoff {
     transport: MaybeTlsStream,
     meta: PreAuthHandoffMeta,
     pa_guard: Option<Arc<AtomicUsize>>,
+    /// The connection's share of the process descriptor budget, held until its socket closes.
+    fd_permit: Option<super::ConnPermit>,
 }
 
 enum GrpcWorkItem {
@@ -975,6 +1019,9 @@ struct PreAuthH2Conn {
     pings_without_rpc: usize,
     zero_progress_control_frames: usize,
     closing_deadline: Option<Instant>,
+    /// The connection's share of the process descriptor budget. Declared after `transport`, so
+    /// the socket closes before the share is given back.
+    fd_permit: Option<super::ConnPermit>,
 }
 
 impl PreAuthH2Conn {
@@ -1012,6 +1059,7 @@ impl PreAuthH2Conn {
             pings_without_rpc: 0,
             zero_progress_control_frames: 0,
             closing_deadline: None,
+            fd_permit: None,
         }
     }
 
@@ -1587,6 +1635,7 @@ impl PreAuthH2Conn {
                 pre_authenticated,
             },
             pa_guard,
+            fd_permit: self.fd_permit,
         })
     }
 
@@ -3539,6 +3588,76 @@ fn send_grpc_error(
     hpack_encode_literal(&mut trailers, "grpc-message", &percent_encode_grpc_msg(msg));
     conn.write_headers_block(stream_id, true, &trailers)?;
     conn.stream.flush()
+}
+
+const GRPC_RETRY_INFO_TYPE_URL: &str = "type.googleapis.com/google.rpc.RetryInfo";
+
+/// Serialized `google.rpc.Status` with one `google.rpc.RetryInfo` detail, for the
+/// `grpc-status-details-bin` trailer. `code` must equal the `grpc-status` trailer.
+fn encode_grpc_status_with_retry_info(code: u32, msg: &str, delay: Duration) -> Vec<u8> {
+    let mut duration = ProtoWriter::new();
+    if delay.as_secs() > 0 {
+        duration.write_varint(1, delay.as_secs());
+    }
+    if delay.subsec_nanos() > 0 {
+        duration.write_varint(2, u64::from(delay.subsec_nanos()));
+    }
+    let mut retry_info = ProtoWriter::new();
+    retry_info.write_message(1, &duration.into_bytes());
+    let mut any = ProtoWriter::new();
+    any.write_string(1, GRPC_RETRY_INFO_TYPE_URL);
+    any.write_bytes(2, &retry_info.into_bytes());
+    let mut status = ProtoWriter::new();
+    status.write_varint(1, u64::from(code));
+    status.write_string(2, msg);
+    status.write_message(3, &any.into_bytes());
+    status.into_bytes()
+}
+
+/// Like [`send_grpc_error`], plus a `grpc-status-details-bin` trailer carrying
+/// `google.rpc.RetryInfo` when `retry_delay` is set. gRPC binary metadata is base64 without
+/// padding.
+fn send_grpc_error_with_retry_info(
+    conn: &mut H2ConnState<'_>,
+    stream_id: u32,
+    code: u32,
+    msg: &str,
+    retry_delay: Option<Duration>,
+) -> std::io::Result<()> {
+    let Some(delay) = retry_delay else {
+        return send_grpc_error(conn, stream_id, code, msg);
+    };
+    let details = encode_grpc_status_with_retry_info(code, msg, delay);
+    let details_b64 = base64_encode(&details);
+    let mut trailers = Vec::with_capacity(192 + details_b64.len());
+    hpack_encode_indexed_status_200(&mut trailers);
+    hpack_encode_literal(&mut trailers, "content-type", "application/grpc");
+    hpack_encode_literal(&mut trailers, "grpc-accept-encoding", "gzip, identity");
+    hpack_encode_literal(&mut trailers, "grpc-status", &code.to_string());
+    hpack_encode_literal(&mut trailers, "grpc-message", &percent_encode_grpc_msg(msg));
+    hpack_encode_literal(
+        &mut trailers,
+        "grpc-status-details-bin",
+        details_b64.trim_end_matches('='),
+    );
+    conn.write_headers_block(stream_id, true, &trailers)?;
+    conn.stream.flush()
+}
+
+/// Answer a failed OTLP `Export` with the OTLP status code for `e` and, for `UNAVAILABLE`,
+/// the server's retry delay.
+fn send_otlp_ingest_error(
+    conn: &mut H2ConnState<'_>,
+    stream_id: u32,
+    e: &DbError,
+) -> std::io::Result<()> {
+    send_grpc_error_with_retry_info(
+        conn,
+        stream_id,
+        otlp_ingest_error_code(e),
+        &e.to_string(),
+        otlp_ingest_retry_delay(e),
+    )
 }
 
 fn pb_find_bytes_field(msg: &[u8], target_field: u32) -> Result<Vec<u8>> {
@@ -9649,6 +9768,7 @@ fn grpc_error_code_for_db(e: &DbError) -> u32 {
         DbError::ResourceExhausted(_) | DbError::PayloadTooLarge(_) => GRPC_RESOURCE_EXHAUSTED,
         DbError::Timeout(_) => GRPC_DEADLINE_EXCEEDED,
         DbError::NotFound(_) => GRPC_NOT_FOUND,
+        DbError::Unavailable { .. } => GRPC_UNAVAILABLE,
         _ => {
             let low = e.to_string().to_ascii_lowercase();
             if low.contains("permission denied")
@@ -9669,15 +9789,18 @@ fn grpc_error_code_for_db(e: &DbError) -> u32 {
     }
 }
 
-/// OTLP exporters only retry RESOURCE_EXHAUSTED with RetryInfo, which we don't send.
-/// Use UNAVAILABLE for ingest backpressure, not for framing or payload size limits.
+/// OTLP exporters only retry RESOURCE_EXHAUSTED with RetryInfo, which we don't send with it.
+/// Use UNAVAILABLE for ingest backpressure and node faults, not for framing or payload size
+/// limits.
 fn otlp_ingest_error_code(e: &DbError) -> u32 {
     match e {
         DbError::Storage(_)
         | DbError::Io(_)
+        | DbError::StorageFull(_)
         | DbError::Http(_)
         | DbError::LockPoisoned(_)
-        | DbError::ResourceExhausted(_) => GRPC_UNAVAILABLE,
+        | DbError::ResourceExhausted(_)
+        | DbError::Unavailable { .. } => GRPC_UNAVAILABLE,
         DbError::Timeout(_) => GRPC_DEADLINE_EXCEEDED,
         DbError::InvalidArgument(_)
         | DbError::Json(_)
@@ -9691,6 +9814,22 @@ fn otlp_ingest_error_code(e: &DbError) -> u32 {
         | DbError::QueryExec(_)
         | DbError::NotFound(_) => GRPC_INTERNAL,
     }
+}
+
+/// Retry delay used for an OTLP `Export` `UNAVAILABLE` error whose cause gives none; it
+/// matches the `Retry-After: 1` sent on OTLP/HTTP.
+const OTLP_DEFAULT_RETRY_DELAY_MS: u64 = 1_000;
+
+/// Delay sent as `google.rpc.RetryInfo` with a failed OTLP `Export`. Only `UNAVAILABLE` (14)
+/// carries one. A `RESOURCE_EXHAUSTED` (8) size-limit error never does, so OTLP exporters
+/// treat it as permanent and do not resend a batch that can never fit.
+fn otlp_ingest_retry_delay(e: &DbError) -> Option<Duration> {
+    if otlp_ingest_error_code(e) != GRPC_UNAVAILABLE {
+        return None;
+    }
+    Some(Duration::from_millis(
+        e.retry_after_ms().unwrap_or(OTLP_DEFAULT_RETRY_DELAY_MS),
+    ))
 }
 
 /// Finish all per-span checks before handing any accepted spans to the ingestor.
@@ -9859,12 +9998,7 @@ fn dispatch_grpc_stream(
             // Enforce read-only replica guard AND RBAC `allowed_tables` grant on `spans`
             // strictly BEFORE decompressing or parsing the OTLP protobuf payload!
             if let Err(e) = db.check_span_write_rbac(resolved_role.as_deref()) {
-                return send_grpc_error(
-                    w,
-                    stream_id,
-                    otlp_ingest_error_code(&e),
-                    &e.to_string(),
-                );
+                return send_otlp_ingest_error(w, stream_id, &e);
             }
             let msg = match unpack_grpc_message_with_encoding(&st.data, grpc_encoding) {
                 Ok(m) => m,
@@ -9906,12 +10040,7 @@ fn dispatch_grpc_stream(
                         // Empty ExportTraceServiceResponse indicates 0 rejected spans per OTLP spec!
                         send_grpc_response_messages(w, stream_id, &[Vec::new()], GRPC_OK, None)
                     }
-                    Err(e) => send_grpc_error(
-                        w,
-                        stream_id,
-                        otlp_ingest_error_code(&e),
-                        &e.to_string(),
-                    ),
+                    Err(e) => send_otlp_ingest_error(w, stream_id, &e),
                 };
             }
 
@@ -9923,14 +10052,7 @@ fn dispatch_grpc_stream(
             });
             let (accepted, rejected_spans, first_err) = match batch {
                 Ok(batch) => batch,
-                Err(e) => {
-                    return send_grpc_error(
-                        w,
-                        stream_id,
-                        otlp_ingest_error_code(&e),
-                        &e.to_string(),
-                    );
-                }
+                Err(e) => return send_otlp_ingest_error(w, stream_id, &e),
             };
 
             match db.ingest_spans(accepted) {
@@ -9946,12 +10068,7 @@ fn dispatch_grpc_stream(
                     };
                     send_grpc_response_messages(w, stream_id, &[resp], GRPC_OK, None)
                 }
-                Err(e) => send_grpc_error(
-                    w,
-                    stream_id,
-                    otlp_ingest_error_code(&e),
-                    &e.to_string(),
-                ),
+                Err(e) => send_otlp_ingest_error(w, stream_id, &e),
             }
         }
 
@@ -12113,6 +12230,43 @@ mod tests {
     use crate::engine::DbConfig;
     use crate::model::ids::now_unix_nanos;
 
+    /// A pre-auth gate connection's descriptor budget share moves with its socket to the worker
+    /// handoff, and a gate connection dropped before handoff gives its share back.
+    #[test]
+    fn pre_auth_connection_carries_its_descriptor_permit_to_the_worker() {
+        let budget: &'static crate::server::FdBudget =
+            Box::leak(Box::new(crate::server::FdBudget::new(1_024)));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client_a = std::net::TcpStream::connect(addr).unwrap();
+        let (server_a, peer_a) = listener.accept().unwrap();
+        let _client_b = std::net::TcpStream::connect(addr).unwrap();
+        let (server_b, peer_b) = listener.accept().unwrap();
+        let gate_conn = |s: std::net::TcpStream, ip: std::net::IpAddr| {
+            let mut conn = PreAuthH2Conn::new(
+                PreAuthTransport::Plain(s),
+                ip,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                false,
+            );
+            conn.fd_permit = Some(budget.try_acquire().expect("descriptor permit"));
+            conn
+        };
+        let handed = gate_conn(server_a, peer_a.ip());
+        let dropped = gate_conn(server_b, peer_b.ip());
+        assert_eq!(budget.in_use(), 2);
+
+        drop(dropped);
+        assert_eq!(budget.in_use(), 1, "a dropped gate connection gives its share back");
+
+        let handoff = handed.into_handoff(false, None).expect("plain handoff");
+        assert!(handoff.fd_permit.is_some());
+        assert_eq!(budget.in_use(), 1, "the worker holds the share while it serves the connection");
+        drop(handoff);
+        assert_eq!(budget.in_use(), 0);
+    }
+
     #[test]
     fn tra118_flight_metadata_like_honours_advertised_backslash_escape() {
         assert!(sql_like_match("a_b", "a\\_b"));
@@ -12186,6 +12340,17 @@ mod tests {
     }
 
     fn send_h2_unary_grpc(addr: &str, path: &str, proto: &[u8], api_key: Option<&str>) -> (u32, Vec<Vec<u8>>) {
+        let (status, msgs, _) = send_h2_unary_grpc_with_headers(addr, path, proto, api_key);
+        (status, msgs)
+    }
+
+    /// [`send_h2_unary_grpc`] that also returns the decoded response headers and trailers.
+    fn send_h2_unary_grpc_with_headers(
+        addr: &str,
+        path: &str,
+        proto: &[u8],
+        api_key: Option<&str>,
+    ) -> (u32, Vec<Vec<u8>>, HashMap<String, String>) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.write_all(H2_PREFACE).unwrap();
@@ -12237,7 +12402,7 @@ mod tests {
             msgs.push(resp_data[pos + 5..pos + 5 + mlen].to_vec());
             pos += 5 + mlen;
         }
-        (status, msgs)
+        (status, msgs, resp_hdrs)
     }
 
     #[test]
@@ -12298,6 +12463,7 @@ mod tests {
             (DbError::Io(std::io::ErrorKind::ConnectionReset.into()), 14),
             (DbError::Http("upstream unavailable".into()), 14),
             (DbError::LockPoisoned("write lock".into()), 14),
+            (DbError::StorageFull("disk full".into()), 14),
             (DbError::ResourceExhausted("retry buffer full".into()), 14),
             (DbError::Timeout("commit".into()), 4),
             (DbError::InvalidArgument("bad span".into()), 3),
@@ -12311,10 +12477,138 @@ mod tests {
             (DbError::Codec("encoding failed".into()), 13),
             (DbError::QueryExec("role lookup failed".into()), 13),
             (DbError::NotFound("role missing".into()), 13),
+            (DbError::unavailable("wal_sync_failed", 10_000, true, "fsync failed"), 14),
+            (DbError::unavailable("manifest_corrupt", 30_000, false, "bad manifest"), 14),
         ];
         for (err, expected) in cases {
             assert_eq!(otlp_ingest_error_code(&err), expected, "{err}");
         }
+    }
+
+    /// Only `UNAVAILABLE` carries a retry delay; size limits, request errors and corruption
+    /// never do, so exporters drop them instead of resending forever.
+    #[test]
+    fn otlp_retry_delay_only_on_unavailable() {
+        let cases = [
+            (DbError::ResourceExhausted("retry buffer full".into()), Some(1_000)),
+            (DbError::Storage("PUT failed".into()), Some(1_000)),
+            (DbError::Io(std::io::ErrorKind::ConnectionReset.into()), Some(1_000)),
+            (DbError::unavailable("manifest_corrupt", 30_000, false, "bad manifest"), Some(30_000)),
+            (DbError::unavailable("wal_sync_failed", 10_000, true, "fsync failed"), Some(10_000)),
+            (DbError::PayloadTooLarge("oversized".into()), None),
+            (DbError::InvalidArgument("bad span".into()), None),
+            (DbError::Corruption("bad checksum".into()), None),
+            (DbError::Codec("encoding failed".into()), None),
+            (DbError::Timeout("commit".into()), None),
+        ];
+        for (err, delay_ms) in cases {
+            assert_eq!(
+                otlp_ingest_retry_delay(&err),
+                delay_ms.map(Duration::from_millis),
+                "{err}"
+            );
+        }
+    }
+
+    /// Decode a `grpc-status-details-bin` value into `(code, message, RetryInfo delay)`.
+    fn decode_retry_info_details(value: &str) -> Result<(u64, String, Duration)> {
+        let mut padded = value.to_string();
+        while !padded.len().is_multiple_of(4) {
+            padded.push('=');
+        }
+        let status = base64_decode_bounded(&padded, 64 * 1024)?;
+        let (mut code, mut message, mut any) = (0u64, String::new(), Vec::new());
+        let mut r = ProtoReader::new(&status);
+        while let Some((field, wire)) = r.read_tag()? {
+            match field {
+                1 => code = r.read_varint()?,
+                2 => message = String::from_utf8_lossy(r.read_bytes()?).into_owned(),
+                3 => any = r.read_bytes()?.to_vec(),
+                _ => r.skip(wire)?,
+            }
+        }
+        let (mut type_url, mut retry_info) = (String::new(), Vec::new());
+        let mut r = ProtoReader::new(&any);
+        while let Some((field, wire)) = r.read_tag()? {
+            match field {
+                1 => type_url = String::from_utf8_lossy(r.read_bytes()?).into_owned(),
+                2 => retry_info = r.read_bytes()?.to_vec(),
+                _ => r.skip(wire)?,
+            }
+        }
+        assert_eq!(type_url, GRPC_RETRY_INFO_TYPE_URL);
+        let mut duration = Vec::new();
+        let mut r = ProtoReader::new(&retry_info);
+        while let Some((field, wire)) = r.read_tag()? {
+            if field == 1 {
+                duration = r.read_bytes()?.to_vec();
+            } else {
+                r.skip(wire)?;
+            }
+        }
+        let (mut secs, mut nanos) = (0u64, 0u64);
+        let mut r = ProtoReader::new(&duration);
+        while let Some((field, wire)) = r.read_tag()? {
+            match field {
+                1 => secs = r.read_varint()?,
+                2 => nanos = r.read_varint()?,
+                _ => r.skip(wire)?,
+            }
+        }
+        Ok((code, message, Duration::new(secs, nanos as u32)))
+    }
+
+    #[test]
+    fn grpc_status_details_round_trip_retry_info() -> Result<()> {
+        let details = encode_grpc_status_with_retry_info(14, "retry later", Duration::from_millis(2_500));
+        let encoded = base64_encode(&details);
+        let (code, message, delay) = decode_retry_info_details(encoded.trim_end_matches('='))?;
+        assert_eq!((code, message.as_str(), delay), (14, "retry later", Duration::from_millis(2_500)));
+        Ok(())
+    }
+
+    /// A node fault on OTLP `Export` answers `UNAVAILABLE` with a `grpc-status-details-bin`
+    /// trailer whose `google.rpc.Status` repeats the code and carries `RetryInfo`.
+    #[test]
+    fn otlp_export_unavailable_sends_retry_info_trailer() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("trajectdb_grpc_retry_info_{}", now_unix_nanos()));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec![OTLP_API_KEY.into()];
+        cfg.wal_max_segment_bytes = 64 * 1024;
+        let db = TrajectDb::open(cfg)?;
+        // Fill the current segment, then block creation of the next file during rotation.
+        db.ingest_spans(vec![Span {
+            name: "x".repeat(64 * 1024),
+            ..Span::default()
+        }])?;
+        let wal_dir = dir.join("wal");
+        let segments = crate::storage::wal::list_wal_segments(&wal_dir)?;
+        let next = segments.last().unwrap().0 + 1;
+        let blocked = wal_dir.join(format!("wal_{next:08}.log"));
+        std::fs::create_dir(&blocked)?;
+
+        let srv = spawn_grpc_server(db.clone(), GrpcServerConfig::new("127.0.0.1:0"))?;
+        let body = otlp_request("retry-info", &[1]);
+        let (status, _, trailers) =
+            send_h2_unary_grpc_with_headers(&srv.addr, OTLP_EXPORT, &body, Some(OTLP_API_KEY));
+        assert_eq!(status, 14);
+        let details = trailers
+            .get("grpc-status-details-bin")
+            .expect("UNAVAILABLE must carry grpc-status-details-bin");
+        let (code, _, delay) = decode_retry_info_details(details)?;
+        assert_eq!(code, 14, "Status.code must equal grpc-status");
+        assert_eq!(delay, Duration::from_millis(OTLP_DEFAULT_RETRY_DELAY_MS));
+
+        // A rotation failure wrote nothing, so the node stays writable and the retry lands.
+        std::fs::remove_dir(blocked)?;
+        let (status, _, trailers) =
+            send_h2_unary_grpc_with_headers(&srv.addr, OTLP_EXPORT, &body, Some(OTLP_API_KEY));
+        assert_eq!(status, 0);
+        assert!(!trailers.contains_key("grpc-status-details-bin"));
+        srv.stop();
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
     }
 
     const OTLP_EXPORT: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
@@ -12536,6 +12830,46 @@ mod tests {
         }
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // In stateless S3 mode an Arrow Flight bulk ingest into a custom table that no view reads
+    // is acknowledged only after a published catalog bundle holds its rows, so a replacement
+    // node opened on the same prefix with an empty disk, after the first is dropped with no
+    // FLUSH, holds them. This calls the ingest handler, not the gRPC listener.
+    #[test]
+    fn stateless_flight_bulk_ingest_into_a_custom_table_survives_node_replacement() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::stateless_ingest::StatelessS3Config;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let base = std::env::temp_dir().join(format!("flight_stateless_ct_{}", now_unix_nanos()));
+        let open = |dir: &str| {
+            TrajectDb::open_stateless_s3(
+                Arc::clone(&store),
+                StatelessS3Config::new("flight-ct", base.join(dir)).with_manifest_poll_ttl_ms(0),
+                None,
+            )
+            .expect("open stateless node")
+        };
+        {
+            let db = open("first");
+            db.query("CREATE TABLE events (id Int64) ENGINE = MergeTree ORDER BY id")
+                .expect("create table");
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1, 2, 3]))])
+                    .expect("three events");
+            let ingested = ingest_arrow_batches_into_table(
+                &db, "events", &schema, std::slice::from_ref(&batch), None, None,
+            )
+            .expect("bulk ingest");
+            assert_eq!(ingested, 3);
+            // Dropped with no FLUSH, as when a pod is replaced.
+        }
+        let db = open("next");
+        let count = db.query("SELECT count() FROM events").expect("count");
+        assert_eq!(count.rows[0][0].as_i64(), Some(3));
+        drop(db);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

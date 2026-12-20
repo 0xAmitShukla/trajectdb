@@ -108,6 +108,12 @@ pub struct PgWireConfig {
     pub tls: Option<TlsServerConfig>,
     pub require_tls: bool,
     pub auth_mode: PgAuthMode,
+    /// Query governor the sessions take their query permits from (`None`: the process-wide
+    /// [`crate::server::global_query_governor`]).
+    pub query_governor: Option<&'static crate::server::QueryConcurrencyGovernor>,
+    /// How long a query waits for a governor permit before it fails with SQLSTATE 53000
+    /// (default [`crate::server::DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT`]).
+    pub query_wait_timeout: Duration,
 }
 
 impl PgWireConfig {
@@ -120,8 +126,17 @@ impl PgWireConfig {
             tls: None,
             require_tls: false,
             auth_mode: PgAuthMode::ScramSha256,
+            query_governor: None,
+            query_wait_timeout: crate::server::DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT,
         }
     }
+}
+
+thread_local! {
+    /// The query governor and permit wait timeout of the session this thread serves.
+    static SESSION_GOVERNOR: std::cell::Cell<
+        Option<(&'static crate::server::QueryConcurrencyGovernor, Duration)>,
+    > = const { std::cell::Cell::new(None) };
 }
 
 type CancelRegistry = Arc<Mutex<HashMap<(u32, u32), Arc<AtomicBool>>>>;
@@ -242,7 +257,13 @@ pub fn spawn_pgwire_server_with_config(db: TrajectDb, mut cfg: PgWireConfig) -> 
     let cancel_registry: CancelRegistry = Arc::new(Mutex::new(HashMap::new()));
 
     let join = thread::spawn(move || {
+        let mut fd_paused = false;
         while !sd.load(Ordering::SeqCst) && !dr.load(Ordering::SeqCst) {
+            // With the process descriptor budget used up, leave new clients in the kernel
+            // backlog instead of accepting them.
+            let Some(fd_admission) = super::fd_admission_before_accept(&mut fd_paused) else {
+                continue;
+            };
             match listener.accept() {
                 Ok((stream, _)) => {
                     if sd.load(Ordering::SeqCst) || dr.load(Ordering::SeqCst) {
@@ -250,6 +271,15 @@ pub fn spawn_pgwire_server_with_config(db: TrajectDb, mut cfg: PgWireConfig) -> 
                         break;
                     }
                     let _ = stream.set_nonblocking(false);
+                    let fd_permit = match fd_admission {
+                        super::FdAdmission::Serve(permit) => permit,
+                        super::FdAdmission::Refuse(_permit) => {
+                            let mut plain = MaybeTlsStream::Plain(stream);
+                            let _ = send_error(&mut plain, "53300", "too many connections");
+                            let _ = plain.flush();
+                            continue;
+                        }
+                    };
                     let current = active_for_loop.fetch_add(1, Ordering::AcqRel);
                     if current >= cfg.max_connections {
                         active_for_loop.fetch_sub(1, Ordering::AcqRel);
@@ -274,6 +304,16 @@ pub fn spawn_pgwire_server_with_config(db: TrajectDb, mut cfg: PgWireConfig) -> 
                                 }
                             }
                             let _slot = ConnSlotGuard(active_c);
+                            let _fd_permit = fd_permit;
+                            // One thread per session: a query waiting for a permit blocks only
+                            // this client, so it queues up to the governor timeout.
+                            super::set_thread_wait_class(super::WaitClass::PerConnection);
+                            SESSION_GOVERNOR.set(Some((
+                                cfg_c
+                                    .query_governor
+                                    .unwrap_or_else(super::global_query_governor),
+                                cfg_c.query_wait_timeout,
+                            )));
                             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                                 let _ = handle_pg_session(stream, db_c, cfg_c, sd_c, cancel_c);
                             }))
@@ -458,6 +498,36 @@ struct PreparedStmt {
     param_oids: Vec<u32>,
     // Clients may issue Describe(S) and skip Describe(P) entirely. Keep that contract.
     described_types: Vec<PgResultType>,
+    // Set only when Describe(S) listed a `*` or `t.*` over a JOIN.
+    join_star: Option<JoinStarShape>,
+}
+
+/// The columns Describe('S') announced for a statement with a `*` or `t.*` over a JOIN, whether
+/// it expanded that item over every joined table or listed one table's columns only. The
+/// catalog cannot see undeclared columns stored in the rows, an empty join input returns fewer
+/// columns, and a one-table listing can have the executed width with other columns, so the
+/// executed names are checked against these before any row is sent. The result typing checks
+/// its own one-table listing the same way before it types columns by position.
+#[derive(Clone)]
+struct JoinStarShape {
+    names: Vec<String>,
+    /// `true` at each position a `*` or `t.*` produced. Other projection items keep the width
+    /// check.
+    from_star: Vec<bool>,
+}
+
+impl JoinStarShape {
+    /// The executed columns have the announced width and, at every position the `*` produced,
+    /// the announced name.
+    fn matches(&self, columns: &[String]) -> bool {
+        columns.len() == self.names.len()
+            && self
+                .names
+                .iter()
+                .zip(&self.from_star)
+                .zip(columns)
+                .all(|((name, star), column)| !*star || name.eq_ignore_ascii_case(column))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,27 +558,71 @@ struct Portal {
     command_tag: String,
     param_updates: Vec<(String, String)>,
     returns_rows: bool,
+    // Copied from the statement at Bind, together with `col_types`.
+    join_star: Option<JoinStarShape>,
 }
 
 impl Portal {
+    /// The executed columns differ from the ones Describe('S') announced for its `*` or `t.*`
+    /// over a JOIN.
+    fn join_star_differs(&self, columns: &[String]) -> bool {
+        self.join_star
+            .as_ref()
+            .is_some_and(|shape| !shape.matches(columns))
+    }
+
+    /// Without Describe('P') the client decodes the rows with the Describe('S') description.
     /// Preserve the OIDs chosen by Describe(S), even when Bind replaces a
     /// placeholder with a literal whose runtime representation differs.
-    fn accept_columns(&mut self, columns: Vec<String>, oids: Vec<PgResultType>) -> bool {
+    /// A result of another width is refused, and so is a `*` or `t.*` over a JOIN whose executed
+    /// names differ from the announced ones, because the announced types would then belong to
+    /// other columns. An empty result has no cell to decode, so it keeps the announced
+    /// description, as PostgreSQL does.
+    fn accept_columns(
+        &mut self,
+        columns: Vec<String>,
+        oids: Vec<PgResultType>,
+        no_rows: bool,
+    ) -> std::result::Result<(), &'static str> {
+        if let Some(shape) = &self.join_star
+            && !shape.matches(&columns)
+        {
+            if no_rows {
+                self.columns = shape.names.clone();
+                return Ok(());
+            }
+            return Err(if columns.len() == shape.names.len() {
+                "prepared result column names changed"
+            } else {
+                "prepared result column count changed"
+            });
+        }
         if self.col_types.is_empty() {
             self.col_types = oids;
         } else if self.col_types.len() != columns.len() {
-            return false;
+            return Err("prepared result column count changed");
         }
         self.columns = columns;
-        true
+        Ok(())
     }
 
     /// Describe('P') sends this portal's own RowDescription before any DataRow, and the
     /// client decodes the portal with it. When Describe('S') could not predict the executed
-    /// width (`SELECT *` over a JOIN, MINE, RECALL, ...), the executed shape replaces the
-    /// statement description here. Execute without Describe('P') still refuses a width change.
-    fn describe_columns(&mut self, columns: Vec<String>, oids: Vec<PgResultType>) {
-        if self.col_types.len() != columns.len() {
+    /// shape (`SELECT *` over a JOIN that is not only custom tables, MINE, RECALL, rows with
+    /// undeclared columns, ...), the executed shape replaces the statement description here.
+    /// The caller passes OIDs typed for the executed columns when `join_star_differs` holds.
+    /// An empty `SELECT *` over a JOIN keeps the announced description. Execute without
+    /// Describe('P') still refuses a changed shape.
+    fn describe_columns(&mut self, columns: Vec<String>, oids: Vec<PgResultType>, no_rows: bool) {
+        let star_differs = self.join_star_differs(&columns);
+        if star_differs
+            && no_rows
+            && let Some(shape) = &self.join_star
+        {
+            self.columns = shape.names.clone();
+            return;
+        }
+        if star_differs || self.col_types.len() != columns.len() {
             self.col_types = oids;
         }
         self.columns = columns;
@@ -595,6 +709,8 @@ fn pg_guc_default_value(key: &str) -> Option<&'static str> {
         "statement_timeout" | "lock_timeout" | "idle_in_transaction_session_timeout" => Some("0"),
         "integer_datetimes" => Some("on"),
         "max_identifier_length" => Some("63"),
+        // TrajectDB has no JIT compiler. asyncpg reads this before type introspection.
+        "jit" => Some("off"),
         _ => None,
     }
 }
@@ -730,7 +846,8 @@ fn handle_pg_session(
     let role_requires_pw = requested_user
         .as_deref()
         .is_some_and(|u| db.role_exists(u));
-    if db.requires_auth() || role_requires_pw {
+    let authenticated_login = db.requires_auth() || role_requires_pw;
+    if authenticated_login {
         match cfg.auth_mode {
             PgAuthMode::ScramSha256 => {
                 match authenticate_scram_sha256(
@@ -786,10 +903,21 @@ fn handle_pg_session(
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
     // 3. Startup Completion: AuthenticationOk + full PostgreSQL ParameterStatus + random BackendKeyData
-    write_msg(&mut stream, b'R', &0u32.to_be_bytes())?; // AuthenticationOk
     let role_name = verified_role;
-    crate::engine::audit::AuditLabels::current(role_name.as_deref(), role_name.as_deref())
-        .record(&db, "auth.pgwire.success", "PGwire", "allow", false);
+    let success_labels =
+        crate::engine::audit::AuditLabels::current(role_name.as_deref(), role_name.as_deref());
+    if authenticated_login {
+        // A login that presented a credential needs its access record before it is accepted,
+        // under the same `--audit-on-failure` rule as HTTP requests.
+        if let Err(msg) = success_labels.record_login(&db, "auth.pgwire.success", "PGwire") {
+            send_error(&mut stream, "58030", &msg)?;
+            let _ = stream.flush();
+            return Ok(());
+        }
+    } else {
+        success_labels.record(&db, "auth.pgwire.success", "PGwire", "allow", false);
+    }
+    write_msg(&mut stream, b'R', &0u32.to_be_bytes())?; // AuthenticationOk
     let session_user = role_name
         .as_deref()
         .or(requested_user.as_deref())
@@ -1136,7 +1264,10 @@ fn handle_pg_session(
                             continue;
                         }
                         infer_pg_param_oids(&db, &sql, role_name.as_deref(), &mut param_oids);
-                        prepared_stmts.insert(stmt_name, PreparedStmt { sql, param_oids, described_types: Vec::new() });
+                        prepared_stmts.insert(
+                            stmt_name,
+                            PreparedStmt { sql, param_oids, described_types: Vec::new(), join_star: None },
+                        );
                         write_msg(&mut stream, b'1', &[])?; // ParseComplete
                     }
                     Err((code, msg)) => {
@@ -1148,7 +1279,7 @@ fn handle_pg_session(
             b'B' => {
                 // Bind: portal_name\0, stmt_name\0, param_formats, params, result_formats
                 match parse_ext_bind(&body, &prepared_stmts) {
-                    Ok((portal_name, bound_sql, result_formats, described_types)) => {
+                    Ok((portal_name, bound_sql, result_formats, described_types, join_star)) => {
                         if !portals.contains_key(&portal_name) && portals.len() >= MAX_PG_PORTALS {
                             send_error(
                                 &mut stream,
@@ -1188,6 +1319,7 @@ fn handle_pg_session(
                                 command_tag: String::new(),
                                 param_updates: Vec::new(),
                                 returns_rows: false,
+                                join_star,
                             },
                         );
                         write_msg(&mut stream, b'2', &[])?; // BindComplete
@@ -1218,11 +1350,18 @@ fn handle_pg_session(
                             }
                             write_msg(&mut stream, b't', &tbuf)?;
                             // 2) RowDescription ('T') or NoData ('n') — schema-aware projection inference (NEVER double-executes!)
-                            if let Some((cols, oids)) =
-                                describe_prepared_statement(&db, &ps.sql, role_name.as_deref())
-                            {
+                            // Only this call expands `SELECT *` over a JOIN from the catalog; the
+                            // portal checks the executed names against `join_star`.
+                            let mut join_star = None;
+                            if let Some((cols, oids)) = describe_prepared_statement(
+                                &db,
+                                &ps.sql,
+                                role_name.as_deref(),
+                                Some(&mut join_star),
+                            ) {
                                 send_row_description(&mut stream, &cols, &oids, &[])?;
                                 ps.described_types = oids;
+                                ps.join_star = join_star;
                             } else {
                                 write_msg(&mut stream, b'n', &[])?; // NoData
                             }
@@ -1260,7 +1399,24 @@ fn handle_pg_session(
                                         rows,
                                         command_tag,
                                     }) => {
-                                        portal.describe_columns(columns, col_types);
+                                        // A result of the announced width was typed with the
+                                        // announced OIDs. When a JOIN star returned other names,
+                                        // those OIDs belong to other columns: type it again.
+                                        let col_types = if !rows.is_empty()
+                                            && portal.col_types.len() == columns.len()
+                                            && portal.join_star_differs(&columns)
+                                        {
+                                            infer_result_column_types_with_schema(
+                                                &db,
+                                                &portal.bound_sql,
+                                                role_name.as_deref(),
+                                                &columns,
+                                                &rows,
+                                            )
+                                        } else {
+                                            col_types
+                                        };
+                                        portal.describe_columns(columns, col_types, rows.is_empty());
                                         portal.executed = true;
                                         portal.returns_rows = true;
                                         portal.rows = rows;
@@ -1360,8 +1516,10 @@ fn handle_pg_session(
                             rows,
                             command_tag,
                         }) => {
-                            if !portal.accept_columns(columns, col_types) {
-                                send_error(&mut stream, "0A000", "prepared result column count changed")?;
+                            if let Err(message) =
+                                portal.accept_columns(columns, col_types, rows.is_empty())
+                            {
+                                send_error(&mut stream, "0A000", message)?;
                                 in_error_state = true;
                                 continue;
                             }
@@ -1951,7 +2109,7 @@ fn infer_pg_param_oids_from_sql(db: &TrajectDb, sql: &str, role: Option<&str>, o
     }
 }
 
-type BoundPortal = (String, String, Vec<i16>, Vec<PgResultType>);
+type BoundPortal = (String, String, Vec<i16>, Vec<PgResultType>, Option<JoinStarShape>);
 
 fn parse_ext_bind(
     body: &[u8],
@@ -2060,7 +2218,7 @@ fn parse_ext_bind(
     }
 
     let bound_sql = substitute_pg_params(&ps.sql, &bound_literals)?;
-    Ok((portal_name, bound_sql, res_fmts, ps.described_types.clone()))
+    Ok((portal_name, bound_sql, res_fmts, ps.described_types.clone(), ps.join_star.clone()))
 }
 
 fn unix_days_to_civil(unix_days: i64) -> (i64, u32, u32) {
@@ -3355,6 +3513,22 @@ fn is_pg_write_verb(tok: &str) -> bool {
     )
 }
 
+/// Detect a PostgreSQL COPY command that requests the frontend CopyIn sub-protocol.
+fn is_pg_copy_from_stdin(upper_no_comments: &str) -> bool {
+    let s = upper_no_comments.trim_start();
+    if pg_starts_with_kw(s, "COPY").is_none() {
+        return false;
+    }
+    let mut saw_from = false;
+    for token in s.split_whitespace().skip(1) {
+        if saw_from && token == "STDIN" {
+            return true;
+        }
+        saw_from = token == "FROM";
+    }
+    false
+}
+
 /// Detect mutating SQL statements (comment-stripped uppercase input), including `COPY`,
 /// `WITH ... INSERT/UPDATE/DELETE/MERGE` (both top-level and writable CTEs), and
 /// `EXPLAIN [ANALYZE | (...)] INSERT/UPDATE/DELETE/...`.
@@ -3540,6 +3714,27 @@ fn is_pg_write_statement(upper_no_comments: &str) -> bool {
     false
 }
 
+#[cfg(test)]
+#[test]
+fn copy_from_stdin_detection_distinguishes_server_paths() {
+    for sql in [
+        "COPY copy_repro FROM STDIN",
+        "copy copy_repro from stdin WITH (FORMAT csv)",
+        "/* load */ COPY copy_repro FROM STDIN",
+    ] {
+        let normalized = normalize_pg_whitespace(&strip_pg_sql_comments(sql)).to_ascii_uppercase();
+        assert!(is_pg_copy_from_stdin(&normalized), "{sql}");
+    }
+    for sql in [
+        "COPY copy_repro FROM '/var/lib/trajectdb/load.tsv'",
+        "COPY copy_repro TO STDIN",
+        "COPY copy_repro FROM 'STDIN'",
+    ] {
+        let normalized = normalize_pg_whitespace(&strip_pg_sql_comments(sql)).to_ascii_uppercase();
+        assert!(!is_pg_copy_from_stdin(&normalized), "{sql}");
+    }
+}
+
 /// PostgreSQL errors for both the storage and coordinator listeners. Only use
 /// engine-defined prefixes or exact diagnostics where the variant is ambiguous.
 /// In particular, an identifier may contain any of the words in a diagnostic.
@@ -3556,6 +3751,21 @@ pub fn pg_sqlstate(error: &DbError, cancelled: bool) -> &'static str {
         DbError::Timeout(_) => "57014",
         DbError::Conflict(_) => "40001",
         DbError::ResourceExhausted(_) => "53200",
+        // statement_completion_unknown: the write may or may not have been applied.
+        DbError::Unavailable { ambiguous: true, .. } => "40003",
+        // cannot_connect_now: this node cannot serve the statement until it recovers.
+        DbError::Unavailable { .. } => "57P03",
+        DbError::StorageFull(_) => "53100",
+        DbError::Io(e) if crate::error::is_storage_full_io(e) => "53100",
+        // A local read or write that did not complete, or an object store or peer that kept
+        // failing: PostgreSQL's io_error. A code decoded from a relayed shard body wins.
+        DbError::Io(_) => "58030",
+        DbError::Http(msg) => match pg_shard_sqlstate(msg) {
+            Some(state) if state != "42000" => state,
+            _ => "58030",
+        },
+        // Stored data that failed an integrity check: PostgreSQL's data_corrupted.
+        DbError::Corruption(_) => "XX001",
         DbError::QueryExec(_) if cancelled => "57014",
         DbError::InvalidArgument(msg) | DbError::QueryExec(msg) => {
             pg_shard_sqlstate(msg).unwrap_or_else(|| pg_statement_state(msg))
@@ -3577,6 +3787,9 @@ fn pg_permission_state(msg: &str) -> &'static str {
         "cannot execute write statement in a read-only transaction"
         | "read-only replica: writes are not permitted"
         | "read-only request: write and DDL statements are not permitted" => "25006",
+        // A server configuration state, not a privilege of the caller: the database key ring
+        // has no master key to seal write-ahead log records with.
+        crate::storage::wal::VAULT_ONLY_WAL_REFUSAL => "55000",
         _ => "42501",
     }
 }
@@ -3584,6 +3797,11 @@ fn pg_permission_state(msg: &str) -> &'static str {
 fn pg_statement_state(msg: &str) -> &'static str {
     if msg.starts_with("SQLSTATE 0A000: ") {
         "0A000"
+    } else if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX) {
+        // A Multi-Raft statement whose earlier attempt may have committed.
+        "40003"
+    } else if msg.starts_with("internal error XX000: ") {
+        "XX000"
     } else if msg.starts_with("permission denied: ") {
         // Some statement checks still return InvalidArgument for a denied query.
         "42501"
@@ -3591,6 +3809,10 @@ fn pg_statement_state(msg: &str) -> &'static str {
         == "cannot parse number in comparison (SQLSTATE 22P02)"
     {
         "22P02"
+    } else if is_container_text_refusal(msg.strip_prefix("Invalid argument: ").unwrap_or(msg)) {
+        // A value of the wrong type for an `Array`, `Tuple` or `Map` column: PostgreSQL reports
+        // an expression of the wrong type for a column as datatype_mismatch.
+        "42804"
     } else if msg.starts_with("unknown table ")
         || (msg.starts_with("table '")
             && (msg.ends_with("' not found") || msg.ends_with("' does not exist")))
@@ -3601,14 +3823,35 @@ fn pg_statement_state(msg: &str) -> &'static str {
     }
 }
 
+/// The refusal of a string value that an `Array`, `Tuple` or `Map` column cannot store:
+/// `column '<name>' of type <type> cannot store this string value: expected <shape>`. It is the
+/// same text whether a direct statement, a leader check before proposing, or a replica applying
+/// an entry its leader marked for strict value checks refuses the value.
+fn is_container_text_refusal(msg: &str) -> bool {
+    msg.starts_with("column '")
+        && msg
+            .split_once(" cannot store this string value: expected ")
+            .is_some_and(|(head, _)| head.contains("' of type "))
+}
+
 // The coordinator returns shard errors in three shapes:
 // - scatter-gather: InvalidArgument("shard query HTTP 400: {\"error\":...}");
 // - one routed write: the shard response body unchanged, `{"error":...}`;
 // - broadcast DDL and fanned-out writes: a multi-shard body whose `failed_shards`
 //   entries carry "HTTP 400: {\"error\":...}" per shard.
-// Decode only these shapes and the leading DbError tag of the shard's own message.
-fn pg_shard_sqlstate(msg: &str) -> Option<&'static str> {
+// Decode only these shapes and the leading DbError tag of the shard's own message. A
+// coordinator's Multi-Raft write failure wraps that tagged message as
+// `Multi-Raft quorum write failed for shard <id>: <message>`, in a JSON body or as plain text.
+pub(crate) fn pg_shard_sqlstate(msg: &str) -> Option<&'static str> {
     pg_shard_sqlstate_at(msg, 0)
+}
+
+/// The tagged message inside a coordinator's Multi-Raft write failure, if `msg` is one.
+fn strip_multiraft_write_failure(msg: &str) -> Option<&str> {
+    let (sid, inner) = msg
+        .strip_prefix("Multi-Raft quorum write failed for shard ")?
+        .split_once(": ")?;
+    (!sid.is_empty() && sid.bytes().all(|b| b.is_ascii_digit())).then_some(inner)
 }
 
 // A shard can itself be a coordinator, so bodies may nest. Bound the nesting.
@@ -3625,6 +3868,10 @@ fn pg_shard_sqlstate_at(msg: &str, depth: usize) -> Option<&'static str> {
     if msg.starts_with('{') {
         return pg_shard_body_sqlstate(None, msg, depth);
     }
+    // The plain-text 503 body of a Multi-Raft write failure other than `Unavailable`.
+    if let Some(inner) = strip_multiraft_write_failure(msg) {
+        return Some(pg_relayed_error_state(None, inner, false));
+    }
     None
 }
 
@@ -3639,14 +3886,29 @@ fn pg_shard_body_sqlstate(status: Option<&str>, json: &str, depth: usize) -> Opt
                 .as_str()?
                 .strip_prefix("HTTP ")?
                 .split_once(": ")?;
-            pg_shard_body_sqlstate(Some(status), inner, depth + 1)
+            pg_shard_body_sqlstate(Some(status), inner, depth + 1).or_else(|| {
+                strip_multiraft_write_failure(inner)
+                    .map(|error| pg_relayed_error_state(Some(status), error, false))
+            })
         });
     }
     let error = body.get("error")?.as_str()?;
     if error.starts_with("shard query HTTP ") {
         return pg_shard_sqlstate_at(error, depth + 1);
     }
-    Some(if error.starts_with("Query parse error: ") {
+    // An `Unavailable` body (a shard's own, or a coordinator's Multi-Raft write failure) that
+    // reports a write which may have been applied: statement_completion_unknown, as locally.
+    if body.get("ambiguous").and_then(|v| v.as_bool()) == Some(true) {
+        return Some("40003");
+    }
+    let error = strip_multiraft_write_failure(error).unwrap_or(error);
+    Some(pg_relayed_error_state(status, error, body.get("retry_after_ms").is_some()))
+}
+
+/// The code for the message of a relayed shard error, from its leading `DbError` tag and the
+/// shard's HTTP status. `retry_hint` is set when the reply carried `retry_after_ms`.
+fn pg_relayed_error_state(status: Option<&str>, error: &str, retry_hint: bool) -> &'static str {
+    if error.starts_with("Query parse error: ") {
         "42601"
     } else if let Some(detail) = error.strip_prefix("Not found: ") {
         pg_missing_object_state(detail)
@@ -3656,6 +3918,15 @@ fn pg_shard_body_sqlstate(status: Option<&str>, json: &str, depth: usize) -> Opt
         "57014"
     } else if status == Some("429") || error.starts_with("Resource exhausted: ") {
         "53200"
+    } else if status == Some("507") || error.starts_with("Storage full: ") {
+        "53100"
+    } else if error.starts_with("Unavailable: ") || retry_hint {
+        // A node that cannot serve the statement now. Keyed on the body, not on a bare 503.
+        "57P03"
+    } else if error.starts_with("Data corruption: ") {
+        "XX001"
+    } else if error.starts_with("I/O error: ") || error.starts_with("HTTP error: ") {
+        "58030"
     } else {
         pg_statement_state(
             error
@@ -3663,7 +3934,7 @@ fn pg_shard_body_sqlstate(status: Option<&str>, json: &str, depth: usize) -> Opt
                 .or_else(|| error.strip_prefix("Query execution error: "))
                 .unwrap_or(error),
         )
-    })
+    }
 }
 
 // The query engine uses UTC for calendar operations. Only acknowledge
@@ -3987,6 +4258,124 @@ fn pg_tx_end_kind(upper: &str) -> Option<(bool, bool)> {
     }
 }
 
+/// Statement wrapped by `EXPLAIN`. Skips each `EXPLAIN` and the one mode word the parser accepts
+/// after it (`ANALYZE`, `ESTIMATE`, `PLAN`, `PIPELINE`, `SYNTAX` or `AST`), repeatedly, because
+/// the wrapped statement can itself be an `EXPLAIN`. `upper` is normalised as for
+/// `pg_unsupported_role_change`. Returns `None` when `upper` does not start with `EXPLAIN`.
+fn pg_explain_target(upper: &str) -> Option<&str> {
+    const MODES: [&str; 6] = ["ANALYZE", "ESTIMATE", "PLAN", "PIPELINE", "SYNTAX", "AST"];
+    let mut rest = pg_starts_with_kw(upper, "EXPLAIN")?;
+    loop {
+        for mode in MODES {
+            if let Some(after) = pg_starts_with_kw(rest, mode) {
+                rest = after;
+                break;
+            }
+        }
+        let Some(after) = pg_starts_with_kw(rest, "EXPLAIN") else {
+            return Some(rest);
+        };
+        rest = after;
+    }
+}
+
+/// Error for a role change that this listener cannot apply, so a client is never told that its
+/// role changed while its statements keep running with the privileges it logged in with.
+/// `upper` is the statement with comments removed, whitespace collapsed and ASCII letters
+/// upper-cased. Leading `EXPLAIN` words are skipped first: `EXPLAIN ANALYZE` runs the statement
+/// it wraps, so a wrapped role change gets the same answer as the statement on its own.
+/// `login_role` is the role bound to the login credential. Returns `None` for every other
+/// statement.
+///
+/// - `SET ROLE name`, `SET ROLE NONE` and `RESET ROLE` are the supported spellings.
+/// - `SET SESSION ROLE`, `SET LOCAL ROLE`, `SET SESSION AUTHORIZATION`, `RESET SESSION
+///   AUTHORIZATION`, setting the `role` or `session_authorization` parameter with `=` or
+///   `TO`, and resetting it with `RESET "role"` or `RESET session_authorization`, are refused
+///   with `0A000`. The parameter name is read from the leading word only, so an `=` or `TO`
+///   inside the value cannot hide it.
+/// - When the login credential is bound to a superuser role, every statement runs as that role,
+///   so `SET ROLE` naming another role is refused with `0A000`. `SET ROLE NONE`, `RESET ROLE`
+///   and `SET ROLE` naming the login role change nothing and are not refused.
+fn pg_unsupported_role_change(
+    db: &TrajectDb,
+    upper: &str,
+    login_role: Option<&str>,
+) -> Option<(String, String)> {
+    let refuse = |message: &str| Some(("0A000".to_string(), message.to_string()));
+    let upper = pg_explain_target(upper).unwrap_or(upper);
+    if let Some(name) = upper.strip_prefix("RESET ") {
+        // `RESET ROLE` is supported. The generic `RESET` handler reads any other spelling of
+        // these parameters the same way as below and would acknowledge it without effect.
+        if name == "ROLE" {
+            return None;
+        }
+        return match name.trim().trim_matches('"') {
+            "ROLE" => refuse("RESET \"role\" is not supported; use RESET ROLE"),
+            "SESSION AUTHORIZATION" | "SESSION_AUTHORIZATION" => refuse(
+                "RESET SESSION AUTHORIZATION is not supported; connect with a credential bound to the role to use",
+            ),
+            _ => None,
+        };
+    }
+    // Check every scope prefix, so `SET LOCAL SESSION AUTHORIZATION` and
+    // `SET SESSION SESSION AUTHORIZATION` are caught like `SET SESSION AUTHORIZATION`.
+    let mut body = upper.strip_prefix("SET ")?;
+    let mut scoped = false;
+    loop {
+        if body == "SESSION AUTHORIZATION" || body.starts_with("SESSION AUTHORIZATION ") {
+            return refuse(
+                "SET SESSION AUTHORIZATION is not supported; connect with a credential bound to the role to use",
+            );
+        }
+        let Some(next) = body
+            .strip_prefix("SESSION ")
+            .or_else(|| body.strip_prefix("LOCAL "))
+        else {
+            break;
+        };
+        body = next;
+        scoped = true;
+    }
+    // The parameter name is the leading word only, ending at whitespace, `=` or a single quote,
+    // so an `=` or `TO` inside the value cannot change it. Surrounding double quotes are removed,
+    // as the generic `SET` handler does.
+    let (word, after_word) = body.split_at(body.find([' ', '=', '\'']).unwrap_or(body.len()));
+    let name = word.trim_matches('"');
+    let quoted = name.len() != word.len();
+    let rest = after_word.trim_start();
+    // The `ROLE` keyword, also when a quoted role name follows it directly (`SET ROLE'name'`),
+    // but not a longer parameter name such as `role.x`.
+    let role_keyword = body
+        .strip_prefix("ROLE")
+        .filter(|after| after.is_empty() || after.starts_with([' ', '\'', '"']))
+        .map(str::trim_start);
+    if scoped && (name == "ROLE" || role_keyword.is_some()) {
+        return refuse("SET SESSION ROLE and SET LOCAL ROLE are not supported; use SET ROLE name");
+    }
+    // `session_authorization`, a quoted `"role"`, or `role` followed by `=` or `TO` names the
+    // parameter; only the keyword form `SET ROLE name` changes the role.
+    let assigns = rest.starts_with('=') || pg_starts_with_kw(rest, "TO").is_some();
+    if name == "SESSION_AUTHORIZATION" || (name == "ROLE" && (quoted || assigns)) {
+        return refuse(
+            "setting the role or session_authorization parameter is not supported; use SET ROLE name",
+        );
+    }
+    // Only the unscoped `SET ROLE name` reaches this point with the `ROLE` keyword.
+    let target = role_keyword
+        .filter(|after| !after.is_empty())?
+        .trim_matches(['\'', '"']);
+    let login = login_role?;
+    if target.eq_ignore_ascii_case("NONE")
+        || target.eq_ignore_ascii_case(login)
+        || !db.is_role_superuser(Some(login))
+    {
+        return None;
+    }
+    refuse(
+        "SET ROLE is not supported for a session whose credential is bound to a superuser role; the session keeps running as that role. Connect with a credential bound to the role to use",
+    )
+}
+
 fn exec_pg_sql(
     db: &TrajectDb,
     sql: &str,
@@ -4217,6 +4606,14 @@ fn exec_pg_sql(
             ));
         }
         return Ok(pg_command_ok("RELEASE"));
+    }
+
+    // A role change this session cannot apply is refused, never acknowledged without effect.
+    if let Some(refusal) = pg_unsupported_role_change(db, &upper, ctx.role) {
+        if *tx_state == PgTxState::InTx {
+            *tx_state = PgTxState::Failed;
+        }
+        return Err(refusal);
     }
 
     // 1. Generic `SET <param> = <val>` / `SET <param> TO <val>` / `SET TIME ZONE <val>` / `SET NAMES <val>`
@@ -4454,7 +4851,7 @@ fn exec_pg_sql(
         return Ok(pg_command_ok("DEALLOCATE"));
     }
 
-    // Keep the early diagnostic for unsupported write syntax such as COPY FROM
+    // Keep early diagnostics for unsupported write syntax such as COPY FROM
     // STDIN. The executor checks parsed statements against the engine transaction
     // or, in autocommit, the session's default read-only mode.
     // Decide from the engine transaction, not only the wire mirror, so a statement that
@@ -4485,6 +4882,16 @@ fn exec_pg_sql(
         return Err((
             "25006".into(),
             "cannot execute write statement in a read-only transaction".into(),
+        ));
+    }
+    if is_pg_copy_from_stdin(&upper) {
+        if *tx_state == PgTxState::InTx {
+            *tx_state = PgTxState::Failed;
+        }
+        return Err((
+            "0A000".into(),
+            "COPY FROM STDIN is not supported over PGwire; use INSERT or COPY FROM a server file"
+                .into(),
         ));
     }
 
@@ -4541,6 +4948,7 @@ fn exec_pg_sql(
                     }
                     "extra_float_digits" => "1".into(),
                     "statement_timeout" => "0".into(),
+                    "jit" => "off".into(),
                     _ => String::new(),
                 });
             return Ok(PgExecOutcome::Rows {
@@ -4550,6 +4958,28 @@ fn exec_pg_sql(
                 command_tag: "SHOW".into(),
             });
         }
+    }
+
+    // A FROM-less SELECT with `set_config(...)`, as in asyncpg's type-introspection preamble.
+    if let Some(result) = pg_select_with_set_config(&norm_ws, &upper, &ctx, session_params) {
+        crate::server::http::record_query_duration(exec_start.elapsed());
+        if result.is_err() && *tx_state == PgTxState::InTx {
+            *tx_state = PgTxState::Failed;
+        }
+        return result;
+    }
+
+    // asyncpg's type introspection statement, answered from the `pg_type` seed.
+    if is_pg_typeinfo_tree_query(&upper) {
+        crate::server::http::record_query_duration(exec_start.elapsed());
+        let rows = pg_typeinfo_tree_rows(&pg_typeinfo_requested_oids(&upper));
+        let (columns, col_types) = pg_typeinfo_tree_description();
+        return Ok(PgExecOutcome::Rows {
+            columns,
+            col_types,
+            command_tag: format!("SELECT {}", rows.len()),
+            rows,
+        });
     }
 
     // 3. `pg_catalog`, `information_schema`, `SELECT version()`, `current_database()`, `current_user`, `current_setting(...)`
@@ -4565,9 +4995,15 @@ fn exec_pg_sql(
     }
 
     // Simple and extended queries meet here after parameter substitution.
-    let Some(permit) = super::global_query_governor().acquire_lane_timeout_with_cancel(
+    let (governor, wait_timeout) = SESSION_GOVERNOR.get().unwrap_or_else(|| {
+        (
+            super::global_query_governor(),
+            super::DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT,
+        )
+    });
+    let Some(permit) = governor.acquire_lane_timeout_with_cancel(
         super::classify_query_lane(trimmed),
-        super::DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT,
+        wait_timeout,
         Some(cancel_flag),
     ) else {
         crate::server::http::record_query_duration(exec_start.elapsed());
@@ -5564,6 +6000,14 @@ fn pg_schema_tokens(sql: &str) -> Vec<(String, bool)> {
             i += 1;
             continue;
         }
+        // The `*` of a qualified star, so `t.*` merges below into one `t.*` token. Without it
+        // the merge takes the next token instead (`t.,` or `t.FROM`), and the `FROM` after a
+        // trailing `t.*` is lost with its table. Any other `*` is still skipped.
+        if bytes[i] == b'*' && tokens.last().is_some_and(|t| !t.1 && t.0 == ".") {
+            tokens.push(("*".into(), false));
+            i += 1;
+            continue;
+        }
         // Unquoted word / identifier
         if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
             let start = i;
@@ -5873,6 +6317,11 @@ fn strip_pg_type_cast(raw: &str) -> (&str, Option<&str>) {
         }
         if let Some(pos) = found {
             let cast_ty = s[pos + 2..].trim();
+            // Only a type name may follow the last `::`. In `4::int4 + 1` the text after it is
+            // `int4 + 1`, so the cast is not trailing and the expression is left whole.
+            if !is_pg_type_name(cast_ty) {
+                break;
+            }
             if last_cast.is_none() {
                 last_cast = Some(cast_ty);
             }
@@ -5882,6 +6331,108 @@ fn strip_pg_type_cast(raw: &str) -> (&str, Option<&str>) {
         }
     }
     (s, last_cast)
+}
+
+/// Whether `ty`, the text after the last top-level `::`, can be a PostgreSQL type name rather than
+/// a type name followed by more expression. Type names take many valid forms (`int4`,
+/// `pg_catalog . int4`, `"my.schema"."a""b"`, `numeric (10, -2)`, `int4 []`, `double precision`,
+/// `timestamp(3)with time zone`), so this only rejects text that cannot be part of one: at the top
+/// level (outside double-quoted identifiers and brackets), an operator or punctuation character, a
+/// string literal, a number, or an operator keyword. `int4 + 1`, `text = 'a'`, `int4 >= 4` and
+/// `int4 AND b` are therefore not type names; every bare type name is.
+fn is_pg_type_name(ty: &str) -> bool {
+    const OPERATOR_KEYWORDS: &[&str] = &[
+        "AND", "OR", "NOT", "IS", "ISNULL", "NOTNULL", "LIKE", "ILIKE", "SIMILAR", "IN",
+        "BETWEEN", "COLLATE", "AT", "OVERLAPS", "ESCAPE", "AS", "FROM", "WHERE", "WHEN", "THEN",
+        "ELSE", "END", "ASC", "DESC", "NULLS", "OVER", "FILTER", "WITHIN", "UNION", "EXCEPT",
+        "INTERSECT", "LIMIT", "OFFSET", "ORDER", "GROUP", "HAVING", "ON", "USING", "JOIN",
+        "FETCH", "FIRST", "NEXT", "ROW", "ROWS", "ONLY", "FOR", "NO", "KEY", "UPDATE", "SHARE",
+        "NOWAIT", "SKIP", "LOCKED", "WINDOW", "RETURNING", "INTO", "SELECT", "VALUES", "CASE",
+        "TABLESAMPLE", "LATERAL", "NATURAL", "CROSS", "INNER", "LEFT", "RIGHT", "FULL", "OUTER",
+    ];
+    let t = ty.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut depth = 0usize;
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // Comments are whitespace in PostgreSQL. Block comments nest.
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut nesting = 1usize;
+                while nesting > 0 {
+                    match chars.next() {
+                        Some('/') if chars.peek() == Some(&'*') => {
+                            chars.next();
+                            nesting += 1;
+                        }
+                        Some('*') if chars.peek() == Some(&'/') => {
+                            chars.next();
+                            nesting -= 1;
+                        }
+                        Some(_) => {}
+                        None => return false,
+                    }
+                }
+                words.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        break;
+                    }
+                }
+                words.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+            }
+            // `U&"..."` is a Unicode-escaped quoted identifier.
+            '&' if word.eq_ignore_ascii_case("u") && chars.peek() == Some(&'"') => {
+                word.clear();
+            }
+            '"' => {
+                // A quoted identifier, with `""` as an escaped quote inside it.
+                loop {
+                    match chars.next() {
+                        Some('"') if chars.peek() == Some(&'"') => {
+                            chars.next();
+                        }
+                        Some('"') => break,
+                        Some(_) => {}
+                        None => return false,
+                    }
+                }
+                word.push('"');
+            }
+            '(' | '[' => {
+                depth += 1;
+                words.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+            }
+            ')' | ']' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            '\'' => return false,
+            _ if depth > 0 => {}
+            c if c.is_whitespace() || c == '.' => {
+                words.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+            }
+            // Unquoted identifiers may contain non-ASCII letters.
+            c if c.is_alphanumeric() || c == '_' || c == '$' => word.push(c),
+            _ => return false,
+        }
+    }
+    words.extend((!word.is_empty()).then_some(word));
+    depth == 0
+        && !words.is_empty()
+        && words.iter().all(|w| {
+            !w.starts_with(|c: char| c.is_ascii_digit())
+                && !OPERATOR_KEYWORDS.contains(&w.to_ascii_uppercase().as_str())
+        })
 }
 
 fn parse_sql_string_list(raw: &str) -> Vec<String> {
@@ -6478,8 +7029,61 @@ fn split_select_item_alias(item: &str) -> (&str, Option<String>) {
     (trimmed, None)
 }
 
+/// `s` with every SQL comment outside quotes replaced by one space. Block comments nest, as in
+/// PostgreSQL. An unterminated block comment runs to the end of the text.
+fn strip_sql_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            out.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut nesting = 1usize;
+                while nesting > 0 {
+                    match chars.next() {
+                        Some('/') if chars.peek() == Some(&'*') => {
+                            chars.next();
+                            nesting += 1;
+                        }
+                        Some('*') if chars.peek() == Some(&'/') => {
+                            chars.next();
+                            nesting -= 1;
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+                out.push(' ');
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn pg_cast_type_to_oid(cast_ty: &str) -> u32 {
-    let clean = cast_ty.trim().trim_matches('"');
+    let no_comments = strip_sql_comments(cast_ty);
+    let clean = no_comments.trim().trim_matches('"');
     let (_, _, oid) = ch_or_sql_type_to_pg(clean);
     oid
 }
@@ -6822,6 +7426,55 @@ fn filter_and_project_catalog(
     }
 }
 
+/// Byte offset of `CURRENT_SETTING(` in the uppercased expression `expr_up` when the whole
+/// expression is that one call, optionally `PG_CATALOG.`-qualified or wrapped as
+/// `CAST(... AS type)`. With more around it, as in `current_setting('jit')::text = 'off'`, the
+/// expression is not a settings probe and is left for the SQL engine.
+fn whole_current_setting_call(expr_up: &str) -> Option<usize> {
+    let cast_inner = expr_up
+        .strip_prefix("CAST")
+        .map(str::trim_start)
+        .and_then(|rest| rest.strip_prefix('('))
+        .map(str::trim_start);
+    let inner = cast_inner.unwrap_or(expr_up);
+    let call = inner
+        .strip_prefix("PG_CATALOG")
+        .map(str::trim_start)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .map(str::trim_start)
+        .unwrap_or(inner);
+    let pos = expr_up.len() - call.len();
+    let args = call.strip_prefix("CURRENT_SETTING(")?;
+    let mut depth = 1usize;
+    let mut in_quote = false;
+    let mut close = None;
+    for (i, b) in args.bytes().enumerate() {
+        match b {
+            b'\'' => in_quote = !in_quote,
+            b'(' if !in_quote => depth += 1,
+            b')' if !in_quote => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let rest = args[close? + 1..].trim();
+    let whole = if cast_inner.is_some() {
+        rest.strip_suffix(')')
+            .map(str::trim_end)
+            .and_then(|r| r.strip_prefix("AS"))
+            .filter(|ty| ty.starts_with(char::is_whitespace))
+            .is_some_and(is_pg_type_name)
+    } else {
+        rest.is_empty()
+    };
+    whole.then_some(pos)
+}
+
 fn eval_pg_scalar_probe_expr(
     raw_expr: &str,
     database_name: &str,
@@ -6896,8 +7549,11 @@ fn eval_pg_scalar_probe_expr(
             JsonValue::Int(backend_pid as i64),
         ));
     }
-    if let Some(pos) = expr_up.find("CURRENT_SETTING(") {
-        let tail = &expr_clean[pos + "CURRENT_SETTING(".len()..];
+    // Comments are whitespace, so `current_setting('jit') /* c */` is still the whole call.
+    let setting_expr = strip_sql_comments(expr_clean);
+    let setting_expr = strip_outer_parens(setting_expr.trim());
+    if let Some(pos) = whole_current_setting_call(&setting_expr.to_ascii_uppercase()) {
+        let tail = &setting_expr[pos + "CURRENT_SETTING(".len()..];
         let arg_section = tail.split(')').next().unwrap_or("");
         let first_arg = arg_section.split(',').next().unwrap_or(arg_section);
         let key = first_arg
@@ -6914,6 +7570,7 @@ fn eval_pg_scalar_probe_expr(
                 "timezone" => "UTC".into(),
                 "extra_float_digits" => "1".into(),
                 "statement_timeout" => "0".into(),
+                "jit" => "off".into(),
                 _ => String::new(),
             });
         let full_up = expr_part.to_ascii_uppercase();
@@ -7001,6 +7658,488 @@ fn eval_pg_scalar_probe_expr(
         return Some((alias_opt.unwrap_or_else(|| "?column?".into()), coid, val));
     }
     None
+}
+
+/// A FROM-less `SELECT` with a `set_config(name, value, is_local)` item. Before asyncpg
+/// introspects a type it has no codec for, such as `float4[]`, it sends
+/// `SELECT current_setting('jit') AS cur, set_config('jit', 'off', false) AS new`, and after it
+/// `SELECT set_config('jit', $1, false)` when `jit` was not `off`. TrajectDB has no JIT, so the
+/// `jit` value is only stored for the session, where `current_setting` and `SHOW` read it.
+/// `set_config` accepts only `jit` with `is_local` false (`parse_pg_set_config_call`); any other
+/// call is refused with an error instead of being echoed. The other items must be ones
+/// `eval_pg_scalar_probe_expr` answers. Items are evaluated left to right, as in PostgreSQL, and
+/// the session keeps the new values only when every item succeeds. Unlike PostgreSQL, the new
+/// value is kept at once, so a later `ROLLBACK` does not undo it. Returns `None` when no item
+/// calls `set_config`. `upper` is `sql` upper-cased; it lets every other `SELECT` return before
+/// the scan for a top-level `FROM`.
+fn pg_select_with_set_config(
+    sql: &str,
+    upper: &str,
+    ctx: &PgSessionCtx<'_>,
+    session_params: &mut HashMap<String, String>,
+) -> Option<std::result::Result<PgExecOutcome, (String, String)>> {
+    if !upper.starts_with("SELECT ")
+        || !upper.contains("SET_CONFIG(")
+        || find_top_level_sql_keyword(sql, "FROM").is_some()
+    {
+        return None;
+    }
+    let items = split_top_level_commas(sql.get(7..)?.trim());
+    let set_config_call = |item: &str| {
+        let (expr, alias) = split_select_item_alias(item);
+        let expr = strip_outer_parens(strip_pg_type_cast(expr).0);
+        let up = expr.to_ascii_uppercase();
+        (up.starts_with("SET_CONFIG(") || up.starts_with("PG_CATALOG.SET_CONFIG("))
+            .then(|| (expr.to_string(), alias))
+    };
+    if !items.iter().any(|item| set_config_call(item).is_some()) {
+        return None;
+    }
+    let mut staged = session_params.clone();
+    let mut columns = Vec::with_capacity(items.len());
+    let mut col_types = Vec::with_capacity(items.len());
+    let mut row = Vec::with_capacity(items.len());
+    for item in &items {
+        if let Some((call, alias)) = set_config_call(item) {
+            let (name, value) = match parse_pg_set_config_call(&call) {
+                Ok(setting) => setting,
+                Err(err) => return Some(Err(err)),
+            };
+            columns.push(alias.unwrap_or_else(|| "set_config".into()));
+            col_types.push(PgResultType::from(OID_TEXT));
+            row.push(JsonValue::String(value.clone()));
+            staged.insert(name, value);
+            continue;
+        }
+        let Some((name, oid, value)) = eval_pg_scalar_probe_expr(
+            item,
+            ctx.database_name,
+            ctx.session_user,
+            ctx.backend_pid,
+            &staged,
+        ) else {
+            return Some(Err((
+                "0A000".into(),
+                format!("set_config can be combined only with constants and setting probes, not `{item}`"),
+            )));
+        };
+        columns.push(name);
+        col_types.push(PgResultType::from(oid));
+        row.push(value);
+    }
+    *session_params = staged;
+    Some(Ok(PgExecOutcome::Rows {
+        columns,
+        col_types,
+        rows: vec![row],
+        command_tag: "SELECT 1".into(),
+    }))
+}
+
+/// Read `set_config(name, value, is_local)` with literal arguments. Only `jit` is accepted, with
+/// a PostgreSQL boolean value, returned as `on` or `off`, and `is_local` false. Any other name
+/// is refused with `0A000`, so a driver never sees a setting acknowledged without effect.
+fn parse_pg_set_config_call(expr: &str) -> std::result::Result<(String, String), (String, String)> {
+    let Some(inner) = strip_ci_wrapper(expr, "SET_CONFIG")
+        .or_else(|| strip_ci_wrapper(expr, "PG_CATALOG.SET_CONFIG"))
+    else {
+        return Err(("42601".into(), format!("malformed set_config call: {expr}")));
+    };
+    let args = split_top_level_commas(inner);
+    if args.len() != 3 {
+        return Err((
+            "42883".into(),
+            format!("set_config takes 3 arguments, not {}", args.len()),
+        ));
+    }
+    let literal = |arg: &str| {
+        let value = strip_outer_parens(strip_pg_type_cast(arg).0);
+        if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+            Some(value[1..value.len() - 1].replace("''", "'"))
+        } else if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
+            Some(value.to_ascii_lowercase())
+        } else {
+            None
+        }
+    };
+    let Some(name) = literal(&args[0]).map(|n| n.trim().to_ascii_lowercase()) else {
+        return Err((
+            "0A000".into(),
+            "set_config needs a literal setting name".into(),
+        ));
+    };
+    if name != "jit" {
+        return Err((
+            "0A000".into(),
+            format!("set_config supports only \"jit\" over PGwire, not \"{name}\"; use SET instead"),
+        ));
+    }
+    let value = match literal(&args[1]).map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("on" | "true" | "yes" | "t" | "y" | "1") => "on",
+        Some("off" | "false" | "no" | "f" | "n" | "0") => "off",
+        _ => {
+            return Err((
+                "22023".into(),
+                "parameter \"jit\" requires a Boolean value".into(),
+            ));
+        }
+    };
+    match literal(&args[2]).map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("false" | "f" | "off" | "no" | "0") => Ok((name, value.into())),
+        Some("true" | "t" | "on" | "yes" | "1") => Err((
+            "0A000".into(),
+            "set_config with is_local = true is not supported over PGwire".into(),
+        )),
+        _ => Err((
+            "22P02".into(),
+            "set_config is_local must be a Boolean literal".into(),
+        )),
+    }
+}
+
+/// asyncpg's type introspection statement (`INTRO_LOOKUP_TYPES` in `asyncpg/introspection.py`):
+/// a recursive CTE named `typeinfo_tree` over `pg_type`, with the requested type OIDs bound as
+/// a binary `oid[]` to `any($1::oid[])`. asyncpg runs it for each result or parameter type it
+/// has no built-in codec for, such as `float4[]`. The engine cannot run it, so it is matched by
+/// the CTE name in the whitespace-normalized, upper-cased statement.
+fn is_pg_typeinfo_tree_query(upper: &str) -> bool {
+    upper
+        .strip_prefix("WITH RECURSIVE ")
+        .and_then(|rest| rest.trim_start().strip_prefix("TYPEINFO_TREE"))
+        .is_some_and(|rest| rest.trim_start().starts_with('('))
+        && upper.contains("PG_TYPE")
+}
+
+/// The columns of asyncpg's `typeinfo_tree` result, with the types PostgreSQL gives them.
+/// asyncpg has built-in array codecs only for `oid[]` and `text[]`, which is why its query casts
+/// `attrnames` to `text[]`.
+const PG_TYPEINFO_TREE_COLUMNS: [(&str, u32); 14] = [
+    ("oid", OID_OID),
+    ("ns", OID_NAME),
+    ("name", OID_NAME),
+    ("kind", OID_CHAR),
+    ("basetype", OID_OID),
+    ("elemtype", OID_OID),
+    ("elemdelim", OID_CHAR),
+    ("range_subtype", OID_OID),
+    ("attrtypoids", OID_OID_ARRAY),
+    ("attrnames", OID_TEXT_ARRAY),
+    ("depth", OID_INT4),
+    ("basetype_name", OID_TEXT),
+    ("elemtype_name", OID_TEXT),
+    ("range_subtype_name", OID_TEXT),
+];
+
+/// Describe('S'), Describe('P') and Execute all report these columns for the statement.
+fn pg_typeinfo_tree_description() -> (Vec<String>, Vec<PgResultType>) {
+    PG_TYPEINFO_TREE_COLUMNS
+        .iter()
+        .map(|(name, oid)| ((*name).to_string(), PgResultType::from(*oid)))
+        .unzip()
+}
+
+/// The OIDs in `any(ARRAY[...])`, which Bind writes for the `$1::oid[]` parameter. Without an
+/// array literal there are none.
+fn pg_typeinfo_requested_oids(upper: &str) -> Vec<u32> {
+    let mut rest = upper;
+    while let Some(pos) = rest.find("ANY(") {
+        rest = &rest[pos + "ANY(".len()..];
+        if let Some(list) = rest.trim_start().strip_prefix("ARRAY[") {
+            return list
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .split(',')
+                .filter_map(|item| {
+                    let item = item.split("::").next().unwrap_or(item);
+                    item.trim().trim_matches('\'').parse::<u32>().ok()
+                })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// Rows of asyncpg's `typeinfo_tree` for `requested`, from the `pg_type` seed
+/// (`build_pg_type_catalog_rows`). Each requested type in the seed is a row at depth 0, and the
+/// element type of each row is a row one level deeper, as the recursive CTE adds them. Rows come
+/// deepest first (`ORDER BY depth DESC`). The seed holds only base and array types, so `kind` is
+/// `b` and the domain, range and composite columns are NULL. A type that is not in the seed adds
+/// no row, and asyncpg then raises its own error for it.
+fn pg_typeinfo_tree_rows(requested: &[u32]) -> Vec<Vec<JsonValue>> {
+    // Column positions in `build_pg_type_catalog_rows`.
+    const TYPNAME: usize = 1;
+    const TYPLEN: usize = 4;
+    const TYPDELIM: usize = 10;
+    const TYPELEM: usize = 12;
+    fn oid_at(row: &[JsonValue], at: usize) -> u32 {
+        row.get(at)
+            .and_then(JsonValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0)
+    }
+    let seed = build_pg_type_catalog_rows();
+    let find = |oid: u32| seed.iter().find(|row| oid_at(row, 0) == oid);
+    let mut found: Vec<(u32, i64)> = Vec::new();
+    for &oid in requested {
+        let mut current = oid;
+        let mut depth = 0i64;
+        // The seed has no cycles; the bound only guards the walk.
+        while current != 0 && depth < 8 {
+            let Some(row) = find(current) else {
+                break;
+            };
+            if !found.contains(&(current, depth)) {
+                found.push((current, depth));
+            }
+            current = oid_at(row, TYPELEM);
+            depth += 1;
+        }
+    }
+    found.sort_by_key(|&(_, depth)| std::cmp::Reverse(depth));
+    found
+        .into_iter()
+        .filter_map(|(oid, depth)| {
+            let row = find(oid)?;
+            let typelem = oid_at(row, TYPELEM);
+            let element = if typelem == 0 { None } else { find(typelem) };
+            // PostgreSQL joins the element's delimiter only for varlena arrays (`typlen = -1`).
+            let is_array = row.get(TYPLEN).and_then(JsonValue::as_i64) == Some(-1);
+            let elemdelim = element
+                .filter(|_| is_array)
+                .and_then(|e| e.get(TYPDELIM).cloned())
+                .unwrap_or(JsonValue::Null);
+            // `0::regtype::text` is `-` in PostgreSQL.
+            let elemtype_name = if typelem == 0 {
+                JsonValue::String("-".into())
+            } else {
+                element.map_or(JsonValue::Null, |_| {
+                    JsonValue::String(pg_format_type_by_oid(typelem).into())
+                })
+            };
+            Some(vec![
+                JsonValue::Int(i64::from(oid)),
+                JsonValue::String("pg_catalog".into()),
+                row.get(TYPNAME).cloned().unwrap_or(JsonValue::Null),
+                JsonValue::String("b".into()),
+                JsonValue::Null,
+                JsonValue::Int(i64::from(typelem)),
+                elemdelim,
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Int(depth),
+                JsonValue::Null,
+                elemtype_name,
+                JsonValue::Null,
+            ])
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn set_config_accepts_only_jit_for_the_session() {
+    assert_eq!(
+        parse_pg_set_config_call("set_config('jit', 'off', false)"),
+        Ok(("jit".to_string(), "off".to_string()))
+    );
+    assert_eq!(
+        parse_pg_set_config_call("pg_catalog.set_config('JIT', 'true'::text, FALSE)"),
+        Ok(("jit".to_string(), "on".to_string()))
+    );
+    for (call, sqlstate) in [
+        ("set_config('search_path', 'other', false)", "0A000"),
+        ("set_config('work_mem', '1MB', false)", "0A000"),
+        ("set_config('jit', 'off', true)", "0A000"),
+        ("set_config('jit', 'sometimes', false)", "22023"),
+        ("set_config('jit', 'off')", "42883"),
+    ] {
+        let err = parse_pg_set_config_call(call).expect_err(call);
+        assert_eq!(err.0, sqlstate, "{call}: {}", err.1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn jit_reads_off_until_the_session_sets_it() {
+    let probe = |params: &HashMap<String, String>| {
+        eval_pg_scalar_probe_expr("current_setting('jit')", "db", "user", 1, params)
+            .map(|(_, oid, value)| (oid, value))
+    };
+    assert_eq!(
+        probe(&HashMap::new()),
+        Some((OID_TEXT, JsonValue::String("off".into())))
+    );
+    let set = HashMap::from([("jit".to_string(), "on".to_string())]);
+    assert_eq!(probe(&set), Some((OID_TEXT, JsonValue::String("on".into()))));
+    assert_eq!(pg_guc_default_value("jit"), Some("off"));
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_type_name_after_the_last_cast_is_stripped() {
+    for ty in [
+        "int4",
+        "pg_catalog.regclass",
+        "\"char\"",
+        "numeric(10,2)",
+        "numeric(10, 2)",
+        "numeric (10, 2)",
+        "pg_catalog . int4",
+        "int4 []",
+        "timestamp(3)with time zone",
+        "\"my.schema\".\"a\"\"b\"",
+        "numeric(10, -2)",
+        "varchar(64)",
+        "int4[]",
+        "text[3]",
+        "double precision",
+        "character varying(10)",
+        "timestamp(3) with time zone",
+        "time without time zone",
+        "interval day to second",
+        "regclass /*comment*/",
+        "regclass /* outer /* nested */ still a comment */",
+        "int4 -- trailing comment",
+        "numeric(10, 2) /* (a) */",
+        "U&\"d\\0061ta\"",
+        "tipo_número",
+    ] {
+        assert!(is_pg_type_name(ty), "{ty}");
+    }
+    for ty in [
+        "int4 + 1",
+        "float8 * 2",
+        "int4 >= 4",
+        "text = 'abc'",
+        "int4 AND b",
+        "",
+        "text COLLATE \"C\"",
+        "timestamp AT TIME ZONE 'UTC'",
+        "text || 'x'",
+        "int4 1",
+        "int4 /* unterminated",
+        "int4 /* c */ + 1",
+        "int4 & 1",
+        "int4 FETCH FIRST ROW ONLY",
+        "int4 FOR UPDATE",
+        "int4 INTO t",
+    ] {
+        assert!(!is_pg_type_name(ty), "{ty}");
+    }
+    assert_eq!(strip_pg_type_cast("c.oid::regclass /*comment*/").0, "c.oid");
+    assert_eq!(
+        strip_pg_type_cast("4::int4 FETCH FIRST ROW ONLY"),
+        ("4::int4 FETCH FIRST ROW ONLY", None)
+    );
+    assert_eq!(strip_pg_type_cast("4::int4 + 1"), ("4::int4 + 1", None));
+    assert_eq!(strip_pg_type_cast("4::int4"), ("4", Some("int4")));
+    assert_eq!(
+        strip_pg_type_cast("stxnamespace::pg_catalog.regnamespace::pg_catalog.text"),
+        ("stxnamespace", Some("pg_catalog.text"))
+    );
+    let probe = |expr: &str| eval_pg_scalar_probe_expr(expr, "db", "user", 1, &HashMap::new());
+    assert_eq!(probe("4::int4 + 1"), None);
+    assert_eq!(probe("5::int4 >= 4"), None);
+    assert_eq!(probe("'abc'::text = 'abc'"), None);
+    // A settings probe answers only when the whole expression is the call.
+    assert_eq!(probe("current_setting('jit')::text = 'off'"), None);
+    assert_eq!(probe("current_setting('server_version_num')::int + 1"), None);
+    assert_eq!(probe("upper(current_setting('jit'))"), None);
+    let setting = |expr: &str| probe(expr).map(|(_, _, value)| value);
+    assert_eq!(
+        setting("current_setting('server_version_num')::int"),
+        Some(JsonValue::Int(150000))
+    );
+    assert_eq!(
+        setting("CAST(current_setting('server_version_num') AS INTEGER)"),
+        Some(JsonValue::Int(150000))
+    );
+    assert_eq!(
+        setting("pg_catalog.current_setting('jit')"),
+        Some(JsonValue::String("off".into()))
+    );
+    assert_eq!(probe("CAST(current_setting('jit') AS text) = 'off'"), None);
+    // Comments are whitespace: they neither block a probe nor leak into the cast type.
+    assert_eq!(
+        setting("current_setting('jit') /* trailing */"),
+        Some(JsonValue::String("off".into()))
+    );
+    assert_eq!(
+        setting("current_setting('jit') -- trailing"),
+        Some(JsonValue::String("off".into()))
+    );
+    assert_eq!(
+        probe("current_setting('server_version_num')::int4 /*c*/").map(|(_, oid, value)| (oid, value)),
+        Some((OID_INT4, JsonValue::Int(150000)))
+    );
+    assert_eq!(
+        setting("pg_catalog . current_setting('jit')"),
+        Some(JsonValue::String("off".into()))
+    );
+    assert_eq!(pg_cast_type_to_oid("int4 /* c */"), pg_cast_type_to_oid("int4"));
+    assert_eq!(pg_cast_type_to_oid("regclass -- c"), pg_cast_type_to_oid("regclass"));
+    assert_eq!(strip_sql_comments("'a /* x */' /* y */ b"), "'a /* x */'   b");
+    assert_eq!(
+        probe("4::int4").map(|(_, oid, value)| (oid, value)),
+        Some((OID_INT4, JsonValue::Int(4)))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn typeinfo_tree_lists_element_types_deepest_first() {
+    let sql = "WITH RECURSIVE typeinfo_tree(\n oid, depth) AS (SELECT ti.oid, 0 FROM \
+               pg_catalog.pg_type AS ti WHERE ti.oid = any(ARRAY[1021, 4242]::oid[]) UNION ALL \
+               SELECT ti.oid, tt.depth + 1 FROM pg_type ti, typeinfo_tree tt WHERE ti.oid = \
+               any(tt.attrtypoids)) SELECT DISTINCT * FROM typeinfo_tree ORDER BY depth DESC";
+    let upper = normalize_pg_whitespace(sql).to_ascii_uppercase();
+    assert!(is_pg_typeinfo_tree_query(&upper));
+    assert!(!is_pg_typeinfo_tree_query(
+        "WITH RECURSIVE OTHER_TREE(X) AS (SELECT OID FROM PG_TYPE) SELECT * FROM OTHER_TREE"
+    ));
+    assert_eq!(pg_typeinfo_requested_oids(&upper), [1021, 4242]);
+    let none = pg_typeinfo_requested_oids("WITH RECURSIVE TYPEINFO_TREE(X) AS (SELECT 1)");
+    assert!(none.is_empty());
+
+    let (columns, types) = pg_typeinfo_tree_description();
+    assert_eq!(columns.len(), 14);
+    assert_eq!(columns[8], "attrtypoids");
+    assert_eq!(types[8].oid, OID_OID_ARRAY);
+    assert_eq!(columns[9], "attrnames");
+    assert_eq!(types[9].oid, OID_TEXT_ARRAY);
+    assert_eq!(types[10].oid, OID_INT4);
+
+    let text = |v: Option<&str>| v.map_or(JsonValue::Null, |v| JsonValue::String(v.into()));
+    let row = |oid: i64, name: &str, elem: i64, delim: Option<&str>, depth: i64, elem_name| {
+        vec![
+            JsonValue::Int(oid),
+            text(Some("pg_catalog")),
+            text(Some(name)),
+            text(Some("b")),
+            JsonValue::Null,
+            JsonValue::Int(elem),
+            text(delim),
+            JsonValue::Null,
+            JsonValue::Null,
+            JsonValue::Null,
+            JsonValue::Int(depth),
+            JsonValue::Null,
+            text(elem_name),
+            JsonValue::Null,
+        ]
+    };
+    assert_eq!(
+        pg_typeinfo_tree_rows(&[1021, 4242]),
+        vec![
+            // A type with no element type has `elemtype_name` `-`, as `0::regtype::text` is.
+            row(700, "float4", 0, None, 1, Some("-")),
+            row(1021, "_float4", 700, Some(","), 0, Some("real")),
+        ]
+    );
+    // A type outside the seed adds no row.
+    assert!(pg_typeinfo_tree_rows(&[4242]).is_empty());
 }
 
 fn try_handle_pg_catalog_query(
@@ -8550,9 +9689,16 @@ fn infer_result_column_types_with_schema(
     // Resolve projected aliases, casts and expressions by position through the same
     // schema-only planner used by Describe(S). A value is only a fallback for an
     // unknown projection or a SELECT * shape that cannot be expanded statically.
-    let planned = describe_prepared_statement(db, sql, role)
+    // `SELECT *` over a JOIN is not expanded here: only Describe('S') does that, and its
+    // portal checks the executed names before any row is sent. A `*` or `t.*` over a JOIN
+    // lists one table's columns here, which can have the executed width with other columns
+    // (`x.*, y.*` lists the first table twice), so those positions must carry the executed
+    // names too, or every column is typed from its values.
+    let mut star_names = None;
+    let planned = describe_statement_columns(db, sql, role, false, Some(&mut star_names))
         .map(|(_, types)| types)
-        .filter(|types| types.len() == cols.len());
+        .filter(|types| types.len() == cols.len())
+        .filter(|_| star_names.as_ref().is_none_or(|shape| shape.matches(cols)));
 
     cols.iter()
         .enumerate()
@@ -8637,18 +9783,183 @@ fn projected_pg_type(expr: &crate::query::ast::Expr, columns: &HashMap<String, P
     }
 }
 
+/// Columns of `SELECT *` over a JOIN of custom tables, in the order the executor returns them.
+/// The executor expands `t.*` over a JOIN from the same list. The names come from the
+/// executor's own join rule (`merge_join_default_cols`), applied to
+/// each JOIN in statement order, so a duplicate name is dropped or merged exactly as at
+/// execution, and each name keeps the type of the table it comes from.
+///
+/// Execute keeps the described OIDs whenever the executed width matches, so a prediction must
+/// be exact, not only the right width. Returns `None` for any shape the catalog alone cannot
+/// predict exactly: more than one JOIN when every JOIN is an inner or cross join without `ANY`
+/// (the executor may reorder those by cost), built-in, relational or system tables,
+/// materialized views (also a materialized view with the name of a custom table), subqueries,
+/// CTEs, `ARRAY JOIN`, set operations, column alias lists, time travel, names with a database
+/// or schema prefix, tables the role cannot see, a column name on two joined tables with two
+/// different types, and a `USING` join whose column order differs from a plain join of the
+/// same tables. Those keep the first-table description, and an Execute that returns other
+/// columns is refused with `0A000`.
+///
+/// Only declared columns are listed. Rows of a table that accepts undeclared columns can carry
+/// more, and an empty join input returns fewer, so the caller records the announced names in a
+/// `JoinStarShape` and the portal compares the executed names with them.
+fn describe_join_star_columns(
+    db: &TrajectDb,
+    select: &crate::query::ast::SelectStmt,
+    catalog_access: &PgCatalogAccess,
+) -> Option<Vec<(String, PgResultType)>> {
+    use crate::query::ast::{JoinKind, TableRef};
+    // The executor reorders a chain of two or more inner joins by estimated cost
+    // (`reorder_inner_joins_with_cbo`), and a comma or cross join counts as inner there. Any
+    // other join kind, or `ANY` strictness, keeps the statement order.
+    let reorderable = select.joins.len() > 1
+        && select
+            .joins
+            .iter()
+            .all(|jc| matches!(jc.kind, JoinKind::Inner | JoinKind::Cross) && !jc.any_strictness);
+    if select.joins.is_empty()
+        || reorderable
+        || !select.ctes.is_empty()
+        || !select.array_joins.is_empty()
+        || !select.set_ops.is_empty()
+        || !select.from_column_aliases.is_empty()
+        || select.time_travel.is_some()
+    {
+        return None;
+    }
+    let table_columns = |table: &TableRef, raw: Option<&str>| -> Option<Vec<(String, PgResultType)>> {
+        let TableRef::MaterializedView(bare) = table else {
+            return None;
+        };
+        let name = raw.filter(|n| !n.is_empty()).unwrap_or(bare.as_str());
+        if name.eq_ignore_ascii_case("__dual__") || name.contains('.') {
+            return None;
+        }
+        // The executor reads a materialized view before a custom table of the same name.
+        if db.mv_catalog().get_mv(name).ok().flatten().is_some()
+            || db
+                .mv_catalog()
+                .get_mv(&name.to_ascii_lowercase())
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return None;
+        }
+        let schema = db
+            .custom_tables()
+            .describe_table(name)
+            .or_else(|_| db.custom_tables().describe_table(&name.to_ascii_lowercase()))
+            .ok()
+            .filter(|schema| catalog_access.can_see_custom_table(schema))?;
+        // Only declared columns are listed. Undeclared columns stored in the rows of a table
+        // that accepts them change the executed names, and the portal refuses that result.
+        Some(
+            schema
+                .columns
+                .iter()
+                .map(|c| {
+                    let oid = custom_col_type_to_pg(&c.col_type).2;
+                    let scale = numeric_column_scale(&c.col_type);
+                    (c.name.clone(), PgResultType { oid, scale })
+                })
+                .collect(),
+        )
+    };
+    let mut merged = table_columns(&select.from, select.from_raw_name.as_deref())?;
+    for jc in &select.joins {
+        if !jc.column_aliases.is_empty() || jc.time_travel.is_some() {
+            return None;
+        }
+        let right = table_columns(&jc.table, jc.table_raw_name.as_deref())?;
+        // A name on both sides can carry the right side's value (unmatched RIGHT or FULL rows,
+        // USING coalescing), so it has one announced type only when both sides agree.
+        let one_side = matches!(
+            jc.kind,
+            JoinKind::LeftSemi | JoinKind::LeftAnti | JoinKind::RightSemi | JoinKind::RightAnti
+        );
+        if !one_side
+            && merged.iter().any(|(l, lt)| {
+                right.iter().any(|(r, rt)| {
+                    l.eq_ignore_ascii_case(r) && (lt.oid != rt.oid || lt.scale != rt.scale)
+                })
+            })
+        {
+            return None;
+        }
+        let mut names: Vec<String> = merged.iter().map(|(name, _)| name.clone()).collect();
+        let right_names: Vec<String> = right.iter().map(|(name, _)| name.clone()).collect();
+        // The row-set join used for distributed queries appends every new right column after
+        // the left ones, even for USING. Describe a USING join only when both orders agree.
+        let mut plain = names.clone();
+        for name in &right_names {
+            if !plain.contains(name) {
+                plain.push(name.clone());
+            }
+        }
+        crate::query::executor::merge_join_default_cols(&mut names, &right_names, jc);
+        if !jc.using_cols.is_empty() && names != plain {
+            return None;
+        }
+        // A right semi or anti join returns the right side's columns only; every other join
+        // keeps the left side's column when both sides have the name.
+        let (first, second) = if matches!(jc.kind, JoinKind::RightSemi | JoinKind::RightAnti) {
+            (&right, &merged)
+        } else {
+            (&merged, &right)
+        };
+        let typed = names
+            .into_iter()
+            .map(|name| {
+                let both = || first.iter().chain(second.iter());
+                let ty = both()
+                    .find(|(c, _)| *c == name)
+                    .or_else(|| both().find(|(c, _)| c.eq_ignore_ascii_case(&name)))
+                    .map(|(_, ty)| *ty)?;
+                Some((name, ty))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        merged = typed;
+    }
+    Some(merged)
+}
+
 /// Schema-aware `Describe('S')` projection parser & live OID resolver for `asyncpg` / `psycopg3` /
 /// `pgjdbc` prepared statements (never hardcodes `spans` columns or naively splits on commas!).
+///
+/// With `join_star_out`, `*` and `t.*` over a JOIN of custom tables are expanded over every
+/// joined table, as the executor expands them (see `describe_join_star_columns`), and the names
+/// announced for every `*` and `t.*` over a JOIN are stored there for the portal to check.
+/// Without it, `*` lists the first `FROM` table only.
 fn describe_prepared_statement(
     db: &TrajectDb,
     sql: &str,
     role: Option<&str>,
+    join_star_out: Option<&mut Option<JoinStarShape>>,
+) -> Option<(Vec<String>, Vec<PgResultType>)> {
+    let expand_join_star = join_star_out.is_some();
+    describe_statement_columns(db, sql, role, expand_join_star, join_star_out)
+}
+
+/// The body of `describe_prepared_statement`. Only `expand_join_star` expands `*` and `t.*` over
+/// a JOIN over every joined table; without it they list one table's columns. Either way the
+/// names listed for a `*` or `t.*` over a JOIN are stored in `join_star_out`, so a caller that
+/// types executed columns by position can first check that they are the listed ones.
+fn describe_statement_columns(
+    db: &TrajectDb,
+    sql: &str,
+    role: Option<&str>,
+    expand_join_star: bool,
+    join_star_out: Option<&mut Option<JoinStarShape>>,
 ) -> Option<(Vec<String>, Vec<PgResultType>)> {
     let cleaned = strip_pg_sql_comments(sql);
     let trimmed = cleaned.trim().trim_end_matches(';').trim();
     let up = normalize_pg_whitespace(trimmed).to_ascii_uppercase();
     if !stmt_returns_rows(&up) {
         return None;
+    }
+    if is_pg_typeinfo_tree_query(&up) {
+        return Some(pg_typeinfo_tree_description());
     }
     if let Some(param_raw) = up.strip_prefix("SHOW ") {
         let p = param_raw.trim().trim_matches('"').to_ascii_lowercase();
@@ -8728,14 +10039,63 @@ fn describe_prepared_statement(
     }
 
     use crate::query::ast::{SelectItem, Statement};
-    let projections = match crate::query::parser::parse_query(trimmed) {
-        Ok(Statement::Select(select)) => select.projections,
-        _ => Vec::new(),
+    // Whether the outer SELECT joins tables.
+    let mut has_join = false;
+    let (projections, mut join_star) = match crate::query::parser::parse_query(trimmed) {
+        Ok(Statement::Select(select)) => {
+            has_join = !select.joins.is_empty();
+            let join_star = if expand_join_star {
+                describe_join_star_columns(db, &select, &catalog_access)
+            } else {
+                None
+            };
+            (select.projections, join_star)
+        }
+        _ => (Vec::new(), None),
     };
-    let mut out_cols = Vec::new();
+    let has_star = items.iter().any(|item| {
+        let it = item.trim();
+        it == "*" || it.ends_with(".*")
+    });
+    if join_star.is_none() && has_star {
+        if let Some(select) = parse_select_with_null_params(trimmed) {
+            has_join |= !select.joins.is_empty();
+            if expand_join_star {
+                join_star = describe_join_star_columns(db, &select, &catalog_access);
+            }
+        } else if count_sql_placeholders(trimmed).is_ok_and(|count| count > 0) {
+            // The statement has placeholders and parses with neither substitution, so the
+            // joins are read from its text. The name check below then still applies.
+            has_join |= sql_text_joins_tables(trimmed);
+        }
+    }
+    // A `*` or `t.*` over a JOIN that is not expanded above lists one table's columns, which
+    // can have the executed width but other names and types. Those positions are recorded
+    // too: Describe('S')'s portal compares the executed names with the announced ones and
+    // refuses a different shape instead of sending rows typed for other columns, and the
+    // result typing does not take its types by position from a listing with other names.
+    let check_star_names = has_join;
+    let mut out_cols: Vec<String> = Vec::new();
     let mut out_oids = Vec::new();
+    let mut star_positions: Vec<usize> = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let it = item.trim();
+        if (it == "*" || it.ends_with(".*"))
+            && let Some(columns) = &join_star
+        {
+            // `*` over a JOIN: every joined table, in executor order. Like the executor's
+            // projection, `*` skips a name an earlier item already returned. The executor
+            // expands `t.*` over a JOIN from the same joined column list with the same rule
+            // (`expand_wildcard_columns`), so `t.*` is described the same way.
+            for (cname, oid) in columns {
+                if !out_cols.contains(cname) {
+                    star_positions.push(out_cols.len());
+                    out_cols.push(cname.clone());
+                    out_oids.push(*oid);
+                }
+            }
+            continue;
+        }
         if it == "*" || it.ends_with(".*") {
             let expanded: Option<&[(String, PgResultType)]> = if it == "*" {
                 table_schemas.first().map(|(_, c)| c.as_slice())
@@ -8754,11 +10114,17 @@ fn describe_prepared_statement(
             };
             if let Some(cols_slice) = expanded {
                 for (cname, oid) in cols_slice {
+                    if check_star_names {
+                        star_positions.push(out_cols.len());
+                    }
                     out_cols.push(cname.clone());
                     out_oids.push(*oid);
                 }
             } else {
                 for (cname, _, oid) in built_in_catalog_tables().into_iter().next().unwrap().1 {
+                    if check_star_names {
+                        star_positions.push(out_cols.len());
+                    }
                     out_cols.push(cname.into());
                     out_oids.push(oid.into());
                 }
@@ -8786,6 +10152,10 @@ fn describe_prepared_statement(
             (expr_clean.to_ascii_lowercase(), OID_TEXT)
         } else if expr_up.starts_with("CURRENT_SETTING(") {
             ("current_setting".into(), OID_TEXT)
+        } else if expr_up.starts_with("SET_CONFIG(")
+            || expr_up.starts_with("PG_CATALOG.SET_CONFIG(")
+        {
+            ("set_config".into(), OID_TEXT)
         } else if expr_up.starts_with("COUNT(") || expr_up.starts_with("COUNT_IF(") {
             ("count".into(), OID_INT8)
         } else if expr_up.starts_with("AVG(")
@@ -8860,11 +10230,197 @@ fn describe_prepared_statement(
         out_oids.push(final_type);
     }
 
+    if let Some(out) = join_star_out
+        && !star_positions.is_empty()
+    {
+        let mut from_star = vec![false; out_cols.len()];
+        for position in star_positions {
+            from_star[position] = true;
+        }
+        *out = Some(JoinStarShape {
+            names: out_cols.clone(),
+            from_star,
+        });
+    }
+
     if out_cols.is_empty() {
         Some((vec!["result".into()], vec![OID_TEXT.into()]))
     } else {
         Some((out_cols, out_oids))
     }
+}
+
+/// `$n` placeholders do not lex, so a statement with parameters does not parse as written.
+/// Its FROM and JOIN clauses and its `*` and `t.*` items do not depend on the parameter
+/// values, so Describe('S') reads them from the statement with every placeholder outside
+/// quotes and comments replaced by `NULL`. `LIMIT` and `OFFSET` take only an integer literal,
+/// so when that does not parse, every placeholder is replaced by `1` instead. Returns `None`
+/// for a statement without placeholders, which the caller has already parsed as written, and
+/// for a statement that parses with neither substitution.
+fn parse_select_with_null_params(sql: &str) -> Option<crate::query::ast::SelectStmt> {
+    let count = count_sql_placeholders(sql).ok().filter(|count| *count > 0)?;
+    ["NULL", "1"].into_iter().find_map(|value| {
+        let bound = substitute_pg_params(sql, &vec![value.to_string(); count]).ok()?;
+        match crate::query::parser::parse_query(&bound) {
+            Ok(crate::query::ast::Statement::Select(select)) => Some(select),
+            _ => None,
+        }
+    })
+}
+
+/// Whether the text of a statement joins tables: a top-level `JOIN` after the outer `FROM`, or
+/// more than one table after any `FROM` or `JOIN`. Describe('S') reads this only for a
+/// statement with placeholders that does not parse. The second test also counts tables in
+/// subqueries. Reading a statement as a join only adds the name check on the columns of its
+/// `*` and `t.*` items, so counting too many tables is the safe direction.
+fn sql_text_joins_tables(sql: &str) -> bool {
+    let outer_join = find_outer_select_offset(sql)
+        .and_then(|select| sql.get(select + 6..))
+        .and_then(|after_select| {
+            let from = find_top_level_sql_keyword(after_select, "FROM")?;
+            after_select.get(from + 4..)
+        })
+        .is_some_and(|after_from| find_top_level_sql_keyword(after_from, "JOIN").is_some());
+    outer_join || extract_from_join_tables(sql).len() > 1
+}
+
+#[cfg(test)]
+#[test]
+fn describe_reads_the_joins_of_statements_with_placeholders() {
+    use crate::query::ast::JoinKind;
+    // `NULL` parses wherever an expression does; `LIMIT` and `OFFSET` need the `1` retry.
+    for (sql, kind) in [
+        (
+            "SELECT * FROM js_a LEFT JOIN js_b ON js_a.id = js_b.a_id WHERE js_a.id = $1",
+            JoinKind::Left,
+        ),
+        (
+            "SELECT * FROM js_a LEFT JOIN js_b ON js_a.id = js_b.a_id LIMIT $1",
+            JoinKind::Left,
+        ),
+        (
+            "SELECT x.*, y.* FROM js_a AS x JOIN js_b AS y ON x.id = y.a_id \
+             WHERE x.id = $1 LIMIT $2 OFFSET $3",
+            JoinKind::Inner,
+        ),
+    ] {
+        let select = parse_select_with_null_params(sql).unwrap_or_else(|| panic!("{sql}"));
+        assert_eq!(select.joins.len(), 1, "{sql}");
+        assert_eq!(select.joins[0].kind, kind, "{sql}");
+    }
+    // A statement without placeholders was already parsed as written.
+    assert!(
+        parse_select_with_null_params("SELECT * FROM js_a JOIN js_b ON js_a.id = js_b.a_id")
+            .is_none()
+    );
+
+    // The text check used when neither substitution parses.
+    for sql in [
+        "SELECT x.*, y.* FROM js_a AS x JOIN js_b AS y ON x.id = y.a_id LIMIT $1",
+        "SELECT * FROM js_a LEFT JOIN (SELECT * FROM js_b) AS r ON js_a.id = r.a_id LIMIT $1",
+        "SELECT * FROM js_a, js_b WHERE js_a.id = js_b.a_id LIMIT $1",
+        "WITH c AS (SELECT * FROM js_c) SELECT * FROM js_a JOIN c ON js_a.id = c.k LIMIT $1",
+    ] {
+        assert!(sql_text_joins_tables(sql), "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM js_a WHERE id = $1 LIMIT $2",
+        "SELECT * FROM js_a WHERE a = 'x JOIN y, z' LIMIT $1",
+        "SELECT * FROM js_a -- JOIN js_b\nLIMIT $1",
+    ] {
+        assert!(!sql_text_joins_tables(sql), "{sql}");
+    }
+
+    // A placeholder after a complete statement parses with neither substitution. Describe('S')
+    // still records the `t.*` columns over a JOIN for the portal's name check, and records
+    // nothing for the same statement over one table.
+    let dir = std::env::temp_dir().join(crate::SpanId::new_random().to_hex());
+    let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+    db.query("CREATE TABLE js_a (id Int64, a String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE js_b (id Int64, b Float64, a_id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    let joined = "SELECT x.*, y.* FROM js_a AS x JOIN js_b AS y ON x.id = y.a_id LIMIT 10 $1";
+    let single = "SELECT x.* FROM js_a AS x LIMIT 10 $1";
+    for sql in [joined, single] {
+        assert!(parse_select_with_null_params(sql).is_none(), "{sql}");
+    }
+    let mut shape = None;
+    let (names, _) = describe_prepared_statement(&db, joined, None, Some(&mut shape)).unwrap();
+    assert!(!names.is_empty(), "{joined}");
+    let shape = shape.unwrap_or_else(|| panic!("{joined}"));
+    assert_eq!(shape.names, names, "{joined}");
+    assert!(shape.from_star.iter().all(|star| *star), "{joined}");
+    let mut shape = None;
+    describe_prepared_statement(&db, single, None, Some(&mut shape)).unwrap();
+    assert!(shape.is_none(), "{single}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn qualified_stars_keep_the_from_table_and_type_joins_by_name() {
+    // A `t.*` before `,` or `FROM` merges into one `t.*` token, so the `FROM` table after a
+    // trailing `t.*` is still read.
+    for (sql, tables) in [
+        ("SELECT x.* FROM js_a AS x", vec!["js_a"]),
+        ("SELECT \"x\".* FROM js_a AS x", vec!["js_a"]),
+        ("SELECT x.*, y.* FROM js_a AS x JOIN js_b AS y ON x.id = y.a_id", vec!["js_a", "js_b"]),
+        (
+            "SELECT x.*, y.*, z.* FROM js_a AS x JOIN js_b AS y ON x.id = y.a_id \
+             JOIN js_c AS z ON x.id = z.k",
+            vec!["js_a", "js_b", "js_c"],
+        ),
+        ("SELECT count(*), id * 2 FROM js_a", vec!["js_a"]),
+    ] {
+        assert_eq!(extract_from_join_tables(sql), tables, "{sql}");
+    }
+    // The catalog handler takes the first `FROM` table as its primary table, so a trailing
+    // `c.*` must keep `pg_class` first rather than leave only the `JOIN` table.
+    let sql = "SELECT c.* FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid";
+    assert_eq!(extract_from_join_tables(sql), ["pg_class", "pg_namespace"], "{sql}");
+
+    // Without the JOIN expansion, `l.*, r.*` lists js_a twice: the executed width with other
+    // columns. The executed columns are then typed from their values, not by position.
+    let dir = std::env::temp_dir().join(crate::SpanId::new_random().to_hex());
+    let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+    db.query("CREATE TABLE js_a (id Int64, a String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE js_b (id Int64, b Float64, a_id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    let sql = "SELECT l.*, r.* FROM js_a AS l JOIN js_b AS r ON l.id = r.a_id";
+    let (listed, _) = describe_prepared_statement(&db, sql, None, None).unwrap();
+    assert_eq!(listed, ["id", "a", "id", "a"], "{sql}");
+    let cols: Vec<String> = ["id", "a", "b", "a_id"].iter().map(|c| c.to_string()).collect();
+    let rows = [vec![
+        JsonValue::Int(1),
+        JsonValue::String("x".into()),
+        JsonValue::Float(0.5),
+        JsonValue::Int(1),
+    ]];
+    let typed: Vec<u32> = infer_result_column_types_with_schema(&db, sql, None, &cols, &rows)
+        .iter()
+        .map(|ty| ty.oid)
+        .collect();
+    assert_eq!(typed, [OID_INT8, OID_TEXT, OID_FLOAT8, OID_INT8], "{sql}");
+    // A one-table `t.*` lists that table, so its columns keep their declared types.
+    let sql = "SELECT x.* FROM js_b AS x";
+    let (listed, types) = describe_prepared_statement(&db, sql, None, None).unwrap();
+    assert_eq!(listed, ["id", "b", "a_id"], "{sql}");
+    assert_eq!(
+        types.iter().map(|ty| ty.oid).collect::<Vec<_>>(),
+        [OID_INT8, OID_FLOAT8, OID_INT8],
+        "{sql}"
+    );
+    // Parameter inference reads the same `FROM` table, so a bind compared with a column of
+    // that table after a trailing `t.*` takes the column's declared type.
+    let sql = "SELECT x.* FROM js_b AS x WHERE x.id = $1";
+    let mut oids = [0u32];
+    infer_pg_param_oids_from_sql(&db, sql, None, &mut oids);
+    assert_eq!(oids, [OID_INT8], "{sql}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ============================================================================
@@ -9578,6 +11134,8 @@ mod p1_pgwire_hardening_tests {
             (DbError::NotFound("table 'database' not found".into()), "42P01"),
             (DbError::InvalidArgument("unknown table or materialized view 't'".into()), "42P01"),
             (DbError::PermissionDenied("cancelled_orders".into()), "42501"),
+            (DbError::PermissionDenied(crate::storage::wal::VAULT_ONLY_WAL_REFUSAL.into()), "55000"),
+            (DbError::InvalidArgument(format!(r#"shard query HTTP 403: {{"error":"Permission denied: {}"}}"#, crate::storage::wal::VAULT_ONLY_WAL_REFUSAL)), "55000"),
             (DbError::InvalidArgument("permission denied: role 'deadline' lacks write privileges".into()), "42501"),
             (DbError::InvalidArgument("unknown column 'permission denied: role'".into()), "42000"),
             (DbError::Timeout("elapsed".into()), "57014"),
@@ -9593,6 +11151,114 @@ mod p1_pgwire_hardening_tests {
             assert_eq!(pg_sqlstate(&error, false), state, "{error}");
         }
         assert_eq!(pg_sqlstate(&DbError::QueryExec("interrupted".into()), true), "57014");
+    }
+
+    /// A write that failed after it may have been applied gets 40003, as in CockroachDB; any
+    /// other node fault gets 57P03 so clients retry instead of treating it as a syntax error.
+    #[test]
+    fn unavailable_errors_get_retryable_sqlstates() {
+        let ambiguous = DbError::unavailable("wal_sync_failed", 10_000, true, "WAL fsync failed");
+        assert_eq!(pg_sqlstate(&ambiguous, false), "40003");
+        let latched = DbError::unavailable("wal_sync_failed", 10_000, false, "node latched");
+        assert_eq!(pg_sqlstate(&latched, false), "57P03");
+    }
+
+    #[test]
+    fn aggregate_merge_internal_error_maps_to_xx000() {
+        let local = DbError::QueryExec(
+            "internal error XX000: aggregate accumulator kind mismatch in merge (left=Min, right=MinInt)"
+                .into(),
+        );
+        assert_eq!(pg_sqlstate(&local, false), "XX000");
+        // The same error relayed from a shard keeps its code on the coordinator.
+        let relayed = DbError::InvalidArgument(
+            r#"shard query HTTP 400: {"error":"Query execution error: internal error XX000: aggregate accumulator kind mismatch in merge (left=Min, right=MinInt)"}"#
+                .into(),
+        );
+        assert_eq!(pg_sqlstate(&relayed, false), "XX000");
+        // A user identifier that merely contains the text keeps the generic code.
+        let other = DbError::QueryExec("unknown column 'internal error XX000: x'".into());
+        assert_eq!(pg_sqlstate(&other, false), "42000");
+    }
+
+    /// A read that did not complete is io_error (58030) and stored data that failed an
+    /// integrity check is data_corrupted (XX001), locally and when a shard relays the error, so
+    /// a query that stops on unreadable input (for example a shard read that did not complete)
+    /// is not reported as a statement error (42000). A SIMILAR_TO candidate whose stored text
+    /// cannot be read reports `Unavailable` (57P03), and one whose stored text does not decode
+    /// reports `Corruption` (XX001). `Unavailable` (57P03, or 40003 when the write may have been
+    /// applied) and `StorageFull` (53100) keep their codes when a shard or a coordinator's
+    /// Multi-Raft write failure relays them.
+    #[test]
+    fn io_and_corruption_errors_map_to_system_sqlstates() {
+        let gone = DbError::unavailable("sketch_input_unavailable", 1_000, false, "x")
+            .to_json()
+            .to_canonical_string();
+        let maybe = DbError::unavailable("wal_sync_failed", 10_000, true, "fsync failed")
+            .to_json()
+            .to_canonical_string();
+        let gate = r#"{"ambiguous":false,"error":"Multi-Raft quorum write failed for shard 2: Unavailable: shard 2 mixed-version gate: x","reason":"mixed_version_gate","retry_after_ms":5000,"retryable":true}"#;
+        let unknown = r#"{"ambiguous":true,"error":"Multi-Raft quorum write failed for shard 2: Unavailable: WAL fsync failed","reason":"wal_sync_failed","retry_after_ms":10000,"retryable":true}"#;
+        for (error, state) in [
+            // Relayed `Unavailable` and `StorageFull` bodies.
+            (DbError::InvalidArgument(format!("shard query HTTP 503: {gone}")), "57P03"),
+            (DbError::InvalidArgument(format!("shard query HTTP 503: {maybe}")), "40003"),
+            (DbError::InvalidArgument(gone), "57P03"),
+            (DbError::InvalidArgument(gate.into()), "57P03"),
+            (DbError::InvalidArgument(unknown.into()), "40003"),
+            (DbError::InvalidArgument(r#"shard query HTTP 507: {"error":"Storage full: x"}"#.into()), "53100"),
+            (DbError::InvalidArgument(r#"{"error":"Storage full: x"}"#.into()), "53100"),
+            // A coordinator's Multi-Raft write failure, as a JSON body and as plain text.
+            (DbError::InvalidArgument(r#"{"error":"Multi-Raft quorum write failed for shard 2: Storage full: x"}"#.into()), "53100"),
+            (DbError::InvalidArgument("Multi-Raft quorum write failed for shard 2: Storage full: x".into()), "53100"),
+            (DbError::InvalidArgument("Multi-Raft quorum write failed for shard 3: Timeout exceeded: no quorum".into()), "57014"),
+            // ... and as the plain-text reply of one shard in a multi-shard body.
+            (DbError::InvalidArgument(r#"{"committed_shards":[],"error":"shard_insert_failure","failed_shards":[{"error":"HTTP 503: Multi-Raft quorum write failed for shard 2: Storage full: x","shard_id":2}]}"#.into()), "53100"),
+            (DbError::Io(std::io::Error::from(std::io::ErrorKind::Interrupted)), "58030"),
+            (DbError::Io(std::io::Error::other("connection reset")), "58030"),
+            (DbError::Http("object store GET returned 503".into()), "58030"),
+            (DbError::Corruption("chunk CRC mismatch".into()), "XX001"),
+            // A full volume keeps its own code.
+            (DbError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull)), "53100"),
+            // Relayed from a shard.
+            (DbError::InvalidArgument(r#"shard query HTTP 500: {"error":"Data corruption: chunk CRC mismatch"}"#.into()), "XX001"),
+            (DbError::InvalidArgument(r#"shard query HTTP 500: {"error":"I/O error: connection reset"}"#.into()), "58030"),
+            (DbError::InvalidArgument(r#"shard query HTTP 502: {"error":"HTTP error: object store GET returned 503"}"#.into()), "58030"),
+            // A relayed body with a more specific code keeps it.
+            (DbError::Http(r#"shard query HTTP 504: {"error":"Timeout exceeded: deadline"}"#.into()), "57014"),
+            // Identifier text is not decoded as a relayed error.
+            (DbError::QueryExec("unknown column 'Data corruption: x'".into()), "42000"),
+        ] {
+            assert_eq!(pg_sqlstate(&error, false), state, "{error}");
+        }
+    }
+
+    /// A string value that an `Array` column cannot store is reported as datatype_mismatch
+    /// (42804), as PostgreSQL reports an expression of the wrong type for a column, also when a
+    /// shard relays the refusal to the coordinator.
+    #[test]
+    fn container_text_refusal_maps_to_datatype_mismatch() {
+        use crate::codec::json::JsonValue;
+        use crate::storage::custom_tables::{CustomColDef, CustomColType};
+        let col = CustomColDef::new(
+            "vals".to_string(),
+            CustomColType::parse_ch_type("Array(Int64)").unwrap(),
+        );
+        let refusal = col
+            .reject_undecodable_container_text(&JsonValue::String("abc".into()))
+            .expect_err("a plain string is not an Int64 array");
+        assert_eq!(pg_sqlstate(&refusal, false), "42804", "{refusal}");
+        let mut body = std::collections::BTreeMap::new();
+        body.insert("error".to_string(), JsonValue::String(refusal.to_string()));
+        let relayed = DbError::InvalidArgument(format!(
+            "shard query HTTP 400: {}",
+            JsonValue::Object(body).to_canonical_string()
+        ));
+        assert_eq!(pg_sqlstate(&relayed, false), "42804", "{relayed}");
+        // A user identifier that merely contains the text keeps the generic code.
+        let other =
+            DbError::QueryExec("unknown column 'cannot store this string value: expected x'".into());
+        assert_eq!(pg_sqlstate(&other, false), "42000");
     }
 
     #[test]
@@ -9804,6 +11470,158 @@ fn tra15_multi_raft_replica_pg_guard_uses_parser_allow_list() {
     assert!(!backup.exists());
     run("SELECT 1").unwrap();
     run("SHOW transaction_read_only").unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A role change this listener cannot apply is refused with `0A000` instead of being
+/// acknowledged while the session keeps its login privileges. The refusal changes no session
+/// parameter, and inside a transaction block it aborts the transaction like any other error.
+#[test]
+fn pg_role_changes_that_cannot_apply_are_refused() {
+    fn run(
+        db: &TrajectDb,
+        settings: &mut HashMap<String, String>,
+        state: &mut PgTxState,
+        role: Option<&str>,
+        sql: &str,
+    ) -> std::result::Result<(), (String, String)> {
+        exec_pg_sql(
+            db,
+            sql,
+            PgSessionCtx {
+                role,
+                session_user: role.unwrap_or("trajectdb"),
+                backend_pid: 1,
+                session_id: "local_pg_role_change",
+                database_name: "trajectdb",
+                described_types: &[],
+            },
+            settings,
+            state,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .map(|_| ())
+    }
+
+    let dir = std::env::temp_dir().join(crate::SpanId::new_random().to_hex());
+    let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+    for (name, is_superuser) in [("su_admin", true), ("analyst", false)] {
+        db.create_role(crate::security::RoleDef {
+            role_name: name.into(),
+            is_superuser,
+            can_write: is_superuser,
+            can_admin: is_superuser,
+            allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+    }
+    let mut settings = HashMap::new();
+    let mut state = PgTxState::Idle;
+    let superuser = Some("su_admin");
+    let analyst = Some("analyst");
+
+    // Spellings that never change the role here are refused for every kind of login.
+    for login in [None, superuser, analyst] {
+        for sql in [
+            "SET SESSION ROLE analyst",
+            "set session role analyst",
+            "SET\tLOCAL\tROLE analyst",
+            "SET SESSION AUTHORIZATION analyst",
+            "SET SESSION AUTHORIZATION DEFAULT",
+            "SET LOCAL SESSION AUTHORIZATION analyst",
+            "SET SESSION SESSION AUTHORIZATION analyst",
+            "RESET SESSION AUTHORIZATION",
+            "SET role = analyst",
+            "SET role TO 'analyst'",
+            "SET \"role\" = analyst",
+            "SET SESSION role = analyst",
+            "SET session_authorization = 'analyst'",
+            "SET ROLE TO analyst",
+            "/* c */ SET ROLE = analyst",
+            // The name is read from the leading word, not from an `=` inside the value.
+            "SET session_authorization TO 'a=b'",
+            "SET \"role\" TO 'x=y'",
+            "SET role TO 'x=y'",
+            "SET session_authorization TO'analyst'",
+            "SET session_authorization analyst",
+            "SET \"role\" analyst",
+            "RESET \"role\"",
+            "RESET session_authorization",
+            "RESET \"session_authorization\"",
+            "EXPLAIN ANALYZE SET session_authorization TO 'a=b'",
+            "EXPLAIN ANALYZE RESET \"role\"",
+        ] {
+            let err = run(&db, &mut settings, &mut state, login, sql).unwrap_err();
+            assert_eq!(err.0, "0A000", "{login:?} {sql}: {}", err.1);
+            assert_eq!(state, PgTxState::Idle, "{login:?} {sql}");
+        }
+    }
+    assert!(!settings.contains_key("role"));
+    assert!(!settings.contains_key("session_authorization"));
+
+    // Role names and values that only look like the parameter forms reach `SET ROLE name`, and
+    // a wrapped statement that is not a role change is left alone.
+    for upper in [
+        "SET ROLE TO_READER",
+        "SET ROLE TOAST",
+        "SET ROLE 'A=B'",
+        "SET ROLE NONE",
+        "RESET ROLE",
+        "EXPLAIN ANALYZE RESET ROLE",
+        "EXPLAIN SELECT 1",
+        "SET APPLICATION_NAME TO 'ROLE=X'",
+    ] {
+        assert_eq!(pg_unsupported_role_change(&db, upper, analyst), None, "{upper}");
+    }
+    for upper in ["EXPLAIN SELECT 1", "SET ROLE.X = 1", "SET SESSION ROLE.X = 1"] {
+        assert_eq!(pg_unsupported_role_change(&db, upper, superuser), None, "{upper}");
+    }
+    let (code, message) =
+        pg_unsupported_role_change(&db, "SET ROLE TO_READER", superuser).expect("refused");
+    assert_eq!(code, "0A000");
+    assert!(message.contains("superuser role"), "{message}");
+
+    // A credential bound to a superuser role keeps that role for every statement, so naming
+    // another role is refused, also inside `EXPLAIN ANALYZE`, which runs the statement it wraps;
+    // statements that change nothing still succeed.
+    for sql in [
+        "SET ROLE analyst",
+        "set role 'analyst'",
+        "SET ROLE \"ANALYST\"",
+        "SET  ROLE  missing_role",
+        "SET ROLE'analyst'",
+        "EXPLAIN ANALYZE SET ROLE analyst",
+        "explain analyze explain analyze set role analyst",
+        "EXPLAIN ESTIMATE SET ROLE analyst",
+    ] {
+        let err = run(&db, &mut settings, &mut state, superuser, sql).unwrap_err();
+        assert_eq!(err.0, "0A000", "{sql}: {}", err.1);
+        assert!(err.1.contains("superuser role"), "{sql}: {}", err.1);
+    }
+    // No refused statement reached the engine's `SET ROLE`.
+    assert_eq!(db.active_thread_role(), None);
+    for sql in ["SET ROLE NONE", "RESET ROLE", "SET ROLE su_admin", "SET ROLE 'SU_ADMIN'"] {
+        run(&db, &mut settings, &mut state, superuser, sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    run(&db, &mut settings, &mut state, superuser, "SELECT 1").unwrap();
+
+    // A role without superuser rights still gets the privilege check's answer.
+    let err = run(&db, &mut settings, &mut state, analyst, "SET ROLE su_admin").unwrap_err();
+    assert_eq!(err.0, "42501", "{}", err.1);
+
+    // Inside a transaction block the refusal aborts the transaction.
+    run(&db, &mut settings, &mut state, superuser, "BEGIN").unwrap();
+    assert_eq!(state, PgTxState::InTx);
+    let err = run(&db, &mut settings, &mut state, superuser, "SET ROLE analyst").unwrap_err();
+    assert_eq!(err.0, "0A000", "{}", err.1);
+    assert_eq!(state, PgTxState::Failed);
+    run(&db, &mut settings, &mut state, superuser, "ROLLBACK").unwrap();
+    assert_eq!(state, PgTxState::Idle);
+
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }

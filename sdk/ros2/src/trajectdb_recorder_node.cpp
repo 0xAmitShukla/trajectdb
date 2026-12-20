@@ -39,6 +39,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #ifdef TRAJECTDB_HAS_RCLCPP
@@ -743,6 +744,18 @@ int main(int argc, char** argv) {
     return 0;
 }
 #elif defined(TRAJECTDB_ROS2_STANDALONE_TEST)
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace {
 
 void require(bool cond, const char* msg) {
@@ -768,19 +781,44 @@ std::vector<std::byte> read_file(const std::filesystem::path& p) {
     return out;
 }
 
+// Creates a directory no other run owns. Several test binaries compile and run this node at the
+// same time, so the name carries the process id, and create_directory refuses an existing name
+// instead of sharing (and later deleting) another run's files.
+std::filesystem::path create_run_dir() {
+#ifdef _WIN32
+    const auto pid = static_cast<unsigned long long>(GetCurrentProcessId());
+#else
+    const auto pid = static_cast<unsigned long long>(getpid());
+#endif
+    const auto base = std::filesystem::temp_directory_path();
+    constexpr unsigned attempts = 16;
+    for (unsigned attempt = 0; attempt < attempts; ++attempt) {
+        const auto tick = static_cast<unsigned long long>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        auto dir = base / ("trajectdb_ros2_recorder_e2e_" + std::to_string(pid) + "_" +
+                           std::to_string(tick) + "_" + std::to_string(attempt));
+        std::error_code ec;
+        if (std::filesystem::create_directory(dir, ec)) {
+            return dir;
+        }
+        if (ec) {
+            std::cerr << "[ROS2-FAIL] cannot create " << dir.string() << ": " << ec.message()
+                      << "\n";
+            std::exit(1);
+        }
+    }
+    require(false, "every candidate temp directory name already existed");
+    return {};
+}
+
 }  // namespace
 
 int main() {
     using namespace trajectdb;
     using namespace trajectdb::ros2;
 
-    // A per-run directory: several test binaries compile and run this node at the same time,
-    // and a shared fixed path made one of them fail with "already open".
-    auto tmp_dir = std::filesystem::temp_directory_path() /
-                   ("trajectdb_ros2_recorder_e2e_" +
-                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::filesystem::remove_all(tmp_dir);
-    std::filesystem::create_directories(tmp_dir);
+    // A per-run directory: a shared path made one concurrent run fail with "already open".
+    const auto tmp_dir = create_run_dir();
 
     const std::string key_hex =
         "00112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef";

@@ -35,6 +35,7 @@ import http.client
 import json
 import math
 import os
+import platform
 import random
 import re
 import subprocess
@@ -42,6 +43,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +92,17 @@ def result_label(target: str, result: dict[str, Any] | None) -> str:
     older harness (which hard-coded a shard count) cannot carry that figure into a new report."""
     count = result.get("traject_shard_count") if isinstance(result, dict) else None
     return target_label(target, count if isinstance(count, int) else None)
+
+
+def this_run_scaling_note(target_results: dict[str, Any]) -> str:
+    """Note of the '200x (This Run)' scaling-curve row, naming a shard count only when measured.
+
+    The count is the hot target's recorded `traject_shard_count`. `dataset_meta.shards` is the
+    generator's target shard count, not the topology the run measured, so it is never used here."""
+    hot = target_results.get("traject_hot")
+    count = hot.get("traject_shard_count") if isinstance(hot, dict) else None
+    prefix = f"{count}-shard " if isinstance(count, int) and not isinstance(count, bool) and count > 0 else ""
+    return f"{prefix}Multi-Agent + 20 Monster Traces (250k spans/trace) vs ClickHouse Hot & Cold"
 
 
 # ---------------------------------------------------------------------------
@@ -559,6 +572,224 @@ def read_cache_hits_for_phase(
             raise
         errors.append(str(exc)[:300])
         return None
+
+
+CH_QUERY_CACHE_HITS_EVENT = "QueryCacheHits"
+
+
+def read_ch_query_cache_hits(ch_client: ClickHouseClient) -> int:
+    """ClickHouse `QueryCacheHits` from `system.events`.
+
+    `system.events` leaves out events that are still zero unless `system_events_show_zero_values`
+    is set, so the read sets it; an empty result then means the server has no query cache event,
+    which is zero hits. A failed read raises `CacheHitCounterError` and is never taken as zero."""
+    try:
+        txt, _ = ch_client.execute_raw(
+            f"SELECT value FROM system.events WHERE event = '{CH_QUERY_CACHE_HITS_EVENT}' FORMAT JSONEachRow",
+            extra_params={"system_events_show_zero_values": "1"},
+        )
+        values = [json.loads(line)["value"] for line in txt.splitlines() if line.strip()]
+        hits = int(values[0]) if values else 0
+    except Exception as exc:
+        raise CacheHitCounterError(f"ClickHouse {CH_QUERY_CACHE_HITS_EVENT} read failed: {type(exc).__name__}: {exc}") from exc
+    if hits < 0:
+        raise CacheHitCounterError(f"ClickHouse {CH_QUERY_CACHE_HITS_EVENT} is negative ({hits})")
+    return hits
+
+
+def read_ch_cache_hits_for_phase(
+    endpoint: str, ch_user: str, ch_password: str, *, errors: list[str]
+) -> int | None:
+    """One `read_ch_query_cache_hits` on a fresh connection; a failure is recorded in `errors`."""
+    client = ClickHouseClient(endpoint, user=ch_user, password=ch_password, timeout=10.0)
+    try:
+        return read_ch_query_cache_hits(client)
+    except CacheHitCounterError as exc:
+        errors.append(str(exc)[:300])
+        return None
+    finally:
+        client.close()
+
+
+def ch_cache_hits_delta(before: int | None, after: int | None) -> dict[str, Any] | None:
+    """Delta of two ClickHouse `QueryCacheHits` reads, or None when either read failed. A negative
+    delta (a server restart between the reads) is not a delta, so it is None as well."""
+    if before is None or after is None or after < before:
+        return None
+    return {
+        "total_cache_hits_delta": after - before,
+        "query_cache_hits_before": before,
+        "query_cache_hits_after": after,
+        "source": f"system.events {CH_QUERY_CACHE_HITS_EVENT}",
+    }
+
+
+def sum_cache_hit_deltas(deltas: list[dict[str, Any] | None]) -> dict[str, Any] | None:
+    """Sum per-query cache-hit deltas (one per restart window); None if any window was unread."""
+    if not deltas or any(d is None for d in deltas):
+        return None
+    total: dict[str, Any] = {"windows": len(deltas)}
+    for key in ("coord_cache_hits_delta", "shard_cache_hits_delta", "total_cache_hits_delta"):
+        if all(isinstance(d.get(key), int) for d in deltas):  # type: ignore[union-attr]
+            total[key] = sum(int(d[key]) for d in deltas)  # type: ignore[index]
+    return total
+
+
+def restart_and_wait(
+    command: str,
+    ready: Any,
+    *,
+    timeout_secs: float = 300.0,
+    poll_secs: float = 0.5,
+    run: Any = subprocess.run,
+    sleep: Any = time.sleep,
+    clock: Any = time.perf_counter,
+) -> float:
+    """Restart an engine with `command`, then call `ready()` until it returns without raising.
+
+    Returns the seconds from the restart to the first successful `ready()` (the startup time,
+    reported apart from the query times, as ClickBench does). Raises RuntimeError when the
+    command fails or the engine is not ready within `timeout_secs`; a cold run never goes on
+    without its restart."""
+    t0 = clock()
+    done = run(command, shell=True, check=False, timeout=timeout_secs, capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RuntimeError(f"restart command exited {done.returncode}: {(done.stderr or '')[-300:]}")
+    while True:
+        try:
+            ready()
+            return round(clock() - t0, 3)
+        except Exception as exc:
+            if clock() - t0 >= timeout_secs:
+                raise RuntimeError(f"engine not ready {timeout_secs:.0f} s after restart: {exc}") from exc
+            sleep(poll_secs)
+
+
+def harness_host_id() -> str | None:
+    """A short, non-reversible id of the machine running the harness (sha256 of its hostname and
+    /etc/machine-id). It shows whether two targets ran on one host without publishing either."""
+    import socket
+
+    try:
+        machine_id = Path("/etc/machine-id").read_text(encoding="utf-8").strip()
+    except OSError:
+        machine_id = ""
+    name = socket.gethostname()
+    if not name and not machine_id:
+        return None
+    return hashlib.sha256(f"{name}\n{machine_id}".encode("utf-8")).hexdigest()[:16]
+
+
+def engines_on_harness_host(urls: list[str] | None) -> bool:
+    """True when every engine endpoint in `urls` is a loopback address, so every engine process
+    runs on the harness host. Only then does `harness_host_id` identify the engines' host, and only
+    then does the harness's own page-cache drop reach the engines' page cache."""
+    return bool(urls) and all(is_loopback_url(u) for u in urls)  # type: ignore[union-attr]
+
+
+def traject_node_urls(topo: dict[str, Any], extra_metrics_urls: list[str] | tuple[str, ...]) -> list[str]:
+    """Every TrajectDB node that serves reads: each endpoint of each shard in the topology, then
+    each extra reader URL. Raises `CacheHitCounterError` on a topology that lists no usable shard."""
+    _, urls = traject_shard_metrics_urls(topo)
+    for raw in extra_metrics_urls:
+        u = _normalize_http_url(raw)
+        if u is None:
+            raise CacheHitCounterError("an extra metrics URL is not an http(s) URL")
+        if u not in urls:
+            urls.append(u)
+    return urls
+
+
+UPTIME_SQL = "SELECT uptime() AS uptime"
+
+
+def read_engine_uptimes(
+    is_traject: bool,
+    endpoint: str,
+    node_urls: list[str] | None,
+    *,
+    api_key: str | None,
+    ch_user: str,
+    ch_password: str,
+) -> list[int] | None:
+    """`uptime()` in seconds of every engine process behind a target: each TrajectDB node in
+    `node_urls`, or the ClickHouse server at `endpoint`. None when any read fails."""
+    def _single_value(rows: list[dict[str, Any]]) -> Any:
+        # The one value of a one-row, one-column result, whatever name the engine gives the column.
+        if len(rows) != 1 or len(rows[0]) != 1:
+            raise ValueError(f"expected one uptime value, got {rows!r}"[:200])
+        return next(iter(rows[0].values()))
+
+    values: list[Any] = []
+    try:
+        if is_traject:
+            if not node_urls:
+                return None
+            for url in node_urls:
+                client = TrajectClient(url, api_key=api_key, timeout=10.0)
+                try:
+                    _, rows, _, _ = client.execute_sql(f"{UPTIME_SQL} /* restart_check_{time.time_ns()} */")
+                finally:
+                    client.close()
+                values.append(_single_value(rows))
+        else:
+            ch = ClickHouseClient(endpoint, user=ch_user, password=ch_password, timeout=10.0)
+            try:
+                _, rows, _, _ = ch.execute_sql(UPTIME_SQL)
+            finally:
+                ch.close()
+            values.append(_single_value(rows))
+        return [int(v) for v in values]
+    except Exception:
+        return None
+
+
+def restart_verified(uptimes: list[int] | None, elapsed_secs: float) -> bool:
+    """True when every engine process reports an uptime no longer than the time since its restart
+    command started, so each one started after that command. A restart command that exits 0 and
+    an engine that answers its readiness check do not show this by themselves: a process that was
+    never restarted reports its old, longer uptime. A missing or failed read is not a restart."""
+    if not uptimes:
+        return False
+    limit = math.ceil(elapsed_secs)
+    return all(isinstance(u, int) and not isinstance(u, bool) and 0 <= u <= limit for u in uptimes)
+
+
+def cold_protocol_facts(
+    *,
+    restart_cmd: str | None,
+    queries: int,
+    restart_secs: list[float],
+    restarts_verified: list[bool],
+    os_drops: list[bool],
+    is_cold: bool,
+    engine_local: bool,
+) -> dict[str, Any]:
+    """The `cold_protocol` record of one target, holding only measured facts.
+
+    `process_restart` is True only when the engine was restarted before every query and every
+    restart was verified (`restart_verified`). `os_page_cache_drop` is the harness's own drop; for
+    a cold target whose engine is not on the harness host (`engine_local` False) that drop does not
+    reach the engine, so it is None: unknown, which blocks publication."""
+    restarted = (
+        bool(restart_cmd)
+        and len(restart_secs) == queries
+        and len(restarts_verified) == queries
+        and all(restarts_verified)
+    )
+    page_cache_drop: bool | None = bool(os_drops) and all(os_drops)
+    if is_cold and not engine_local:
+        page_cache_drop = None
+    return {
+        "process_restart": restarted,
+        "os_page_cache_drop": page_cache_drop,
+        "restarts_verified": sum(1 for v in restarts_verified if v),
+        "startup_secs_median": round(percentile(sorted(restart_secs), 50.0), 3) if restart_secs else None,
+    }
+
+
+def _utc_now() -> str:
+    return dt.datetime.now(tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def collect_traject_cluster_rss_mib(base_url: str, api_key: str | None = None) -> dict[str, Any]:
@@ -1466,6 +1697,10 @@ def run_cat_d_stress(
         if is_traject
         else None
     )
+    # ClickHouse records its query-cache hits too, so both engines' stress runs carry a counter.
+    ch_hits_before = (
+        None if is_traject else read_ch_cache_hits_for_phase(endpoint, ch_user, ch_password, errors=cache_hit_errors)
+    )
 
     # Weighted realistic mix: 50% Cat A (tenant/attr/needle), 30% Cat B (monster trace), 20% Cat C (fleet/eval)
     pool: list[tuple[str, str]] = []
@@ -1567,6 +1802,10 @@ def run_cat_d_stress(
                 uncached=uncached,
                 context=f"Cat D uncached integrity failure on {target}",
             )
+    else:
+        cache_hits_delta = ch_cache_hits_delta(
+            ch_hits_before, read_ch_cache_hits_for_phase(endpoint, ch_user, ch_password, errors=cache_hit_errors)
+        )
 
     return {
         "concurrency": concurrency,
@@ -1605,7 +1844,7 @@ def run_cat_d_stress(
 # Execute All 28 Checks on One Target
 # ---------------------------------------------------------------------------
 
-def benchmark_single_target(
+def target_query_steps(
     target: str,
     endpoint: str,
     gt: dict[str, Any],
@@ -1621,9 +1860,30 @@ def benchmark_single_target(
     stress_queries: int,
     uncached: bool = True,
     extra_metrics_urls: list[str] | tuple[str, ...] = (),
-) -> dict[str, Any]:
+    restart_cmd: str | None = None,
+) -> Generator[str, None, dict[str, Any]]:
+    """Run the 24 checks (and Cat D) on one target, one query per step.
+
+    A generator: each `next()` runs one query (its cold-protocol steps, first try and warm tries)
+    and yields the query id, so `run_interleaved` can let two targets take turns query by query.
+    The step after the last query collects telemetry, runs Cat D and returns the target record
+    (`StopIteration.value`). `benchmark_single_target` runs all steps of one target.
+
+    With `restart_cmd`, a cold target is restarted (and the OS page cache dropped when
+    `drop_os_caches` is set) before each query's first try, the ClickBench true-cold protocol;
+    the restart-to-ready time is recorded per query apart from the query time. Result-cache hit
+    counters reset on a restart, so they are then read around each query instead of around the
+    whole sweep.
+
+    The cold protocol records only what was measured: a restart counts when every engine process
+    then reports an `uptime()` shorter than the time since the restart command started
+    (`restart_verified`), and the harness's page-cache drop counts only when every engine
+    endpoint is on the harness host (`engines_on_harness_host`); otherwise it is None, unknown."""
+    started_at_utc = _utc_now()
     is_traject = target.startswith("traject")
     is_cold = target.endswith("cold")
+    if restart_cmd and not is_cold:
+        raise ValueError(f"{target}: a restart command applies to cold targets only")
     ch_sp_tbl = "spans_cold_gcs" if is_cold else "spans_hot"
     ch_sc_tbl = "scores_cold_gcs" if is_cold else "scores_hot"
 
@@ -1632,11 +1892,16 @@ def benchmark_single_target(
 
     # The TrajectDB shard count in the label comes from the live coordinator topology only.
     traject_shard_count: int | None = None
+    # Every endpoint the engine serves from; None when the TrajectDB topology cannot be read.
+    node_urls: list[str] | None = [endpoint]
     if is_traject:
         try:
-            traject_shard_count = traject_shard_count_from_topology(fetch_traject_topology(endpoint, api_key=api_key))
+            topo = fetch_traject_topology(endpoint, api_key=api_key)
+            traject_shard_count = traject_shard_count_from_topology(topo)
+            node_urls = traject_node_urls(topo, extra_metrics_urls)
         except CacheHitCounterError:
-            traject_shard_count = None
+            node_urls = None
+    engine_local = node_urls is not None and engines_on_harness_host([endpoint, *node_urls])
     label = target_label(target, traject_shard_count)
 
     cli: Any = (
@@ -1655,11 +1920,39 @@ def benchmark_single_target(
         print(f"[bench] Cold cache clearing for {target}: {caches_dropped}", flush=True)
 
     cache_hit_errors: list[str] = []
-    cache_hits_before = (
-        read_cache_hits_for_phase(endpoint, api_key, extra_metrics_urls, uncached=uncached, errors=cache_hit_errors)
-        if is_traject
-        else None
-    )
+
+    def read_hits() -> Any:
+        # TrajectDB: coordinator and every shard counter (fail-closed in uncached phases);
+        # ClickHouse: system.events QueryCacheHits. None means the counter was not read.
+        if is_traject:
+            return read_cache_hits_for_phase(endpoint, api_key, extra_metrics_urls, uncached=uncached, errors=cache_hit_errors)
+        return read_ch_cache_hits_for_phase(endpoint, ch_user, ch_password, errors=cache_hit_errors)
+
+    def hits_delta(before: Any, after: Any, context: str) -> dict[str, Any] | None:
+        if not is_traject:
+            return ch_cache_hits_delta(before, after)
+        if before is None or after is None:
+            return None
+        return compute_cache_hits_delta(before, after, uncached=uncached, context=context)
+
+    def ready() -> None:
+        if is_traject:
+            try:
+                st, body = cli.fetch_text("/readyz")
+            except Exception:
+                cli.close()  # a connection from before the restart is dead; reconnect next poll
+                raise
+            if st != 200:
+                raise RuntimeError(f"/readyz returned HTTP {st}: {body[:200]}")
+        else:
+            cli.execute_sql("SELECT 1")
+
+    per_query_counters = bool(restart_cmd)
+    cache_hits_before = None if per_query_counters else read_hits()
+    query_hit_deltas: list[dict[str, Any] | None] = []
+    restart_secs: list[float] = []
+    restarts_verified: list[bool] = []
+    os_drops: list[bool] = []
     nonce_run_id = int(time.time() * 1e6)
 
     query_results: dict[str, Any] = {}
@@ -1672,13 +1965,23 @@ def benchmark_single_target(
             base_sql = q[sql_key]
 
             # Pass 1: Cold / First execution — both engines receive symmetric per-query cache reset!
+            query_restart_secs: float | None = None
             if is_cold:
+                if restart_cmd:
+                    restart_t0 = time.perf_counter()
+                    query_restart_secs = restart_and_wait(restart_cmd, ready)
+                    restart_secs.append(query_restart_secs)
+                    # Read before the query's cache-hit window opens, so this read is never counted.
+                    uptimes = read_engine_uptimes(
+                        is_traject, endpoint, node_urls, api_key=api_key, ch_user=ch_user, ch_password=ch_password
+                    )
+                    restarts_verified.append(restart_verified(uptimes, time.perf_counter() - restart_t0))
                 if is_traject:
-                    cli.drop_caches(drop_os_caches)
+                    os_drops.append("linux_page_cache" in cli.drop_caches(drop_os_caches))
                 else:
                     cli.drop_caches()
-                    if drop_os_caches:
-                        try_drop_linux_os_caches()
+                    os_drops.append(bool(drop_os_caches) and try_drop_linux_os_caches())
+            query_hits_before = read_hits() if per_query_counters else None
 
             cold_sql = f"{base_sql} /* nonce_cold_{nonce_run_id}_{q_idx} */" if (is_traject and (is_cold or uncached)) else base_sql
 
@@ -1736,7 +2039,14 @@ def benchmark_single_target(
                 "parity_note": parity_note,
                 "error": err_msg,
                 "meta": last_meta,
+                "restart_secs": query_restart_secs,
             }
+            if per_query_counters:
+                query_hit_deltas.append(
+                    hits_delta(query_hits_before, read_hits(), f"Uncached query integrity failure on {target} {qid}")
+                )
+            # The query is done, its counter window closed: another target may run its query now.
+            yield qid
 
         # Collect memory & telemetry
         if is_traject:
@@ -1748,18 +2058,23 @@ def benchmark_single_target(
     finally:
         cli.close()
 
-    cache_hits_delta: dict[str, Any] | None = None
-    if is_traject:
-        cache_hits_after = read_cache_hits_for_phase(
-            endpoint, api_key, extra_metrics_urls, uncached=uncached, errors=cache_hit_errors
+    if per_query_counters:
+        cache_hits_delta = sum_cache_hit_deltas(query_hit_deltas)
+    else:
+        cache_hits_delta = hits_delta(
+            cache_hits_before, read_hits(), f"Uncached query sweep integrity failure on {target}"
         )
-        if cache_hits_before is not None and cache_hits_after is not None:
-            cache_hits_delta = compute_cache_hits_delta(
-                cache_hits_before,
-                cache_hits_after,
-                uncached=uncached,
-                context=f"Uncached query sweep integrity failure on {target}",
-            )
+    # Engine-neutral facts of the cold protocol, compared across engines within a tier before a
+    # report is published. `caches_dropped` keeps the engine-specific names for display.
+    cold_protocol = cold_protocol_facts(
+        restart_cmd=restart_cmd,
+        queries=len(queries),
+        restart_secs=restart_secs,
+        restarts_verified=restarts_verified,
+        os_drops=os_drops,
+        is_cold=is_cold,
+        engine_local=engine_local,
+    )
 
     stress_res: dict[str, Any] | None = None
     if run_stress:
@@ -1796,11 +2111,17 @@ def benchmark_single_target(
         "label": label,
         "traject_shard_count": traject_shard_count,
         "traject_shard_count_source": "coordinator /api/v1/cluster/topology" if traject_shard_count else None,
-        "measured_at_utc": dt.datetime.now(tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "started_at_utc": started_at_utc,
+        "measured_at_utc": _utc_now(),
+        "harness_host_id": harness_host_id(),
+        # True only when every engine endpoint (for TrajectDB, every shard endpoint in the topology
+        # and every extra reader URL) is a loopback address: the engine ran on the harness host.
+        "engine_on_harness_host": engine_local,
         "uncached": uncached if is_traject else True,
         "query_cache_hits_delta": cache_hits_delta,
         "query_cache_hits_errors": cache_hit_errors,
         "caches_dropped": caches_dropped,
+        "cold_protocol": cold_protocol,
         "parity_passed": passed_parity,
         "parity_failed": failed_parity,
         "parity_total": len(queries),
@@ -1817,6 +2138,90 @@ def benchmark_single_target(
         "queries": query_results,
         "cat_d_stress": stress_res,
     }
+
+
+# The two tiers, each a TrajectDB target and the ClickHouse target it is compared with, in the
+# order they run and, within a tier, the order the engines take their turns.
+TIERS: tuple[tuple[str, str], ...] = (("traject_hot", "ch_hot"), ("traject_cold", "ch_cold"))
+
+
+def run_interleaved(
+    steps: dict[str, Iterator[str]],
+    on_result: Callable[[str, dict[str, Any]], None] | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[list[str]]]:
+    """Advance the targets' query steps (`target_query_steps`) in turn, one query each, until every
+    target has returned its record; `steps` is in turn order.
+
+    Returns each target's record and the executed sequence as `[target, query id]` pairs.
+    `on_result` is called with each record as its target finishes. An exception in any step stops
+    the whole run."""
+    results: dict[str, dict[str, Any]] = {}
+    sequence: list[list[str]] = []
+    pending = list(steps)
+    while pending:
+        for target in list(pending):
+            try:
+                sequence.append([target, next(steps[target])])
+            except StopIteration as done:
+                results[target] = done.value
+                pending.remove(target)
+                if on_result is not None:
+                    on_result(target, done.value)
+    return results, sequence
+
+
+def run_targets_by_tier(
+    targets: list[str] | tuple[str, ...],
+    make_steps: Callable[[str], Iterator[str]],
+    on_result: Callable[[str, dict[str, Any]], None] | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[list[str]]]:
+    """Run `targets` in one session, one tier at a time (hot, then cold). Within a tier the two
+    engines take turns query by query (`run_interleaved`), each cold query still after its own
+    restart and cache drops.
+
+    The tiers are not mixed: ClickHouse serves both of its tiers from one server, and a cold
+    query's server restart, `SYSTEM DROP ... CACHE` statements and host-wide page-cache drop would
+    reset the hot tier's caches and the result-cache counter around its sweep. `make_steps(target)`
+    returns the target's `target_query_steps` generator."""
+    results: dict[str, dict[str, Any]] = {}
+    sequence: list[list[str]] = []
+    for tier in TIERS:
+        steps = {t: make_steps(t) for t in tier if t in targets}
+        if steps:
+            tier_results, tier_sequence = run_interleaved(steps, on_result)
+            results.update(tier_results)
+            sequence.extend(tier_sequence)
+    return results, sequence
+
+
+def targets_interleaved(target_results: dict[str, Any], sequence: list[list[str]]) -> bool:
+    """True when the report's targets are interleaved: every target ran in this invocation (none
+    was merged from an earlier per-target file), every tier that has a target has both engines, and
+    within each tier the engines took turns on the same queries in the same order (`sequence`, as
+    `run_targets_by_tier` returns it). A report with no targets is not interleaved."""
+    if not target_results:
+        return False
+    if set(target_results) - {t for t, _ in sequence}:
+        return False
+    for tier in TIERS:
+        present = [t for t in tier if t in target_results]
+        if not present:
+            continue
+        if len(present) < len(tier):
+            return False
+        order = [t for t, _ in sequence if t in tier]
+        if any(a == b for a, b in zip(order, order[1:])):
+            return False
+        per_engine = [[q for t, q in sequence if t == engine] for engine in tier]
+        if not per_engine[0] or any(q != per_engine[0] for q in per_engine[1:]):
+            return False
+    return True
+
+
+def benchmark_single_target(target: str, endpoint: str, gt: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    """Run the 24 checks (and Cat D) on one target, every query in turn (`target_query_steps`)."""
+    results, _ = run_interleaved({target: target_query_steps(target, endpoint, gt, **kwargs)})
+    return results[target]
 
 
 # ---------------------------------------------------------------------------
@@ -1882,6 +2287,39 @@ def cold_inventory(path: Path) -> dict[str, Any]:
     return {"objects": len(seen), "stored_bytes": total, "gcs_bytes": total, "local_ssd_bytes": 0}
 
 
+# Keys of the `bulk-convert` report's `storage_breakdown` that are derived from the components
+# rather than being components themselves.
+TRAJECT_BREAKDOWN_DERIVED_KEYS = ("total_bytes", "excluding_text_index_bytes")
+
+
+def traject_storage_breakdown(bulk: dict[str, Any]) -> dict[str, int] | None:
+    """Per-component on-disk bytes from a `bulk-convert` report (span column segments, segment
+    headers and footers, table segments, SSTables, text index, vector index, Merkle-DAG, disk
+    index runs, eval LSM, WAL, deletion vectors, other), or None for a report written before the
+    breakdown existed. Components are every key except the derived totals, so a report with
+    fewer or more components is read the same way.
+
+    The text index is its own component, so a comparison with an engine that has no text index
+    can use `excluding_text_index_bytes`. Raises ValueError when the components do not sum to
+    the report's `compressed_bytes`."""
+    raw = bulk.get("storage_breakdown")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("TrajectDB bulk report storage_breakdown is not an object")
+    breakdown = {str(k): int(v) for k, v in raw.items()}
+    components = {k: v for k, v in breakdown.items() if k not in TRAJECT_BREAKDOWN_DERIVED_KEYS}
+    total = int(bulk.get("compressed_bytes") or 0)
+    if sum(components.values()) != total or breakdown.get("total_bytes") != total:
+        raise ValueError(
+            f"TrajectDB bulk report storage_breakdown sums to {sum(components.values())}, "
+            f"total_bytes {breakdown.get('total_bytes')}, but compressed_bytes is {total}"
+        )
+    if breakdown.get("excluding_text_index_bytes") != total - components.get("text_index_bytes", 0):
+        raise ValueError("TrajectDB bulk report storage_breakdown excluding_text_index_bytes is inconsistent")
+    return breakdown
+
+
 def storage_accounting(
     args: argparse.Namespace,
     meta: dict[str, Any],
@@ -1913,6 +2351,9 @@ def storage_accounting(
                 "local_ssd_bytes": size,
                 "ingest_elapsed_secs": bulk.get("elapsed_secs"),
             }
+            breakdown = traject_storage_breakdown(bulk)
+            if breakdown is not None:
+                storage_inputs["traject_hot"]["breakdown"] = breakdown
             storage_sources["traject_hot"] = TRAJECT_BULK_REPORT_SOURCE
     if args.traject_cold_inventory:
         storage_inputs["traject_cold"] = cold_inventory(args.traject_cold_inventory)
@@ -1957,9 +2398,58 @@ def storage_accounting(
         if target.endswith("hot") or volume == "gcs_bytes":
             entry["stored_bytes"] = value
             storage_sources[target] = f"cli_override:{flag}"
+            # The bulk report's breakdown stays for reference, but it no longer sums to the
+            # overridden stored size, so no comparison may be built from it.
+            if "breakdown" in entry:
+                entry["breakdown_matches_stored_bytes"] = False
         entry[volume] = value
         entry[f"{volume}_source"] = f"cli_override:{flag}"
     return storage_inputs, storage_sources, cli_byte_overrides
+
+
+# Like-for-like storage comparisons, in report order, with their Markdown labels. TrajectDB
+# stores a full-text index (`.tidx`, `.ctidx`); the ClickHouse tables carry `tokenbf_v1` token
+# Bloom filter skip indexes and no full-text index.
+LIKE_FOR_LIKE_STORAGE: tuple[tuple[str, str], ...] = (
+    ("traject_hot_without_text_index_vs_ch_hot", "TrajectDB hot without its text index vs ClickHouse hot"),
+    ("traject_hot_vs_ch_hot_with_text_index", "TrajectDB hot vs ClickHouse hot with a full-text index"),
+)
+
+
+def like_for_like_storage(
+    storage_inputs: dict[str, dict[str, Any]],
+    storage_sources: dict[str, str],
+) -> dict[str, dict[str, Any]]:
+    """Storage comparisons in which both engines carry the same kind of text index.
+
+    `traject_hot_without_text_index_vs_ch_hot` compares TrajectDB hot bytes minus its text index
+    (`excluding_text_index_bytes` of the bulk report's breakdown) with ClickHouse hot active-part
+    bytes. `traject_hot_vs_ch_hot_with_text_index` needs ClickHouse tables that also carry a
+    full-text index; this harness loads none, so that entry always records a reason.
+
+    An entry gets figures only when both sizes are measured (no CLI byte override); otherwise it
+    records a `reason` and no ratio."""
+    without_text_index: dict[str, Any]
+    breakdown = (storage_inputs.get("traject_hot") or {}).get("breakdown")
+    ch_bytes = int((storage_inputs.get("ch_hot") or {}).get("stored_bytes") or 0)
+    if storage_sources.get("traject_hot") != TRAJECT_BULK_REPORT_SOURCE or breakdown is None:
+        without_text_index = {"reason": "no measured TrajectDB hot storage breakdown"}
+    elif storage_sources.get("ch_hot") != CH_ACTIVE_PARTS_SOURCE or ch_bytes <= 0:
+        without_text_index = {"reason": "no measured ClickHouse hot active-part bytes"}
+    else:
+        traject_bytes = int(breakdown["excluding_text_index_bytes"])
+        without_text_index = {
+            "traject_bytes": traject_bytes,
+            "traject_text_index_bytes_excluded": int(breakdown.get("text_index_bytes", 0)),
+            "clickhouse_bytes": ch_bytes,
+            "traject_to_clickhouse_ratio": round(traject_bytes / ch_bytes, 3),
+        }
+    return {
+        "traject_hot_without_text_index_vs_ch_hot": without_text_index,
+        "traject_hot_vs_ch_hot_with_text_index": {
+            "reason": "not measured: this run loaded no ClickHouse table with a full-text index",
+        },
+    }
 
 
 def compute_tco_and_scaling(
@@ -2104,7 +2594,7 @@ def compute_tco_and_scaling(
             "traject_ratio": th_comp or tc_comp,
             "traject_hot_p50_ms": th_p50,
             "traject_cold_p50_ms": tc_p50,
-            "notes": f"{int(meta['shards'])}-shard Multi-Agent + 20 Monster Traces (250k spans/trace) vs ClickHouse Hot & Cold",
+            "notes": this_run_scaling_note(target_results),
         },
     ]
     # Projections need a measured TrajectDB ratio; without one there is nothing to extrapolate.
@@ -2275,6 +2765,24 @@ def render_markdown_report(
         "All cost figures are estimates."
     )
     lines.append("")
+    like_for_like = report_data.get("like_for_like_storage") or {}
+    if like_for_like:
+        lines.append(
+            "Like-for-like storage. TrajectDB stores a full-text index (`.tidx`, `.ctidx`); the ClickHouse "
+            "tables carry `tokenbf_v1` token Bloom filter skip indexes and no full-text index."
+        )
+        lines.append("")
+        for key, label in LIKE_FOR_LIKE_STORAGE:
+            cmp = like_for_like.get(key) or {}
+            if "traject_to_clickhouse_ratio" in cmp:
+                lines.append(
+                    f"- {label}: TrajectDB {cmp['traject_bytes'] / 1e9:.3f} GB vs ClickHouse "
+                    f"{cmp['clickhouse_bytes'] / 1e9:.3f} GB (TrajectDB / ClickHouse = "
+                    f"{cmp['traject_to_clickhouse_ratio']:.3f})"
+                )
+            else:
+                lines.append(f"- {label}: {cmp.get('reason', 'not measured')}")
+        lines.append("")
 
     # Section 3: All 24 Analytical Queries Head-to-Head (Hot & Cold + Exact Parity)
     lines.append("## 3. Full 24-Query Head-to-Head Results (Cat A / B / C)")
@@ -2394,9 +2902,122 @@ def render_markdown_report(
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 
+# Targets whose runs are further apart than this are not one session on one machine state.
+MAX_TARGET_GAP_SECS = 3600
+
+
+def _parse_utc(value: Any) -> dt.datetime | None:
+    try:
+        return dt.datetime.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+
+
+def _cache_protocol(result: Any) -> tuple[bool, bool] | None:
+    """`(process_restart, os_page_cache_drop)` recorded for a target, or None when not recorded."""
+    p = result.get("cold_protocol") if isinstance(result, dict) else None
+    if not isinstance(p, dict):
+        return None
+    restart, drop = p.get("process_restart"), p.get("os_page_cache_drop")
+    if not isinstance(restart, bool) or not isinstance(drop, bool):
+        return None
+    return restart, drop
+
+
+def session_blockers(ran: dict[str, Any]) -> list[str]:
+    """Reasons the targets in `ran` are not one like-for-like session.
+
+    - Within a tier (hot, cold) both engines must record the same cache protocol, and a cold
+      target must restart its engine and drop the OS page cache before every query (ClickBench
+      true cold). The engine-specific `caches_dropped` names are not compared.
+    - Every phase of every target (the query sweep and the Cat D stress run) must have read its
+      result-cache hit counter, and the counter must show no hits.
+    - Every target must record the same harness host, every engine must have run on that host
+      (`engine_on_harness_host`: all its endpoints loopback), and no target may start more than
+      `MAX_TARGET_GAP_SECS` after the previous one ended. The harness host id alone describes the
+      machine running the harness, not the engines.
+    A restart or page-cache drop the harness could not verify is recorded as False or None (see
+    `cold_protocol_facts`) and blocks the cold tier."""
+    blockers: list[str] = []
+    for tier in ("hot", "cold"):
+        pair = [t for t in (f"traject_{tier}", f"ch_{tier}") if t in ran]
+        protocols = {t: _cache_protocol(ran[t]) for t in pair}
+        missing = [t for t, p in protocols.items() if p is None]
+        if missing:
+            blockers.append(
+                f"no recorded cache protocol for {', '.join(missing)} "
+                "(a page-cache drop on an engine host other than the harness host is unknown)"
+            )
+            continue
+        if len(set(protocols.values())) > 1:
+            blockers.append(
+                f"cache protocols differ within the {tier} tier: "
+                + "; ".join(f"{t} restart={p[0]} page_cache_drop={p[1]}" for t, p in protocols.items())  # type: ignore[index]
+            )
+        if tier == "cold":
+            not_true_cold = [t for t, p in protocols.items() if p != (True, True)]
+            if not_true_cold:
+                blockers.append(
+                    "cold run without a process restart and page-cache drop before every query: "
+                    + ", ".join(not_true_cold)
+                )
+
+    unread: list[str] = []
+    hits: list[str] = []
+    for t in TARGET_ORDER:
+        if t not in ran:
+            continue
+        res = ran[t] if isinstance(ran[t], dict) else {}
+        phases = [("queries", res.get("query_cache_hits_delta"))]
+        if isinstance(res.get("cat_d_stress"), dict):
+            phases.append(("cat_d_stress", res["cat_d_stress"].get("query_cache_hits_delta")))
+        for phase, delta in phases:
+            total = delta.get("total_cache_hits_delta") if isinstance(delta, dict) else None
+            if isinstance(total, bool) or not isinstance(total, int):
+                unread.append(f"{t} {phase}")
+            elif total != 0:
+                hits.append(f"{t} {phase} ({total})")
+    if unread:
+        blockers.append(f"result-cache hit counter not read for {', '.join(unread)}")
+    if hits:
+        blockers.append(f"result-cache hits recorded for {', '.join(hits)}")
+
+    present = [t for t in TARGET_ORDER if t in ran]
+    hosts = {t: (ran[t] or {}).get("harness_host_id") if isinstance(ran[t], dict) else None for t in present}
+    if any(not h for h in hosts.values()):
+        blockers.append(f"no recorded harness host for {', '.join(t for t, h in hosts.items() if not h)}")
+    elif len(set(hosts.values())) > 1:
+        blockers.append("targets ran on different hosts: " + ", ".join(f"{t}={h}" for t, h in hosts.items()))
+    remote = [t for t in present if not (isinstance(ran[t], dict) and ran[t].get("engine_on_harness_host") is True)]
+    if remote:
+        blockers.append(
+            "engine not shown to run on the harness host (an endpoint is not loopback, or none was "
+            f"recorded) for {', '.join(remote)}"
+        )
+    windows = []
+    for t in present:
+        res = ran[t] if isinstance(ran[t], dict) else {}
+        start, end = _parse_utc(res.get("started_at_utc")), _parse_utc(res.get("measured_at_utc"))
+        if start is None or end is None:
+            blockers.append(f"no recorded start and end time for {t}")
+            return blockers
+        windows.append((start, end, t))
+    windows.sort()
+    for (_, prev_end, prev_t), (next_start, _, next_t) in zip(windows, windows[1:]):
+        gap = (next_start - prev_end).total_seconds()
+        if gap > MAX_TARGET_GAP_SECS:
+            blockers.append(
+                f"{next_t} started {gap / 3600:.1f} h after {prev_t} ended "
+                f"(more than {MAX_TARGET_GAP_SECS // 60} min apart)"
+            )
+    return blockers
+
+
 def public_report_blockers(report_data: dict[str, Any]) -> list[str]:
-    """Reasons a run may not be published: a published run must use no CLI byte overrides, and
-    every target it reports on needs a measured stored size."""
+    """Reasons a run may not be published: a published run must use no CLI byte overrides, every
+    target it reports on needs a measured stored size, its targets must be one like-for-like
+    session (`session_blockers`), and within each tier the two engines must have taken turns
+    query by query in this invocation (`targets_interleaved: true`)."""
     blockers: list[str] = []
     overrides = report_data.get("cli_byte_overrides") or {}
     if overrides or report_data.get("has_cli_byte_overrides"):
@@ -2406,12 +3027,252 @@ def public_report_blockers(report_data: dict[str, Any]) -> list[str]:
     unmeasured = [t for t in TARGET_ORDER if t in ran and not (inputs.get(t) or {}).get("stored_bytes")]
     if unmeasured:
         blockers.append(f"no measured storage size for {', '.join(unmeasured)}")
+    blockers.extend(session_blockers(ran))
+    if ran and report_data.get("targets_interleaved") is not True:
+        blockers.append(
+            "targets not interleaved: both engines of each tier must run in this invocation and take "
+            "turns query by query (targets merged from earlier files, or a tier with one engine, are not)"
+        )
     return blockers
 
 
+def target_run_order(target_results: dict[str, Any]) -> list[str]:
+    """Targets in the order they started, by recorded `started_at_utc`; a target without a start
+    time comes last, in `TARGET_ORDER`. The query-by-query order is `run_sequence`, and
+    `targets_interleaved` says whether the engines of each tier took turns; `session_blockers`
+    bounds the gap between targets."""
+    def key(target: str) -> tuple[bool, dt.datetime, int]:
+        result = target_results.get(target)
+        start = _parse_utc(result.get("started_at_utc")) if isinstance(result, dict) else None
+        rank = TARGET_ORDER.index(target) if target in TARGET_ORDER else len(TARGET_ORDER)
+        return (start is None, start or dt.datetime.min, rank)
+
+    return sorted(target_results, key=key)
+
+
+# Provenance envelope (benchmarks/schema/bench_result_v2.json): what a third party needs to
+# reproduce the run. The report is published, so hosts, buckets, home directories and restart
+# commands are never written into it.
+BENCH_RESULT_SCHEMA = "bench_result_v2"
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+
+# A URL inside one argument; a comma ends it, so each URL of a comma-separated list is redacted.
+_URL_IN_ARG = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s,]+")
+
+
+def is_loopback_url(url: Any) -> bool:
+    """True when `url` parses as a URL whose host is a loopback address or `localhost`."""
+    if not isinstance(url, str):
+        return False
+    try:
+        host = urllib.parse.urlsplit(url.strip()).hostname
+    except ValueError:
+        return False
+    return bool(host) and host.lower() in _LOOPBACK_HOSTS
+
+
+def _redact_url(url: str) -> str:
+    """`url` without user info or query string, with a non-loopback host replaced by `<host>` (its
+    port kept) and an object-store bucket replaced by `<bucket>`."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "<url not recorded>"
+    scheme = parts.scheme.lower()
+    if scheme in ("gs", "s3"):
+        netloc = "<bucket>"
+    elif host and host.lower() in _LOOPBACK_HOSTS:
+        netloc = f"[{host}]" if ":" in host else host
+        netloc += f":{port}" if port is not None else ""
+    elif parts.netloc:
+        netloc = "<host>" + (f":{port}" if port is not None else "")
+    else:
+        netloc = ""
+    query = "?<query not recorded>" if parts.query else ""
+    return f"{scheme}://{netloc}{parts.path}{query}"
+
+
+def redact_argv(argv: list[str], hidden: list[str] | tuple[str, ...] = ()) -> list[str]:
+    """`argv` with user info, non-loopback hosts, bucket names, home directories and restart
+    commands hidden. Every argument that contains one of the `hidden` strings (the parsed restart
+    commands) has it replaced, whatever option spelling carried it."""
+    out: list[str] = []
+    hide_next = False
+    for arg in argv:
+        if hide_next:
+            out.append(f"{arg.partition('=')[0]}=<command not recorded>")
+            hide_next = False
+            continue
+        if arg == "--cold-restart-cmd":
+            out.append(arg)
+            hide_next = True
+            continue
+        if arg.startswith("--cold-restart-cmd="):
+            target = arg[len("--cold-restart-cmd="):].partition("=")[0]
+            out.append(f"--cold-restart-cmd={target}=<command not recorded>")
+            continue
+        for secret in hidden:
+            if secret and secret in arg:
+                arg = arg.replace(secret, "<command not recorded>")
+        arg = _URL_IN_ARG.sub(lambda m: _redact_url(m.group(0)), arg)
+        arg = re.sub(r"(?:/home|/Users)/[^/\s]+", "~", arg)
+        out.append(arg)
+    return out
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def host_facts() -> dict[str, Any]:
+    """CPU model, CPU count, memory, kernel and, on Google Compute Engine only, the machine type and
+    zone (last path segment, so no project number). Other hosts are not probed."""
+    facts: dict[str, Any] = {
+        "cpu_model": None,
+        "nproc": os.cpu_count(),
+        "mem_total_kib": None,
+        "kernel": platform.release() or None,
+        "machine_type": None,
+        "zone": None,
+    }
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            key, _, value = line.partition(":")
+            if key.strip() in ("model name", "Model") and value.strip():
+                facts["cpu_model"] = value.strip()
+                break
+    except OSError:
+        pass
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                facts["mem_total_kib"] = int(line.split()[1])
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        on_gce = "Google" in Path("/sys/class/dmi/id/product_name").read_text(encoding="utf-8")
+    except OSError:
+        on_gce = False
+    if on_gce:
+        for key, path in (("machine_type", "instance/machine-type"), ("zone", "instance/zone")):
+            conn = http.client.HTTPConnection("169.254.169.254", 80, timeout=2.0)
+            try:
+                conn.request("GET", f"/computeMetadata/v1/{path}", headers={"Metadata-Flavor": "Google"})
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8", errors="replace").strip()
+                if resp.status == 200 and body:
+                    facts[key] = body.rsplit("/", 1)[-1]
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                conn.close()
+    return facts
+
+
+def git_state(repo: Path) -> tuple[str | None, bool | None]:
+    """`(HEAD sha, tracked files differ from HEAD)` of the harness checkout, or `(None, None)`."""
+    try:
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30, check=False)
+        status = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if head.returncode != 0 or status.returncode != 0:
+        return None, None
+    return head.stdout.strip() or None, bool(status.stdout.strip())
+
+
+def clickhouse_facts(url: str, user: str, password: str) -> dict[str, Any]:
+    """ClickHouse version and the settings that bear on the measurement (query cache, filesystem
+    cache, threads, and every setting changed from its default)."""
+    client = ClickHouseClient(url, user=user, password=password, timeout=10.0)
+    try:
+        _, rows, _, _ = client.execute_sql("SELECT version() AS version")
+        version = str(rows[0]["version"]) if rows else None
+        _, rows, _, _ = client.execute_sql(
+            "SELECT name, value FROM system.settings "
+            "WHERE changed OR name IN ('use_query_cache', 'enable_filesystem_cache', 'max_threads')"
+        )
+        return {"name": "clickhouse", "version": version, "settings": {str(r["name"]): str(r["value"]) for r in rows}}
+    except Exception as exc:
+        return {"name": "clickhouse", "version": None, "settings": {}, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+    finally:
+        client.close()
+
+
+def run_provenance(args: argparse.Namespace, target_results: dict[str, Any], ch_password: str) -> dict[str, Any]:
+    """The `provenance` block of `report_200x.json` (schema `bench_result_v2`)."""
+    git_sha, git_dirty = git_state(_THIS_DIR)
+    binaries = []
+    if args.traject_binary is not None and args.traject_binary.is_file():
+        binaries.append({"role": "trajectdb_server", "name": args.traject_binary.name, "sha256": _sha256_file(args.traject_binary)})
+    datasets = [{"name": "ground_truth", "sha256": _sha256_file(args.ground_truth)}]
+    for name, path in (
+        ("clickhouse_load_stats", args.ch_load_stats),
+        ("traject_bulk_report", args.traject_bulk_report),
+        ("traject_cold_inventory", args.traject_cold_inventory),
+    ):
+        if path is not None and path.is_file():
+            datasets.append({"name": name, "sha256": _sha256_file(path)})
+    comparators = []
+    if any(t.startswith("ch_") for t in target_results):
+        comparators.append(clickhouse_facts(args.ch_url, args.ch_user, ch_password))
+    protocol: dict[str, Any] = {}
+    cache_hits: dict[str, dict[str, int]] = {}
+    for t, res in target_results.items():
+        if not isinstance(res, dict):
+            continue
+        cp = res.get("cold_protocol") if isinstance(res.get("cold_protocol"), dict) else {}
+        protocol[t] = {
+            "restart_before_cold": cp.get("process_restart"),
+            "os_cache_drop": cp.get("os_page_cache_drop"),
+            "internal_caches_cleared": list(res.get("caches_dropped") or []),
+        }
+        phases = {"queries": res.get("query_cache_hits_delta")}
+        if isinstance(res.get("cat_d_stress"), dict):
+            phases["cat_d_stress"] = res["cat_d_stress"].get("query_cache_hits_delta")
+        cache_hits[t] = {
+            phase: delta["total_cache_hits_delta"]
+            for phase, delta in phases.items()
+            if isinstance(delta, dict) and isinstance(delta.get("total_cache_hits_delta"), int)
+        }
+    return {
+        "schema": BENCH_RESULT_SCHEMA,
+        "generated_at_utc": _utc_now(),
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
+        "build_profile": args.traject_build_profile,
+        "binaries": binaries,
+        "argv": {
+            "bench": redact_argv(
+                sys.argv,
+                hidden=[spec.partition("=")[2] for spec in (getattr(args, "cold_restart_cmd", None) or [])],
+            )
+        },
+        "host": host_facts(),
+        "comparators": comparators,
+        "protocol": protocol,
+        "result_cache_hits": cache_hits,
+        "datasets": datasets,
+    }
+
+
 def main() -> int:
+    # No abbreviated option names: the argv written to the report is redacted by exact option
+    # spelling, so an abbreviation such as `--cold-restart` must be an error, not an alias.
     parser = argparse.ArgumentParser(
-        description="4-Way TrajectDB vs ClickHouse (Hot SSD & Cold GCS) 200x Benchmark & Exact Parity Runner"
+        description="4-Way TrajectDB vs ClickHouse (Hot SSD & Cold GCS) 200x Benchmark & Exact Parity Runner",
+        allow_abbrev=False,
     )
     parser.add_argument("--ground-truth", type=Path, required=True, help="Path to `ground_truth_200x.json`")
     parser.add_argument("--out-dir", type=Path, required=True, help="Directory for `report_200x.md` and `report_200x.json`")
@@ -2456,13 +3317,17 @@ def main() -> int:
     parser.add_argument("--ch-cold-gcs-bytes", type=int, default=None, help="Override ClickHouse Cold GCS bytes")
     parser.add_argument("--ch-cold-local-bytes", type=int, default=None, help="Override ClickHouse Cold local SSD bytes")
 
-    # Multi-phase run & merge support (so Hot and Cold clusters can run sequentially on the same VM!)
+    # Merging per-target files from earlier runs builds an engineering report only: merged targets
+    # did not take turns with the others in this invocation, so such a report is never published.
     parser.add_argument(
         "--merge-target-jsons",
         type=Path,
         nargs="*",
         default=[],
-        help="Optional existing per-target JSON files to merge into the unified 4-way report",
+        help=(
+            "Optional existing per-target JSON files to merge into the unified 4-way report. A report with "
+            "merged targets records targets_interleaved: false and is refused for --public-report"
+        ),
     )
     parser.add_argument(
         "--public-report",
@@ -2493,7 +3358,37 @@ def main() -> int:
         action="store_true",
         help="Exit with non-zero code if any query fails exact ground-truth parity",
     )
+    parser.add_argument(
+        "--cold-restart-cmd",
+        action="append",
+        default=[],
+        metavar="TARGET=COMMAND",
+        help=(
+            "Shell command that restarts the engine behind a cold target (traject_cold or ch_cold), run before "
+            "each cold query, ClickBench true-cold style; the harness then waits for the engine to be ready and "
+            "records the restart time apart from the query time. A public report needs it for every cold target. "
+            "The command is not written to the report"
+        ),
+    )
+    parser.add_argument(
+        "--traject-binary",
+        type=Path,
+        default=None,
+        help="Path to the TrajectDB server binary under test; its sha256 is recorded in the report provenance",
+    )
+    parser.add_argument(
+        "--traject-build-profile",
+        type=str,
+        default=None,
+        help="Cargo profile the TrajectDB binary was built with (for example release), recorded in the provenance",
+    )
     args = parser.parse_args()
+    restart_cmds: dict[str, str] = {}
+    for spec in args.cold_restart_cmd:
+        target, sep, command = spec.partition("=")
+        if not sep or target not in ("traject_cold", "ch_cold") or not command.strip():
+            parser.error(f"--cold-restart-cmd expects traject_cold=COMMAND or ch_cold=COMMAND, got {target!r}")
+        restart_cmds[target] = command
 
     gt = json.loads(args.ground_truth.read_text(encoding="utf-8"))
     # Validate storage inputs before any target runs, so a bad inventory or stats file fails fast.
@@ -2523,16 +3418,19 @@ def main() -> int:
         "ch_cold": args.ch_url,
     }
 
+    to_run: list[str] = []
     for t in run_targets:
         if t not in TARGET_ORDER:
             raise SystemExit(f"Unknown target {t!r}; expected subset of {TARGET_ORDER}")
-        ep = endpoint_map.get(t)
-        if not ep:
+        if not endpoint_map.get(t):
             print(f"[bench] Skipping {t} (no endpoint URL provided)", flush=True)
             continue
-        res = benchmark_single_target(
+        to_run.append(t)
+
+    def make_steps(t: str) -> Iterator[str]:
+        return target_query_steps(
             t,
-            ep,
+            endpoint_map[t],
             gt,
             ch_database=args.ch_database,
             ch_user=args.ch_user,
@@ -2545,10 +3443,17 @@ def main() -> int:
             stress_queries=args.stress_queries,
             uncached=(not args.allow_coord_cache),
             extra_metrics_urls=extra_metrics_urls,
+            restart_cmd=restart_cmds.get(t),
         )
+
+    def keep_result(t: str, res: dict[str, Any]) -> None:
         target_results[t] = res
-        # Persist per-target JSON immediately for safe multi-phase merging
+        # Persist per-target JSON as soon as the target finishes, for safe multi-phase merging.
         (args.out_dir / f"target_{t}.json").write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+
+    # One session: the hot tier, then the cold tier, the two engines of a tier taking turns query
+    # by query.
+    _, run_sequence = run_targets_by_tier(to_run, make_steps, keep_result)
 
     tco = compute_tco_and_scaling(gt, target_results, storage_inputs)
     pairwise_parity = compute_pairwise_parity(target_results)
@@ -2562,21 +3467,34 @@ def main() -> int:
         # Per-target bytes, per-table ClickHouse bytes, object counts and the reason a target
         # stayed unmeasured.
         "storage_inputs": storage_inputs,
+        "like_for_like_storage": like_for_like_storage(storage_inputs, storage_sources),
         "cli_byte_overrides": cli_byte_overrides,
         "has_cli_byte_overrides": bool(cli_byte_overrides),
         "targets": target_results,
+        # Whether the engines of each tier took turns query by query in this invocation
+        # (`targets_interleaved`), from the executed `[target, query id]` sequence.
+        "targets_interleaved": targets_interleaved(target_results, run_sequence),
+        "run_sequence": run_sequence,
+        "target_run_order": target_run_order(target_results),
         "pairwise_parity": pairwise_parity,
         "tco": tco,
+        "provenance": run_provenance(args, target_results, ch_password),
     }
+    # The JSON report is what gets committed, so it records the publication checks too: a
+    # session the harness refuses to publish fails the results schema and the brand-asset loader.
+    blockers = public_report_blockers(report_data)
+    report_data["public_report_blockers"] = blockers
 
     json_out = args.out_dir / "report_200x.json"
     md_out = args.out_dir / "report_200x.md"
     json_out.write_text(json.dumps(report_data, indent=2) + "\n", encoding="utf-8")
     md_out.write_text(render_markdown_report(report_data, public_mode=False), encoding="utf-8")
     print(f"\n[bench] Wrote engineering reports: {md_out} and {json_out}", flush=True)
+    if blockers:
+        print(f"[bench] This session may not be published or committed as a result: {'; '.join(blockers)}",
+              file=sys.stderr, flush=True)
 
     if args.public_report:
-        blockers = public_report_blockers(report_data)
         if blockers:
             print(
                 f"[bench] Refusing to write public report {args.public_report}: {'; '.join(blockers)}",

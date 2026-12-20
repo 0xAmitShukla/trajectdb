@@ -606,6 +606,91 @@ fn rsa_rotation_reaches_a_reader_on_the_same_prefix_when_it_opens() {
     assert_rotated(&reader, &k1, &k2);
 }
 
+/// A running reader picks up a rotation posted to the writer on its next manifest poll, without
+/// a restart. A saved reset restores its startup settings. A corrupt or missing record keeps
+/// the settings in force, counts a failure, and after repeated failures `/readyz` reports 503.
+#[test]
+fn rsa_rotation_reaches_a_running_reader_without_restart() {
+    use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+    use trajectdb::storage::stateless_ingest::stateless_state_key;
+
+    let root = Temp::new();
+    let (k1, k2) = rsa_keys();
+    let obj_dir = root.0.join("object_store");
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let node = |dir: &str, read_only: bool| {
+        let mut cfg = DbConfig::new(root.0.join(dir)).with_read_only(read_only);
+        if !read_only {
+            cfg.api_keys = vec![ADMIN_KEY.into()];
+        }
+        cfg.cold_store = Some(Arc::clone(&store));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = "tra341-live-prefix".to_string();
+        cfg.oidc_config = Some(rsa_settings(&[&k1], &["platform_admin", "ops"]));
+        TrajectDb::open(cfg).unwrap()
+    };
+    let writer = node("writer", false);
+    let reader = node("reader", true);
+    let a1 = k1.mint("platform_admin");
+    assert!(reader.authenticate_http_bearer(Some(&a1)).unwrap().is_superuser);
+    assert!(!reader.poll_saved_oidc_settings().unwrap(), "nothing changed yet");
+
+    // Rotation: the running reader follows on its next poll.
+    post_rotation(&writer, &k2);
+    assert!(reader.poll_saved_oidc_settings().unwrap());
+    assert_rotated(&reader, &k1, &k2);
+    assert!(!reader.poll_saved_oidc_settings().unwrap(), "an unchanged record is not reapplied");
+
+    // A corrupt record keeps the rotated settings and counts each failure.
+    let key = stateless_state_key("tra341-live-prefix", "oidc_settings.bin").unwrap();
+    let good = store.get(&key).unwrap();
+    store.put(&key, b"not a sealed OIDC record").unwrap();
+    for _ in 0..3 {
+        assert!(reader.poll_saved_oidc_settings().is_err());
+    }
+    assert_eq!(reader.oidc_settings_reload_failures(), (3, 3));
+    assert_rotated(&reader, &k1, &k2);
+    let readyz = |db: &TrajectDb| {
+        handle_request(
+            db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/readyz".into(),
+                query: String::new(),
+                headers: Default::default(),
+                body: Vec::new(),
+            },
+        )
+        .status
+    };
+    // Failures that have not yet lasted the not-ready window keep the reader in service.
+    assert_eq!(readyz(&reader), 200, "a short burst of failures does not drain the reader");
+    reader.set_oidc_settings_reload_not_ready_after(std::time::Duration::ZERO);
+    assert_eq!(readyz(&reader), 503);
+
+    // A deleted record never restores the startup settings.
+    store.delete(&key).unwrap();
+    assert!(reader.poll_saved_oidc_settings().is_err());
+    assert_rotated(&reader, &k1, &k2);
+
+    // The good record again: ready, and still rotated.
+    store.put(&key, &good).unwrap();
+    assert!(!reader.poll_saved_oidc_settings().unwrap());
+    assert_eq!(reader.oidc_settings_reload_failures().0, 0);
+    assert_eq!(readyz(&reader), 200);
+
+    // A saved reset restores the reader's startup settings.
+    let (status, body) = bearer(
+        &writer,
+        "POST",
+        ADMIN_KEY,
+        br#"{"reset_to_startup":true}"#.to_vec(),
+    );
+    assert_eq!(status, 200, "{body:?}");
+    assert!(reader.poll_saved_oidc_settings().unwrap());
+    assert!(reader.authenticate_http_bearer(Some(&a1)).unwrap().is_superuser);
+}
+
 #[test]
 fn coordinator_post_updates_its_own_verifier_and_state_dir() {
     use std::io::{Read, Write};
@@ -634,6 +719,8 @@ fn coordinator_post_updates_its_own_verifier_and_state_dir() {
     let verifier = Arc::new(OidcVerifier::new(load()));
     let mut coord_cfg = CoordinatorConfig::new("127.0.0.1:0");
     coord_cfg.oidc_enabled = true;
+    // The HTTP listener checks JWTs with the same Arc that the settings hook below updates.
+    coord_cfg.oidc_verifier = Some(Arc::clone(&verifier));
     let hook_verifier = Arc::clone(&verifier);
     let hook_dir = state_dir.clone();
     let hook_startup = startup.clone();
@@ -671,25 +758,448 @@ fn coordinator_post_updates_its_own_verifier_and_state_dir() {
     let rotation = rsa_settings(&[&k2], &["platform_admin"]);
     let rotation_body = rotation.to_public_json().to_canonical_string();
 
-    // A POST the shards refuse leaves the coordinator's verifier unchanged.
+    // This coordinator has OIDC and no API keys, so its HTTP listener refuses any credential that
+    // is not a JWT before forwarding it, the shards' API key included.
+    assert_eq!(post(ADMIN_KEY, &rotation_body), 401);
+    // A refused POST leaves the coordinator's verifier unchanged, whether the coordinator refuses
+    // it or the shards do (an admin JWT with a body the shards cannot parse).
     assert_ne!(post("not-a-valid-key", &rotation_body), 200);
+    assert_ne!(post(&k1.mint("platform_admin"), "{"), 200);
     assert!(is_admin(&k1, "ops").unwrap());
 
-    assert_eq!(post(ADMIN_KEY, &rotation_body), 200);
+    assert_eq!(post(&k1.mint("platform_admin"), &rotation_body), 200);
     assert!(is_admin(&k1, "platform_admin").is_err());
     assert!(is_admin(&k2, "platform_admin").unwrap());
     assert!(!is_admin(&k2, "ops").unwrap());
+    // The HTTP listener reads the same verifier: a token signed with the rotated-out key is now
+    // refused by the coordinator itself, before any body is decoded or forwarded.
+    assert_eq!(post(&k1.mint("platform_admin"), r#"{"reset_to_startup":true}"#), 401);
     // A coordinator restarted with the same flags and state directory loads the override.
     assert_eq!(
         load().map(|cfg| cfg.to_public_json()),
         Some(rotation.to_public_json())
     );
 
-    assert_eq!(post(ADMIN_KEY, r#"{"reset_to_startup":true}"#), 200);
+    assert_eq!(post(&k2.mint("platform_admin"), r#"{"reset_to_startup":true}"#), 200);
     assert!(is_admin(&k1, "ops").unwrap());
     assert!(is_admin(&k2, "platform_admin").is_err());
     assert_eq!(
         load().map(|cfg| cfg.to_public_json()),
         Some(startup.to_public_json())
     );
+}
+
+/// One HTTP/1.1 request with a bearer token; returns the status and the body.
+fn http_call(addr: &str, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, rest)| rest.to_owned())
+        .unwrap_or_default();
+    (status, body)
+}
+
+/// A coordinator that could keep a POSTed OIDC change only in memory refuses it with 400
+/// before changing any shard, so neither the shard nor the coordinator changes. It answers
+/// 400 only to a superuser; other callers get a 401 or 403 from the coordinator's own JWT
+/// check. The same coordinator without the refusal (`--allow-ephemeral-oidc`) applies the
+/// change.
+#[test]
+fn coordinator_without_state_dir_refuses_the_post_before_any_shard_changes() {
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::security::OidcVerifier;
+    use trajectdb::server::http::spawn_server;
+
+    let root = Temp::new();
+    let (k1, k2) = rsa_keys();
+    let startup = rsa_settings(&[&k1], &["platform_admin", "ops"]);
+    let mut shard_cfg = DbConfig::new(root.0.join("shard"));
+    shard_cfg.api_keys = vec![ADMIN_KEY.into()];
+    shard_cfg.oidc_config = Some(startup.clone());
+    let shard = spawn_server(TrajectDb::open(shard_cfg).unwrap(), "127.0.0.1:0", 4).unwrap();
+    let shard_addr = shard.addr.to_string();
+    let rotation = rsa_settings(&[&k2], &["platform_admin"])
+        .to_public_json()
+        .to_canonical_string();
+    let shard_source = || {
+        let (status, body) = http_call(&shard_addr, "GET", "/api/v1/security/oidc", ADMIN_KEY, "");
+        assert_eq!(status, 200, "{body}");
+        json::parse(&body)
+            .unwrap()
+            .get("source")
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned)
+    };
+
+    let coordinator = |refuse: bool| {
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![format!("http://{shard_addr}")]);
+        let verifier = Arc::new(OidcVerifier::new(Some(startup.clone())));
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.oidc_enabled = true;
+        // The HTTP listener checks JWTs with the same Arc that the settings hook below updates.
+        cfg.oidc_verifier = Some(Arc::clone(&verifier));
+        cfg.refuse_memory_only_oidc_settings = refuse;
+        let hook_verifier = Arc::clone(&verifier);
+        let hook_startup = startup.clone();
+        // The memory-only wiring `trajectdb coordinator` builds without --state-dir.
+        cfg.oidc_settings_apply = Some(Arc::new(move |next: Option<OidcConfig>| {
+            TrajectDb::apply_coordinator_oidc_settings(
+                None,
+                &hook_verifier,
+                Some(&hook_startup),
+                next,
+                None,
+            )
+        }));
+        (spawn_coordinator_with_config(ring, cfg).unwrap(), verifier)
+    };
+
+    let (refusing, refusing_verifier) = coordinator(true);
+    // This coordinator has OIDC and no API keys, so its HTTP listener takes only a JWT; the
+    // shards' API key stays for the direct shard calls.
+    let (status, body) = http_call(
+        &refusing.addr.to_string(),
+        "POST",
+        "/api/v1/security/oidc",
+        &k1.mint("platform_admin"),
+        &rotation,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("--state-dir"), "{body}");
+    assert!(body.contains("No shard was changed"), "{body}");
+    assert_eq!(shard_source().as_deref(), Some("startup"));
+    assert!(refusing_verifier
+        .verify_jwt(&k1.mint("ops"))
+        .unwrap()
+        .is_admin);
+    // The caller is authorized before the 400: a credential that is not a JWT and a valid
+    // token without the superuser privilege get a 401 or 403 from the coordinator's own JWT
+    // check, not a description of the coordinator's storage, and still nothing changes.
+    for token in ["not-a-valid-key".to_owned(), k1.mint("viewer")] {
+        let (status, body) = http_call(
+            &refusing.addr.to_string(),
+            "POST",
+            "/api/v1/security/oidc",
+            &token,
+            &rotation,
+        );
+        assert!(matches!(status, 401 | 403), "{status}: {body}");
+        assert!(!body.contains("--state-dir"), "{body}");
+    }
+    assert_eq!(shard_source().as_deref(), Some("startup"));
+    drop(refusing);
+
+    let (allowing, allowing_verifier) = coordinator(false);
+    let (status, body) = http_call(
+        &allowing.addr.to_string(),
+        "POST",
+        "/api/v1/security/oidc",
+        &k1.mint("platform_admin"),
+        &rotation,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(shard_source().as_deref(), Some("saved"));
+    assert!(allowing_verifier.verify_jwt(&k1.mint("ops")).is_err());
+    assert!(allowing_verifier
+        .verify_jwt(&k2.mint("platform_admin"))
+        .unwrap()
+        .is_admin);
+}
+
+/// When every shard accepts a POSTed OIDC change but the coordinator cannot apply its own copy,
+/// the coordinator answers 500, keeps its previous settings and fails closed: although it
+/// started with neither OIDC nor API keys, OIDC counts as active, so it no longer treats a
+/// request without credentials, or the ClickHouse `default` user, as an anonymous superuser.
+/// The next change it applies clears that.
+#[test]
+fn coordinator_fails_closed_when_it_cannot_apply_an_oidc_change_the_shards_accepted() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::security::OidcVerifier;
+    use trajectdb::server::clickhouse_tcp::ClickHouseTcpHandler;
+    use trajectdb::server::http::spawn_server;
+
+    let root = Temp::new();
+    let (k1, k2) = rsa_keys();
+    let mut shard_cfg = DbConfig::new(root.0.join("shard"));
+    shard_cfg.api_keys = vec![ADMIN_KEY.into()];
+    shard_cfg.oidc_config = Some(rsa_settings(&[&k1], &["platform_admin", "ops"]));
+    let shard = spawn_server(TrajectDb::open(shard_cfg).unwrap(), "127.0.0.1:0", 4).unwrap();
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, vec![format!("http://{}", shard.addr)]);
+
+    // No OIDC and no API keys on the coordinator; its own apply fails while `fail` is set.
+    let verifier = Arc::new(OidcVerifier::new(None));
+    let fail = Arc::new(AtomicBool::new(true));
+    let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+    cfg.oidc_verifier = Some(Arc::clone(&verifier));
+    let (hook_verifier, hook_fail) = (Arc::clone(&verifier), Arc::clone(&fail));
+    cfg.oidc_settings_apply = Some(Arc::new(move |next: Option<OidcConfig>| {
+        if hook_fail.load(Ordering::SeqCst) {
+            return Err(trajectdb::error::DbError::Storage("injected save failure".into()));
+        }
+        TrajectDb::apply_coordinator_oidc_settings(None, &hook_verifier, None, next, None)
+    }));
+    let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+    let addr = coord.addr.to_string();
+    let (ch_handler, _) = coord.clickhouse_tcp_handler_with_cancel();
+    let default_is_anonymous = || {
+        ch_handler
+            .authenticate(Some("default"))
+            .is_ok_and(|p| p.auth_method == "anonymous")
+    };
+    assert!(!coord.state().oidc_active(), "started without OIDC");
+    assert!(default_is_anonymous(), "an open coordinator maps `default` to anonymous");
+
+    let rotation = rsa_settings(&[&k2], &["platform_admin"])
+        .to_public_json()
+        .to_canonical_string();
+    let (status, body) = http_call(&addr, "POST", "/api/v1/security/oidc", ADMIN_KEY, &rotation);
+    assert_eq!(status, 500, "{body}");
+    assert!(!verifier.is_configured(), "the coordinator keeps its previous settings");
+    assert!(coord.state().oidc_active(), "a failed apply fails closed");
+    assert!(!default_is_anonymous(), "no anonymous superuser after a failed apply");
+
+    fail.store(false, Ordering::SeqCst);
+    let (status, body) = http_call(&addr, "POST", "/api/v1/security/oidc", ADMIN_KEY, &rotation);
+    assert_eq!(status, 200, "{body}");
+    assert!(verifier.is_configured());
+    assert!(verifier.verify_jwt(&k2.mint("platform_admin")).unwrap().is_admin);
+    assert!(coord.state().oidc_active());
+}
+
+/// Writer and read-only reader on one object-store prefix, both started with k1 trusted.
+fn writer_and_reader(
+    root: &Temp,
+    prefix: &str,
+    k1: &RsaKey,
+) -> (
+    TrajectDb,
+    TrajectDb,
+    Arc<dyn trajectdb::storage::object_store::ObjectStore>,
+) {
+    use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(LocalFsObjectStore::new(root.0.join("object_store")).unwrap());
+    let node = |dir: &str, read_only: bool| {
+        let mut cfg = DbConfig::new(root.0.join(dir)).with_read_only(read_only);
+        if !read_only {
+            cfg.api_keys = vec![ADMIN_KEY.into()];
+        }
+        cfg.cold_store = Some(Arc::clone(&store));
+        cfg.object_store_primary = true;
+        cfg.object_store_prefix = prefix.to_string();
+        cfg.oidc_config = Some(rsa_settings(&[k1], &["platform_admin", "ops"]));
+        TrajectDb::open(cfg).unwrap()
+    };
+    let writer = node("writer", false);
+    writer.flush().unwrap();
+    let reader = node("reader", true);
+    (writer, reader, store)
+}
+
+/// A rotation POSTed to the writer reaches a reader that is already running, through its
+/// manifest tailer and without a restart.
+#[test]
+fn rsa_rotation_reaches_a_running_reader_without_a_restart() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let root = Temp::new();
+    let (k1, k2) = rsa_keys();
+    let (writer, reader, _store) = writer_and_reader(&root, "oidc-reload-live", &k1);
+    assert!(reader.authenticate_http_bearer(Some(&k1.mint("ops"))).unwrap().is_superuser);
+    // Nothing was saved yet, and a writable node never reloads.
+    assert!(!reader.reload_oidc_settings().unwrap());
+    assert!(!writer.reload_oidc_settings().unwrap());
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let tailer = reader.spawn_manifest_tailer(Duration::from_millis(20), Arc::clone(&shutdown));
+    post_rotation(&writer, &k2);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while reader
+        .authenticate_http_bearer(Some(&k1.mint("platform_admin")))
+        .is_ok()
+    {
+        assert!(Instant::now() < deadline, "the running reader still trusts k1");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    shutdown.store(true, Ordering::SeqCst);
+    tailer.join().unwrap();
+    assert_rotated(&reader, &k1, &k2);
+    let metrics = reader.prometheus_metrics().unwrap();
+    assert!(
+        metrics.contains("\ntrajectdb_oidc_reload_failures_total 0\n"),
+        "{metrics}"
+    );
+    assert!(
+        !metrics.contains("\ntrajectdb_oidc_last_reload_timestamp_seconds 0\n"),
+        "{metrics}"
+    );
+}
+
+/// An unreadable or missing record keeps the reader's settings in force, so a reader never
+/// falls back to startup settings that trust a rotated-out key; each failure is counted.
+#[test]
+fn reader_keeps_its_settings_when_the_saved_record_is_unreadable_or_missing() {
+    let root = Temp::new();
+    let (k1, k2) = rsa_keys();
+    let prefix = "oidc-reload-corrupt";
+    let (writer, reader, store) = writer_and_reader(&root, prefix, &k1);
+    post_rotation(&writer, &k2);
+    assert!(reader.reload_oidc_settings().unwrap());
+    assert_rotated(&reader, &k1, &k2);
+    // The same bytes again change nothing.
+    assert!(!reader.reload_oidc_settings().unwrap());
+
+    let key =
+        trajectdb::storage::stateless_ingest::stateless_state_key(prefix, "oidc_settings.bin")
+            .unwrap();
+    store.put(&key, b"not a settings record").unwrap();
+    assert!(reader.reload_oidc_settings().is_err());
+    assert!(reader.reload_oidc_settings().is_err());
+    assert_rotated(&reader, &k1, &k2);
+    store.delete(&key).unwrap();
+    assert!(reader.reload_oidc_settings().is_err());
+    assert_rotated(&reader, &k1, &k2);
+    let metrics = reader.prometheus_metrics().unwrap();
+    assert!(
+        metrics.contains("\ntrajectdb_oidc_reload_failures_total 3\n"),
+        "{metrics}"
+    );
+
+    // A valid record written afterwards is applied again: a reset returns the reader to its
+    // startup settings, which trust k1.
+    let (status, response) = bearer(
+        &writer,
+        "POST",
+        ADMIN_KEY,
+        br#"{"reset_to_startup":true}"#.to_vec(),
+    );
+    assert_eq!(status, 200, "{response:?}");
+    assert!(reader.reload_oidc_settings().unwrap());
+    assert!(reader.authenticate_http_bearer(Some(&k1.mint("ops"))).unwrap().is_superuser);
+}
+
+/// A coordinator started with OIDC settings but with neither `--state-dir` nor `--raft-dir`
+/// cannot save a posted change, so a restart would bring back its startup keys. It refuses the
+/// POST before any shard changes, and a caller without superuser rights gets the coordinator's
+/// own authentication answer.
+#[test]
+fn coordinator_without_state_dir_refuses_post_before_any_shard_changes() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use trajectdb::cluster::coordinator::{spawn_coordinator_with_config, CoordinatorConfig};
+    use trajectdb::cluster::sharding::ConsistentHashRing;
+    use trajectdb::security::OidcVerifier;
+    use trajectdb::server::http::spawn_server;
+
+    let root = Temp::new();
+    let (k1, k2) = rsa_keys();
+    let startup = rsa_settings(&[&k1], &["platform_admin", "ops"]);
+    let mut shard_cfg = DbConfig::new(root.0.join("shard"));
+    shard_cfg.api_keys = vec![ADMIN_KEY.into()];
+    shard_cfg.oidc_config = Some(startup.clone());
+    let shard = spawn_server(TrajectDb::open(shard_cfg).unwrap(), "127.0.0.1:0", 4).unwrap();
+    let shard_addr = shard.addr.to_string();
+    let mut ring = ConsistentHashRing::new(64);
+    ring.add_shard(0, vec![format!("http://{shard_addr}")]);
+
+    // The wiring `trajectdb coordinator` builds from its OIDC flags when neither --state-dir
+    // nor --raft-dir is given.
+    let verifier = Arc::new(OidcVerifier::new(Some(startup.clone())));
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let mut coord_cfg = CoordinatorConfig::new("127.0.0.1:0");
+    coord_cfg.oidc_enabled = true;
+    // The HTTP listener checks JWTs with the same Arc that the settings hook below updates.
+    coord_cfg.oidc_verifier = Some(Arc::clone(&verifier));
+    let hook_verifier = Arc::clone(&verifier);
+    let hook_startup = startup.clone();
+    let hook_counter = Arc::clone(&hook_calls);
+    coord_cfg.oidc_settings_apply = Some(Arc::new(move |next: Option<OidcConfig>| {
+        hook_counter.fetch_add(1, Ordering::SeqCst);
+        TrajectDb::apply_coordinator_oidc_settings(
+            None,
+            &hook_verifier,
+            Some(&hook_startup),
+            next,
+            None,
+        )
+    }));
+    coord_cfg.oidc_settings_memory_only = true;
+    let coord = spawn_coordinator_with_config(ring, coord_cfg).unwrap();
+    let coord_addr = coord.addr.to_string();
+
+    let call = |addr: &str, method: &str, token: &str, body: &str| -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let request = format!(
+            "{method} /api/v1/security/oidc HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, text)
+    };
+    let is_admin = |key: &RsaKey, role: &str| verifier.verify_jwt(&key.mint(role)).map(|c| c.is_admin);
+    let rotation_body = rsa_settings(&[&k2], &["platform_admin"])
+        .to_public_json()
+        .to_canonical_string();
+
+    // A caller the coordinator's own JWT check does not accept gets its answer, not the refusal.
+    let (status, text) = call(&coord_addr, "POST", "not-a-valid-key", &rotation_body);
+    assert!(matches!(status, 401 | 403), "{text}");
+    assert!(!text.contains("--state-dir"), "{text}");
+
+    // A superuser's rotation and reset are both refused with the remedy named. This coordinator
+    // has OIDC and no API keys, so its HTTP listener takes only a JWT; the shards' API key stays
+    // for the direct shard calls below.
+    for body in [rotation_body.as_str(), r#"{"reset_to_startup":true}"#] {
+        let (status, text) = call(&coord_addr, "POST", &k1.mint("platform_admin"), body);
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("--state-dir"), "{text}");
+        assert!(text.contains("No shard was changed"), "{text}");
+    }
+
+    // Nothing changed: the hook never ran, the coordinator verifier still trusts k1 only,
+    // and the shard still reports its startup settings and accepts a k1 token.
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 0);
+    assert!(is_admin(&k1, "ops").unwrap());
+    assert!(is_admin(&k2, "platform_admin").is_err());
+    let (status, text) = call(&shard_addr, "GET", ADMIN_KEY, "");
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains(r#""source":"startup""#), "{text}");
+    let (status, text) = call(&shard_addr, "GET", &k1.mint("ops"), "");
+    assert_eq!(status, 200, "{text}");
 }

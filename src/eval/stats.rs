@@ -112,10 +112,31 @@ pub(crate) fn percentile_disc_in_place(buf: &mut [f64], p: f64, desc: bool) -> f
     *elem
 }
 
-/// Compute ClickHouse `quantileExact` element selection over `values`:
-/// sorts ascending and returns `sorted[floor(p * n)]` (clamped to `n - 1` when `p >= 1.0`).
-/// `p_pct` is in `[0.0, 100.0]`. Guaranteed to return an exact element of `values`.
-pub fn quantile_exact_ch(values: &[f64], p_pct: f64) -> f64 {
+/// The level that a ClickHouse-named exact quantile (`quantileExact`, `quantilesExact` and
+/// their `-If` and `-Merge` forms) uses for a written level argument. A value at most `1.0` is
+/// the level itself and is kept bit for bit. A larger value is read as a percentage and
+/// divided by 100.
+///
+/// While a replicated or Multi-Raft log entry is applied, a level at most `1.0` keeps the
+/// earlier percent round trip (`written * 100 / 100`), so a committed statement selects the
+/// same element on every voter and on replay as it did on the build that committed it.
+#[inline]
+pub fn quantile_exact_ch_level(written: f64) -> f64 {
+    if written > 1.0 {
+        written / 100.0
+    } else if crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+    {
+        written * 100.0 / 100.0
+    } else {
+        written
+    }
+}
+
+/// Compute ClickHouse `quantileExact` element selection over `values` at `level`
+/// (normally in `[0.0, 1.0]`): the element at [`quantile_exact_ch_level_rank`] in ascending
+/// `total_cmp` order. Guaranteed to return an exact element of `values`; `0.0` when empty.
+pub fn quantile_exact_ch_at_level(values: &[f64], level: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
@@ -123,22 +144,24 @@ pub fn quantile_exact_ch(values: &[f64], p_pct: f64) -> f64 {
     if n == 1 {
         return values[0];
     }
-    let idx = quantile_exact_ch_rank(n, p_pct);
+    let idx = quantile_exact_ch_level_rank(n, level);
     let mut buf = values.to_vec();
     let (_, elem, _) = buf.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
     *elem
 }
 
-/// Zero-based rank that [`quantile_exact_ch`] selects among `n` sorted values for
-/// `p_pct` in `[0.0, 100.0]`: `floor(p * n)`, clamped to `n - 1` (and to `0` when `n == 0`).
-/// Shared with the in-place multi-rank selection so every path picks the same element.
-pub(crate) fn quantile_exact_ch_rank(n: usize, p_pct: f64) -> usize {
+/// Zero-based rank that [`quantile_exact_ch_at_level`] selects among `n` sorted values. It is
+/// ClickHouse `QuantileExact::getImpl`: `level < 1 ? (size_t)(level * n) : n - 1`, computed on
+/// the level as written so the product truncates exactly as ClickHouse does. The rank is
+/// clamped to `[0, n - 1]` (`0` when `n == 0`); a negative or NaN level gives `0`. Shared with
+/// the in-place multi-rank selection so every path picks the same element.
+pub(crate) fn quantile_exact_ch_level_rank(n: usize, level: f64) -> usize {
     let last = n.saturating_sub(1);
-    let p = (p_pct / 100.0).clamp(0.0, 1.0);
-    if p >= 1.0 {
+    if level >= 1.0 {
         last
     } else {
-        ((p * (n as f64)).floor() as usize).min(last)
+        // `as usize` truncates toward zero and maps negative values and NaN to 0.
+        ((level * (n as f64)) as usize).min(last)
     }
 }
 
@@ -528,6 +551,96 @@ fn betacf(a: f64, b: f64, x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ClickHouse `QuantileExact::getImpl` picks `level < 1 ? (size_t)(level * n) : n - 1`.
+    /// The rank must be that truncation of the product of the level as written, for every
+    /// size and level, with no detour through a percentage.
+    #[test]
+    fn quantile_exact_ch_rank_is_clickhouse_level_times_n_truncated() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut levels = vec![
+            0.0, 1.0, 0.07, 0.29, 0.57, 0.999, 0.5, 0.25, 0.75, 0.9, 0.95, 0.99, 0.01, 0.1, 0.3,
+            0.7, 1.0 - f64::EPSILON / 2.0,
+        ];
+        while levels.len() < 10_000 {
+            let r = next();
+            levels.push(if r.is_multiple_of(4) {
+                // Short decimal levels such as 0.123, which users write.
+                (r >> 2) as f64 % 1000.0 / 1000.0
+            } else {
+                (r >> 11) as f64 / (1u64 << 53) as f64
+            });
+        }
+        for n in [1usize, 2, 3, 10, 1000, 3001] {
+            for &level in &levels {
+                let expected = if level < 1.0 {
+                    ((level * n as f64) as usize).min(n - 1)
+                } else {
+                    n - 1
+                };
+                assert_eq!(quantile_exact_ch_level_rank(n, level), expected, "n={n} level={level:?}");
+            }
+        }
+        assert_eq!(quantile_exact_ch_level_rank(0, 0.5), 0);
+        assert_eq!(quantile_exact_ch_level_rank(10, -0.5), 0);
+        assert_eq!(quantile_exact_ch_level_rank(10, f64::NAN), 0);
+        assert_eq!(quantile_exact_ch_level_rank(10, 2.0), 9);
+    }
+
+    #[test]
+    fn quantile_exact_ch_selects_the_element_at_the_clickhouse_rank() {
+        // 0..1000 shuffled: the element at rank r is r.
+        let mut values: Vec<f64> = (0..1000).map(f64::from).collect();
+        values.reverse();
+        values.swap(3, 700);
+        for level in [0.0, 0.07, 0.29, 0.57, 0.5, 0.999, 1.0] {
+            let rank = if level < 1.0 { (level * 1000.0) as usize } else { 999 };
+            assert_eq!(
+                quantile_exact_ch_at_level(&values, level).to_bits(),
+                (rank as f64).to_bits(),
+                "level={level}"
+            );
+        }
+        assert_eq!(quantile_exact_ch_at_level(&[], 0.5), 0.0);
+        assert_eq!(quantile_exact_ch_at_level(&[4.5], 0.99), 4.5);
+        // A written level above 1 is a percentage; at most 1 it is used unchanged.
+        assert_eq!(quantile_exact_ch_level(0.57).to_bits(), 0.57f64.to_bits());
+        assert_eq!(quantile_exact_ch_level(1.0), 1.0);
+        assert_eq!(quantile_exact_ch_level(99.0), 0.99);
+    }
+
+    /// A level whose percent round trip (`level * 100 / 100`) moves `level * 1000` across an
+    /// integer: a direct statement keeps the written bits and their rank, and a replicated apply
+    /// keeps the round trip and the earlier rank. Short decimals such as `0.57` usually survive
+    /// the round trip, so they cannot tell the two rules apart.
+    #[test]
+    fn quantile_exact_ch_level_keeps_written_bits_outside_replicated_apply() {
+        let level = (1..1000u64)
+            .flat_map(|k| {
+                let centre = (k as f64 / 1000.0).to_bits();
+                (centre - 4..=centre + 4).map(f64::from_bits)
+            })
+            .find(|&l| (l * 1000.0) as usize != (l * 100.0 / 100.0 * 1000.0) as usize)
+            .expect("a level near k/1000 whose percent round trip changes its rank");
+        let round_trip = level * 100.0 / 100.0;
+        assert_eq!(quantile_exact_ch_level(level).to_bits(), level.to_bits());
+        assert_ne!(
+            quantile_exact_ch_level_rank(1000, quantile_exact_ch_level(level)),
+            quantile_exact_ch_level_rank(1000, round_trip),
+            "level={level:?}"
+        );
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(quantile_exact_ch_level(level).to_bits(), round_trip.to_bits());
+        }
+        assert_eq!(quantile_exact_ch_level(level).to_bits(), level.to_bits());
+    }
 
     #[test]
     fn test_pass_at_k_and_stats() {

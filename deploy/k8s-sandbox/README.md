@@ -50,11 +50,11 @@ kubectl kustomize deploy/k8s-sandbox > /dev/null
 kind create cluster --name trajectdb-sandbox
 kubectl config use-context kind-trajectdb-sandbox
 
-# Option B: AWS EKS staging cluster (verify context is NOT production!)
+# Option B: AWS EKS staging cluster (check that the context is not production)
 aws eks update-kubeconfig --region us-east-1 --name staging-eks-cluster
 kubectl config current-context
 
-# Option C: GCP GKE staging cluster (verify context is NOT production!)
+# Option C: GCP GKE staging cluster (check that the context is not production)
 gcloud container clusters get-credentials staging-gke-cluster --region us-central1
 kubectl config current-context
 ```

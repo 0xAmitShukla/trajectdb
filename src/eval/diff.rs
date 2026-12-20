@@ -319,6 +319,27 @@ pub fn collect_experiment_traces(
     all_spans: &[Span],
     all_scores: &[EvalScore],
 ) -> Vec<TraceSummaryForEval> {
+    collect_experiment_traces_with_links(
+        exp_id,
+        metric_name,
+        all_spans,
+        all_scores,
+        &std::collections::HashSet::new(),
+    )
+}
+
+/// [`collect_experiment_traces`] where `score_linked` also names traces linked to `exp_id`
+/// through scores not passed in `all_scores`, such as its scores of other metrics. A trace
+/// belongs to the experiment through any span or score tagged with it, whatever the metric, so
+/// passing only the `metric_name` scores plus the trace ids of the others gives the same result
+/// as passing every score.
+pub fn collect_experiment_traces_with_links(
+    exp_id: &str,
+    metric_name: &str,
+    all_spans: &[Span],
+    all_scores: &[EvalScore],
+    score_linked: &std::collections::HashSet<TraceId>,
+) -> Vec<TraceSummaryForEval> {
     let mut matching_traces: std::collections::HashSet<TraceId> = all_spans
         .iter()
         .filter(|s| s.experiment_id == exp_id)
@@ -329,6 +350,7 @@ pub fn collect_experiment_traces(
             matching_traces.insert(sc.trace_id);
         }
     }
+    matching_traces.extend(score_linked.iter().copied());
 
     let mut by_trace: BTreeMap<TraceId, Vec<&Span>> = BTreeMap::new();
     for s in all_spans {
@@ -900,5 +922,102 @@ pub fn diff_trajectories(
         steps_b: n,
         cost_delta_usd: cost_b - cost_a,
         diffs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::eval::ScoreSource;
+    use crate::model::ids::SpanId;
+
+    fn span(tid: u8, exp: &str, item: &str) -> Span {
+        let start = 1_000 * u64::from(tid);
+        Span {
+            trace_id: TraceId([tid; 16]),
+            span_id: SpanId([tid; 8]),
+            start_ns: start,
+            end_ns: start + 500 * u64::from(tid),
+            name: "op".into(),
+            experiment_id: exp.into(),
+            dataset_item_id: item.into(),
+            cost_usd: 0.25,
+            ..Span::default()
+        }
+    }
+
+    fn score(id: &str, tid: u8, name: &str, exp: &str, val: f64, at: u64) -> EvalScore {
+        EvalScore {
+            score_id: id.into(),
+            trace_id: TraceId([tid; 16]),
+            span_id: None,
+            name: name.into(),
+            value_num: Some(val),
+            value_bool: Some(val >= 0.5),
+            value_cat: None,
+            source: ScoreSource::LlmJudge,
+            evaluator_version: "v1".into(),
+            rationale: String::new(),
+            experiment_id: exp.into(),
+            dataset_item_id: String::new(),
+            created_ns: at,
+            version_ns: at,
+        }
+    }
+
+    /// TRA-311: the scores of the requested metric plus the trace ids linked through the
+    /// experiment's scores of other metrics give the same traces as every score.
+    #[test]
+    fn metric_scores_with_links_match_collecting_over_all_scores() {
+        let spans = vec![
+            span(1, "e", "q1"),
+            span(2, "e", "q2"),
+            // Trace 3 has no tagged span: it belongs to `e` only through a `tone` score.
+            span(3, "", "q3"),
+            span(4, "", "q4"),
+            span(5, "f", "q1"),
+        ];
+        let all_scores = vec![
+            score("s1", 1, "acc", "e", 0.9, 10),
+            score("s2", 2, "acc", "e", 0.4, 11),
+            score("t1", 1, "tone", "e", 0.1, 12),
+            score("t3", 3, "tone", "e", 0.2, 13),
+            // An untagged `acc` score on trace 3 counts once trace 3 belongs to `e`.
+            score("s3", 3, "acc", "", 0.7, 14),
+            score("s4", 4, "acc", "f", 0.3, 15),
+            score("t4", 4, "tone", "f", 0.6, 16),
+            score("s5", 5, "acc", "f", 0.8, 17),
+        ];
+        let metric_only: Vec<EvalScore> = all_scores
+            .iter()
+            .filter(|sc| sc.name == "acc")
+            .cloned()
+            .collect();
+        for exp in ["e", "f", "absent"] {
+            let links: std::collections::HashSet<TraceId> = all_scores
+                .iter()
+                .filter(|sc| sc.experiment_id == exp)
+                .map(|sc| sc.trace_id)
+                .collect();
+            let want = collect_experiment_traces(exp, "acc", &spans, &all_scores);
+            let got =
+                collect_experiment_traces_with_links(exp, "acc", &spans, &metric_only, &links);
+            assert_eq!(format!("{got:?}"), format!("{want:?}"), "experiment {exp}");
+        }
+
+        // Trace 3 is a member of `e` only through its `tone` score: without the links the
+        // metric scores alone would drop it.
+        let want_e = collect_experiment_traces("e", "acc", &spans, &all_scores);
+        assert_eq!(want_e.len(), 3);
+        assert!(want_e.iter().any(|t| t.trace_id == TraceId([3; 16])
+            && t.score_value == Some(0.7)));
+        let unlinked = collect_experiment_traces("e", "acc", &spans, &metric_only);
+        assert_eq!(unlinked.len(), 2);
+        // The empty link set is `collect_experiment_traces`.
+        let empty = std::collections::HashSet::new();
+        assert_eq!(
+            format!("{:?}", collect_experiment_traces_with_links("e", "acc", &spans, &metric_only, &empty)),
+            format!("{unlinked:?}")
+        );
     }
 }

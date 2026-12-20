@@ -939,7 +939,6 @@ fn test_frontier_coordinator_two_phase_scatter_gather_and_cold_s3_queryable() {
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
-            rules: Vec::new(),
             created_ns: base_ns,
         })
         .unwrap();
@@ -1842,7 +1841,6 @@ fn test_frontier_r3_regression_guards() {
                 tape_after_secs: None,
                 expire_after_secs: None,
                 keep_eval_scores_forever: true,
-                rules: Vec::new(),
                 created_ns: old_ns,
             })
             .unwrap();

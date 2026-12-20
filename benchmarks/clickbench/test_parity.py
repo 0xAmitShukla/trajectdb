@@ -3,8 +3,9 @@
 
 ArchivedScorecard needs only the standard library. It checks that SCORECARD_100M_GCP.md holds the
 table rendered from gcp_100m_c4a_standard_16.json, that the check rejects a changed timing, a
-contradicting parity summary and a repeated query identifier, and that a subset report cannot
-claim verified parity. CI runs it through tests/e2e_tra3_clickbench_scorecard.rs:
+contradicting parity summary and a repeated query identifier, that a subset report cannot
+claim verified parity, and that the scorecard notes the literal-keyed build behind its Q28 row
+(TRA-98). CI runs it through tests/e2e_tra3_clickbench_scorecard.rs:
 
     python3 benchmarks/clickbench/test_parity.py -v ArchivedScorecard
 
@@ -70,6 +71,23 @@ class ArchivedScorecard(unittest.TestCase):
         parity["verified"] = True
         with self.assertRaisesRegex(SystemExit, "contradicts"):
             check_parity_integrity(data, None)
+
+    def test_q28_literal_keyed_note(self):
+        # TRA-98: the archived Q28 time comes from a build that keyed Q28's fast path on the exact
+        # benchmark regex string. The note sits below the table, outside its '|' block, and the
+        # prose that credits the Q28 speedup names that build.
+        lines = SCORECARD.read_text().splitlines()
+        geomean = next(i for i, line in enumerate(lines) if line.startswith("| **GEOMEAN** |"))
+        notes = [i for i, line in enumerate(lines) if "**Q28 note:**" in line]
+        self.assertEqual(len(notes), 1, "expected one Q28 note")
+        note = lines[notes[0]]
+        self.assertGreater(notes[0], geomean)
+        self.assertFalse(note.startswith("|"))
+        self.assertIn("exact match on the benchmark regex string", note)
+        self.assertIn("is_url_domain_extract_pattern", note)
+        credit = [line for line in lines if "slashing `Q28`" in line]
+        self.assertEqual(len(credit), 1, "expected one line crediting the Q28 speedup")
+        self.assertIn("literal-keyed", credit[0])
 
 
 class ClickBenchParity(unittest.TestCase):

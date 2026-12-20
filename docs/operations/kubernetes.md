@@ -4,7 +4,7 @@ Use a dedicated namespace. Review [the chart defaults](https://github.com/future
 
 ## Local Kubernetes
 
-For an **isolated development cluster only**, `values-local-dev.yaml` disables TLS, authentication, KMS, object storage, network policies and Raft, and sets `allowInsecureBind: true` so the shard and coordinator pods pass `--allow-insecure-bind` on `0.0.0.0`. Keep the Service internal. Do not publish ports or combine this file with staging or production overlays. Use a cluster with a default storage class.
+For an **isolated development cluster only**, `values-local-dev.yaml` disables TLS, authentication, KMS, object storage, network policies and Raft, and sets `allowInsecureBind: true` so the shard and coordinator pods pass `--allow-insecure-bind` on `0.0.0.0`. Without authentication a server rejects non-loopback `Host` headers, so the chart also sets `TRAJECTDB_ALLOWED_HOSTS` to the in-cluster shard and Service names; the coordinator can then forward writes to the shards. Keep the Service internal. Do not publish ports or combine this file with staging or production overlays. Use a cluster with a default storage class.
 
 <!-- illustrative -->
 ```bash

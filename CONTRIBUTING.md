@@ -12,7 +12,10 @@ rustc --version
 # 2. Launch 1-command seeded local demo + Web UI (:4318/ui) + PGwire (:5432)
 make quickstart
 
-# 3. Run strict Clippy, the Rust test suite & Python/TS/Go SDK E2E
+# 3. Run strict Clippy, the Rust test suite & Python/TS/Go SDK E2E.
+#    Test binaries start many servers in one process, and the library never raises the
+#    open-file limit, so give the shell at least 4,096 descriptors first if it has fewer
+#    (macOS defaults to 256), for example with `ulimit -n 4096`.
 make clippy
 make test
 

@@ -1305,3 +1305,141 @@ fn test_r4_p1_numeric_migration_sorting() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn open_migration_db(data_dir: &std::path::Path) -> trajectdb::TrajectDb {
+    trajectdb::TrajectDb::open(trajectdb::DbConfig::new(data_dir)).unwrap()
+}
+
+fn table_count(db: &trajectdb::TrajectDb, table: &str) -> i64 {
+    db.query(&format!("SELECT count() FROM {table}")).unwrap().rows[0][0]
+        .as_i64()
+        .unwrap()
+}
+
+/// A local migrations directory (`TrajectDb::apply_migrations_dir`, used by `trajectdb migrate
+/// up` without `--url`) resumes a migration that failed partway after the statements that stayed
+/// applied: an edited statement that already ran is refused before anything runs, and the fixed
+/// file, run after a reopen, inserts the backfill once.
+#[test]
+fn test_apply_migrations_dir_resumes_after_statements_that_stayed_applied() {
+    let dir = temp_test_dir("mig_dir_resume");
+    let mig_dir = dir.join("sql");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&mig_dir).unwrap();
+    let file = mig_dir.join("0001_backfill.sql");
+    {
+        let db = open_migration_db(&data_dir);
+        db.query("CREATE TABLE backfill_t (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        fs::write(
+            &file,
+            "INSERT INTO backfill_t VALUES (1), (2);\nINSERT INTO no_such_table_mig_resume VALUES (3);\n",
+        )
+        .unwrap();
+        let err = db
+            .apply_migrations_dir(&mig_dir, None)
+            .expect_err("statement 2 must fail");
+        assert!(err.to_string().contains("statement 2/2"), "{err}");
+        assert_eq!(table_count(&db, "backfill_t"), 2);
+        assert_eq!(db.migrations().progress("0001_backfill").unwrap().len(), 1);
+
+        // A different first statement is refused before anything runs.
+        fs::write(
+            &file,
+            "INSERT INTO backfill_t VALUES (1), (2), (9);\nINSERT INTO backfill_t VALUES (3);\n",
+        )
+        .unwrap();
+        let conflict = db
+            .apply_migrations_dir(&mig_dir, None)
+            .expect_err("an edited statement that already ran must be refused");
+        assert!(
+            matches!(conflict, trajectdb::error::DbError::Conflict(_)),
+            "{conflict}"
+        );
+        assert!(conflict.to_string().contains("statement 1/2"), "{conflict}");
+        assert_eq!(table_count(&db, "backfill_t"), 2, "a refused run must run nothing");
+    }
+
+    // The fixed file after a reopen: statement 1 is skipped, so the backfill appears once.
+    fs::write(
+        &file,
+        "INSERT INTO backfill_t VALUES (1), (2);\nINSERT INTO backfill_t VALUES (3);\n",
+    )
+    .unwrap();
+    let db = open_migration_db(&data_dir);
+    let applied = db.apply_migrations_dir(&mig_dir, None).unwrap();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(table_count(&db, "backfill_t"), 3, "the backfill must not run a second time");
+    assert!(db.migrations().progress("0001_backfill").unwrap().is_empty());
+    assert!(db.migrations().is_applied("0001_backfill").unwrap());
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const MIGRATION_CRASH_CHILD_DIR_ENV: &str = "TRAJECTDB_TEST_MIGRATION_CRASH_DIR";
+
+/// Child process of [`test_apply_migrations_dir_resumes_after_a_crash_between_statements`]:
+/// applies the migrations directory with one crash point armed. Run directly by the test
+/// harness, it does nothing.
+#[test]
+fn migration_dir_crash_child() {
+    let Some(dir) = std::env::var_os(MIGRATION_CRASH_CHILD_DIR_ENV) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let db = open_migration_db(&dir.join("data"));
+    let result = db.apply_migrations_dir(&dir.join("sql"), None);
+    panic!("the armed crash point was not reached: {:?}", result.map(|v| v.len()));
+}
+
+/// A process that stops between two statements of a migration, with no statement failing,
+/// resumes after the statement that finished: the backfill of statement 1 is not inserted a
+/// second time.
+#[test]
+fn test_apply_migrations_dir_resumes_after_a_crash_between_statements() {
+    let dir = temp_test_dir("mig_dir_crash");
+    let mig_dir = dir.join("sql");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&mig_dir).unwrap();
+    {
+        let db = open_migration_db(&data_dir);
+        db.query("CREATE TABLE crash_backfill_t (id Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+    }
+    fs::write(
+        mig_dir.join("0001_two_backfills.sql"),
+        "INSERT INTO crash_backfill_t VALUES (1), (2);\nINSERT INTO crash_backfill_t VALUES (3);\n",
+    )
+    .unwrap();
+
+    let point = "migration_after_statement_recorded";
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::migration_dir_crash_child"),
+        None => "migration_dir_crash_child".to_string(),
+    };
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env(MIGRATION_CRASH_CHILD_DIR_ENV, &dir)
+        .env(trajectdb::fault_hooks::ABORT_AT_ENV, point)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains(&format!("crash point '{point}' reached")),
+        "the child must abort at '{point}'; status {:?}, stderr: {stderr}",
+        out.status
+    );
+
+    let db = open_migration_db(&data_dir);
+    assert_eq!(table_count(&db, "crash_backfill_t"), 2, "the child stopped after statement 1");
+    assert!(!db.migrations().is_applied("0001_two_backfills").unwrap());
+    assert_eq!(db.migrations().progress("0001_two_backfills").unwrap().len(), 1);
+    db.apply_migrations_dir(&mig_dir, None).unwrap();
+    assert_eq!(
+        table_count(&db, "crash_backfill_t"),
+        3,
+        "the backfill must not run a second time"
+    );
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

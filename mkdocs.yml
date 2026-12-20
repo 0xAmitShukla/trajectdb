@@ -1,7 +1,7 @@
 site_name: TrajectDB Documentation
 site_description: >-
-  Built for LLM & AI Agent Trajectories, Flexible Like ClickHouse — One Pure-Rust
-  Database for Trajectories, Evals, Embeddings, Robotics & Arbitrary Disk-Backed Tables.
+  Built for LLM and AI agent trajectories, flexible like ClickHouse: one Rust database for
+  trajectories, evals, embeddings, robotics and disk-backed tables.
 site_url: https://future-agi.github.io/trajectdb/
 repo_url: https://github.com/future-agi/trajectdb
 repo_name: future-agi/trajectdb
@@ -19,6 +19,7 @@ validation:
 exclude_docs: |
   overrides/
   ops/
+  nav-tree.txt
 
 theme:
   name: material
@@ -116,7 +117,7 @@ nav:
       - Studio:
           - Overview: guides/trajectdb-studio.md
           - Security, limits and troubleshooting: guides/studio-troubleshooting.md
-      - WASM Playground: playground.md
+      - Browser playground: playground.md
       - First-run troubleshooting: getting-started/troubleshooting.md
   - Concepts:
       - Data model and identity: getting-started/concepts.md
@@ -136,13 +137,14 @@ nav:
       - Migrate from ClickHouse:
           - Overview: MIGRATION_CLICKHOUSE.md
           - Source schema and mapping: operations/clickhouse-source-schema.md
+          - Sandbox and shadow validation: operations/sandbox-and-shadow-validation.md
           - Cutover and rollback: operations/production-cutover-runbook.md
           - Verification beyond counts: operations/clickhouse-verification.md
           - Tuning after migration: operations/clickhouse-tuning.md
       - Mirror PostgreSQL: guides/postgresql-cdc.md
       - Robotics, voice and multimodal: guides/robotics-and-multimodal.md
       - Voice, Robotics & Wide-Attribute Modalities: MODALITIES_VOICE_ROBOTICS.md
-      - Production Best Practices: guides/best-practices.md
+      - Usage guidelines: guides/best-practices.md
   - Operations:
       - Production checklist: operations/checklist.md
       - Deploy:
@@ -156,7 +158,6 @@ nav:
       - Security how-to: operations/enterprise-security.md
       - Key management: operations/key-management.md
       - Backup and restore: operations/backup-restore-pitr.md
-      - Sandbox & Shadow Validation: operations/sandbox-and-shadow-validation.md
       - Maintenance and compaction: operations/maintenance-and-compaction.md
       - Monitoring and alerts:
           - Overview: operations/monitoring-and-alerts.md
@@ -218,9 +219,9 @@ nav:
       - Go: sdk/go.md
       - Edge: sdk/edge.md
   - Benchmarks:
-      - 5-Benchmark Scorecards: benchmarks/grand-slam-scorecards.md
       - Methodology: benchmarks/methodology.md
       - Results summary: benchmarks/results-summary.md
+      - c4a-standard-16 scorecards: benchmarks/grand-slam-scorecards.md
       - SearchBench: benchmarks/searchbench.md
       - ClickBench: benchmarks/clickbench.md
       - TPC-H: benchmarks/tpch.md

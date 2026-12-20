@@ -642,13 +642,114 @@ fn tra78_reopen_remark_excludes_live_older_version_without_journal_or_tdv() {
     );
 }
 
+/// Updating an explicit vector whose dimension differs from the default HNSW dimension must still
+/// enter the IVF delta. The delta keeps the current vector in memory; after reopen the updated
+/// span is absent from `.tivf` results until the next build, as documented.
+#[test]
+fn lww_replacement_vector_is_searchable_across_dimension_mismatch() {
+    let tmp = TempDirGuard::new("ivf_delta_dimension_mismatch");
+    let dir = tmp.0.clone();
+    let target_tid = TraceId::new_random();
+    let target_sid = SpanId::new_random();
+    let old_vec = vec![1.0f32, 0.0, 0.0, 0.0];
+    let new_vec = vec![0.0f32, 1.0, 0.0, 0.0];
+    let make_span = |tid, sid, name, version, vector| {
+        let mut span = mk_lww_span(tid, sid, name, version, None, version as u64 * 1_000);
+        span.embedding = Some(vector);
+        span
+    };
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let mut spans = vec![make_span(
+            target_tid,
+            target_sid,
+            "target_v1",
+            1,
+            old_vec.clone(),
+        )];
+        let mut items = vec![IvfVectorItem {
+            trace_id: target_tid,
+            span_id: target_sid,
+            tenant_id: String::new(),
+            vector: old_vec.clone(),
+        }];
+        for _ in 0..31u8 {
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let vector = old_vec.clone();
+            spans.push(make_span(tid, sid, "filler", 1, vector.clone()));
+            items.push(IvfVectorItem {
+                trace_id: tid,
+                span_id: sid,
+                tenant_id: String::new(),
+                vector,
+            });
+        }
+        db.ingest_spans_lww(spans).unwrap();
+        db.flush().unwrap();
+        db.build_ivf_vector_index(
+            &items,
+            &IvfBuildConfig {
+                dim: 4,
+                nlist: 4,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        let (old_hits, _) = db.search_vector_ivf(&old_vec, 32, 4, None).unwrap();
+        assert!(old_hits.iter().any(|hit| hit.span_id == target_sid));
+
+        db.ingest_spans_lww(vec![make_span(
+            target_tid,
+            target_sid,
+            "target_v2",
+            2,
+            new_vec.clone(),
+        )])
+        .unwrap();
+        let (new_hits, _) = db.search_vector_ivf(&new_vec, 1, 4, None).unwrap();
+        assert_eq!(new_hits.first().map(|hit| hit.span_id), Some(target_sid));
+        // Every filler holds the old vector, so ask for all of them. The target may still appear
+        // through its new, orthogonal vector, but never at the old vector's distance.
+        let (old_hits, _) = db.search_vector_ivf(&old_vec, 64, 4, None).unwrap();
+        assert!(
+            old_hits.len() >= 31,
+            "the fillers must still be found: {old_hits:?}"
+        );
+        assert!(
+            !old_hits
+                .iter()
+                .any(|hit| hit.span_id == target_sid && hit.distance < 0.5),
+            "the replaced vector must stay masked in process: {old_hits:?}"
+        );
+
+        db.flush().unwrap();
+        let (new_hits, _) = db.search_vector_ivf(&new_vec, 1, 4, None).unwrap();
+        assert_eq!(new_hits.first().map(|hit| hit.span_id), Some(target_sid));
+    }
+
+    // After a reopen the updated-span set is not rebuilt (the vector search guide documents that
+    // an updated span is missing from `.tivf` results until the next build), but the replaced
+    // vector must stay masked.
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let (old_hits, _) = db.search_vector_ivf(&old_vec, 64, 4, None).unwrap();
+    assert!(
+        old_hits.len() >= 31,
+        "the fillers must still be found after reopen: {old_hits:?}"
+    );
+    assert!(
+        !old_hits.iter().any(|hit| hit.span_id == target_sid),
+        "the replaced target must stay absent from all post-reopen hits: {old_hits:?}"
+    );
+}
+
 /// A database opened with only a vault-only `KeyRing` (named column keys, no whole-DB master
-/// key) has no plaintext fallback for spans. The WAL and `.tseg` writers seal under the
-/// configured ring, so span ingest fails closed with "active KMS key missing or locked", and
-/// nothing is written in plaintext, the IVF exclusion journal included. Whether a vault-only
-/// database ring should store spans in plaintext instead is an open owner decision on TRA-78
-/// (it must not fail open when a KMS rotation later gives the shared ring a master key), so
-/// this test pins the fail-closed behaviour until then.
+/// key) has no plaintext fallback for spans. The database still opens, but the WAL refuses to
+/// seal records without a master key, so span ingest fails closed with an error that names the
+/// vault-only ring, and nothing is written in plaintext, the WAL and the IVF exclusion journal
+/// included. The writer reports the refusal from the time it opens.
 #[test]
 fn tra78_vault_only_key_ring_span_ingest_fails_closed() {
     let tmp = TempDirGuard::new("tra78_vault_only");
@@ -656,6 +757,23 @@ fn tra78_vault_only_key_ring_span_ingest_fails_closed() {
     let mut cfg = DbConfig::new(&dir);
     cfg.key_ring = Some(KeyRing::new_named_vault_only());
     let db = TrajectDb::open(cfg).unwrap();
+    assert_eq!(
+        db.main_wal_writes_disabled_reason(),
+        Some(trajectdb::storage::wal::VAULT_ONLY_WAL_REFUSAL),
+        "the refusal must be reported when the database opens, before any write"
+    );
+    let wal_bytes = |dir: &std::path::Path| -> u64 {
+        fs::read_dir(dir.join("wal"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|e| e.metadata().ok())
+                    .map(|m| m.len())
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
+    let wal_before = wal_bytes(&dir);
 
     let err = db
         .ingest_spans_lww(vec![mk_lww_span(
@@ -668,11 +786,359 @@ fn tra78_vault_only_key_ring_span_ingest_fails_closed() {
         )])
         .expect_err("span ingest under a vault-only database key ring must fail closed");
     assert!(
-        err.to_string().contains("active KMS key missing or locked"),
-        "unexpected error under a vault-only key ring: {err}"
+        matches!(err, trajectdb::DbError::PermissionDenied(_))
+            && err.to_string().contains("vault-only")
+            && err.to_string().contains("no master key"),
+        "the refusal must name the vault-only key ring: {err}"
     );
+    assert_eq!(wal_bytes(&dir), wal_before, "a refused ingest must not write the WAL");
     assert!(
         !dir.join("ivf_exclusions.bin").exists(),
         "no exclusion journal may be written when the ingest was refused"
     );
+
+    // A plain append is refused the same way, with the named error and not a storage error
+    // from the group commit.
+    let err = db
+        .ingest_spans(vec![mk_lww_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "vx_append",
+            0,
+            None,
+            1_500,
+        )])
+        .expect_err("an append under a vault-only database key ring must fail closed");
+    assert!(
+        matches!(err, trajectdb::DbError::PermissionDenied(ref m)
+            if m == trajectdb::storage::wal::VAULT_ONLY_WAL_REFUSAL),
+        "an append must get the vault-only refusal: {err}"
+    );
+    assert_eq!(wal_bytes(&dir), wal_before, "a refused append must not write the WAL");
+    // An empty batch writes nothing and is not refused.
+    assert_eq!(db.ingest_spans(Vec::new()).unwrap().len(), 0);
+}
+
+/// The vault-only refusal is read from the ring at each write, not fixed when the database
+/// opens: once a TDE upgrade restores a master key into the shared ring, span ingest works and
+/// the refusal is no longer reported.
+#[test]
+fn vault_only_key_ring_accepts_span_ingest_after_tde_upgrade() {
+    let tmp = TempDirGuard::new("vault_only_upgrade");
+    let dir = tmp.0.clone();
+    let vault = KeyRing::new_named_vault_only();
+    vault
+        .register_named_key("column_key", [0x31; 32])
+        .expect("register a named key");
+    let mut cfg = DbConfig::new(&dir);
+    cfg.key_ring = Some(vault);
+    let db = TrajectDb::open(cfg).unwrap();
+    let span = || {
+        mk_lww_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "vx_upgrade",
+            1,
+            None,
+            1_000,
+        )
+    };
+    assert!(db.ingest_spans_lww(vec![span()]).is_err());
+    assert!(db.main_wal_writes_disabled_reason().is_some());
+
+    db.rotate_encryption_key(1, [0x42; 32])
+        .expect("upgrade the vault-only ring to whole-database TDE");
+    assert_eq!(db.main_wal_writes_disabled_reason(), None);
+    db.ingest_spans_lww(vec![span()])
+        .expect("span ingest must work once the ring has a master key");
+}
+
+/// A locked master key ring is not vault-only: its writes still fail as before, and the
+/// vault-only refusal is neither returned nor reported.
+#[test]
+fn locked_master_key_ring_is_not_reported_as_vault_only() {
+    let tmp = TempDirGuard::new("locked_master_not_vault_only");
+    let dir = tmp.0.clone();
+    let ring = KeyRing::new(1, [0x53; 32]);
+    let mut cfg = DbConfig::new(&dir);
+    cfg.key_ring = Some(ring.clone());
+    let db = TrajectDb::open(cfg).unwrap();
+    ring.lock_and_zeroize().expect("lock the master key");
+    assert_eq!(db.main_wal_writes_disabled_reason(), None);
+    let err = db
+        .ingest_spans_lww(vec![mk_lww_span(
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "vx_locked",
+            1,
+            None,
+            1_000,
+        )])
+        .expect_err("span ingest under a locked master key must fail closed");
+    assert!(
+        !err.to_string().contains("vault-only"),
+        "a locked master key is not a vault-only ring: {err}"
+    );
+}
+
+/// Attaching a remote `.tivf` persists a descriptor that keeps exclusion journaling on until the
+/// index is attached again. LWW updates and deletes made after a restart, before the index is
+/// attached again, are journaled and masked once it is. If the process stopped after such an
+/// update reached the WAL but before its journal write, the reopen journals it from the WAL
+/// replay. A local build that replaces the remote index removes the descriptor.
+#[test]
+fn remote_ivf_exclusions_are_journaled_until_it_is_attached_again() {
+    let dir = TempDirGuard::new("remote_ivf_descriptor");
+    let build_dir = dir.0.join("build_src");
+    let data_dir = dir.0.join("db");
+    let obj_dir = dir.0.join("obj");
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let descriptor = data_dir.join("indexes").join("remote_tivf.json");
+    let journal = data_dir.join("ivf_exclusions.bin");
+
+    let (x_tid, x_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (y_tid, y_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (k_tid, k_sid) = (TraceId::new_random(), SpanId::new_random());
+    let x_vec = vec![1.0, 0.0, 0.0, 0.0];
+    let y_vec = vec![0.0, 0.0, 1.0, 0.0];
+    let k_vec = vec![0.0, 1.0, 0.0, 0.0];
+    let items = vec![
+        IvfVectorItem {
+            trace_id: x_tid,
+            span_id: x_sid,
+            tenant_id: String::new(),
+            vector: x_vec.clone(),
+        },
+        IvfVectorItem {
+            trace_id: y_tid,
+            span_id: y_sid,
+            tenant_id: String::new(),
+            vector: y_vec.clone(),
+        },
+        IvfVectorItem {
+            trace_id: k_tid,
+            span_id: k_sid,
+            tenant_id: String::new(),
+            vector: k_vec.clone(),
+        },
+    ];
+    let cfg = IvfBuildConfig {
+        dim: 4,
+        nlist: 2,
+        ..IvfBuildConfig::default()
+    };
+    // Build the remote `.tivf` in a separate database, so `data_dir` has no local file.
+    let remote_bytes = {
+        let src = TrajectDb::open(DbConfig::new(&build_dir)).unwrap();
+        src.build_ivf_vector_index(&items, &cfg).unwrap();
+        IvfVectorIndex::publish_file_to_object_store(
+            &build_dir.join("indexes").join("vectors.tivf"),
+            store.as_ref(),
+            "remote/desc.tivf",
+        )
+        .unwrap()
+    };
+
+    {
+        let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
+        db.ingest_spans_lww(vec![
+            mk_lww_span(x_tid, x_sid, "x_v1", 1, None, 1_000),
+            mk_lww_span(y_tid, y_sid, "y_v1", 1, None, 1_100),
+            mk_lww_span(k_tid, k_sid, "k_v1", 1, None, 1_200),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        db.attach_remote_ivf_vector_index("remote/desc.tivf", remote_bytes, store.clone())
+            .unwrap();
+        assert!(descriptor.exists(), "attaching a remote .tivf must persist its descriptor");
+        assert!(!data_dir.join("indexes").join("vectors.tivf").exists());
+    }
+
+    // Restart without attaching the index again: the delete and the update are still journaled.
+    let journal_before_update = {
+        let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
+        db.ingest_spans_lww(vec![mk_lww_span(x_tid, x_sid, "x_tomb", 2, Some(1), 2_100)])
+            .unwrap();
+        let before_update = fs::read(&journal).unwrap_or_default();
+        assert!(
+            plaintext_journal_holds(&before_update, x_tid, x_sid),
+            "an LWW delete made while the remote index is detached must be journaled"
+        );
+        db.ingest_spans_lww(vec![mk_lww_span(y_tid, y_sid, "y_v2", 2, None, 2_000)])
+            .unwrap();
+        assert!(
+            plaintext_journal_holds(&fs::read(&journal).unwrap_or_default(), y_tid, y_sid),
+            "an LWW update made while the remote index is detached must be journaled"
+        );
+        // Drop without a flush, so Y v2 is replayed from the WAL on the next open.
+        before_update
+    };
+
+    // Simulate a stop after Y v2's WAL commit and before its journal write: put back the journal
+    // as it was before the update. Only the journal is rolled back; Y v1's `.tdv` mask from the
+    // completed update stays, so the reopen matches Y through its deleted row (a real stop would
+    // leave Y v1 live and unmasked: the lower-version case, covered for a local `.tivf` by
+    // `tra78_reopen_remark_excludes_live_older_version_without_journal_or_tdv`). X's delete wrote
+    // no WAL record (X v1 is in a flushed segment and there is no span view, rollup or pending
+    // cold segment to replay the tombstone for), and it journals before it masks the row, so no
+    // stop leaves X's row masked without X journaled.
+    assert!(
+        !plaintext_journal_holds(&journal_before_update, y_tid, y_sid),
+        "the journal put back must not hold Y's update yet"
+    );
+    fs::write(&journal, journal_before_update).unwrap();
+    {
+        let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
+        let reopened = fs::read(journal.as_path()).unwrap_or_default();
+        assert!(
+            plaintext_journal_holds(&reopened, y_tid, y_sid),
+            "the reopen must journal the superseded vectors it replays from the WAL"
+        );
+        db.attach_remote_ivf_vector_index("remote/desc.tivf", remote_bytes, store.clone())
+            .unwrap();
+        let (hy, _) = db.search_vector_ivf(&y_vec, 10, 2, None).unwrap();
+        assert!(
+            !hy.iter().any(|h| h.span_id == y_sid),
+            "Y's superseded vector must stay masked after the index is attached again: {hy:?}"
+        );
+        let (hx, _) = db.search_vector_ivf(&x_vec, 10, 2, None).unwrap();
+        assert!(
+            !hx.iter().any(|h| h.span_id == x_sid),
+            "X's deleted vector must stay masked after the index is attached again: {hx:?}"
+        );
+        let (hk, _) = db.search_vector_ivf(&k_vec, 10, 2, None).unwrap();
+        assert!(
+            hk.iter().any(|h| h.span_id == k_sid),
+            "an untouched vector must stay searchable: {hk:?}"
+        );
+
+        db.build_ivf_vector_index(&items, &cfg).unwrap();
+        assert!(
+            !descriptor.exists(),
+            "a local build that replaces the remote index must remove its descriptor"
+        );
+    }
+}
+
+/// Whether a plaintext `ivf_exclusions.bin` (no key ring configured) lists `(tid, sid)`. Each id
+/// is stored as the 16 trace id bytes followed by the 8 span id bytes.
+fn plaintext_journal_holds(journal: &[u8], tid: TraceId, sid: SpanId) -> bool {
+    let mut id = [0u8; 24];
+    id[..16].copy_from_slice(&tid.0);
+    id[16..].copy_from_slice(&sid.0);
+    journal.windows(24).any(|w| w == id)
+}
+
+/// Build a plaintext 4-dimensional `.tivf` in its own database under `build_dir` and publish it
+/// to `store` under `key`. Returns its size in bytes.
+fn publish_plain_remote_tivf(
+    build_dir: &std::path::Path,
+    store: &LocalFsObjectStore,
+    key: &str,
+) -> u64 {
+    let items: Vec<IvfVectorItem> = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]
+        .iter()
+        .map(|v| IvfVectorItem {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            tenant_id: String::new(),
+            vector: v.to_vec(),
+        })
+        .collect();
+    let cfg = IvfBuildConfig {
+        dim: 4,
+        nlist: 2,
+        ..IvfBuildConfig::default()
+    };
+    let src = TrajectDb::open(DbConfig::new(build_dir)).unwrap();
+    src.build_ivf_vector_index(&items, &cfg).unwrap();
+    IvfVectorIndex::publish_file_to_object_store(
+        &build_dir.join("indexes").join("vectors.tivf"),
+        store,
+        key,
+    )
+    .unwrap()
+}
+
+/// While a configured master key is locked, attaching a remote `.tivf` refuses to write its
+/// descriptor rather than writing it in plaintext, and the index is not attached.
+#[test]
+fn remote_ivf_descriptor_is_refused_while_the_master_key_is_locked() {
+    let dir = TempDirGuard::new("remote_ivf_locked_master");
+    let build_dir = dir.0.join("build_src");
+    let data_dir = dir.0.join("db");
+    let obj_dir = dir.0.join("obj");
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let remote_bytes = publish_plain_remote_tivf(&build_dir, &store, "remote/locked.tivf");
+
+    let ring = KeyRing::new(1, [0x61; 32]);
+    let mut cfg = DbConfig::new(&data_dir);
+    cfg.key_ring = Some(ring.clone());
+    let db = TrajectDb::open(cfg).unwrap();
+    ring.lock_and_zeroize().expect("lock the master key");
+    let err = db
+        .attach_remote_ivf_vector_index("remote/locked.tivf", remote_bytes, store.clone())
+        .expect_err("attaching must fail while the master key is locked");
+    assert!(
+        matches!(err, trajectdb::DbError::PermissionDenied(_)),
+        "a locked master key must refuse the descriptor write: {err}"
+    );
+    assert!(
+        !data_dir.join("indexes").join("remote_tivf.json").exists(),
+        "no descriptor may be written while the master key is locked"
+    );
+    assert!(
+        db.ivf_vector_summary().unwrap().is_none(),
+        "the remote index must not be attached when its descriptor was refused"
+    );
+}
+
+/// Forgetting a remote `.tivf` detaches it and removes its descriptor and the exclusion journal,
+/// so later updates no longer journal. Without a descriptor it changes nothing.
+#[test]
+fn forgetting_a_remote_ivf_stops_exclusion_journaling() {
+    let dir = TempDirGuard::new("remote_ivf_forget");
+    let build_dir = dir.0.join("build_src");
+    let data_dir = dir.0.join("db");
+    let obj_dir = dir.0.join("obj");
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    let store = Arc::new(LocalFsObjectStore::new(&obj_dir).unwrap());
+    let remote_bytes = publish_plain_remote_tivf(&build_dir, &store, "remote/forget.tivf");
+    let descriptor = data_dir.join("indexes").join("remote_tivf.json");
+    let journal = data_dir.join("ivf_exclusions.bin");
+
+    let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
+    assert!(
+        !db.forget_remote_ivf_vector_index().unwrap(),
+        "with no descriptor there is nothing to forget"
+    );
+    let (y_tid, y_sid) = (TraceId::new_random(), SpanId::new_random());
+    db.ingest_spans_lww(vec![mk_lww_span(y_tid, y_sid, "y_v1", 1, None, 1_000)])
+        .unwrap();
+    db.attach_remote_ivf_vector_index("remote/forget.tivf", remote_bytes, store.clone())
+        .unwrap();
+    assert!(descriptor.exists());
+    db.ingest_spans_lww(vec![mk_lww_span(y_tid, y_sid, "y_v2", 2, None, 2_000)])
+        .unwrap();
+    assert!(journal.exists(), "an update journals while the descriptor exists");
+    db.attach_remote_ivf_vector_index("remote/forget.tivf", remote_bytes, store.clone())
+        .unwrap();
+    assert!(db.ivf_vector_summary().unwrap().is_some_and(|s| s.is_remote));
+
+    assert!(db.forget_remote_ivf_vector_index().unwrap());
+    assert!(!descriptor.exists(), "forgetting removes the descriptor");
+    assert!(!journal.exists(), "forgetting removes the exclusion journal");
+    assert!(
+        db.ivf_vector_summary().unwrap().is_none(),
+        "forgetting detaches the remote index"
+    );
+    db.ingest_spans_lww(vec![mk_lww_span(y_tid, y_sid, "y_v3", 3, None, 3_000)])
+        .unwrap();
+    assert!(!journal.exists(), "after forgetting, an update no longer journals");
+    assert!(!db.forget_remote_ivf_vector_index().unwrap());
 }

@@ -6,7 +6,7 @@ place where Studio parses server or import JSON, or serialises result rows, must
 helpers in studio/index.html. This stdlib check runs in CI with the other studio tests. The behaviour
 is covered by studio/tests_js/test_studio_int64_precision.mjs (Node only, run in CI through
 test_studio_node_js.py) and by the browser test studio/tests_js/test_studio_json_bigint.mjs (needs
-Chrome; CI does not run it).
+Chrome; CI runs it in the studio-browser job of .github/workflows/ci.yml).
 """
 
 from __future__ import annotations

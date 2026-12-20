@@ -147,6 +147,58 @@ fn topology_has_shard(addr: &str, shard_id: u64) -> bool {
         })
 }
 
+/// `host:port` of a shard URL or address (`http://127.0.0.1:4318/` -> `127.0.0.1:4318`).
+fn endpoint_host_port(endpoint: &str) -> &str {
+    endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+        .unwrap_or(endpoint)
+        .trim_end_matches('/')
+}
+
+/// Call after `wait_ready` on a coordinator this test spawned: fails unless the process answering
+/// on `bind` is that coordinator. `free_port()` releases its port when it returns, so a server
+/// started by a test running at the same time can bind the port first. The coordinator then exits
+/// on `AddrInUse`, while `wait_ready` accepts the other server's `200`. A coordinator started by
+/// this test lists at least one of `own_endpoints` (this test's shard URLs or addresses) in its
+/// ring, so the check compares the ring's endpoints by `host:port`.
+fn assert_own_coordinator(guard: &mut ChildGuard, bind: &str, own_endpoints: &[String]) {
+    let (st, topo) = http_request(bind, "GET", "/api/v1/cluster/topology", "");
+    let listed: Vec<String> = json::parse(&topo)
+        .ok()
+        .and_then(|doc| {
+            doc.get("shards").and_then(|s| s.as_array()).map(|shards| {
+                shards
+                    .iter()
+                    .filter_map(|sg| sg.get("endpoints").and_then(|e| e.as_array()))
+                    .flatten()
+                    .filter_map(|ep| ep.as_str())
+                    .map(|ep| endpoint_host_port(ep).to_string())
+                    .collect::<Vec<String>>()
+            })
+        })
+        .unwrap_or_default();
+    let own_process = st == 200
+        && listed.iter().any(|ep| {
+            own_endpoints
+                .iter()
+                .any(|own| endpoint_host_port(own) == ep.as_str())
+        });
+    // A coordinator that lost the port exits soon after; wait briefly so the failure names it.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let exited = loop {
+        let status = guard.0.try_wait().expect("poll coordinator");
+        if status.is_some() || own_process || Instant::now() >= deadline {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        own_process && exited.is_none(),
+        "the process on {bind} is not this test's coordinator (port taken?): coordinator exit status {exited:?}; GET /api/v1/cluster/topology returned HTTP {st}: {topo}"
+    );
+}
+
 fn ingest_n_spans(addr: &str, n: u64, prefix: &str) {
     let mut spans = String::from(r#"{"spans":["#);
     for i in 1..=n {
@@ -222,10 +274,9 @@ fn test_tra66_1_external_raft_endpoints_rebalance_converges_and_survives_restart
     let initial_shards_arg = format!("{},{},{}", shard_urls[0], shard_urls[1], shard_urls[2]);
     let raft_ep_url = format!("http://{raft_http_addr}");
     let coord_a_addr = format!("127.0.0.1:{}", free_port());
-    let coord_b_addr = format!("127.0.0.1:{}", free_port());
 
     let spawn_coord = |bind: &str| {
-        let g = ChildGuard(
+        let mut g = ChildGuard(
             Command::new(bin)
                 .args([
                     "coordinator",
@@ -242,10 +293,13 @@ fn test_tra66_1_external_raft_endpoints_rebalance_converges_and_survives_restart
                 .expect("spawn coordinator"),
         );
         wait_ready(bind, "/health", Duration::from_secs(15));
+        assert_own_coordinator(&mut g, bind, &shard_urls);
         g
     };
 
     let coord_a = spawn_coord(&coord_a_addr);
+    // Pick B's port only now, so it stays free for as short a time as possible.
+    let coord_b_addr = format!("127.0.0.1:{}", free_port());
     let coord_b = spawn_coord(&coord_b_addr);
 
     ingest_n_spans(&coord_a_addr, 50, "tra66_ext");
@@ -340,7 +394,7 @@ fn test_tra66_2_single_coordinator_shards_restart_preserves_ring_and_count() {
     // No --state-dir: the journal lands in the temp-dir fallback, which TMPDIR keeps inside
     // this test's own directory.
     let spawn_coord = |spec: &str| {
-        let g = ChildGuard(
+        let mut g = ChildGuard(
             Command::new(bin)
                 .env("TMPDIR", &dir)
                 .env_remove("TRAJECTDB_STATE_DIR")
@@ -357,6 +411,7 @@ fn test_tra66_2_single_coordinator_shards_restart_preserves_ring_and_count() {
                 .expect("spawn coordinator"),
         );
         wait_ready(&coord_addr, "/health", Duration::from_secs(15));
+        assert_own_coordinator(&mut g, &coord_addr, &shard_urls);
         g
     };
 
@@ -443,7 +498,7 @@ fn test_tra66_3_two_coordinators_without_raft_refuses_rebalance_with_no_prune() 
     let coord_a_addr = format!("127.0.0.1:{}", free_port());
     let coord_b_addr = format!("127.0.0.1:{}", free_port());
 
-    let _coord_a = ChildGuard(
+    let mut _coord_a = ChildGuard(
         Command::new(bin)
             .env("TRAJECTDB_COORDINATOR_REPLICAS", "2")
             .args([
@@ -458,7 +513,7 @@ fn test_tra66_3_two_coordinators_without_raft_refuses_rebalance_with_no_prune() 
             .spawn()
             .expect("spawn coord A"),
     );
-    let _coord_b = ChildGuard(
+    let mut _coord_b = ChildGuard(
         Command::new(bin)
             .env("TRAJECTDB_COORDINATOR_REPLICAS", "2")
             .args([
@@ -475,6 +530,8 @@ fn test_tra66_3_two_coordinators_without_raft_refuses_rebalance_with_no_prune() 
     );
     wait_ready(&coord_a_addr, "/health", Duration::from_secs(15));
     wait_ready(&coord_b_addr, "/health", Duration::from_secs(15));
+    assert_own_coordinator(&mut _coord_a, &coord_a_addr, &shard_urls);
+    assert_own_coordinator(&mut _coord_b, &coord_b_addr, &shard_urls);
 
     ingest_n_spans(&coord_a_addr, 30, "tra66_noraft");
     assert_eq!(query_span_count(&coord_a_addr), 30);
@@ -576,7 +633,7 @@ fn test_tra66_4_raft_control_plane_with_multi_raft_shards_refuses_rebalance() {
     let coord_addr = format!("127.0.0.1:{}", free_port());
     let mr_spec = format!("0=1@http://{s0_http}|{s0_raft}");
     let raft_ep_url = format!("http://{raft_http_addr}");
-    let _coord = ChildGuard(
+    let mut _coord = ChildGuard(
         Command::new(bin)
             .args([
                 "coordinator",
@@ -595,6 +652,7 @@ fn test_tra66_4_raft_control_plane_with_multi_raft_shards_refuses_rebalance() {
             .expect("spawn coordinator"),
     );
     wait_ready(&coord_addr, "/health", Duration::from_secs(15));
+    assert_own_coordinator(&mut _coord, &coord_addr, std::slice::from_ref(&s0_http));
 
     let s1_http = format!("127.0.0.1:{}", free_port());
     let s1_raft = format!("127.0.0.1:{}", free_port());
@@ -709,7 +767,7 @@ fn test_tra66_6_require_state_dir_env_refuses_temp_fallback_rebalance() {
 
     // 1. Env set, no --state-dir: refused with 400 and nothing moves.
     let coord_addr = format!("127.0.0.1:{}", free_port());
-    let coord = ChildGuard(
+    let mut coord = ChildGuard(
         Command::new(bin)
             .env("TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR", "true")
             .env_remove("TRAJECTDB_STATE_DIR")
@@ -726,6 +784,7 @@ fn test_tra66_6_require_state_dir_env_refuses_temp_fallback_rebalance() {
             .expect("spawn coordinator"),
     );
     wait_ready(&coord_addr, "/health", Duration::from_secs(15));
+    assert_own_coordinator(&mut coord, &coord_addr, &shard_urls);
     ingest_spans_range(&coord_addr, 1, 40, "tra66_require_state_dir");
     assert_eq!(query_span_count(&coord_addr), 40);
 
@@ -749,7 +808,7 @@ fn test_tra66_6_require_state_dir_env_refuses_temp_fallback_rebalance() {
     // 2. Env set with an explicit --state-dir: rebalance proceeds.
     let coord2_addr = format!("127.0.0.1:{}", free_port());
     let state_dir = dir.join("coord_state");
-    let _coord2 = ChildGuard(
+    let mut _coord2 = ChildGuard(
         Command::new(bin)
             .env("TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR", "true")
             .env_remove("TRAJECTDB_STATE_DIR")
@@ -768,6 +827,7 @@ fn test_tra66_6_require_state_dir_env_refuses_temp_fallback_rebalance() {
             .expect("spawn coordinator with --state-dir"),
     );
     wait_ready(&coord2_addr, "/health", Duration::from_secs(15));
+    assert_own_coordinator(&mut _coord2, &coord2_addr, &shard_urls);
     assert_eq!(query_span_count(&coord2_addr), 40);
     let (st2, body2) = http_request(&coord2_addr, "POST", "/api/v1/cluster/rebalance", &rebal_body);
     assert_eq!(st2, 200, "rebalance with an explicit --state-dir failed: {body2}");
@@ -778,7 +838,7 @@ fn test_tra66_6_require_state_dir_env_refuses_temp_fallback_rebalance() {
     //    fallback) restores the cut-over ring, so shard 3 and every span are still there.
     drop(_coord2);
     std::thread::sleep(Duration::from_millis(150));
-    let _coord3 = ChildGuard(
+    let mut _coord3 = ChildGuard(
         Command::new(bin)
             .env("TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR", "true")
             .env_remove("TRAJECTDB_STATE_DIR")
@@ -797,6 +857,7 @@ fn test_tra66_6_require_state_dir_env_refuses_temp_fallback_rebalance() {
             .expect("respawn coordinator with --state-dir"),
     );
     wait_ready(&coord2_addr, "/health", Duration::from_secs(15));
+    assert_own_coordinator(&mut _coord3, &coord2_addr, &shard_urls);
     assert!(
         topology_has_shard(&coord2_addr, 3),
         "TRA-66 violation: coordinator restarted with the same --state-dir lost shard 3"
@@ -896,8 +957,9 @@ fn test_tra66_5_standalone_multi_raft_shards_restart_keeps_new_shard_replicas() 
 
     let coord_addr = format!("127.0.0.1:{}", free_port());
     let mr_spec = format!("0=1@http://{s0_http}|{s0_raft}");
+    let own_shards = [s0_http.clone(), s1_http.clone()];
     let spawn_coord = || {
-        let g = ChildGuard(
+        let mut g = ChildGuard(
             Command::new(bin)
                 .env_remove("TRAJECTDB_STATE_DIR")
                 .args([
@@ -921,6 +983,7 @@ fn test_tra66_5_standalone_multi_raft_shards_restart_keeps_new_shard_replicas() 
                 .expect("spawn multi-raft coordinator"),
         );
         wait_ready(&coord_addr, "/readyz", Duration::from_secs(15));
+        assert_own_coordinator(&mut g, &coord_addr, &own_shards);
         g
     };
 
@@ -1030,8 +1093,9 @@ fn test_tra66_7_multi_raft_replicas_persist_failure_aborts_before_cutover() {
 
     let coord_addr = format!("127.0.0.1:{}", free_port());
     let mr_spec = format!("0=1@http://{s0_http}|{s0_raft}");
+    let own_shards = [s0_http.clone(), s1_http.clone()];
     let spawn_coord = || {
-        let g = ChildGuard(
+        let mut g = ChildGuard(
             Command::new(bin)
                 .env_remove("TRAJECTDB_STATE_DIR")
                 .args([
@@ -1055,6 +1119,7 @@ fn test_tra66_7_multi_raft_replicas_persist_failure_aborts_before_cutover() {
                 .expect("spawn multi-raft coordinator"),
         );
         wait_ready(&coord_addr, "/readyz", Duration::from_secs(15));
+        assert_own_coordinator(&mut g, &coord_addr, &own_shards);
         g
     };
 
@@ -1195,9 +1260,8 @@ fn test_tra66_8_external_raft_prune_source_false_counts_once_on_siblings_and_aft
     );
     let raft_ep_url = format!("http://{raft_http_addr}");
     let coord_a_addr = format!("127.0.0.1:{}", free_port());
-    let coord_b_addr = format!("127.0.0.1:{}", free_port());
     let spawn_coord = |bind: &str| {
-        let g = ChildGuard(
+        let mut g = ChildGuard(
             Command::new(bin)
                 .args([
                     "coordinator",
@@ -1214,10 +1278,13 @@ fn test_tra66_8_external_raft_prune_source_false_counts_once_on_siblings_and_aft
                 .expect("spawn coordinator"),
         );
         wait_ready(bind, "/health", Duration::from_secs(15));
+        assert_own_coordinator(&mut g, bind, &shard_addrs);
         g
     };
 
     let coord_a = spawn_coord(&coord_a_addr);
+    // Pick B's port only now, so it stays free for as short a time as possible.
+    let coord_b_addr = format!("127.0.0.1:{}", free_port());
     let coord_b = spawn_coord(&coord_b_addr);
     ingest_n_spans(&coord_a_addr, 50, "tra66_keep_sources");
     assert_eq!(query_span_count(&coord_a_addr), 50);
@@ -1324,7 +1391,7 @@ fn source_ring_survives_partial_raft_seed_during_dual_write() {
     let urls: Vec<String> = (0..4)
         .map(|_| format!("http://127.0.0.1:{}", free_port()))
         .collect();
-    let coordinator = ChildGuard(
+    let mut coordinator = ChildGuard(
         Command::new(bin)
             .args([
                 "coordinator",
@@ -1343,6 +1410,7 @@ fn source_ring_survives_partial_raft_seed_during_dual_write() {
             .expect("spawn coordinator"),
     );
     wait_ready(&coord_addr, "/health", Duration::from_secs(30));
+    assert_own_coordinator(&mut coordinator, &coord_addr, &urls);
     for sid in 0..3 {
         assert!(
             topology_has_shard(&coord_addr, sid),
@@ -1624,7 +1692,7 @@ fn test_tra66_9_new_multi_raft_group_serves_reads_and_writes_after_target_leader
     let coord_addr = format!("127.0.0.1:{}", free_port());
     let source_replicas: Vec<String> = (0..3).map(|i| source.replica_spec(i)).collect();
     let mr_spec = format!("0={}", source_replicas.join("+"));
-    let coord = ChildGuard(
+    let mut coord = ChildGuard(
         Command::new(bin)
             .env_remove("TRAJECTDB_STATE_DIR")
             .env_remove("TRAJECTDB_REBALANCE_REQUIRE_STATE_DIR")
@@ -1648,6 +1716,7 @@ fn test_tra66_9_new_multi_raft_group_serves_reads_and_writes_after_target_leader
             .expect("spawn multi-raft coordinator"),
     );
     wait_ready(&coord_addr, "/readyz", Duration::from_secs(15));
+    assert_own_coordinator(&mut coord, &coord_addr, &source.http);
 
     ingest_spans_range(&coord_addr, 1, 96, PREFIX);
     source.synchronize();
@@ -1878,9 +1947,8 @@ fn test_tra66_10_external_raft_mtls_propose_commits_and_siblings_converge() {
     let initial_shards_arg = format!("{},{},{}", shard_urls[0], shard_urls[1], shard_urls[2]);
     let raft_ep_url = format!("https://{raft_topo_addr}");
     let coord_a_addr = format!("127.0.0.1:{}", free_port());
-    let coord_b_addr = format!("127.0.0.1:{}", free_port());
     let spawn_coord = |bind: &str| {
-        let g = ChildGuard(
+        let mut g = ChildGuard(
             Command::new(bin)
                 .args([
                     "coordinator",
@@ -1903,9 +1971,12 @@ fn test_tra66_10_external_raft_mtls_propose_commits_and_siblings_converge() {
                 .expect("spawn mTLS coordinator"),
         );
         wait_ready(bind, "/health", Duration::from_secs(15));
+        assert_own_coordinator(&mut g, bind, &shard_urls);
         g
     };
     let coord_a = spawn_coord(&coord_a_addr);
+    // Pick B's port only now, so it stays free for as short a time as possible.
+    let coord_b_addr = format!("127.0.0.1:{}", free_port());
     let coord_b = spawn_coord(&coord_b_addr);
 
     ingest_n_spans(&coord_a_addr, 50, "tra66_mtls");

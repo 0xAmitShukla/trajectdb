@@ -1,6 +1,8 @@
-# TrajectDB — Live Official TPC-H SF10 Scorecard (`c4a-standard-16`)
+# TrajectDB — SF10 Scorecard Derived from TPC-H (`c4a-standard-16`)
 
-Full official **22-query TPC-H** (`Q01`–`Q22`) live benchmark at **Scale Factor 10** (**59,986,052 `lineitem` rows / 86,586,082 total rows** across all 8 tables), run head-to-head against **DuckDB 2.0.1** on identical **GCP `c4a-standard-16`** hardware (16 vCPU ARM64 Neoverse-V2, 64 GiB RAM, `hyperdisk-balanced`) under strict per-query OS cache-drop protocol.
+> **Derived from TPC-H.** These results are derived from the TPC-H benchmark and are not comparable to published TPC-H results: the run does not follow the TPC-H specification and was not audited. The deviations are listed in [Deviations from the TPC-H specification](../../docs/benchmarks/tpch.md#deviations). TPC Benchmark and TPC-H are trademarks of the Transaction Processing Performance Council.
+
+Results of a benchmark derived from TPC-H: all 22 TPC-H queries (`Q01`–`Q22`) at **Scale Factor 10** (**59,986,052 `lineitem` rows / 86,586,082 total rows** across all 8 tables), run head-to-head against **DuckDB 2.0.1** on identical **GCP `c4a-standard-16`** hardware (16 vCPU ARM64 Neoverse-V2, 64 GiB RAM, `hyperdisk-balanced`) under strict per-query OS cache-drop protocol.
 
 - **Machine-readable artifact:** [`gcp_sf10_c4a_standard_16.json`](gcp_sf10_c4a_standard_16.json)
 - **Reproducible runner:** [`examples/tpch_bench.rs`](../../examples/tpch_bench.rs)
@@ -15,9 +17,9 @@ Full official **22-query TPC-H** (`Q01`–`Q22`) live benchmark at **Scale Facto
 
 | Metric | **TrajectDB Lightyear (Co-Part `P=64`)** | TrajectDB (Non-Co-Part) | DuckDB 2.0.1 (same VM) | Co-Part vs DuckDB |
 |---|---:|---:|---:|---|
-| **Cold Sum (22Q, Try 0)** | **16.075 s** | 16.649 s | 22.411 s | **TrajectDB 1.39x faster (`20/22` wins)** |
+| **Cold Sum (22Q, Try 0)** | **16.075 s** | 16.649 s | 22.411 s | **TrajectDB 1.39x faster (`20/22` wins)**; the count includes Q11, which returned 0 rows: `19 / 21` among valid queries |
 | **Cold Geomean (22Q)** | **534.63 ms** | 548.73 ms | 729.70 ms | **TrajectDB 1.36x faster** |
-| **Hot Min Sum (22Q, min Try 1-2)** | **0.766 s** | 2.236 s | 1.340 s | **TrajectDB 1.75x faster (`20/22` wins)** |
+| **Hot Min Sum (22Q, min Try 1-2)** | **0.766 s** | 2.236 s | 1.340 s | **TrajectDB 1.75x faster (`20/22` wins)**; the count includes Q11, which returned 0 rows: `20 / 21` among valid queries |
 | **Hot Min Geomean (22Q)** | **25.37 ms** | 51.09 ms | 49.27 ms | **TrajectDB 1.94x faster** |
 | **On-Disk Storage** | **2.01 GiB** | 2.04 GiB | 2.82 GiB | **TrajectDB 28.7% smaller** |
 | **Query Sweep Peak RSS** | **1.43 GiB** | 2.37 GiB | 1.66 GiB | **TrajectDB 13.8% lower RAM** |
@@ -56,8 +58,10 @@ Speedup values `> 1.00x` mean **TrajectDB Co-Part (`P=64`) is faster** than Duck
 | Q20 | 1804 | 1410.57 | **767.61** | **1.84x** | 45.84 | **15.04** | **3.05x** | 16.87 | 0.00e+00 |
 | Q21 | 100 | 1221.73 | **940.24** | **1.30x** | 100.17 | **44.34** | **2.26x** | 235.94 | 0.00e+00 |
 | Q22 | 7 | **109.55** | 120.94 | 0.91x | 30.49 | **30.21** | **1.01x** | 30.28 | 4.41e-16 |
-| **SUM** | — | 22410.98 | **16075.02** | **1.39x (`20/22`)** | 1340.12 | **765.77** | **1.75x (`20/22`)** | 2236.24 | — |
+| **SUM** | — | 22410.98 | **16075.02** | **1.39x**; `19 / 21` among valid queries (`20/22` counts Q11, which returned 0 rows) | 1340.12 | **765.77** | **1.75x**; `20 / 21` among valid queries (`20/22` counts Q11, which returned 0 rows) | 2236.24 | — |
 | **GEOMEAN** | — | 729.70 | **534.63** | **1.36x** | 49.27 | **25.37** | **1.94x** | 51.09 | — |
+
+Q11 in this run used `FRACTION = 0.0001`, the SF1 value, at SF10 and returned 0 rows, so its row does not time the specified query. Without Q11, the co-partitioned TrajectDB run was faster on 20 of the 21 valid queries hot (slower on Q16) and on 19 of 21 cold (slower on Q16 and Q22); the `20/22` counts, sums and geometric means above include Q11. All counts here come from one run per engine and are not significance-tested. `python3 scripts/gen_tpch_tables.py --json benchmarks/tpch/gcp_sf10_c4a_standard_16.json --trajectdb-key trajectdb_copart_p64 --invalid 'Q11:ran with FRACTION 0.0001 at SF10 and returned 0 rows'` prints the per-query table and the valid-query counts from the JSON.
 
 ---
 
@@ -67,12 +71,12 @@ Speedup values `> 1.00x` mean **TrajectDB Co-Part (`P=64`) is faster** than Duck
 1. **Universal Portable Vector HAL (`src/codec/simd_hal.rs`):** Single zero-dependency layer providing `prefetch_l1`, `lut64_u8_16`, `filter_u8_range_128`, `find_byte`, `sum_i64_128`, and `dot_u4_i8` across ARM64 NEON/`dotprod`, x86_64 AVX2, and Edge/WASM.
 2. **Automatic Zone-Map-Detected Co-Partitioned L1/L2 Execution:** Automatically detects pairwise-disjoint `[min, max]` key ranges across segments (`orders` / `lineitem` / `partsupp`), executing multi-way joins (`Q03, Q05, Q07, Q08, Q09, Q10, Q12`), `EXISTS` (`Q04`: **5.95x**), disjoint `GROUP BY + HAVING` (`Q18`: **1.93x**), and 3-way self-joins (`Q21`: **2.26x**) inside private per-shard L1/L2 caches while retaining full `(date, key)` PGM pruning inside every shard.
 3. **Exact 1-Cycle `CtColPred::BitsetInt` + Zero-Hash `DirectPKArray` + 8-Ahead Prefetch:** 0%-FP bitset semi-join pushdown + 1/8/16-bit bit-packed direct dimension arrays + CSR composite `partsupp` buckets (`Q09`) + 8-ahead `simd_hal::prefetch_l1`.
-4. **Compressed-Domain Execution & Lazy Column I/O:** 2-phase lazy payload disk reads + sparse 128-row block decode (driving **20/22 Cold wins**), `DictRankMap` integer-space cross-column date compares (`Q04`/`Q12`/`Q21`), ALP integerized filters & polynomial arithmetic (`Q06`: **7.61x**, `Q01`: **2.06x**), single-pass `Q17` correlated fusion (**3.57x**), and late dimension string materialization (`Q10`: **1.89x**).
+4. **Compressed-Domain Execution & Lazy Column I/O:** 2-phase lazy payload disk reads + sparse 128-row block decode (driving **`19 / 21` Cold wins among valid queries**; Q11 returned 0 rows), `DictRankMap` integer-space cross-column date compares (`Q04`/`Q12`/`Q21`), ALP integerized filters & polynomial arithmetic (`Q06`: **7.61x**, `Q01`: **2.06x**), single-pass `Q17` correlated fusion (**3.57x**), and late dimension string materialization (`Q10`: **1.89x**).
 
 ### Honest Remaining Gaps
 - **Cold Load Time & Load Peak RSS:** DuckDB 2.0.1 loads SF10 Parquet faster (`13.71 s` / `4.08 GiB` RSS vs TrajectDB Co-Part `20.67 s` / `9.96 GiB` RSS), since TrajectDB runs full multi-codec `.ctseg` encoding (BP128 + ALP + lex-sorted FDBP + ZDF3 + PGM) during ingest to achieve `28.7%` smaller storage and `1.39x` faster Cold queries.
-- **Individual Query Gaps (`20/22` Hot, `20/22` Cold in committed artifact):** In `gcp_sf10_c4a_standard_16.json`, DuckDB 2.0.1 leads `Q11` Hot (`10.38` vs `19.55 ms`), `Q16` Cold/Hot (`70.19` vs `80.15 ms` / `52.56` vs `58.40 ms`), and `Q22` Cold (`109.55` vs `120.94 ms`). Later Q11/Q16 code optimizations await a fresh full 22-query run to regenerate the machine-readable JSON artifact before updating headline counts.
-- **Non-Co-Partitioned Ablation:** Without horizontal key-range co-partitioning (`--no-co-partition`), TrajectDB still beats DuckDB on Cold Sum (`1.35x`, `19/22` wins) and Storage (`27.8%` smaller), and nearly matches Hot Geomean (`51.09` vs `49.27 ms`), while DuckDB leads Hot Sum (`1.340 s` vs `2.236 s`) due to L3-spilling global `orders` probes on `Q07`/`Q09`/`Q21`.
+- **Individual Query Gaps (`20/22` Hot, `20/22` Cold in committed artifact; both counts include Q11, which returned 0 rows, so the 21 valid queries give `20 / 21` hot and `19 / 21` cold):** In `gcp_sf10_c4a_standard_16.json`, DuckDB 2.0.1 leads `Q11` Hot (`10.38` vs `19.55 ms`), `Q16` Cold/Hot (`70.19` vs `80.15 ms` / `52.56` vs `58.40 ms`), and `Q22` Cold (`109.55` vs `120.94 ms`). Later Q11/Q16 code optimizations await a fresh full 22-query run to regenerate the machine-readable JSON artifact before updating headline counts.
+- **Non-Co-Partitioned Ablation:** Without horizontal key-range co-partitioning (`--no-co-partition`), TrajectDB still beats DuckDB on Cold Sum (`1.35x`, `19/22` wins; the sum and count include Q11, which returned 0 rows, so the 21 valid queries give `18 / 21` cold wins, with losses on Q02, Q07 and Q16) and Storage (`27.8%` smaller), and nearly matches Hot Geomean (`51.09` vs `49.27 ms`), while DuckDB leads Hot Sum (`1.340 s` vs `2.236 s`) due to L3-spilling global `orders` probes on `Q07`/`Q09`/`Q21`.
 
 ---
 
@@ -109,7 +113,7 @@ sudo sync && echo 3 | sudo tee /proc/sys/vm/drop_caches
   --workers 16 --compression balanced --load-only \
   --out-json /data/tdb_sf10_copart_load.json
 
-# 4. Official 22-query sweep (per-query OS + block cache drop, 3 tries, query_cache=OFF)
+# 4. 22-query sweep (per-query OS + block cache drop, 3 tries, query_cache=OFF)
 sudo ./target/release/examples/tpch_bench \
   --skip-load --data-dir /data/tdb_sf10_copart \
   --block-cache-mb 16384 --max-query-memory-mb 32768 \

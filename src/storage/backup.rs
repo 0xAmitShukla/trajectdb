@@ -742,7 +742,7 @@ pub(crate) fn sweep_stale_backup_pins(root: &Path) -> Result<usize> {
 
 /// Resolve a path cleanly even if leaf directories do not exist yet, canonicalizing the deepest
 /// existing ancestor so parent/child/equality overlap checks cannot be bypassed via symlinks or `..`.
-fn resolve_canonical_best_effort(path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_canonical_best_effort(path: &Path) -> Result<PathBuf> {
     if path.exists() {
         return Ok(fs::canonicalize(path)?);
     }
@@ -1244,7 +1244,7 @@ pub(crate) fn capture_backup(src: &Path, dst: &Path, online: bool) -> Result<Bac
 #[cfg(test)]
 thread_local! {
     /// Runs once on the copying thread after the first file is published under the
-    /// destination and before `BACKUP_MANIFEST.json` exists (`TRA-242` checks 1-4).
+    /// destination and before `BACKUP_MANIFEST.json` exists (`TRA-242` checks 1-4 and 6).
     static COPY_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -1479,6 +1479,274 @@ pub(crate) fn guard_legacy_restore(dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A directory left next to a data directory by the sibling-swap restore of older releases.
+/// Its name records no target, so TrajectDB never removes it on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyRestoreSibling {
+    /// Path of the sibling directory.
+    pub path: PathBuf,
+    /// `old` (the directory a restore was replacing) or `staging` (the restored copy).
+    pub kind: &'static str,
+    /// Total size of the regular files under the directory. Symbolic links are not followed.
+    pub bytes: u64,
+}
+
+fn is_decimal<T: std::str::FromStr>(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<T>().is_ok()
+}
+
+/// `Some("old")` or `Some("staging")` when `name` is
+/// `.trajectdb_restore_(old|staging)_<pid>_<ns>` with decimal `<pid>` and `<ns>`.
+fn legacy_restore_kind(name: &str) -> Option<&'static str> {
+    [
+        (".trajectdb_restore_old_", "old"),
+        (".trajectdb_restore_staging_", "staging"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| {
+        let (pid, ns) = name.strip_prefix(prefix)?.split_once('_')?;
+        (is_decimal::<u32>(pid) && is_decimal::<u64>(ns)).then_some(kind)
+    })
+}
+
+/// Sum the sizes of the regular files under `dir` without following symbolic links.
+/// Unreadable entries are skipped.
+fn legacy_tree_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                pending.push(entry.path());
+            } else if file_type.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn parent_or_current(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// List the legacy restore directories next to `dst`, sorted by path. This is best effort:
+/// an unreadable parent directory gives an empty list, symbolic links are skipped, and `dst`
+/// itself is never listed.
+pub fn legacy_restore_siblings(dst: &Path) -> Vec<LegacyRestoreSibling> {
+    let mut out: Vec<LegacyRestoreSibling> = legacy_restore_sibling_dirs(dst)
+        .into_iter()
+        .map(|(path, kind)| {
+            let bytes = legacy_tree_bytes(&path);
+            LegacyRestoreSibling { path, kind, bytes }
+        })
+        .collect();
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// The number of directories [`legacy_restore_siblings`] lists, without measuring their sizes.
+pub fn legacy_restore_sibling_count(dst: &Path) -> usize {
+    legacy_restore_sibling_dirs(dst).len()
+}
+
+fn legacy_restore_sibling_dirs(dst: &Path) -> Vec<(PathBuf, &'static str)> {
+    let Ok(entries) = fs::read_dir(parent_or_current(dst)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if Some(name.as_os_str()) == dst.file_name() {
+            continue;
+        }
+        let Some(kind) = name.to_str().and_then(legacy_restore_kind) else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        out.push((entry.path(), kind));
+    }
+    out
+}
+
+fn quote_cli_path(path: &Path) -> String {
+    quote_cli_text(&path.display().to_string(), cfg!(windows))
+}
+
+/// Quote `text` as one argument for the platform's shell.
+///
+/// Unix: POSIX single quotes; a backslash is quoted because the shell reads it as an escape.
+/// Windows: cmd.exe does not treat single quotes as quoting, so the argument is wrapped in
+/// double quotes. Windows file names cannot contain `"`; trailing backslashes are doubled so
+/// the closing quote is not read as escaped. `~` stays bare because short names such as
+/// `RUNNER~1` contain it, except as the first character.
+fn quote_cli_text(text: &str, windows: bool) -> String {
+    let bare = !text.is_empty()
+        && !(windows && text.starts_with('~'))
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'_' | b'-' | b':')
+                || (windows && matches!(b, b'\\' | b'~'))
+        });
+    if bare {
+        text.to_string()
+    } else if windows {
+        let trailing = text.len() - text.trim_end_matches('\\').len();
+        format!("\"{text}{}\"", "\\".repeat(trailing))
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// The operator command that removes one legacy restore directory next to `data_dir`.
+pub fn legacy_restore_discard_command(data_dir: &Path, sibling: &Path) -> String {
+    format!(
+        "trajectdb restore --data-dir {} --discard-legacy {}",
+        quote_cli_path(data_dir),
+        quote_cli_path(sibling)
+    )
+}
+
+/// Print one warning per legacy restore directory next to `dst`, with its size and the
+/// command that removes it. Never fails and never removes anything.
+pub fn warn_legacy_restore_siblings(dst: &Path) {
+    for sibling in legacy_restore_siblings(dst) {
+        eprintln!(
+            "[trajectdb] WARN: legacy restore directory '{}' ({}, {} bytes) is kept next to '{}'. It may hold the only copy of a database. Verify it, then remove it with: {}",
+            sibling.path.display(),
+            sibling.kind,
+            sibling.bytes,
+            dst.display(),
+            legacy_restore_discard_command(dst, &sibling.path)
+        );
+    }
+}
+
+/// Open `<dir>/.trajectdb.lock` with no sharing and keep it open. A data-directory lock on
+/// Windows has no cross-process `flock`, but a running server keeps its lock file open for its
+/// whole life, and an open with no sharing fails while any other handle to the file is open.
+/// While the returned handle is open, a server starting on `dir` cannot open its lock file.
+#[cfg(windows)]
+fn hold_lock_file_unshared(dir: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(dir.join(DATA_DIR_LOCK_FILE))
+}
+
+/// Remove one legacy restore directory on explicit operator request.
+///
+/// Refuses unless `sibling` is a directory, not a symbolic link, named
+/// `.trajectdb_restore_(old|staging)_<pid>_<ns>`; sits in the parent directory of `data_dir`
+/// (as given, or after resolving symbolic links) and is neither `data_dir` itself nor a
+/// directory that contains the resolved `data_dir`; `data_dir`
+/// exists, so the sibling is not the copy that would replace a missing data directory; and no
+/// process holds the sibling's data-directory lock (on Windows: no other process has the
+/// sibling's lock file open). On Unix the parent directory is synced after the removal.
+pub fn discard_legacy_restore_sibling(
+    data_dir: &Path,
+    sibling: &Path,
+) -> Result<LegacyRestoreSibling> {
+    let refuse = |why: &str| {
+        DbError::InvalidArgument(format!(
+            "refusing to discard '{}': {why}",
+            sibling.display()
+        ))
+    };
+    let name = sibling
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| refuse("the path has no file name"))?;
+    let kind = legacy_restore_kind(name).ok_or_else(|| {
+        refuse("the name is not .trajectdb_restore_old_<pid>_<ns> or .trajectdb_restore_staging_<pid>_<ns>")
+    })?;
+    let meta = fs::symlink_metadata(sibling)
+        .map_err(|e| refuse(&format!("cannot read the directory: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(refuse("it is not a directory (symbolic links are refused)"));
+    }
+    // A data directory given as a symbolic link to a directory counts as existing.
+    if !fs::metadata(data_dir).is_ok_and(|m| m.is_dir()) {
+        return Err(refuse(&format!(
+            "data directory '{}' does not exist. Recover the intended data directory first",
+            data_dir.display()
+        )));
+    }
+    let data_canon = fs::canonicalize(data_dir)?;
+    let parent_canon = fs::canonicalize(parent_or_current(sibling))?;
+    let sibling_canon = parent_canon.join(name);
+    if sibling_canon == data_canon {
+        return Err(refuse("it is the data directory"));
+    }
+    // A data directory reached through a symbolic link can resolve to a path inside the
+    // sibling. The lock probe below only sees the sibling's own lock, not that of a server
+    // running in the nested directory.
+    if data_canon.starts_with(&sibling_canon) {
+        return Err(refuse("it contains the data directory"));
+    }
+    // "Next to" covers both the parent of the data directory as given, which is where the
+    // listing in `doctor` and the startup warning looks, and the parent of its resolved path.
+    let next_to_given = fs::canonicalize(parent_or_current(data_dir))
+        .is_ok_and(|p| p == parent_canon);
+    if !next_to_given && data_canon.parent() != Some(parent_canon.as_path()) {
+        return Err(refuse(&format!(
+            "it is not next to data directory '{}'",
+            data_dir.display()
+        )));
+    }
+    // An older binary still serving from this directory holds its lock. Hold the lock while
+    // the contents are removed, then remove the lock file and the directory itself. The probe
+    // creates the lock file when the directory has none.
+    #[cfg(not(windows))]
+    let lock = DataDirLock::acquire_existing_dir(&sibling_canon)
+        .map_err(|e| refuse(&format!("its lock is held: {e}")))?;
+    #[cfg(windows)]
+    let lock = hold_lock_file_unshared(&sibling_canon)
+        .map_err(|e| refuse(&format!("its lock is held: {e}")))?;
+    let bytes = legacy_tree_bytes(&sibling_canon);
+    let entries = fs::read_dir(&sibling_canon)?.collect::<std::io::Result<Vec<_>>>()?;
+    for entry in entries {
+        if entry.file_name() == DATA_DIR_LOCK_FILE {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    drop(lock);
+    match fs::remove_file(sibling_canon.join(DATA_DIR_LOCK_FILE)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    fs::remove_dir(&sibling_canon)?;
+    // Make the removal durable. A no-op on Windows; see `kernel_io::sync_dir`.
+    crate::storage::kernel_io::sync_dir(&parent_canon)?;
+    Ok(LegacyRestoreSibling {
+        path: sibling_canon,
+        kind,
+        bytes,
+    })
+}
+
 fn restore_phase(dst: &Path) -> Result<Option<&'static str>> {
     let mut found = None;
     for phase in [
@@ -1627,8 +1895,17 @@ pub fn restore_backup(
     backup_dir: impl AsRef<Path>,
     target_dir: impl AsRef<Path>,
 ) -> Result<BackupReport> {
-    let src = backup_dir.as_ref();
-    let dst = target_dir.as_ref();
+    restore_backup_with_marker(backup_dir.as_ref(), target_dir.as_ref(), None)
+}
+
+/// [`restore_backup`] that, when `marker` is set, also writes an empty file at that relative
+/// path into the staged tree before it is synced, so the marker is installed together with
+/// the restored files and no open can see them without it.
+pub(crate) fn restore_backup_with_marker(
+    src: &Path,
+    dst: &Path,
+    marker: Option<&str>,
+) -> Result<BackupReport> {
     let src_canon = fs::canonicalize(src)?;
     let dst_canon = resolve_canonical_best_effort(dst)?;
     if src_canon.starts_with(&dst_canon) || dst_canon.starts_with(&src_canon) {
@@ -1657,6 +1934,7 @@ pub fn restore_backup(
             }
         }
     }
+    warn_legacy_restore_siblings(dst);
     let lock = DataDirLock::acquire(dst)?;
     recover_restore(dst, Some(&lock))?;
     let staging = dst.join(RESTORE_PREPARE);
@@ -1725,6 +2003,13 @@ pub fn restore_backup(
             })?;
             Ok(Some(dst_canon.join(rel).to_string_lossy().into_owned()))
         })?;
+        if let Some(rel) = marker {
+            let path = new.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            File::create(path)?.sync_all()?;
+        }
         sync_directory_tree(&staging)?;
         Ok(report)
     })();
@@ -1807,6 +2092,41 @@ fn collect_files_recursive(
 mod tests {
     use super::*;
     use crate::model::ids::SpanId;
+
+    /// The printed discard command quotes paths for the shell of the platform it runs on.
+    #[test]
+    fn discard_command_paths_are_quoted_for_the_platform_shell() {
+        // Unix: POSIX single quotes around anything outside the plain set.
+        let legacy = "/d/.trajectdb_restore_old_1_1";
+        assert_eq!(quote_cli_text(legacy, false), legacy);
+        assert_eq!(quote_cli_text("/d/my db", false), "'/d/my db'");
+        assert_eq!(quote_cli_text("/d/it's", false), "'/d/it'\\''s'");
+        assert_eq!(quote_cli_text("/d/RUNNER~1", false), "'/d/RUNNER~1'");
+        assert_eq!(quote_cli_text("/d/a\\b", false), "'/d/a\\b'");
+        assert_eq!(quote_cli_text("", false), "''");
+        // Windows: short names with `~` stay bare; anything else gets double quotes, which
+        // cmd.exe reads as quoting and single quotes are not.
+        let short = r"C:\Users\RUNNER~1\AppData\Local\Temp\x\.trajectdb_restore_old_1_1";
+        assert_eq!(quote_cli_text(short, true), short);
+        assert_eq!(
+            quote_cli_text(r"C:\Program Files\db", true),
+            r#""C:\Program Files\db""#
+        );
+        assert_eq!(quote_cli_text(r"C:\it's\db", true), r#""C:\it's\db""#);
+        // A trailing backslash is doubled so it does not escape the closing quote.
+        assert_eq!(quote_cli_text(r"C:\my data\", true), r#""C:\my data\\""#);
+        assert_eq!(quote_cli_text("~db", true), "\"~db\"");
+        assert_eq!(quote_cli_text("", true), "\"\"");
+        // The command uses the form for the platform it was built for.
+        let path = Path::new("/d/my db");
+        assert_eq!(
+            legacy_restore_discard_command(Path::new("/d/db"), path),
+            format!(
+                "trajectdb restore --data-dir /d/db --discard-legacy {}",
+                quote_cli_text("/d/my db", cfg!(windows))
+            )
+        );
+    }
 
     /// A second lock on the same directory in this process is refused with the in-process
     /// message (on Windows the second open fails with `ERROR_SHARING_VIOLATION` first), the PID

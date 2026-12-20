@@ -19,8 +19,8 @@ use trajectdb::codec::json::JsonValue;
 use trajectdb::crypto::crc32c::crc32c;
 use trajectdb::error::DbError;
 use trajectdb::storage::custom_tables::{
-    CtColPred, CtIntSet, CustomColDef, CustomColType, CustomFastAgg, CustomRow,
-    CustomTableEngine, CustomTableSchema,
+    CompactionOptions, CtColPred, CtIntSet, CustomColDef, CustomColType, CustomFastAgg,
+    CustomRow, CustomTableEngine, CustomTableSchema,
 };
 use trajectdb::storage::learned_index::PgmIndex;
 use trajectdb::{DbConfig, TrajectDb};
@@ -840,10 +840,25 @@ fn test_replacing_mergetree_final_and_schema_evolution_safety_with_pgm() {
         .iter()
         .all(|r| r.get("order_id").and_then(JsonValue::as_i64).unwrap() % 2 != 0));
 
-    // Compact (`OPTIMIZE TABLE ... FINAL`) -> tombstones purged, 37,500 rows remain, `.pgm` rebuilt!
+    // Compact (`OPTIMIZE TABLE ... FINAL`) -> superseded versions dropped, the 2,500 winning
+    // delete rows kept as in ClickHouse (37,500 live + 2,500 delete rows), `.pgm` rebuilt!
     let rep = store.compact_table("orders_lww").unwrap();
+    assert_eq!(rep.rows_after, 40_000);
+    assert_eq!(rep.delete_rows_kept, 2_500);
+    assert_eq!(rep.delete_rows_purged, 0);
+    assert_eq!(rep.tombstones_purged, 0);
+    assert_eq!(rep.versions_collapsed, 5_000);
+    assert!(store.table_pgm_indexed_segments("orders_lww").unwrap() >= 1);
+    // FINAL reads still return only the 37,500 live keys.
+    assert_eq!(store.scan_rows("orders_lww", true).unwrap().len(), 37_500);
+
+    // `OPTIMIZE ... FINAL CLEANUP` drops the delete rows: 37,500 rows remain, `.pgm` rebuilt.
+    let rep = store
+        .compact_table_with("orders_lww", CompactionOptions::for_current_context(true))
+        .unwrap();
     assert_eq!(rep.rows_after, 37_500);
     assert_eq!(rep.tombstones_purged, 2_500);
+    assert_eq!(rep.delete_rows_purged, 2_500);
     assert!(store.table_pgm_indexed_segments("orders_lww").unwrap() >= 1);
 
     let got_after_compact = store

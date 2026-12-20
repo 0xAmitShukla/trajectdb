@@ -129,6 +129,14 @@ shards:
     limits:
       cpu: "4"
       memory: "16Gi"
+  # Optional init container that runs `trajectdb roles check` on /data with the API key Secret
+  # before the server starts. A key list that would refuse the start (for example a keys-file
+  # role named like a role created by SQL) then fails in Init with the role and the line.
+  # The check uses the shard's object store, prefix and node ID, so it also reads the roles of
+  # an object-store primary shard. Requires auth.enabled and statelessS3.enabled=false: a
+  # stateless shard restores its roles from the object store at each start, not from /data.
+  rolesCheck:
+    enabled: false
 
 coordinator:
   replicas: 2
@@ -220,8 +228,10 @@ pdb:
     maxUnavailable: ""
     unhealthyPodEvictionPolicy: ""
 
-# Stateless cold-S3 / GCS read replicas Deployment + HPA (`templates/readers-deployment.yaml`,
+# Stateless cold-S3 / GCS read replicas StatefulSet + HPA (`templates/readers-deployment.yaml`,
 # `templates/hpa-readers.yaml`). Opt-in: enable for true compute-storage read/write separation.
+# Readers hold no table data, but each keeps its audit ledger under `--data /data` on its own
+# volume. Upgrading from a chart that rendered readers as a Deployment replaces the reader pods.
 readers:
   enabled: false
   replicas: 2
@@ -230,6 +240,21 @@ readers:
   readRoutingPolicy: "prefer_readers"
   syncIntervalSecs: 5
   terminationGracePeriodSeconds: 60
+  # One PersistentVolumeClaim per reader pod for its audit ledger (`--data /data`). The ledger
+  # takes an exclusive per-process lock, so pods cannot share one volume. Claims of deleted or
+  # scaled-in pods are retained.
+  # Kubernetes does not allow a StatefulSet's volumeClaimTemplates to change, so `enabled`,
+  # `size` and `storageClass` are fixed after install: changing one makes `helm upgrade` fail.
+  # To change them, delete the StatefulSet without its pods first
+  # (`kubectl delete statefulset <release>-readers --cascade=orphan`), then upgrade. Existing
+  # claims keep their old size and class.
+  persistence:
+    enabled: true
+    size: "10Gi"
+    storageClass: ""
+  # Required when `persistence.enabled: false`: accept that each reader's audit ledger lives in a
+  # pod emptyDir and is lost when the pod is replaced (passes `--audit-ephemeral`).
+  auditEphemeral: false
   startupProbe:
     periodSeconds: 5
     failureThreshold: 60
@@ -246,7 +271,11 @@ readers:
       memory: "16Gi"
   hpa:
     enabled: false
-    # Defaults to `<release-fullname>-readers` when empty.
+    # Name of the reader StatefulSet the autoscaler scales. Defaults to
+    # `<release-fullname>-readers` when empty.
+    targetName: ""
+    # Deprecated alias of `targetName`, used only when `targetName` is empty. It must name the
+    # reader StatefulSet, not a Deployment.
     targetDeploymentName: ""
     minReplicas: 2
     maxReplicas: 24
@@ -318,7 +347,8 @@ backupVerify:
 # pg-mirror is part of the 1.12.0 release, but a package built before it was added can report the
 # same version. Before enabling it, check `pg-mirror --help` on the image selected with
 # `image.tag` or `image.digest`. The checkpoint in
-# `/var/run/trajectdb` lives on `emptyDir`, so a replacement Pod loses it. Set `objectStore.uri`
+# `/var/run/trajectdb` lives on `emptyDir` (unless `pgMirror.spill.persistence.enabled`), so a
+# replacement Pod loses it. Set `objectStore.uri`
 # in production so the mirror can restore the remote copy. That copy can lag the acknowledged
 # LSN. Compare its position with the slot's `confirmed_flush_lsn` before resuming.
 pgMirror:
@@ -373,6 +403,21 @@ pgMirror:
   txSpillThresholdMb: 32
   # Hard disk spill ceiling per transaction in MiB.
   maxTxSpillMb: 4096
+  # Volume at /var/run/trajectdb that holds the checkpoint and the transaction spill files.
+  # A full volume stops the mirror with a named error (exit code 1) instead of reconnecting, and
+  # the orchestrator's restart backoff is the retry. While the mirror is down the replication slot
+  # keeps WAL on the source: set max_slot_wal_keep_size on PostgreSQL and alert on the slot's
+  # retained WAL.
+  spill:
+    # emptyDir size limit in MiB. The kubelet evicts the Pod with a stated reason when the volume
+    # grows past it. `maxTxSpillMb` must be smaller, or the render fails.
+    sizeLimitMb: 8192
+    # Use a PersistentVolumeClaim instead of emptyDir. The checkpoint then also survives a Pod
+    # replacement.
+    persistence:
+      enabled: false
+      size: "16Gi"
+      storageClass: ""
   maxSlotLagMb: 4096
   # Use non-negative whole numbers. Null, an empty string and false omit the argument; any other
   # value fails the render. Explicit 0 disables the feature even if its environment variable
@@ -387,6 +432,9 @@ pgMirror:
   # AND `TRAJECTDB_API_KEY` (REQUIRED whenever `auth.enabled: true` on TrajectDB).
   # Credentials are NEVER stored in plain Helm values.
   credentialsSecret: ""
+  # While the spill volume is an emptyDir, the chart adds requests.ephemeral-storage equal to
+  # `spill.sizeLimitMb` (as "<n>Mi") so the scheduler reserves node disk for it, unless you set
+  # that request here yourself. With `spill.persistence.enabled` no such request is added.
   resources:
     requests:
       cpu: "500m"

@@ -459,6 +459,123 @@ pub unsafe extern "C" fn traject_edge_from_snapshot_with_key_bytes(
     }
 }
 
+/// Choose the `.tedge` format level of snapshots `handle` writes: `1` (the default, the layout
+/// earlier releases read) or `2` (snapshots sealed by a passphrase key also carry a KDF block
+/// with the KDF id, round count and salt; releases before level 2 refuse these files). Lowering
+/// the level to `1` is refused while the active key came from a level-2 passphrase.
+/// Returns `0` on success, `-1` on error. Native non-WASM export (0 bytes added to `trajectdb.wasm`).
+///
+/// # Safety
+/// `handle` must be a valid handle returned by `traject_edge_open*` (or NULL).
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn traject_edge_set_format_level(
+    handle: *mut TrajectEdgeHandle,
+    level: u32,
+) -> i32 {
+    unsafe {
+        run_tdb_rc_dyn(handle, &mut |db| {
+            let level =
+                u8::try_from(level).map_err(|_| inv_arg("edge format level must be 1 or 2"))?;
+            db.set_edge_format_level(level)?;
+            Ok(0)
+        })
+    }
+}
+
+/// Return the `.tedge` format level `handle` writes (`1` or `2`), or `-1` on error.
+/// Native non-WASM export (0 bytes added to `trajectdb.wasm`).
+///
+/// # Safety
+/// `handle` must be a valid handle returned by `traject_edge_open*` (or NULL).
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn traject_edge_format_level(handle: *mut TrajectEdgeHandle) -> i32 {
+    unsafe { run_tdb_rc_dyn(handle, &mut |db| Ok(i32::from(db.edge_format_level()))) }
+}
+
+/// At format level 2, derive a 256-bit XChaCha20-Poly1305 key with PBKDF2-HMAC-SHA256
+/// (`600,000` iterations) from the passphrase and a 16-byte salt taken from the platform CSPRNG,
+/// and activate it. The salt is written to the KDF block of every snapshot this key seals, so the
+/// passphrase alone opens them. Refused at format level 1. Returns `0` on success, `-1` on error.
+/// Native non-WASM export (0 bytes added to `trajectdb.wasm`).
+///
+/// # Safety
+/// `handle` must be valid and `pass_ptr` readable for `pass_len` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn traject_edge_set_encryption_passphrase_generated_salt(
+    handle: *mut TrajectEdgeHandle,
+    pass_ptr: *const c_char,
+    pass_len: usize,
+) -> i32 {
+    if pass_ptr.is_null() || pass_len == 0 {
+        set_last_error("passphrase pointer is null or empty");
+        return -1;
+    }
+    unsafe {
+        run_tdb_rc_dyn(handle, &mut |db| {
+            let pass_str = ffi_utf8(pass_ptr, pass_len, 64 * 1024)?;
+            db.set_encryption_passphrase_with_generated_salt(pass_str)?;
+            Ok(0)
+        })
+    }
+}
+
+/// Open an encrypted `.tedge` snapshot written at format level 2 using only the passphrase: the
+/// salt and round count come from the snapshot's KDF block, whose KDF id, round count and salt
+/// length are checked against fixed bounds before any key derivation. A snapshot without a KDF
+/// block is refused; derive its key from the application's salt and use
+/// `traject_edge_from_snapshot_with_key_bytes`. Returns NULL on failure (inspect
+/// `traject_edge_last_error()`). Native non-WASM export (0 bytes added to `trajectdb.wasm`).
+///
+/// # Safety
+/// `bytes_ptr` must be valid for `bytes_len` bytes and `pass_ptr` for `pass_len` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn traject_edge_from_snapshot_with_passphrase(
+    bytes_ptr: *const u8,
+    bytes_len: usize,
+    pass_ptr: *const c_char,
+    pass_len: usize,
+) -> *mut TrajectEdgeHandle {
+    clear_last_error();
+    if bytes_ptr.is_null() || bytes_len == 0 {
+        set_last_error("snapshot byte buffer is null or empty");
+        return ptr::null_mut();
+    }
+    if let Err(e) = validate_ffi_byte_slice(bytes_ptr, bytes_len, MAX_EDGE_SNAPSHOT_BYTES + 1024) {
+        set_last_error(e.to_string());
+        return ptr::null_mut();
+    }
+    if pass_ptr.is_null() || pass_len == 0 {
+        set_last_error("passphrase pointer is null or empty");
+        return ptr::null_mut();
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<*mut TrajectEdgeHandle> {
+        // SAFETY: `pass_ptr` is non-null and the caller guarantees `pass_len` readable bytes;
+        // `ffi_utf8` checks the bounds and UTF-8.
+        let pass_str = unsafe { ffi_utf8(pass_ptr, pass_len, 64 * 1024)? };
+        // SAFETY: validated non-null `bytes_ptr` for `bytes_len` bytes.
+        let slice = unsafe { std::slice::from_raw_parts(bytes_ptr, bytes_len) };
+        let db = TrajectEdgeDb::from_snapshot_bytes_with_passphrase(slice, pass_str)?;
+        Ok(Box::into_raw(Box::new(TrajectEdgeHandle {
+            inner: Mutex::new(db),
+        })))
+    }));
+    match res {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(e)) => {
+            set_last_error(e.to_string());
+            ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in FFI");
+            ptr::null_mut()
+        }
+    }
+}
+
 /// Open (or create) a crash-safe persistent `.tedge` + `.tedge.wal` database at `path`.
 /// Pass `key_hex_ptr == NULL && key_hex_len == 0` for plaintext, or a 64-char hex 256-bit key
 /// for XChaCha20-Poly1305 encrypted (`TEDE` v1 + `TEWE` v1) persistence.
@@ -3675,6 +3792,101 @@ mod tests {
             traject_edge_free_bytes(snap_ptr, out_len);
             traject_edge_close(h);
             traject_edge_close(h_restored);
+        }
+    }
+
+    /// Format level 2 through the C ABI: a snapshot sealed by a generated-salt passphrase opens
+    /// with the passphrase alone, a wrong or missing passphrase fails closed, level 1 refuses a
+    /// generated salt and out-of-range levels are refused, and the passphrase open refuses a
+    /// level-1 snapshot, which carries no salt.
+    #[test]
+    fn test_c_abi_format_level_2_passphrase_round_trip() {
+        let seed = [0x6Bu8; 32];
+        assert_eq!(unsafe { traject_edge_seed_entropy(seed.as_ptr(), seed.len()) }, 0);
+        let pass = "cabi-level2-passphrase";
+        let pass_ptr = pass.as_ptr() as *const c_char;
+        let h = traject_edge_open();
+        assert!(!h.is_null());
+        assert_eq!(unsafe { traject_edge_format_level(h) }, 1);
+        assert_eq!(
+            unsafe { traject_edge_set_encryption_passphrase_generated_salt(h, pass_ptr, pass.len()) },
+            -1
+        );
+        assert_eq!(unsafe { traject_edge_set_format_level(h, 3) }, -1);
+        assert_eq!(unsafe { traject_edge_set_format_level(h, 258) }, -1);
+        assert_eq!(unsafe { traject_edge_format_level(h) }, 1);
+        assert_eq!(unsafe { traject_edge_set_format_level(h, 2) }, 0);
+        assert_eq!(unsafe { traject_edge_format_level(h) }, 2);
+        let _ = call_op(
+            h,
+            r#"{"op":"remember","id":"m-cabi-l2","user_id":"alice","content":"CABI_LEVEL2_CANARY","valid_from_ms":100,"importance":0.9}"#,
+        );
+        assert_eq!(
+            unsafe { traject_edge_set_encryption_passphrase_generated_salt(h, pass_ptr, pass.len()) },
+            0
+        );
+        assert_eq!(unsafe { traject_edge_is_encrypted(h) }, 1);
+        // Level 1 would store no salt, so it is refused while this key is active.
+        assert_eq!(unsafe { traject_edge_set_format_level(h, 1) }, -1);
+
+        let mut out_len: usize = 0;
+        let snap_ptr = unsafe { traject_edge_save_bytes(h, &mut out_len) };
+        assert!(!snap_ptr.is_null());
+        let wrong = "wrong-passphrase";
+        assert!(unsafe {
+            traject_edge_from_snapshot_with_passphrase(
+                snap_ptr,
+                out_len,
+                wrong.as_ptr() as *const c_char,
+                wrong.len(),
+            )
+        }
+        .is_null());
+        assert!(
+            unsafe { traject_edge_from_snapshot_with_passphrase(snap_ptr, out_len, ptr::null(), 0) }
+                .is_null()
+        );
+        let h2 = unsafe {
+            traject_edge_from_snapshot_with_passphrase(snap_ptr, out_len, pass_ptr, pass.len())
+        };
+        assert!(!h2.is_null());
+        assert_eq!(unsafe { traject_edge_is_encrypted(h2) }, 1);
+        assert_eq!(unsafe { traject_edge_format_level(h2) }, 2);
+        let rec = call_op(
+            h2,
+            r#"{"op":"recall_memory","user_id":"alice","query":"CABI_LEVEL2_CANARY","top_k":3}"#,
+        );
+        assert_eq!(rec.get("hits").unwrap().as_array().unwrap().len(), 1);
+
+        let h1 = traject_edge_open();
+        assert!(!h1.is_null());
+        let salt = b"cabi-salt-16byte";
+        assert_eq!(
+            unsafe {
+                traject_edge_set_encryption_passphrase(
+                    h1,
+                    pass_ptr,
+                    pass.len(),
+                    salt.as_ptr(),
+                    salt.len(),
+                )
+            },
+            0
+        );
+        let mut level1_len: usize = 0;
+        let level1_ptr = unsafe { traject_edge_save_bytes(h1, &mut level1_len) };
+        assert!(!level1_ptr.is_null());
+        assert!(unsafe {
+            traject_edge_from_snapshot_with_passphrase(level1_ptr, level1_len, pass_ptr, pass.len())
+        }
+        .is_null());
+
+        unsafe {
+            traject_edge_free_bytes(snap_ptr, out_len);
+            traject_edge_free_bytes(level1_ptr, level1_len);
+            traject_edge_close(h);
+            traject_edge_close(h1);
+            traject_edge_close(h2);
         }
     }
 

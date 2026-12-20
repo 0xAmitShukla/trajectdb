@@ -1113,8 +1113,66 @@ fn multi_raft_qualified_writes_and_drop_replay() {
     assert!(matches!(ddl("DROP TABLE staging.events"), Err(DbError::NotFound(_))));
     assert_eq!(db.query("SELECT id FROM analytics.events").expect("retained").rows.len(), 1);
     ddl("DROP TABLE analytics.events").expect("drop");
-    ddl("DROP TABLE analytics.events").expect("replayed drop");
+    // TRA-229: the leader refuses a repeated DROP of the dropped table before the log, with the
+    // definite NotFound a single node gives (SQLSTATE 42P01). Nothing is appended, the group
+    // keeps applying, and the IF EXISTS form still succeeds.
+    let before = group.status().expect("status");
+    assert!(
+        matches!(ddl("DROP TABLE analytics.events"), Err(DbError::NotFound(_))),
+        "repeated drop"
+    );
+    let after = group.status().expect("status");
+    assert_eq!(after.commit_index, before.commit_index, "a refused DROP appends nothing");
+    assert!(after.last_apply_error.is_none(), "{:?}", after.last_apply_error);
+    ddl("DROP TABLE IF EXISTS analytics.events").expect("optional repeated drop");
     assert!(db.query("SELECT id FROM analytics.events").is_err());
+
+    // Replay: a committed log that holds the same DROP twice (as a leader without that check
+    // wrote it) still applies on a replica. The second DROP finds nothing and applies as a no-op
+    // instead of halting apply.
+    let replica_db =
+        Arc::new(TrajectDb::open(DbConfig::new(dir.join("replica_db"))).expect("open replica db"));
+    let mut leader_peer = HashMap::new();
+    leader_peer.insert(1u64, "127.0.0.1:1".to_string());
+    let replica = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        2,
+        "127.0.0.1:2",
+        leader_peer,
+        dir.join("replica_raft"),
+        replica_db.clone(),
+    ))
+    .expect("open replica group");
+    let entries: Vec<RaftLogEntry> = [
+        "CREATE DATABASE analytics",
+        "CREATE TABLE analytics.events (id Int64) ENGINE = MergeTree ORDER BY id",
+        "DROP TABLE analytics.events",
+        "DROP TABLE analytics.events",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, sql)| RaftLogEntry {
+        index: i as u64 + 1,
+        term: 1,
+        command: MultiRaftCmd::execute_ddl(1, (*sql).to_string(), None).to_bytes(),
+    })
+    .collect();
+    let resp = replica
+        .handle_append_entries(&AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries,
+            leader_commit: 4,
+        })
+        .expect("append entries");
+    assert!(resp.success);
+    let st = replica.status().expect("replica status");
+    assert_eq!(st.last_applied, 4, "replayed drop: {:?}", st.last_apply_error);
+    assert!(st.last_apply_error.is_none(), "{:?}", st.last_apply_error);
+    assert!(replica_db.query("SELECT id FROM analytics.events").is_err());
+    drop(replica);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1863,9 +1921,28 @@ fn delete_user_purges_linked_scores_on_leader_replay_and_follower() {
         assert_eq!(result.rows[0][3].as_i64(), Some(3));
         check(&leader);
         let mut purge = leader.wal_entries_since(before, 100).unwrap();
-        assert_eq!(purge.iter().filter(|e| e.record_type == WalRecordType::EvalDelete).count(), 3);
+        // The whole erasure is one WAL append: a single `GdprPurgeUser` record carries the
+        // linked score keys, and no separate `EvalDelete` record precedes it.
+        assert_eq!(purge.iter().filter(|e| e.record_type == WalRecordType::EvalDelete).count(), 0);
+        let purge_records: Vec<_> = purge
+            .iter()
+            .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+            .collect();
+        assert_eq!(purge_records.len(), 1, "exactly one GdprPurgeUser record per DELETE USER");
+        let payload_has = |needle: &str| {
+            purge_records[0]
+                .payload
+                .windows(needle.len())
+                .any(|w| w == needle.as_bytes())
+        };
+        for erased in ["private-span", "private-trace", "shared-a"] {
+            assert!(payload_has(&format!(":quality:{erased}")), "purge record must log score {erased}");
+        }
+        for kept in ["shared-b", "shared-trace", "bob", "carol"] {
+            assert!(!payload_has(&format!(":quality:{kept}")), "purge record must not log score {kept}");
+        }
         assert_eq!(purge.last().unwrap().record_type, WalRecordType::GdprPurgeUser);
-        if flush_first {
+        if flush_first && purge.len() > 1 {
             let last_page = purge.split_off(purge.len() - 1);
             follower.apply_replicated_wal_entries(purge).unwrap();
             follower.apply_replicated_wal_entries(last_page).unwrap();
@@ -1920,6 +1997,99 @@ fn delete_user_preserves_scoped_scores_when_span_ids_are_reused() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Builds before tenant-scoped score keys stored a scoped score under its unscoped key. DELETE
+/// USER must erase such a row when it links to the user's span: on the leader, on a WAL
+/// follower that applies the leader's purge record, and after reopen. Another user's score stays.
+#[test]
+fn delete_user_erases_scores_stored_under_legacy_unscoped_keys() {
+    let dir = tmp_dir("legacy_score_keys");
+    let leader_dir = dir.join("leader");
+    let follower_dir = dir.join("follower");
+    let leader = TrajectDb::open(DbConfig::new(&leader_dir)).unwrap();
+    let follower = TrajectDb::open(DbConfig::new(&follower_dir)).unwrap();
+    let [private, other]: [TraceId; 2] = std::array::from_fn(|_| TraceId::new_random());
+    let alice = make_span(private, "alice", "private");
+    let mut legacy = make_score(private, "quality", 0.4, "legacy-scoped");
+    legacy.span_id = Some(alice.span_id);
+    legacy.set_tenant_scope("acme");
+    let legacy_key = legacy.legacy_unscoped_lsm_key();
+    assert_ne!(legacy_key, legacy.lsm_key(), "fixture must use an older unscoped key");
+    leader.ingest_spans(vec![alice, make_span(other, "bob", "keep")]).unwrap();
+    leader.put_score(make_score(other, "quality", 0.9, "bob")).unwrap();
+    follower.apply_replicated_wal_entries(leader.wal_entries_since(0, 100).unwrap()).unwrap();
+    // Plant the row as an earlier build stored it: scoped content under the unscoped key.
+    let chunk = format!(
+        r#"[[1,"{legacy_key}","{}"]]"#,
+        trajectdb::codec::base64::base64_encode(&legacy.encode_bin())
+    );
+    for db in [&leader, &follower] {
+        db.import_keyed_tables_json(&chunk).unwrap();
+    }
+    let sql = "SELECT score_id FROM scores ORDER BY score_id";
+    let ids = |want: &[&str]| -> Vec<Vec<JsonValue>> {
+        want.iter().map(|id| vec![JsonValue::String((*id).into())]).collect()
+    };
+    // Control: the planted row is visible before the erasure.
+    for db in [&leader, &follower] {
+        assert_eq!(db.query(sql).unwrap().rows, ids(&["bob", "legacy-scoped"]));
+    }
+    leader.query("DELETE USER 'alice'").unwrap();
+    assert_eq!(leader.query(sql).unwrap().rows, ids(&["bob"]), "leader");
+    let entries = leader.wal_entries_since(follower.last_replicated_lsn(), 100).unwrap();
+    follower.apply_replicated_wal_entries(entries).unwrap();
+    assert_eq!(follower.query(sql).unwrap().rows, ids(&["bob"]), "follower");
+    drop(leader);
+    drop(follower);
+    for path in [&leader_dir, &follower_dir] {
+        let db = TrajectDb::open(DbConfig::new(path)).unwrap();
+        assert_eq!(db.query(sql).unwrap().rows, ids(&["bob"]), "after reopen");
+        drop(db);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A migration on a single node runs its statements as a replicated apply, but no Multi-Raft log
+/// entry replays them on other replicas. `DELETE USER` there erases a linked score's row stored
+/// under its older unscoped key, as a direct `DELETE USER` does.
+#[test]
+fn delete_user_in_a_standalone_migration_erases_legacy_unscoped_score_keys() {
+    let dir = tmp_dir("legacy_score_keys_migration");
+    let db_dir = dir.join("db");
+    let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+    let [private, other]: [TraceId; 2] = std::array::from_fn(|_| TraceId::new_random());
+    let alice = make_span(private, "alice", "private");
+    let mut legacy = make_score(private, "quality", 0.4, "legacy-scoped");
+    legacy.span_id = Some(alice.span_id);
+    legacy.set_tenant_scope("acme");
+    let legacy_key = legacy.legacy_unscoped_lsm_key();
+    assert_ne!(legacy_key, legacy.lsm_key(), "fixture must use an older unscoped key");
+    db.ingest_spans(vec![alice, make_span(other, "bob", "keep")]).unwrap();
+    db.put_score(make_score(other, "quality", 0.9, "bob")).unwrap();
+    // Plant the row as an earlier build stored it: scoped content under the unscoped key.
+    db.import_keyed_tables_json(&format!(
+        r#"[[1,"{legacy_key}","{}"]]"#,
+        trajectdb::codec::base64::base64_encode(&legacy.encode_bin())
+    ))
+    .unwrap();
+    let sql = "SELECT score_id FROM scores ORDER BY score_id";
+    let ids = |want: &[&str]| -> Vec<Vec<JsonValue>> {
+        want.iter().map(|id| vec![JsonValue::String((*id).into())]).collect()
+    };
+    // Control: the planted row is visible before the erasure.
+    assert_eq!(db.query(sql).unwrap().rows, ids(&["bob", "legacy-scoped"]));
+    let mig_dir = dir.join("migrations");
+    fs::create_dir_all(&mig_dir).unwrap();
+    fs::write(mig_dir.join("0001_erase_alice.sql"), "DELETE USER 'alice';\n").unwrap();
+    db.apply_migrations_dir(&mig_dir, None).unwrap();
+    assert!(db.get_trace_spans(&private).unwrap().is_empty(), "alice's span is erased");
+    assert_eq!(db.query(sql).unwrap().rows, ids(&["bob"]), "after the migration");
+    drop(db);
+    let db = TrajectDb::open(DbConfig::new(&db_dir)).unwrap();
+    assert_eq!(db.query(sql).unwrap().rows, ids(&["bob"]), "after reopen");
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn delete_user_resolves_cold_score_links_before_rewriting_segments() {
     let dir = tmp_dir("cold_user_scores");
@@ -1942,8 +2112,7 @@ fn delete_user_resolves_cold_score_links_before_rewriting_segments() {
         tape_after_secs: None,
         expire_after_secs: None,
         keep_eval_scores_forever: true,
-        rules: Vec::new(),
-            created_ns: now,
+        created_ns: now,
     }).unwrap();
     let report = db.apply_retention(None, None, Some(now + 7_200_000_000_000)).unwrap();
     assert_eq!(report.get("moved_cold").and_then(JsonValue::as_i64), Some(2));
@@ -2815,6 +2984,256 @@ fn test_tra199_snapshot_catchup_delivers_roles_policies_and_views_created_while_
         dbs[lag_idx].resolve_api_key_role(Some("k-tra199-doomed")),
         None,
         "F must refuse the API key of a role dropped while it lagged"
+    );
+    assert!(
+        !has_doomed_policy(&dbs[lag_idx]),
+        "F must not keep an RLS policy dropped while it lagged"
+    );
+    assert!(
+        !has_doomed_view(&dbs[lag_idx]),
+        "F must not keep a view dropped while it lagged"
+    );
+
+    for n in &nodes {
+        n.stop();
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// Leaders on a build before the snapshot format marker stream chunks without it. A transport
+// test hook on both active replicas stands in for them, whichever one leads. Lagging follower F
+// refuses those chunks, reports why in its shard status and keeps its state. Once leadership
+// moves to a replica that sends the marker, F installs the snapshot, the reason clears, and a
+// role, policy and view dropped while F lagged are gone from F: the dropped role's API key no
+// longer resolves there, so a request with it is not authenticated.
+#[test]
+fn snapshot_catchup_refuses_unmarked_chunks_until_leadership_moves_to_an_upgraded_replica() {
+    fn wait_for(what: &str, timeout: Duration, mut ok: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !ok() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let wait = Duration::from_secs(10);
+
+    let dir = tmp_dir("snap_format_gate");
+    let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::new();
+    let mut dbs: Vec<Arc<TrajectDb>> = Vec::new();
+    for i in 0..3 {
+        let nid = (i + 1) as u64;
+        let mut cfg =
+            MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("mr_{nid}")));
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 240;
+        cfg.snapshot_threshold = 0;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).unwrap());
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        let nid = (i + 1) as u64;
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join(format!("db_{nid}")))).unwrap());
+        dbs.push(db.clone());
+        let peers: HashMap<u64, String> = nodes
+            .iter()
+            .filter(|n| n.node_id() != nid)
+            .map(|n| (n.node_id(), n.addr().to_string()))
+            .collect();
+        node.add_shard(0, peers, db, None).unwrap();
+    }
+
+    let mut leader_idx = None;
+    wait_for("3-node Multi-Raft leader election", wait, || {
+        leader_idx = nodes.iter().position(|n| {
+            n.shard_status(0)
+                .is_ok_and(|st| st.role == RaftRole::Leader && st.commit_index >= 1)
+        });
+        leader_idx.is_some()
+    });
+    let lag_idx = (leader_idx.unwrap() + 1) % 3;
+    let active: Vec<usize> = (0..3).filter(|&i| i != lag_idx).collect();
+    let is_leader = |i: usize| {
+        nodes[i]
+            .shard_status(0)
+            .is_ok_and(|st| st.role == RaftRole::Leader)
+    };
+
+    let mut topology: HashMap<u32, Vec<ShardReplicaEndpoint>> = HashMap::new();
+    topology.insert(
+        0,
+        nodes
+            .iter()
+            .map(|n| ShardReplicaEndpoint {
+                node_id: n.node_id(),
+                shard_id: 0,
+                raft_addr: n.addr().to_string(),
+                http_addr: n.addr().to_string(),
+            })
+            .collect(),
+    );
+    let router = ShardLeaderRouter::with_replicas(topology, None, "localhost");
+    let ddl = |sql: &str| {
+        router
+            .propose_ddl_quorum(0, sql.to_string(), None, Duration::from_secs(5))
+            .expect(sql);
+    };
+
+    // Created before the partition and dropped while F lags (below).
+    for sql in [
+        "CREATE ROLE doomed_reader API_KEY 'k-snapfmt-doomed'",
+        "CREATE POLICY doomed_pol ON spans FOR doomed_reader USING (user_id = 'bob')",
+        "CREATE VIEW doomed_view AS SELECT name FROM spans",
+    ] {
+        ddl(sql);
+    }
+    let has_doomed_role = |db: &TrajectDb| -> bool {
+        db.resolve_api_key_role(Some("k-snapfmt-doomed")).as_deref() == Some("doomed_reader")
+    };
+    let has_doomed_policy = |db: &TrajectDb| -> bool {
+        db.list_policies()
+            .is_ok_and(|ps| ps.iter().any(|p| p.policy_name.eq_ignore_ascii_case("doomed_pol")))
+    };
+    let has_doomed_view =
+        |db: &TrajectDb| -> bool { db.query("SELECT name FROM doomed_view").is_ok() };
+    let has_any_doomed = |db: &TrajectDb| -> bool {
+        has_doomed_role(db) || has_doomed_policy(db) || has_doomed_view(db)
+    };
+    wait_for("doomed role, policy and view on every replica", wait, || {
+        dbs.iter()
+            .all(|db| has_doomed_role(db) && has_doomed_policy(db) && has_doomed_view(db))
+    });
+
+    // Both active replicas now send snapshots the way an earlier build did.
+    for &i in &active {
+        nodes[i].set_test_strip_snapshot_format_version(true);
+    }
+
+    nodes[lag_idx].set_partitioned(true);
+    for sql in [
+        "CREATE ROLE late_reader API_KEY 'k-snapfmt-late'",
+        "GRANT SELECT ON spans TO late_reader",
+        "CREATE POLICY late_pol ON spans FOR late_reader USING (user_id = 'alice')",
+        "CREATE VIEW late_view AS SELECT name FROM spans",
+    ] {
+        ddl(sql);
+    }
+    router
+        .propose_span_batch_quorum(
+            0,
+            vec![make_span(TraceId::new_random(), "alice", "snapfmt-span")],
+            Duration::from_secs(5),
+        )
+        .expect("insert span while F lags");
+    // The policy goes before the role it names.
+    for sql in [
+        "DROP POLICY doomed_pol",
+        "DROP ROLE doomed_reader",
+        "DROP VIEW doomed_view",
+    ] {
+        ddl(sql);
+    }
+
+    let has_late_state = |db: &TrajectDb| -> bool {
+        db.resolve_api_key_role(Some("k-snapfmt-late")).as_deref() == Some("late_reader")
+            && db.list_policies().is_ok_and(|ps| {
+                ps.iter().any(|p| {
+                    p.policy_name.eq_ignore_ascii_case("late_pol")
+                        && p.role_name.eq_ignore_ascii_case("late_reader")
+                })
+            })
+            && db
+                .query("SELECT name FROM late_view")
+                .is_ok_and(|r| r.rows.len() == 1)
+    };
+    let target_commit = active
+        .iter()
+        .filter_map(|&i| nodes[i].shard_status(0).ok().map(|st| st.commit_index))
+        .max()
+        .unwrap_or(0);
+    wait_for("late state and the drops on both active replicas", wait, || {
+        active.iter().all(|&i| {
+            nodes[i]
+                .shard_status(0)
+                .is_ok_and(|st| st.commit_index >= target_commit)
+                && has_late_state(&dbs[i])
+                && !has_any_doomed(&dbs[i])
+        })
+    });
+    assert!(!has_late_state(&dbs[lag_idx]));
+    assert!(
+        has_doomed_role(&dbs[lag_idx])
+            && has_doomed_policy(&dbs[lag_idx])
+            && has_doomed_view(&dbs[lag_idx]),
+        "F must still hold the doomed role, policy and view before any install"
+    );
+
+    // Compact both active replicas so F can only catch up through a snapshot.
+    let mut snap_idx = u64::MAX;
+    for &i in &active {
+        snap_idx = snap_idx.min(nodes[i].force_compact_snapshot(0).unwrap());
+    }
+    assert!(snap_idx >= target_commit);
+
+    nodes[lag_idx].set_partitioned(false);
+    wait_for("F to refuse the unmarked snapshot", wait, || {
+        nodes[lag_idx].shard_status(0).is_ok_and(|st| {
+            st.snapshot_install_blocked_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("snapshot_format_too_old"))
+        })
+    });
+    let st = nodes[lag_idx].shard_status(0).unwrap();
+    assert!(st.snapshot_install_refused_count >= 1, "each refusal is counted");
+    assert!(st.last_apply_error.is_none(), "a refusal is not an apply error");
+    assert!(
+        st.snapshot_index < snap_idx && st.last_applied < snap_idx,
+        "F must stay behind rather than install an unmarked snapshot"
+    );
+    assert!(!has_late_state(&dbs[lag_idx]), "nothing from the refused snapshot is installed");
+    assert!(
+        has_doomed_role(&dbs[lag_idx])
+            && has_doomed_policy(&dbs[lag_idx])
+            && has_doomed_view(&dbs[lag_idx]),
+        "a refusal leaves F's catalog and keyed namespaces as they were"
+    );
+
+    // The active replica that does not lead now is upgraded, and leadership moves to it. F's
+    // log stays behind the compaction point, so it is never a transfer target and never wins
+    // an election. The replica that keeps stripping hands leadership over whenever it leads, so
+    // only the upgraded replica's snapshot can reach F.
+    let mut current = None;
+    wait_for("an active replica to lead", wait, || {
+        current = active.iter().copied().find(|&i| is_leader(i));
+        current.is_some()
+    });
+    let earlier = current.unwrap();
+    let upgraded = active.iter().copied().find(|&i| i != earlier).unwrap();
+    nodes[upgraded].set_test_strip_snapshot_format_version(false);
+    wait_for("F to install the upgraded leader's snapshot", Duration::from_secs(30), || {
+        if nodes[lag_idx]
+            .shard_status(0)
+            .is_ok_and(|st| st.snapshot_index >= snap_idx && st.last_applied >= snap_idx)
+        {
+            return true;
+        }
+        if is_leader(earlier) {
+            let _ = nodes[earlier].transfer_all_leaderships_gracefully(Duration::from_secs(3));
+        }
+        false
+    });
+    let st = nodes[lag_idx].shard_status(0).unwrap();
+    assert!(
+        st.snapshot_install_blocked_reason.is_none(),
+        "the refusal reason clears once F installs: {:?}",
+        st.snapshot_install_blocked_reason
+    );
+    assert!(
+        has_late_state(&dbs[lag_idx]),
+        "F must hold the role, policy and view created while it lagged"
+    );
+    assert_eq!(
+        dbs[lag_idx].resolve_api_key_role(Some("k-snapfmt-doomed")),
+        None,
+        "F must not authenticate the API key of a role dropped while it lagged"
     );
     assert!(
         !has_doomed_policy(&dbs[lag_idx]),

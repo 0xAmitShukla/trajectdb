@@ -225,6 +225,23 @@ fn skip_block_info(s: &mut TcpStream) {
     }
 }
 
+/// Skip a Server::ProfileEvents payload: an uncompressed 0-row block that carries the
+/// ClickHouse sample column header (name, type and, from rev 54454, a custom-serialization byte).
+fn skip_profile_events_block(s: &mut TcpStream, rev: u64) {
+    let _tbl = read_ch_string(s, 256).unwrap();
+    skip_block_info(s);
+    let ncols = read_varint(s).unwrap();
+    let _nrows = read_varint(s).unwrap();
+    for _ in 0..ncols {
+        let _name = read_ch_string(s, 4096).unwrap();
+        let _ty = read_ch_string(s, 4096).unwrap();
+        if rev >= 54454 {
+            let mut cs = [0u8; 1];
+            s.read_exact(&mut cs).unwrap();
+        }
+    }
+}
+
 fn ch_tcp_select(s: &mut TcpStream, rev: u64, sql: &str) -> Result<Vec<Vec<String>>, String> {
     let mut pkt = Vec::new();
     write_varint(&mut pkt, 1).unwrap(); // CLIENT_QUERY
@@ -377,13 +394,7 @@ fn ch_tcp_select(s: &mut TcpStream, rev: u64, sql: &str) -> Result<Vec<Vec<Strin
                 let _ = read_varint(s).unwrap();
                 s.read_exact(&mut flags).unwrap();
             }
-            14 => {
-                // Server::ProfileEvents (uncompressed empty block)
-                let _tbl = read_ch_string(s, 256).unwrap();
-                skip_block_info(s);
-                let _ncols = read_varint(s).unwrap();
-                let _nrows = read_varint(s).unwrap();
-            }
+            14 => skip_profile_events_block(s, rev), // Server::ProfileEvents
             other => panic!("unexpected server packet {other}"),
         }
     }
@@ -493,12 +504,7 @@ fn ch_tcp_insert_spans_row(
                     let _elapsed_ns = read_varint(s).unwrap();
                 }
             }
-            14 => {
-                let _tbl = read_ch_string(s, 256).unwrap();
-                skip_block_info(s);
-                let _ncols = read_varint(s).unwrap();
-                let _nrows = read_varint(s).unwrap();
-            }
+            14 => skip_profile_events_block(s, rev),
             other => panic!("unexpected insert response packet {other}"),
         }
     }
@@ -1261,6 +1267,13 @@ fn tra21_clickhouse_string_and_like_escapes_tcp_http_vs_pgwire_standard() {
         (r"'\v'", 1, "0B"),
         (r"'\e'", 1, "1B"),
         (r#"'\"'"#, 1, "22"),
+        // ClickHouse 24.8 drops the backslash before `/`, `=`, a backtick and a control
+        // character (here TAB), and reads `\N` as an empty string.
+        (r"'\/'", 1, "2F"),
+        (r"'\='", 1, "3D"),
+        ("'\\`'", 1, "60"),
+        ("'\\\t'", 1, "09"),
+        (r"'\N'", 0, ""),
     ];
     for &(lit, want_len, want_hex) in corpus {
         let sql = format!("SELECT length({lit}), hex({lit})");
@@ -1275,6 +1288,17 @@ fn tra21_clickhouse_string_and_like_escapes_tcp_http_vs_pgwire_standard() {
             "TCP length/hex({lit})"
         );
     }
+
+    // `\x` with one hex digit before the closing quote: ClickHouse 24.8 rejects the statement
+    // with a syntax error (Code 62), on both ports. A fresh native connection takes the error.
+    let bad_x = r"SELECT length('\x4'), hex('\x4')";
+    let (st_bad, body_bad) = send_http(&http.addr, "POST", "/", &[], bad_x.as_bytes());
+    assert_eq!(st_bad, 400, "HTTP `{bad_x}` must be a syntax error, got: {body_bad}");
+    assert!(body_bad.contains("Code: 62"), "HTTP `{bad_x}`: {body_bad}");
+    let (mut tcp_bad, rev_bad) = ch_tcp_connect(&ch_tcp.addr_string(), "default", "");
+    let tcp_err = ch_tcp_select(&mut tcp_bad, rev_bad, bad_x)
+        .expect_err("TCP `\\x4` literal must be a syntax error");
+    assert!(tcp_err.contains("escape"), "TCP `{bad_x}`: {tcp_err}");
 
     // 4. ClickHouse LIKE / ILIKE & regex corpus on BOTH HTTP & TCP (scalar, columnar spans, custom table!)
     let like_cases: &[(&str, bool)] = &[

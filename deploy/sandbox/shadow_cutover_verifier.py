@@ -44,7 +44,6 @@ from __future__ import annotations
 
 import argparse
 import atexit
-import base64
 import concurrent.futures
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -574,12 +573,12 @@ class ClickHouseHttpClient(QueryClient):
             "Content-Type": "text/plain; charset=utf-8",
             "Accept": "application/json",
         }
+        # Credentials go only in X-ClickHouse-User / X-ClickHouse-Key. ClickHouse rejects a request
+        # that also carries an Authorization header (Code 516), so never add HTTP Basic here.
         if user:
             self.headers["X-ClickHouse-User"] = user
             if password is not None:
                 self.headers["X-ClickHouse-Key"] = password
-                token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
-                self.headers["Authorization"] = f"Basic {token}"
         if extra_headers:
             self.headers.update(extra_headers)
 
@@ -2071,7 +2070,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--baseline-database", default=None, help="Optional baseline ClickHouse database.")
     p.add_argument("--baseline-user", default=None, help="Optional baseline ClickHouse username.")
-    p.add_argument("--baseline-password", default=None, help="Optional baseline ClickHouse password.")
+    p.add_argument(
+        "--baseline-password",
+        default=None,
+        help=(
+            "Optional baseline ClickHouse password, sent as X-ClickHouse-Key only when "
+            "--baseline-user is also set. For a TrajectDB coordinator baseline, pass "
+            "--baseline-user plus its API key here, or use --baseline-header 'X-API-Key: ...'."
+        ),
+    )
     p.add_argument(
         "--baseline-header",
         action="append",

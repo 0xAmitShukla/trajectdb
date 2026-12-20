@@ -1360,6 +1360,39 @@ fn find_psql_bin() -> Option<String> {
     None
 }
 
+/// `Err` when `TRA23_PYTHON` names an interpreter that cannot import `pyarrow.flight`. CI points
+/// that variable at the pinned test venv (`tests/python/requirements-ci.txt`), so the Flight SQL
+/// leg then fails instead of falling back to `uv run --with pyarrow`, whose pyarrow version is
+/// not pinned. With no interpreter named, `python3` and then `uv` are tried as before.
+fn named_python_provides_pyarrow(
+    named_python: Option<&str>,
+    imports_pyarrow_flight: bool,
+) -> Result<(), String> {
+    match named_python {
+        Some(python) if !imports_pyarrow_flight => Err(format!(
+            "TRA23_PYTHON={python} cannot import pyarrow.flight; install \
+             tests/python/requirements-ci.txt into that interpreter, or unset TRA23_PYTHON to \
+             use python3 or uv"
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[test]
+fn named_python_without_pyarrow_fails_instead_of_using_unpinned_uv() {
+    assert_eq!(named_python_provides_pyarrow(None, false), Ok(()));
+    assert_eq!(named_python_provides_pyarrow(None, true), Ok(()));
+    assert_eq!(
+        named_python_provides_pyarrow(Some("/venv/bin/python3"), true),
+        Ok(())
+    );
+    let err = named_python_provides_pyarrow(Some("/venv/bin/python3"), false).unwrap_err();
+    assert!(
+        err.contains("TRA23_PYTHON=/venv/bin/python3") && err.contains("pyarrow.flight"),
+        "{err}"
+    );
+}
+
 fn run_psql_script(pg_port: u16, queries: &[&str], expected_states: &[&str]) -> Vec<String> {
     let psql = find_psql_bin().expect("psql client binary must be installed");
     let mut script = String::new();
@@ -1527,7 +1560,8 @@ fn tra23_live_psql_and_pyarrow_flight_driver_tx_scope() {
     }
 
     // 2. Real `pyarrow.flight.FlightClient` + `clickhouse_driver.Client` driver verification
-    //    (uses `TRA23_PYTHON`, preinstalled `python3`, or `uv run --with pyarrow --with clickhouse-driver`).
+    //    (uses `TRA23_PYTHON`, which must import pyarrow.flight itself, else a preinstalled
+    //    `python3`, else `uv run --with pyarrow`).
     let py_script = format!(
         r#"
 import pyarrow as pa
@@ -1635,8 +1669,9 @@ print("PYARROW_FLIGHT_TX_OK")
 "#
     );
 
-    let require_pyarrow = std::env::var("TRA23_REQUIRE_PYARROW").as_deref() == Ok("1");
-    let custom_py = std::env::var("TRA23_PYTHON").ok();
+    let custom_py = std::env::var("TRA23_PYTHON")
+        .ok()
+        .filter(|python| !python.is_empty());
     let py_bin = custom_py.as_deref().unwrap_or("python3");
     let has_direct_pyarrow = Command::new(py_bin)
         .args(["-c", "import pyarrow.flight"])
@@ -1644,6 +1679,9 @@ print("PYARROW_FLIGHT_TX_OK")
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
+    if let Err(msg) = named_python_provides_pyarrow(custom_py.as_deref(), has_direct_pyarrow) {
+        panic!("{msg}");
+    }
     let has_uv = !has_direct_pyarrow
         && Command::new("uv")
             .arg("--version")
@@ -1672,7 +1710,11 @@ print("PYARROW_FLIGHT_TX_OK")
         );
         committed_ids.push(500);
         recount(&committed_ids);
-    } else if require_pyarrow {
-        panic!("TRA23_REQUIRE_PYARROW=1 set, but neither pyarrow nor uv was available");
+    } else {
+        // Panics under TDB_STRICT_SKIPS=1 or TRA23_REQUIRE_PYARROW=1; otherwise prints a skip line.
+        crate::require::require_or_skip(
+            crate::require::Capability::PyArrowFlight,
+            "neither pyarrow nor uv was available for the Flight SQL transaction leg",
+        );
     }
 }

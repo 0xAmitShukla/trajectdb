@@ -11,6 +11,7 @@ Use this checklist before running a migration. A successful parse does not estab
 | Table `TTL` | Delete rules run on explicit compaction. | Test `DELETE WHERE` on a copy of the data before compacting. |
 | `SAMPLE` | One numeric fraction. | Use `SAMPLE 0.1` for a fraction, or `LIMIT` for a row bound. |
 | Correlated queries | `SELECT` supports correlated scalar, membership and existence subqueries. | Use a join or precompute the target keys for mutations. |
+| `t.*` over a `JOIN` | Returns the same columns as `*`: the columns of every joined table, not only those of `t` as in PostgreSQL and ClickHouse. | List the columns of `t`, for example `SELECT t.id, t.name FROM t JOIN u ON t.id = u.t_id`. |
 
 ## Accepted but ignored or limited to metadata
 

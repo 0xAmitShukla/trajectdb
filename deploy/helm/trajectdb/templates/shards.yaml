@@ -61,6 +61,9 @@ spec:
   {{- if and (ne $podMgmtPolicy "Parallel") (ne $podMgmtPolicy "OrderedReady") }}
   {{- fail (printf "shards.podManagementPolicy must be 'Parallel' or 'OrderedReady', got %q" $podMgmtPolicy) }}
   {{- end }}
+  {{- if and .Values.multiRaft.enabled (not .Values.tls.enabled) (not .Values.allowInsecureBind) }}
+  {{- fail "multiRaft.enabled=true binds the Multi-Raft port on 0.0.0.0 and needs peer authentication: set tls.enabled=true (mutual TLS between shard peers), or allowInsecureBind=true on an isolated dev cluster only" }}
+  {{- end }}
   serviceName: {{ include "trajectdb.fullname" . }}-shards
   replicas: {{ .Values.shards.replicas }}
   podManagementPolicy: {{ $podMgmtPolicy }}
@@ -100,6 +103,75 @@ spec:
           labelSelector:
             matchLabels:
               app: {{ include "trajectdb.fullname" . }}-shard
+      {{- if and .Values.shards.rolesCheck .Values.shards.rolesCheck.enabled }}
+      {{- if not .Values.auth.enabled }}
+      {{- fail "shards.rolesCheck.enabled requires auth.enabled: the check reads the API key Secret" }}
+      {{- end }}
+      {{- if .Values.statelessS3.enabled }}
+      {{- fail "shards.rolesCheck.enabled requires statelessS3.enabled=false: a stateless shard restores its roles from the object store into a temporary directory at each start, so /data does not hold them" }}
+      {{- end }}
+      # Checks the API key Secret against the roles on /data before the server starts, so a key
+      # list that would refuse the start fails in Init and names the conflicting role and line.
+      # It uses the server's object store, prefix and node ID, so an object-store primary shard's
+      # roles are read from the eval SSTs it keeps in the object store.
+      initContainers:
+        - name: roles-check
+          image: {{ include "trajectdb.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "trajectdb.fullname" . }}-config
+            {{- if and (not .Values.objectStore.useIrsa) .Values.objectStore.credentialsSecret }}
+            - secretRef:
+                name: {{ .Values.objectStore.credentialsSecret }}
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          args:
+            - roles
+            - check
+            - --data
+            - /data
+            - --api-keys-file
+            - /etc/trajectdb/auth/api-keys
+            {{- if .Values.kms.enabled }}
+            - --kms-key-file
+            - /etc/trajectdb/kms/kms-keys
+            {{- end }}
+            - --node-id
+            - $(POD_NAME)
+            - --object-store-prefix
+            - {{ .Values.objectStore.prefixRoot }}/$(POD_NAME)
+            {{- if .Values.objectStore.primary }}
+            - --object-store-primary
+            {{- end }}
+          resources:
+            {{- toYaml .Values.shards.resources | nindent 12 }}
+          volumeMounts:
+            {{- if .Values.objectStore.caSecret }}
+            {{- include "trajectdb.objectStoreCaMount" . | nindent 12 }}
+            {{- end }}
+            - name: data
+              mountPath: /data
+            - name: auth
+              mountPath: /etc/trajectdb/auth
+              readOnly: true
+            {{- if .Values.kms.enabled }}
+            - name: kms
+              mountPath: /etc/trajectdb/kms
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      {{- end }}
       containers:
         - name: trajectdb
           image: {{ include "trajectdb.image" . | quote }}

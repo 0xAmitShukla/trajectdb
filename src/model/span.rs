@@ -316,6 +316,22 @@ impl ChatMessage {
         JsonValue::Object(m)
     }
 
+    /// Encoding of this message for a replica whose build has no `parts` support: the
+    /// [`Self::to_json`] object without the `parts` key. Ingest has already projected the parts
+    /// into `content`, `tool_calls` and `tool_call_id`, and those fields are kept as they are, so
+    /// such a build reads the same flat message from it. For a message without `parts` this is
+    /// exactly [`Self::to_json`].
+    pub fn to_legacy_json(&self) -> JsonValue {
+        if self.parts.is_none() {
+            return self.to_json();
+        }
+        Self {
+            parts: None,
+            ..self.clone()
+        }
+        .to_json()
+    }
+
     pub fn from_json(v: &JsonValue) -> Option<Self> {
         let parts = v.get("parts").and_then(JsonValue::as_array).map(Arc::from);
         Self::from_fields(v, parts)
@@ -440,6 +456,43 @@ impl ChatMessage {
             out.push(']');
         }
         out.push('}');
+    }
+
+    /// Text of this message for reads (`input_text` and trace responses).
+    ///
+    /// This is `content` when it is not empty. A message that carries an explicit empty
+    /// `content` next to `parts` reads as the text projected from its parts, by the same rules
+    /// ingest applies when `content` is absent: the `content` of `text` parts and the response
+    /// of `tool_call_response` parts, in part order. The OTel GenAI message schema has no
+    /// `content` field, so this shape is outside it. The stored canonical bytes, and so the
+    /// prompt DAG head, keep the empty `content`.
+    pub fn effective_text(&self) -> Cow<'_, str> {
+        let Some(parts) = self.parts.as_deref().filter(|_| self.content.is_empty()) else {
+            return Cow::Borrowed(self.content.as_str());
+        };
+        let mut text = String::new();
+        for part in parts {
+            match part.get("type").and_then(JsonValue::as_str) {
+                Some("text") => {
+                    if let Some(s) = part.get("content").and_then(JsonValue::as_str) {
+                        text.push_str(s);
+                    }
+                }
+                Some("tool_call_response") => {
+                    match part.get("response").or_else(|| part.get("content")) {
+                        Some(JsonValue::Null) | None => {}
+                        Some(JsonValue::String(s)) => text.push_str(s),
+                        Some(value) => value.write_compact(&mut text),
+                    }
+                }
+                _ => {}
+            }
+        }
+        if text.is_empty() {
+            Cow::Borrowed(self.content.as_str())
+        } else {
+            Cow::Owned(text)
+        }
     }
 }
 
@@ -981,6 +1034,21 @@ impl Span {
         if self.input_messages.is_empty() {
             return String::new();
         }
+        // An explicit empty `content` next to `parts` reads as the parts' text
+        // (`ChatMessage::effective_text`). SQL evaluated during replicated apply keeps the
+        // stored `content`, so every replica computes the same result whatever its build.
+        if self.input_messages.iter().any(|m| m.content.is_empty() && m.parts.is_some())
+            && !(crate::engine::in_replicated_apply()
+                || crate::cluster::multi_raft::current_raft_apply_entry().is_some())
+        {
+            let texts: Vec<Cow<'_, str>> = self
+                .input_messages
+                .iter()
+                .map(ChatMessage::effective_text)
+                .filter(|c| !c.is_empty())
+                .collect();
+            return texts.join("\n");
+        }
         // Stateless row projections already have the messages. Join directly into the
         // result string rather than allocating a temporary vector per projected row.
         let contents = self.input_messages.iter().map(|m| m.content.as_str()).filter(|c| !c.is_empty());
@@ -1375,6 +1443,24 @@ impl Span {
             );
         }
         JsonValue::Object(m)
+    }
+
+    /// [`Self::to_json`] for trace read responses: each input message's `content` is its
+    /// [`ChatMessage::effective_text`]. Replication, storage and hashing keep [`Self::to_json`].
+    pub fn to_read_json(&self) -> JsonValue {
+        let mut val = self.to_json();
+        if let JsonValue::Object(m) = &mut val
+            && let Some(JsonValue::Array(msgs)) = m.get_mut("input_messages")
+        {
+            for (out, msg) in msgs.iter_mut().zip(&self.input_messages) {
+                if let Cow::Owned(text) = msg.effective_text()
+                    && let JsonValue::Object(fields) = out
+                {
+                    fields.insert("content".into(), JsonValue::String(text));
+                }
+            }
+        }
+        val
     }
 
     /// Serialize for trusted internal replication hops (Multi-Raft, WAL follower, shard rebalance

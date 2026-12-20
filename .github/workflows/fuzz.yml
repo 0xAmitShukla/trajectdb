@@ -4,7 +4,7 @@ on:
   schedule:
     - cron: "0 3 * * *"
   pull_request:
-    branches: [main]
+    branches: [main, dev]
     paths:
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Check fuzz.yml matrix matches fuzz/fuzz_targets/ (TRA-133)
+      - name: "Verify fuzz targets agree: fuzz.yml matrix, fuzz/Cargo.toml [[bin]] names and fuzz/fuzz_targets/*.rs"
         run: python3 scripts/check_fuzz_matrix.py
 
   fuzz:

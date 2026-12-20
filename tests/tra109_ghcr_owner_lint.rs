@@ -11,8 +11,10 @@
 //!   container job. Next to the live `release.yml` the lint must exit 1 and name both workflows
 //!   for both references.
 //!
-//! The lint imports PyYAML. CI runs it with the runner's system `python3`, which is the
-//! interpreter these tests use when it has the module.
+//! The lint imports PyYAML. In the Rust gate, `python3` is the pinned test venv
+//! (`tests/python/requirements-ci.txt` pins PyYAML); the container-and-k8s job runs the lint
+//! with the runner's system `python3`. These tests use `python3` when it can import `yaml`,
+//! otherwise `uv run --with pyyaml python3`, and fail rather than skip when neither works.
 
 use std::fs;
 use std::path::Path;

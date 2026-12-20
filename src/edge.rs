@@ -92,6 +92,28 @@ pub const EDGE_ENCRYPTED_MAGIC: [u8; 4] = *b"TEDE";
 pub const EDGE_ENCRYPTED_VERSION: u16 = 1;
 /// Encrypted `.tedge` envelope header size: magic(4) + version(2) + flags(2) + nonce(24).
 pub const EDGE_ENCRYPTED_HEADER_BYTES: usize = 32;
+/// `TEDE` flag bit: a KDF block follows the 32-byte header, and the AEAD additional data covers
+/// the header and the block. Readers from before this flag reject any non-zero flags, so it is
+/// written only at edge format level 2 (see [`TrajectEdgeDb::set_edge_format_level`]).
+pub const EDGE_ENCRYPTED_FLAG_KDF_BLOCK: u16 = 0x0001;
+/// `TEDE` KDF block magic bytes (`TKDF`).
+pub const EDGE_KDF_BLOCK_MAGIC: [u8; 4] = *b"TKDF";
+/// `TEDE` KDF block format version.
+pub const EDGE_KDF_BLOCK_VERSION: u8 = 1;
+/// Fixed part of a KDF block: magic(4) + version(1) + kdf_id(1) + salt_len(1) + reserved(1) +
+/// rounds(4, u32 LE). The salt follows.
+pub const EDGE_KDF_BLOCK_FIXED_BYTES: usize = 12;
+/// KDF id 1: PBKDF2-HMAC-SHA256.
+pub const EDGE_KDF_ID_PBKDF2_SHA256: u8 = 1;
+/// Longest salt a KDF block carries.
+pub const EDGE_KDF_MAX_SALT_LEN: usize = 32;
+/// Highest PBKDF2 round count a KDF block may name. Readers check it before deriving a key, so
+/// a crafted file cannot make them run an unbounded number of rounds.
+pub const EDGE_KDF_MAX_ROUNDS: u32 = 10_000_000;
+/// Default edge format level: snapshots use the layout that earlier releases read.
+pub const EDGE_FORMAT_LEVEL_DEFAULT: u8 = 1;
+/// Edge format level that also writes a KDF block into passphrase-encrypted snapshots.
+pub const EDGE_FORMAT_LEVEL_KDF_BLOCK: u8 = 2;
 /// `.tedge` binary format version (v2 persists `checkpoint_wal_seq` watermark; v1 still readable).
 pub const EDGE_VERSION: u8 = 2;
 /// Flag bit indicating LZ4-compressed canonical payload.
@@ -2074,6 +2096,61 @@ struct StagedWalEntry {
     is_encrypted: bool,
 }
 
+/// Passphrase KDF parameters carried in a `TEDE` KDF block (edge format level 2).
+///
+/// None of these values is secret. The block is part of the AEAD additional data, so a changed
+/// round count or salt makes decryption fail; no separate MAC is stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeKdfParams {
+    /// KDF id; only [`EDGE_KDF_ID_PBKDF2_SHA256`] is defined.
+    pub kdf_id: u8,
+    /// PBKDF2-HMAC-SHA256 round count.
+    pub rounds: u32,
+    /// Salt, 16 to 32 bytes.
+    pub salt: Vec<u8>,
+}
+
+impl EdgeKdfParams {
+    fn encode_block(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&EDGE_KDF_BLOCK_MAGIC);
+        out.push(EDGE_KDF_BLOCK_VERSION);
+        out.push(self.kdf_id);
+        out.push(self.salt.len() as u8);
+        out.push(0);
+        out.extend_from_slice(&self.rounds.to_le_bytes());
+        out.extend_from_slice(&self.salt);
+    }
+
+    /// Parse and bounds-check the KDF block at the start of `bytes`, returning the parameters
+    /// and the block length. Runs no key derivation.
+    fn parse_block(bytes: &[u8]) -> Result<(Self, usize)> {
+        if bytes.len() < EDGE_KDF_BLOCK_FIXED_BYTES || bytes[0..4] != EDGE_KDF_BLOCK_MAGIC {
+            return Err(corrupt("truncated or invalid .tedge KDF block"));
+        }
+        if bytes[4] != EDGE_KDF_BLOCK_VERSION || bytes[7] != 0 {
+            return Err(corrupt("unsupported .tedge KDF block version"));
+        }
+        let kdf_id = bytes[5];
+        if kdf_id != EDGE_KDF_ID_PBKDF2_SHA256 {
+            return Err(corrupt("unsupported .tedge KDF id"));
+        }
+        let salt_len = usize::from(bytes[6]);
+        if !(xchacha20::MIN_KDF_SALT_LEN..=EDGE_KDF_MAX_SALT_LEN).contains(&salt_len) {
+            return Err(corrupt(".tedge KDF block salt length is out of bounds"));
+        }
+        let rounds = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if !(xchacha20::MIN_KDF_ROUNDS..=EDGE_KDF_MAX_ROUNDS).contains(&rounds) {
+            return Err(corrupt(".tedge KDF block round count is out of bounds"));
+        }
+        let end = EDGE_KDF_BLOCK_FIXED_BYTES + salt_len;
+        if bytes.len() < end {
+            return Err(corrupt("truncated .tedge KDF block salt"));
+        }
+        let salt = bytes[EDGE_KDF_BLOCK_FIXED_BYTES..end].to_vec();
+        Ok((Self { kdf_id, rounds, salt }, end))
+    }
+}
+
 // ── TrajectEdgeDb Main Struct ────────────────────────────────────────────────────────────────────
 
 /// Ultra-compact pure-Rust Local-AI database with universal content-addressed deduplication.
@@ -2149,6 +2226,10 @@ pub struct TrajectEdgeDb {
     encryption_key: Option<EdgeEncryptionKey>,
     wal_encryption_epoch: u64,
     wal_frame_seq: u64,
+    // KDF parameters of the active passphrase key, written as a `TEDE` KDF block when
+    // `edge_format_level` is at least `EDGE_FORMAT_LEVEL_KDF_BLOCK`.
+    edge_kdf: Option<EdgeKdfParams>,
+    edge_format_level: u8,
 
     // Context-Compaction Ledger & Dropped-Entity Forensics (lazy/empty until used)
     compaction_ledger: EdgeCompactionLedger,
@@ -2238,6 +2319,8 @@ impl Clone for TrajectEdgeDb {
             encryption_key: self.encryption_key.clone(),
             wal_encryption_epoch: self.wal_encryption_epoch,
             wal_frame_seq: self.wal_frame_seq,
+            edge_kdf: self.edge_kdf.clone(),
+            edge_format_level: self.edge_format_level,
             compaction_ledger: self.compaction_ledger.clone(),
             flight_recorder: self.flight_recorder.clone(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2315,6 +2398,8 @@ impl TrajectEdgeDb {
             encryption_key: None,
             wal_encryption_epoch: 0,
             wal_frame_seq: 0,
+            edge_kdf: None,
+            edge_format_level: EDGE_FORMAT_LEVEL_DEFAULT,
             compaction_ledger: EdgeCompactionLedger::new(),
             #[cfg(not(target_arch = "wasm32"))]
             recorder_dirty: false,
@@ -2347,6 +2432,11 @@ impl TrajectEdgeDb {
     /// Derive and activate a 256-bit XChaCha20-Poly1305 encryption key from `(passphrase, salt)`
     /// using RFC 2898 PBKDF2-HMAC-SHA256 (`600,000` iterations).
     /// Rejects empty passphrases or salts shorter than 16 bytes.
+    ///
+    /// At edge format level 1 (the default) the snapshot stores no KDF parameters, so the
+    /// application must keep the salt. At level 2 the salt must be at most 32 bytes, and the
+    /// KDF id, round count and salt are written as a KDF block into every snapshot this key
+    /// seals, so [`Self::open_with_passphrase`] needs only the passphrase.
     pub fn set_encryption_passphrase(&mut self, passphrase: &str, salt: &[u8]) -> Result<()> {
         if passphrase.is_empty() {
             return Err(inv_arg("encryption passphrase must not be empty"));
@@ -2354,14 +2444,83 @@ impl TrajectEdgeDb {
         if salt.len() < xchacha20::MIN_KDF_SALT_LEN {
             return Err(inv_arg("encryption salt must be at least 16 bytes"));
         }
+        let kdf = if self.edge_format_level >= EDGE_FORMAT_LEVEL_KDF_BLOCK {
+            if salt.len() > EDGE_KDF_MAX_SALT_LEN {
+                return Err(inv_arg(
+                    "encryption salt must be at most 32 bytes at edge format level 2",
+                ));
+            }
+            Some(EdgeKdfParams {
+                kdf_id: EDGE_KDF_ID_PBKDF2_SHA256,
+                rounds: xchacha20::DEFAULT_KDF_ROUNDS,
+                salt: salt.to_vec(),
+            })
+        } else {
+            None
+        };
         let mut derived = xchacha20::derive_edge_key_from_passphrase(
             passphrase.as_bytes(),
             salt,
             xchacha20::DEFAULT_KDF_ROUNDS,
         );
-        let res = self.set_encryption_key(derived);
+        let res = self.rotate_encryption_key_with_kdf(derived, kdf);
         xchacha20::zeroize_bytes(&mut derived);
         res
+    }
+
+    /// Like [`Self::set_encryption_passphrase`], with a 16-byte salt taken from the platform
+    /// CSPRNG (on bare `wasm32`, call `seed_edge_entropy` first; without entropy this fails).
+    ///
+    /// Requires edge format level 2, because only the level-2 KDF block stores the salt: a
+    /// level-1 file would hold no salt, and releases that predate the block could not open it.
+    pub fn set_encryption_passphrase_with_generated_salt(&mut self, passphrase: &str) -> Result<()> {
+        if self.edge_format_level < EDGE_FORMAT_LEVEL_KDF_BLOCK {
+            return Err(inv_arg(
+                "a generated encryption salt needs edge format level 2; call set_edge_format_level(2) or pass a salt",
+            ));
+        }
+        let random = xchacha20::generate_nonce_24_with_context(None, b"trajectdb-edge-kdf-salt-v1", 0)?;
+        self.set_encryption_passphrase(passphrase, &random[..xchacha20::MIN_KDF_SALT_LEN])
+    }
+
+    /// Choose the `.tedge` format level of snapshots this handle writes.
+    ///
+    /// - Level 1 (the default) writes the `TEDE` layout that earlier releases read. A
+    ///   passphrase-encrypted snapshot stores no KDF parameters.
+    /// - Level 2 also writes a KDF block (KDF id, round count and salt, covered by the AEAD
+    ///   additional data) into snapshots sealed by a passphrase key set at level 2. Releases
+    ///   that predate the block refuse these files.
+    ///
+    /// Opening a snapshot that carries a KDF block sets level 2 on the new handle, so saving
+    /// it again keeps the block.
+    ///
+    /// Lowering the level to 1 is refused while the active key came from a passphrase set at
+    /// level 2 (or read from a KDF block): a level-1 file stores no salt, and a generated salt
+    /// exists only in that block. Rotate to a raw key with [`Self::rotate_encryption_key`] (or
+    /// call [`Self::clear_encryption_key`]) first, then set level 1 and, if wanted, a passphrase
+    /// with a salt the application keeps.
+    pub fn set_edge_format_level(&mut self, level: u8) -> Result<()> {
+        if !(EDGE_FORMAT_LEVEL_DEFAULT..=EDGE_FORMAT_LEVEL_KDF_BLOCK).contains(&level) {
+            return Err(inv_arg("edge format level must be 1 or 2"));
+        }
+        if level < EDGE_FORMAT_LEVEL_KDF_BLOCK && self.edge_kdf.is_some() {
+            return Err(inv_arg(
+                "cannot set edge format level 1 while the active key comes from a level-2 passphrase: level 1 stores no salt; rotate to a raw key first, then set level 1 and a passphrase with a salt you keep",
+            ));
+        }
+        self.edge_format_level = level;
+        Ok(())
+    }
+
+    /// The `.tedge` format level of snapshots this handle writes.
+    pub fn edge_format_level(&self) -> u8 {
+        self.edge_format_level
+    }
+
+    /// KDF parameters of the active key: set when the passphrase was applied at format level 2
+    /// or read from a snapshot's KDF block. `None` for raw keys and level-1 passphrases.
+    pub fn encryption_kdf_params(&self) -> Option<&EdgeKdfParams> {
+        self.edge_kdf.as_ref()
     }
 
     /// Clear and volatile-zeroize the active encryption key (including on the flight recorder).
@@ -2370,6 +2529,7 @@ impl TrajectEdgeDb {
             xchacha20::zeroize_bytes(k.0.as_mut());
         }
         self.encryption_key = None;
+        self.edge_kdf = None;
         self.flight_recorder.rotate_encryption_key(None);
     }
 
@@ -2406,7 +2566,20 @@ impl TrajectEdgeDb {
     /// On error before the new snapshot is renamed, the old key stays active. An error
     /// after rename leaves the new key active but durability unconfirmed. Keep both keys
     /// until a successful retry or reopen establishes which snapshot survived.
+    /// A raw key has no KDF parameters, so snapshots it seals carry no KDF block.
     pub fn rotate_encryption_key(&mut self, mut new_key: [u8; 32]) -> Result<()> {
+        let res = self.rotate_encryption_key_with_kdf(new_key, None);
+        xchacha20::zeroize_bytes(&mut new_key);
+        res
+    }
+
+    // `kdf` replaces the recorded KDF parameters together with the key, and is rolled back
+    // with it when the rewrite fails before the new snapshot is installed.
+    fn rotate_encryption_key_with_kdf(
+        &mut self,
+        mut new_key: [u8; 32],
+        kdf: Option<EdgeKdfParams>,
+    ) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         let drained = match self.checkpoint_before_rotation() {
             Ok(drained) => drained,
@@ -2418,6 +2591,7 @@ impl TrajectEdgeDb {
         #[cfg(target_arch = "wasm32")]
         let drained = false;
         let old_key = self.encryption_key.take();
+        let old_kdf = std::mem::replace(&mut self.edge_kdf, kdf);
         let old_epoch = self.wal_encryption_epoch;
         self.flight_recorder
             .rotate_encryption_key(Some(FlightEncryptionKey::from_bytes(new_key)));
@@ -2444,6 +2618,7 @@ impl TrajectEdgeDb {
                 .map(|k| FlightEncryptionKey::from_bytes(*k.0));
             self.flight_recorder.rotate_encryption_key(rollback_fr);
             self.encryption_key = old_key;
+            self.edge_kdf = old_kdf;
             self.wal_encryption_epoch = old_epoch;
             return Err(e);
         }
@@ -4569,9 +4744,15 @@ impl TrajectEdgeDb {
     /// When an encryption key is configured (`is_encrypted() == true`), emits an authenticated
     /// `TEDE` v1 XChaCha20-Poly1305 envelope wrapping the canonical `TEDG` snapshot.
     /// Otherwise emits plaintext `TEDG` v2 (`TEDG\x02`, raw length, CRC32C checksum, LZ4 payload).
+    /// At edge format level 2, a key set from a passphrase also writes the `TEDE` KDF block
+    /// (see [`Self::set_edge_format_level`]); at level 1 the envelope is unchanged.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         if let Some(ref enc_key) = self.encryption_key {
-            self.export_snapshot_bytes_encrypted(enc_key.0.as_ref())
+            let kdf = self
+                .edge_kdf
+                .as_ref()
+                .filter(|_| self.edge_format_level >= EDGE_FORMAT_LEVEL_KDF_BLOCK);
+            self.export_snapshot_bytes_encrypted_inner(enc_key.0.as_ref(), kdf)
         } else {
             self.to_plaintext_bytes_inner(false)
         }
@@ -4587,12 +4768,32 @@ impl TrajectEdgeDb {
     ///
     /// Wire format:
     /// `[b"TEDE" (4B)][version: u16 LE = 1][flags: u16 LE = 0][nonce: 24B][xchacha20_poly1305(inner_tedg, aad = header[0..32])]`
+    ///
+    /// This export never writes a KDF block, whatever the edge format level.
     pub fn export_snapshot_bytes_encrypted(&self, key: &[u8; 32]) -> Result<Vec<u8>> {
+        self.export_snapshot_bytes_encrypted_inner(key, None)
+    }
+
+    // With `kdf`, sets `EDGE_ENCRYPTED_FLAG_KDF_BLOCK` and appends the KDF block after the
+    // 32-byte header; the AEAD additional data is the whole header including the block.
+    // Without it, the output is the `TEDE` v1 layout documented above, byte for byte.
+    fn export_snapshot_bytes_encrypted_inner(
+        &self,
+        key: &[u8; 32],
+        kdf: Option<&EdgeKdfParams>,
+    ) -> Result<Vec<u8>> {
         let mut inner = self.to_plaintext_bytes_inner(true)?;
-        let mut hdr = [0u8; EDGE_ENCRYPTED_HEADER_BYTES];
-        hdr[0..4].copy_from_slice(&EDGE_ENCRYPTED_MAGIC);
-        hdr[4..6].copy_from_slice(&EDGE_ENCRYPTED_VERSION.to_le_bytes());
-        hdr[6..8].copy_from_slice(&0u16.to_le_bytes());
+        let flags = if kdf.is_some() {
+            EDGE_ENCRYPTED_FLAG_KDF_BLOCK
+        } else {
+            0u16
+        };
+        let mut hdr = Vec::with_capacity(
+            EDGE_ENCRYPTED_HEADER_BYTES + EDGE_KDF_BLOCK_FIXED_BYTES + EDGE_KDF_MAX_SALT_LEN,
+        );
+        hdr.extend_from_slice(&EDGE_ENCRYPTED_MAGIC);
+        hdr.extend_from_slice(&EDGE_ENCRYPTED_VERSION.to_le_bytes());
+        hdr.extend_from_slice(&flags.to_le_bytes());
 
         let nonce = match xchacha20::generate_nonce_24_with_context(
             Some(key),
@@ -4605,13 +4806,16 @@ impl TrajectEdgeDb {
                 return Err(e);
             }
         };
-        hdr[8..32].copy_from_slice(&nonce);
+        hdr.extend_from_slice(&nonce);
+        if let Some(kdf) = kdf {
+            kdf.encode_block(&mut hdr);
+        }
 
         let ct_and_tag = xchacha20::xchacha20_poly1305_encrypt(key, &nonce, &hdr, &inner);
         xchacha20::zeroize_bytes(&mut inner);
 
-        let mut out = Vec::with_capacity(EDGE_ENCRYPTED_HEADER_BYTES + ct_and_tag.len());
-        out.extend_from_slice(&hdr);
+        let mut out = hdr;
+        out.reserve(ct_and_tag.len());
         out.extend_from_slice(&ct_and_tag);
         Ok(out)
     }
@@ -4930,11 +5134,50 @@ impl TrajectEdgeDb {
     /// - Encrypted `TEDE` with wrong key / tampered header, nonce, ciphertext, or tag -> **FAIL CLOSED** (`DbError::Corruption`).
     /// - Plaintext `TEDG` with `key = Some(_)` -> **FAIL CLOSED** (`DbError::PermissionDenied`, blocks downgrade).
     /// - Plaintext `TEDG` with `key = None` -> 100% backward compatible v1/v2 decode.
+    /// - Encrypted `TEDE` with a KDF block (edge format level 2) -> the block is bounds-checked
+    ///   and authenticated with the header; the returned handle keeps it and writes at level 2.
     pub fn from_snapshot_bytes_with_key(bytes: &[u8], mut key: Option<[u8; 32]>) -> Result<Self> {
         let res = Self::from_snapshot_bytes_with_key_inner(bytes, key.as_ref());
         if let Some(ref mut k) = key {
             xchacha20::zeroize_bytes(k);
         }
+        res
+    }
+
+    /// Restore an encrypted snapshot written at edge format level 2 using only the passphrase:
+    /// the salt and round count come from the snapshot's KDF block. The KDF id, round count and
+    /// salt length are checked against fixed bounds before any key derivation. A snapshot
+    /// without a KDF block is refused with `InvalidArgument`; derive its key from the
+    /// application's salt and use [`Self::from_snapshot_bytes_with_key`]. A wrong passphrase or
+    /// a changed block fails closed with `Corruption`.
+    pub fn from_snapshot_bytes_with_passphrase(bytes: &[u8], passphrase: &str) -> Result<Self> {
+        if passphrase.is_empty() {
+            return Err(inv_arg("encryption passphrase must not be empty"));
+        }
+        if bytes.len() < EDGE_ENCRYPTED_HEADER_BYTES || bytes[0..4] != EDGE_ENCRYPTED_MAGIC {
+            return Err(inv_arg("passphrase open needs an encrypted .tedge snapshot"));
+        }
+        if u16::from_le_bytes([bytes[4], bytes[5]]) != EDGE_ENCRYPTED_VERSION {
+            return Err(corrupt("unsupported encrypted .tedge TEDE version"));
+        }
+        if u16::from_le_bytes([bytes[6], bytes[7]]) != EDGE_ENCRYPTED_FLAG_KDF_BLOCK {
+            return Err(inv_arg(
+                "encrypted .tedge snapshot has no KDF block; open it with the key derived from the application's salt",
+            ));
+        }
+        // The keyed reader's size checks, run here before the costly key derivation.
+        let max_len = MAX_EDGE_SNAPSHOT_BYTES + 1024 + EDGE_ENCRYPTED_HEADER_BYTES + xchacha20::TAG_LEN;
+        if bytes.len() > max_len {
+            return Err(too_large("encrypted .tedge snapshot exceeds safety cap"));
+        }
+        let (kdf, block_len) = EdgeKdfParams::parse_block(&bytes[EDGE_ENCRYPTED_HEADER_BYTES..])?;
+        if bytes.len() < EDGE_ENCRYPTED_HEADER_BYTES + block_len + xchacha20::TAG_LEN {
+            return Err(corrupt("truncated encrypted TEDE .tedge snapshot"));
+        }
+        let mut key =
+            xchacha20::derive_edge_key_from_passphrase(passphrase.as_bytes(), &kdf.salt, kdf.rounds);
+        let res = Self::from_snapshot_bytes_with_key(bytes, Some(key));
+        xchacha20::zeroize_bytes(&mut key);
         res
     }
 
@@ -4959,13 +5202,23 @@ impl TrajectEdgeDb {
                 return Err(corrupt("unsupported encrypted .tedge TEDE version"));
             }
             let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-            if flags != 0 {
-                return Err(corrupt("unsupported encrypted .tedge TEDE flags"));
+            let (kdf, header_len) = match flags {
+                0 => (None, EDGE_ENCRYPTED_HEADER_BYTES),
+                EDGE_ENCRYPTED_FLAG_KDF_BLOCK => {
+                    let (params, block_len) =
+                        EdgeKdfParams::parse_block(&bytes[EDGE_ENCRYPTED_HEADER_BYTES..])?;
+                    (Some(params), EDGE_ENCRYPTED_HEADER_BYTES + block_len)
+                }
+                _ => return Err(corrupt("unsupported encrypted .tedge TEDE flags")),
+            };
+            if bytes.len() < header_len + xchacha20::TAG_LEN {
+                return Err(corrupt("truncated encrypted TEDE .tedge snapshot"));
             }
-            let aad = &bytes[0..EDGE_ENCRYPTED_HEADER_BYTES];
+            // The KDF block, when present, is authenticated as part of the header.
+            let aad = &bytes[0..header_len];
             let mut nonce = [0u8; 24];
             nonce.copy_from_slice(&bytes[8..32]);
-            let ct_and_tag = &bytes[EDGE_ENCRYPTED_HEADER_BYTES..];
+            let ct_and_tag = &bytes[header_len..];
 
             let mut inner = xchacha20::xchacha20_poly1305_decrypt(k, &nonce, aad, ct_and_tag)?;
             let parsed = Self::from_plaintext_bytes_inner(&inner, true);
@@ -4976,6 +5229,11 @@ impl TrajectEdgeDb {
                 .rotate_encryption_key(Some(FlightEncryptionKey::from_bytes(*k)));
             db.encryption_key = Some(EdgeEncryptionKey(Box::new(*k)));
             db.wal_encryption_epoch = if persisted_epoch > 0 { persisted_epoch } else { 1 };
+            // A snapshot written with a KDF block keeps it when this handle saves again.
+            if kdf.is_some() {
+                db.edge_format_level = EDGE_FORMAT_LEVEL_KDF_BLOCK;
+            }
+            db.edge_kdf = kdf;
             return Ok(db);
         }
 
@@ -5643,6 +5901,14 @@ impl TrajectEdgeDb {
         let res = Self::from_snapshot_bytes_with_key(&bytes, Some(key));
         xchacha20::zeroize_bytes(&mut key);
         res
+    }
+
+    /// Open an encrypted `.tedge` snapshot file written at edge format level 2 using only the
+    /// passphrase. See [`Self::from_snapshot_bytes_with_passphrase`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_with_passphrase(path: impl AsRef<Path>, passphrase: &str) -> Result<Self> {
+        let bytes = read_snapshot_file_bounded(path.as_ref())?;
+        Self::from_snapshot_bytes_with_passphrase(&bytes, passphrase)
     }
 
     /// Export all local spans as newline-delimited JSON (NDJSON) for cloud TrajectDB sync.
@@ -12205,6 +12471,39 @@ fn eval_select_agg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A level-1 passphrase snapshot decrypts with the reader steps of the release before the
+    /// KDF block: version 1 and flags 0 are required, the 32-byte header is the additional
+    /// data and the ciphertext starts at byte 32. This covers the encrypted envelope only; the
+    /// inner `TEDG` snapshot is parsed with the current reader.
+    #[test]
+    fn edge_level1_passphrase_snapshot_opens_with_previous_release_envelope_reader() {
+        let salt = [0x42u8; 16];
+        let mut db = TrajectEdgeDb::new();
+        let blob = db.put_blob(b"level-one-envelope").unwrap();
+        db.set_encryption_passphrase("strong-passphrase", &salt).unwrap();
+        let bytes = db.to_bytes().unwrap();
+
+        assert_eq!(&bytes[0..4], &EDGE_ENCRYPTED_MAGIC);
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), EDGE_ENCRYPTED_VERSION);
+        assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 0, "previous readers require flags 0");
+        let key = xchacha20::derive_edge_key_from_passphrase(
+            b"strong-passphrase",
+            &salt,
+            xchacha20::DEFAULT_KDF_ROUNDS,
+        );
+        let mut nonce = [0u8; 24];
+        nonce.copy_from_slice(&bytes[8..32]);
+        let inner = xchacha20::xchacha20_poly1305_decrypt(
+            &key,
+            &nonce,
+            &bytes[0..EDGE_ENCRYPTED_HEADER_BYTES],
+            &bytes[EDGE_ENCRYPTED_HEADER_BYTES..],
+        )
+        .expect("the previous release's envelope reader must decrypt a level-1 snapshot");
+        let reopened = TrajectEdgeDb::from_plaintext_bytes_inner(&inner, true).unwrap();
+        assert_eq!(reopened.get_blob(&blob).unwrap(), b"level-one-envelope");
+    }
 
     #[test]
     fn test_merkle_prefix_dedup_and_kv_cache_cliff() {

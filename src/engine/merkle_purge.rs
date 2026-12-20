@@ -419,12 +419,27 @@ impl MerklePurgeTarget<'_> {
                 }
             }
         }
+        // Chunks the user pushed through edge sync. Journal them with the purge
+        // first, then drop the user's records, so a crash in between leaves them
+        // protected and the WAL replay of this purge finishes the erasure. A
+        // replay only drops records written before the purge's own LSN.
+        let edge_owner = match self {
+            Self::User(uid) => Some(MerkleDagStore::edge_owner_digest(uid)),
+            Self::Trace(_) => None,
+        };
+        let edge_before = recovery.map(|(_, cursor)| cursor);
+        if let Some(owner) = &edge_owner {
+            purge.roots.chunks.extend(merkle.edge_owner_hashes(owner, edge_before));
+        }
         merkle.queue_purge(
             purge.roots,
             &purge.traces,
             purge.deleted_heads,
             purge.shared_heads,
         )?;
+        if let Some(owner) = &edge_owner {
+            merkle.release_edge_owner(owner, edge_before)?;
+        }
         // Revoke before losing the last mapping from an asset key to its hash.
         // Media assets and media tracks themselves are tombstoned by `eval_lsm.apply_purge` /
         // `replay_purge` using the V3 per-key erasure versions.

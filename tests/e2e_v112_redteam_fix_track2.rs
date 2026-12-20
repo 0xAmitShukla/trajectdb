@@ -958,6 +958,350 @@ fn reader_rejects_invalid_checkpoint_successors_until_a_valid_refresh() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// The reader section of the deployment guide states the checkpoint keys, that a tag is one-way
+/// and that a storage node's database belongs to one Raft group, as the two tests above show.
+#[test]
+fn reader_docs_state_checkpoint_fields_one_way_tags_and_group_ownership() {
+    let doc = include_str!("../docs/operations/production-deployment.md");
+    for needle in [
+        "**Checkpoint fields.**",
+        "`raft_shard_id`, a JSON number, and `raft_applied_index`, a decimal string",
+        "A manifest carries both keys or neither.",
+        "copy the checkpoint of the manifest they replace without changing it",
+        "**Tags are one-way.**",
+        "A writer cannot re-tag a prefix.",
+        "**Group ownership on a storage node.**",
+        "applies no entry and records no result for any entry",
+    ] {
+        assert!(doc.contains(needle), "production-deployment.md must state: {needle}");
+    }
+    // Re-publishing from the writer is not a way to change a tag.
+    assert!(!doc.contains("re-tagging means re-publishing"));
+}
+
+/// The freshness time in a manifest checkpoint (`raft_checkpoint_ns`) round-trips, is ignored by
+/// checkpoint equality, and reaches clients as `X-TrajectDB-Checkpoint-Age-Ms`. A manifest from an
+/// earlier writer has no time, and the reader then sends no age.
+#[test]
+fn reader_reports_checkpoint_age_from_the_published_capture_time() {
+    use trajectdb::server::http::{handle_request_with_shards, HttpRequest};
+    use trajectdb::storage::compactor::RaftCheckpoint;
+
+    let now_ns = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let mut manifest = ObjectStoreManifest::empty("writer");
+    manifest.epoch = 1;
+    manifest.raft_checkpoint =
+        Some(RaftCheckpoint { shard_id: 0, applied_index: 5, captured_ns: 1_234_567 });
+    let decoded = ObjectStoreManifest::from_json_bytes(&manifest.to_json_bytes()).unwrap();
+    assert_eq!(decoded.raft_checkpoint.map(|cp| cp.captured_ns), Some(1_234_567));
+    let untimed = RaftCheckpoint { shard_id: 0, applied_index: 5, captured_ns: 0 };
+    assert_eq!(decoded.raft_checkpoint, Some(untimed), "equality ignores the time");
+    manifest.raft_checkpoint = Some(untimed);
+    assert!(!String::from_utf8(manifest.to_json_bytes()).unwrap().contains("raft_checkpoint_ns"));
+
+    let dir = unique_temp_dir("reader_checkpoint_age");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let catalog = ManifestCatalog::new(Arc::clone(&store), "replica");
+    let publish = |epoch: u64, fields: &str| {
+        let manifest = format!(r#"{{"epoch":{epoch},{fields}"segments":[]}}"#);
+        store.put(&catalog.manifest_key(epoch), manifest.as_bytes()).unwrap();
+        store.put(&catalog.latest_hint_key(), epoch.to_string().as_bytes()).unwrap();
+    };
+    let two_seconds_ago = now_ns() - 2_000_000_000;
+    publish(
+        1,
+        &format!(r#""raft_shard_id":0,"raft_applied_index":"5","raft_checkpoint_ns":"{two_seconds_ago}","#),
+    );
+    let mut cfg = DbConfig::new(&dir).with_read_only(true);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_prefix = "replica".into();
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+    let mounts = HashMap::from([(0, Arc::clone(&db))]);
+    let req = HttpRequest {
+        method: "POST".into(),
+        path: "/api/v1/query".into(),
+        query: String::new(),
+        headers: HashMap::from([("x-trajectdb-target-shard".into(), "0".into())]),
+        body: br#"{"query":"SELECT count(*) FROM spans"}"#.to_vec(),
+    };
+    let age_header = || {
+        let resp = handle_request_with_shards(&db, Some(&mounts), &req);
+        assert_eq!(resp.status, 200);
+        resp.extra_headers
+            .iter()
+            .find(|(k, _)| k == "X-TrajectDB-Checkpoint-Age-Ms")
+            .map(|(_, v)| v.parse::<u64>().unwrap())
+    };
+    let age = age_header().expect("a timed checkpoint reports its age");
+    assert!((2_000..120_000).contains(&age), "age {age} ms");
+    // A later manifest from a writer that recorded no time: the reader sends no age.
+    publish(2, r#""raft_shard_id":0,"raft_applied_index":"6","#);
+    assert_eq!(db.refresh_object_store_manifest().unwrap(), 2);
+    assert_eq!(age_header(), None);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A storage node's flush publishes, with its checkpoint, the time it received the leader's
+/// commit index that its apply pass has since reached.
+#[test]
+fn guarded_writer_publishes_the_time_it_caught_up_with_its_checkpoint() {
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+    use trajectdb::cluster::raft::{AppendEntriesReq, RaftLogEntry};
+
+    let dir = unique_temp_dir("writer_checkpoint_time");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let mut cfg = DbConfig::new(dir.join("db"));
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = "pod-0".into();
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+    db.set_multi_raft_replica_guard(true);
+    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        0, 1, "127.0.0.1:7301", HashMap::from([(2, "127.0.0.1:7302".into())]),
+        dir.join("raft"), Arc::clone(&db),
+    ))
+    .unwrap();
+    let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let span = make_span(TraceId::new_random(), SpanId::new_random(), "test", 1);
+    let append = AppendEntriesReq {
+        term: 1, leader_id: 2, prev_log_index: 0, prev_log_term: 0, leader_commit: 1,
+        entries: vec![RaftLogEntry {
+            index: 1, term: 1, command: MultiRaftCmd::from_spans(1, &[span]).to_bytes(),
+        }],
+    };
+    assert!(group.handle_append_entries(&append).unwrap().success);
+    assert_eq!(group.last_applied_index(), 1);
+    db.flush().unwrap();
+    let published = ManifestCatalog::new(Arc::clone(&store), "pod-0")
+        .load_latest()
+        .unwrap()
+        .and_then(|m| m.raft_checkpoint)
+        .expect("the flush publishes a checkpoint");
+    let after = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    assert_eq!((published.shard_id, published.applied_index), (0, 1));
+    assert!(
+        (before..=after).contains(&published.captured_ns),
+        "captured {} not within [{before}, {after}]",
+        published.captured_ns
+    );
+    drop(group);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A storage node that flushes while it is still catching up with its leader publishes its
+/// checkpoint without a time, so a reader of that prefix reports no age instead of a fresh one.
+/// The time appears once the node has applied the leader's commit index.
+#[test]
+fn guarded_writer_flushing_during_catch_up_publishes_no_fresh_time() {
+    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+    use trajectdb::cluster::raft::{AppendEntriesReq, RaftLogEntry};
+
+    let dir = unique_temp_dir("writer_checkpoint_catch_up");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let mut cfg = DbConfig::new(dir.join("db"));
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = "pod-1".into();
+    let db = Arc::new(TrajectDb::open(cfg).unwrap());
+    db.set_multi_raft_replica_guard(true);
+    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        0, 1, "127.0.0.1:7303", HashMap::from([(2, "127.0.0.1:7304".into())]),
+        dir.join("raft"), Arc::clone(&db),
+    ))
+    .unwrap();
+    let entry = |index: u64| RaftLogEntry {
+        index,
+        term: 1,
+        command: MultiRaftCmd::from_spans(
+            1,
+            &[make_span(TraceId::new_random(), SpanId::new_random(), "test", index)],
+        )
+        .to_bytes(),
+    };
+    let published = || {
+        ManifestCatalog::new(Arc::clone(&store), "pod-1")
+            .load_latest()
+            .unwrap()
+            .and_then(|m| m.raft_checkpoint)
+            .expect("the flush publishes a checkpoint")
+    };
+
+    // The leader has committed 8 entries; the first batch carries 1..3.
+    let append = AppendEntriesReq {
+        term: 1, leader_id: 2, prev_log_index: 0, prev_log_term: 0, leader_commit: 8,
+        entries: (1..=3).map(entry).collect(),
+    };
+    assert!(group.handle_append_entries(&append).unwrap().success);
+    assert_eq!(group.last_applied_index(), 3);
+    db.flush().unwrap();
+    let during = published();
+    assert_eq!((during.shard_id, during.applied_index), (0, 3));
+    assert_eq!(during.captured_ns, 0, "a flush during catch-up publishes no time");
+
+    let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let append = AppendEntriesReq {
+        term: 1, leader_id: 2, prev_log_index: 3, prev_log_term: 1, leader_commit: 8,
+        entries: (4..=8).map(entry).collect(),
+    };
+    assert!(group.handle_append_entries(&append).unwrap().success);
+    let after = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    assert_eq!(group.last_applied_index(), 8);
+    db.flush().unwrap();
+    let caught_up = published();
+    assert_eq!(caught_up.applied_index, 8);
+    assert!(
+        (before..=after).contains(&caught_up.captured_ns),
+        "captured {} not within [{before}, {after}]",
+        caught_up.captured_ns
+    );
+    drop(group);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Under a staleness bound a Multi-Raft coordinator discards a reader reply that is older than
+/// the bound, or carries no age, when the shard leader's commit index cannot confirm it: it
+/// falls back to the writer under `prefer_readers` and answers 503 under `readers_only`. A reply
+/// at Raft index 0 is discarded whatever its age, a reply within the bound is served by the
+/// reader, and both outcomes are recorded in the checkpoint-age histogram. The request header
+/// tightens the bound and a malformed one is refused.
+#[test]
+fn coordinator_discards_reader_replies_older_than_the_staleness_bound() {
+    let dir = unique_temp_dir("reader_staleness_bound");
+    let db0 = TrajectDb::open(DbConfig::new(dir.join("s0"))).unwrap();
+    let (tid, sid) = (TraceId::new_random(), SpanId::new_random());
+    db0.ingest_spans(vec![make_span(tid, sid, "gpt-4o", 0)]).unwrap();
+    let srv0 = spawn_server_with_config(db0.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+    let writer = format!("http://{}", srv0.addr);
+    let mut ring = ConsistentHashRing::new(16);
+    ring.add_shard(0, vec![writer.clone()]);
+    // Nothing listens on the Raft address, so no leader commit index can exempt a reply.
+    let topology = HashMap::from([(
+        0u32,
+        vec![ShardReplicaEndpoint::new(1, 0, writer.clone(), "127.0.0.1:1".to_string())],
+    )]);
+
+    // `None` sends no age header, as a reader whose writer runs an earlier release.
+    let reader_age_ms: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(Some(60_000)));
+    let reader_index = Arc::new(AtomicU64::new(3));
+    let (age_c, index_c) = (reader_age_ms.clone(), reader_index.clone());
+    let mock_reader = MockHttpServer::spawn(move |_method, path, _hdrs, _body| {
+        if path == "/readyz" {
+            return (200, vec![], r#"{"ready":true}"#.into());
+        }
+        let mut headers = vec![
+            ("X-TrajectDB-Served-Shard".to_string(), "0".to_string()),
+            ("X-TrajectDB-Raft-Index".to_string(), index_c.load(Ordering::Relaxed).to_string()),
+        ];
+        if let Some(age) = *age_c.lock().unwrap() {
+            headers.push(("X-TrajectDB-Checkpoint-Age-Ms".to_string(), age.to_string()));
+        }
+        let body = r#"{"columns":["trace_id","span_id"],"rows":[{"trace_id":"from-reader","span_id":"from-reader"}],"row_count":1}"#;
+        (200, headers, body.into())
+    });
+
+    let coordinator = |policy: ReadRoutingPolicy, bound_ms: u64| {
+        let cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_read_routing_policy(policy)
+            .with_reader_pool(vec![format!("http://{}", mock_reader.addr)])
+            .with_multi_raft_router(Arc::new(ShardLeaderRouter::with_replicas(
+                topology.clone(),
+                None,
+                "localhost",
+            )))
+            .with_reader_max_staleness_ms(bound_ms);
+        spawn_coordinator_with_config(ring.clone(), cfg).unwrap()
+    };
+    const QUERY: &str = r#"{"query":"SELECT trace_id, span_id FROM spans"}"#;
+    let query = |addr: &str, extra: &[(&str, &str)]| {
+        let mut headers = vec![("Content-Type", "application/json")];
+        headers.extend_from_slice(extra);
+        http_req(addr, "POST", "/api/v1/query", &headers, QUERY)
+    };
+    let assert_writer_rows = |body: &str| {
+        let result = json::parse(body).unwrap();
+        let rows = result.get("rows").unwrap().as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{body}");
+        assert_eq!(rows[0].get("trace_id").unwrap().as_str(), Some(tid.to_hex().as_str()));
+        assert_eq!(rows[0].get("span_id").unwrap().as_str(), Some(sid.to_hex().as_str()));
+    };
+
+    // prefer_readers with a 1 s bound: a 60 s old reply is discarded and the writer answers.
+    let coord = coordinator(ReadRoutingPolicy::PreferReaders, 1_000);
+    let (code, body) = query(&coord.addr, &[]);
+    assert_eq!(code, 200, "{body}");
+    assert_writer_rows(&body);
+    let state = coord.state();
+    assert_eq!(state.reader_stale_replies.load(Ordering::Relaxed), 1);
+    assert_eq!(state.reader_fallback_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(state.reader_routed_queries.load(Ordering::Relaxed), 0);
+    // A reply with no age (an earlier release) and index zero is not served either.
+    *reader_age_ms.lock().unwrap() = None;
+    reader_index.store(0, Ordering::Relaxed);
+    let (code, body) = query(&coord.addr, &[]);
+    assert_eq!(code, 200, "{body}");
+    assert_writer_rows(&body);
+    assert_eq!(state.reader_stale_replies.load(Ordering::Relaxed), 2);
+    assert_eq!(state.reader_fallback_queries.load(Ordering::Relaxed), 2);
+    let (code, _) = query(&coord.addr, &[("X-TrajectDB-Max-Staleness", "soon")]);
+    assert_eq!(code, 400, "a malformed bound header is refused");
+    // A fresh age at Raft index 0 is not served either: index 0 shows no applied entry.
+    *reader_age_ms.lock().unwrap() = Some(10);
+    reader_index.store(0, Ordering::Relaxed);
+    let (code, body) = query(&coord.addr, &[]);
+    assert_eq!(code, 200, "{body}");
+    assert_writer_rows(&body);
+    assert_eq!(state.reader_stale_replies.load(Ordering::Relaxed), 3);
+    assert_eq!(state.reader_fallback_queries.load(Ordering::Relaxed), 3);
+    // A reply within the bound at a nonzero index is served by the reader.
+    *reader_age_ms.lock().unwrap() = Some(200);
+    reader_index.store(3, Ordering::Relaxed);
+    let (code, body) = query(&coord.addr, &[]);
+    assert_eq!(code, 200, "{body}");
+    assert!(!body.contains(tid.to_hex().as_str()), "the reader, not the writer, must answer: {body}");
+    assert_eq!(state.reader_routed_queries.load(Ordering::Relaxed), 1);
+    assert_eq!(state.reader_stale_replies.load(Ordering::Relaxed), 3);
+    assert_eq!(state.reader_fallback_queries.load(Ordering::Relaxed), 3);
+    // The age histogram: served 200 ms; discarded 60 s and 10 ms (the reply with no age is not
+    // observed).
+    let metrics = http_req(&coord.addr, "GET", "/metrics", &[], "").1;
+    for line in [
+        "trajectdb_reader_checkpoint_age_seconds_count{outcome=\"served\"} 1",
+        "trajectdb_reader_checkpoint_age_seconds_bucket{outcome=\"served\",le=\"0.1\"} 0",
+        "trajectdb_reader_checkpoint_age_seconds_bucket{outcome=\"served\",le=\"0.5\"} 1",
+        "trajectdb_reader_checkpoint_age_seconds_count{outcome=\"discarded\"} 2",
+        "trajectdb_reader_checkpoint_age_seconds_bucket{outcome=\"discarded\",le=\"0.1\"} 1",
+        "trajectdb_reader_checkpoint_age_seconds_bucket{outcome=\"discarded\",le=\"30\"} 1",
+        "trajectdb_reader_checkpoint_age_seconds_bucket{outcome=\"discarded\",le=\"60\"} 2",
+    ] {
+        assert!(metrics.contains(line), "missing `{line}` in:\n{metrics}");
+    }
+    coord.stop();
+
+    // readers_only: the stale reply is refused with 503 instead of a writer fallback.
+    *reader_age_ms.lock().unwrap() = Some(60_000);
+    reader_index.store(3, Ordering::Relaxed);
+    let coord = coordinator(ReadRoutingPolicy::ReadersOnly, 1_000);
+    let (code, body) = query(&coord.addr, &[]);
+    assert_eq!(code, 503, "{body}");
+    assert!(body.contains("staleness bound"), "{body}");
+    assert_eq!(coord.state().reader_fallback_queries.load(Ordering::Relaxed), 0);
+    coord.stop();
+
+    // No coordinator bound: the request header sets one, which the same reply exceeds.
+    let coord = coordinator(ReadRoutingPolicy::PreferReaders, 0);
+    let (code, body) = query(&coord.addr, &[("X-TrajectDB-Max-Staleness", "1000")]);
+    assert_eq!(code, 200, "{body}");
+    assert_writer_rows(&body);
+    assert_eq!(coord.state().reader_stale_replies.load(Ordering::Relaxed), 1);
+    let metrics = http_req(&coord.addr, "GET", "/metrics", &[], "").1;
+    assert!(metrics.contains("trajectdb_reader_stale_replies_total 1"), "{metrics}");
+    coord.stop();
+
+    mock_reader.stop();
+    srv0.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn singleton_reader_keeps_public_ui_and_authenticates_routing_errors() {
     use trajectdb::server::http::start_multi_shard_reader;

@@ -45,12 +45,19 @@ pub(crate) fn unknown_format_message(requested: &str) -> String {
     )
 }
 
+/// `YYYY-MM-DD` for an integer cell in a column declared `Date` / `Date32`, as ClickHouse prints it.
+fn date_text(v: &JsonValue, col_type: Option<&str>) -> Option<String> {
+    col_type.and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(v, t))
+}
+
 /// One `JSONStringsEachRow` cell: every non-null value is rendered as a JSON string.
 pub(crate) fn json_strings_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {
     match v {
         JsonValue::Null => JsonValue::Null,
         JsonValue::String(s) => JsonValue::String(s.clone()),
-        JsonValue::Int(i) => JsonValue::String(i.to_string()),
+        JsonValue::Int(i) => {
+            JsonValue::String(date_text(v, col_type).unwrap_or_else(|| i.to_string()))
+        }
         JsonValue::Float(f) => JsonValue::String(crate::codec::json::format_f64_shortest(*f)),
         JsonValue::Bool(b) => {
             if col_type.is_some_and(|t| t.eq_ignore_ascii_case("UInt8")) {
@@ -93,6 +100,9 @@ fn escape_tsv(s: &str) -> String {
 }
 
 fn typed_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {
+    if let Some(date) = date_text(v, col_type) {
+        return JsonValue::String(date);
+    }
     if let JsonValue::Bool(b) = v
         && col_type.is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
     {
@@ -108,7 +118,10 @@ fn tsv_row(row: &[JsonValue], types: &[String]) -> String {
         .map(|(idx, v)| match v {
             JsonValue::Null => "\\N".into(),
             JsonValue::String(s) => escape_tsv(s),
-            JsonValue::Int(i) => i.to_string(),
+            JsonValue::Int(i) => match date_text(v, types.get(idx).map(String::as_str)) {
+                Some(date) => escape_tsv(&date),
+                None => i.to_string(),
+            },
             JsonValue::Float(f) => crate::codec::json::format_f64_shortest(*f),
             JsonValue::Bool(b) => {
                 if types
@@ -255,5 +268,54 @@ pub(crate) fn encode_positional_rows(
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Text and JSON formats print an integer cell under a declared `Date` type as a calendar date;
+    // a `DateTime64(9)` cell stays the integer and a NULL stays NULL.
+    #[test]
+    fn positional_text_formats_print_declared_date_as_calendar_date() {
+        const DAY_NS: i64 = 86_400_000_000_000;
+        let columns = ["d".to_string(), "h".to_string(), "n".to_string()];
+        let types = [
+            "Date".to_string(),
+            "DateTime64(9)".to_string(),
+            "Nullable(Date)".to_string(),
+        ];
+        let rows = [vec![
+            JsonValue::Int(20_044 * DAY_NS),
+            JsonValue::Int(20_044 * DAY_NS + 3_600_000_000_000),
+            JsonValue::Null,
+        ]];
+        let body = |canon: &str| -> String {
+            let (_, bytes) = encode_positional_rows(canon, &columns, &rows, &types).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+
+        assert_eq!(body("TabSeparated"), "2024-11-17\t1731805200000000000\t\\N\n");
+        assert_eq!(
+            body("TabSeparatedWithNamesAndTypes"),
+            "d\th\tn\nDate\tDateTime64(9)\tNullable(Date)\n2024-11-17\t1731805200000000000\t\\N\n"
+        );
+
+        let compact = crate::codec::json::parse(body("JSONCompactEachRow").trim_end()).unwrap();
+        let cells = compact.as_array().unwrap();
+        assert_eq!(cells[0].as_str(), Some("2024-11-17"));
+        assert_eq!(cells[1].as_i64(), Some(1_731_805_200_000_000_000));
+        assert!(matches!(cells[2], JsonValue::Null));
+
+        let strings = crate::codec::json::parse(body("JSONStringsEachRow").trim_end()).unwrap();
+        assert_eq!(strings.get("d").and_then(|v| v.as_str()), Some("2024-11-17"));
+        assert_eq!(strings.get("h").and_then(|v| v.as_str()), Some("1731805200000000000"));
+
+        let typed = body("JSONEachRowWithNamesAndTypes");
+        let data_line = typed.lines().nth(2).unwrap();
+        let row = crate::codec::json::parse(data_line).unwrap();
+        assert_eq!(row.get("d").and_then(|v| v.as_str()), Some("2024-11-17"));
+        assert_eq!(row.get("h").and_then(|v| v.as_i64()), Some(1_731_805_200_000_000_000));
     }
 }

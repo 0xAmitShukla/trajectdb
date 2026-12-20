@@ -32,9 +32,13 @@ TrajectDB ships with purpose-built, deeply indexed built-in tables for LLM/AI ag
 
 The primary columnar telemetry table. Backed by immutable `.tseg` segments, `SA02` typed attribute shredding (supporting 2,000+ distinct attribute keys per tenant with min/max zone maps), `TIX2` Unicode case-folded FST full-text index (`SEARCH_TEXT`), `.tdv` Roaring deletion vectors, and tenant-isolated `SpanLwwKey` LWW deduplication.
 
-### Core Columns (`DESCRIBE spans`)
+### Columns (`DESCRIBE spans`)
 
-Some fields come from attributes and aliases. For example, `prompt_version` appears in the query catalog but is outside the set of protected core names. For a strict list see the generated [protected extension names](#protected-extension-names) below.
+`DESCRIBE spans` returns these 60 columns in this order, with their types, followed by any extension columns added with `ALTER TABLE spans ADD COLUMN`. The same list applies to the `observations` alias.
+
+Some fields come from attributes and aliases. For example, `prompt_version` appears in the query catalog but is outside the set of protected core names. For a strict list see the generated [protected extension names](#protected-extension-names) below. `project_id`, `org_id`, `workspace_id`, `service_name`, `environment`, `prompt_name`, `prompt_version`, `trace_name`, `ttft_ms`, `guardrail_triggered`, `guardrail_policy`, `cache_hit` and `fallback_used` are read from the span's attributes and are `NULL` when the span does not set them; `embedding` is `NULL` when the span has no embedding.
+
+`system.columns` and `SHOW CREATE TABLE` use a separate, shorter catalog, and some of its types differ from `DESCRIBE` (for example, it reports `cache_read_tokens` as `UInt64` and `events` as `Array(JSON)`). This page follows `DESCRIBE`.
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
@@ -69,34 +73,35 @@ Some fields come from attributes and aliases. For example, `prompt_version` appe
 | `output_tokens` | `UInt64` | Output/completion token count |
 | `total_tokens` | `UInt64` | Total tokens (`input_tokens + output_tokens`) |
 | `cost_usd` | `Float64` | Span cost in USD, supplied by the caller or [estimated at ingest](../OTLP_COMPATIBILITY.md#span-cost-estimation) |
-| `attributes` | `Map(String, String)` | Arbitrary key-value attributes (shredded into `SA02`; query via `attributes->'key'`) |
-
-### Additional Queryable Telemetry Columns on `spans`
-
-These first-class span fields are also directly selectable in SQL queries:
-
-| Column | Type | Description |
-| :--- | :--- | :--- |
+| `attributes` | `Map(String, Nullable(String))` | Arbitrary key-value attributes (shredded into `SA02`; query via `attributes->'key'`) |
 | `agent_version` | `String` | Version/git SHA of the agent binary or graph |
 | `generation_id` | `String` | Generation/candidate identifier for multi-sample rollouts |
 | `rollout_group_id` | `String` | RLVR / GRPO rollout group identifier |
 | `embodiment_id` | `String` | Physical robot / simulator embodiment identifier |
 | `operation_name` | `String` | OpenTelemetry `gen_ai.operation.name` (`chat`, `execute_tool`, ...) |
+| `service_name` | `String` | Service name from the span's `service_name` attribute |
 | `status_message` | `String` | Error or status detail message |
 | `finish_reason` | `String` | Model stop reason (`stop`, `tool_calls`, `length`, `content_filter`) |
-| `cache_read_tokens` | `UInt64` | Prompt-cache hit tokens |
-| `reasoning_tokens` | `UInt64` | Chain-of-thought / reasoning tokens |
-| `step_index` | `UInt32` | Zero-based step ordinal within the agent trajectory |
+| `cache_read_tokens` | `Int64` | Prompt-cache hit tokens |
+| `cache_write_tokens` | `Int64` | Prompt-cache write tokens |
+| `reasoning_tokens` | `Int64` | Chain-of-thought / reasoning tokens |
+| `context_depth` | `UInt64` | Depth of the span's message prefix in the Merkle DAG (see `trajectories` below) |
+| `step_index` | `UInt64` | Zero-based step ordinal within the agent trajectory |
 | `mcp_method` | `String` | Model Context Protocol RPC method (`tools/call`, `resources/read`, ...) |
+| `mcp_resource_uri` | `String` | Model Context Protocol resource URI |
+| `tags` | `Array(String)` | Span tags |
+| `events` | `Array(String)` | Span events; each element is one event object |
+| `input_text` | `String` | Prompt text projected from the input messages (see [message parts](../OTLP_COMPATIBILITY.md#genai-message-parts)) |
 | `output_text` | `String` | Full model completion text (indexed by `TIX2` FST for `SEARCH_TEXT`) |
 | `tool_args` | `String` | Serialized tool invocation arguments (indexed by `TIX2` FST) |
 | `tool_result` | `String` | Serialized tool output payload (indexed by `TIX2` FST) |
 | `experiment_id` | `String` | Linked evaluation experiment ID |
 | `dataset_item_id` | `String` | Linked benchmark/dataset item ID |
-| `guardrail_triggered` | `Nullable(Bool)` | Promoted guardrail trigger flag (if set in `attributes`) |
-| `guardrail_policy` | `Nullable(String)` | Triggered guardrail policy name |
-| `cache_hit` | `Nullable(Bool)` | Semantic or prompt cache hit indicator |
-| `fallback_used` | `Nullable(Bool)` | Model fallback routing indicator |
+| `guardrail_triggered` | `Bool` | Promoted guardrail trigger flag (if set in `attributes`) |
+| `guardrail_policy` | `String` | Triggered guardrail policy name |
+| `cache_hit` | `Bool` | Semantic or prompt cache hit indicator |
+| `fallback_used` | `Bool` | Model fallback routing indicator |
+| `embedding` | `Array(Float32)` | Span embedding vector |
 
 ---
 
@@ -204,17 +209,26 @@ Multi-turn session-level rollup automatically grouping traces by `conversation_i
 
 ## 5. `users` (Alias: `end_users`)
 
-Per-user rollup for unit-economics, abuse detection, and customer-facing analytics:
+Per-user rollup for unit-economics, abuse detection, and customer-facing analytics. `DESCRIBE users` (and `DESCRIBE end_users`) returns these 16 columns in this order:
 
 | Column | Type | Description |
 | :--- | :--- | :--- |
 | `user_id` | `String` | End-user identifier |
-| `conversation_count` | `UInt64` | Distinct conversations for this user |
+| `conversation_count` | `UInt64` | Distinct conversations for this user (falls back to `session_id`, then `trace_id`) |
 | `trace_count` | `UInt64` | Distinct traces for this user |
 | `span_count` | `UInt64` | Total spans executed for this user |
 | `total_cost_usd` | `Float64` | Cumulative USD spend for this user |
-| `pass_rate` | `Float64` | Fraction (`0.0..=1.0`) of evaluated traces that passed |
-| `avg_score` | `Float64` | Mean numeric evaluation score for this user |
+| `pass_rate` | `Float64` | Fraction (`0.0..=1.0`) of pass/fail scores that passed; `NULL` when the user has none |
+| `avg_score` | `Float64` | Mean numeric evaluation score for this user; `NULL` when the user has none |
+| `session_count` | `UInt64` | Same value as `conversation_count` |
+| `first_seen_ns` | `Int64` | Earliest span start for this user (Unix nanoseconds) |
+| `last_seen_ns` | `Int64` | Latest span end for this user (Unix nanoseconds) |
+| `active_days` | `UInt64` | Distinct UTC days with at least one span start |
+| `total_tokens` | `UInt64` | Sum of `total_tokens` across this user's spans |
+| `cost_usd` | `Float64` | Same value as `total_cost_usd` |
+| `error_count` | `UInt64` | Spans with `status = 'ERROR'` |
+| `score_count` | `UInt64` | Numeric evaluation scores on this user's traces |
+| `attributes` | `Map(String, Nullable(String))` | Attributes merged across this user's spans |
 
 ---
 
@@ -301,7 +315,7 @@ ALTER TABLE spans
 ALTER TABLE scores
     ADD COLUMN IF NOT EXISTS reviewer_team LowCardinality(String) DEFAULT 'qa-core';
 
--- 2. Rename a column in O(1) — preserves stable attr_key so historical spans stay readable!
+-- 2. Rename a column in O(1) — preserves stable attr_key so historical spans stay readable
 ALTER TABLE spans RENAME COLUMN customer_region TO region;
 
 -- 3. Widen/change column type or default (lazy coercion on read)
@@ -313,7 +327,7 @@ ALTER TABLE spans CLEAR COLUMN metadata_json;
 -- 5. Remove an extension column (core built-in columns are protected from DROP/RENAME)
 ALTER TABLE spans DROP COLUMN IF EXISTS metadata_json;
 
--- 6. Verify live schema (also dynamically reflected over ClickHouse Native TCP :9000 INSERT!)
+-- 6. Verify live schema (also dynamically reflected over ClickHouse Native TCP :9000 INSERT)
 DESCRIBE spans;
 ```
 

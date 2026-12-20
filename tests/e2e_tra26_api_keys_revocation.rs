@@ -154,14 +154,22 @@ fn spawn_serve(data_dir: &Path, port: u16, extra_args: &[&str]) -> ChildGuard {
 
 fn spawn_reader(obj_dir: &Path, port: u16, pg_port: u16, extra_args: &[&str]) -> ChildGuard {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
+    // A reader with auth configured needs a durable audit location.
+    let reader_data = obj_dir
+        .parent()
+        .expect("object store dir has a parent")
+        .join(format!("reader_data_{port}"));
     let mut cmd = Command::new(bin);
     cmd.env_remove("TRAJECTDB_API_KEYS")
         .env_remove("TRAJECTDB_API_KEYS_FILE")
         .env_remove("TRAJECTDB_OIDC_ISSUER")
         .env_remove("TRAJECTDB_OIDC_AUDIENCE")
         .env_remove("TRAJECTDB_OIDC_HS256_SECRET")
+        .env_remove("TRAJECTDB_AUDIT_LOG_PATH")
         .args([
             "reader",
+            "--data",
+            reader_data.to_str().unwrap(),
             "--object-store-dir",
             obj_dir.to_str().unwrap(),
             "--bind",

@@ -1450,6 +1450,9 @@ pub fn validate_webhook_url(url: &str, policy: &WebhookSecurityPolicy) -> Result
 // AlertRule, StreamingEvent, AlertEvent
 // ============================================================================
 
+/// Upper bound on [`AlertRule::dedup_window_secs`]: 100 years.
+pub const MAX_ALERT_DEDUP_WINDOW_SECS: u64 = 100 * 365 * 24 * 60 * 60;
+
 /// Declarative continuous alert rule stored in the catalog and evaluated inline on ingest.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlertRule {
@@ -1463,6 +1466,17 @@ pub struct AlertRule {
     pub severity: AlertSeverity,
     /// Minimum milliseconds between consecutive alert firings for this rule (prevents storms).
     pub cooldown_ms: u64,
+    /// Seconds of event time for which the rule skips a span version whose metric value it
+    /// has already evaluated, counted from the newest event time recorded for the span. For
+    /// an ingested span the event time is its end time (its start time when it has none), so
+    /// while the span's dedup record is kept, a newer version with the same times stays
+    /// skipped however late it arrives. `0`, the default, sets no limit: the span's dedup
+    /// record is kept until the span passes the base table's TTL. With a window, a repeat
+    /// whose event time is more than the window later is evaluated again, and when every rule
+    /// sets a window, records older than the longest window are reclaimed. While the record
+    /// is kept, an older version is always skipped; once the TTL or the window cutoff has
+    /// reclaimed it, any version of the span is evaluated again.
+    pub dedup_window_secs: u64,
     pub sink: AlertSinkConfig,
     pub enabled: bool,
     pub created_ns: u64,
@@ -1487,6 +1501,7 @@ impl AlertRule {
             condition,
             severity,
             cooldown_ms,
+            dedup_window_secs: 0,
             sink,
             enabled: true,
             created_ns: now_unix_nanos(),
@@ -1544,6 +1559,11 @@ impl AlertRule {
             ));
         }
         self.condition.validate()?;
+        if self.dedup_window_secs > MAX_ALERT_DEDUP_WINDOW_SECS {
+            return Err(DbError::InvalidArgument(format!(
+                "alert rule dedup_window_secs must be at most {MAX_ALERT_DEDUP_WINDOW_SECS}"
+            )));
+        }
         if let AlertSinkConfig::Webhook { url } = &self.sink {
             validate_webhook_url(url, webhook_policy)?;
         }
@@ -1574,6 +1594,13 @@ impl AlertRule {
         m.insert("condition".into(), self.condition.to_json());
         m.insert("severity".into(), self.severity.to_json());
         m.insert("cooldown_ms".into(), JsonValue::Int(self.cooldown_ms as i64));
+        // Written only when set, so a rule without a window serializes as before.
+        if self.dedup_window_secs > 0 {
+            m.insert(
+                "dedup_window_secs".into(),
+                JsonValue::Int(self.dedup_window_secs.min(MAX_ALERT_DEDUP_WINDOW_SECS) as i64),
+            );
+        }
         m.insert(
             "sink".into(),
             if redact_webhook {
@@ -1619,6 +1646,10 @@ impl AlertRule {
             .get("cooldown_ms")
             .and_then(|x| x.as_u64())
             .unwrap_or(0);
+        let dedup_window_secs = v
+            .get("dedup_window_secs")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
         let sink = match v.get("sink") {
             Some(sv) => AlertSinkConfig::from_json(sv)?,
             None => AlertSinkConfig::InMemoryRing,
@@ -1637,6 +1668,7 @@ impl AlertRule {
             condition,
             severity,
             cooldown_ms,
+            dedup_window_secs,
             sink,
             enabled,
             created_ns,
@@ -4315,6 +4347,10 @@ struct RuleRegistry {
     by_tenant: HashMap<String, Vec<Arc<RuleSlot>>>,
     /// Explicit superuser global active enabled rule slots (`tenant_id == "*"`).
     global_rules: Vec<Arc<RuleSlot>>,
+    /// The longest [`AlertRule::dedup_window_secs`] in nanoseconds when every rule in the
+    /// catalog, enabled or not, sets one; otherwise `0`. Dedup records are shared by all
+    /// rules, so a window may shorten how long they are kept only when every rule has one.
+    dedup_window_reclaim_ns: u64,
 }
 
 impl RuleRegistry {
@@ -4323,6 +4359,7 @@ impl RuleRegistry {
             catalog: BTreeMap::new(),
             by_tenant: HashMap::new(),
             global_rules: Vec::new(),
+            dedup_window_reclaim_ns: 0,
         }
     }
 
@@ -4355,6 +4392,15 @@ impl RuleRegistry {
         }
         self.by_tenant = by_tenant;
         self.global_rules = global_rules;
+        self.dedup_window_reclaim_ns = if self.catalog.values().all(|r| r.dedup_window_secs > 0) {
+            self.catalog
+                .values()
+                .map(|r| r.dedup_window_secs.saturating_mul(1_000_000_000))
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
         Ok(active_count)
     }
 
@@ -4369,6 +4415,493 @@ impl RuleRegistry {
             out.insert(s.rule.catalog_key(), Arc::clone(s));
         }
         out
+    }
+}
+
+// ============================================================================
+// Durable per-span LWW alert dedup
+// ============================================================================
+
+const LWW_DEDUP_SHARDS: usize = 64;
+/// In-memory records per shard; each time a shard gains this many, a background checkpoint
+/// moves them to an on-disk run.
+pub const LWW_DEDUP_SPILL_THRESHOLD: usize = 65_536;
+const LWW_DEDUP_DIR: &str = "lww_dedup";
+const LWW_DEDUP_MANIFEST: &str = "manifest.tald";
+const LWW_DEDUP_MAGIC: &[u8; 6] = b"TALD01";
+const LWW_DEDUP_AAD: &[u8] = b"trajectdb.alerts.lww_dedup.v1";
+/// Decode guardrails.
+const MAX_LWW_DEDUP_RUNS_PER_SHARD: usize = 4_096;
+const MAX_LWW_DEDUP_FINGERPRINTS: usize = 4_096;
+
+/// LWW dedup record of one span: the newest version evaluated, the latest event time, and
+/// one fingerprint per evaluated metric. Rules that read the same metric (and agree on
+/// scanning text for PII) share one fingerprint.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LwwDedupRecord {
+    version: u64,
+    timestamp_ns: u64,
+    /// `(metric slot, fingerprint)`, sorted by slot.
+    fingerprints: Vec<(u64, u64)>,
+}
+
+impl LwwDedupRecord {
+    fn fingerprint(&self, slot: u64) -> Option<u64> {
+        self.fingerprints
+            .binary_search_by_key(&slot, |&(s, _)| s)
+            .ok()
+            .map(|i| self.fingerprints[i].1)
+    }
+
+    fn set_fingerprint(&mut self, slot: u64, fp: u64) {
+        match self.fingerprints.binary_search_by_key(&slot, |&(s, _)| s) {
+            Ok(i) => self.fingerprints[i].1 = fp,
+            Err(i) => self.fingerprints.insert(i, (slot, fp)),
+        }
+    }
+}
+
+impl crate::storage::seen_store::StoreRecord for LwwDedupRecord {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&self.timestamp_ns.to_le_bytes());
+        out.extend_from_slice(&(self.fingerprints.len() as u32).to_le_bytes());
+        for (slot, fp) in &self.fingerprints {
+            out.extend_from_slice(&slot.to_le_bytes());
+            out.extend_from_slice(&fp.to_le_bytes());
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let corrupt = || DbError::Corruption("malformed alert LWW dedup record".into());
+        let u64_at = |at: usize| -> Result<u64> {
+            let b = bytes.get(at..at + 8).ok_or_else(corrupt)?;
+            let mut a = [0u8; 8];
+            a.copy_from_slice(b);
+            Ok(u64::from_le_bytes(a))
+        };
+        let version = u64_at(0)?;
+        let timestamp_ns = u64_at(8)?;
+        let n_bytes = bytes.get(16..20).ok_or_else(corrupt)?;
+        let n = u32::from_le_bytes([n_bytes[0], n_bytes[1], n_bytes[2], n_bytes[3]]) as usize;
+        if n > MAX_LWW_DEDUP_FINGERPRINTS || bytes.len() != 20 + n * 16 {
+            return Err(corrupt());
+        }
+        let mut fingerprints = Vec::with_capacity(n);
+        for i in 0..n {
+            fingerprints.push((u64_at(20 + i * 16)?, u64_at(28 + i * 16)?));
+        }
+        Ok(Self {
+            version,
+            timestamp_ns,
+            fingerprints,
+        })
+    }
+}
+
+type DedupShard = crate::storage::seen_store::KeyedRecordStore<LwwDedupRecord>;
+/// A run read taken without the shard lock: the shard epoch it was taken at, and the records
+/// found.
+type UnlockedRunRead = (u64, Result<HashMap<Vec<u8>, LwwDedupRecord>>);
+
+#[inline]
+fn fnv1a(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+/// Dedup key of an event's span: tenant, trace id and span id, length-prefixed. `None` when
+/// the event names no span.
+fn lww_dedup_key(event: &StreamingEvent) -> Option<Vec<u8>> {
+    if event.trace_id.is_empty() || event.span_id.is_empty() {
+        return None;
+    }
+    let mut key = Vec::with_capacity(12 + event.tenant_id.len() + event.trace_id.len() + event.span_id.len());
+    for part in [&event.tenant_id, &event.trace_id, &event.span_id] {
+        key.extend_from_slice(&(part.len() as u32).to_le_bytes());
+        key.extend_from_slice(part.as_bytes());
+    }
+    Some(key)
+}
+
+/// `(metric slot, fingerprint)` a rule compares for an event. The fingerprint covers only the
+/// rule's metric value, plus the text payload when the rule scans text for PII, so a new
+/// version that changes other span fields does not fire again.
+fn lww_slot_fingerprint(slot: &RuleSlot, event: &StreamingEvent) -> (u64, u64) {
+    let scans_pii = slot.pii_mask != 0;
+    let mut slot_id: u64 = 0xcbf29ce484222325;
+    fnv1a(&mut slot_id, slot.rule.metric_name.as_bytes());
+    fnv1a(&mut slot_id, &[u8::from(scans_pii)]);
+    let mut h: u64 = 0xcbf29ce484222325;
+    fnv1a(&mut h, slot.rule.metric_name.as_bytes());
+    if let Some(mv) = event.lookup_metric(&slot.rule.metric_name) {
+        fnv1a(&mut h, &[1]);
+        fnv1a(&mut h, &mv.to_bits().to_le_bytes());
+    } else {
+        fnv1a(&mut h, &[0]);
+    }
+    if scans_pii && let Some(ref txt) = event.text_payload {
+        fnv1a(&mut h, txt.as_bytes());
+    }
+    (slot_id, h)
+}
+
+/// Dedup decisions of one event, one per rule in evaluation order, taken and recorded before
+/// any rule is evaluated.
+struct LwwDedupCtx {
+    allowed: Vec<bool>,
+    next: usize,
+}
+
+/// Per-span LWW dedup records, sharded by key. No record is dropped to bound memory: a
+/// checkpoint moves hot records to on-disk runs, and records whose event time is before the
+/// reclaim cutoff (spans past the base table's retention, or past the dedup window when
+/// every rule sets one) are reclaimed during full merges.
+struct LwwDedupStore {
+    shards: Vec<Mutex<DedupShard>>,
+    /// Runs and manifest directory, `None` for an in-memory engine.
+    dir: Option<PathBuf>,
+    checkpoint_lock: Mutex<()>,
+    checkpoint_running: AtomicBool,
+    reclaim_before_ns: AtomicU64,
+    /// Newest event time seen while every rule sets a dedup window. Kept in memory only.
+    max_event_ts_ns: AtomicU64,
+}
+
+impl LwwDedupStore {
+    fn empty(dir: Option<PathBuf>) -> Self {
+        Self {
+            shards: (0..LWW_DEDUP_SHARDS)
+                .map(|_| Mutex::new(DedupShard::new()))
+                .collect(),
+            dir,
+            checkpoint_lock: Mutex::new(()),
+            checkpoint_running: AtomicBool::new(false),
+            reclaim_before_ns: AtomicU64::new(0),
+            max_event_ts_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Open the records listed by the manifest in `dir`. Any read failure fails open: the
+    /// affected shards start empty, so at worst an unchanged update alerts again.
+    fn open(dir: Option<PathBuf>, kr: Option<&KeyRing>) -> Self {
+        let store = Self::empty(dir);
+        let Some(dir) = store.dir.clone() else {
+            return store;
+        };
+        let manifest = dir.join(LWW_DEDUP_MANIFEST);
+        if !manifest.exists() {
+            return store;
+        }
+        let raw = match crate::streaming::load_sealed_envelope(
+            &manifest,
+            LWW_DEDUP_MAGIC,
+            LWW_DEDUP_AAD,
+            kr,
+            crate::streaming::MAX_STREAMING_STATE_FILE_BYTES,
+        ) {
+            Ok(raw) => raw,
+            Err(e) => {
+                eprintln!("[trajectdb] alert LWW dedup records not loaded; dedup restarts empty: {e}");
+                return store;
+            }
+        };
+        let mut pos = 0usize;
+        let mut take_u64 = |raw: &[u8]| -> Option<u64> {
+            let b = raw.get(pos..pos + 8)?;
+            pos += 8;
+            let mut a = [0u8; 8];
+            a.copy_from_slice(b);
+            Some(u64::from_le_bytes(a))
+        };
+        let Some(shards) = take_u64(&raw) else {
+            return store;
+        };
+        if shards != LWW_DEDUP_SHARDS as u64 {
+            eprintln!("[trajectdb] alert LWW dedup manifest has {shards} shards; dedup restarts empty");
+            return store;
+        }
+        let mut parsed = Vec::with_capacity(LWW_DEDUP_SHARDS);
+        for _ in 0..LWW_DEDUP_SHARDS {
+            let (Some(next_seq), Some(n)) = (take_u64(&raw), take_u64(&raw)) else {
+                eprintln!("[trajectdb] alert LWW dedup manifest is truncated; dedup restarts empty");
+                return store;
+            };
+            if n as usize > MAX_LWW_DEDUP_RUNS_PER_SHARD {
+                eprintln!("[trajectdb] alert LWW dedup manifest lists too many runs; dedup restarts empty");
+                return store;
+            }
+            let mut seqs = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let Some(seq) = take_u64(&raw) else {
+                    eprintln!("[trajectdb] alert LWW dedup manifest is truncated; dedup restarts empty");
+                    return store;
+                };
+                seqs.push(seq);
+            }
+            parsed.push((next_seq, seqs));
+        }
+        for (i, (next_seq, seqs)) in parsed.into_iter().enumerate() {
+            let name = format!("s{i}");
+            let mut runs = Vec::with_capacity(seqs.len());
+            for seq in seqs {
+                match crate::storage::seen_store::RunHandle::open(&dir, &name, seq, kr, kr.is_some()) {
+                    Ok(run) => runs.push(Arc::new(run)),
+                    Err(e) => {
+                        eprintln!("[trajectdb] alert LWW dedup shard {i} not loaded; it restarts empty: {e}");
+                        runs.clear();
+                        break;
+                    }
+                }
+            }
+            if let Ok(mut shard) = store.shards[i].lock() {
+                *shard = DedupShard::from_parts(HashMap::new(), runs, next_seq);
+            }
+        }
+        store
+    }
+
+    fn shard_of(key: &[u8]) -> usize {
+        let mut h: u64 = 0xcbf29ce484222325;
+        fnv1a(&mut h, key);
+        (h % LWW_DEDUP_SHARDS as u64) as usize
+    }
+
+    /// A run read of `key` taken without the shard lock, with the epoch it was taken at.
+    /// `None` when the key is in memory or the shard has no runs.
+    fn read_runs_unlocked(
+        shard: &Mutex<DedupShard>,
+        key: &[u8],
+        kr: Option<&KeyRing>,
+    ) -> Option<UnlockedRunRead> {
+        let (lookup, epoch) = {
+            let s = shard.lock().ok()?;
+            if s.get(key).is_some() || !s.has_runs() {
+                return None;
+            }
+            (s.lookup([key.to_vec()]), s.epoch())
+        };
+        Some((epoch, lookup.read::<LwwDedupRecord>(kr)))
+    }
+
+    /// The record of `key` under the shard lock: in memory, or in a run through `from_runs`
+    /// when no checkpoint moved records since it was read. A read error fails open and
+    /// reports no record.
+    fn record_locked(
+        s: &DedupShard,
+        key: &[u8],
+        from_runs: Option<UnlockedRunRead>,
+        kr: Option<&KeyRing>,
+    ) -> Option<LwwDedupRecord> {
+        if let Some(rec) = s.get(key) {
+            return Some(rec.clone());
+        }
+        if !s.has_runs() {
+            return None;
+        }
+        let read = match from_runs {
+            Some((epoch, read)) if epoch == s.epoch() => read,
+            // A checkpoint moved records while the run was read; read the current runs.
+            _ => s.lookup([key.to_vec()]).read::<LwwDedupRecord>(kr),
+        };
+        match read {
+            Ok(mut found) => found.remove(key),
+            Err(e) => {
+                eprintln!("[trajectdb] alert LWW dedup record read failed; evaluating the event: {e}");
+                None
+            }
+        }
+    }
+
+    /// The record of `key`, read from a run when it is not in memory. A read error fails
+    /// open and reports no record.
+    #[cfg(test)]
+    fn get(&self, key: &[u8], kr: Option<&KeyRing>) -> Option<LwwDedupRecord> {
+        let shard = &self.shards[Self::shard_of(key)];
+        let from_runs = Self::read_runs_unlocked(shard, key, kr);
+        let s = shard.lock().ok()?;
+        Self::record_locked(&s, key, from_runs, kr)
+    }
+
+    /// Decide which rules evaluate an event of `version` for span `key`, and record that
+    /// decision, in one step under the shard lock. Two concurrent copies of one event never
+    /// both pass, and an older version never replaces a newer record. `slots` holds each
+    /// rule's `(metric slot, fingerprint, dedup window in ns)` in evaluation order. A rule is
+    /// skipped when the span already reached a newer version, or when its fingerprint is
+    /// unchanged and, for a rule with a window, `ts_ns` is no more than the window past the
+    /// record's event time. The record keeps the newest version and the latest event time
+    /// `ts_ns`. Returns one decision per slot, and whether the shard just gained another
+    /// [`LWW_DEDUP_SPILL_THRESHOLD`] in-memory records.
+    fn claim(
+        &self,
+        key: Vec<u8>,
+        version: u64,
+        ts_ns: u64,
+        slots: &[(u64, u64, u64)],
+        kr: Option<&KeyRing>,
+    ) -> (Vec<bool>, bool) {
+        let shard = &self.shards[Self::shard_of(&key)];
+        let from_runs = Self::read_runs_unlocked(shard, &key, kr);
+        let Ok(mut s) = shard.lock() else {
+            return (vec![true; slots.len()], false);
+        };
+        let prev = Self::record_locked(&s, &key, from_runs, kr);
+        let mut next = prev.clone().unwrap_or_default();
+        next.version = next.version.max(version);
+        next.timestamp_ns = next.timestamp_ns.max(ts_ns);
+        // A newer version is recorded even when no fingerprint changed, so a late older
+        // version is still recognised as older.
+        let mut changed = prev.as_ref().is_some_and(|p| version > p.version);
+        let allowed: Vec<bool> = slots
+            .iter()
+            .map(|&(slot, fp, window_ns)| {
+                if let Some(p) = &prev
+                    && (version < p.version
+                        || (p.fingerprint(slot) == Some(fp)
+                            && (window_ns == 0
+                                || ts_ns.saturating_sub(p.timestamp_ns) <= window_ns)))
+                {
+                    return false;
+                }
+                next.set_fingerprint(slot, fp);
+                changed = true;
+                true
+            })
+            .collect();
+        if !changed {
+            return (allowed, false);
+        }
+        let before = s.hot_len();
+        s.insert(key, next);
+        let spill = s.hot_len() / LWW_DEDUP_SPILL_THRESHOLD > before / LWW_DEDUP_SPILL_THRESHOLD;
+        (allowed, spill)
+    }
+
+    /// Whether a checkpoint has work: a shard holds in-memory records, or has plaintext runs
+    /// that `kr` must encrypt.
+    fn needs_checkpoint(&self, kr: Option<&KeyRing>) -> bool {
+        self.shards
+            .iter()
+            .any(|s| s.lock().is_ok_and(|s| s.hot_len() > 0 || s.needs_reencrypt(kr)))
+    }
+
+    /// Spill one shard's in-memory records to a run. A merge input run that cannot be read
+    /// fails open, as [`Self::open`] does: the shard stops listing its runs, whose records
+    /// are lost, and writes only its in-memory records.
+    fn spill_shard(
+        shard: &Mutex<DedupShard>,
+        dir: &Path,
+        name: &str,
+        kr: Option<&KeyRing>,
+        reclaim: &dyn Fn(&LwwDedupRecord) -> bool,
+    ) -> Result<()> {
+        for retry in [false, true] {
+            let plan = shard
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .begin_spill(kr, false);
+            let Some(plan) = plan else {
+                return Ok(());
+            };
+            let written = plan.write(dir, name, kr, Some(reclaim));
+            let mut s = shard
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            match written {
+                // Replaced runs stay until the manifest stops listing them.
+                Ok(done) => {
+                    let _ = s.finish_spill(done);
+                    return Ok(());
+                }
+                Err(e @ DbError::Corruption(_)) if !retry => {
+                    s.abort_spill();
+                    s.discard_runs();
+                    eprintln!(
+                        "[trajectdb] alert LWW dedup shard {name} has a run that cannot be read; its older records are dropped: {e}"
+                    );
+                }
+                Err(e) => {
+                    s.abort_spill();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Move every shard's in-memory records to runs, then list all runs in the manifest and
+    /// remove runs it no longer lists. A shard that fails keeps its records in memory and
+    /// does not stop the others. The manifest is always written, and the first failure is
+    /// returned after it. `window_ns` is [`RuleRegistry::dedup_window_reclaim_ns`]: when it is
+    /// set, records whose event time is more than that before the newest event time seen,
+    /// capped at the wall clock so one far-future timestamp cannot reclaim every record, are
+    /// reclaimed too. Checkpoints touch only node-local files and never change what a replica
+    /// applies. A checkpoint taken during replicated apply gets a `window_ns` of 0, so it
+    /// reads no clock.
+    fn checkpoint(&self, kr: Option<&KeyRing>, window_ns: u64) -> Result<()> {
+        let Some(dir) = self.dir.as_deref() else {
+            return Ok(());
+        };
+        let _cp = self
+            .checkpoint_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        fs::create_dir_all(dir)?;
+        let window_cutoff = if window_ns > 0 {
+            self.max_event_ts_ns
+                .load(Ordering::Acquire)
+                .min(now_unix_nanos())
+                .saturating_sub(window_ns)
+        } else {
+            0
+        };
+        let cutoff = self
+            .reclaim_before_ns
+            .load(Ordering::Acquire)
+            .max(window_cutoff);
+        let reclaim = |r: &LwwDedupRecord| cutoff > 0 && r.timestamp_ns < cutoff;
+        let reclaim: &dyn Fn(&LwwDedupRecord) -> bool = &reclaim;
+        let mut manifest = Vec::with_capacity(8 + LWW_DEDUP_SHARDS * 32);
+        manifest.extend_from_slice(&(LWW_DEDUP_SHARDS as u64).to_le_bytes());
+        let mut listed = std::collections::HashSet::new();
+        let mut first_err: Option<DbError> = None;
+        for (i, shard) in self.shards.iter().enumerate() {
+            let name = format!("s{i}");
+            if let Err(e) = Self::spill_shard(shard, dir, &name, kr, reclaim) {
+                eprintln!(
+                    "[trajectdb] alert LWW dedup shard {i} checkpoint failed; its records stay in memory: {e}"
+                );
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            let s = shard
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            manifest.extend_from_slice(&s.next_seq().to_le_bytes());
+            manifest.extend_from_slice(&(s.runs().len() as u64).to_le_bytes());
+            for run in s.runs() {
+                manifest.extend_from_slice(&run.seq().to_le_bytes());
+                listed.insert(run.path().to_path_buf());
+            }
+        }
+        crate::streaming::save_sealed_envelope(
+            &dir.join(LWW_DEDUP_MANIFEST),
+            LWW_DEDUP_MAGIC,
+            LWW_DEDUP_AAD,
+            &manifest,
+            kr,
+            false,
+        )?;
+        if let Err(e) = crate::storage::seen_store::remove_unlisted_runs(dir, &listed) {
+            eprintln!("[trajectdb] alert LWW dedup run cleanup deferred: {e}");
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -4392,13 +4925,11 @@ pub struct StreamingAlertEngine {
     history: Mutex<VecDeque<AlertEvent>>,
     /// Bounded MCP notification ring.
     mcp_queue: Mutex<VecDeque<AlertEvent>>,
-    /// Per-span LWW deduplication `(tenant_id, trace_id, span_id) -> (lww_version, metrics_fp)`
-    /// so LWW retries or higher-version updates with unchanged metric values never re-fire alerts
-    /// or advance `consecutive_breaches` (`TRA-282`).
-    #[allow(clippy::type_complexity)]
-    /// Bounded LWW per-rule span dedup tracker `(rule_name, tenant_id, trace_id, span_id) -> (version, metric_fp)`
-    /// so stale/unchanged LWW span updates never re-fire alerts while RSS stays strictly bounded.
-    lww_seen_spans: Mutex<HashMap<(String, String, String, String), (u64, u64)>>,
+    /// Per-span LWW dedup records, so LWW retries, older versions and newer versions with an
+    /// unchanged metric value never fire again or advance `consecutive_breaches`. Records are
+    /// never cleared to bound memory; checkpoints move them to runs under
+    /// `alerts/lww_dedup/`, and they survive a restart.
+    lww_dedup: Arc<LwwDedupStore>,
     /// Non-blocking SSE broadcast hub.
     sse_hub: SseAlertHub,
     /// Non-blocking bounded background webhook worker.
@@ -4442,6 +4973,13 @@ impl StreamingAlertEngine {
         let initial_require_enc = initial_key_ring
             .as_ref()
             .is_some_and(KeyRing::has_master_key);
+        let lww_dedup = Arc::new(LwwDedupStore::open(
+            config
+                .data_dir
+                .as_ref()
+                .map(|d| d.join("alerts").join(LWW_DEDUP_DIR)),
+            initial_key_ring.as_ref().filter(|kr| kr.has_master_key()),
+        ));
         let engine = Self {
             config,
             key_ring: RwLock::new(initial_key_ring),
@@ -4455,7 +4993,7 @@ impl StreamingAlertEngine {
             history_capacity,
             history: Mutex::new(VecDeque::with_capacity(history_capacity.min(1024))),
             mcp_queue: Mutex::new(VecDeque::with_capacity(256)),
-            lww_seen_spans: Mutex::new(HashMap::new()),
+            lww_dedup,
             sse_hub,
             webhook_dispatcher,
             custom_sinks: RwLock::new(Vec::new()),
@@ -4873,57 +5411,180 @@ impl StreamingAlertEngine {
             .any(|(k, v)| k == "is_deleted" && *v != 0.0)
     }
 
-    #[inline]
-    fn should_evaluate_lww_for_slot(&self, slot: &RuleSlot, event: &StreamingEvent) -> bool {
-        const MAX_LWW_SEEN_SPANS: usize = 100_000;
-        if event.trace_id.is_empty() || event.span_id.is_empty() {
-            return true;
-        }
-        let lww_ver = event
+    fn lww_dedup_key_ring(&self) -> Option<KeyRing> {
+        self.key_ring
+            .read()
+            .ok()
+            .and_then(|kr| kr.clone())
+            .filter(KeyRing::has_master_key)
+    }
+
+    /// Decide, and record before any rule is evaluated, which of the event's rules (`slots`,
+    /// in evaluation order) evaluate it. See [`LwwDedupStore::claim`]. `None` when the event
+    /// names no span. When a shard gains another [`LWW_DEDUP_SPILL_THRESHOLD`] records, a
+    /// background checkpoint moves them to disk. That spawn is skipped during replicated
+    /// apply; there every flush still checkpoints before it prunes the WAL, through
+    /// [`Self::checkpoint_lww_dedup`]. `window_reclaim_ns` is the registry's
+    /// [`RuleRegistry::dedup_window_reclaim_ns`].
+    fn claim_lww_dedup<'a>(
+        &self,
+        event: &StreamingEvent,
+        event_ts_ns: u64,
+        slots: impl Iterator<Item = &'a RuleSlot>,
+        window_reclaim_ns: u64,
+        kr: Option<&KeyRing>,
+    ) -> Option<LwwDedupCtx> {
+        let key = lww_dedup_key(event)?;
+        let version = event
             .extra_metrics
             .iter()
             .find(|(k, _)| k == "_version")
             .map(|(_, v)| *v as u64)
             .unwrap_or(0);
-        let mut h: u64 = 0xcbf29ce484222325;
-        let mix = |h: &mut u64, bytes: &[u8]| {
-            for &b in bytes {
-                *h ^= b as u64;
-                *h = h.wrapping_mul(0x100000001b3);
-            }
-        };
-        // Fingerprint ONLY the evaluated rule metric (plus PII text payload when the rule scans PII),
-        // ignoring unrelated span fields such as `end_ns` or unrelated token counters.
-        mix(&mut h, slot.rule.metric_name.as_bytes());
-        if let Some(mv) = event.lookup_metric(&slot.rule.metric_name) {
-            mix(&mut h, &[1]);
-            mix(&mut h, &mv.to_bits().to_le_bytes());
-        } else {
-            mix(&mut h, &[0]);
+        let fingerprints: Vec<(u64, u64, u64)> = slots
+            .map(|slot| {
+                let (slot_id, fp) = lww_slot_fingerprint(slot, event);
+                let window_ns = slot.rule.dedup_window_secs.saturating_mul(1_000_000_000);
+                (slot_id, fp, window_ns)
+            })
+            .collect();
+        if window_reclaim_ns > 0 {
+            self.lww_dedup
+                .max_event_ts_ns
+                .fetch_max(event_ts_ns, Ordering::Relaxed);
         }
-        if slot.pii_mask != 0
-            && let Some(ref txt) = event.text_payload
+        let (allowed, spill) = self
+            .lww_dedup
+            .claim(key, version, event_ts_ns, &fingerprints, kr);
+        if spill
+            && !crate::engine::in_replicated_apply()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
         {
-            mix(&mut h, txt.as_bytes());
+            self.spawn_lww_dedup_checkpoint(window_reclaim_ns);
         }
-        let key = (
-            slot.rule.name.clone(),
-            event.tenant_id.clone(),
-            event.trace_id.clone(),
-            event.span_id.clone(),
+        Some(LwwDedupCtx { allowed, next: 0 })
+    }
+
+    /// Whether the next rule, in the order given to [`Self::claim_lww_dedup`], evaluates the
+    /// event.
+    #[inline]
+    fn lww_dedup_allows(ctx: &mut Option<LwwDedupCtx>) -> bool {
+        let Some(ctx) = ctx.as_mut() else {
+            return true;
+        };
+        let allowed = ctx.allowed.get(ctx.next).copied().unwrap_or(true);
+        ctx.next += 1;
+        allowed
+    }
+
+    /// Record the dedup state of a replayed span without evaluating any rule, so open-time
+    /// replay of the retained WAL restores records that a crash lost since the last
+    /// checkpoint. Rules that scan text for PII are left out, because a replayed span may no
+    /// longer carry its text payload. A no-op without active rules.
+    pub fn record_lww_dedup_replay(&self, event: &StreamingEvent) {
+        if self.active_rule_count.load(Ordering::Relaxed) == 0 || Self::is_deleted_lww_event(event)
+        {
+            return;
+        }
+        let Ok(reg) = self.registry.read() else {
+            return;
+        };
+        let tenant_slots = reg.by_tenant.get(event.tenant_id.as_str());
+        if tenant_slots.is_none() && reg.global_rules.is_empty() {
+            return;
+        }
+        let event_ts_ns = if event.timestamp_ns > 0 {
+            event.timestamp_ns
+        } else {
+            now_unix_nanos()
+        };
+        let slots = tenant_slots
+            .into_iter()
+            .flatten()
+            .chain(reg.global_rules.iter())
+            .filter(|slot| slot.pii_mask == 0)
+            .map(|slot| &**slot);
+        let kr = self.lww_dedup_key_ring();
+        let _ = self.claim_lww_dedup(
+            event,
+            event_ts_ns,
+            slots,
+            reg.dedup_window_reclaim_ns,
+            kr.as_ref(),
         );
-        if let Ok(mut seen) = self.lww_seen_spans.lock() {
-            if let Some(&(prev_ver, prev_fp)) = seen.get(&key)
-                && (lww_ver < prev_ver || h == prev_fp)
-            {
-                return false;
-            }
-            if seen.len() >= MAX_LWW_SEEN_SPANS && !seen.contains_key(&key) {
-                seen.clear();
-            }
-            seen.insert(key, (lww_ver, h));
+    }
+
+    /// Start a background dedup checkpoint unless one is running. The caller may hold the
+    /// rule registry lock, so `window_ns` comes from the caller.
+    fn spawn_lww_dedup_checkpoint(&self, window_ns: u64) {
+        let kr = self.lww_dedup_key_ring();
+        // Never write plaintext records while encryption is required and the key ring is
+        // locked; `checkpoint_lww_dedup` reports that case.
+        if self.lww_dedup.dir.is_none()
+            || (kr.is_none() && self.require_encryption.load(Ordering::Acquire))
+            || self
+                .lww_dedup
+                .checkpoint_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
         }
-        true
+        let store = Arc::clone(&self.lww_dedup);
+        let spawned = thread::Builder::new()
+            .name("tdb-alert-dedup-ckpt".into())
+            .spawn(move || {
+                if let Err(e) = store.checkpoint(kr.as_ref(), window_ns) {
+                    eprintln!("[trajectdb] alert LWW dedup checkpoint failed: {e}");
+                }
+                store.checkpoint_running.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.lww_dedup
+                .checkpoint_running
+                .store(false, Ordering::Release);
+        }
+    }
+
+    /// Move the in-memory LWW dedup records to on-disk runs and list them in
+    /// `alerts/lww_dedup/manifest.tald`, so dedup survives a restart. `FLUSH`, every flush
+    /// that prunes the WAL (also during replicated apply) and enabling TDE call this.
+    /// Records whose event time is before the reclaim cutoff are dropped when runs are
+    /// fully merged. During replicated apply only the retention cutoff applies, so the
+    /// checkpoint reads no clock; a later checkpoint outside apply applies the window cutoff.
+    /// A no-op for an in-memory engine, or when no record is in memory and no run needs
+    /// encrypting. While encryption is required and the key ring is locked, it refuses to
+    /// write plaintext records and the records stay in memory.
+    pub fn checkpoint_lww_dedup(&self) -> Result<()> {
+        let kr = self.lww_dedup_key_ring();
+        if self.lww_dedup.dir.is_none() || !self.lww_dedup.needs_checkpoint(kr.as_ref()) {
+            return Ok(());
+        }
+        if kr.is_none() && self.require_encryption.load(Ordering::Acquire) {
+            return Err(DbError::PermissionDenied(
+                "refusing to write plaintext alert LWW dedup records while KMS encryption is required and KeyRing is locked"
+                    .into(),
+            ));
+        }
+        let in_apply = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let window_ns = if in_apply {
+            0
+        } else {
+            self.registry
+                .read()
+                .map(|reg| reg.dedup_window_reclaim_ns)
+                .unwrap_or(0)
+        };
+        self.lww_dedup.checkpoint(kr.as_ref(), window_ns)
+    }
+
+    /// Set the event time before which LWW dedup records may be reclaimed: spans older than
+    /// the base table's retention. `0` keeps every record.
+    pub fn set_lww_dedup_reclaim_before_ns(&self, cutoff_ns: u64) {
+        self.lww_dedup
+            .reclaim_before_ns
+            .store(cutoff_ns, Ordering::Release);
     }
 
     pub fn evaluate_event(&self, event: &StreamingEvent) -> Vec<AlertEvent> {
@@ -4949,10 +5610,22 @@ impl StreamingAlertEngine {
             } else {
                 now_unix_nanos()
             };
+            let kr = self.lww_dedup_key_ring();
+            let mut dedup = self.claim_lww_dedup(
+                event,
+                event_ts_ns,
+                tenant_slots
+                    .into_iter()
+                    .flatten()
+                    .chain(reg.global_rules.iter())
+                    .map(|slot| &**slot),
+                reg.dedup_window_reclaim_ns,
+                kr.as_ref(),
+            );
 
             if let Some(slots) = tenant_slots {
                 for slot in slots {
-                    if !self.should_evaluate_lww_for_slot(slot, event) {
+                    if !Self::lww_dedup_allows(&mut dedup) {
                         continue;
                     }
                     if let Some(alert) = slot.evaluate(
@@ -4966,7 +5639,7 @@ impl StreamingAlertEngine {
                 }
             }
             for slot in &reg.global_rules {
-                if !self.should_evaluate_lww_for_slot(slot, event) {
+                if !Self::lww_dedup_allows(&mut dedup) {
                     continue;
                 }
                 if let Some(alert) = slot.evaluate(
@@ -5004,6 +5677,7 @@ impl StreamingAlertEngine {
             };
             let has_global = !reg.global_rules.is_empty();
             let mut cached_wall_ns: Option<u64> = None;
+            let kr = self.lww_dedup_key_ring();
 
             for event in events {
                 if Self::is_deleted_lww_event(event) {
@@ -5018,9 +5692,20 @@ impl StreamingAlertEngine {
                 } else {
                     *cached_wall_ns.get_or_insert_with(now_unix_nanos)
                 };
+                let mut dedup = self.claim_lww_dedup(
+                    event,
+                    event_ts_ns,
+                    tenant_slots
+                        .into_iter()
+                        .flatten()
+                        .chain(reg.global_rules.iter())
+                        .map(|slot| &**slot),
+                    reg.dedup_window_reclaim_ns,
+                    kr.as_ref(),
+                );
                 if let Some(slots) = tenant_slots {
                     for slot in slots {
-                        if !self.should_evaluate_lww_for_slot(slot, event) {
+                        if !Self::lww_dedup_allows(&mut dedup) {
                             continue;
                         }
                         if let Some(alert) = slot.evaluate(
@@ -5035,7 +5720,7 @@ impl StreamingAlertEngine {
                 }
                 if has_global {
                     for slot in &reg.global_rules {
-                        if !self.should_evaluate_lww_for_slot(slot, event) {
+                        if !Self::lww_dedup_allows(&mut dedup) {
                             continue;
                         }
                         if let Some(alert) = slot.evaluate(
@@ -5291,6 +5976,451 @@ fn atomic_write_and_sync(tmp: &Path, dst: &Path, dir: &Path, bytes: &[u8]) -> Re
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+#[cfg(test)]
+mod lww_dedup_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "tdb_alert_dedup_{label}_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn cost_rule(name: &str) -> AlertRule {
+        AlertRule {
+            name: name.into(),
+            tenant_id: "default".into(),
+            is_global_superuser: false,
+            metric_name: "cost_usd".into(),
+            enabled: true,
+            severity: AlertSeverity::Warning,
+            condition: AlertCondition::MetricThreshold {
+                op: ComparisonOp::Gt,
+                threshold: 0.5,
+                consecutive_breaches: 1,
+            },
+            cooldown_ms: 0,
+            dedup_window_secs: 0,
+            sink: AlertSinkConfig::InMemoryRing,
+            created_ns: 1,
+        }
+    }
+
+    fn ev(span_id: &str, version: u64, cost: f64, ts: u64) -> StreamingEvent {
+        let mut e = StreamingEvent::metric("default", "cost_usd", cost);
+        e.trace_id = "0af7651916cd43dd8448eb211c80319c".into();
+        e.span_id = span_id.into();
+        e.timestamp_ns = ts;
+        e.extra_metrics.push(("_version".into(), version as f64));
+        e
+    }
+
+    fn fired(eng: &StreamingAlertEngine) -> u64 {
+        eng.stats().alerts_fired
+    }
+
+    #[test]
+    fn unchanged_update_does_not_fire_after_more_than_100k_other_spans() {
+        let eng = StreamingAlertEngine::new();
+        eng.add_rule(cost_rule("r")).unwrap();
+        eng.evaluate_event(&ev("d", 1, 1.0, 1));
+        assert_eq!(fired(&eng), 1);
+        for i in 0..120_000u64 {
+            eng.evaluate_event(&ev(&format!("{i:016x}"), 1, 0.1, 2));
+        }
+        assert_eq!(fired(&eng), 1);
+        // The span's record was not cleared, so an unchanged update stays silent.
+        eng.evaluate_event(&ev("d", 2, 1.0, 3));
+        assert_eq!(fired(&eng), 1);
+        // Control: a changed metric fires exactly once.
+        eng.evaluate_event(&ev("d", 3, 2.0, 4));
+        eng.evaluate_event(&ev("d", 3, 2.0, 4));
+        assert_eq!(fired(&eng), 2);
+    }
+
+    /// Ten rules on two metrics and 200,000 other spans: an unchanged update of an early span
+    /// fires no rule, and a change to one metric fires only the rules on that metric.
+    #[test]
+    fn ten_rules_skip_an_unchanged_update_after_200k_other_spans() {
+        let eng = StreamingAlertEngine::new();
+        for i in 0..5u32 {
+            let mut cost = cost_rule(&format!("cost{i}"));
+            cost.condition = AlertCondition::MetricThreshold {
+                op: ComparisonOp::Gt,
+                threshold: 0.5 + f64::from(i) * 0.1,
+                consecutive_breaches: 1,
+            };
+            eng.add_rule(cost).unwrap();
+            let mut latency = cost_rule(&format!("latency{i}"));
+            latency.metric_name = "latency_ms".into();
+            latency.condition = AlertCondition::MetricThreshold {
+                op: ComparisonOp::Gt,
+                threshold: 100.0 * f64::from(i + 1),
+                consecutive_breaches: 1,
+            };
+            eng.add_rule(latency).unwrap();
+        }
+        let with_latency = |span: &str, version: u64, cost: f64, latency: f64, ts: u64| {
+            let mut e = ev(span, version, cost, ts);
+            e.extra_metrics.push(("latency_ms".into(), latency));
+            e
+        };
+        eng.evaluate_event(&with_latency("d", 1, 1.0, 1_000.0, 1));
+        assert_eq!(fired(&eng), 10, "every rule fires for the first version");
+        for i in 0..200_000u64 {
+            eng.evaluate_event(&with_latency(format!("{i:016x}").as_str(), 1, 0.1, 1.0, 2));
+        }
+        assert_eq!(fired(&eng), 10);
+        eng.evaluate_event(&with_latency("d", 2, 1.0, 1_000.0, 3));
+        assert_eq!(fired(&eng), 10, "no rule fires for an unchanged update");
+        // Control: a changed cost fires the five cost rules once each, and the latency rules,
+        // whose metric did not change, stay silent.
+        eng.evaluate_event(&with_latency("d", 3, 2.0, 1_000.0, 4));
+        eng.evaluate_event(&with_latency("d", 3, 2.0, 1_000.0, 4));
+        assert_eq!(fired(&eng), 15);
+    }
+
+    #[test]
+    fn rules_on_the_same_metric_share_a_record_and_still_decide_independently() {
+        let eng = StreamingAlertEngine::new();
+        eng.add_rule(cost_rule("r1")).unwrap();
+        eng.add_rule(cost_rule("r2")).unwrap();
+        eng.evaluate_event(&ev("d", 1, 1.0, 1));
+        assert_eq!(fired(&eng), 2, "both rules fire for the first version");
+        eng.evaluate_event(&ev("d", 2, 1.0, 2));
+        assert_eq!(fired(&eng), 2);
+        eng.evaluate_event(&ev("d", 3, 2.0, 3));
+        assert_eq!(fired(&eng), 4, "both rules fire for a changed metric");
+        // An older version never fires, even with a different metric value.
+        eng.evaluate_event(&ev("d", 2, 5.0, 4));
+        assert_eq!(fired(&eng), 4);
+        let key = lww_dedup_key(&ev("d", 0, 0.0, 0)).unwrap();
+        let rec = eng.lww_dedup.get(&key, None).unwrap();
+        assert_eq!(rec.version, 3);
+        assert_eq!(rec.fingerprints.len(), 1, "one fingerprint per metric");
+    }
+
+    #[test]
+    fn dedup_records_survive_a_checkpoint_and_reopen() {
+        let dir = TempDir::new("reopen");
+        {
+            let eng = StreamingAlertEngine::open(&dir.0, None).unwrap();
+            eng.add_rule(cost_rule("r")).unwrap();
+            eng.evaluate_event(&ev("d", 1, 1.0, 1));
+            for i in 0..1_000u64 {
+                eng.evaluate_event(&ev(&format!("{i:016x}"), 1, 0.1, 2));
+            }
+            assert_eq!(fired(&eng), 1);
+            eng.checkpoint_lww_dedup().unwrap();
+        }
+        let dedup_dir = dir.0.join("alerts").join(LWW_DEDUP_DIR);
+        assert!(dedup_dir.join(LWW_DEDUP_MANIFEST).exists());
+        let eng = StreamingAlertEngine::open(&dir.0, None).unwrap();
+        eng.evaluate_event(&ev("d", 2, 1.0, 3));
+        assert_eq!(fired(&eng), 0, "the unchanged update stays silent after reopen");
+        eng.evaluate_event(&ev("d", 3, 2.0, 4));
+        assert_eq!(fired(&eng), 1);
+
+        // A second checkpoint merges runs and keeps the newest record.
+        eng.checkpoint_lww_dedup().unwrap();
+        drop(eng);
+        let eng = StreamingAlertEngine::open(&dir.0, None).unwrap();
+        eng.evaluate_event(&ev("d", 3, 2.0, 5));
+        eng.evaluate_event(&ev("d", 2, 9.0, 5));
+        assert_eq!(fired(&eng), 0);
+    }
+
+    #[test]
+    fn a_damaged_manifest_fails_open() {
+        let dir = TempDir::new("damaged");
+        {
+            let eng = StreamingAlertEngine::open(&dir.0, None).unwrap();
+            eng.add_rule(cost_rule("r")).unwrap();
+            eng.evaluate_event(&ev("d", 1, 1.0, 1));
+            eng.checkpoint_lww_dedup().unwrap();
+        }
+        let manifest = dir.0.join("alerts").join(LWW_DEDUP_DIR).join(LWW_DEDUP_MANIFEST);
+        fs::write(&manifest, b"not a manifest").unwrap();
+        let eng = StreamingAlertEngine::open(&dir.0, None).expect("open never fails on dedup state");
+        eng.evaluate_event(&ev("d", 2, 1.0, 2));
+        assert_eq!(fired(&eng), 1, "without records the update is evaluated");
+    }
+
+    #[test]
+    fn records_before_the_reclaim_cutoff_are_dropped_at_a_full_merge() {
+        let dir = TempDir::new("reclaim");
+        let eng = StreamingAlertEngine::open(&dir.0, None).unwrap();
+        eng.add_rule(cost_rule("r")).unwrap();
+        eng.evaluate_event(&ev("old", 1, 1.0, 100));
+        eng.evaluate_event(&ev("new", 1, 1.0, 1_000));
+        assert_eq!(fired(&eng), 2);
+        eng.set_lww_dedup_reclaim_before_ns(500);
+        // Each shard's first spill merges everything, so the cutoff applies.
+        eng.checkpoint_lww_dedup().unwrap();
+        eng.evaluate_event(&ev("new", 2, 1.0, 1_001));
+        assert_eq!(fired(&eng), 2, "a record after the cutoff is kept");
+        eng.evaluate_event(&ev("old", 2, 1.0, 101));
+        assert_eq!(fired(&eng), 3, "a reclaimed span is evaluated again");
+    }
+
+    #[test]
+    fn dedup_record_round_trips() {
+        use crate::storage::seen_store::StoreRecord;
+        let mut rec = LwwDedupRecord {
+            version: 7,
+            timestamp_ns: 9,
+            fingerprints: Vec::new(),
+        };
+        rec.set_fingerprint(5, 50);
+        rec.set_fingerprint(2, 20);
+        rec.set_fingerprint(5, 51);
+        assert_eq!(rec.fingerprints, vec![(2, 20), (5, 51)]);
+        let mut bytes = Vec::new();
+        rec.encode(&mut bytes);
+        assert_eq!(LwwDedupRecord::decode(&bytes).unwrap(), rec);
+        assert!(LwwDedupRecord::decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn concurrent_copies_of_one_event_fire_exactly_once() {
+        let eng = Arc::new(StreamingAlertEngine::new());
+        eng.add_rule(cost_rule("r")).unwrap();
+        for round in 0..50u64 {
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let eng = Arc::clone(&eng);
+                    let barrier = Arc::clone(&barrier);
+                    thread::spawn(move || {
+                        barrier.wait();
+                        eng.evaluate_event(&ev(&format!("c{round}"), 1, 1.0, 1));
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(fired(&eng), round + 1, "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_newer_version_with_an_unchanged_metric_silences_a_late_older_version() {
+        let eng = StreamingAlertEngine::new();
+        eng.add_rule(cost_rule("r")).unwrap();
+        eng.evaluate_event(&ev("d", 1, 1.0, 1));
+        eng.evaluate_event(&ev("d", 3, 1.0, 3));
+        eng.evaluate_event(&ev("d", 2, 2.0, 2));
+        assert_eq!(fired(&eng), 1);
+        let key = lww_dedup_key(&ev("d", 0, 0.0, 0)).unwrap();
+        assert_eq!(eng.lww_dedup.get(&key, None).unwrap().version, 3);
+    }
+
+    #[test]
+    fn a_record_of_an_event_without_a_timestamp_keeps_the_evaluation_time() {
+        let dir = TempDir::new("no_ts");
+        let eng = StreamingAlertEngine::open(&dir.0, None).unwrap();
+        eng.add_rule(cost_rule("r")).unwrap();
+        eng.evaluate_event(&ev("d", 1, 1.0, 0));
+        assert_eq!(fired(&eng), 1);
+        let key = lww_dedup_key(&ev("d", 0, 0.0, 0)).unwrap();
+        assert!(eng.lww_dedup.get(&key, None).unwrap().timestamp_ns > 1_000);
+        eng.set_lww_dedup_reclaim_before_ns(1_000);
+        eng.checkpoint_lww_dedup().unwrap();
+        eng.evaluate_event(&ev("d", 2, 1.0, 0));
+        assert_eq!(fired(&eng), 1, "the record was not reclaimed as if its time were 0");
+    }
+
+    #[test]
+    fn a_shard_with_an_unreadable_run_drops_it_and_the_checkpoint_still_succeeds() {
+        use crate::storage::seen_store::{list_run_seqs, run_file_name};
+        let dir = TempDir::new("bad_shard");
+        let eng = StreamingAlertEngine::open(&dir.0, None).unwrap();
+        eng.add_rule(cost_rule("r")).unwrap();
+        let shard = |span: &str| LwwDedupStore::shard_of(&lww_dedup_key(&ev(span, 0, 0.0, 0)).unwrap());
+        let other = (0..1_000u64)
+            .map(|i| format!("{i:016x}"))
+            .find(|s| shard(s) != shard("d"))
+            .unwrap();
+        eng.evaluate_event(&ev("d", 1, 1.0, 1));
+        eng.evaluate_event(&ev(&other, 1, 1.0, 1));
+        assert_eq!(fired(&eng), 2);
+        eng.checkpoint_lww_dedup().unwrap();
+        let dedup_dir = dir.0.join("alerts").join(LWW_DEDUP_DIR);
+        let name = format!("s{}", shard("d"));
+        let seqs = list_run_seqs(&dedup_dir, &name).unwrap();
+        assert_eq!(seqs.len(), 1);
+        fs::remove_file(dedup_dir.join(run_file_name(&name, seqs[0]))).unwrap();
+        // A new record in that shard makes the next checkpoint merge the missing run.
+        eng.evaluate_event(&ev("d", 2, 2.0, 2));
+        assert_eq!(fired(&eng), 3, "without its record the update is evaluated");
+        eng.checkpoint_lww_dedup()
+            .expect("one shard with a bad run does not fail the checkpoint");
+        drop(eng);
+        let eng = StreamingAlertEngine::open(&dir.0, None).unwrap();
+        eng.evaluate_event(&ev(&other, 2, 1.0, 3));
+        eng.evaluate_event(&ev("d", 3, 2.0, 3));
+        assert_eq!(fired(&eng), 0, "both shards kept their newest records");
+    }
+
+    #[test]
+    fn checkpoint_refuses_plaintext_records_while_encryption_is_required() {
+        let dir = TempDir::new("latch");
+        let eng = StreamingAlertEngine::open(&dir.0, None).unwrap();
+        eng.add_rule(cost_rule("r")).unwrap();
+        eng.evaluate_event(&ev("d", 1, 1.0, 1));
+        eng.require_encryption.store(true, Ordering::Release);
+        let err = eng.checkpoint_lww_dedup().unwrap_err();
+        assert!(matches!(err, DbError::PermissionDenied(_)), "got: {err}");
+        let manifest = dir.0.join("alerts").join(LWW_DEDUP_DIR).join(LWW_DEDUP_MANIFEST);
+        assert!(!manifest.exists());
+        // The record stays in memory.
+        eng.evaluate_event(&ev("d", 2, 1.0, 2));
+        assert_eq!(fired(&eng), 1);
+    }
+
+    #[test]
+    fn a_replayed_span_is_recorded_without_firing() {
+        let eng = StreamingAlertEngine::new();
+        eng.add_rule(cost_rule("r")).unwrap();
+        eng.record_lww_dedup_replay(&ev("d", 1, 1.0, 1));
+        assert_eq!(fired(&eng), 0);
+        eng.evaluate_event(&ev("d", 2, 1.0, 2));
+        assert_eq!(fired(&eng), 0, "an unchanged update after the replay stays silent");
+        eng.evaluate_event(&ev("d", 3, 2.0, 3));
+        assert_eq!(fired(&eng), 1);
+    }
+
+    #[test]
+    fn an_unchanged_update_after_more_than_100k_other_spans_does_not_count_as_a_breach() {
+        let eng = StreamingAlertEngine::new();
+        let mut rule = cost_rule("r");
+        rule.condition = AlertCondition::MetricThreshold {
+            op: ComparisonOp::Gt,
+            threshold: 0.5,
+            consecutive_breaches: 2,
+        };
+        eng.add_rule(rule).unwrap();
+        eng.evaluate_event(&ev("d", 1, 1.0, 1));
+        // Spans without the rule's metric add dedup records and leave its breach count alone.
+        for i in 0..120_000u64 {
+            let mut other = ev(&format!("{i:016x}"), 1, 0.0, 2);
+            other.metric_name = "latency_ms".into();
+            eng.evaluate_event(&other);
+        }
+        // Evaluated again, version 2 would be the second consecutive breach and fire.
+        eng.evaluate_event(&ev("d", 2, 1.0, 3));
+        assert_eq!(fired(&eng), 0);
+        // Control: a breach by another span is the second consecutive one.
+        eng.evaluate_event(&ev("e", 1, 1.0, 4));
+        assert_eq!(fired(&eng), 1);
+    }
+
+    #[test]
+    fn a_dedup_window_evaluates_a_repeat_again_once_it_has_passed() {
+        const SEC: u64 = 1_000_000_000;
+        let eng = StreamingAlertEngine::new();
+        let mut windowed = cost_rule("windowed");
+        windowed.dedup_window_secs = 60;
+        eng.add_rule(windowed).unwrap();
+        eng.add_rule(cost_rule("unlimited")).unwrap();
+        eng.evaluate_event(&ev("d", 1, 1.0, SEC));
+        assert_eq!(fired(&eng), 2);
+        // Within the window both rules skip an unchanged update.
+        eng.evaluate_event(&ev("d", 2, 1.0, 30 * SEC));
+        assert_eq!(fired(&eng), 2);
+        // More than 60 s after the record's newest event time, the windowed rule evaluates
+        // the repeat again; the rule without a window still skips it.
+        eng.evaluate_event(&ev("d", 3, 1.0, 100 * SEC));
+        assert_eq!(fired(&eng), 3);
+        // An older version is skipped by every rule, however late it arrives.
+        eng.evaluate_event(&ev("d", 1, 1.0, 1_000 * SEC));
+        assert_eq!(fired(&eng), 3);
+    }
+
+    #[test]
+    fn checkpoints_reclaim_records_past_the_longest_window_only_when_every_rule_sets_one() {
+        const SEC: u64 = 1_000_000_000;
+        for every_rule_windowed in [true, false] {
+            let dir = TempDir::new("window_reclaim");
+            let eng = StreamingAlertEngine::open(&dir.0, None).unwrap();
+            let mut short = cost_rule("short");
+            short.dedup_window_secs = 60;
+            eng.add_rule(short).unwrap();
+            let mut long = cost_rule("long");
+            long.dedup_window_secs = if every_rule_windowed { 120 } else { 0 };
+            eng.add_rule(long).unwrap();
+            eng.evaluate_event(&ev("old", 1, 1.0, SEC));
+            eng.evaluate_event(&ev("new", 1, 1.0, 1_000 * SEC));
+            assert_eq!(fired(&eng), 4);
+            // Each shard's first checkpoint merges everything, so the cutoff applies.
+            eng.checkpoint_lww_dedup().unwrap();
+            // A retry inside both windows is skipped only while its record is kept.
+            eng.evaluate_event(&ev("old", 1, 1.0, 2 * SEC));
+            let expected = if every_rule_windowed { 6 } else { 4 };
+            assert_eq!(fired(&eng), expected, "every_rule_windowed = {every_rule_windowed}");
+            // The record within the longest window is kept either way.
+            eng.evaluate_event(&ev("new", 1, 1.0, 1_001 * SEC));
+            assert_eq!(fired(&eng), expected);
+        }
+    }
+
+    /// A checkpoint taken during replicated apply moves records to runs but applies no
+    /// window cutoff, because that cutoff reads the wall clock.
+    #[test]
+    fn a_checkpoint_during_replicated_apply_applies_no_window_cutoff() {
+        const SEC: u64 = 1_000_000_000;
+        let dir = TempDir::new("apply_window");
+        let eng = StreamingAlertEngine::open(&dir.0, None).unwrap();
+        let mut windowed = cost_rule("windowed");
+        windowed.dedup_window_secs = 60;
+        eng.add_rule(windowed).unwrap();
+        eng.evaluate_event(&ev("old", 1, 1.0, SEC));
+        eng.evaluate_event(&ev("new", 1, 1.0, 1_000 * SEC));
+        assert_eq!(fired(&eng), 2);
+        // Each shard's first checkpoint merges everything; outside apply the window cutoff
+        // would reclaim the record of "old" here.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 1, || {
+            eng.checkpoint_lww_dedup().unwrap();
+        });
+        let dedup_dir = dir.0.join("alerts").join(LWW_DEDUP_DIR);
+        assert!(dedup_dir.join(LWW_DEDUP_MANIFEST).exists(), "the records moved to runs");
+        let key = lww_dedup_key(&ev("old", 0, 0.0, 0)).unwrap();
+        assert!(eng.lww_dedup.get(&key, None).is_some(), "no window cutoff during apply");
+        eng.evaluate_event(&ev("old", 1, 1.0, 2 * SEC));
+        assert_eq!(fired(&eng), 2, "a retry inside the window is still skipped");
+    }
+
+    #[test]
+    fn the_dedup_window_is_serialized_only_when_set_and_bounded() {
+        let plain = cost_rule("r");
+        assert!(plain.to_json().get("dedup_window_secs").is_none());
+        assert_eq!(AlertRule::from_json(&plain.to_json()).unwrap().dedup_window_secs, 0);
+        let mut windowed = cost_rule("w");
+        windowed.dedup_window_secs = 90;
+        assert_eq!(AlertRule::from_json(&windowed.to_json()).unwrap().dedup_window_secs, 90);
+        assert!(windowed.validate(&WebhookSecurityPolicy::default()).is_ok());
+        windowed.dedup_window_secs = MAX_ALERT_DEDUP_WINDOW_SECS + 1;
+        assert!(windowed.validate(&WebhookSecurityPolicy::default()).is_err());
+    }
+}
 
 #[cfg(test)]
 mod tests {

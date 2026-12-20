@@ -202,11 +202,101 @@ pub fn plan_migrations_from_records(
     })
 }
 
+/// One statement of a not-yet-recorded migration that ran on this node and whose effects
+/// stand. A retry of the same version on this node skips the recorded statements instead of
+/// running them again. A statement that created a new object is never recorded: the failure
+/// that ends its run drops that object again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationProgressStep {
+    /// [`statement_hash`] of the statement text.
+    pub hash: String,
+    /// Whether the statement changed something that a migration rollback does not undo.
+    pub irreversible: bool,
+}
+
+impl MigrationProgressStep {
+    fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("hash".into(), JsonValue::String(self.hash.clone()));
+        m.insert("irreversible".into(), JsonValue::Bool(self.irreversible));
+        JsonValue::Object(m)
+    }
+
+    fn from_json(v: &JsonValue) -> Result<Self> {
+        let hash = v
+            .get("hash")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DbError::Corruption("migration progress step missing hash".into()))?
+            .to_string();
+        // A step without the flag is treated as irreversible, so its record is never removed.
+        let irreversible = v
+            .get("irreversible")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(true);
+        Ok(Self { hash, irreversible })
+    }
+}
+
+/// Hash identifying one migration statement in the resume progress.
+pub fn statement_hash(stmt: &str) -> String {
+    blake3_hex(stmt.trim().as_bytes())
+}
+
+/// Where the resume progress of a migration run must end because of an explicit transaction,
+/// once one of its statements failed: the statement that opened the transaction the failure
+/// undid, or `None` when no transaction undid anything.
+///
+/// `open_tx_from` is the statement that opened the transaction still open before the failing
+/// statement, `tx_open` whether a transaction is open after it, and `resume_from` the first
+/// statement of the run. A transaction open before the failing statement is cut at its start
+/// even when the failing statement closed it: a failed COMMIT ends the transaction without
+/// applying what it staged, so the statements since BEGIN must run again.
+pub fn failed_statement_tx_cut(
+    open_tx_from: Option<usize>,
+    tx_open: bool,
+    resume_from: usize,
+) -> Option<usize> {
+    open_tx_from.or(tx_open.then_some(resume_from))
+}
+
+/// Number of leading statements of `stmts` that already ran on this node for `version`
+/// (`steps`, from [`MigrationStore::progress`]), after checking that each of them is unchanged.
+/// A recorded statement that is now different or missing is a [`DbError::Conflict`] naming it.
+pub fn resume_point(
+    version: &str,
+    steps: &[MigrationProgressStep],
+    stmts: &[String],
+) -> Result<usize> {
+    for (idx, step) in steps.iter().enumerate() {
+        let current = stmts.get(idx).map(|s| statement_hash(s));
+        if current.as_deref() != Some(step.hash.as_str()) {
+            let what = if current.is_some() {
+                "is different now"
+            } else {
+                "is missing now"
+            };
+            return Err(DbError::Conflict(format!(
+                "migration '{version}' statement {}/{} already ran on this node and stayed applied, but it {what}; send it unchanged to resume after it, or make the next run start at statement 1 by clearing this node's progress for '{version}': POST /api/v1/admin/migrations/rollback with {{\"version\":\"{version}\",\"clear_progress\":true}} to this node's own address (not through a coordinator), or, with the node stopped, delete {MIGRATION_PROGRESS_FILE} from its data directory",
+                idx + 1,
+                stmts.len().max(steps.len())
+            )));
+        }
+    }
+    Ok(steps.len())
+}
+
 /// Durable, crash-safe store for applied SQL schema migrations persisted
 /// atomically to `<data_dir>/schema_migrations.json`.
+///
+/// It also keeps, in `<data_dir>/schema_migration_progress.json`, the statements of each
+/// unrecorded migration that ran on this node and stayed applied, so a retry resumes after
+/// them. That file is local to the node: it is not part of [`Self::export_state_bytes`].
 pub struct MigrationStore {
     state_path: Option<PathBuf>,
     records: RwLock<BTreeMap<String, MigrationRecord>>,
+    progress_path: Option<PathBuf>,
+    progress: RwLock<BTreeMap<String, Vec<MigrationProgressStep>>>,
 }
 
 impl MigrationStore {
@@ -221,9 +311,25 @@ impl MigrationStore {
         } else {
             BTreeMap::new()
         };
+        let progress_path = dir.join(MIGRATION_PROGRESS_FILE);
+        let progress = if progress_path.exists() {
+            let raw = fs::read(&progress_path)?;
+            // Refuse to open rather than lose the record of statements that stayed applied, but
+            // name the file and the way out.
+            parse_progress_bytes(&raw).map_err(|e| {
+                DbError::Corruption(format!(
+                    "migration resume progress file '{}' cannot be parsed: {e}; it holds only the progress of migrations that failed partway on this node, so delete it to open the database and let the next run of each such migration start at statement 1",
+                    progress_path.display()
+                ))
+            })?
+        } else {
+            BTreeMap::new()
+        };
         Ok(Self {
             state_path: Some(state_path),
             records: RwLock::new(records),
+            progress_path: Some(progress_path),
+            progress: RwLock::new(progress),
         })
     }
 
@@ -232,7 +338,71 @@ impl MigrationStore {
         Self {
             state_path: None,
             records: RwLock::new(BTreeMap::new()),
+            progress_path: None,
+            progress: RwLock::new(BTreeMap::new()),
         }
+    }
+
+    /// Statements of the unrecorded migration `version` that ran on this node and stayed
+    /// applied, in order (empty when there are none).
+    pub fn progress(&self, version: &str) -> Result<Vec<MigrationProgressStep>> {
+        let guard = self
+            .progress
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(guard.get(version).cloned().unwrap_or_default())
+    }
+
+    /// Replace the resume progress of `version` and persist it atomically. Empty `steps`
+    /// removes it.
+    pub fn set_progress(&self, version: &str, steps: Vec<MigrationProgressStep>) -> Result<()> {
+        let mut guard = self
+            .progress
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if steps.is_empty() {
+            if guard.remove(version).is_none() {
+                return Ok(());
+            }
+        } else {
+            guard.insert(version.to_string(), steps);
+        }
+        self.persist_progress_locked(&guard)
+    }
+
+    /// Remove the resume progress of `version`. Returns whether there was any.
+    pub fn clear_progress(&self, version: &str) -> Result<bool> {
+        let had = !self.progress(version)?.is_empty();
+        self.set_progress(version, Vec::new())?;
+        Ok(had)
+    }
+
+    fn persist_progress_locked(
+        &self,
+        progress: &BTreeMap<String, Vec<MigrationProgressStep>>,
+    ) -> Result<()> {
+        let Some(ref path) = self.progress_path else {
+            return Ok(());
+        };
+        if progress.is_empty() {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(DbError::Io(e)),
+            }
+            return Ok(());
+        }
+        let mut versions = BTreeMap::new();
+        for (version, steps) in progress {
+            versions.insert(
+                version.clone(),
+                JsonValue::Array(steps.iter().map(MigrationProgressStep::to_json).collect()),
+            );
+        }
+        let mut root = BTreeMap::new();
+        root.insert("version".into(), JsonValue::Int(1));
+        root.insert("migrations".into(), JsonValue::Object(versions));
+        atomic_write_bytes(path, JsonValue::Object(root).to_canonical_string().as_bytes())
     }
 
     /// List all applied migrations sorted numerically by leading version prefix
@@ -338,6 +508,36 @@ impl MigrationStore {
         }
         Ok(())
     }
+}
+
+/// Node-local resume progress of unrecorded migrations (see [`MigrationStore::progress`]).
+const MIGRATION_PROGRESS_FILE: &str = "schema_migration_progress.json";
+
+fn parse_progress_bytes(bytes: &[u8]) -> Result<BTreeMap<String, Vec<MigrationProgressStep>>> {
+    let text = std::str::from_utf8(bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
+    let parsed = json::parse(text)?;
+    let versions = parsed
+        .get("migrations")
+        .and_then(|x| x.as_object())
+        .ok_or_else(|| {
+            DbError::Corruption(format!("{MIGRATION_PROGRESS_FILE} missing 'migrations' object"))
+        })?;
+    let mut map = BTreeMap::new();
+    for (version, steps) in versions {
+        let arr = steps.as_array().ok_or_else(|| {
+            DbError::Corruption(format!(
+                "{MIGRATION_PROGRESS_FILE} entry '{version}' is not an array"
+            ))
+        })?;
+        let mut out = Vec::with_capacity(arr.len());
+        for step in arr {
+            out.push(MigrationProgressStep::from_json(step)?);
+        }
+        if !out.is_empty() {
+            map.insert(version.clone(), out);
+        }
+    }
+    Ok(map)
 }
 
 fn encode_state_bytes(records: &BTreeMap<String, MigrationRecord>) -> Vec<u8> {
@@ -589,4 +789,114 @@ fn strip_trailing_comments(s: &str) -> &str {
     // handled cleanly by the SQL lexer, and comment-only segments are never emitted
     // because `has_code` is only set on non-comment SQL tokens.
     s.trim()
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    fn step(stmt: &str, irreversible: bool) -> MigrationProgressStep {
+        MigrationProgressStep {
+            hash: statement_hash(stmt),
+            irreversible,
+        }
+    }
+
+    #[test]
+    fn progress_persists_across_reopen_and_stays_out_of_the_exported_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_progress_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let steps = vec![
+            step("CREATE TABLE IF NOT EXISTS t (k Int64) ENGINE=MergeTree ORDER BY k", false),
+            step("INSERT INTO t VALUES (1)", true),
+        ];
+        {
+            let store = MigrationStore::open(&dir).unwrap();
+            store.set_progress("001_a", steps.clone()).unwrap();
+        }
+        let store = MigrationStore::open(&dir).unwrap();
+        assert_eq!(store.progress("001_a").unwrap(), steps);
+        assert!(store.progress("002_b").unwrap().is_empty());
+        assert!(!String::from_utf8(store.export_state_bytes().unwrap())
+            .unwrap()
+            .contains("001_a"));
+        assert!(store.clear_progress("001_a").unwrap());
+        assert!(!store.clear_progress("001_a").unwrap());
+        assert!(!dir.join(MIGRATION_PROGRESS_FILE).exists());
+        drop(store);
+        let store = MigrationStore::open(&dir).unwrap();
+        assert!(store.progress("001_a").unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_point_skips_unchanged_statements_and_refuses_changed_ones() {
+        let stmts: Vec<String> = ["INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)", "SELECT 1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let steps = vec![
+            step("INSERT INTO t VALUES (1)", true),
+            step(" INSERT INTO t VALUES (2) ", true),
+        ];
+        assert_eq!(resume_point("v", &[], &stmts).unwrap(), 0);
+        assert_eq!(resume_point("v", &steps, &stmts).unwrap(), 2);
+
+        let mut edited = stmts.clone();
+        edited[1] = "INSERT INTO t VALUES (3)".into();
+        let err = resume_point("v", &steps, &edited).unwrap_err();
+        assert!(matches!(err, DbError::Conflict(_)), "{err}");
+        assert!(err.to_string().contains("statement 2/3"), "{err}");
+
+        let err = resume_point("v", &steps, &stmts[..1]).unwrap_err();
+        assert!(err.to_string().contains("is missing now"), "{err}");
+    }
+
+    #[test]
+    fn a_failed_commit_cuts_the_progress_at_its_begin() {
+        // [INSERT, BEGIN, INSERT, COMMIT]: COMMIT (statement 3) fails. It already ended the
+        // transaction that BEGIN (statement 1) opened, so no transaction is open after it, yet
+        // the staged INSERT never applied: the progress must end before BEGIN.
+        assert_eq!(failed_statement_tx_cut(Some(1), false, 0), Some(1));
+        // A statement inside the still-open transaction fails: same cut.
+        assert_eq!(failed_statement_tx_cut(Some(1), true, 0), Some(1));
+        // No transaction before or after the failing statement: nothing is cut.
+        assert_eq!(failed_statement_tx_cut(None, false, 2), None);
+        // A transaction open only after the failing statement: cut at the run's first statement.
+        assert_eq!(failed_statement_tx_cut(None, true, 2), Some(2));
+    }
+
+    #[test]
+    fn a_corrupt_progress_file_fails_open_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_progress_bad_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(MIGRATION_PROGRESS_FILE), b"{\"migrations\":{\"v\":[{}]}}").unwrap();
+        assert!(MigrationStore::open(&dir).is_err());
+        // Every parse error names the file and the fix: a step without a hash, malformed JSON,
+        // and a document without the `migrations` object.
+        for bad in [
+            &b"{\"migrations\":{\"v\":[{}]}}"[..],
+            &b"{not json"[..],
+            &b"{\"version\":1}"[..],
+        ] {
+            fs::write(dir.join(MIGRATION_PROGRESS_FILE), bad).unwrap();
+            let msg = match MigrationStore::open(&dir) {
+                Ok(_) => panic!("a corrupt progress file must fail the open"),
+                Err(e) => e.to_string(),
+            };
+            assert!(msg.contains(MIGRATION_PROGRESS_FILE), "{msg}");
+            assert!(msg.contains("delete it"), "{msg}");
+        }
+        // Deleting the file, as the error says, opens the store with no progress.
+        fs::remove_file(dir.join(MIGRATION_PROGRESS_FILE)).unwrap();
+        assert!(MigrationStore::open(&dir).unwrap().progress("v").unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

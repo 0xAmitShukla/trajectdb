@@ -26,6 +26,8 @@ The row contains the text `dummy`, the number zero and `NULL`. A misspelled colu
 | `has`, `hasAny`, `hasAll` | Compare lowercased text. The last two take separate search arguments. | Pass scalar arguments and test mixed types. |
 | `cityHash64` | Computes a truncated, framed BLAKE3 digest. | Preserve existing ClickHouse hash columns if bucket assignment matters. |
 | `JSONExtract` | Missing paths can return `NULL`, including a requested `String`. Typed helper defaults differ. | Use `JSONHas` to separate absence from explicit defaults and `coalesce` to choose a fallback. |
+| Regex `.` | In `match`, `extract`, `extractAll`, `countMatches` and the other regex functions, `.` matches any character except `\n`. ClickHouse lets `.` match `\n` in these functions. | Add `\n` as an explicit alternative to `.` where a match must cross a line break. |
+| Regex `\s` and `\S` | `\s` matches any Unicode whitespace character, including `\v` and U+00A0. RE2, which ClickHouse uses, matches only `[\t\n\f\r ]`. `\d` and `\w` are ASCII-only in both. | Write the explicit class `[\t\n\x0C\r ]` when the RE2 set is needed. |
 
 ## Times and intervals
 

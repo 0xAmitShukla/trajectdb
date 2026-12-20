@@ -1596,3 +1596,147 @@ fn test_tra149_vectors_search_rls_roles_and_blank_tenant_fail_closed() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Vector search names the index that answered. Through the coordinator, `require_index`
+/// returns 503 unless every shard answered from IVF, and the coordinator does not forward the
+/// field to shards. The C call reports the same fields and refuses the same way.
+#[test]
+fn vector_search_reports_its_index_and_require_index_refuses_hnsw_answers() {
+    let dir = std::env::temp_dir().join(format!(
+        "vec_require_index_{}",
+        SpanId::new_random().to_hex()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let db0 = TrajectDb::open(DbConfig::new(dir.join("s0"))).unwrap();
+    let db1 = TrajectDb::open(DbConfig::new(dir.join("s1"))).unwrap();
+    let srv0 = spawn_server(db0.clone(), "127.0.0.1:0", 4).unwrap();
+    let srv1 = spawn_server(db1.clone(), "127.0.0.1:0", 4).unwrap();
+    let ring = parse_shard_spec(&format!("0=http://{},1=http://{}", srv0.addr, srv1.addr)).unwrap();
+    let coord = spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+    let coord_addr = coord.addr.to_string();
+    let build = |addr: &str, first: u8| {
+        let body = format!(
+            r#"{{"dim":8,"metric":"cosine","nlist":2,"items":[
+            {{"trace_id":"000000000000000000000000000000{first:02x}","span_id":"00000000000000{first:02x}","vector":[1.0,0.0,0,0,0,0,0,0]}},
+            {{"trace_id":"000000000000000000000000000000{second:02x}","span_id":"00000000000000{second:02x}","vector":[0.0,1.0,0,0,0,0,0,0]}}
+            ]}}"#,
+            second = first + 1
+        );
+        let (st, b) = http_request_raw(addr, "POST", "/api/v1/vectors/build", &body);
+        assert_eq!(st, 200, "build: {b}");
+    };
+    let plain = r#"{"vector":[1,0,0,0,0,0,0,0],"k":3}"#;
+    let required = r#"{"vector":[1,0,0,0,0,0,0,0],"k":3,"require_index":"ivf"}"#;
+
+    // Shard 0 has an IVF index and shard 1 answers from HNSW.
+    build(&srv0.addr.to_string(), 0x10);
+    let (st, body) = http_request_raw(&coord_addr, "POST", "/api/v1/vectors/search", plain);
+    assert_eq!(st, 200, "{body}");
+    let v = json::parse(&body).unwrap();
+    assert_eq!(v.get("index").and_then(|x| x.as_str()), Some("mixed"), "{body}");
+    assert!(
+        v.get("degraded_reason")
+            .and_then(|x| x.as_str())
+            .is_some_and(|r| r.contains("shard 1: ivf_not_attached")),
+        "{body}"
+    );
+    let (st, body) = http_request_raw(&coord_addr, "POST", "/api/v1/vectors/search", required);
+    assert_eq!(st, 503, "{body}");
+    assert!(body.contains("shard 1"), "{body}");
+    let (st, body) = http_request_raw(
+        &coord_addr,
+        "POST",
+        "/api/v1/vectors/search",
+        r#"{"vector":[1,0,0,0,0,0,0,0],"require_index":"hnsw"}"#,
+    );
+    assert_eq!(st, 400, "{body}");
+    // Asked directly, a shard without an IVF index refuses on its own.
+    let (st, body) = http_request_raw(&srv1.addr.to_string(), "POST", "/api/v1/vectors/search", required);
+    assert_eq!(st, 503, "{body}");
+
+    // With an IVF index on every shard the required search is answered.
+    build(&srv1.addr.to_string(), 0x20);
+    let (st, body) = http_request_raw(&coord_addr, "POST", "/api/v1/vectors/search", required);
+    assert_eq!(st, 200, "{body}");
+    let v = json::parse(&body).unwrap();
+    assert_eq!(v.get("index").and_then(|x| x.as_str()), Some("ivf"), "{body}");
+    assert_eq!(v.get("degraded_reason"), Some(&JsonValue::Null), "{body}");
+    assert_eq!(
+        v.get("hits").and_then(|h| h.as_array()).map(|a| a.len()),
+        Some(3),
+        "{body}"
+    );
+    let (st, body) = http_request_raw(&coord_addr, "GET", "/api/v1/vectors/summary", "");
+    assert_eq!(st, 200, "{body}");
+    let v = json::parse(&body).unwrap();
+    assert_eq!(v.get("masked_vectors").and_then(|x| x.as_i64()), Some(0), "{body}");
+    assert_eq!(v.get("needs_rebuild").and_then(|x| x.as_bool()), Some(false), "{body}");
+    assert_eq!(v.get("is_remote").and_then(|x| x.as_bool()), Some(false), "{body}");
+    // The coordinator summary reports `is_remote` once any shard attaches a remote index.
+    let obj: Arc<dyn ObjectStore> = Arc::new(LocalFsObjectStore::new(dir.join("obj")).unwrap());
+    let remote_bytes = IvfVectorIndex::publish_file_to_object_store(
+        &dir.join("s1").join("indexes").join("vectors.tivf"),
+        obj.as_ref(),
+        "remote/s1.tivf",
+    )
+    .unwrap();
+    db1.attach_remote_ivf_vector_index("remote/s1.tivf", remote_bytes, obj)
+        .unwrap();
+    let (st, body) = http_request_raw(&coord_addr, "GET", "/api/v1/vectors/summary", "");
+    assert_eq!(st, 200, "{body}");
+    let v = json::parse(&body).unwrap();
+    assert_eq!(v.get("is_remote").and_then(|x| x.as_bool()), Some(true), "{body}");
+    drop(coord);
+    drop(srv0);
+    drop(srv1);
+    drop(db0);
+    drop(db1);
+
+    // The C call: same fields, and an error instead of an HNSW answer when IVF is required.
+    let c_path = CString::new(dir.join("ffi_vec.tdb").to_str().unwrap()).unwrap();
+    let search = |h: *mut trajectdb::ffi::TrajectDbHandle, req: &str| -> Option<JsonValue> {
+        let c_req = CString::new(req).unwrap();
+        unsafe {
+            let p = trajectdb::ffi::trajectdb_vector_search_json(h, c_req.as_ptr());
+            if p.is_null() {
+                return None;
+            }
+            let s = CStr::from_ptr(p).to_str().unwrap().to_string();
+            trajectdb::ffi::trajectdb_free_string(p);
+            Some(json::parse(&s).unwrap())
+        }
+    };
+    unsafe {
+        let h = trajectdb::ffi::trajectdb_open(c_path.as_ptr());
+        assert!(!h.is_null());
+        let out = search(h, r#"{"vector":[1,0,0,0],"k":2}"#).expect("an HNSW answer");
+        assert_eq!(out.get("index").and_then(|x| x.as_str()), Some("hnsw"));
+        assert_eq!(
+            out.get("degraded_reason").and_then(|x| x.as_str()),
+            Some("ivf_not_attached")
+        );
+        assert!(search(h, r#"{"vector":[1,0,0,0],"k":2,"require_index":"ivf"}"#).is_none());
+        let err = CStr::from_ptr(trajectdb::ffi::trajectdb_last_error())
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("ivf_not_attached"), "{err}");
+
+        let build_req = CString::new(
+            r#"{"dim":4,"metric":"cosine","nlist":2,"items":[
+            {"trace_id":"00000000000000000000000000000031","span_id":"0000000000000031","vector":[1.0,0.0,0.0,0.0]},
+            {"trace_id":"00000000000000000000000000000032","span_id":"0000000000000032","vector":[0.0,1.0,0.0,0.0]}
+            ]}"#,
+        )
+        .unwrap();
+        let built = trajectdb::ffi::trajectdb_build_ivf_json(h, build_req.as_ptr());
+        assert!(!built.is_null());
+        trajectdb::ffi::trajectdb_free_string(built);
+        let out = search(h, r#"{"vector":[1,0,0,0],"k":2,"require_index":"ivf"}"#)
+            .expect("an IVF answer");
+        assert_eq!(out.get("index").and_then(|x| x.as_str()), Some("ivf"));
+        assert_eq!(out.get("degraded_reason"), Some(&JsonValue::Null));
+        assert_eq!(trajectdb::ffi::trajectdb_close(h), 0);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

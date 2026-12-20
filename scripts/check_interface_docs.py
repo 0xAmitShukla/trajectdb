@@ -26,7 +26,7 @@ from generate_interface_docs import ROOT, generate
 HTTP = "http://127.0.0.1:4318"
 PAGES = ["interfaces/http-rest-api.md", "interfaces/clickhouse-native-tcp.md",
          "interfaces/pgwire-and-flight-sql.md", "getting-started/sdks-and-ingestion.md",
-         "getting-started/connect.md", "reference/mcp.md"]
+         "getting-started/connect.md", "reference/mcp.md", "ZERO_SDK_QUICKSTART.md"]
 
 
 def request(path, payload=None, key=None):

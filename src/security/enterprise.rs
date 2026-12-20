@@ -1110,8 +1110,13 @@ impl OidcVerifier {
         }
     }
 
+    /// Whether a configuration is installed. A poisoned lock still reports the stored state, so
+    /// callers that skip OIDC when it is unconfigured never fail open after a panic.
     pub fn is_configured(&self) -> bool {
-        self.config.read().map(|g| g.is_some()).unwrap_or(false)
+        self.config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     pub fn configure(&self, cfg: OidcConfig) -> Result<()> {
@@ -9647,7 +9652,7 @@ fn compute_audit_checkpoint_mac(mac_key: &[u8; 32], total_entries: u64, head_has
 /// Resolve `(mac_key_path, anchor_checkpoint_path)` outside the `audit/` directory when
 /// `audit_path` resides inside an `audit/` subdirectory (e.g. `<data_dir>/audit/siem_audit.jsonl`
 /// -> `<data_dir>/.siem_audit_mac.key` and `<data_dir>/.siem_audit_anchor.json`).
-fn audit_anchor_paths(audit_path: &Path) -> (PathBuf, PathBuf) {
+pub(crate) fn audit_anchor_paths(audit_path: &Path) -> (PathBuf, PathBuf) {
     let anchor_dir = match audit_path.parent() {
         Some(parent) => {
             if parent.file_name().and_then(|n| n.to_str()) == Some("audit") {
@@ -9901,12 +9906,88 @@ struct AuditLoggerInner {
     transient_problem: bool,
 }
 
+/// What an authenticated HTTP request does when its `auth.success` record cannot be appended to
+/// the audit ledger (`--audit-on-failure`). The choices follow SQL Server's audit `ON_FAILURE`
+/// options; SQL Server's own default is `CONTINUE`, while this default refuses the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditFailurePolicy {
+    /// Refuse the request before it runs (default): HTTP 503 when the append failed with an
+    /// I/O error, which the ledger recovers from once storage does, and HTTP 500 when the
+    /// ledger stays refused until an operator recovers it.
+    FailOperation,
+    /// Log a warning, count the failure and serve the request without its record.
+    Continue,
+    /// Log the failure and stop the process with exit code 1.
+    Shutdown,
+}
+
+impl AuditFailurePolicy {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fail-operation" | "fail_operation" => Ok(Self::FailOperation),
+            "continue" => Ok(Self::Continue),
+            "shutdown" => Ok(Self::Shutdown),
+            other => Err(DbError::InvalidArgument(format!(
+                "invalid --audit-on-failure value '{other}': expected fail-operation, continue or shutdown"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FailOperation => "fail-operation",
+            Self::Continue => "continue",
+            Self::Shutdown => "shutdown",
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::FailOperation => 0,
+            Self::Continue => 1,
+            Self::Shutdown => 2,
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Continue,
+            2 => Self::Shutdown,
+            _ => Self::FailOperation,
+        }
+    }
+}
+
 /// SIEM audit logger with a local authenticated checkpoint.
 pub struct AuditLogger {
     inner: Arc<Mutex<AuditLoggerInner>>,
+    /// [`AuditFailurePolicy`] of this handle, stored as its `to_u8` code.
+    failure_policy: std::sync::atomic::AtomicU8,
 }
 
 impl AuditLogger {
+    fn from_ledger(inner: Arc<Mutex<AuditLoggerInner>>) -> Self {
+        Self {
+            inner,
+            failure_policy: std::sync::atomic::AtomicU8::new(
+                AuditFailurePolicy::FailOperation.to_u8(),
+            ),
+        }
+    }
+
+    /// Policy applied when an `auth.success` record cannot be appended. Default: fail-operation.
+    pub fn failure_policy(&self) -> AuditFailurePolicy {
+        AuditFailurePolicy::from_u8(
+            self.failure_policy
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    pub fn set_failure_policy(&self, policy: AuditFailurePolicy) {
+        self.failure_policy
+            .store(policy.to_u8(), std::sync::atomic::Ordering::Release);
+    }
+
     pub fn open(path: impl AsRef<Path>, fsync: bool) -> Result<Self> {
         Self::open_with_key(path, fsync, None)
     }
@@ -10016,7 +10097,7 @@ impl AuditLogger {
             }
             state.fsync |= fsync;
             drop(state);
-            return Ok(Self { inner });
+            return Ok(Self::from_ledger(inner));
         }
 
         let recovered = if anchored {
@@ -10075,7 +10156,7 @@ impl AuditLogger {
             transient_problem: false,
         }));
         registry.insert(path, Arc::downgrade(&inner));
-        Ok(Self { inner })
+        Ok(Self::from_ledger(inner))
     }
 
     pub fn path(&self) -> PathBuf {
@@ -10424,7 +10505,14 @@ impl AuditLogger {
         self.verify_snapshot(None, &mut false)
     }
 
-    fn verify_snapshot(&self, tip: Option<&str>, found: &mut bool) -> Result<AuditVerifyReport> {
+    /// `tip` is `(entry_hash, expected_seq)`. With `Some(seq)`, `found` is set
+    /// only when the entry at that sequence carries the hash; with `None`, any
+    /// entry carrying the hash sets it.
+    fn verify_snapshot(
+        &self,
+        tip: Option<(&str, Option<u64>)>,
+        found: &mut bool,
+    ) -> Result<AuditVerifyReport> {
         let g = self
             .inner
             .lock()
@@ -10515,7 +10603,9 @@ impl AuditLogger {
                     }
                 }
             }
-            if tip.is_some_and(|hash| ct_str_eq(hash, &ev.entry_hash)) {
+            if tip.is_some_and(|(h, c)| {
+                ct_str_eq(h, &ev.entry_hash) && c.is_none_or(|c| c == ev.seq)
+            }) {
                 *found = true;
             }
             expected_prev = ev.entry_hash;
@@ -10557,11 +10647,22 @@ impl AuditLogger {
         })
     }
 
-    /// Verify that the audit chain is intact AND contains `tip_hash` (used by cryptographic
-    /// erasure proofs and compliance bundles to verify anchored tips are still in the chain).
+    /// Verify that the audit chain is intact AND contains `tip_hash` at any
+    /// position (or in a verified pre-upgrade archive). Erasure receipts use
+    /// this; it does not check a count. See [`Self::contains_verified_tip_at`].
     pub fn contains_verified_tip(&self, tip_hash: &str) -> Result<bool> {
         let mut found = ct_str_eq(tip_hash, AUDIT_GENESIS_HASH);
-        let report = self.verify_snapshot(Some(tip_hash), &mut found)?;
+        let report = self.verify_snapshot(Some((tip_hash, None)), &mut found)?;
+        Ok(report.valid && found)
+    }
+
+    /// Verify that the audit chain is intact AND that `tip_hash` is entry
+    /// `count` of the verified chain, or of a verified pre-upgrade archive.
+    /// `(AUDIT_GENESIS_HASH, 0)` always matches a valid chain, so a bundle
+    /// issued at count 0 cannot detect a reset.
+    pub fn contains_verified_tip_at(&self, tip_hash: &str, count: u64) -> Result<bool> {
+        let mut found = count == 0 && ct_str_eq(tip_hash, AUDIT_GENESIS_HASH);
+        let report = self.verify_snapshot(Some((tip_hash, Some(count))), &mut found)?;
         Ok(report.valid && found)
     }
 
@@ -11040,6 +11141,26 @@ mod tests {
         );
     }
 
+    /// A panic while the configuration lock is held does not make a configured verifier report
+    /// itself unconfigured, which would let callers that skip OIDC when it is off fail open.
+    #[test]
+    fn oidc_verifier_reports_configured_after_its_lock_is_poisoned() {
+        let verifier = Arc::new(OidcVerifier::new(Some(OidcConfig::new(
+            "https://idp.example.com",
+            "trajectdb",
+        ))));
+        let poisoner = Arc::clone(&verifier);
+        let joined = std::thread::spawn(move || {
+            let _guard = poisoner.config.write().unwrap();
+            panic!("poison the OIDC configuration lock");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert!(verifier.config.is_poisoned());
+        assert!(verifier.is_configured(), "a poisoned lock must not read as unconfigured");
+        assert!(!OidcVerifier::new(None).is_configured());
+    }
+
     #[test]
     fn test_oidc_verifier_rs256_hs256_and_all_fail_closed_rejections() {
         let mut cfg = OidcConfig::new("https://idp.example.com", "trajectdb");
@@ -11187,6 +11308,50 @@ mod tests {
         let bad_rep = logger2.verify_chain().unwrap();
         assert!(!bad_rep.valid);
         assert_eq!(bad_rep.first_corrupt_seq, Some(2));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-72: a compliance-bundle tip only matches at its recorded count.
+    #[test]
+    fn test_audit_contains_verified_tip_at_requires_matching_count() {
+        let dir = std::env::temp_dir().join(format!("trajectdb_audit_tip_at_{}", SpanId::new_random().to_hex()));
+        let path = dir.join("siem_audit.jsonl");
+        let logger = AuditLogger::open(&path, false).unwrap();
+
+        // Empty ledger: only (genesis, 0) matches.
+        assert!(logger.contains_verified_tip_at(AUDIT_GENESIS_HASH, 0).unwrap());
+        assert!(!logger.contains_verified_tip_at(AUDIT_GENESIS_HASH, 1).unwrap());
+
+        let e1 = logger
+            .log_event("alice", "tenant_a", "acme", "auth.success", "/api/v1/query", "allow")
+            .unwrap();
+        let e2 = logger
+            .log_event("bob", "tenant_b", "globex", "blob.denied", "deadbeef", "deny")
+            .unwrap();
+        let e3 = logger
+            .log_event("admin", "admin", "*", "kms.rotate", "kid=2", "success")
+            .unwrap();
+        assert!(logger.verify_chain().unwrap().valid);
+
+        // The right hash at the right count matches.
+        assert!(logger.contains_verified_tip_at(&e1.entry_hash, 1).unwrap());
+        assert!(logger.contains_verified_tip_at(&e2.entry_hash, 2).unwrap());
+        assert!(logger.contains_verified_tip_at(&e3.entry_hash, 3).unwrap());
+        // The right hash at a neighbouring count does not.
+        assert!(!logger.contains_verified_tip_at(&e2.entry_hash, 3).unwrap());
+        assert!(!logger.contains_verified_tip_at(&e2.entry_hash, 1).unwrap());
+        assert!(!logger.contains_verified_tip_at(&e3.entry_hash, 4).unwrap());
+        // Genesis matches only at count 0.
+        assert!(logger.contains_verified_tip_at(AUDIT_GENESIS_HASH, 0).unwrap());
+        assert!(!logger.contains_verified_tip_at(AUDIT_GENESIS_HASH, 1).unwrap());
+        // An unknown hash never matches.
+        let unknown = "ab".repeat(32);
+        assert!(!logger.contains_verified_tip_at(&unknown, 2).unwrap());
+        // The count-free check used by erasure receipts is unchanged.
+        assert!(logger.contains_verified_tip(&e2.entry_hash).unwrap());
+        assert!(logger.contains_verified_tip(AUDIT_GENESIS_HASH).unwrap());
+        assert!(!logger.contains_verified_tip(&unknown).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
     }

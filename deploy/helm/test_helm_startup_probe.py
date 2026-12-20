@@ -92,7 +92,7 @@ class TestStartupProbeRender(unittest.TestCase, StartupProbeAsserts):
 
     def test_readers_enabled_render_reader_deployment_has_startup_probe(self):
         rendered = self._render("--set", "readers.enabled=true")
-        reader = self._workload(rendered, "Deployment", "trajectdb-readers")
+        reader = self._workload(rendered, "StatefulSet", "trajectdb-readers")
         self.assert_startup_probe(reader, period=5, threshold=60)
         self.assert_steady_state_liveness(reader)
         shard = self._workload(rendered, "StatefulSet", "trajectdb-shard")
@@ -107,7 +107,7 @@ class TestStartupProbeRender(unittest.TestCase, StartupProbeAsserts):
             "--set", "readers.startupProbe.failureThreshold=120",
         )
         shard = self._workload(rendered, "StatefulSet", "trajectdb-shard")
-        reader = self._workload(rendered, "Deployment", "trajectdb-readers")
+        reader = self._workload(rendered, "StatefulSet", "trajectdb-readers")
         self.assert_startup_probe(shard, period=7, threshold=240)
         self.assert_startup_probe(reader, period=9, threshold=120)
         self.assert_steady_state_liveness(shard)

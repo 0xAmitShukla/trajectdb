@@ -516,6 +516,81 @@ fn tra288_db_query_project_id_on_empty_project_mv_copies_no_groups() {
     assert_eq!(qr_after.rows[0][1].as_i64(), Some(10));
 }
 
+/// Through `db.query_as_role`: the only caller that could copy an MV's groups before the exact
+/// empty-project check is a non-admin caller with a tenant scope. SQL sets a tenant scope only for
+/// a non-superuser role with a matching policy, which also fills its RLS policies, and the rewrite
+/// returns before any MV lookup for such a caller. So a role with a `spans` RLS policy gets no
+/// `mv_rewrite`, copies no MV group and gets the raw-path rows, while an admin query on the same
+/// view still uses it.
+#[test]
+fn tra288_rls_role_never_reaches_mv_group_copy() {
+    let dir = TempDirGuard::new("tdb_tra288_rls_role");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).expect("open db");
+    db.mv_catalog()
+        .create_mv(
+            MaterializedViewDef::new(
+                "per_project_model",
+                MvSourceTable::Spans,
+                None,
+                vec![
+                    MvGroupKey::Column("project_id".into()),
+                    MvGroupKey::Column("model".into()),
+                ],
+                None,
+                vec![MvAggregateSpec::new("c", MvAggregateFunc::Count, "")],
+            ),
+            false,
+        )
+        .expect("create mv");
+    let spans: Vec<Span> = (1..=40u64)
+        .map(|i| make_project_span(i, 0, false, Some(&format!("p-{}", i % 4))))
+        .collect();
+    db.ingest_spans(spans).expect("ingest 40 spans");
+    db.ingest_spans(vec![make_project_span(41, 0, false, None)])
+        .expect("ingest span with no project_id");
+
+    db.query("CREATE ROLE tenant_p1 WRITE API_KEY 'k_p1'")
+        .expect("create tenant_p1");
+    db.query("GRANT WRITE ON * TO tenant_p1")
+        .expect("grant tenant_p1");
+    db.query("CREATE POLICY pol_p1 ON spans FOR tenant_p1 USING project_id = 'p-1'")
+        .expect("create spans policy for tenant_p1");
+
+    let copied = || db.mv_catalog().work_stats().span_rewrite_rows_copied;
+    let q_model = "SELECT model, count() AS c FROM spans GROUP BY model";
+    let q_project = "SELECT model, count() AS c FROM spans WHERE project_id = 'p-1' GROUP BY model";
+
+    // Positive control: the view is eligible, and an admin query on it copies its 5 groups.
+    let before = copied();
+    let qr_admin = db.query(q_model).expect("admin model query");
+    assert_eq!(
+        mv_rewrite_of(&qr_admin.extra_json),
+        Some(JsonValue::String("per_project_model".into()))
+    );
+    assert_eq!(copied() - before, 5);
+
+    // The raw-path rows the RLS caller must see: project p-1 only.
+    let expected = db.query(q_project).expect("admin project query");
+    assert_eq!(expected.rows.len(), 1);
+    assert_eq!(expected.rows[0][1].as_i64(), Some(10));
+
+    for q in [q_model, q_project] {
+        let before = copied();
+        let qr = db
+            .query_as_role(q, Some("tenant_p1"))
+            .expect("rls role query");
+        assert_eq!(mv_rewrite_of(&qr.extra_json), None, "query: {q}");
+        assert_eq!(
+            copied(),
+            before,
+            "an RLS role must never reach the MV group copy (query: {q})"
+        );
+        assert_eq!(qr.rows, expected.rows, "query: {q}");
+    }
+}
+
 /// Through `db.query`: a MAX query on an MV with a retraction falls back without copying any MV
 /// group, which tests the executor wiring of the retraction flag into the atomic check. The
 /// retraction is fed straight into the MV catalog so the raw spans carry no LWW attributes and

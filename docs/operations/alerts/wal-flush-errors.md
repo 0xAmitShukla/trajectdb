@@ -10,8 +10,10 @@ Compare new errors with free space, inodes, mount status, sync latency and remot
 
 Pause incoming writes if durability is uncertain. Preserve the volume and logs. Repair storage access or provision space without deleting WAL or manifests.
 
+If `/readyz` returns `not ready: writes refused: wal_sync_failed`, a local WAL write or fsync failed. The node never retries it in place and refuses every write, flush included, until it restarts. After repairing storage, restart the node so WAL recovery runs. With `--exit-on-storage-fault`, which is on by default for Multi-Raft replicas, `serve` exits with status 1 after the drain and the orchestrator restarts it.
+
 ## Verify recovery
 
-Confirm a flush succeeds, error counters stop increasing and a synthetic write can be recovered on an isolated restore.
+After a `wal_sync_failed` latch, first confirm the node restarted, `/readyz` returns `200` and `trajectdb_ingest_latched` is `0`. Then confirm a flush succeeds, error counters stop increasing and a synthetic write can be recovered on an isolated restore.
 
 Return to [monitoring and alerts](../monitoring-and-alerts.md).

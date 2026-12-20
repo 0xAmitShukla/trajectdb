@@ -351,20 +351,18 @@ fn tra123_repro_values_over_native_tcp_and_clickhouse_http() {
     let http_srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
     let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db.clone()).unwrap();
 
-    // HTTP text formats print the three Date cells (toStartOfYear, toStartOfQuarter, dateAdd)
-    // as epoch nanoseconds, as docs/sql/functions-scalar.md states. Printing them as calendar
-    // dates (2024-01-01, 2024-10-01, 2024-11-18) is an open owner decision on TRA-123; these
-    // three expectations change with it. Every other cell is the ClickHouse value.
+    // HTTP text formats print the Date cells (toStartOfYear, toStartOfQuarter, dateAdd with a day
+    // unit) as calendar dates, as ClickHouse does; every cell is the ClickHouse value.
     for (sql, expected) in [
         (
             "SELECT toYear(d), toMonth(d), toDayOfMonth(d), toDayOfWeek(d), toStartOfYear(d), \
              toStartOfQuarter(d) FROM (SELECT toDate('2024-11-17') AS d)",
-            "2024\t11\t17\t7\t1704067200000000000\t1727740800000000000",
+            "2024\t11\t17\t7\t2024-01-01\t2024-10-01",
         ),
         ("SELECT round(exp(1), 6)", "2.718282"),
         ("SELECT round(log(100), 6)", "4.60517"),
         ("SELECT log2(8)", "3"),
-        ("SELECT dateAdd(day, 1, toDate('2024-11-17'))", "1731888000000000000"),
+        ("SELECT dateAdd(day, 1, toDate('2024-11-17'))", "2024-11-18"),
         ("SELECT toTypeName(1)", "UInt8"),
     ] {
         let (st, body) = ch_http_post(&http_srv.addr, sql);
@@ -427,6 +425,80 @@ print('TRA123_TCP_VALUES_OK')
         "TRA-123 Native TCP values failed\nstatus={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status
     );
+}
+
+/// ClickHouse HTTP text and JSON formats print a column declared `Date` as a `YYYY-MM-DD` calendar
+/// date, as ClickHouse does, whether the value is computed (`toDate`, `toStartOfYear`,
+/// `dateAdd(day, ...)`) or cast. A `DateTime64(9)` column (`dateAdd(hour, ...)`) stays the
+/// epoch-nanosecond integer.
+#[test]
+fn tra123_http_text_formats_print_declared_date_as_calendar_date() {
+    let g = DirGuard(temp_dir("http_date_text"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    let http_srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+    let addr = http_srv.addr.clone();
+
+    let sql = "SELECT toDate('2024-11-17') AS d, toStartOfYear(toDate('2024-11-17')) AS y, \
+               dateAdd(day, 1, toDate('2024-11-17')) AS a, CAST('2024-11-17' AS Date) AS c, \
+               dateAdd(hour, 1, toDate('2024-11-17')) AS h";
+    let data_line = "2024-11-17\t2024-01-01\t2024-11-18\t2024-11-17\t1731805200000000000";
+    let hour_ns: i64 = 1_731_805_200_000_000_000;
+
+    // Default TabSeparated.
+    let (st, body) = ch_http_post(&addr, sql);
+    assert_eq!(st, 200, "POST / failed for `{sql}`: {body}");
+    assert_eq!(body.trim_end_matches('\n'), data_line, "TabSeparated `{sql}`");
+
+    // TabSeparatedWithNamesAndTypes: the declared types and the same data line.
+    let q = format!("{sql} FORMAT TabSeparatedWithNamesAndTypes");
+    let (st, body) = ch_http_post(&addr, &q);
+    assert_eq!(st, 200, "POST / failed for `{q}`: {body}");
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 3, "`{q}`: {body}");
+    assert_eq!(lines[0], "d\ty\ta\tc\th", "`{q}`: {body}");
+    assert_eq!(lines[1], "Date\tDate\tDate\tDate\tDateTime64(9)", "`{q}`: {body}");
+    assert_eq!(lines[2], data_line, "`{q}`: {body}");
+
+    // JSONEachRow: Date cells are JSON strings, the DateTime64(9) cell is the integer.
+    let q = format!("{sql} FORMAT JSONEachRow");
+    let (st, body) = ch_http_post(&addr, &q);
+    assert_eq!(st, 200, "POST / failed for `{q}`: {body}");
+    let row = trajectdb::codec::json::parse(body.trim_end()).unwrap();
+    for (col, date) in [
+        ("d", "2024-11-17"),
+        ("y", "2024-01-01"),
+        ("a", "2024-11-18"),
+        ("c", "2024-11-17"),
+    ] {
+        assert_eq!(row.get(col).and_then(|v| v.as_str()), Some(date), "`{q}` {col}: {body}");
+    }
+    assert_eq!(row.get("h").and_then(|v| v.as_i64()), Some(hour_ns), "`{q}` h: {body}");
+
+    // JSONStringsEachRow: the Date cells are the calendar dates.
+    let q = format!("{sql} FORMAT JSONStringsEachRow");
+    let (st, body) = ch_http_post(&addr, &q);
+    assert_eq!(st, 200, "POST / failed for `{q}`: {body}");
+    let row = trajectdb::codec::json::parse(body.trim_end()).unwrap();
+    for (col, date) in [("d", "2024-11-17"), ("y", "2024-01-01"), ("a", "2024-11-18")] {
+        assert_eq!(row.get(col).and_then(|v| v.as_str()), Some(date), "`{q}` {col}: {body}");
+    }
+    assert_eq!(
+        row.get("h").and_then(|v| v.as_str()),
+        Some("1731805200000000000"),
+        "`{q}` h: {body}"
+    );
+
+    // JSON: the data object follows the same rule.
+    let q = format!("{sql} FORMAT JSON");
+    let (st, body) = ch_http_post(&addr, &q);
+    assert_eq!(st, 200, "POST / failed for `{q}`: {body}");
+    let doc = trajectdb::codec::json::parse(&body).unwrap();
+    let data = doc.get("data").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(data.len(), 1, "`{q}`: {body}");
+    assert_eq!(data[0].get("y").and_then(|v| v.as_str()), Some("2024-01-01"), "`{q}`: {body}");
+    assert_eq!(data[0].get("h").and_then(|v| v.as_i64()), Some(hour_ns), "`{q}`: {body}");
+
+    http_srv.stop();
 }
 
 /// `toTypeName` on a span column names the type Native TCP and HTTP declare for that column:

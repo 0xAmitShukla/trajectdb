@@ -1068,3 +1068,57 @@ fn tra181_self_referencing_spans_not_in_memtable_flushed_and_reopen() {
         }
     }
 }
+
+/// Migration statements run in replicated-apply mode, where the newer DML correlation checks are
+/// off, so `apply_migrations_dir` runs the full check before each statement. A migration with the
+/// derived-table JSON-path `DELETE` fails as correlated and deletes nothing; the same migration
+/// without the outer reference applies.
+#[test]
+fn tra181_migration_file_correlated_dml_fails_closed() {
+    let tmp = TempDirGuard::new("tra181_migration");
+    let db = TrajectDb::open(DbConfig::new(&tmp.0)).unwrap();
+    let mig_dir = tmp.0.join("migrations");
+    fs::create_dir_all(&mig_dir).unwrap();
+    fs::write(
+        mig_dir.join("0000_tables.sql"),
+        "CREATE TABLE ev (k Int64, meta String) ENGINE = MergeTree ORDER BY k;\n\
+         INSERT INTO ev VALUES (1, 'm1'), (2, 'm2');\n\
+         CREATE TABLE a (k2 Int64) ENGINE = MergeTree ORDER BY k2;\n\
+         INSERT INTO a VALUES (1);\n",
+    )
+    .unwrap();
+    db.apply_migrations_dir(&mig_dir, None)
+        .expect("the table migration applies");
+    assert_eq!(col_ints(&db, "SELECT k FROM ev ORDER BY k"), vec![1, 2]);
+
+    fs::write(
+        mig_dir.join("0001_purge.sql"),
+        "DELETE FROM ev WHERE k NOT IN \
+         (SELECT kk FROM (SELECT k2 AS kk FROM a WHERE a.k2 = ev.meta->'x') d);\n",
+    )
+    .unwrap();
+    let err = db
+        .apply_migrations_dir(&mig_dir, None)
+        .expect_err("a correlated migration DELETE must fail closed");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("correlated"),
+        "unexpected migration error: {err}"
+    );
+    assert_eq!(
+        col_ints(&db, "SELECT k FROM ev ORDER BY k"),
+        vec![1, 2],
+        "a refused migration DELETE must delete nothing"
+    );
+
+    // Positive control: without the outer reference the migration applies.
+    fs::remove_file(mig_dir.join("0001_purge.sql")).unwrap();
+    fs::write(
+        mig_dir.join("0001_purge_fixed.sql"),
+        "DELETE FROM ev WHERE k NOT IN \
+         (SELECT kk FROM (SELECT k2 AS kk FROM a WHERE a.k2 = 1) d);\n",
+    )
+    .unwrap();
+    db.apply_migrations_dir(&mig_dir, None)
+        .expect("an uncorrelated migration DELETE applies");
+    assert_eq!(col_ints(&db, "SELECT k FROM ev ORDER BY k"), vec![1]);
+}

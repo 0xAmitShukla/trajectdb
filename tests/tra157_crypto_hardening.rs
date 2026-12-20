@@ -5,7 +5,9 @@
 //!    `<data_dir>` or inside backups (and legacy plaintext `kms/attestation.key` is skipped by backups).
 //!    Backups also skip a legacy plaintext `TPQK01` `attestation_pq.key` left by a pre-fix build
 //!    by content. A TDE upgrade (`rotate_encryption_key`) with both legacy files still on disk
-//!    deletes the plaintext HMAC key file and seals the PQ key file in place.
+//!    deletes the plaintext HMAC key file and seals the PQ key file in place. Open restricts a
+//!    group- or world-readable legacy key file owned by the server user to `0600`, and the
+//!    `trajectdb_legacy_plaintext_keys` gauge counts the legacy files until the TDE upgrade.
 //! 3. 10,000-vector C2SP/CCTV ML-KEM-768 KAT runs as a normal unit test (`src/crypto/mlkem768.rs`).
 //! 4. PGwire has zero ignored `getrandom::getrandom` calls (RNG failure test lives in `pgwire.rs`).
 //! 5. RSA 2047-bit moduli (256 bytes with top byte `0x7F`) are rejected by verify, sign, JWK, and GCP paths.
@@ -348,6 +350,67 @@ fn tra157_2_tde_upgrade_seals_legacy_key_files_left_on_disk() {
     );
     drop(reopened);
 
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+/// Legacy plaintext key files with mode 0644, owned by the user running the test: open restricts
+/// both to 0600 without changing their bytes, and `/metrics` reports them until the TDE upgrade
+/// seals them.
+#[cfg(unix)]
+#[test]
+fn tra157_2_legacy_key_files_restricted_at_open_and_reported_until_tde_upgrade() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data_dir = temp_dir("legacy-att-mode");
+    let kms = data_dir.join("kms");
+    fs::create_dir_all(&kms).unwrap();
+    let hmac_key: Vec<u8> = (0..32u8).map(|i| 0x7C ^ i.wrapping_mul(19)).collect();
+    let ed_seed: [u8; 32] = std::array::from_fn(|i| 0x15 ^ (i as u8).wrapping_mul(11));
+    let ml_seed: [u8; 32] = std::array::from_fn(|i| 0x26 ^ (i as u8).wrapping_mul(7));
+    let pq_secret = HybridPqSigningKey::from_seeds(ed_seed, ml_seed).to_bytes();
+    let mut legacy_pq_file = b"TPQK01".to_vec();
+    legacy_pq_file.extend_from_slice(&pq_secret);
+    let names = ["attestation.key", "attestation_pq.key"];
+    fs::write(kms.join(names[0]), &hmac_key).unwrap();
+    fs::write(kms.join(names[1]), &legacy_pq_file).unwrap();
+    for name in names {
+        fs::set_permissions(kms.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let db = TrajectDb::open(DbConfig::new(&data_dir)).unwrap();
+    for name in names {
+        let mode = fs::metadata(kms.join(name)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "open must restrict kms/{name} to 0600, found {mode:o}");
+    }
+    assert_eq!(fs::read(kms.join(names[0])).unwrap(), hmac_key);
+    assert_eq!(fs::read(kms.join(names[1])).unwrap(), legacy_pq_file);
+    let metrics = db.prometheus_metrics().unwrap();
+    assert!(
+        metrics.contains("\ntrajectdb_legacy_plaintext_keys 2\n"),
+        "both legacy plaintext key files must be reported: {metrics}"
+    );
+
+    let tid = TraceId::new_random();
+    let now = now_unix_nanos();
+    db.ingest_spans(vec![Span {
+        trace_id: tid,
+        span_id: SpanId::new_random(),
+        kind: SpanKind::Llm,
+        name: "legacy-mode-target".into(),
+        start_ns: now,
+        end_ns: now + 100,
+        status: SpanStatus::Ok,
+        ..Span::default()
+    }])
+    .unwrap();
+    db.flush().unwrap();
+    db.rotate_encryption_key(1, [0x6Du8; 32]).unwrap();
+    let metrics = db.prometheus_metrics().unwrap();
+    assert!(
+        metrics.contains("\ntrajectdb_legacy_plaintext_keys 0\n"),
+        "the TDE upgrade seals both legacy key files: {metrics}"
+    );
+    drop(db);
     let _ = fs::remove_dir_all(&data_dir);
 }
 

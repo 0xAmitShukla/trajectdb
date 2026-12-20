@@ -2904,11 +2904,258 @@ fn encode_seen_chunk(records: &[(Vec<u8>, SeenSpanRecord)]) -> JsonValue {
     JsonValue::String(base64_encode(&seen))
 }
 
+/// One view as [`MaterializedViewCatalog::export_state_bytes`] writes it.
+struct ExportedMvView {
+    name: String,
+    /// `def`, `has_retraction`, `coverage_valid`, and `state_corrupt` when set.
+    header: BTreeMap<String, JsonValue>,
+    groups: Vec<JsonValue>,
+    /// Identity history of a `spans` or `scores` view; `None` for every other source.
+    seen_chunks: Option<Vec<JsonValue>>,
+}
+
+/// One piece of [`MaterializedViewCatalog::export_state_parts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MvStateExportPart {
+    /// The export document with every view's `groups` (and, for a `spans` or `scores` view,
+    /// `seen_chunks`) left empty.
+    Defs(String),
+    /// `{"groups":[...],"mv":<name>}` or `{"seen_chunks":[...],"mv":<name>}` for one view.
+    Part(String),
+}
+
+/// Emit `items` as `{"<field>":[...],"<owner_key>":<owner>}` objects of at most
+/// `target_bytes` of JSON each. An item larger than the target travels alone. `owner` must
+/// already be JSON-encoded; `field` and `owner_key` are plain ASCII names.
+pub(crate) fn emit_json_array_parts<F>(
+    owner_key: &str,
+    owner: &str,
+    field: &str,
+    items: Vec<JsonValue>,
+    target_bytes: usize,
+    mut sink: F,
+) -> Result<()>
+where
+    F: FnMut(String) -> Result<()>,
+{
+    let overhead = field.len() + owner_key.len() + owner.len() + 12;
+    let budget = target_bytes.max(1024);
+    let wrap = |body: &str| format!("{{\"{field}\":[{body}],\"{owner_key}\":{owner}}}");
+    let mut body = String::new();
+    let mut count = 0usize;
+    for item in items {
+        let encoded = item.to_canonical_string();
+        if count > 0 && overhead + body.len() + 1 + encoded.len() > budget {
+            sink(wrap(&body))?;
+            body.clear();
+            count = 0;
+        }
+        if count > 0 {
+            body.push(',');
+        }
+        body.push_str(&encoded);
+        count += 1;
+    }
+    if count > 0 {
+        sink(wrap(&body))?;
+    }
+    Ok(())
+}
+
+/// Decode one view of an export document. Shared by [`MaterializedViewCatalog::import_state_bytes`]
+/// and [`MvStateImport::begin`], so both read a view the same way.
+fn decode_exported_view(item: &JsonValue) -> Result<LoadedMv> {
+    let def_val = item
+        .get("def")
+        .ok_or_else(|| DbError::Corruption("exported MV missing def".into()))?;
+    let def = MaterializedViewDef::from_json(def_val)?;
+    validate_identifier(&def.name)?;
+    let mut loaded = LoadedMv::new(def);
+    if let Some(hr) = item.get("has_retraction").and_then(|x| x.as_bool()) {
+        loaded.has_retraction = hr;
+    }
+    if let Some(cv) = item.get("coverage_valid").and_then(|x| x.as_bool()) {
+        loaded.coverage_valid = cv;
+    }
+    if let Some(sc) = item.get("state_corrupt").and_then(|x| x.as_bool()) {
+        loaded.state_corrupt = sc;
+    }
+    if let Some(garr) = item.get("groups").and_then(|x| x.as_array()) {
+        for g in garr {
+            let (k, e) = MvGroupEntry::from_json(g, loaded.def.aggregates.len())?;
+            loaded.groups.insert(k, e);
+        }
+    }
+    loaded.recompute_total_count_rows();
+    let is_spans = loaded.def.source_table == MvSourceTable::Spans;
+    if is_spans || loaded.def.source_table == MvSourceTable::Scores {
+        let kind = if is_spans { "span" } else { "score" };
+        match item.get("seen_chunks") {
+            Some(JsonValue::Array(chunks)) => {
+                for chunk in chunks {
+                    let encoded = chunk.as_str().ok_or_else(|| {
+                        DbError::Corruption(format!(
+                            "MV '{}' has an invalid {kind} identity chunk",
+                            loaded.def.name
+                        ))
+                    })?;
+                    loaded.apply_seen_records(&base64_decode(encoded)?)?;
+                }
+            }
+            Some(_) => {
+                return Err(DbError::Corruption(format!(
+                    "MV '{}' has invalid {kind} version history",
+                    loaded.def.name
+                )));
+            }
+            // Older exporters sent score views without their per-score history.
+            // Such a view imports its groups as before (`TRA-310`).
+            None if loaded.groups.is_empty() || !is_spans => {}
+            None => {
+                // An older exporter sent the groups without their identity
+                // history. Keep the bundle importable, but never let a later
+                // update count a span twice.
+                loaded.coverage_valid = false;
+                loaded.state_corrupt = true;
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+/// Rebuilds the views of [`MaterializedViewCatalog::export_state_parts`] one part at a time.
+/// Nothing reaches the catalog, its files or its registry until
+/// [`MaterializedViewCatalog::finish_state_import`].
+pub struct MvStateImport {
+    views: HashMap<String, LoadedMv>,
+}
+
+impl MvStateImport {
+    /// Start from the definitions document ([`MvStateExportPart::Defs`]).
+    pub fn begin(defs: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(defs).map_err(|e| DbError::Corruption(e.to_string()))?;
+        let parsed = json::parse(text)?;
+        let mut views = HashMap::new();
+        if let Some(arr) = parsed.get("views").and_then(|x| x.as_array()) {
+            for item in arr {
+                let loaded = decode_exported_view(item)?;
+                views.insert(loaded.def.name.clone(), loaded);
+            }
+        }
+        Ok(Self { views })
+    }
+
+    /// Add one [`MvStateExportPart::Part`]: group states or identity history of a view that
+    /// the definitions document lists. Identity history of a view that keeps none is
+    /// ignored, as in a whole document.
+    pub fn add_part(&mut self, part: &[u8]) -> Result<()> {
+        let text = std::str::from_utf8(part).map_err(|e| DbError::Corruption(e.to_string()))?;
+        let parsed = json::parse(text)?;
+        let name = parsed
+            .get("mv")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::Corruption("MV state part names no view".into()))?;
+        let loaded = self.views.get_mut(name).ok_or_else(|| {
+            DbError::Corruption(format!(
+                "MV state part for view '{name}', which the definitions do not list"
+            ))
+        })?;
+        if let Some(groups) = parsed.get("groups") {
+            let groups = groups.as_array().ok_or_else(|| {
+                DbError::Corruption(format!("MV '{name}' has an invalid group part"))
+            })?;
+            let aggregates = loaded.def.aggregates.len();
+            for g in groups {
+                let (k, e) = MvGroupEntry::from_json(g, aggregates)?;
+                loaded.groups.insert(k, e);
+            }
+        }
+        let is_spans = loaded.def.source_table == MvSourceTable::Spans;
+        if let Some(chunks) = parsed.get("seen_chunks")
+            && (is_spans || loaded.def.source_table == MvSourceTable::Scores)
+        {
+            let kind = if is_spans { "span" } else { "score" };
+            let chunks = chunks.as_array().ok_or_else(|| {
+                DbError::Corruption(format!("MV '{name}' has invalid {kind} version history"))
+            })?;
+            for chunk in chunks {
+                let encoded = chunk.as_str().ok_or_else(|| {
+                    DbError::Corruption(format!(
+                        "MV '{name}' has an invalid {kind} identity chunk"
+                    ))
+                })?;
+                loaded.apply_seen_records(&base64_decode(encoded)?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Join a definitions document and its parts into the single document that
+    /// [`MaterializedViewCatalog::import_state_bytes`] reads, for a receiver that does not
+    /// accept parts. The result has no size bound; the caller checks it.
+    pub fn assemble_document(defs: &str, parts: &[String]) -> Result<String> {
+        let mut root = json::parse(defs)?;
+        let JsonValue::Object(root_map) = &mut root else {
+            return Err(DbError::Corruption("MV definitions document is not an object".into()));
+        };
+        let Some(JsonValue::Array(views)) = root_map.get_mut("views") else {
+            return Err(DbError::Corruption("MV definitions document lists no views".into()));
+        };
+        let mut index: HashMap<String, usize> = HashMap::with_capacity(views.len());
+        for (i, view) in views.iter().enumerate() {
+            let name = view
+                .get("def")
+                .and_then(|d| d.get("name"))
+                .and_then(|n| n.as_str())
+                .ok_or_else(|| DbError::Corruption("exported MV missing def".into()))?;
+            index.insert(name.to_string(), i);
+        }
+        for part in parts {
+            let JsonValue::Object(mut fields) = json::parse(part)? else {
+                return Err(DbError::Corruption("MV state part is not an object".into()));
+            };
+            let Some(JsonValue::String(name)) = fields.remove("mv") else {
+                return Err(DbError::Corruption("MV state part names no view".into()));
+            };
+            let i = *index.get(&name).ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "MV state part for view '{name}', which the definitions do not list"
+                ))
+            })?;
+            let JsonValue::Object(view) = &mut views[i] else {
+                return Err(DbError::Corruption(format!("exported MV '{name}' is not an object")));
+            };
+            for field in ["groups", "seen_chunks"] {
+                let Some(value) = fields.remove(field) else {
+                    continue;
+                };
+                let JsonValue::Array(items) = value else {
+                    return Err(DbError::Corruption(format!(
+                        "MV '{name}' has an invalid {field} part"
+                    )));
+                };
+                match view
+                    .entry(field.to_string())
+                    .or_insert_with(|| JsonValue::Array(Vec::new()))
+                {
+                    JsonValue::Array(existing) => existing.extend(items),
+                    _ => {
+                        return Err(DbError::Corruption(format!(
+                            "exported MV '{name}' has an invalid {field} field"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(root.to_canonical_string())
+    }
+}
+
 impl SeenSpanStore {
     /// Every identity record as base64 chunks of at most one SST block: immutable runs
     /// oldest first, then the in-memory map. Applying the chunks in order keeps the newest
     /// record of each key, including tombstones and filtered-out watermarks.
-    fn export_chunks(&self, kr: Option<&KeyRing>) -> Result<JsonValue> {
+    fn export_chunks(&self, kr: Option<&KeyRing>) -> Result<Vec<JsonValue>> {
         let mut chunks = Vec::new();
         let mut batch = Vec::with_capacity(SEEN_SST_BLOCK_ENTRIES);
         let mut push = |key: Vec<u8>, record: SeenSpanRecord| {
@@ -2933,7 +3180,7 @@ impl SeenSpanStore {
         if !batch.is_empty() {
             chunks.push(encode_seen_chunk(&batch));
         }
-        Ok(JsonValue::Array(chunks))
+        Ok(chunks)
     }
 
     #[inline]
@@ -5971,6 +6218,67 @@ impl MaterializedViewCatalog {
     /// same form, so an imported view can still retract a value counted before the
     /// transfer (`TRA-310`). Export and import memory grows with that history.
     pub fn export_state_bytes(&self) -> Result<Vec<u8>> {
+        let views = self.export_view_entries()?;
+        let mut arr = Vec::with_capacity(views.len());
+        for view in views {
+            let mut obj = view.header;
+            obj.insert("groups".into(), JsonValue::Array(view.groups));
+            if let Some(chunks) = view.seen_chunks {
+                obj.insert("seen_chunks".into(), JsonValue::Array(chunks));
+            }
+            arr.push(JsonValue::Object(obj));
+        }
+        let mut root = BTreeMap::new();
+        root.insert("version".into(), JsonValue::Int(1));
+        root.insert("views".into(), JsonValue::Array(arr));
+        Ok(JsonValue::Object(root).to_canonical_string().into_bytes())
+    }
+
+    /// Export the state of [`Self::export_state_bytes`] as a definitions document followed by
+    /// bounded parts, so a Multi-Raft snapshot never needs one chunk for the whole catalog.
+    ///
+    /// `emit` receives [`MvStateExportPart::Defs`] first, also when there are no views, then
+    /// the parts of each view in view order: its group states, then its identity history. A
+    /// part holds at most `target_part_bytes` of JSON unless one group or one identity chunk
+    /// is larger, which then travels alone. [`MvStateImport`] followed by
+    /// [`Self::finish_state_import`] installs exactly what [`Self::import_state_bytes`] would.
+    pub fn export_state_parts<F>(&self, target_part_bytes: usize, mut emit: F) -> Result<()>
+    where
+        F: FnMut(MvStateExportPart) -> Result<()>,
+    {
+        let views = self.export_view_entries()?;
+        let mut headers = Vec::with_capacity(views.len());
+        for view in &views {
+            let mut obj = view.header.clone();
+            obj.insert("groups".into(), JsonValue::Array(Vec::new()));
+            if view.seen_chunks.is_some() {
+                obj.insert("seen_chunks".into(), JsonValue::Array(Vec::new()));
+            }
+            headers.push(JsonValue::Object(obj));
+        }
+        let mut root = BTreeMap::new();
+        root.insert("version".into(), JsonValue::Int(1));
+        root.insert("views".into(), JsonValue::Array(headers));
+        emit(MvStateExportPart::Defs(
+            JsonValue::Object(root).to_canonical_string(),
+        ))?;
+        for view in views {
+            let owner = JsonValue::String(view.name).to_canonical_string();
+            emit_json_array_parts("mv", &owner, "groups", view.groups, target_part_bytes, |s| {
+                emit(MvStateExportPart::Part(s))
+            })?;
+            if let Some(chunks) = view.seen_chunks {
+                emit_json_array_parts("mv", &owner, "seen_chunks", chunks, target_part_bytes, |s| {
+                    emit(MvStateExportPart::Part(s))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every view as the export writes it, sorted by name. The immutable identity runs stay
+    /// pinned while they are read, and the registry is released before any run is read.
+    fn export_view_entries(&self) -> Result<Vec<ExportedMvView>> {
         let kr = self.active_master_key_ring();
         // Pin the immutable runs for the whole export without holding the registry across
         // file reads. Same lock order as flush and backup.
@@ -5987,17 +6295,15 @@ impl MaterializedViewCatalog {
             names.sort();
             for name in names {
                 let mv = &guard.views[name];
-                let mut obj: BTreeMap<String, JsonValue> = BTreeMap::new();
-                obj.insert("def".into(), mv.def.to_json());
-                obj.insert("has_retraction".into(), JsonValue::Bool(mv.has_retraction));
-                obj.insert("coverage_valid".into(), JsonValue::Bool(mv.coverage_valid));
+                let mut header: BTreeMap<String, JsonValue> = BTreeMap::new();
+                header.insert("def".into(), mv.def.to_json());
+                header.insert("has_retraction".into(), JsonValue::Bool(mv.has_retraction));
+                header.insert("coverage_valid".into(), JsonValue::Bool(mv.coverage_valid));
                 if mv.state_corrupt {
-                    obj.insert("state_corrupt".into(), JsonValue::Bool(true));
+                    header.insert("state_corrupt".into(), JsonValue::Bool(true));
                 }
-                obj.insert(
-                    "groups".into(),
-                    JsonValue::Array(mv.groups.iter().map(|(k, e)| e.to_json(k)).collect()),
-                );
+                let groups: Vec<JsonValue> =
+                    mv.groups.iter().map(|(k, e)| e.to_json(k)).collect();
                 let has_history = matches!(
                     mv.def.source_table,
                     MvSourceTable::Spans | MvSourceTable::Scores
@@ -6006,20 +6312,23 @@ impl MaterializedViewCatalog {
                     mem: mv.seen_store.mem.clone(),
                     runs: mv.seen_store.runs.clone(),
                 });
-                entries.push((obj, store));
+                entries.push((name.clone(), header, groups, store));
             }
         }
-        let mut arr = Vec::with_capacity(entries.len());
-        for (mut obj, store) in entries {
-            if let Some(store) = store {
-                obj.insert("seen_chunks".into(), store.export_chunks(kr.as_ref())?);
-            }
-            arr.push(JsonValue::Object(obj));
+        let mut views = Vec::with_capacity(entries.len());
+        for (name, header, groups, store) in entries {
+            let seen_chunks = match store {
+                Some(store) => Some(store.export_chunks(kr.as_ref())?),
+                None => None,
+            };
+            views.push(ExportedMvView {
+                name,
+                header,
+                groups,
+                seen_chunks,
+            });
         }
-        let mut root = BTreeMap::new();
-        root.insert("version".into(), JsonValue::Int(1));
-        root.insert("views".into(), JsonValue::Array(arr));
-        Ok(JsonValue::Object(root).to_canonical_string().into_bytes())
+        Ok(views)
     }
 
     /// Hydrate MVs from bytes produced by [`Self::export_state_bytes`].
@@ -6036,64 +6345,26 @@ impl MaterializedViewCatalog {
         let mut fresh = HashMap::new();
         if let Some(arr) = parsed.get("views").and_then(|x| x.as_array()) {
             for item in arr {
-                let def_val = item
-                    .get("def")
-                    .ok_or_else(|| DbError::Corruption("exported MV missing def".into()))?;
-                let def = MaterializedViewDef::from_json(def_val)?;
-                validate_identifier(&def.name)?;
-                let mut loaded = LoadedMv::new(def);
-                if let Some(hr) = item.get("has_retraction").and_then(|x| x.as_bool()) {
-                    loaded.has_retraction = hr;
-                }
-                if let Some(cv) = item.get("coverage_valid").and_then(|x| x.as_bool()) {
-                    loaded.coverage_valid = cv;
-                }
-                if let Some(sc) = item.get("state_corrupt").and_then(|x| x.as_bool()) {
-                    loaded.state_corrupt = sc;
-                }
-                if let Some(garr) = item.get("groups").and_then(|x| x.as_array()) {
-                    for g in garr {
-                        let (k, e) = MvGroupEntry::from_json(g, loaded.def.aggregates.len())?;
-                        loaded.groups.insert(k, e);
-                    }
-                }
-                loaded.recompute_total_count_rows();
-                let is_spans = loaded.def.source_table == MvSourceTable::Spans;
-                if is_spans || loaded.def.source_table == MvSourceTable::Scores {
-                    let kind = if is_spans { "span" } else { "score" };
-                    match item.get("seen_chunks") {
-                        Some(JsonValue::Array(chunks)) => {
-                            for chunk in chunks {
-                                let encoded = chunk.as_str().ok_or_else(|| {
-                                    DbError::Corruption(format!(
-                                        "MV '{}' has an invalid {kind} identity chunk",
-                                        loaded.def.name
-                                    ))
-                                })?;
-                                loaded.apply_seen_records(&base64_decode(encoded)?)?;
-                            }
-                        }
-                        Some(_) => {
-                            return Err(DbError::Corruption(format!(
-                                "MV '{}' has invalid {kind} version history",
-                                loaded.def.name
-                            )));
-                        }
-                        // Older exporters sent score views without their per-score history.
-                        // Such a view imports its groups as before (`TRA-310`).
-                        None if loaded.groups.is_empty() || !is_spans => {}
-                        None => {
-                            // An older exporter sent the groups without their identity
-                            // history. Keep the bundle importable, but never let a later
-                            // update count a span twice.
-                            loaded.coverage_valid = false;
-                            loaded.state_corrupt = true;
-                        }
-                    }
-                }
+                let loaded = decode_exported_view(item)?;
                 fresh.insert(loaded.def.name.clone(), loaded);
             }
         }
+        self.install_imported_views(fresh)
+    }
+
+    /// Install the views that `import` rebuilt from [`Self::export_state_parts`], replacing
+    /// every registered view exactly as [`Self::import_state_bytes`] does. An import with no
+    /// views leaves the catalog empty.
+    pub fn finish_state_import(&self, import: MvStateImport) -> Result<()> {
+        let mut fresh = import.views;
+        for mv in fresh.values_mut() {
+            mv.recompute_total_count_rows();
+        }
+        self.install_imported_views(fresh)
+    }
+
+    /// Write every imported checkpoint, then replace the registry with `fresh`.
+    fn install_imported_views(&self, mut fresh: HashMap<String, LoadedMv>) -> Result<()> {
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let kr = self.active_master_key_ring();
@@ -8495,5 +8766,135 @@ mod tests {
         assert!(refused(&cat), "the refusal must survive the next open");
         drop(cat);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn state_parts_catalog(dir: &Path, projects: usize) -> MaterializedViewCatalog {
+        let cat = MaterializedViewCatalog::open(dir).unwrap();
+        for (name, source, field) in [
+            ("span_mv", MvSourceTable::Spans, "project_id"),
+            ("score_mv", MvSourceTable::Scores, "name"),
+        ] {
+            cat.create_mv(MaterializedViewDef::new(
+                name, source, None, vec![MvGroupKey::Column(field.into())], None,
+                vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*")],
+            ), false).unwrap();
+        }
+        let spans: Vec<Span> = (0..projects)
+            .map(|i| {
+                let b = i as u8 + 1;
+                mk_lww_span(TraceId([b; 16]), SpanId([b; 8]), &format!("project-{i:03}"), 1.0, 1, false)
+            })
+            .collect();
+        cat.on_spans_ingested(&spans).unwrap();
+        let score = EvalScore::from_json(&json::parse(
+            r#"{"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","score_id":"s","name":"ok","value":1}"#
+        ).unwrap()).unwrap();
+        cat.on_scores_ingested(&[score]).unwrap();
+        cat
+    }
+
+    fn collect_state_parts(cat: &MaterializedViewCatalog, target: usize) -> (String, Vec<String>) {
+        let mut defs = None;
+        let mut parts = Vec::new();
+        cat.export_state_parts(target, |part| {
+            match part {
+                MvStateExportPart::Defs(d) => {
+                    assert!(defs.is_none() && parts.is_empty(), "the definitions come first, once");
+                    defs = Some(d);
+                }
+                MvStateExportPart::Part(p) => parts.push(p),
+            }
+            Ok(())
+        })
+        .unwrap();
+        (defs.expect("the definitions document is always emitted"), parts)
+    }
+
+    /// Bounded parts carry the groups and the identity history, and installing them gives the
+    /// same catalog as installing the one-document export.
+    #[test]
+    fn state_parts_install_the_same_views_as_one_document() {
+        let base = std::env::temp_dir().join(format!("mv_state_parts_{}", SpanId::new_random().to_hex()));
+        let src = state_parts_catalog(&base.join("src"), 60);
+        let whole = src.export_state_bytes().unwrap();
+        let (defs, parts) = collect_state_parts(&src, 1024);
+        assert!(parts.len() > 2, "60 groups need several 1 KiB parts");
+        assert!(parts.iter().any(|p| p.contains("\"seen_chunks\"")), "identity history must travel");
+        for part in &parts {
+            if part.len() > 1024 {
+                let parsed = json::parse(part).unwrap();
+                let items = parsed
+                    .get("groups")
+                    .or_else(|| parsed.get("seen_chunks"))
+                    .and_then(|x| x.as_array())
+                    .unwrap();
+                assert_eq!(items.len(), 1, "only a single oversized item may exceed the target");
+            }
+        }
+        // The rebuilt document is the one-document export, byte for byte.
+        let assembled = MvStateImport::assemble_document(&defs, &parts).unwrap();
+        assert_eq!(assembled.as_bytes(), whole.as_slice());
+
+        // Both installs replace a stale local view.
+        let stale = |dir: &Path| {
+            let cat = MaterializedViewCatalog::open(dir).unwrap();
+            cat.create_mv(MaterializedViewDef::new(
+                "stale_mv", MvSourceTable::Spans, None, vec![MvGroupKey::Column("model".into())], None,
+                vec![MvAggregateSpec::new("cnt", MvAggregateFunc::Count, "*")],
+            ), false).unwrap();
+            cat
+        };
+        let by_parts = stale(&base.join("parts"));
+        let mut import = MvStateImport::begin(defs.as_bytes()).unwrap();
+        for part in &parts {
+            import.add_part(part.as_bytes()).unwrap();
+        }
+        by_parts.finish_state_import(import).unwrap();
+        let by_document = stale(&base.join("document"));
+        by_document.import_state_bytes(&whole).unwrap();
+        let exported = by_parts.export_state_bytes().unwrap();
+        assert_eq!(exported, by_document.export_state_bytes().unwrap());
+        assert!(!String::from_utf8(exported).unwrap().contains("stale_mv"));
+        // The span view imported its history, so it stays readable, and a later version of a
+        // counted span updates both copies the same way.
+        assert_eq!(by_parts.query_mv_rows("span_mv").unwrap().len(), 60);
+        assert_eq!(by_parts.query_mv_rows("score_mv").unwrap().len(), 1);
+        let moved = mk_lww_span(TraceId([1; 16]), SpanId([1; 8]), "moved", 1.0, 2, false);
+        let updated_parts = by_parts.on_spans_ingested(std::slice::from_ref(&moved)).unwrap();
+        let updated_document = by_document.on_spans_ingested(&[moved]).unwrap();
+        assert_eq!(updated_parts, updated_document);
+        assert_eq!(
+            by_parts.query_mv_rows("span_mv").unwrap().len(),
+            by_document.query_mv_rows("span_mv").unwrap().len()
+        );
+        assert_eq!(by_parts.export_state_bytes().unwrap(), by_document.export_state_bytes().unwrap());
+        drop((src, by_parts, by_document));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn empty_state_parts_still_clear_the_receiver() {
+        let base = std::env::temp_dir().join(format!("mv_state_parts_empty_{}", SpanId::new_random().to_hex()));
+        let src = MaterializedViewCatalog::open(base.join("src")).unwrap();
+        let (defs, parts) = collect_state_parts(&src, 1024);
+        assert!(parts.is_empty());
+        let dst = state_parts_catalog(&base.join("dst"), 3);
+        dst.finish_state_import(MvStateImport::begin(defs.as_bytes()).unwrap()).unwrap();
+        assert_eq!(dst.export_state_bytes().unwrap(), src.export_state_bytes().unwrap());
+        drop((src, dst));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn state_part_for_an_unlisted_view_is_refused() {
+        let base = std::env::temp_dir().join(format!("mv_state_parts_unlisted_{}", SpanId::new_random().to_hex()));
+        let src = state_parts_catalog(&base, 2);
+        let (defs, _) = collect_state_parts(&src, 1024);
+        let mut import = MvStateImport::begin(defs.as_bytes()).unwrap();
+        let err = import.add_part(br#"{"groups":[],"mv":"ghost"}"#).unwrap_err();
+        assert!(matches!(err, DbError::Corruption(_)), "{err}");
+        assert!(MvStateImport::assemble_document(&defs, &[r#"{"groups":[],"mv":"ghost"}"#.to_string()]).is_err());
+        drop(src);
+        let _ = fs::remove_dir_all(&base);
     }
 }

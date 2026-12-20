@@ -1,5 +1,8 @@
 //! Consolidated integration test harness: security, auth, RLS, TLS, compliance, and audit suites.
 
+#[path = "support/require.rs"]
+mod require;
+
 #[path = "audit_configuration.rs"]
 mod audit_configuration;
 #[path = "audit_local.rs"]
@@ -127,6 +130,8 @@ mod legacy_user_erasure;
 mod linked_span_rls;
 #[path = "span_view_erasure.rs"]
 mod span_view_erasure;
+#[path = "superuser_lww_scope.rs"]
+mod superuser_lww_scope;
 #[cfg(feature = "full")]
 #[path = "tape_erasure.rs"]
 mod tape_erasure;

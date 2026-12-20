@@ -540,11 +540,44 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// RFC 2898 / NIST SP 800-132 PBKDF2-HMAC-SHA256 deriving a 256-bit (32-byte) key (`dkLen = 32`).
+/// RFC 8018 (RFC 2898) PBKDF2-HMAC-SHA256 deriving a 256-bit (32-byte) key (`dkLen = 32`).
+///
+/// Full builds derive with `ring::pbkdf2`, the `ring` crate that the rustls TLS stack already
+/// links. Edge builds (`--no-default-features --features edge`), which have no external
+/// dependencies, use [`pbkdf2_hmac_sha256_portable`]. Both return the same bytes for the same
+/// inputs; a differential test in the full build checks this. An iteration count of 0 is
+/// treated as 1 by both.
+#[cfg(feature = "full")]
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let rounds = std::num::NonZeroU32::new(iterations).unwrap_or(std::num::NonZeroU32::MIN);
+    let mut out = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        rounds,
+        salt,
+        password,
+        &mut out,
+    );
+    out
+}
+
+/// RFC 8018 (RFC 2898) PBKDF2-HMAC-SHA256 deriving a 256-bit (32-byte) key (`dkLen = 32`).
+///
+/// Edge builds have no external dependencies, so this uses [`pbkdf2_hmac_sha256_portable`].
+/// Full builds derive the same bytes with `ring::pbkdf2`.
+#[cfg(not(feature = "full"))]
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    pbkdf2_hmac_sha256_portable(password, salt, iterations)
+}
+
+/// Dependency-free RFC 8018 (RFC 2898) PBKDF2-HMAC-SHA256 deriving a 32-byte key.
+///
+/// This is the implementation the edge build uses. Full builds keep it compiled so a
+/// differential test can compare it with `ring::pbkdf2` on every CI run.
 ///
 /// Precomputes the HMAC `ipad`/`opad` SHA-256 states once before the iteration loop for zero
 /// per-iteration heap allocation and volatile-zeroizes all secret state before returning.
-pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+pub fn pbkdf2_hmac_sha256_portable(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     let iters = iterations.max(1);
     let mut k = [0u8; 64];
     if password.len() > 64 {
@@ -677,6 +710,16 @@ mod tests {
             )),
             "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1"
         );
+        // RFC 7914 section 11 PBKDF2-HMAC-SHA256 vectors (dkLen = 64); the first 32 bytes are
+        // the first output block, which is what a 32-byte derivation returns.
+        assert_eq!(
+            to_hex(&pbkdf2_hmac_sha256(b"passwd", b"salt", 1)),
+            "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+        );
+        assert_eq!(
+            to_hex(&pbkdf2_hmac_sha256(b"Password", b"NaCl", 80_000)),
+            "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56"
+        );
         // Password > 64 bytes (exercises SHA-256 key pre-hash branch).
         let long_pw = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let got = pbkdf2_hmac_sha256(long_pw, b"salt-16-byte-val", 2);
@@ -687,5 +730,137 @@ mod tests {
             expected[i] = u1[i] ^ u2[i];
         }
         assert_eq!(got, expected);
+    }
+
+    /// The dependency-free implementation used by the edge build matches the same published
+    /// PBKDF2-HMAC-SHA256 vectors in every build.
+    #[test]
+    fn test_pbkdf2_hmac_sha256_portable_kat_vectors() {
+        let vectors: &[(&[u8], &[u8], u32, &str)] = &[
+            (
+                b"password",
+                b"salt",
+                1,
+                "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+            ),
+            (
+                b"password",
+                b"salt",
+                2,
+                "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+            ),
+            (
+                b"password",
+                b"salt",
+                4096,
+                "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+            ),
+            (
+                b"passwordPASSWORDpassword",
+                b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
+                4096,
+                "348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1",
+            ),
+            // RFC 7914 section 11, first 32 bytes of the dkLen = 64 output.
+            (
+                b"passwd",
+                b"salt",
+                1,
+                "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc",
+            ),
+            (
+                b"Password",
+                b"NaCl",
+                80_000,
+                "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56",
+            ),
+        ];
+        for &(password, salt, rounds, expected) in vectors {
+            assert_eq!(
+                to_hex(&pbkdf2_hmac_sha256_portable(password, salt, rounds)),
+                expected,
+                "portable PBKDF2 vector failed at rounds={rounds}"
+            );
+        }
+        // Zero rounds are treated as one round by both implementations.
+        assert_eq!(
+            pbkdf2_hmac_sha256_portable(b"password", b"salt", 0),
+            pbkdf2_hmac_sha256_portable(b"password", b"salt", 1)
+        );
+        assert_eq!(
+            pbkdf2_hmac_sha256(b"password", b"salt", 0),
+            pbkdf2_hmac_sha256(b"password", b"salt", 1)
+        );
+    }
+
+    /// Differential check of the full build's `ring::pbkdf2` derivation against the
+    /// dependency-free implementation the edge build ships. The inputs come from a fixed-seed
+    /// generator, so a failure reproduces exactly. Lengths cross the 64-byte HMAC block size
+    /// (keys longer than a block are pre-hashed) and include empty passwords and salts.
+    #[cfg(feature = "full")]
+    #[test]
+    fn test_pbkdf2_hmac_sha256_ring_matches_portable_differential() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn below(&mut self, bound: u64) -> u64 {
+                self.next_u64() % bound
+            }
+            fn bytes(&mut self, len: usize) -> Vec<u8> {
+                (0..len).map(|_| self.next_u64() as u8).collect()
+            }
+        }
+
+        let mut rng = SplitMix64(0x7472_616a_6563_7464);
+        let mut cases = 0usize;
+        // Many short-round cases over a wide range of password and salt lengths.
+        for _ in 0..10_000 {
+            let password_len = rng.below(200) as usize;
+            let password = rng.bytes(password_len);
+            let salt_len = rng.below(100) as usize;
+            let salt = rng.bytes(salt_len);
+            let rounds = rng.below(65) as u32;
+            assert_eq!(
+                pbkdf2_hmac_sha256(&password, &salt, rounds),
+                pbkdf2_hmac_sha256_portable(&password, &salt, rounds),
+                "ring and portable PBKDF2 differ: password_len={} salt_len={} rounds={rounds}",
+                password.len(),
+                salt.len()
+            );
+            cases += 1;
+        }
+        // Fewer cases with round counts up to 4,096.
+        for _ in 0..24 {
+            let password_len = rng.below(130) as usize;
+            let password = rng.bytes(password_len);
+            let salt_len = 16 + rng.below(17) as usize;
+            let salt = rng.bytes(salt_len);
+            let rounds = 1 + rng.below(4_096) as u32;
+            assert_eq!(
+                pbkdf2_hmac_sha256(&password, &salt, rounds),
+                pbkdf2_hmac_sha256_portable(&password, &salt, rounds),
+                "ring and portable PBKDF2 differ: password_len={} salt_len={} rounds={rounds}",
+                password.len(),
+                salt.len()
+            );
+            cases += 1;
+        }
+        // Block-boundary password lengths, exactly.
+        for len in [0usize, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129] {
+            let password = rng.bytes(len);
+            assert_eq!(
+                pbkdf2_hmac_sha256(&password, b"0123456789abcdef", 3),
+                pbkdf2_hmac_sha256_portable(&password, b"0123456789abcdef", 3),
+                "ring and portable PBKDF2 differ at password_len={len}"
+            );
+            cases += 1;
+        }
+        assert_eq!(cases, 10_035);
     }
 }

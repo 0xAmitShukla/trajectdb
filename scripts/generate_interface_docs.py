@@ -64,6 +64,8 @@ def privilege(method, path):
         return "SQL grants"
     if not path.startswith(("/api/", "/v1/")):
         return "Open"
+    if path == "/api/v1/internal/shard/export_scores":  # Unfiltered by row-level security.
+        return "Superuser, or Admin without row-level security policies"
     if path.startswith(SUPERUSER):
         return "Superuser"
     if path.startswith("/api/v1/security/"):
@@ -78,8 +80,6 @@ def privilege(method, path):
         return "Read" if method == "GET" else "Write"
     if method == "DELETE":
         return "Write" if path.startswith(("/api/v1/traces/", "/api/v1/streaming/rollups/")) else "Admin"
-    if path in ("/api/v1/branches/{id}/spans", "/api/v1/branches/{id}/traces/{id}"):
-        return "Write" if method == "POST" else "Read"
     if method == "POST":
         if path in WRITE_PATHS or path.startswith(("/api/v1/media/tracks/", "/api/v1/dictionaries/")):
             return "Write"
@@ -93,10 +93,19 @@ def privilege(method, path):
     return "Admin"
 
 
+def guard_routes():
+    """Routes answered before dispatch, so Multi-Raft log apply never reaches them."""
+    guard = section("fn handle_authenticated_request_with_replica_guard(", "fn handle_request_with_principal(")
+    if 'req.method == "POST"' in guard and "route_fence::ROUTE_FENCE_PATH" in guard:
+        fence = (ROOT / "src/server/route_fence.rs").read_text()
+        yield "POST", re.search(r'pub const ROUTE_FENCE_PATH: &str = "([^"]+)";', fence)[1]
+
+
 def routes():
     dispatch = section("fn dispatch_http_route(", "fn handle_dynamic_routes(")
     literal = re.findall(r'\("([A-Z]+)", "(/[^"]*)"\)', dispatch)
-    endpoints = set(literal) | set(dynamic_routes()) | {("POST", "/"), ("GET", "/?query=…"), ("POST", "/mcp")}
+    endpoints = (set(literal) | set(dynamic_routes()) | set(guard_routes())
+                 | {("POST", "/"), ("GET", "/?query=…"), ("POST", "/mcp")})
     rows = ["| Method | Path | Required access |", "| --- | --- | --- |"]
     for method, path in sorted(endpoints, key=lambda x: (x[1], x[0])):
         rows.append(f"| `{method}` | `{path}` | {privilege(method, path)} |")
@@ -117,7 +126,7 @@ TOOLS.update({
     "trajectdb_mine_rl": ("Read", "Admin"),
     "trajectdb_store_memory": ("Write", "Write"),
     "prove_erasure": ("Read", "Superuser"),
-    "manage_branch": ("Read/write", "Read list/diff/spans, Write create/write_spans/merge, Admin drop"),
+    "manage_branch": ("Read/write", "Read list/diff, Write create/merge, Admin drop"),
     "manage_continuous_alert": ("Read/write", "Read list/history, Admin create/drop, Superuser for global changes"),
     "update_training_priorities": ("Write", "Write"),
     "verify_compliance": ("Read", "Superuser"),

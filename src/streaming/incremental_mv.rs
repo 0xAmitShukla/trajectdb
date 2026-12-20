@@ -7,9 +7,9 @@
 //! acceleration matching, and atomic KMS-encrypted binary snapshots (`TIMV01` + CRC32C).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::cluster::ddsketch::DdSketch;
 use crate::cluster::hll::{hash64_bytes, hash64_trace_id_hex, HllSketch};
@@ -18,6 +18,10 @@ use crate::crypto::aead::KeyRing;
 use crate::error::{DbError, Result};
 use crate::model::ids::{now_unix_nanos, SpanId, TraceId};
 use crate::model::span::{lww_winner_replaces, Span};
+use crate::storage::seen_store::{
+    parse_run_file_name, remove_unlisted_runs, run_file_name, KeyedRecordStore, RunHandle,
+    StoreRecord,
+};
 use crate::streaming::{
     load_sealed_envelope, save_sealed_envelope, MAX_STREAMING_STATE_FILE_BYTES,
 };
@@ -44,6 +48,90 @@ const MAX_SNAPSHOT_METRICS_PER_VIEW: usize = 128;
 /// Leave headroom for sealed envelope header (16B) + KMS AEAD overhead so saved snapshots always
 /// reload cleanly under `MAX_STREAMING_STATE_FILE_BYTES`.
 const MAX_SNAPSHOT_PAYLOAD_BYTES: usize = MAX_STREAMING_STATE_FILE_BYTES - 1024;
+/// Hard decode guardrail on the record runs one view lists in a snapshot.
+const MAX_SNAPSHOT_RECORD_RUNS: usize = 4_096;
+/// Binary magic of a rollup aggregate page (`TIAP01`): part of the buckets of one view whose
+/// buckets do not fit the snapshot.
+const AGG_PAGE_MAGIC: &[u8; 6] = b"TIAP01";
+/// File suffix of aggregate pages, which live beside the record runs.
+const AGG_PAGE_SUFFIX: &str = ".tagp";
+/// Payload budget of one aggregate page, well under the sealed-file cap.
+const AGG_PAGE_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Hard decode guardrail on the aggregate pages one view lists in a snapshot.
+const MAX_SNAPSHOT_AGG_PAGES: usize = 16_384;
+
+/// Directory of the per-span record runs that belong to the rollup snapshot at
+/// `snapshot_path`: `<file stem>.runs` beside it, so `streaming/incremental_mvs.timv` keeps
+/// its runs in `streaming/incremental_mvs.runs/`. The snapshot's aggregate pages
+/// (`ra<id>.<seq>.tagp`) live there too.
+pub fn rollup_record_runs_dir(snapshot_path: &Path) -> PathBuf {
+    let stem = snapshot_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rollups");
+    snapshot_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{stem}.runs"))
+}
+
+/// The BLAKE3 hash of a rollup snapshot file, with the size and modification time the file
+/// had when it was hashed. A tracked save records it right after it writes the file
+/// ([`IncrementalRollupEngine::set_track_saved_hash`]), so a stateless catalog publish can list
+/// the file by hash without reading it, as long as the file still has this size and time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSnapshotHash {
+    /// The snapshot file.
+    pub path: PathBuf,
+    /// Its size in bytes when it was hashed.
+    pub size: u64,
+    /// Its modification time when it was hashed, if the platform reports one.
+    pub modified: Option<std::time::SystemTime>,
+    /// BLAKE3 hash of its bytes, in hex.
+    pub blake3: String,
+}
+
+/// Hash the snapshot file at `path` in 1 MiB chunks, with its size and modification time.
+fn hash_snapshot_file(path: &Path) -> std::io::Result<SavedSnapshotHash> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut read = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                read += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if read != meta.len() {
+        return Err(std::io::Error::other(format!(
+            "rollup snapshot {} changed while it was hashed",
+            path.display()
+        )));
+    }
+    Ok(SavedSnapshotHash {
+        path: path.to_path_buf(),
+        size: meta.len(),
+        modified: meta.modified().ok(),
+        blake3: crate::model::ids::Hash256(hasher.finalize()).to_hex(),
+    })
+}
+
+/// Store name of a view's record runs: `rv<id>`.
+fn records_store_name(id: u64) -> String {
+    format!("rv{id}")
+}
+
+fn parse_records_id(name: &str) -> Option<u64> {
+    name.strip_prefix("rv")?.parse().ok()
+}
 
 /// Library-test fault injection for [`IncrementalRollupEngine::save_snapshot`]: every save to a
 /// registered snapshot path fails until the path is cleared, while loads keep working. Paths are
@@ -82,6 +170,37 @@ pub(crate) mod save_faults {
             )),
             None => Ok(()),
         }
+    }
+
+    /// Snapshot paths whose saves fail just before the snapshot file is written, after any
+    /// record runs and aggregate pages of the save were written.
+    static HEAD_FAULTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn set_head(path: &Path) {
+        let mut faults = HEAD_FAULTS.lock().unwrap_or_else(|p| p.into_inner());
+        faults.retain(|p| p != path);
+        faults.push(path.to_path_buf());
+    }
+
+    pub(crate) fn clear_head(path: &Path) {
+        HEAD_FAULTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|p| p != path);
+    }
+
+    pub(super) fn check_head(path: &Path) -> Result<()> {
+        if HEAD_FAULTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|p| p == path)
+        {
+            return Err(DbError::Storage(
+                "injected rollup snapshot file write failure".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1441,6 +1560,107 @@ struct RollupSeenRecord {
     bucket_start_ns: u64,
     group_key: Box<[u8]>,
     contribs: Vec<Option<f64>>,
+    /// The latest bucket of this version and of every version it replaced. A merge reclaims
+    /// the record only once this bucket is before `retained_from`, so a late replay of a
+    /// replaced version in a later, still retained bucket still meets the record. Run files
+    /// store it after the body when it is later than `bucket_start_ns`; the snapshot tail
+    /// cannot, so a view holding such a record moves its records to a run.
+    reclaim_bucket_ns: u64,
+}
+
+impl RollupSeenRecord {
+    /// A record that holds a span's version and carries no contribution.
+    fn without_contribution(version: u64, is_deleted: bool, bucket_start_ns: u64) -> Self {
+        Self {
+            version,
+            is_deleted,
+            bucket_start_ns,
+            group_key: Box::new([]),
+            contribs: Vec::new(),
+            reclaim_bucket_ns: bucket_start_ns,
+        }
+    }
+
+    /// Same layout as one record of the `RLWW01`/`RLWW02` snapshot tail, after its key.
+    fn encode_body(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.push(u8::from(self.is_deleted));
+        out.extend_from_slice(&self.bucket_start_ns.to_le_bytes());
+        out.extend_from_slice(&(self.group_key.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.group_key);
+        out.extend_from_slice(&(self.contribs.len() as u32).to_le_bytes());
+        for c in &self.contribs {
+            match c {
+                Some(v) => {
+                    out.push(1);
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                None => out.push(0),
+            }
+        }
+    }
+
+    fn decode_body(data: &[u8], pos: &mut usize) -> Result<Self> {
+        let version = read_u64_le(data, pos)?;
+        let is_deleted = read_u8(data, pos)? != 0;
+        let bucket_start_ns = read_u64_le(data, pos)?;
+        let group_key: Box<[u8]> = read_len_bytes(data, pos)?.into();
+        let n = read_u32_le(data, pos)? as usize;
+        if n > MAX_SNAPSHOT_METRICS_PER_VIEW {
+            return Err(DbError::Corruption(format!(
+                "rollup record holds {n} contributions, above the cap {MAX_SNAPSHOT_METRICS_PER_VIEW}"
+            )));
+        }
+        let mut contribs = Vec::with_capacity(n);
+        for _ in 0..n {
+            if read_u8(data, pos)? != 0 {
+                contribs.push(Some(read_f64_le(data, pos)?));
+            } else {
+                contribs.push(None);
+            }
+        }
+        Ok(Self {
+            version,
+            is_deleted,
+            bucket_start_ns,
+            group_key,
+            contribs,
+            reclaim_bucket_ns: bucket_start_ns,
+        })
+    }
+}
+
+impl StoreRecord for RollupSeenRecord {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.encode_body(out);
+        if self.reclaim_bucket_ns > self.bucket_start_ns {
+            out.extend_from_slice(&self.reclaim_bucket_ns.to_le_bytes());
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut pos = 0usize;
+        let mut rec = Self::decode_body(bytes, &mut pos)?;
+        match bytes.len().saturating_sub(pos) {
+            0 => {}
+            8 => {
+                rec.reclaim_bucket_ns = read_u64_le(bytes, &mut pos)?.max(rec.bucket_start_ns);
+            }
+            _ => return Err(DbError::Corruption("trailing bytes in rollup record".into())),
+        }
+        Ok(rec)
+    }
+}
+
+/// Hot records per view above which the next save moves them to an on-disk run, and above
+/// which ingest asks the engine for an early save.
+pub const ROLLUP_RECORD_SPILL_THRESHOLD: usize = 65_536;
+/// Upper bound on the records a snapshot keeps inline across all views. A view whose hot
+/// records do not fit moves them to a run instead.
+const MAX_INLINE_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+fn is_trackable(span: &Span) -> bool {
+    span.trace_id != TraceId::ZERO || span.span_id != SpanId::ZERO
 }
 
 fn encode_rollup_lww_key(span: &Span) -> Vec<u8> {
@@ -1463,13 +1683,38 @@ struct ViewMutableState {
     active_groups: usize,
     ingested_spans: u64,
     cardinality_overflow_drops: u64,
-    /// Durable per-span LWW tracking for exact update/tombstone retraction (`TRA-282`).
-    seen_spans: HashMap<Vec<u8>, RollupSeenRecord>,
+    /// Per-span LWW records for exact update and tombstone retraction. No record is dropped
+    /// to bound memory: a save moves large sets of hot records to on-disk runs, and only
+    /// records of buckets before `retained_from_bucket_ns` are reclaimed, during a full merge.
+    seen: KeyedRecordStore<RollupSeenRecord>,
+    /// Names this view's record runs (`rv<id>.<seq>.rrun`). Assigned at the first spill.
+    records_id: Option<u64>,
+    /// Set when a record run cannot be read. Reads fail until the view is recreated, because
+    /// an update could otherwise be counted twice.
+    records_unreadable: bool,
     /// Set when an LWW update or tombstone retracts a span from a view containing non-retractable
     /// metrics (`MIN`/`MAX`/`DDSKETCH`/`HLL`); queries reject stale results until rebuilt.
     stale_non_retractable: bool,
     /// Lowest bucket timestamp (inclusive) still retained after oldest-bucket eviction.
     retained_from_bucket_ns: Option<u64>,
+    /// Set while `CREATE ROLLUP VIEW` or a rebuild fills this view from stored spans. Live
+    /// batches already feed it; reads fail until the fill finishes. A snapshot saved meanwhile
+    /// carries the flag, so an open after a crash drops a view whose `CREATE` never finished.
+    backfilling: bool,
+    /// Set when these totals were loaded from a snapshot that misses updates whose write-ahead
+    /// log was pruned. Reads fail until the view is rebuilt from stored spans.
+    needs_rebuild: bool,
+    /// Set on a `CREATE ROLLUP VIEW` fill whose pinned snapshot leaves out stored spans (see
+    /// [`IncrementalRollupEngine::mark_fill_needing_rebuild`]). Never saved: while the view
+    /// still fills, a snapshot saves only its fill flag, so a crash before the `CREATE`
+    /// returns still drops it at load.
+    fill_misses_spans: bool,
+    /// Goes up whenever `buckets` changes, so a save can tell whether the aggregate pages
+    /// listed before still hold the current buckets.
+    agg_generation: u64,
+    /// The aggregate pages that hold `buckets` once they did not fit the snapshot. A view
+    /// keeps its buckets in pages until it is dropped or rebuilt.
+    agg_pages: Option<AggregatePages>,
 }
 
 struct CompiledRollupView {
@@ -1557,14 +1802,18 @@ impl CompiledRollupView {
         span: &Span,
         key_scratch: &mut Vec<u8>,
     ) {
-        let trackable = span.trace_id != TraceId::ZERO || span.span_id != SpanId::ZERO;
-        let lww_key = trackable.then(|| encode_rollup_lww_key(span));
+        let lww_key = is_trackable(span).then(|| encode_rollup_lww_key(span));
         let in_ver = span.lww_version();
         let in_del = span.is_lww_deleted();
+        let bucket_start_ns = (span.start_ns / self.def.time_bucket_ns) * self.def.time_bucket_ns;
 
-        let mut retracted_prior = false;
+        // Latest bucket of the record this span replaces and of the versions that record
+        // replaced, if any. Once a record is replaced, every exit below records the new
+        // version, so a replay of this version or an older one can never retract the replaced
+        // contribution a second time.
+        let mut replaced_bucket: Option<u64> = None;
         if let Some(ref lk) = lww_key
-            && let Some(prev) = st.seen_spans.get(lk).cloned()
+            && let Some(prev) = st.seen.get(lk).cloned()
         {
             if in_ver == prev.version && in_del == prev.is_deleted {
                 return;
@@ -1572,7 +1821,9 @@ impl CompiledRollupView {
             if !lww_winner_replaces(prev.version, prev.is_deleted, 0, in_ver, in_del, 0) {
                 return;
             }
+            replaced_bucket = Some(prev.bucket_start_ns.max(prev.reclaim_bucket_ns));
             if !prev.is_deleted && (!prev.contribs.is_empty() || !prev.group_key.is_empty()) {
+                st.agg_generation = st.agg_generation.wrapping_add(1);
                 let mut remove_group = false;
                 if let Some(bmap) = st.buckets.get_mut(&prev.bucket_start_ns)
                     && let Some(entry) = bmap.get_mut(prev.group_key.as_ref())
@@ -1606,21 +1857,19 @@ impl CompiledRollupView {
                         st.buckets.remove(&prev.bucket_start_ns);
                     }
                 }
-                retracted_prior = true;
             }
         }
+        // A record without a contribution carries the later of the span's bucket and the
+        // replaced record's bucket, so bucket eviction never reclaims it before the
+        // contribution it replaced. A record with a contribution keeps the span's bucket for
+        // retraction and carries this one as its reclaim bucket.
+        let marker_bucket = replaced_bucket.map_or(bucket_start_ns, |b| b.max(bucket_start_ns));
 
         if in_del {
             if let Some(lk) = lww_key {
-                st.seen_spans.insert(
+                st.seen.insert(
                     lk,
-                    RollupSeenRecord {
-                        version: in_ver,
-                        is_deleted: true,
-                        bucket_start_ns: 0,
-                        group_key: Box::new([]),
-                        contribs: Vec::new(),
-                    },
+                    RollupSeenRecord::without_contribution(in_ver, true, marker_bucket),
                 );
             }
             return;
@@ -1628,27 +1877,16 @@ impl CompiledRollupView {
 
         for f in &self.filters {
             if !f.matches(span) {
-                if retracted_prior && let Some(lk) = lww_key {
-                    st.seen_spans.insert(
-                        lk,
-                        RollupSeenRecord {
-                            version: in_ver,
-                            is_deleted: false,
-                            bucket_start_ns: 0,
-                            group_key: Box::new([]),
-                            contribs: Vec::new(),
-                        },
-                    );
-                }
+                keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
                 return;
             }
         }
-        let bucket_start_ns = (span.start_ns / self.def.time_bucket_ns) * self.def.time_bucket_ns;
         // If retention has already expired buckets before `retained_from_bucket_ns`, drop late
         // keys silently without poisoning `cardinality_overflow_drops`.
         if let Some(rf) = st.retained_from_bucket_ns
             && bucket_start_ns < rf
         {
+            keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
             return;
         }
         self.encode_group_key(span, key_scratch);
@@ -1661,7 +1899,7 @@ impl CompiledRollupView {
                 contribs.push(acc.update_returning_contrib(cm, span));
             }
             if let Some(lk) = lww_key {
-                st.seen_spans.insert(
+                st.seen.insert(
                     lk,
                     RollupSeenRecord {
                         version: in_ver,
@@ -1669,9 +1907,11 @@ impl CompiledRollupView {
                         bucket_start_ns,
                         group_key: key_scratch.as_slice().into(),
                         contribs,
+                        reclaim_bucket_ns: marker_bucket,
                     },
                 );
             }
+            st.agg_generation = st.agg_generation.wrapping_add(1);
             st.ingested_spans = st.ingested_spans.saturating_add(1);
             return;
         }
@@ -1684,27 +1924,31 @@ impl CompiledRollupView {
             };
             if oldest_ts > bucket_start_ns {
                 // Late key older than all retained buckets -> drop without overflow drop.
+                keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
                 return;
             }
             if let Some((_, evicted_map)) = st.buckets.pop_first() {
+                st.agg_generation = st.agg_generation.wrapping_add(1);
                 st.active_groups = st.active_groups.saturating_sub(evicted_map.len());
                 let new_rf = oldest_ts.saturating_add(self.def.time_bucket_ns);
                 st.retained_from_bucket_ns = Some(
                     st.retained_from_bucket_ns
                         .map_or(new_rf, |cur| cur.max(new_rf)),
                 );
-                st.seen_spans
-                    .retain(|_, rec| rec.bucket_start_ns > oldest_ts);
+                // Records of the evicted bucket stay until a full run merge reclaims them:
+                // dropping a newer in-memory record here could expose an older run record.
             }
             if oldest_ts == bucket_start_ns {
                 // Late key targeted the oldest bucket while full with multiple buckets:
                 // oldest bucket was expired cleanly; drop the late key without overflow poison.
+                keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
                 return;
             }
         }
         if st.active_groups >= self.def.max_groups_per_view {
             // Single bucket alone exhausted `max_groups_per_view` -> true overflow drop.
             st.cardinality_overflow_drops = st.cardinality_overflow_drops.saturating_add(1);
+            keep_replacement(st, &lww_key, replaced_bucket, in_ver, marker_bucket);
             return;
         }
 
@@ -1728,22 +1972,7 @@ impl CompiledRollupView {
             .or_default()
             .insert(key_box.clone(), RollupGroupEntry { dims, metrics });
         if let Some(lk) = lww_key {
-            const MAX_ROLLUP_SEEN_SPANS: usize = 250_000;
-            if st.seen_spans.len() >= MAX_ROLLUP_SEEN_SPANS && !st.seen_spans.contains_key(&lk) {
-                let oldest_retained = st.buckets.first_key_value().map(|(&ts, _)| ts);
-                if let Some(min_ts) = oldest_retained {
-                    st.seen_spans.retain(|_, rec| rec.bucket_start_ns >= min_ts);
-                }
-                if st.seen_spans.len() >= MAX_ROLLUP_SEEN_SPANS {
-                    let drop_n = st.seen_spans.len() / 8 + 1;
-                    let drop_keys: Vec<Vec<u8>> =
-                        st.seen_spans.keys().take(drop_n).cloned().collect();
-                    for dk in drop_keys {
-                        st.seen_spans.remove(&dk);
-                    }
-                }
-            }
-            st.seen_spans.insert(
+            st.seen.insert(
                 lk,
                 RollupSeenRecord {
                     version: in_ver,
@@ -1751,34 +1980,519 @@ impl CompiledRollupView {
                     bucket_start_ns,
                     group_key: key_box,
                     contribs,
+                    reclaim_bucket_ns: marker_bucket,
                 },
             );
         }
+        st.agg_generation = st.agg_generation.wrapping_add(1);
         st.active_groups = st.active_groups.saturating_add(1);
         st.ingested_spans = st.ingested_spans.saturating_add(1);
     }
 
-    fn ingest_span(&self, span: &Span) -> Result<()> {
-        let mut st = self
-            .state
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let mut scratch = Vec::with_capacity(64);
-        self.ingest_one_locked(&mut st, span, &mut scratch);
-        Ok(())
+    fn mark_records_unreadable(&self, st: &mut ViewMutableState, err: &DbError) {
+        if !st.records_unreadable {
+            eprintln!(
+                "[trajectdb] rollup view '{}' cannot read its per-span records; its reads fail until it is dropped and recreated: {err}",
+                self.def.name
+            );
+        }
+        st.records_unreadable = true;
     }
 
-    fn ingest_slice(&self, spans: &[&Span]) -> Result<()> {
+    /// Load the run records of the trackable `spans` into memory while the caller holds the
+    /// state write lock. A run that cannot be read marks the view unreadable; it never fails
+    /// the caller, so ingest and replicated apply are not affected.
+    fn resolve_records_locked<'a>(
+        &self,
+        st: &mut ViewMutableState,
+        spans: impl Iterator<Item = &'a Span>,
+        kr: Option<&KeyRing>,
+    ) {
+        if !st.seen.has_runs() || st.records_unreadable {
+            return;
+        }
+        let keys = spans.filter(|s| is_trackable(s)).map(encode_rollup_lww_key);
+        match st.seen.lookup(keys).read::<RollupSeenRecord>(kr) {
+            Ok(found) => st.seen.promote(found),
+            Err(e) => self.mark_records_unreadable(st, &e),
+        }
+    }
+
+    /// Ingest `spans`, reading the run records they need before taking the state write lock.
+    /// Returns whether the view's hot records crossed a multiple of
+    /// [`ROLLUP_RECORD_SPILL_THRESHOLD`], so the caller should save early.
+    fn ingest_slice(&self, spans: &[&Span], kr: Option<&KeyRing>) -> Result<bool> {
+        let mut prefetched = None;
+        {
+            let st = self
+                .state
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            if st.seen.has_runs() && !st.records_unreadable {
+                let keys = spans
+                    .iter()
+                    .filter(|s| is_trackable(s))
+                    .map(|s| encode_rollup_lww_key(s));
+                let lookup = st.seen.lookup(keys);
+                let epoch = st.seen.epoch();
+                drop(st);
+                prefetched = Some((epoch, lookup.read::<RollupSeenRecord>(kr)));
+            }
+        }
         let mut st = self
             .state
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let hot_before = st.seen.hot_len();
+        match prefetched {
+            Some((epoch, read)) if epoch == st.seen.epoch() => match read {
+                Ok(found) => st.seen.promote(found),
+                Err(e) => self.mark_records_unreadable(&mut st, &e),
+            },
+            // No runs were read, or a save moved records between runs and memory while they
+            // were read: resolve against the current runs.
+            _ => self.resolve_records_locked(&mut st, spans.iter().copied(), kr),
+        }
         let mut scratch = Vec::with_capacity(64);
         for &sp in spans {
             self.ingest_one_locked(&mut st, sp, &mut scratch);
         }
-        Ok(())
+        // Ask once per threshold crossed, so a failing save is not retried on every batch.
+        let hot_after = st.seen.hot_len();
+        Ok(hot_after / ROLLUP_RECORD_SPILL_THRESHOLD > hot_before / ROLLUP_RECORD_SPILL_THRESHOLD)
     }
+}
+
+/// Keep the new version of a span whose record was replaced on an exit that adds no
+/// contribution, so a replay never retracts the replaced contribution a second time.
+fn keep_replacement(
+    st: &mut ViewMutableState,
+    lww_key: &Option<Vec<u8>>,
+    replaced_bucket: Option<u64>,
+    version: u64,
+    bucket_start_ns: u64,
+) {
+    if replaced_bucket.is_some()
+        && let Some(lk) = lww_key
+    {
+        st.seen.insert(
+            lk.clone(),
+            RollupSeenRecord::without_contribution(version, false, bucket_start_ns),
+        );
+    }
+}
+
+/// One encoding pass of a rollup snapshot.
+struct SnapshotPass {
+    raw: Vec<u8>,
+    /// Record runs the snapshot lists.
+    listed_runs: HashSet<PathBuf>,
+    /// Bytes of records kept inline.
+    inline_bytes: usize,
+    /// Aggregate pages the snapshot lists.
+    listed_pages: HashSet<PathBuf>,
+}
+
+/// The aggregate pages (`ra<id>.<seq>.tagp` in [`rollup_record_runs_dir`]) that hold the
+/// buckets of a view whose buckets did not fit the snapshot.
+#[derive(Debug, Clone)]
+struct AggregatePages {
+    id: u64,
+    /// Sequences of the pages, in bucket order.
+    seqs: Vec<u64>,
+    /// Sequence of the next page written for this view; never reused.
+    next_seq: u64,
+    /// Whether the pages were written under a key ring.
+    encrypted: bool,
+    /// Directory the pages were written to.
+    dir: PathBuf,
+    /// The view's bucket generation the pages hold (see `ViewMutableState::agg_generation`).
+    generation: u64,
+}
+
+/// Where one view's buckets go in a snapshot.
+enum AggPlacement {
+    /// Inline in the snapshot.
+    Inline,
+    /// In the pages listed before, which still hold the current buckets.
+    Reuse(AggregatePages),
+    /// In new pages: the pages to install once written, the first new sequence, and the
+    /// page payloads.
+    Write(AggregatePages, u64, Vec<Vec<u8>>),
+}
+
+fn agg_page_file_name(id: u64, seq: u64) -> String {
+    format!("ra{id}.{seq}{AGG_PAGE_SUFFIX}")
+}
+
+/// The view id of an aggregate page file name (`ra<id>.<seq>.tagp`).
+fn parse_agg_page_id(fname: &str) -> Option<u64> {
+    let (name, seq) = fname.strip_suffix(AGG_PAGE_SUFFIX)?.split_once('.')?;
+    seq.parse::<u64>().ok()?;
+    name.strip_prefix("ra")?.parse().ok()
+}
+
+/// Binds a page to its view id and sequence, so a page cannot be read in place of another.
+fn agg_page_aad(id: u64, seq: u64) -> Vec<u8> {
+    format!("trajectdb.streaming.incremental_mv_page.v1:{id}:{seq}").into_bytes()
+}
+
+/// One group entry in the snapshot layout: the dimensions, then the metric states.
+fn encode_group_entry(out: &mut Vec<u8>, entry: &RollupGroupEntry) -> Result<()> {
+    out.extend_from_slice(&(entry.dims.len() as u32).to_le_bytes());
+    for d in &entry.dims {
+        write_len_bytes(out, d.as_bytes())?;
+    }
+    out.extend_from_slice(&(entry.metrics.len() as u32).to_le_bytes());
+    for m in &entry.metrics {
+        m.encode_bin(out);
+    }
+    Ok(())
+}
+
+/// A view's buckets in the snapshot's inline layout: the bucket count, then each bucket's
+/// start, entry count and entries. Returns `None` once the encoding passes `room` bytes.
+fn encode_inline_buckets(
+    buckets: &BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>>,
+    room: usize,
+) -> Result<Option<Vec<u8>>> {
+    let mut out = Vec::with_capacity(1024);
+    out.extend_from_slice(&(buckets.len() as u32).to_le_bytes());
+    for (&bucket_ts, bucket_map) in buckets {
+        out.extend_from_slice(&bucket_ts.to_le_bytes());
+        out.extend_from_slice(&(bucket_map.len() as u32).to_le_bytes());
+        for entry in bucket_map.values() {
+            encode_group_entry(&mut out, entry)?;
+            if out.len() > room {
+                return Ok(None);
+            }
+        }
+    }
+    Ok((out.len() <= room).then_some(out))
+}
+
+/// A view's buckets as aggregate page payloads. Each payload is a chunk count followed by
+/// chunks of a bucket start, an entry count and entries in the inline layout. A payload stays
+/// within `page_max` bytes unless a single entry is larger, and a bucket may continue in the
+/// next payload.
+fn encode_aggregate_pages(
+    buckets: &BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>>,
+    page_max: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let mut pages = Vec::new();
+    let mut page: Vec<u8> = 0u32.to_le_bytes().to_vec();
+    let mut chunks = 0u32;
+    let mut entry_bytes = Vec::new();
+    for (&bucket_ts, bucket_map) in buckets {
+        // Position of the open chunk's entry count, and the entries in it so far.
+        let mut open: Option<(usize, u32)> = None;
+        for entry in bucket_map.values() {
+            entry_bytes.clear();
+            encode_group_entry(&mut entry_bytes, entry)?;
+            let header = if open.is_none() { 12 } else { 0 };
+            if chunks > 0 && page.len() + header + entry_bytes.len() > page_max {
+                close_agg_chunk(&mut page, &mut open);
+                page[..4].copy_from_slice(&chunks.to_le_bytes());
+                pages.push(std::mem::replace(&mut page, 0u32.to_le_bytes().to_vec()));
+                chunks = 0;
+            }
+            if open.is_none() {
+                page.extend_from_slice(&bucket_ts.to_le_bytes());
+                open = Some((page.len(), 0));
+                page.extend_from_slice(&0u32.to_le_bytes());
+                chunks += 1;
+            }
+            page.extend_from_slice(&entry_bytes);
+            if let Some((_, entries)) = open.as_mut() {
+                *entries += 1;
+            }
+        }
+        close_agg_chunk(&mut page, &mut open);
+    }
+    if chunks > 0 {
+        page[..4].copy_from_slice(&chunks.to_le_bytes());
+        pages.push(page);
+    }
+    Ok(pages)
+}
+
+/// Write the entry count of the open chunk, if any, and close it.
+fn close_agg_chunk(page: &mut [u8], open: &mut Option<(usize, u32)>) {
+    if let Some((at, entries)) = open.take() {
+        page[at..at + 4].copy_from_slice(&entries.to_le_bytes());
+    }
+}
+
+/// Decode one group entry of `view` written by [`encode_group_entry`].
+fn decode_group_entry(
+    raw: &[u8],
+    pos: &mut usize,
+    view: &CompiledRollupView,
+) -> Result<RollupGroupEntry> {
+    let dim_count = read_u32_le(raw, pos)? as usize;
+    if dim_count != view.def.group_by_fields.len() {
+        return Err(DbError::Corruption(
+            "rollup aggregate page dimension count mismatch".into(),
+        ));
+    }
+    let mut dims = Vec::with_capacity(dim_count);
+    for _ in 0..dim_count {
+        let d = read_len_bytes(raw, pos)?;
+        if d.len() > MAX_DIM_VALUE_BYTES {
+            return Err(DbError::Corruption(format!(
+                "rollup aggregate page dimension length {} exceeds cap {MAX_DIM_VALUE_BYTES}",
+                d.len()
+            )));
+        }
+        let s = std::str::from_utf8(d).map_err(|e| {
+            DbError::Corruption(format!("invalid UTF-8 in rollup aggregate page dimension: {e}"))
+        })?;
+        dims.push(s.to_string());
+    }
+    let met_count = read_u32_le(raw, pos)? as usize;
+    if met_count != view.def.metrics.len() {
+        return Err(DbError::Corruption(
+            "rollup aggregate page metric count mismatch".into(),
+        ));
+    }
+    let mut metrics = Vec::with_capacity(met_count);
+    for spec in &view.def.metrics {
+        let ms = MetricState::decode_bin(raw, pos)?;
+        if !ms.matches_spec(spec) {
+            return Err(DbError::Corruption(format!(
+                "rollup aggregate page metric variant mismatch for view '{}'",
+                view.def.name
+            )));
+        }
+        metrics.push(ms);
+    }
+    Ok(RollupGroupEntry { dims, metrics })
+}
+
+/// Merge the buckets of one aggregate page payload of `view` into `buckets`. `groups` counts
+/// the groups decoded so far across the view's pages; decoding fails as soon as it would pass
+/// the view's `max_groups_per_view`, as the inline loader does.
+fn decode_aggregate_page(
+    raw: &[u8],
+    view: &CompiledRollupView,
+    buckets: &mut BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>>,
+    groups: &mut usize,
+) -> Result<()> {
+    let mut pos = 0usize;
+    let chunks = read_u32_le(raw, &mut pos)? as usize;
+    let mut key_scratch = Vec::with_capacity(64);
+    for _ in 0..chunks {
+        let bucket_ts = read_u64_le(raw, &mut pos)?;
+        let entry_count = read_u32_le(raw, &mut pos)? as usize;
+        if entry_count > MAX_SNAPSHOT_GROUPS_PER_BUCKET {
+            return Err(DbError::Corruption(format!(
+                "rollup aggregate page entry_count {entry_count} exceeds cap"
+            )));
+        }
+        if !buckets.contains_key(&bucket_ts) && buckets.len() >= MAX_SNAPSHOT_BUCKETS_PER_VIEW {
+            return Err(DbError::Corruption(
+                "rollup aggregate pages exceed the bucket cap".into(),
+            ));
+        }
+        let map = buckets.entry(bucket_ts).or_default();
+        for _ in 0..entry_count {
+            let entry = decode_group_entry(raw, &mut pos, view)?;
+            if *groups >= view.def.max_groups_per_view {
+                return Err(DbError::Corruption(format!(
+                    "rollup aggregate pages of view '{}' hold more than max_groups_per_view ({}) groups",
+                    view.def.name, view.def.max_groups_per_view
+                )));
+            }
+            CompiledRollupView::encode_group_key_from_dims(&entry.dims, &mut key_scratch);
+            if map.insert(key_scratch.as_slice().into(), entry).is_some() {
+                return Err(DbError::Corruption(format!(
+                    "duplicate group in bucket {bucket_ts} of rollup view '{}' aggregate pages",
+                    view.def.name
+                )));
+            }
+            *groups += 1;
+        }
+    }
+    if pos != raw.len() {
+        return Err(DbError::Corruption(
+            "trailing bytes in rollup aggregate page".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Write `payloads` as the pages `ra<id>.<first_seq + i>.tagp` in `dir`, each synced before
+/// this returns. Returns their sequences. On a failure the pages this call already wrote,
+/// which nothing lists, are removed before the error is returned.
+fn write_aggregate_pages(
+    dir: &Path,
+    id: u64,
+    first_seq: u64,
+    payloads: &[Vec<u8>],
+    keyring: Option<&KeyRing>,
+) -> Result<Vec<u64>> {
+    let mut seqs = Vec::with_capacity(payloads.len());
+    for (i, payload) in payloads.iter().enumerate() {
+        let seq = first_seq + i as u64;
+        let written = save_sealed_envelope(
+            &dir.join(agg_page_file_name(id, seq)),
+            AGG_PAGE_MAGIC,
+            &agg_page_aad(id, seq),
+            payload,
+            keyring,
+            false,
+        );
+        if let Err(e) = written {
+            remove_agg_page_files(dir, id, &seqs);
+            return Err(e);
+        }
+        seqs.push(seq);
+    }
+    Ok(seqs)
+}
+
+/// Remove the aggregate pages `ra<id>.<seq>.tagp` in `dir` for `seqs`, which no snapshot on
+/// disk lists. A page that cannot be removed is logged; the next successful save removes it.
+fn remove_agg_page_files(dir: &Path, id: u64, seqs: &[u64]) {
+    for &seq in seqs {
+        let name = agg_page_file_name(id, seq);
+        match std::fs::remove_file(dir.join(&name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("[trajectdb] rollup aggregate page {name} cleanup deferred: {e}"),
+        }
+    }
+}
+
+/// New aggregate pages a save wrote and installed for one view before its snapshot was in
+/// place.
+struct AggPageWrite {
+    view: Arc<CompiledRollupView>,
+    /// The pages the view listed before this save wrote any: the ones the snapshot on disk
+    /// lists, if any.
+    previous: Option<AggregatePages>,
+    installed: AggregatePages,
+}
+
+/// Undo the page writes of a save that failed before its snapshot was in place, newest
+/// first: each view lists its earlier pages again and the new page files are removed, so
+/// saves that keep failing leave no page files behind. The view's next page sequence stays
+/// past the removed pages, so a sequence is still never reused.
+fn roll_back_agg_page_writes(writes: Vec<AggPageWrite>) {
+    for w in writes.into_iter().rev() {
+        if let Ok(mut st) = w.view.state.write()
+            && let Some(next_seq) = st
+                .agg_pages
+                .as_ref()
+                .filter(|p| {
+                    p.id == w.installed.id
+                        && p.seqs == w.installed.seqs
+                        && p.dir == w.installed.dir
+                })
+                .map(|p| p.next_seq)
+        {
+            st.agg_pages = w.previous.map(|mut p| {
+                p.next_seq = p.next_seq.max(next_seq);
+                p
+            });
+        }
+        remove_agg_page_files(&w.installed.dir, w.installed.id, &w.installed.seqs);
+    }
+}
+
+/// Load the aggregate pages a snapshot lists for `view` into its state. A page that is
+/// missing, damaged or cannot be decrypted never fails the load: the view keeps no buckets and
+/// refuses reads until it is rebuilt from stored spans.
+fn load_view_aggregate_pages(
+    view: &CompiledRollupView,
+    dir: &Path,
+    id: u64,
+    next_seq: u64,
+    seqs: Vec<u64>,
+    keyring: Option<&KeyRing>,
+) -> Result<()> {
+    let mut buckets: BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>> = BTreeMap::new();
+    let mut failed: Option<DbError> = None;
+    // Groups decoded so far, so a damaged page set fails at the group cap, not after every
+    // page is held in memory.
+    let mut decoded_groups = 0usize;
+    for &seq in &seqs {
+        let loaded = load_sealed_envelope(
+            &dir.join(agg_page_file_name(id, seq)),
+            AGG_PAGE_MAGIC,
+            &agg_page_aad(id, seq),
+            keyring,
+            MAX_STREAMING_STATE_FILE_BYTES,
+        )
+        .and_then(|raw| decode_aggregate_page(&raw, view, &mut buckets, &mut decoded_groups));
+        if let Err(e) = loaded {
+            failed = Some(e);
+            break;
+        }
+    }
+    let groups: usize = buckets.values().map(HashMap::len).sum();
+    if failed.is_none() && groups > view.def.max_groups_per_view {
+        failed = Some(DbError::Corruption(format!(
+            "rollup aggregate pages hold {groups} groups, above max_groups_per_view ({})",
+            view.def.max_groups_per_view
+        )));
+    }
+    let mut st = view
+        .state
+        .write()
+        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+    match failed {
+        None => {
+            let generation = st.agg_generation;
+            st.buckets = buckets;
+            st.active_groups = groups;
+            st.agg_pages = Some(AggregatePages {
+                id,
+                seqs,
+                next_seq,
+                encrypted: keyring.is_some(),
+                dir: dir.to_path_buf(),
+                generation,
+            });
+        }
+        Some(e) => {
+            eprintln!(
+                "[trajectdb] rollup view '{}' cannot read its aggregate pages; its reads fail until it is rebuilt from stored spans: {e}",
+                view.def.name
+            );
+            st.buckets = BTreeMap::new();
+            st.active_groups = 0;
+            st.needs_rebuild = true;
+        }
+    }
+    Ok(())
+}
+
+/// Remove the aggregate pages in `dir` that `keep` does not list, and temporary page files
+/// that an interrupted write left behind.
+fn remove_unlisted_agg_pages(dir: &Path, keep: &HashSet<PathBuf>) -> Result<()> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(DbError::Io(e)),
+    };
+    for entry in rd {
+        let path = entry?.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_page = parse_agg_page_id(fname).is_some();
+        let is_tmp =
+            fname.starts_with('.') && fname.contains(AGG_PAGE_SUFFIX) && fname.ends_with(".tmp");
+        if (is_page || is_tmp) && !keep.contains(&path) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(DbError::Io(e)),
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -1792,6 +2506,63 @@ struct ViewRegistry {
 /// True O(1) Incremental Rollup Materialized View Engine (`AggregatingMergeTree` / `SummingMergeTree`).
 pub struct IncrementalRollupEngine {
     registry: RwLock<ViewRegistry>,
+    /// Serializes saves, so a save never removes a run another save is about to list.
+    save_lock: Mutex<()>,
+    /// Key ring of the last load or save, used to read encrypted record runs during ingest.
+    record_key_ring: RwLock<Option<KeyRing>>,
+    /// Next id for a view's record runs. Never reuses an id of a run file found on disk.
+    next_records_id: std::sync::atomic::AtomicU64,
+    /// Set by ingest when a view holds [`ROLLUP_RECORD_SPILL_THRESHOLD`] hot records.
+    record_spill_wanted: std::sync::atomic::AtomicBool,
+    /// Views whose entry in the view index must carry `needs_rebuild`: their saved snapshot
+    /// may miss updates whose write-ahead log was pruned.
+    rebuild_marks: Mutex<BTreeSet<(String, String)>>,
+    /// Set while the view index durably marks every view for rebuild, so a flush may prune the
+    /// write-ahead log although the rollup snapshot is not saved.
+    wal_prune_released: std::sync::atomic::AtomicBool,
+    /// Times the write-ahead log bound released unsaved batches for pruning.
+    wal_bound_releases: std::sync::atomic::AtomicU64,
+    /// Views dropped at load because their `CREATE ROLLUP VIEW` never finished.
+    abandoned_backfills: Mutex<Vec<(String, String)>>,
+    /// Calls of [`Self::save_snapshot`] that returned an error.
+    save_failures: std::sync::atomic::AtomicU64,
+    /// Aggregate pages written by the save in progress, which no snapshot on disk lists yet.
+    /// Only a save, under `save_lock`, touches it.
+    agg_page_writes: Mutex<Vec<AggPageWrite>>,
+    /// Whether a save hashes the snapshot file it wrote ([`Self::set_track_saved_hash`]).
+    track_saved_hash: std::sync::atomic::AtomicBool,
+    /// The hash of the snapshot file the last save wrote, or the one a restore seeded
+    /// ([`Self::seed_saved_snapshot_hash`]). Cleared when a save starts, so it never names a
+    /// file that a later save replaced. Written only under `save_lock`.
+    last_saved_hash: Mutex<Option<SavedSnapshotHash>>,
+}
+
+/// A rollup view in the filling state, from [`IncrementalRollupEngine::begin_backfill`] or
+/// [`IncrementalRollupEngine::begin_rebuilds`].
+pub(crate) struct RollupBackfill {
+    view: Arc<CompiledRollupView>,
+}
+
+impl RollupBackfill {
+    pub(crate) fn tenant_id(&self) -> &str {
+        &self.view.def.tenant_id
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.view.def.name
+    }
+
+    /// Whether the view reads attribute `key` by name. Scope attributes are checked by the
+    /// caller.
+    pub(crate) fn reads_attribute(&self, key: &str) -> bool {
+        self.view.reads_attribute(key)
+    }
+
+    /// Per-span records the view holds in memory.
+    #[cfg(test)]
+    pub(crate) fn hot_records(&self) -> usize {
+        self.view.state.read().map_or(0, |st| st.seen.hot_len())
+    }
 }
 
 impl Default for IncrementalRollupEngine {
@@ -1802,47 +2573,387 @@ impl Default for IncrementalRollupEngine {
 
 impl IncrementalRollupEngine {
     pub fn new() -> Self {
+        Self::with_registry(ViewRegistry::default(), None, 1)
+    }
+
+    fn with_registry(registry: ViewRegistry, kr: Option<KeyRing>, next_records_id: u64) -> Self {
         Self {
-            registry: RwLock::new(ViewRegistry::default()),
+            registry: RwLock::new(registry),
+            save_lock: Mutex::new(()),
+            record_key_ring: RwLock::new(kr),
+            next_records_id: std::sync::atomic::AtomicU64::new(next_records_id.max(1)),
+            record_spill_wanted: std::sync::atomic::AtomicBool::new(false),
+            rebuild_marks: Mutex::new(BTreeSet::new()),
+            wal_prune_released: std::sync::atomic::AtomicBool::new(false),
+            wal_bound_releases: std::sync::atomic::AtomicU64::new(0),
+            abandoned_backfills: Mutex::new(Vec::new()),
+            save_failures: std::sync::atomic::AtomicU64::new(0),
+            agg_page_writes: Mutex::new(Vec::new()),
+            track_saved_hash: std::sync::atomic::AtomicBool::new(false),
+            last_saved_hash: Mutex::new(None),
         }
     }
 
-    /// Backfill a single registered rollup view from surviving live spans (used on
-    /// `CREATE ROLLUP VIEW` so dropping and recreating a stale non-retractable view
-    /// restores exact base-table metrics).
-    pub(crate) fn backfill_view_from_spans(
-        &self,
-        tenant_id: &str,
-        view_name: &str,
-        scan: impl FnOnce(&mut dyn FnMut(&[Span]) -> Result<()>) -> Result<()>,
-    ) -> Result<()> {
-        let view = {
+    /// Make every later save hash the snapshot file it writes, for
+    /// [`Self::saved_snapshot_hash`]. Stateless S3 mode turns this on, because its catalog
+    /// bundle lists the snapshot file by hash. Off by default, so local saves do not read the
+    /// file back.
+    pub fn set_track_saved_hash(&self, on: bool) {
+        self.track_saved_hash
+            .store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The hash of the snapshot file the last save wrote, with the size and modification
+    /// time it had then, or `None` when the last save failed, did not hash the file, or
+    /// tracking is off. Call it only inside [`Self::with_saves_paused`], so no save replaces
+    /// the file between this call and the caller's use of the file. The caller must still
+    /// check that the file has the recorded size and modification time.
+    pub fn saved_snapshot_hash(&self) -> Option<SavedSnapshotHash> {
+        self.last_saved_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Record `saved` as the hash of the snapshot file when no save has recorded one, as
+    /// after a restore that checked the file's bytes against that hash. A hash a save
+    /// recorded is never replaced. Takes the save lock, so never call it inside
+    /// [`Self::with_saves_paused`].
+    pub(crate) fn seed_saved_snapshot_hash(&self, saved: SavedSnapshotHash) -> Result<()> {
+        let _save = self
+            .save_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut last = self
+            .last_saved_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_none() {
+            *last = Some(saved);
+        }
+        Ok(())
+    }
+
+    fn record_key_ring(&self) -> Option<KeyRing> {
+        self.record_key_ring.read().ok().and_then(|kr| kr.clone())
+    }
+
+    /// Whether a view holds enough in-memory per-span records that the caller should save
+    /// the snapshot early, which moves them to an on-disk run.
+    pub fn record_spill_wanted(&self) -> bool {
+        self.record_spill_wanted
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Run `f` while no snapshot save runs, so `f` reads a snapshot file and the record runs
+    /// it lists as one consistent set: a save replaces the file and removes the runs it no
+    /// longer lists.
+    pub fn with_saves_paused<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
+        let _save = self
+            .save_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(f())
+    }
+
+    /// Register `def` in the filling state for `CREATE ROLLUP VIEW`. Live batches feed it at
+    /// once and its reads fail until [`Self::finish_backfill`]. The caller registers it while
+    /// it excludes span writers and pins the stored spans it then fills from, so every
+    /// committed batch is either in that snapshot or fed live. Both reach the view through
+    /// the per-span records, so a span seen by both is counted once.
+    pub(crate) fn begin_backfill(&self, def: RollupViewDef) -> Result<RollupBackfill> {
+        let view = self.register_view(def, true)?;
+        Ok(RollupBackfill { view })
+    }
+
+    /// Replace every view whose totals need a rebuild with an empty view in the filling
+    /// state, keeping its definition. The caller holds the same exclusion and snapshot as for
+    /// [`Self::begin_backfill`].
+    pub(crate) fn begin_rebuilds(&self) -> Result<Vec<RollupBackfill>> {
+        let mut reg = self
+            .registry
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let stale: Vec<((String, String), Arc<CompiledRollupView>)> = reg
+            .views
+            .iter()
+            .filter(|(_, v)| v.state.read().is_ok_and(|st| st.needs_rebuild))
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        let mut out = Vec::with_capacity(stale.len());
+        for (key, old) in stale {
+            let fresh = Arc::new(CompiledRollupView::new(old.def.clone()));
+            {
+                let mut st = fresh
+                    .state
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                st.backfilling = true;
+                st.needs_rebuild = true;
+            }
+            if let Some(list) = reg.by_tenant.get_mut(&key.0) {
+                for v in list.iter_mut() {
+                    if Arc::ptr_eq(v, &old) {
+                        *v = Arc::clone(&fresh);
+                    }
+                }
+            }
+            reg.views.insert(key, Arc::clone(&fresh));
+            out.push(RollupBackfill { view: fresh });
+        }
+        Ok(out)
+    }
+
+    /// Feed one batch of stored winning spans to a view being filled. The view's state lock
+    /// is held for this batch only, so live ingest and saves keep running during the fill.
+    pub(crate) fn backfill_batch(&self, fill: &RollupBackfill, batch: &[Span]) -> Result<()> {
+        let tenant_id = fill.view.def.tenant_id.as_str();
+        let spans: Vec<&Span> = batch
+            .iter()
+            .filter(|s| {
+                !s.is_lww_deleted()
+                    && (tenant_id.is_empty() || tenant_id == s.routing_tenant().as_ref())
+            })
+            .collect();
+        if spans.is_empty() {
+            return Ok(());
+        }
+        let kr = self.record_key_ring();
+        self.note_spill_request(fill.view.ingest_slice(&spans, kr.as_ref())?);
+        Ok(())
+    }
+
+    /// End a fill: the view's reads work again. A view replaced meanwhile by a full rebuild
+    /// from stored spans is complete too. Fails when the view was dropped during the fill.
+    pub(crate) fn finish_backfill(&self, fill: &RollupBackfill) -> Result<()> {
+        let reg = self
+            .registry
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let key = (fill.view.def.tenant_id.clone(), fill.view.def.name.clone());
+        let Some(current) = reg.views.get(&key) else {
+            return Err(DbError::Conflict(format!(
+                "rollup view '{}' was dropped while it was being filled from stored spans",
+                fill.view.def.name
+            )));
+        };
+        if Arc::ptr_eq(current, &fill.view) {
+            let mut st = fill
+                .view
+                .state
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            st.backfilling = false;
+            st.needs_rebuild = false;
+        }
+        Ok(())
+    }
+
+    /// Mark a `CREATE ROLLUP VIEW` fill whose pinned snapshot leaves out stored spans, such as
+    /// spans held only in detached cold segments, as needing a rebuild from now on, while it
+    /// still fills. The caller marks it while it still holds the engine lock it pinned the
+    /// snapshot under, so whatever later makes those spans readable, such as attaching the
+    /// cold object store, finds the view needing a rebuild: that rebuild replaces the view and
+    /// fills it from a new snapshot. A snapshot saved while the view still fills keeps only its
+    /// fill flag, so a crash before the `CREATE` returns still drops the view at load.
+    pub(crate) fn mark_fill_needing_rebuild(&self, fill: &RollupBackfill) -> Result<()> {
+        let mut st = fill
+            .view
+            .state
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        st.needs_rebuild = true;
+        st.fill_misses_spans = true;
+        Ok(())
+    }
+
+    /// End a `CREATE ROLLUP VIEW` fill whose pinned snapshot left out stored spans, such as
+    /// spans held only in detached cold segments. Reads of the view stay refused, now until it
+    /// is rebuilt, and the view index marks it for rebuild. A view replaced meanwhile by a full
+    /// rebuild from stored spans is complete and keeps its state. Fails when the view was
+    /// dropped during the fill.
+    pub(crate) fn finish_backfill_needing_rebuild(&self, fill: &RollupBackfill) -> Result<()> {
+        let key = (fill.view.def.tenant_id.clone(), fill.view.def.name.clone());
+        let current_view = {
             let reg = self
                 .registry
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            reg.views
-                .get(&(tenant_id.to_string(), view_name.to_string()))
-                .cloned()
-        };
-        let Some(view) = view else {
-            return Ok(());
-        };
-        let mut state = view
-            .state
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let mut scratch = Vec::with_capacity(64);
-        scan(&mut |batch| {
-            for span in batch {
-                if !span.is_lww_deleted()
-                    && (tenant_id.is_empty() || tenant_id == span.routing_tenant().as_ref())
-                {
-                    view.ingest_one_locked(&mut state, span, &mut scratch);
-                }
+            let Some(current) = reg.views.get(&key) else {
+                return Err(DbError::Conflict(format!(
+                    "rollup view '{}' was dropped while it was being filled from stored spans",
+                    fill.view.def.name
+                )));
+            };
+            let same = Arc::ptr_eq(current, &fill.view);
+            if same {
+                let mut st = fill
+                    .view
+                    .state
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                st.backfilling = false;
+                st.needs_rebuild = true;
             }
-            Ok(())
+            same
+        };
+        if current_view && let Ok(mut marks) = self.rebuild_marks.lock() {
+            marks.insert(key);
+        }
+        Ok(())
+    }
+
+    /// Remove a view whose `CREATE ROLLUP VIEW` fill failed, unless it was already dropped
+    /// or replaced.
+    pub(crate) fn abandon_backfill(&self, fill: &RollupBackfill) {
+        let Ok(mut reg) = self.registry.write() else {
+            return;
+        };
+        let key = (fill.view.def.tenant_id.clone(), fill.view.def.name.clone());
+        if reg.views.get(&key).is_some_and(|v| Arc::ptr_eq(v, &fill.view)) {
+            reg.views.remove(&key);
+            if let Some(list) = reg.by_tenant.get_mut(&key.0) {
+                list.retain(|v| !Arc::ptr_eq(v, &fill.view));
+            }
+        }
+    }
+
+    /// Leave a view whose rebuild failed in place with its reads still refused, so a later
+    /// rebuild retries it.
+    pub(crate) fn fail_rebuild(&self, fill: &RollupBackfill) {
+        if let Ok(mut st) = fill.view.state.write() {
+            st.backfilling = false;
+            st.needs_rebuild = true;
+        }
+    }
+
+    /// Refuse reads of view `(tenant_id, name)` until it is rebuilt, and keep it marked in
+    /// the view index. Returns whether the view exists.
+    pub(crate) fn mark_needs_rebuild(&self, tenant_id: &str, name: &str) -> bool {
+        let view = self.registry.read().ok().and_then(|reg| {
+            reg.views
+                .get(&(tenant_id.to_string(), name.to_string()))
+                .cloned()
+        });
+        let Some(view) = view else {
+            return false;
+        };
+        if let Ok(mut st) = view.state.write() {
+            st.needs_rebuild = true;
+        }
+        if let Ok(mut marks) = self.rebuild_marks.lock() {
+            marks.insert((tenant_id.to_string(), name.to_string()));
+        }
+        true
+    }
+
+    /// Whether any view refuses reads until it is rebuilt.
+    pub(crate) fn has_views_needing_rebuild(&self) -> bool {
+        self.registry.read().is_ok_and(|reg| {
+            reg.views
+                .values()
+                .any(|v| v.state.read().is_ok_and(|st| st.needs_rebuild))
         })
+    }
+
+    /// Views that the view index must mark for rebuild.
+    pub(crate) fn rebuild_marks(&self) -> BTreeSet<(String, String)> {
+        self.rebuild_marks
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
+    }
+
+    /// Mark every view for rebuild in the view index, without touching the in-memory totals,
+    /// which stay exact. Called before the write-ahead log those totals still need is
+    /// pruned. Returns the marks the index must now carry.
+    pub(crate) fn mark_all_for_rebuild(&self) -> BTreeSet<(String, String)> {
+        let keys: Vec<(String, String)> = self
+            .registry
+            .read()
+            .map(|reg| reg.views.keys().cloned().collect())
+            .unwrap_or_default();
+        let Ok(mut marks) = self.rebuild_marks.lock() else {
+            return BTreeSet::new();
+        };
+        marks.extend(keys);
+        marks.clone()
+    }
+
+    /// After a successful snapshot save, keep only the marks of views whose in-memory totals
+    /// still need a rebuild. Returns whether the marks changed.
+    pub(crate) fn settle_rebuild_marks(&self) -> bool {
+        let still: BTreeSet<(String, String)> = self
+            .registry
+            .read()
+            .map(|reg| {
+                reg.views
+                    .iter()
+                    .filter(|(_, v)| v.state.read().is_ok_and(|st| st.needs_rebuild))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Ok(mut marks) = self.rebuild_marks.lock() else {
+            return false;
+        };
+        if *marks == still {
+            return false;
+        }
+        *marks = still;
+        true
+    }
+
+    /// Whether a flush may prune the write-ahead log although rollups hold unsaved batches,
+    /// because the view index durably marks every view for rebuild.
+    pub fn wal_prune_released(&self) -> bool {
+        self.wal_prune_released
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Set whether a flush may prune the write-ahead log past unsaved rollup batches.
+    /// Returns the previous value.
+    pub(crate) fn set_wal_prune_released(&self, released: bool) -> bool {
+        self.wal_prune_released
+            .swap(released, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Let flushes prune the write-ahead log past unsaved rollup batches. Call only after
+    /// the view index durably marks every view for rebuild.
+    pub(crate) fn release_wal_prune(&self) {
+        self.set_wal_prune_released(true);
+        self.wal_bound_releases
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Times the write-ahead log bound released unsaved rollup batches for pruning.
+    pub fn wal_bound_releases(&self) -> u64 {
+        self.wal_bound_releases
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Calls of [`Self::save_snapshot`] that returned an error since this engine was created.
+    pub fn save_failures(&self) -> u64 {
+        self.save_failures
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Views whose reads fail until they are rebuilt from stored spans.
+    pub fn views_needing_rebuild(&self) -> usize {
+        self.registry.read().map_or(0, |reg| {
+            reg.views
+                .values()
+                .filter(|v| v.state.read().is_ok_and(|st| st.needs_rebuild))
+                .count()
+        })
+    }
+
+    /// Views dropped at load because their `CREATE ROLLUP VIEW` never finished.
+    pub(crate) fn take_abandoned_backfills(&self) -> Vec<(String, String)> {
+        self.abandoned_backfills
+            .lock()
+            .map(|mut a| std::mem::take(&mut *a))
+            .unwrap_or_default()
     }
 
     /// Recompute even non-invertible sketches from surviving rows. Replace the
@@ -1858,6 +2969,7 @@ impl IncrementalRollupEngine {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut fresh = ViewRegistry::default();
         let mut scratch = Vec::with_capacity(64);
+        let kr = self.record_key_ring();
         for (key, old) in &reg.views {
             let view = Arc::new(CompiledRollupView::new(old.def.clone()));
             fresh.views.insert(key.clone(), Arc::clone(&view));
@@ -1869,6 +2981,9 @@ impl IncrementalRollupEngine {
                     .state
                     .write()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                // A fresh view has no runs, so this reads nothing. It keeps every ingest path
+                // resolving records the same way.
+                view.resolve_records_locked(&mut state, batch.iter(), kr.as_ref());
                 for span in batch {
                     if !span.is_lww_deleted()
                         && (key.0.is_empty() || key.0.as_str() == span.routing_tenant().as_ref())
@@ -1885,6 +3000,14 @@ impl IncrementalRollupEngine {
 
     /// Register a new incremental rollup materialized view.
     pub fn create_view(&self, def: RollupViewDef) -> Result<()> {
+        self.register_view(def, false).map(|_| ())
+    }
+
+    fn register_view(
+        &self,
+        def: RollupViewDef,
+        backfilling: bool,
+    ) -> Result<Arc<CompiledRollupView>> {
         def.validate()?;
         let key = (def.tenant_id.clone(), def.name.clone());
         let mut reg = self
@@ -1905,9 +3028,19 @@ impl IncrementalRollupEngine {
         }
         let tenant = def.tenant_id.clone();
         let compiled = Arc::new(CompiledRollupView::new(def));
+        if backfilling {
+            compiled
+                .state
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .backfilling = true;
+        }
         reg.views.insert(key, Arc::clone(&compiled));
-        reg.by_tenant.entry(tenant).or_default().push(compiled);
-        Ok(())
+        reg.by_tenant
+            .entry(tenant)
+            .or_default()
+            .push(Arc::clone(&compiled));
+        Ok(compiled)
     }
 
     /// Drop a rollup materialized view belonging to `tenant_id`.
@@ -1971,10 +3104,18 @@ impl IncrementalRollupEngine {
                 _ => return Ok(()),
             }
         };
+        let kr = self.record_key_ring();
         for view in &views {
-            view.ingest_span(span)?;
+            self.note_spill_request(view.ingest_slice(&[span], kr.as_ref())?);
         }
         Ok(())
+    }
+
+    fn note_spill_request(&self, wanted: bool) {
+        if wanted {
+            self.record_spill_wanted
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// High-throughput batch ingestion acquiring one write lock per matching view.
@@ -2012,9 +3153,10 @@ impl IncrementalRollupEngine {
             out
         };
         let mut applied = 0usize;
+        let kr = self.record_key_ring();
         for (view, sp_list) in matched {
             applied += sp_list.len();
-            view.ingest_slice(&sp_list)?;
+            self.note_spill_request(view.ingest_slice(&sp_list, kr.as_ref())?);
         }
         Ok(applied)
     }
@@ -2040,8 +3182,9 @@ impl IncrementalRollupEngine {
             }
         };
         let span_refs: Vec<&Span> = spans.iter().collect();
+        let kr = self.record_key_ring();
         for view in &global_views {
-            view.ingest_slice(&span_refs)?;
+            self.note_spill_request(view.ingest_slice(&span_refs, kr.as_ref())?);
         }
         Ok(spans.len())
     }
@@ -2155,6 +3298,18 @@ impl IncrementalRollupEngine {
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
+        if st.needs_rebuild {
+            return Err(DbError::Conflict(format!(
+                "rollup view '{}' is rebuilding from base data: its totals may miss stored spans, for example updates whose write-ahead log was pruned before they could be saved, or spans in cold segments that were detached when it was filled; retry after the rebuild or query base spans",
+                view.def.name
+            )));
+        }
+        if st.backfilling {
+            return Err(DbError::Conflict(format!(
+                "rollup view '{}' is still being filled from stored spans; query it after CREATE ROLLUP VIEW returns",
+                view.def.name
+            )));
+        }
         if st.cardinality_overflow_drops > 0 {
             return Err(DbError::InvalidArgument(format!(
                 "rollup view '{}' is incomplete ({} groups dropped after reaching MAX_GROUPS={}); drop and recreate with a higher MAX_GROUPS or query base spans",
@@ -2164,6 +3319,12 @@ impl IncrementalRollupEngine {
         if st.stale_non_retractable {
             return Err(DbError::InvalidArgument(format!(
                 "rollup view '{}' has non-retractable metric(s) (MIN/MAX/DDSKETCH/HLL) invalidated by an LWW update or tombstone; drop and recreate the rollup view",
+                view.def.name
+            )));
+        }
+        if st.records_unreadable {
+            return Err(DbError::InvalidArgument(format!(
+                "rollup view '{}' cannot read its per-span LWW records, so updates may be counted twice; drop and recreate the rollup view",
                 view.def.name
             )));
         }
@@ -2280,7 +3441,13 @@ impl IncrementalRollupEngine {
             // Skip views that experienced cardinality overflow drops: incomplete rollups must
             // never be used to accelerate exact analytical queries.
             let has_overflow = match view.state.read() {
-                Ok(st) => st.cardinality_overflow_drops > 0 || st.stale_non_retractable,
+                Ok(st) => {
+                    st.cardinality_overflow_drops > 0
+                        || st.stale_non_retractable
+                        || st.records_unreadable
+                        || st.backfilling
+                        || st.needs_rebuild
+                }
                 Err(_) => true,
             };
             if has_overflow {
@@ -2335,130 +3502,517 @@ impl IncrementalRollupEngine {
     }
 
     /// Crash-safe atomic binary snapshot (`TIMV01` + CRC32C + optional KMS `KeyRing` AEAD, `0600`).
+    ///
+    /// Layout after the views: an `RLWW02` tail that the previous release also reads (per
+    /// view: a stale flag, `retained_from` and the records kept inline), then an `RLWW03`
+    /// trailer that the previous release ignores (per view: the real flags, the record run
+    /// id, the next run sequence and the listed runs). A view whose hot records reach
+    /// [`ROLLUP_RECORD_SPILL_THRESHOLD`], do not fit the inline budget, or include a record
+    /// whose reclaim bucket is later than its own bucket (which the tail cannot hold), moves
+    /// them to a run in [`rollup_record_runs_dir`]. No record is dropped to fit the file. The `RLWW02` stale
+    /// flag is also set for every view with runs, so the previous release refuses to read a
+    /// view whose records it cannot see instead of counting updates twice.
+    ///
+    /// When records kept inline push the payload over the cap, the save encodes again with
+    /// every view's in-memory records moved to runs. A view whose records cannot be read
+    /// keeps none: its reads fail until it is recreated, and the other views still save.
+    ///
+    /// Buckets stay inline while the views' buckets fit seven eighths of the payload cap. A
+    /// view whose buckets do not fit lists none inline and keeps them in aggregate pages
+    /// (sealed files of at most 16 MiB each, beside the record runs), listed by an `RAGP01`
+    /// section after the trailer; that section is written only when some view has pages, so
+    /// a snapshot whose buckets all fit keeps its earlier layout. A save rewrites a view's
+    /// pages only when its buckets changed since they were written, it moved to a new path,
+    /// or the save's encryption differs from theirs. The `RLWW02` stale flag is set for a view with pages, so the
+    /// previous release refuses its reads instead of serving empty totals. A page that
+    /// cannot be read at load makes the view refuse reads until it is rebuilt. A save that
+    /// fails before its snapshot is in place removes the pages it wrote, and each view lists
+    /// the pages of the snapshot on disk again.
     pub fn save_snapshot(&self, path: &Path, keyring: Option<&KeyRing>) -> Result<()> {
+        self.save_snapshot_with_caps(
+            path,
+            keyring,
+            MAX_SNAPSHOT_PAYLOAD_BYTES,
+            MAX_INLINE_RECORD_BYTES,
+        )
+        .inspect_err(|_| {
+            self.save_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        })
+    }
+
+    /// [`Self::save_snapshot`] with the payload cap and the inline record budget as
+    /// parameters.
+    fn save_snapshot_with_caps(
+        &self,
+        path: &Path,
+        keyring: Option<&KeyRing>,
+        max_payload: usize,
+        max_inline: usize,
+    ) -> Result<()> {
+        // Any save attempt answers an early-save request, so a failing save is not retried on
+        // every batch.
+        self.record_spill_wanted
+            .store(false, std::sync::atomic::Ordering::Release);
         #[cfg(test)]
         save_faults::check(path)?;
+        let _save = self
+            .save_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         // Keep the registry pinned through rename: a snapshot started before a
         // rebuild must not overwrite the replacement after the rebuild returns.
         let reg = self
             .registry
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if let Ok(mut kr) = self.record_key_ring.write() {
+            *kr = keyring.cloned();
+        }
+        let saved = self.write_snapshot_locked(&reg, path, keyring, max_payload, max_inline);
+        // Pages this save wrote are listed by the snapshot on disk only once it is in place.
+        // On any failure before that, remove them and let each view list its earlier pages
+        // again, so saves that keep failing never pile up page files.
+        let written = std::mem::take(
+            &mut *self
+                .agg_page_writes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if saved.is_err() {
+            roll_back_agg_page_writes(written);
+        }
+        saved
+    }
+
+    /// The body of [`Self::save_snapshot_with_caps`], run under the save lock with the
+    /// registry pinned: encode the snapshot, writing record runs and aggregate pages as
+    /// needed, write the snapshot file, then remove the runs and pages it no longer lists.
+    fn write_snapshot_locked(
+        &self,
+        reg: &ViewRegistry,
+        path: &Path,
+        keyring: Option<&KeyRing>,
+        max_payload: usize,
+        max_inline: usize,
+    ) -> Result<()> {
+        // Whatever this save does to the file, the recorded hash may no longer name it.
+        *self
+            .last_saved_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let runs_dir = rollup_record_runs_dir(path);
+        let mut pass =
+            self.encode_snapshot_pass(reg, &runs_dir, keyring, max_payload, max_inline, false)?;
+        if pass.raw.len() > max_payload && pass.inline_bytes > 0 {
+            // Records kept inline push the payload over the cap: move them to runs instead.
+            pass =
+                self.encode_snapshot_pass(reg, &runs_dir, keyring, max_payload, max_inline, true)?;
+        }
+        if pass.raw.len() > max_payload {
+            return Err(DbError::PayloadTooLarge(format!(
+                "MV snapshot payload ({} bytes) exceeds MAX_STREAMING_STATE_FILE_BYTES ({MAX_STREAMING_STATE_FILE_BYTES})",
+                pass.raw.len()
+            )));
+        }
+
+        #[cfg(test)]
+        save_faults::check_head(path)?;
+        save_sealed_envelope(
+            path,
+            INCREMENTAL_MV_MAGIC,
+            INCREMENTAL_MV_AAD,
+            &pass.raw,
+            keyring,
+            false,
+        )?;
+        // Hash the file just written while the save lock still keeps other saves out. A hash
+        // that fails leaves none recorded, and the save still succeeds: a stateless publish
+        // then hashes the file itself.
+        if self
+            .track_saved_hash
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            match hash_snapshot_file(path) {
+                Ok(saved) => {
+                    *self
+                        .last_saved_hash
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(saved);
+                }
+                Err(e) => {
+                    eprintln!("[trajectdb] rollup snapshot hash not recorded after save: {e}");
+                }
+            }
+        }
+        // The new snapshot is in place: remove runs it no longer lists, including runs of
+        // dropped views. A failure leaves extra files that the next save removes.
+        if let Err(e) = remove_unlisted_runs(&runs_dir, &pass.listed_runs) {
+            eprintln!("[trajectdb] rollup record run cleanup deferred: {e}");
+        }
+        // Likewise for aggregate pages: replaced pages and pages of dropped views go now.
+        if let Err(e) = remove_unlisted_agg_pages(&runs_dir, &pass.listed_pages) {
+            eprintln!("[trajectdb] rollup aggregate page cleanup deferred: {e}");
+        }
+        Ok(())
+    }
+
+    /// Encode the views, the `RLWW02` tail and the `RLWW03` trailer, writing record runs as
+    /// needed. With `force_spill`, every readable view with in-memory records moves them to
+    /// a run instead of keeping them inline.
+    fn encode_snapshot_pass(
+        &self,
+        reg: &ViewRegistry,
+        runs_dir: &Path,
+        keyring: Option<&KeyRing>,
+        max_payload: usize,
+        max_inline: usize,
+        force_spill: bool,
+    ) -> Result<SnapshotPass> {
         let mut raw = Vec::with_capacity(4096);
         raw.extend_from_slice(&(reg.views.len() as u32).to_le_bytes());
+        let mut tail = Vec::new();
+        let mut trailer = Vec::new();
+        let mut listed_runs: HashSet<PathBuf> = HashSet::new();
+        let mut inline_bytes = 0usize;
+        // Buckets kept inline stop at this many bytes of the view section, which leaves room
+        // for the tail and trailer; the buckets of a view that does not fit go to pages.
+        let agg_inline_budget = max_payload - max_payload / 8;
+        let mut pages_section = Vec::new();
+        let mut listed_pages: HashSet<PathBuf> = HashSet::new();
+        let mut any_paged = false;
 
         for view in reg.views.values() {
             let def_bytes = view.def.to_json().to_canonical_string().into_bytes();
             write_len_bytes(&mut raw, &def_bytes)?;
-            if raw.len() > MAX_SNAPSHOT_PAYLOAD_BYTES {
+            if raw.len() > max_payload {
                 return Err(DbError::PayloadTooLarge(format!(
                     "MV snapshot payload ({} bytes) exceeds MAX_STREAMING_STATE_FILE_BYTES ({MAX_STREAMING_STATE_FILE_BYTES})",
                     raw.len()
                 )));
             }
-            let st = view
+            // Aggregates and records are taken under one write lock, so the snapshot never
+            // holds a contribution without its record, or a record without its contribution.
+            // The stale and unreadable flags only ever become set, so they are read after the
+            // spill below. The fill and rebuild flags are cleared when a fill ends, so they
+            // are taken with the aggregates they describe.
+            let mut st = view
                 .state
-                .read()
+                .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            // A `CREATE ROLLUP VIEW` fill already marked for rebuild saves only its fill flag, so
+            // a crash before the statement returns still drops it at load.
+            let (backfilling, needs_rebuild) = (
+                st.backfilling,
+                st.needs_rebuild && !(st.backfilling && st.fill_misses_spans),
+            );
             raw.extend_from_slice(&st.ingested_spans.to_le_bytes());
             raw.extend_from_slice(&st.cardinality_overflow_drops.to_le_bytes());
-            raw.extend_from_slice(&(st.buckets.len() as u32).to_le_bytes());
-            for (&bucket_ts, bucket_map) in &st.buckets {
-                raw.extend_from_slice(&bucket_ts.to_le_bytes());
-                raw.extend_from_slice(&(bucket_map.len() as u32).to_le_bytes());
-                for entry in bucket_map.values() {
-                    raw.extend_from_slice(&(entry.dims.len() as u32).to_le_bytes());
-                    for d in &entry.dims {
-                        write_len_bytes(&mut raw, d.as_bytes())?;
-                    }
-                    raw.extend_from_slice(&(entry.metrics.len() as u32).to_le_bytes());
-                    for m in &entry.metrics {
-                        m.encode_bin(&mut raw);
-                    }
-                    if raw.len() > MAX_SNAPSHOT_PAYLOAD_BYTES {
-                        return Err(DbError::PayloadTooLarge(format!(
-                            "MV snapshot payload ({} bytes) exceeds MAX_STREAMING_STATE_FILE_BYTES ({MAX_STREAMING_STATE_FILE_BYTES})",
-                            raw.len()
-                        )));
-                    }
+            // The buckets go inline, in the same layout as before pages existed, while they fit
+            // the inline budget. A view whose buckets do not fit, or already live in pages,
+            // lists zero inline buckets and keeps them in aggregate pages: a view whose buckets
+            // have not changed since its pages were written keeps them, any other writes new
+            // pages from the buckets taken here under the same lock as its records.
+            let inline_buckets = if st.agg_pages.is_some() {
+                None
+            } else {
+                encode_inline_buckets(&st.buckets, agg_inline_budget.saturating_sub(raw.len()))?
+            };
+            let placement = match inline_buckets {
+                Some(bytes) => {
+                    raw.extend_from_slice(&bytes);
+                    AggPlacement::Inline
                 }
-            }
-        }
-
-        // Append backward-compatible LWW + retention tail (`RLWW02`) so per-span LWW state,
-        // `stale_non_retractable`, and `retained_from_bucket_ns` survive restarts.
-        // Bound the serialized `seen_spans` tail strictly below `MAX_SNAPSHOT_PAYLOAD_BYTES`
-        // so high-volume span streams never cause `FLUSH` or `CREATE ROLLUP VIEW` to fail with
-        // `PayloadTooLarge`.
-        raw.extend_from_slice(b"RLWW02");
-        let n_views = reg.views.len().max(1);
-        let remaining_budget = MAX_SNAPSHOT_PAYLOAD_BYTES.saturating_sub(raw.len() + 64 * 1024);
-        let per_view_seen_budget = remaining_budget / n_views;
-        for view in reg.views.values() {
-            let st = view
-                .state
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            raw.push(u8::from(st.stale_non_retractable));
-            match st.retained_from_bucket_ns {
-                Some(rf) => {
-                    raw.push(1);
-                    raw.extend_from_slice(&rf.to_le_bytes());
-                }
-                None => raw.push(0),
-            }
-            let mut entries_to_write: Vec<(&Vec<u8>, &RollupSeenRecord)> = Vec::new();
-            let mut est_bytes = 4usize;
-            for (lk, rec) in &st.seen_spans {
-                let rec_bytes = 4 + lk.len() + 8 + 1 + 8 + 4 + rec.group_key.len() + 4 + rec.contribs.len() * 9;
-                if est_bytes + rec_bytes > per_view_seen_budget
-                    || raw.len() + est_bytes + rec_bytes > MAX_SNAPSHOT_PAYLOAD_BYTES - 1024
-                {
-                    break;
-                }
-                est_bytes += rec_bytes;
-                entries_to_write.push((lk, rec));
-            }
-            raw.extend_from_slice(&(entries_to_write.len() as u32).to_le_bytes());
-            for (lk, rec) in entries_to_write {
-                write_len_bytes(&mut raw, lk)?;
-                raw.extend_from_slice(&rec.version.to_le_bytes());
-                raw.push(u8::from(rec.is_deleted));
-                raw.extend_from_slice(&rec.bucket_start_ns.to_le_bytes());
-                write_len_bytes(&mut raw, &rec.group_key)?;
-                raw.extend_from_slice(&(rec.contribs.len() as u32).to_le_bytes());
-                for c in &rec.contribs {
-                    match c {
-                        Some(v) => {
-                            raw.push(1);
-                            raw.extend_from_slice(&v.to_le_bytes());
+                None => {
+                    raw.extend_from_slice(&0u32.to_le_bytes());
+                    let generation = st.agg_generation;
+                    match st.agg_pages.clone() {
+                        Some(pages)
+                            if pages.generation == generation
+                                && pages.dir.as_path() == runs_dir
+                                && pages.encrypted == keyring.is_some() =>
+                        {
+                            AggPlacement::Reuse(pages)
                         }
-                        None => raw.push(0),
+                        previous => {
+                            let payloads = encode_aggregate_pages(&st.buckets, AGG_PAGE_MAX_BYTES)?;
+                            let (id, first_seq) = match previous {
+                                Some(p) => (p.id, p.next_seq),
+                                None => (
+                                    self.next_records_id
+                                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel),
+                                    1,
+                                ),
+                            };
+                            AggPlacement::Write(
+                                AggregatePages {
+                                    id,
+                                    seqs: Vec::new(),
+                                    next_seq: first_seq + payloads.len() as u64,
+                                    encrypted: keyring.is_some(),
+                                    dir: runs_dir.to_path_buf(),
+                                    generation,
+                                },
+                                first_seq,
+                                payloads,
+                            )
+                        }
+                    }
+                }
+            };
+
+            let mut plan = None;
+            let mut inline = Vec::new();
+            let mut inline_count = 0u32;
+            if st.records_unreadable {
+                // Reads of this view fail until it is recreated, and the trailer keeps that
+                // flag, so its records are no longer used. Dropping them keeps memory bounded
+                // and keeps a damaged run out of every later merge.
+                if st.seen.has_runs() || st.seen.hot_len() > 0 {
+                    st.seen.discard_runs();
+                    st.seen.discard_hot();
+                }
+            } else {
+                // Runs in another directory (a save to a new path) are rewritten into this one.
+                let moved = st
+                    .seen
+                    .runs()
+                    .iter()
+                    .any(|r| r.path().parent() != Some(runs_dir));
+                if moved
+                    || st.seen.hot_len() >= ROLLUP_RECORD_SPILL_THRESHOLD
+                    || (force_spill && st.seen.hot_len() > 0)
+                    || st.seen.needs_reencrypt(keyring)
+                {
+                    plan = st.seen.begin_spill(keyring, moved);
+                }
+                if plan.is_none() {
+                    // The tail layout has no reclaim bucket, so a record that needs one goes
+                    // to a run with the others.
+                    let mut needs_run = false;
+                    for (lk, rec) in st.seen.hot_iter() {
+                        write_len_bytes(&mut inline, lk)?;
+                        rec.encode_body(&mut inline);
+                        inline_count = inline_count.saturating_add(1);
+                        needs_run |= rec.reclaim_bucket_ns > rec.bucket_start_ns;
+                    }
+                    if (needs_run || inline_bytes.saturating_add(inline.len()) > max_inline)
+                        && let Some(p) = st.seen.begin_spill(keyring, false)
+                    {
+                        plan = Some(p);
+                        inline.clear();
+                        inline_count = 0;
                     }
                 }
             }
+            inline_bytes = inline_bytes.saturating_add(inline.len());
+            if plan.is_some() && st.records_id.is_none() {
+                st.records_id = Some(
+                    self.next_records_id
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel),
+                );
+            }
+            let retained_from = st.retained_from_bucket_ns;
+            let records_id = st.records_id;
+            drop(st);
+
+            // Write the run without the view lock; ingest keeps going and reads the frozen
+            // records from memory until the run is installed.
+            if let Some(plan) = plan {
+                let name = records_store_name(records_id.unwrap_or_default());
+                let reclaim = |r: &RollupSeenRecord| {
+                    retained_from.is_some_and(|rf| r.bucket_start_ns.max(r.reclaim_bucket_ns) < rf)
+                };
+                let reclaim: &dyn Fn(&RollupSeenRecord) -> bool = &reclaim;
+                let written = plan.write(runs_dir, &name, keyring, Some(reclaim));
+                let mut st = view
+                    .state
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                match written {
+                    Ok(done) => {
+                        // Replaced runs stay on disk until a snapshot that no longer lists
+                        // them is in place.
+                        let _ = st.seen.finish_spill(done);
+                    }
+                    // A merge input run cannot be read. Only this view loses its records: it
+                    // refuses reads until it is recreated, the damaged run is never merged
+                    // again, and the other views still save.
+                    Err(e @ DbError::Corruption(_)) => {
+                        st.seen.abort_spill();
+                        view.mark_records_unreadable(&mut st, &e);
+                        st.seen.discard_runs();
+                        st.seen.discard_hot();
+                    }
+                    // The output run cannot be written, for example on a full disk. Every
+                    // record stays in memory and a later save retries.
+                    Err(e) => {
+                        st.seen.abort_spill();
+                        return Err(e);
+                    }
+                }
+            }
+            // New aggregate pages are also written without the view lock, from the buckets taken
+            // with the records above, and installed once every page is synced. A failure keeps
+            // the pages listed before, and a later save writes the pages again. Installed pages
+            // are recorded in `agg_page_writes`: if the save then fails before its snapshot is
+            // in place, they are removed and the view lists its earlier pages again.
+            let listed_view_pages = match placement {
+                AggPlacement::Inline => None,
+                AggPlacement::Reuse(pages) => Some(pages),
+                AggPlacement::Write(mut pages, first_seq, payloads) => {
+                    let written =
+                        write_aggregate_pages(runs_dir, pages.id, first_seq, &payloads, keyring);
+                    let mut st = match view.state.write() {
+                        Ok(st) => st,
+                        Err(e) => {
+                            if let Ok(seqs) = &written {
+                                remove_agg_page_files(runs_dir, pages.id, seqs);
+                            }
+                            return Err(DbError::LockPoisoned(e.to_string()));
+                        }
+                    };
+                    match written {
+                        Ok(seqs) => {
+                            pages.seqs = seqs;
+                            let previous = st.agg_pages.replace(pages.clone());
+                            drop(st);
+                            self.agg_page_writes
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(AggPageWrite {
+                                    view: Arc::clone(view),
+                                    previous,
+                                    installed: pages.clone(),
+                                });
+                            Some(pages)
+                        }
+                        Err(e) => {
+                            // The partial set is removed; its sequences stay unused.
+                            if let Some(p) = st.agg_pages.as_mut().filter(|p| p.id == pages.id) {
+                                p.next_seq = p.next_seq.max(pages.next_seq);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+            };
+            let (stale, unreadable, run_seqs, next_seq): (bool, bool, Vec<u64>, u64) = {
+                let st = view
+                    .state
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                (
+                    st.stale_non_retractable,
+                    st.records_unreadable,
+                    st.seen.runs().iter().map(|r| r.seq()).collect(),
+                    st.seen.next_seq(),
+                )
+            };
+            if let Some(id) = records_id {
+                let name = records_store_name(id);
+                for &seq in &run_seqs {
+                    listed_runs.insert(runs_dir.join(run_file_name(&name, seq)));
+                }
+            }
+
+            // `RAGP01` section entry: the aggregate pages of a view whose buckets are not inline.
+            match &listed_view_pages {
+                Some(pages) => {
+                    any_paged = true;
+                    pages_section.push(1);
+                    pages_section.extend_from_slice(&pages.id.to_le_bytes());
+                    pages_section.extend_from_slice(&pages.next_seq.to_le_bytes());
+                    pages_section.extend_from_slice(&(pages.seqs.len() as u32).to_le_bytes());
+                    for &seq in &pages.seqs {
+                        pages_section.extend_from_slice(&seq.to_le_bytes());
+                        listed_pages.insert(runs_dir.join(agg_page_file_name(pages.id, seq)));
+                    }
+                }
+                None => pages_section.push(0),
+            }
+
+            // `RLWW02` tail entry. The previous release refuses reads of a view with this flag,
+            // so it never serves totals that a fill or a rebuild has not completed, or totals
+            // whose buckets are in aggregate pages it cannot read.
+            tail.push(u8::from(
+                stale
+                    || unreadable
+                    || backfilling
+                    || needs_rebuild
+                    || !run_seqs.is_empty()
+                    || listed_view_pages.is_some(),
+            ));
+            match retained_from {
+                Some(rf) => {
+                    tail.push(1);
+                    tail.extend_from_slice(&rf.to_le_bytes());
+                }
+                None => tail.push(0),
+            }
+            tail.extend_from_slice(&inline_count.to_le_bytes());
+            tail.extend_from_slice(&inline);
+
+            // `RLWW03` trailer entry.
+            trailer.push(
+                u8::from(stale)
+                    | (u8::from(unreadable) << 1)
+                    | (u8::from(backfilling) << 2)
+                    | (u8::from(needs_rebuild) << 3),
+            );
+            match records_id {
+                Some(id) => {
+                    trailer.push(1);
+                    trailer.extend_from_slice(&id.to_le_bytes());
+                }
+                None => trailer.push(0),
+            }
+            trailer.extend_from_slice(&next_seq.to_le_bytes());
+            trailer.extend_from_slice(&(run_seqs.len() as u32).to_le_bytes());
+            for seq in run_seqs {
+                trailer.extend_from_slice(&seq.to_le_bytes());
+            }
         }
 
-        if raw.len() > MAX_SNAPSHOT_PAYLOAD_BYTES {
-            return Err(DbError::PayloadTooLarge(format!(
-                "MV snapshot payload ({} bytes) exceeds MAX_STREAMING_STATE_FILE_BYTES ({MAX_STREAMING_STATE_FILE_BYTES})",
-                raw.len()
-            )));
+        raw.extend_from_slice(b"RLWW02");
+        raw.extend_from_slice(&tail);
+        raw.extend_from_slice(b"RLWW03");
+        raw.extend_from_slice(&trailer);
+        // Written only when a view has pages, so a snapshot whose buckets all fit inline keeps
+        // the layout it had before pages existed.
+        if any_paged {
+            raw.extend_from_slice(b"RAGP01");
+            raw.extend_from_slice(&pages_section);
         }
-
-        save_sealed_envelope(
-            path,
-            INCREMENTAL_MV_MAGIC,
-            INCREMENTAL_MV_AAD,
-            &raw,
-            keyring,
-            false,
-        )
+        Ok(SnapshotPass {
+            raw,
+            listed_runs,
+            inline_bytes,
+            listed_pages,
+        })
     }
 
     /// Recover a complete [`IncrementalRollupEngine`] from a `TIMV01` snapshot without re-scanning
     /// any raw segments.
     pub fn load_snapshot(path: &Path, keyring: Option<&KeyRing>) -> Result<Self> {
+        Self::load_snapshot_inner(path, keyring, true)
+    }
+
+    /// Load a snapshot the way the previous release does: the views and the `RLWW02` tail,
+    /// ignoring the `RLWW03` trailer and every record run.
+    #[cfg(test)]
+    fn load_snapshot_as_previous_release(path: &Path, keyring: Option<&KeyRing>) -> Result<Self> {
+        Self::load_snapshot_inner(path, keyring, false)
+    }
+
+    fn load_snapshot_inner(
+        path: &Path,
+        keyring: Option<&KeyRing>,
+        honour_trailer: bool,
+    ) -> Result<Self> {
+        let runs_dir = rollup_record_runs_dir(path);
+        let mut max_records_id = 0u64;
+        let mut abandoned: Vec<(String, String)> = Vec::new();
         let raw = load_sealed_envelope(
             path,
             INCREMENTAL_MV_MAGIC,
@@ -2651,6 +4205,13 @@ impl IncrementalRollupEngine {
                             contribs.push(None);
                         }
                     }
+                    // The previous release wrote a tombstone, and an update that left the
+                    // view's filter, with bucket 0 and no contribution, so the bucket of the
+                    // version it replaced is unknown. Bucket eviction never reclaims such a
+                    // record: a replay of that older version would then be counted again. A
+                    // span whose start time falls in bucket 0 is kept the same way.
+                    let unknown_bucket =
+                        bucket_start_ns == 0 && contribs.is_empty() && group_key.is_empty();
                     seen_spans.insert(
                         lk,
                         RollupSeenRecord {
@@ -2659,6 +4220,11 @@ impl IncrementalRollupEngine {
                             bucket_start_ns,
                             group_key,
                             contribs,
+                            reclaim_bucket_ns: if unknown_bucket {
+                                u64::MAX
+                            } else {
+                                bucket_start_ns
+                            },
                         },
                     );
                 }
@@ -2668,13 +4234,155 @@ impl IncrementalRollupEngine {
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                 st.stale_non_retractable = stale_non_retractable;
                 st.retained_from_bucket_ns = retained_from_bucket_ns;
-                st.seen_spans = seen_spans;
+                st.seen = KeyedRecordStore::from_parts(seen_spans, Vec::new(), 1);
+            }
+
+            // Optional `RLWW03` trailer: real flags and the record runs of each view.
+            if honour_trailer && pos + 6 <= raw.len() && &raw[pos..pos + 6] == b"RLWW03" {
+                pos += 6;
+                for compiled in &loaded_views {
+                    let flags = read_u8(&raw, &mut pos)?;
+                    let records_id = match read_u8(&raw, &mut pos)? {
+                        0 => None,
+                        _ => Some(read_u64_le(&raw, &mut pos)?),
+                    };
+                    let next_seq = read_u64_le(&raw, &mut pos)?;
+                    let run_count = read_u32_le(&raw, &mut pos)? as usize;
+                    if run_count > MAX_SNAPSHOT_RECORD_RUNS {
+                        return Err(DbError::Corruption(format!(
+                            "rollup snapshot lists {run_count} record runs for one view, above the cap {MAX_SNAPSHOT_RECORD_RUNS}"
+                        )));
+                    }
+                    let mut seqs = Vec::with_capacity(run_count);
+                    for _ in 0..run_count {
+                        seqs.push(read_u64_le(&raw, &mut pos)?);
+                    }
+                    if !seqs.is_empty() && records_id.is_none() {
+                        return Err(DbError::Corruption(
+                            "rollup snapshot lists record runs without a run id".into(),
+                        ));
+                    }
+                    if let Some(id) = records_id {
+                        max_records_id = max_records_id.max(id);
+                    }
+                    // A missing or damaged run never fails the open: the view refuses reads
+                    // until it is recreated, and every other view loads.
+                    let mut runs = Vec::with_capacity(seqs.len());
+                    let mut open_failed = false;
+                    if let Some(id) = records_id {
+                        let name = records_store_name(id);
+                        for seq in seqs {
+                            match RunHandle::open(&runs_dir, &name, seq, keyring, keyring.is_some()) {
+                                Ok(run) => runs.push(Arc::new(run)),
+                                Err(e) => {
+                                    eprintln!(
+                                        "[trajectdb] rollup view '{}' record run {seq} cannot be opened; its reads fail until it is dropped and recreated: {e}",
+                                        compiled.def.name
+                                    );
+                                    open_failed = true;
+                                    runs.clear();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let mut st = compiled
+                        .state
+                        .write()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    st.stale_non_retractable = flags & 1 != 0;
+                    st.records_unreadable = flags & 2 != 0 || open_failed;
+                    st.needs_rebuild = flags & 8 != 0;
+                    // A fill that is not a rebuild belongs to a `CREATE ROLLUP VIEW` that never
+                    // returned: drop the view rather than serve partial totals.
+                    if flags & 4 != 0 && !st.needs_rebuild {
+                        abandoned.push((
+                            compiled.def.tenant_id.clone(),
+                            compiled.def.name.clone(),
+                        ));
+                    }
+                    st.records_id = records_id;
+                    let hot: HashMap<Vec<u8>, RollupSeenRecord> = st
+                        .seen
+                        .hot_iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    st.seen = KeyedRecordStore::from_parts(hot, runs, next_seq);
+                }
+
+                // Optional `RAGP01` section: the aggregate pages of views whose buckets did
+                // not fit the snapshot.
+                if pos + 6 <= raw.len() && &raw[pos..pos + 6] == b"RAGP01" {
+                    pos += 6;
+                    for compiled in &loaded_views {
+                        if read_u8(&raw, &mut pos)? == 0 {
+                            continue;
+                        }
+                        let id = read_u64_le(&raw, &mut pos)?;
+                        let next_seq = read_u64_le(&raw, &mut pos)?;
+                        let page_count = read_u32_le(&raw, &mut pos)? as usize;
+                        if page_count > MAX_SNAPSHOT_AGG_PAGES {
+                            return Err(DbError::Corruption(format!(
+                                "rollup snapshot lists {page_count} aggregate pages for one view, above the cap {MAX_SNAPSHOT_AGG_PAGES}"
+                            )));
+                        }
+                        let mut seqs = Vec::with_capacity(page_count);
+                        for _ in 0..page_count {
+                            seqs.push(read_u64_le(&raw, &mut pos)?);
+                        }
+                        max_records_id = max_records_id.max(id);
+                        load_view_aggregate_pages(compiled, &runs_dir, id, next_seq, seqs, keyring)?;
+                    }
+                }
             }
         }
 
-        Ok(Self {
-            registry: RwLock::new(registry),
-        })
+        // Never reuse the id of a run file or aggregate page left on disk, listed or not.
+        if let Ok(rd) = std::fs::read_dir(&runs_dir) {
+            for entry in rd.flatten() {
+                if let Some(fname) = entry.file_name().to_str()
+                    && let Some((name, _)) = parse_run_file_name(fname)
+                    && let Some(id) = parse_records_id(name)
+                {
+                    max_records_id = max_records_id.max(id);
+                }
+                if let Some(fname) = entry.file_name().to_str()
+                    && let Some(id) = parse_agg_page_id(fname)
+                {
+                    max_records_id = max_records_id.max(id);
+                }
+            }
+        }
+
+        for key in &abandoned {
+            eprintln!(
+                "[trajectdb] rollup view '{}' was dropped at open: its CREATE ROLLUP VIEW did not finish",
+                key.1
+            );
+            if let Some(view) = registry.views.remove(key)
+                && let Some(list) = registry.by_tenant.get_mut(&key.0)
+            {
+                list.retain(|v| !Arc::ptr_eq(v, &view));
+            }
+        }
+        let marks: BTreeSet<(String, String)> = registry
+            .views
+            .iter()
+            .filter(|(_, v)| v.state.read().is_ok_and(|st| st.needs_rebuild))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let engine = Self::with_registry(
+            registry,
+            keyring.cloned(),
+            max_records_id.saturating_add(1),
+        );
+        if let Ok(mut a) = engine.abandoned_backfills.lock() {
+            *a = abandoned;
+        }
+        if let Ok(mut m) = engine.rebuild_marks.lock() {
+            *m = marks;
+        }
+        Ok(engine)
     }
 }
 
@@ -2756,4 +4464,1581 @@ fn read_f64_le(data: &[u8], pos: &mut usize) -> Result<f64> {
 fn read_len_bytes<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
     let len = read_u32_le(data, pos)? as usize;
     read_slice(data, pos, len)
+}
+
+#[cfg(test)]
+mod record_store_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const SEC: u64 = 1_000_000_000;
+    const BASE_NS: u64 = 1_760_000_000 * SEC;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "tdb_rollup_records_{label}_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+
+        fn snapshot(&self) -> PathBuf {
+            self.0.join("incremental_mvs.timv")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Span `id` in bucket `bucket` (1-second buckets).
+    fn span(id: u64, bucket: u64, model: &str, cost: f64, ver: i64, deleted: bool) -> Span {
+        let mut attributes = BTreeMap::new();
+        attributes.insert("_version".into(), JsonValue::Int(ver));
+        if deleted {
+            attributes.insert("is_deleted".into(), JsonValue::Int(1));
+        }
+        let mut trace = [0u8; 16];
+        trace[0] = 7;
+        Span {
+            trace_id: TraceId(trace),
+            span_id: SpanId((id + 1).to_le_bytes()),
+            model: model.into(),
+            start_ns: BASE_NS + bucket * SEC,
+            end_ns: BASE_NS + bucket * SEC + 1,
+            cost_usd: cost,
+            attributes,
+            ..Default::default()
+        }
+    }
+
+    fn view_def(name: &str, group_by: &[&str], filters: Vec<RollupFilter>, max_groups: usize) -> RollupViewDef {
+        RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: group_by.iter().map(|s| s.to_string()).collect(),
+            where_filters: filters,
+            metrics: vec![
+                RollupMetricSpec::Count {
+                    alias: "count".into(),
+                },
+                RollupMetricSpec::Sum {
+                    field: "cost_usd".into(),
+                    alias: "sum".into(),
+                },
+            ],
+            max_groups_per_view: max_groups,
+            created_ns: 0,
+        }
+    }
+
+    fn engine_with(def: RollupViewDef) -> IncrementalRollupEngine {
+        let eng = IncrementalRollupEngine::new();
+        eng.create_view(def).unwrap();
+        eng
+    }
+
+    fn feed(eng: &IncrementalRollupEngine, spans: &[Span]) {
+        eng.ingest_batch(spans).unwrap();
+    }
+
+    fn view(eng: &IncrementalRollupEngine, name: &str) -> Arc<CompiledRollupView> {
+        let reg = eng.registry.read().unwrap();
+        Arc::clone(&reg.views[&(String::new(), name.to_string())])
+    }
+
+    /// COUNT and SUM over every retained group, read from the view state directly, so it
+    /// works for views whose reads are refused.
+    fn totals(eng: &IncrementalRollupEngine, name: &str) -> (u64, f64) {
+        let v = view(eng, name);
+        let st = v.state.read().unwrap();
+        let (mut count, mut sum) = (0u64, 0.0f64);
+        for bucket in st.buckets.values() {
+            for entry in bucket.values() {
+                for m in &entry.metrics {
+                    match m {
+                        MetricState::Count(c) => count += *c,
+                        MetricState::Sum(s) => sum += *s,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (count, sum)
+    }
+
+    fn record(eng: &IncrementalRollupEngine, name: &str, id: u64) -> Option<RollupSeenRecord> {
+        let key = encode_rollup_lww_key(&span(id, 0, "m1", 0.0, 0, false));
+        let v = view(eng, name);
+        let st = v.state.read().unwrap();
+        st.seen.get(&key).cloned()
+    }
+
+    fn run_files(dir: &Path) -> Vec<PathBuf> {
+        match std::fs::read_dir(dir) {
+            Ok(rd) => rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.to_str().is_some_and(|s| s.ends_with(".rrun")))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// With tracking on, each save records the BLAKE3 hash of the file it wrote, with the
+    /// file's size and modification time, and a save that fails before the file is written
+    /// leaves no hash. A seeded hash is taken only while none is recorded, and the next save
+    /// replaces it. Without tracking, a save records nothing.
+    #[test]
+    fn saved_snapshot_hash_matches_the_file_after_each_save() {
+        let dir = TempDir::new("saved_hash");
+        let path = dir.snapshot();
+        let eng = engine_with(view_def("v", &["model"], Vec::new(), 1_000));
+        eng.save_snapshot(&path, None).unwrap();
+        assert_eq!(eng.saved_snapshot_hash(), None, "an untracked save records a hash");
+        eng.set_track_saved_hash(true);
+        let mut hashes = Vec::new();
+        for i in 0..2u64 {
+            feed(&eng, &[span(i, i, "m1", 1.0, 1, false)]);
+            eng.save_snapshot(&path, None).unwrap();
+            let saved = eng
+                .saved_snapshot_hash()
+                .expect("a tracked save records the hash of its file");
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(saved.path, path);
+            assert_eq!(saved.size, bytes.len() as u64);
+            assert_eq!(saved.blake3, crate::model::ids::Hash256::of(&bytes).to_hex());
+            assert_eq!(saved.modified, std::fs::metadata(&path).unwrap().modified().ok());
+            hashes.push(saved.blake3);
+        }
+        assert_ne!(hashes[0], hashes[1], "the two saves wrote the same bytes");
+
+        // A save that fails just before it writes the file leaves no hash recorded.
+        feed(&eng, &[span(2, 2, "m1", 1.0, 1, false)]);
+        save_faults::set_head(&path);
+        let failed = eng.save_snapshot(&path, None);
+        save_faults::clear_head(&path);
+        assert!(failed.is_err());
+        assert_eq!(eng.saved_snapshot_hash(), None, "a failed save left a hash recorded");
+
+        // A seed fills only an empty record; the next save records its own hash.
+        let seeded = SavedSnapshotHash {
+            path: path.clone(),
+            size: 1,
+            modified: None,
+            blake3: "a".repeat(64),
+        };
+        eng.seed_saved_snapshot_hash(seeded.clone()).unwrap();
+        assert_eq!(eng.saved_snapshot_hash(), Some(seeded.clone()));
+        eng.seed_saved_snapshot_hash(SavedSnapshotHash {
+            blake3: "b".repeat(64),
+            ..seeded.clone()
+        })
+        .unwrap();
+        assert_eq!(eng.saved_snapshot_hash(), Some(seeded), "a seed replaced a recorded hash");
+        eng.save_snapshot(&path, None).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            eng.saved_snapshot_hash().map(|s| s.blake3),
+            Some(crate::model::ids::Hash256::of(&bytes).to_hex())
+        );
+    }
+
+    /// The previous release's snapshot loader, frozen as that release shipped it: its view
+    /// section and `RLWW01`/`RLWW02` tail parser, copied unchanged except that the records
+    /// it decodes go into today's in-memory record store, each with its own bucket as the
+    /// reclaim bucket because that release had no other. It stops after the tail, so an
+    /// `RLWW03` trailer and every record run are invisible to it. Unlike
+    /// `load_snapshot_as_previous_release`, it does not change when the tail written today
+    /// changes, so a layout change that release cannot read fails these tests.
+    fn frozen_previous_release_load(path: &Path) -> Result<IncrementalRollupEngine> {
+        let raw = load_sealed_envelope(
+            path,
+            b"TIMV01",
+            b"trajectdb.streaming.incremental_mv.v1",
+            None,
+            MAX_STREAMING_STATE_FILE_BYTES,
+        )?;
+        let mut pos = 0usize;
+        let view_count = read_u32_le(&raw, &mut pos)? as usize;
+        if view_count > MAX_SNAPSHOT_VIEWS {
+            return Err(DbError::Corruption(format!(
+                "MV snapshot view_count {view_count} exceeds cap {MAX_SNAPSHOT_VIEWS}"
+            )));
+        }
+
+        let mut registry = ViewRegistry::default();
+        let mut loaded_views: Vec<Arc<CompiledRollupView>> = Vec::with_capacity(view_count);
+        let mut key_scratch = Vec::with_capacity(64);
+
+        for _ in 0..view_count {
+            let def_bytes = read_len_bytes(&raw, &mut pos)?;
+            let def_str = std::str::from_utf8(def_bytes)
+                .map_err(|e| DbError::Corruption(format!("invalid UTF-8 in MV def: {e}")))?;
+            let def = RollupViewDef::from_json(&json::parse(def_str)?)?;
+            let ingested_spans = read_u64_le(&raw, &mut pos)?;
+            let cardinality_overflow_drops = read_u64_le(&raw, &mut pos)?;
+            let bucket_count = read_u32_le(&raw, &mut pos)? as usize;
+            if bucket_count > MAX_SNAPSHOT_BUCKETS_PER_VIEW {
+                return Err(DbError::Corruption(format!(
+                    "MV snapshot bucket_count {bucket_count} exceeds cap"
+                )));
+            }
+
+            let compiled = Arc::new(CompiledRollupView::new(def));
+            let key = (compiled.def.tenant_id.clone(), compiled.def.name.clone());
+            if registry.views.contains_key(&key) {
+                return Err(DbError::Corruption(format!(
+                    "duplicate rollup view '{}' for tenant '{}' in MV snapshot",
+                    compiled.def.name, compiled.def.tenant_id
+                )));
+            }
+            let mut buckets: BTreeMap<u64, HashMap<Box<[u8]>, RollupGroupEntry>> = BTreeMap::new();
+            let mut active_groups = 0usize;
+
+            for _ in 0..bucket_count {
+                let bucket_ts = read_u64_le(&raw, &mut pos)?;
+                if buckets.contains_key(&bucket_ts) {
+                    return Err(DbError::Corruption(format!(
+                        "duplicate time bucket {bucket_ts} for rollup view '{}' in MV snapshot",
+                        compiled.def.name
+                    )));
+                }
+                let entry_count = read_u32_le(&raw, &mut pos)? as usize;
+                if entry_count > MAX_SNAPSHOT_GROUPS_PER_BUCKET {
+                    return Err(DbError::Corruption(format!(
+                        "MV snapshot entry_count {entry_count} exceeds cap"
+                    )));
+                }
+                let mut map = HashMap::with_capacity(entry_count.min(4096));
+                for _ in 0..entry_count {
+                    let dim_count = read_u32_le(&raw, &mut pos)? as usize;
+                    if dim_count != compiled.def.group_by_fields.len() {
+                        return Err(DbError::Corruption(
+                            "MV snapshot dimension count mismatch".into(),
+                        ));
+                    }
+                    let mut dims = Vec::with_capacity(dim_count);
+                    for _ in 0..dim_count {
+                        let db = read_len_bytes(&raw, &mut pos)?;
+                        if db.len() > MAX_DIM_VALUE_BYTES {
+                            return Err(DbError::Corruption(format!(
+                                "MV snapshot dimension length {} exceeds cap {MAX_DIM_VALUE_BYTES}",
+                                db.len()
+                            )));
+                        }
+                        let ds = std::str::from_utf8(db).map_err(|e| {
+                            DbError::Corruption(format!("invalid UTF-8 in MV dim: {e}"))
+                        })?;
+                        dims.push(ds.to_string());
+                    }
+                    let met_count = read_u32_le(&raw, &mut pos)? as usize;
+                    if met_count != compiled.def.metrics.len() {
+                        return Err(DbError::Corruption(
+                            "MV snapshot metric count mismatch".into(),
+                        ));
+                    }
+                    let mut metrics = Vec::with_capacity(met_count);
+                    for (m_idx, spec) in compiled.def.metrics.iter().enumerate() {
+                        let ms = MetricState::decode_bin(&raw, &mut pos)?;
+                        if !ms.matches_spec(spec) {
+                            return Err(DbError::Corruption(format!(
+                                "MV snapshot metric[{m_idx}] variant mismatch for view '{}'",
+                                compiled.def.name
+                            )));
+                        }
+                        metrics.push(ms);
+                    }
+                    CompiledRollupView::encode_group_key_from_dims(&dims, &mut key_scratch);
+                    if map
+                        .insert(
+                            key_scratch.as_slice().into(),
+                            RollupGroupEntry { dims, metrics },
+                        )
+                        .is_none()
+                    {
+                        active_groups = active_groups.saturating_add(1);
+                        if active_groups > compiled.def.max_groups_per_view {
+                            return Err(DbError::Corruption(format!(
+                                "MV snapshot active_groups ({active_groups}) exceeds max_groups_per_view ({}) for view '{}'",
+                                compiled.def.max_groups_per_view, compiled.def.name
+                            )));
+                        }
+                    }
+                }
+                buckets.insert(bucket_ts, map);
+            }
+
+            let computed_active_groups: usize = buckets.values().map(HashMap::len).sum();
+            {
+                let mut st = compiled
+                    .state
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                st.buckets = buckets;
+                st.active_groups = computed_active_groups;
+                st.ingested_spans = ingested_spans;
+                st.cardinality_overflow_drops = cardinality_overflow_drops;
+            }
+
+            let tenant = compiled.def.tenant_id.clone();
+            loaded_views.push(Arc::clone(&compiled));
+            registry.views.insert(key, Arc::clone(&compiled));
+            registry.by_tenant.entry(tenant).or_default().push(compiled);
+        }
+
+        if pos + 6 <= raw.len()
+            && (&raw[pos..pos + 6] == b"RLWW01" || &raw[pos..pos + 6] == b"RLWW02")
+        {
+            let has_retained_from = &raw[pos..pos + 6] == b"RLWW02";
+            pos += 6;
+            for compiled in &loaded_views {
+                if pos >= raw.len() {
+                    break;
+                }
+                let stale_non_retractable = raw[pos] != 0;
+                pos += 1;
+                let retained_from_bucket_ns = if has_retained_from {
+                    if pos >= raw.len() {
+                        return Err(DbError::Corruption("truncated RLWW02 retained_from tag".into()));
+                    }
+                    let has_rf = raw[pos] != 0;
+                    pos += 1;
+                    if has_rf {
+                        Some(read_u64_le(&raw, &mut pos)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let seen_cnt = read_u32_le(&raw, &mut pos)? as usize;
+                let mut seen_spans = HashMap::with_capacity(seen_cnt.min(65_536));
+                for _ in 0..seen_cnt {
+                    let lk = read_len_bytes(&raw, &mut pos)?.to_vec();
+                    let version = read_u64_le(&raw, &mut pos)?;
+                    if pos >= raw.len() {
+                        return Err(DbError::Corruption("truncated RLWW01 is_deleted".into()));
+                    }
+                    let is_deleted = raw[pos] != 0;
+                    pos += 1;
+                    let bucket_start_ns = read_u64_le(&raw, &mut pos)?;
+                    let group_key: Box<[u8]> = read_len_bytes(&raw, &mut pos)?.into();
+                    let c_cnt = read_u32_le(&raw, &mut pos)? as usize;
+                    let mut contribs = Vec::with_capacity(c_cnt);
+                    for _ in 0..c_cnt {
+                        if pos >= raw.len() {
+                            return Err(DbError::Corruption("truncated RLWW01 contrib tag".into()));
+                        }
+                        let tag = raw[pos];
+                        pos += 1;
+                        if tag != 0 {
+                            if pos + 8 > raw.len() {
+                                return Err(DbError::Corruption("truncated RLWW01 contrib f64".into()));
+                            }
+                            let v = f64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+                            pos += 8;
+                            contribs.push(Some(v));
+                        } else {
+                            contribs.push(None);
+                        }
+                    }
+                    seen_spans.insert(
+                        lk,
+                        RollupSeenRecord {
+                            version,
+                            is_deleted,
+                            bucket_start_ns,
+                            group_key,
+                            contribs,
+                            reclaim_bucket_ns: bucket_start_ns,
+                        },
+                    );
+                }
+                let mut st = compiled
+                    .state
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                st.stale_non_retractable = stale_non_retractable;
+                st.retained_from_bucket_ns = retained_from_bucket_ns;
+                st.seen = KeyedRecordStore::from_parts(seen_spans, Vec::new(), 1);
+            }
+        }
+
+        Ok(IncrementalRollupEngine::with_registry(registry, None, 1))
+    }
+
+    const S: u64 = 100;
+    const T: u64 = 101;
+
+    #[test]
+    fn tombstone_record_outlives_eviction_of_an_older_bucket() {
+        let eng = engine_with(view_def("v", &["model"], Vec::new(), 2));
+        feed(&eng, &[span(1, 1, "m1", 1.0, 1, false)]);
+        feed(&eng, &[span(S, 5, "m1", 10.0, 1, false), span(T, 5, "m1", 4.0, 1, false)]);
+        feed(&eng, &[span(S, 5, "m1", 0.0, 2, true)]);
+        let rec = record(&eng, "v", S).expect("tombstone record");
+        assert!(rec.is_deleted);
+        assert_eq!(rec.bucket_start_ns, BASE_NS + 5 * SEC, "tombstone keeps its own bucket");
+        // A new group in a full view evicts bucket 1.
+        feed(&eng, &[span(2, 6, "m1", 2.0, 1, false)]);
+        assert_eq!(eng.retained_from_bucket_ns("v", "").unwrap(), Some(BASE_NS + 2 * SEC));
+        // A replay of the deleted span's first version must not count it again.
+        feed(&eng, &[span(S, 5, "m1", 10.0, 1, false)]);
+        assert_eq!(totals(&eng, "v"), (2, 6.0));
+    }
+
+    #[test]
+    fn filtered_out_update_record_outlives_eviction_of_an_older_bucket() {
+        let only_m1 = vec![RollupFilter::Eq {
+            field: "model".into(),
+            value: "m1".into(),
+        }];
+        let eng = engine_with(view_def("v", &[], only_m1, 2));
+        feed(&eng, &[span(1, 1, "m1", 1.0, 1, false)]);
+        feed(&eng, &[span(S, 5, "m1", 10.0, 1, false), span(T, 5, "m1", 4.0, 1, false)]);
+        // The update leaves the view's filter: its contribution is retracted.
+        feed(&eng, &[span(S, 5, "m2", 10.0, 2, false)]);
+        assert_eq!(record(&eng, "v", S).unwrap().bucket_start_ns, BASE_NS + 5 * SEC);
+        feed(&eng, &[span(2, 6, "m1", 2.0, 1, false)]);
+        feed(&eng, &[span(S, 5, "m1", 10.0, 1, false)]);
+        assert_eq!(totals(&eng, "v"), (2, 6.0));
+    }
+
+    #[test]
+    fn update_before_retained_from_records_the_new_version() {
+        let eng = engine_with(view_def("v", &["model"], Vec::new(), 2));
+        feed(&eng, &[span(1, 1, "m1", 1.0, 1, false)]);
+        feed(&eng, &[span(S, 5, "m1", 10.0, 1, false), span(T, 5, "m1", 4.0, 1, false)]);
+        feed(&eng, &[span(2, 6, "m1", 2.0, 1, false)]);
+        assert_eq!(eng.retained_from_bucket_ns("v", "").unwrap(), Some(BASE_NS + 2 * SEC));
+        // Version 2 moves the span before `retained_from`: retracted, not counted again.
+        feed(&eng, &[span(S, 0, "m1", 10.0, 2, false)]);
+        let rec = record(&eng, "v", S).unwrap();
+        assert_eq!(rec.version, 2);
+        assert_eq!(rec.bucket_start_ns, BASE_NS + 5 * SEC, "later of the two buckets");
+        assert_eq!(totals(&eng, "v"), (2, 6.0));
+        // A replay of version 2 must not retract the first version a second time.
+        feed(&eng, &[span(S, 0, "m1", 10.0, 2, false)]);
+        assert_eq!(totals(&eng, "v"), (2, 6.0));
+    }
+
+    #[test]
+    fn update_to_a_bucket_older_than_every_retained_bucket_records_the_new_version() {
+        let eng = engine_with(view_def("v", &["model"], Vec::new(), 2));
+        feed(&eng, &[span(S, 5, "m1", 10.0, 1, false), span(T, 5, "m1", 4.0, 1, false)]);
+        feed(&eng, &[span(2, 6, "m1", 2.0, 1, false)]);
+        feed(&eng, &[span(S, 3, "m1", 10.0, 2, false)]);
+        assert_eq!(record(&eng, "v", S).unwrap().version, 2);
+        assert_eq!(totals(&eng, "v"), (2, 6.0));
+        feed(&eng, &[span(S, 3, "m1", 10.0, 2, false)]);
+        assert_eq!(totals(&eng, "v"), (2, 6.0));
+    }
+
+    #[test]
+    fn update_into_the_evicted_oldest_bucket_records_the_new_version() {
+        let eng = engine_with(view_def("v", &["model"], Vec::new(), 2));
+        feed(&eng, &[span(S, 5, "m1", 10.0, 1, false), span(T, 5, "m1", 4.0, 1, false)]);
+        feed(&eng, &[span(2, 6, "m1", 2.0, 1, false)]);
+        // A new group in the oldest bucket evicts that bucket and is dropped.
+        feed(&eng, &[span(S, 5, "m2", 10.0, 2, false)]);
+        let rec = record(&eng, "v", S).unwrap();
+        assert_eq!((rec.version, rec.bucket_start_ns), (2, BASE_NS + 5 * SEC));
+        assert_eq!(totals(&eng, "v"), (1, 2.0));
+        feed(&eng, &[span(S, 5, "m2", 10.0, 2, false)]);
+        assert_eq!(totals(&eng, "v"), (1, 2.0));
+    }
+
+    #[test]
+    fn update_dropped_by_a_full_view_records_the_new_version() {
+        let eng = engine_with(view_def("v", &["model"], Vec::new(), 2));
+        feed(&eng, &[span(S, 5, "m1", 10.0, 1, false), span(T, 5, "m1", 4.0, 1, false)]);
+        feed(&eng, &[span(3, 5, "m2", 2.0, 1, false)]);
+        feed(&eng, &[span(S, 5, "m3", 10.0, 2, false)]);
+        assert_eq!(record(&eng, "v", S).unwrap().version, 2);
+        assert_eq!(totals(&eng, "v"), (2, 6.0));
+        feed(&eng, &[span(S, 5, "m3", 10.0, 2, false)]);
+        assert_eq!(totals(&eng, "v"), (2, 6.0));
+    }
+
+    #[test]
+    fn records_past_the_former_cap_spill_to_runs_and_stay_exact_across_reopen() {
+        const N: u64 = 260_000;
+        const BATCH: u64 = 10_000;
+        let dir = TempDir::new("spill");
+        let eng = engine_with(view_def("big", &[], Vec::new(), 100_000));
+        for start in (0..N).step_by(BATCH as usize) {
+            let batch: Vec<Span> = (start..start + BATCH)
+                .map(|i| span(i, 0, "m1", 1.0, 1, false))
+                .collect();
+            feed(&eng, &batch);
+        }
+        assert!(eng.record_spill_wanted(), "ingest asks for an early save");
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        assert!(!eng.record_spill_wanted());
+        let runs_dir = rollup_record_runs_dir(&dir.snapshot());
+        assert!(!run_files(&runs_dir).is_empty(), "records moved to a run");
+        assert_eq!(view(&eng, "big").state.read().unwrap().seen.hot_len(), 0);
+
+        let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert_eq!(totals(&eng, "big"), (N, N as f64));
+        // Open-time replay of already counted spans changes nothing.
+        let replay: Vec<Span> = (0..20_000).map(|i| span(i, 0, "m1", 1.0, 1, false)).collect();
+        feed(&eng, &replay);
+        assert_eq!(totals(&eng, "big"), (N, N as f64));
+        // Updates and tombstones of spans whose records live only in runs retract exactly.
+        let updates: Vec<Span> = (0..1_000).map(|i| span(i, 0, "m1", 3.0, 2, false)).collect();
+        let deletes: Vec<Span> = (1_000..2_000).map(|i| span(i, 0, "m1", 0.0, 2, true)).collect();
+        feed(&eng, &updates);
+        feed(&eng, &deletes);
+        assert_eq!(totals(&eng, "big"), (N - 1_000, N as f64 + 1_000.0));
+        let rows = eng.query_rollup("big", "", None, &[]).unwrap().rows;
+        assert_eq!(rows[0].count("count"), Some(N - 1_000));
+
+        // Save and reopen again: the newest records win over the older runs.
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        feed(&eng, &updates);
+        feed(&eng, &deletes);
+        assert_eq!(totals(&eng, "big"), (N - 1_000, N as f64 + 1_000.0));
+        assert!(eng.query_rollup("big", "", None, &[]).is_ok());
+
+        // The previous release cannot see the runs, so it must refuse reads.
+        let old = IncrementalRollupEngine::load_snapshot_as_previous_release(&dir.snapshot(), None)
+            .unwrap();
+        let err = old.query_rollup("big", "", None, &[]).unwrap_err();
+        assert!(err.to_string().contains("non-retractable"), "got: {err}");
+        // The same through a frozen copy of that release's parser.
+        let frozen = frozen_previous_release_load(&dir.snapshot())
+            .expect("the previous release's parser reads the snapshot");
+        let err = frozen.query_rollup("big", "", None, &[]).unwrap_err();
+        assert!(err.to_string().contains("non-retractable"), "got: {err}");
+    }
+
+    #[test]
+    fn small_views_keep_records_inline_and_the_previous_release_reads_them() {
+        let dir = TempDir::new("inline");
+        let eng = engine_with(view_def("small", &["model"], Vec::new(), 100));
+        let spans: Vec<Span> = (0..10).map(|i| span(i, 0, "m1", 1.0, 1, false)).collect();
+        feed(&eng, &spans);
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        assert!(run_files(&rollup_record_runs_dir(&dir.snapshot())).is_empty());
+        for old in [false, true] {
+            let eng = if old {
+                IncrementalRollupEngine::load_snapshot_as_previous_release(&dir.snapshot(), None)
+                    .unwrap()
+            } else {
+                IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap()
+            };
+            feed(&eng, &spans);
+            assert_eq!(totals(&eng, "small"), (10, 10.0));
+            assert!(eng.query_rollup("small", "", None, &[]).is_ok());
+        }
+        // A frozen copy of the previous release's parser finds every record in the tail, so a
+        // resend changes nothing there either.
+        let frozen = frozen_previous_release_load(&dir.snapshot())
+            .expect("the previous release's parser reads the snapshot");
+        assert_eq!(view(&frozen, "small").state.read().unwrap().seen.hot_len(), 10);
+        feed(&frozen, &spans);
+        assert_eq!(totals(&frozen, "small"), (10, 10.0));
+        assert!(frozen.query_rollup("small", "", None, &[]).is_ok());
+    }
+
+    /// A tombstone the previous release saved in the snapshot tail with bucket 0 survives
+    /// the eviction of every bucket before the deleted span's own and a full merge of the
+    /// view's records, so a replay of the span's first version is not counted again.
+    #[test]
+    fn a_previous_release_tombstone_at_bucket_zero_survives_eviction_and_a_full_merge() {
+        const U: u64 = 102;
+        let dir = TempDir::new("legacy_tombstone");
+        let eng = engine_with(view_def("v", &["model"], Vec::new(), 2));
+        feed(&eng, &[span(1, 1, "m1", 1.0, 1, false)]);
+        feed(&eng, &[span(S, 5, "m1", 10.0, 1, false), span(T, 5, "m1", 4.0, 1, false)]);
+        feed(&eng, &[span(S, 5, "m1", 0.0, 2, true)]);
+        // Store the tombstone the way the previous release did: bucket 0, no contribution.
+        let key = encode_rollup_lww_key(&span(S, 0, "m1", 0.0, 0, false));
+        view(&eng, "v")
+            .state
+            .write()
+            .unwrap()
+            .seen
+            .insert(key, RollupSeenRecord::without_contribution(2, true, 0));
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        let runs_dir = rollup_record_runs_dir(&dir.snapshot());
+        assert!(run_files(&runs_dir).is_empty(), "the tombstone is in the snapshot tail");
+
+        let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        let rec = record(&eng, "v", S).expect("tombstone record");
+        assert_eq!((rec.version, rec.is_deleted, rec.bucket_start_ns), (2, true, 0));
+        assert_eq!(rec.reclaim_bucket_ns, u64::MAX, "its replaced bucket is unknown");
+        // A new group in the full view evicts bucket 1.
+        feed(&eng, &[span(2, 6, "m1", 2.0, 1, false)]);
+        assert_eq!(eng.retained_from_bucket_ns("v", "").unwrap(), Some(BASE_NS + 2 * SEC));
+        // A version that moves span U to an earlier bucket needs a run, so the next save
+        // moves the view's records to its first run: a full merge that reclaims records of
+        // buckets before `retained_from`.
+        feed(&eng, &[span(U, 6, "m1", 1.0, 1, false)]);
+        feed(&eng, &[span(U, 5, "m1", 1.0, 2, false)]);
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        assert!(!run_files(&runs_dir).is_empty(), "the records moved to a run");
+        assert_eq!(view(&eng, "v").state.read().unwrap().seen.hot_len(), 0);
+        // A replay of the deleted span's first version must not count it again.
+        feed(&eng, &[span(S, 5, "m1", 10.0, 1, false)]);
+        assert_eq!(totals(&eng, "v"), (3, 7.0));
+    }
+
+    #[test]
+    fn a_missing_run_refuses_reads_of_that_view_only() {
+        let dir = TempDir::new("missing");
+        let eng = IncrementalRollupEngine::new();
+        eng.create_view(view_def("big", &[], Vec::new(), 100)).unwrap();
+        // This view matches no span, so it holds no records and no runs.
+        let only_m9 = vec![RollupFilter::Eq {
+            field: "model".into(),
+            value: "m9".into(),
+        }];
+        eng.create_view(view_def("other", &["model"], only_m9, 100)).unwrap();
+        let batch: Vec<Span> = (0..ROLLUP_RECORD_SPILL_THRESHOLD as u64)
+            .map(|i| span(i, 0, "m1", 1.0, 1, false))
+            .collect();
+        feed(&eng, &batch);
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        let runs = run_files(&rollup_record_runs_dir(&dir.snapshot()));
+        assert!(!runs.is_empty());
+        for run in runs {
+            std::fs::remove_file(run).unwrap();
+        }
+        let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        let err = eng.query_rollup("big", "", None, &[]).unwrap_err();
+        assert!(err.to_string().contains("per-span LWW records"), "got: {err}");
+        assert!(eng.query_rollup("other", "", None, &[]).is_ok());
+        // Ingest keeps working for an unreadable view.
+        feed(&eng, &batch[..10]);
+    }
+
+    #[test]
+    fn a_damaged_run_found_during_ingest_refuses_reads_instead_of_failing_ingest() {
+        let dir = TempDir::new("damaged");
+        let eng = engine_with(view_def("big", &[], Vec::new(), 100));
+        let batch: Vec<Span> = (0..ROLLUP_RECORD_SPILL_THRESHOLD as u64)
+            .map(|i| span(i, 0, "m1", 1.0, 1, false))
+            .collect();
+        feed(&eng, &batch);
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        for run in run_files(&rollup_record_runs_dir(&dir.snapshot())) {
+            // Damage every data block; the index and footer stay valid.
+            let mut bytes = std::fs::read(&run).unwrap();
+            let len = bytes.len();
+            let mut index_len = [0u8; 8];
+            index_len.copy_from_slice(&bytes[len - 16..len - 8]);
+            let data_end = len - 24 - u64::from_le_bytes(index_len) as usize;
+            for b in &mut bytes[16..data_end] {
+                *b ^= 0xFF;
+            }
+            std::fs::write(&run, &bytes).unwrap();
+        }
+        // An update needs the run record of span 0: the read fails, ingest does not.
+        eng.ingest_batch(&[span(0, 0, "m1", 5.0, 2, false)]).unwrap();
+        let err = eng.query_rollup("big", "", None, &[]).unwrap_err();
+        assert!(err.to_string().contains("per-span LWW records"), "got: {err}");
+    }
+
+    /// Flip every data block byte of each run in `dir`; the index and footer stay valid.
+    fn damage_data_blocks(dir: &Path) {
+        for run in run_files(dir) {
+            let mut bytes = std::fs::read(&run).unwrap();
+            let len = bytes.len();
+            let mut index_len = [0u8; 8];
+            index_len.copy_from_slice(&bytes[len - 16..len - 8]);
+            let data_end = len - 24 - u64::from_le_bytes(index_len) as usize;
+            for b in &mut bytes[16..data_end] {
+                *b ^= 0xFF;
+            }
+            std::fs::write(&run, &bytes).unwrap();
+        }
+    }
+
+    /// Span `id` of a second trace, whose record key sorts after every key of [`span`].
+    fn later_span(id: u64, model: &str) -> Span {
+        let mut sp = span(id, 0, model, 1.0, 1, false);
+        sp.trace_id.0[0] = 8;
+        sp
+    }
+
+    fn only_model(model: &str) -> Vec<RollupFilter> {
+        vec![RollupFilter::Eq {
+            field: "model".into(),
+            value: model.into(),
+        }]
+    }
+
+    #[test]
+    fn a_damaged_merge_input_marks_only_its_view_unreadable_and_the_save_succeeds() {
+        let dir = TempDir::new("damaged_merge");
+        let eng = IncrementalRollupEngine::new();
+        eng.create_view(view_def("big", &[], only_model("m1"), 100)).unwrap();
+        eng.create_view(view_def("other", &["model"], only_model("m2"), 100)).unwrap();
+        let first: Vec<Span> = (0..ROLLUP_RECORD_SPILL_THRESHOLD as u64)
+            .map(|i| span(i, 0, "m1", 1.0, 1, false))
+            .collect();
+        feed(&eng, &first);
+        feed(&eng, &[span(1_000_000, 0, "m2", 2.0, 1, false)]);
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        let runs_dir = rollup_record_runs_dir(&dir.snapshot());
+        assert_eq!(run_files(&runs_dir).len(), 1);
+        damage_data_blocks(&runs_dir);
+
+        // The new keys sort after the damaged run, so ingest never reads it. The next save
+        // merges the new records with that run and cannot read it.
+        let second: Vec<Span> = (0..ROLLUP_RECORD_SPILL_THRESHOLD as u64)
+            .map(|i| later_span(i, "m1"))
+            .collect();
+        feed(&eng, &second);
+        assert!(eng.query_rollup("big", "", None, &[]).is_ok(), "ingest did not read the run");
+        feed(&eng, &[span(1_000_001, 0, "m2", 3.0, 1, false)]);
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        assert!(run_files(&runs_dir).is_empty(), "the damaged run is no longer listed");
+        assert_eq!(view(&eng, "big").state.read().unwrap().seen.hot_len(), 0);
+        let err = eng.query_rollup("big", "", None, &[]).unwrap_err();
+        assert!(err.to_string().contains("per-span LWW records"), "got: {err}");
+
+        // The other view saved, and the flag survives a reopen.
+        let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert_eq!(totals(&eng, "other"), (2, 5.0));
+        assert!(eng.query_rollup("other", "", None, &[]).is_ok());
+        let err = eng.query_rollup("big", "", None, &[]).unwrap_err();
+        assert!(err.to_string().contains("per-span LWW records"), "got: {err}");
+    }
+
+    #[test]
+    fn an_unreadable_view_drops_its_records_at_each_save_and_saves_keep_succeeding() {
+        let dir = TempDir::new("unreadable_save");
+        let eng = engine_with(view_def("big", &[], Vec::new(), 100));
+        let batch: Vec<Span> = (0..ROLLUP_RECORD_SPILL_THRESHOLD as u64)
+            .map(|i| span(i, 0, "m1", 1.0, 1, false))
+            .collect();
+        feed(&eng, &batch);
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        let runs_dir = rollup_record_runs_dir(&dir.snapshot());
+        damage_data_blocks(&runs_dir);
+        // An update reads the damaged run, so the view becomes unreadable.
+        eng.ingest_batch(&[span(0, 0, "m1", 5.0, 2, false)]).unwrap();
+        assert!(eng.query_rollup("big", "", None, &[]).is_err());
+        // Ingest keeps adding records. Each save drops them instead of merging the damaged run.
+        for round in 0..2u64 {
+            let more: Vec<Span> = (0..ROLLUP_RECORD_SPILL_THRESHOLD as u64)
+                .map(|i| later_span(round * 1_000_000 + i, "m1"))
+                .collect();
+            feed(&eng, &more);
+            eng.save_snapshot(&dir.snapshot(), None).unwrap();
+            assert_eq!(view(&eng, "big").state.read().unwrap().seen.hot_len(), 0);
+            assert!(run_files(&runs_dir).is_empty());
+        }
+        let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        let err = eng.query_rollup("big", "", None, &[]).unwrap_err();
+        assert!(err.to_string().contains("per-span LWW records"), "got: {err}");
+    }
+
+    #[test]
+    fn inline_records_that_push_the_payload_over_the_cap_move_to_a_run() {
+        let dir = TempDir::new("inline_cap");
+        let eng = engine_with(view_def("v", &["model"], Vec::new(), 100));
+        let spans: Vec<Span> = (0..200).map(|i| span(i, 0, "m1", 1.0, 1, false)).collect();
+        feed(&eng, &spans);
+        // The aggregates fit in 4 KiB; the 200 records kept inline do not.
+        eng.save_snapshot_with_caps(&dir.snapshot(), None, 4096, MAX_INLINE_RECORD_BYTES)
+            .unwrap();
+        let runs_dir = rollup_record_runs_dir(&dir.snapshot());
+        assert_eq!(run_files(&runs_dir).len(), 1, "records moved to a run");
+        assert_eq!(view(&eng, "v").state.read().unwrap().seen.hot_len(), 0);
+        let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        feed(&eng, &spans);
+        assert_eq!(totals(&eng, "v"), (200, 200.0));
+        feed(&eng, &[span(0, 0, "m1", 3.0, 2, false)]);
+        assert_eq!(totals(&eng, "v"), (200, 202.0));
+    }
+
+    /// Records of buckets that retention evicted are reclaimed when a merge rewrites every run
+    /// of the view, so they do not pile up. A tombstone of a retained bucket survives that
+    /// merge and still stops a replay of the deleted span, before and after a reopen.
+    #[test]
+    fn a_full_merge_reclaims_records_of_evicted_buckets_and_keeps_retained_tombstones() {
+        let dir = TempDir::new("reclaim_evicted");
+        // No inline budget: every in-memory record moves to a run.
+        let save = |eng: &IncrementalRollupEngine| {
+            eng.save_snapshot_with_caps(&dir.snapshot(), None, MAX_SNAPSHOT_PAYLOAD_BYTES, 0)
+                .unwrap();
+        };
+        let run_entries = |eng: &IncrementalRollupEngine| -> u64 {
+            let v = view(eng, "v");
+            let st = v.state.read().unwrap();
+            st.seen.runs().iter().map(|r| r.total_entries()).sum()
+        };
+        let eng = engine_with(view_def("v", &["model"], Vec::new(), 2));
+        let old: Vec<Span> = (1_000..1_200).map(|i| span(i, 0, "m1", 1.0, 1, false)).collect();
+        feed(&eng, &old);
+        feed(&eng, &[span(S, 5, "m1", 10.0, 1, false), span(T, 5, "m1", 4.0, 1, false)]);
+        feed(&eng, &[span(S, 5, "m1", 0.0, 2, true)]);
+        save(&eng);
+        assert_eq!(run_entries(&eng), 202);
+
+        // A new group in the full view evicts bucket 0.
+        let newer: Vec<Span> = (2_000..2_300).map(|i| span(i, 6, "m1", 1.0, 1, false)).collect();
+        feed(&eng, &newer);
+        assert_eq!(eng.retained_from_bucket_ns("v", "").unwrap(), Some(BASE_NS + SEC));
+        // More in-memory records than the run holds: the save merges every run and reclaims
+        // the 200 records of bucket 0.
+        save(&eng);
+        assert_eq!(view(&eng, "v").state.read().unwrap().seen.runs().len(), 1);
+        assert_eq!(run_entries(&eng), 2 + 300);
+        assert_eq!(totals(&eng, "v"), (301, 304.0));
+
+        // Replays change nothing: the deleted span meets its tombstone, and the span of the
+        // evicted bucket falls before `retained_from`.
+        let replays = [span(S, 5, "m1", 10.0, 1, false), span(1_000, 0, "m1", 1.0, 1, false)];
+        feed(&eng, &replays);
+        assert_eq!(totals(&eng, "v"), (301, 304.0));
+        let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        feed(&eng, &replays);
+        assert_eq!(totals(&eng, "v"), (301, 304.0));
+        assert!(eng.query_rollup("v", "", None, &[]).is_ok());
+    }
+
+    /// An update that moves a span to an earlier bucket keeps its record while the bucket of
+    /// the version it replaced is retained, so a late replay of that version is not counted,
+    /// even after a merge that reclaims the earlier bucket and after a reopen.
+    #[test]
+    fn an_update_to_an_earlier_bucket_keeps_its_record_while_the_replaced_bucket_is_retained() {
+        let dir = TempDir::new("earlier_bucket");
+        let moved_dir = TempDir::new("earlier_bucket_moved");
+        let eng = engine_with(view_def("v", &["model"], Vec::new(), 2));
+        // Version 1 of S is counted in bucket 5; version 2 moves it to bucket 1.
+        feed(&eng, &[span(S, 5, "m1", 10.0, 1, false)]);
+        feed(&eng, &[span(S, 1, "m1", 3.0, 2, false)]);
+        let rec = record(&eng, "v", S).unwrap();
+        assert_eq!(
+            (rec.bucket_start_ns, rec.reclaim_bucket_ns),
+            (BASE_NS + SEC, BASE_NS + 5 * SEC)
+        );
+        feed(&eng, &[span(T, 5, "m1", 4.0, 1, false)]);
+        // A new group in the full view evicts bucket 1, which holds version 2.
+        feed(&eng, &[span(2, 6, "m1", 2.0, 1, false)]);
+        assert_eq!(eng.retained_from_bucket_ns("v", "").unwrap(), Some(BASE_NS + 2 * SEC));
+        assert_eq!(totals(&eng, "v"), (2, 6.0));
+        // The snapshot tail cannot carry the later bucket, so the save moves the records to a
+        // run. That first spill merges everything and reclaims records before
+        // `retained_from`, but not the record of S.
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        assert!(!run_files(&rollup_record_runs_dir(&dir.snapshot())).is_empty());
+        let late_v1 = [span(S, 5, "m1", 10.0, 1, false)];
+        feed(&eng, &late_v1);
+        assert_eq!(totals(&eng, "v"), (2, 6.0));
+        // The later bucket is kept in the run: after a reopen, a save to another path merges
+        // the run again under the same reclaim rule.
+        let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        eng.save_snapshot(&moved_dir.snapshot(), None).unwrap();
+        assert!(!run_files(&rollup_record_runs_dir(&moved_dir.snapshot())).is_empty());
+        feed(&eng, &late_v1);
+        assert_eq!(totals(&eng, "v"), (2, 6.0));
+    }
+
+    /// Once its records are in runs, a snapshot holds the aggregates and a short run list:
+    /// its size does not grow with the number of tracked spans, and it reloads exactly.
+    #[test]
+    fn a_snapshot_of_two_million_tracked_spans_stays_the_size_of_its_aggregates() {
+        const BATCH: u64 = ROLLUP_RECORD_SPILL_THRESHOLD as u64;
+        const BATCHES: u64 = 32;
+        const N: u64 = BATCH * BATCHES;
+        const MODELS: u64 = 4;
+        const BUCKETS: u64 = 8;
+        let model = |i: u64| format!("m{}", i % MODELS);
+        let bucket = |i: u64| (i / MODELS) % BUCKETS;
+        let dir = TempDir::new("size_bound");
+        let eng = engine_with(view_def("big", &["model"], Vec::new(), 100_000));
+        for b in 0..BATCHES {
+            let batch: Vec<Span> = (b * BATCH..(b + 1) * BATCH)
+                .map(|i| span(i, bucket(i), &model(i), 1.0, 1, false))
+                .collect();
+            feed(&eng, &batch);
+            // As the engine does: a view that gains another threshold of records saves early.
+            if eng.record_spill_wanted() {
+                eng.save_snapshot(&dir.snapshot(), None).unwrap();
+            }
+        }
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        assert_eq!(view(&eng, "big").state.read().unwrap().seen.hot_len(), 0);
+        assert!(!run_files(&rollup_record_runs_dir(&dir.snapshot())).is_empty());
+        let size = std::fs::metadata(dir.snapshot()).unwrap().len();
+
+        // The same (bucket, group) pairs with one tracked span each.
+        let reference_dir = TempDir::new("size_bound_reference");
+        let reference = engine_with(view_def("big", &["model"], Vec::new(), 100_000));
+        let one_per_group: Vec<Span> = (0..MODELS * BUCKETS)
+            .map(|i| span(i, bucket(i), &model(i), 1.0, 1, false))
+            .collect();
+        feed(&reference, &one_per_group);
+        assert_eq!(totals(&reference, "big"), (MODELS * BUCKETS, (MODELS * BUCKETS) as f64));
+        reference.save_snapshot(&reference_dir.snapshot(), None).unwrap();
+        let aggregates_size = std::fs::metadata(reference_dir.snapshot()).unwrap().len();
+        assert!(
+            size <= aggregates_size + 64 * 1024,
+            "snapshot of {N} tracked spans is {size} bytes; the same groups take {aggregates_size} bytes"
+        );
+
+        let eng = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert_eq!(totals(&eng, "big"), (N, N as f64));
+        // The earliest spans' records live only in runs. Updates and tombstones retract
+        // exactly, and replays of versions already counted change nothing.
+        let first: Vec<Span> = (0..2_000)
+            .map(|i| span(i, bucket(i), &model(i), 1.0, 1, false))
+            .collect();
+        let updates: Vec<Span> = (0..1_000)
+            .map(|i| span(i, bucket(i), &model(i), 3.0, 2, false))
+            .collect();
+        let deletes: Vec<Span> = (1_000..2_000)
+            .map(|i| span(i, bucket(i), &model(i), 0.0, 2, true))
+            .collect();
+        feed(&eng, &first);
+        assert_eq!(totals(&eng, "big"), (N, N as f64));
+        feed(&eng, &updates);
+        feed(&eng, &deletes);
+        feed(&eng, &updates);
+        feed(&eng, &first);
+        assert_eq!(totals(&eng, "big"), (N - 1_000, N as f64 + 1_000.0));
+        let rows = eng.query_rollup("big", "", None, &[]).unwrap().rows;
+        let count: u64 = rows.iter().filter_map(|r| r.count("count")).sum();
+        assert_eq!(count, N - 1_000);
+    }
+
+    #[test]
+    fn a_save_waits_while_saves_are_paused() {
+        let dir = TempDir::new("paused");
+        let eng = Arc::new(engine_with(view_def("v", &["model"], Vec::new(), 100)));
+        feed(&eng, &[span(1, 0, "m1", 1.0, 1, false)]);
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        let before = std::fs::read(dir.snapshot()).unwrap();
+        feed(&eng, &[span(2, 0, "m1", 1.0, 1, false)]);
+        let saver = eng
+            .with_saves_paused(|| {
+                let saver = {
+                    let eng = Arc::clone(&eng);
+                    let path = dir.snapshot();
+                    std::thread::spawn(move || eng.save_snapshot(&path, None))
+                };
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                assert_eq!(
+                    std::fs::read(dir.snapshot()).unwrap(),
+                    before,
+                    "no save replaces the snapshot while saves are paused"
+                );
+                saver
+            })
+            .unwrap();
+        saver.join().unwrap().unwrap();
+        assert_ne!(std::fs::read(dir.snapshot()).unwrap(), before);
+    }
+}
+
+/// The filling and rebuild states of a view: reads refused while set, kept across a save,
+/// and refused by the previous release's loader.
+#[cfg(test)]
+mod fill_state_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const SEC: u64 = 1_000_000_000;
+    const BASE_NS: u64 = 1_760_000_000 * SEC;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "tdb_rollup_fill_{label}_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+
+        fn snapshot(&self) -> PathBuf {
+            self.0.join("incremental_mvs.timv")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn span(id: u64, cost: f64, ver: i64) -> Span {
+        let mut attributes = BTreeMap::new();
+        attributes.insert("_version".into(), JsonValue::Int(ver));
+        let mut trace = [0u8; 16];
+        trace[0] = 9;
+        Span {
+            trace_id: TraceId(trace),
+            span_id: SpanId((id + 1).to_le_bytes()),
+            model: "m".into(),
+            start_ns: BASE_NS,
+            end_ns: BASE_NS + 1,
+            cost_usd: cost,
+            attributes,
+            ..Default::default()
+        }
+    }
+
+    fn def(name: &str) -> RollupViewDef {
+        RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters: Vec::new(),
+            metrics: vec![RollupMetricSpec::count(), RollupMetricSpec::sum("cost_usd")],
+            max_groups_per_view: 100,
+            created_ns: 0,
+        }
+    }
+
+    fn read_error(eng: &IncrementalRollupEngine, name: &str) -> String {
+        eng.query_rollup(name, "", None, &[])
+            .expect_err("reads of this view must fail")
+            .to_string()
+    }
+
+    fn count_and_sum(eng: &IncrementalRollupEngine, name: &str) -> (u64, f64) {
+        let res = eng.query_rollup(name, "", None, &[]).unwrap();
+        let count = res.rows.iter().filter_map(|r| r.count("count")).sum();
+        let sum = res.rows.iter().filter_map(|r| r.sum("sum_cost_usd")).sum();
+        (count, sum)
+    }
+
+    #[test]
+    fn a_view_saved_while_it_fills_is_dropped_at_load_and_refused_by_the_previous_release() {
+        let dir = TempDir::new("abandoned");
+        let eng = IncrementalRollupEngine::new();
+        let fill = eng.begin_backfill(def("v")).unwrap();
+        eng.backfill_batch(&fill, &[span(1, 2.0, 1)]).unwrap();
+        assert!(read_error(&eng, "v").contains("being filled"));
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+
+        // A crash before CREATE returned: the view never existed.
+        let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert!(loaded.list_views("").unwrap().is_empty());
+        assert_eq!(
+            loaded.take_abandoned_backfills(),
+            vec![(String::new(), "v".to_string())]
+        );
+        // The previous release keeps the view but refuses its partial totals.
+        let previous =
+            IncrementalRollupEngine::load_snapshot_as_previous_release(&dir.snapshot(), None)
+                .unwrap();
+        assert!(!read_error(&previous, "v").is_empty());
+
+        // Once the fill finishes, the view reads and survives a save.
+        eng.finish_backfill(&fill).unwrap();
+        assert_eq!(count_and_sum(&eng, "v"), (1, 2.0));
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert!(loaded.take_abandoned_backfills().is_empty());
+        assert_eq!(count_and_sum(&loaded, "v"), (1, 2.0));
+    }
+
+    #[test]
+    fn a_fill_counts_a_span_also_fed_live_once_and_keeps_the_newer_version() {
+        let eng = IncrementalRollupEngine::new();
+        let fill = eng.begin_backfill(def("v")).unwrap();
+        // Live batches after the cut: version 2 of span 1, and span 3.
+        eng.ingest_batch(&[span(1, 5.0, 2), span(3, 1.0, 1)]).unwrap();
+        // The pinned snapshot holds version 1 of span 1 and span 2.
+        eng.backfill_batch(&fill, &[span(1, 2.0, 1), span(2, 4.0, 1)])
+            .unwrap();
+        eng.finish_backfill(&fill).unwrap();
+        assert_eq!(count_and_sum(&eng, "v"), (3, 10.0));
+    }
+
+    #[test]
+    fn a_view_marked_for_rebuild_refuses_reads_until_rebuilt_across_a_save() {
+        let dir = TempDir::new("rebuild");
+        let eng = IncrementalRollupEngine::new();
+        eng.create_view(def("v")).unwrap();
+        eng.ingest_batch(&[span(1, 2.0, 1)]).unwrap();
+        assert!(eng.mark_needs_rebuild("", "v"));
+        assert!(!eng.mark_needs_rebuild("", "missing"));
+        assert!(read_error(&eng, "v").contains("rebuilding"));
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+
+        let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert!(read_error(&loaded, "v").contains("rebuilding"));
+        assert!(loaded.rebuild_marks().contains(&(String::new(), "v".to_string())));
+        assert!(loaded.take_abandoned_backfills().is_empty());
+        let previous =
+            IncrementalRollupEngine::load_snapshot_as_previous_release(&dir.snapshot(), None)
+                .unwrap();
+        assert!(!read_error(&previous, "v").is_empty());
+
+        // The rebuild starts from an empty view and stored spans only.
+        let fills = loaded.begin_rebuilds().unwrap();
+        assert_eq!(fills.len(), 1);
+        assert!(read_error(&loaded, "v").contains("rebuilding"));
+        loaded
+            .backfill_batch(&fills[0], &[span(1, 2.0, 1), span(2, 3.0, 1)])
+            .unwrap();
+        loaded.finish_backfill(&fills[0]).unwrap();
+        assert_eq!(count_and_sum(&loaded, "v"), (2, 5.0));
+        assert!(loaded.settle_rebuild_marks());
+        assert!(loaded.rebuild_marks().is_empty());
+        assert_eq!(loaded.views_needing_rebuild(), 0);
+    }
+
+    #[test]
+    fn a_failed_rebuild_keeps_reads_refused_and_a_dropped_view_fails_its_fill() {
+        let eng = IncrementalRollupEngine::new();
+        eng.create_view(def("v")).unwrap();
+        eng.mark_needs_rebuild("", "v");
+        let fills = eng.begin_rebuilds().unwrap();
+        eng.fail_rebuild(&fills[0]);
+        assert!(read_error(&eng, "v").contains("rebuilding"));
+        assert!(eng.has_views_needing_rebuild());
+
+        let fill = eng.begin_backfill(def("w")).unwrap();
+        eng.drop_view("w", "").unwrap();
+        assert!(eng.finish_backfill(&fill).is_err());
+        eng.abandon_backfill(&fill);
+        assert!(eng.list_views("").unwrap().iter().all(|d| d.name != "w"));
+    }
+}
+
+/// Aggregate pages: buckets that do not fit the snapshot move to pages instead of failing the
+/// save, a view whose buckets did not change keeps its pages, and the previous release refuses
+/// a paged view. Also the save failure counter and a fill that ends needing a rebuild.
+#[cfg(test)]
+mod aggregate_page_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const SEC: u64 = 1_000_000_000;
+    const BASE_NS: u64 = 1_760_000_000 * SEC;
+    /// Payload cap for these saves. The 3,000 groups `fill_big` adds take about 120 KB
+    /// (about 40 bytes each), far over the 14 KiB the buckets may use inline.
+    const CAP: usize = 16 * 1024;
+    const INLINE: usize = 4 * 1024;
+    /// Spans of `big_spans`.
+    const BIG: u64 = 3_000;
+    /// Span ids above every id of `big_spans`.
+    const OTHER: u64 = 100_000;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "tdb_rollup_pages_{label}_{}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+
+        fn snapshot(&self) -> PathBuf {
+            self.0.join("incremental_mvs.timv")
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Span `id` of `model` in bucket `bucket` (1-second buckets) at LWW version `ver`.
+    fn span(id: u64, bucket: u64, model: &str, cost: f64, ver: i64) -> Span {
+        let mut attributes = BTreeMap::new();
+        attributes.insert("_version".into(), JsonValue::Int(ver));
+        let mut trace = [0u8; 16];
+        trace[0] = 11;
+        Span {
+            trace_id: TraceId(trace),
+            span_id: SpanId((id + 1).to_le_bytes()),
+            model: model.into(),
+            start_ns: BASE_NS + bucket * SEC,
+            end_ns: BASE_NS + bucket * SEC + 1,
+            cost_usd: cost,
+            attributes,
+            ..Default::default()
+        }
+    }
+
+    fn def(name: &str, where_filters: Vec<RollupFilter>) -> RollupViewDef {
+        RollupViewDef {
+            name: name.into(),
+            tenant_id: String::new(),
+            time_bucket_ns: SEC,
+            group_by_fields: vec!["model".into()],
+            where_filters,
+            metrics: vec![RollupMetricSpec::count(), RollupMetricSpec::sum("cost_usd")],
+            max_groups_per_view: 100_000,
+            created_ns: 0,
+        }
+    }
+
+    /// `big` counts every model except `s`; `small` counts only `s`.
+    fn engine() -> IncrementalRollupEngine {
+        let eng = IncrementalRollupEngine::new();
+        let not_s = RollupFilter::NotEq {
+            field: "model".into(),
+            value: "s".into(),
+        };
+        let only_s = RollupFilter::Eq {
+            field: "model".into(),
+            value: "s".into(),
+        };
+        eng.create_view(def("big", vec![not_s])).unwrap();
+        eng.create_view(def("small", vec![only_s])).unwrap();
+        eng
+    }
+
+    /// The spans `fill_big` feeds: [`BIG`] spans, each its own model and so its own group,
+    /// alternating between two buckets.
+    fn big_spans() -> Vec<Span> {
+        (0..BIG)
+            .map(|i| span(i, i % 2, &format!("model-{i}"), 1.0, 1))
+            .collect()
+    }
+
+    fn fill_big(eng: &IncrementalRollupEngine) {
+        eng.ingest_batch(&big_spans()).unwrap();
+    }
+
+    fn save(eng: &IncrementalRollupEngine, dir: &TempDir) {
+        eng.save_snapshot_with_caps(&dir.snapshot(), None, CAP, INLINE)
+            .unwrap();
+    }
+
+    fn page_files(dir: &TempDir) -> BTreeSet<String> {
+        std::fs::read_dir(rollup_record_runs_dir(&dir.snapshot()))
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                    .filter(|n| n.ends_with(AGG_PAGE_SUFFIX))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn has_pages_section(dir: &TempDir) -> bool {
+        std::fs::read(dir.snapshot())
+            .unwrap()
+            .windows(6)
+            .any(|w| w == b"RAGP01")
+    }
+
+    fn count_and_sum(eng: &IncrementalRollupEngine, name: &str) -> (u64, f64) {
+        let res = eng.query_rollup(name, "", None, &[]).unwrap();
+        let count = res.rows.iter().filter_map(|r| r.count("count")).sum();
+        let sum = res.rows.iter().filter_map(|r| r.sum("sum_cost_usd")).sum();
+        (count, sum)
+    }
+
+    fn view(eng: &IncrementalRollupEngine, name: &str) -> Arc<CompiledRollupView> {
+        let reg = eng.registry.read().unwrap();
+        Arc::clone(&reg.views[&(String::new(), name.to_string())])
+    }
+
+    #[test]
+    fn buckets_that_do_not_fit_the_snapshot_move_to_pages_and_reload_exactly() {
+        let dir = TempDir::new("reload");
+        let eng = engine();
+        fill_big(&eng);
+        eng.ingest_batch(&[span(OTHER, 0, "s", 5.0, 1)]).unwrap();
+        save(&eng, &dir);
+        assert!(!page_files(&dir).is_empty(), "big keeps its buckets in pages");
+        assert!(has_pages_section(&dir));
+        assert!(std::fs::metadata(dir.snapshot()).unwrap().len() < CAP as u64);
+
+        let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert_eq!(count_and_sum(&loaded, "big"), (BIG, BIG as f64));
+        assert_eq!(count_and_sum(&loaded, "small"), (1, 5.0));
+        // Records still retract exactly against buckets loaded from pages, and a replay of a
+        // version already counted changes nothing.
+        loaded
+            .ingest_batch(&[span(0, 0, "model-0", 3.0, 2)])
+            .unwrap();
+        loaded.ingest_batch(&big_spans()).unwrap();
+        assert_eq!(count_and_sum(&loaded, "big"), (BIG, BIG as f64 + 2.0));
+    }
+
+    #[test]
+    fn a_view_whose_buckets_did_not_change_keeps_its_pages() {
+        let dir = TempDir::new("clean");
+        let eng = engine();
+        fill_big(&eng);
+        save(&eng, &dir);
+        let first = page_files(&dir);
+        assert!(!first.is_empty());
+
+        // Only `small` changes: the pages of `big` are not written again.
+        eng.ingest_batch(&[span(OTHER, 0, "s", 5.0, 1)]).unwrap();
+        save(&eng, &dir);
+        assert_eq!(page_files(&dir), first);
+
+        // Another span that only `small` counts leaves the pages of `big` alone too.
+        eng.ingest_batch(&[span(OTHER + 1, 0, "s", 1.0, 1)]).unwrap();
+        save(&eng, &dir);
+        assert_eq!(page_files(&dir), first);
+
+        // `big` changes: new pages replace the old ones, which are removed.
+        eng.ingest_batch(&[span(OTHER + 2, 1, "model-1", 1.0, 1)])
+            .unwrap();
+        save(&eng, &dir);
+        let second = page_files(&dir);
+        assert!(!second.is_empty());
+        assert!(second.is_disjoint(&first), "{first:?} -> {second:?}");
+
+        let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert_eq!(count_and_sum(&loaded, "big"), (BIG + 1, BIG as f64 + 1.0));
+        assert_eq!(count_and_sum(&loaded, "small"), (2, 6.0));
+    }
+
+    #[test]
+    fn a_snapshot_that_fits_keeps_its_layout_and_the_previous_release_refuses_a_paged_view() {
+        let dir = TempDir::new("previous");
+        let eng = engine();
+        eng.ingest_batch(&[span(OTHER, 0, "m", 1.0, 1), span(OTHER + 1, 0, "s", 5.0, 1)])
+            .unwrap();
+        save(&eng, &dir);
+        assert!(!has_pages_section(&dir), "buckets that fit stay inline");
+        assert!(page_files(&dir).is_empty());
+
+        fill_big(&eng);
+        save(&eng, &dir);
+        assert!(has_pages_section(&dir));
+        let previous =
+            IncrementalRollupEngine::load_snapshot_as_previous_release(&dir.snapshot(), None)
+                .unwrap();
+        assert!(
+            previous.query_rollup("big", "", None, &[]).is_err(),
+            "the previous release cannot see the pages, so it refuses the view"
+        );
+        assert_eq!(count_and_sum(&previous, "small"), (1, 5.0));
+    }
+
+    #[test]
+    fn a_missing_page_makes_the_view_refuse_reads_until_it_is_rebuilt() {
+        let dir = TempDir::new("missing");
+        let eng = engine();
+        fill_big(&eng);
+        save(&eng, &dir);
+        let runs_dir = rollup_record_runs_dir(&dir.snapshot());
+        for name in page_files(&dir) {
+            std::fs::remove_file(runs_dir.join(name)).unwrap();
+        }
+
+        let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        let err = loaded
+            .query_rollup("big", "", None, &[])
+            .expect_err("a view without its pages refuses reads")
+            .to_string();
+        assert!(err.contains("rebuilding"), "{err}");
+        assert!(loaded.rebuild_marks().contains(&(String::new(), "big".to_string())));
+        assert!(loaded.take_abandoned_backfills().is_empty());
+
+        let fills = loaded.begin_rebuilds().unwrap();
+        assert_eq!(fills.len(), 1);
+        loaded.backfill_batch(&fills[0], &big_spans()).unwrap();
+        loaded.finish_backfill(&fills[0]).unwrap();
+        assert_eq!(count_and_sum(&loaded, "big"), (BIG, BIG as f64));
+    }
+
+    #[test]
+    fn aggregate_pages_split_a_bucket_and_decode_to_the_same_buckets() {
+        const PAGE: usize = 512;
+        let eng = engine();
+        fill_big(&eng);
+        let v = view(&eng, "big");
+        let st = v.state.read().unwrap();
+        let pages = encode_aggregate_pages(&st.buckets, PAGE).unwrap();
+        assert!(pages.len() > st.buckets.len(), "a bucket continues on later pages");
+        assert!(pages.iter().all(|p| p.len() <= PAGE));
+        let mut decoded = BTreeMap::new();
+        let mut decoded_groups = 0usize;
+        for page in &pages {
+            decode_aggregate_page(page, &v, &mut decoded, &mut decoded_groups).unwrap();
+        }
+        assert_eq!(decoded.len(), st.buckets.len());
+        assert_eq!(decoded_groups, BIG as usize);
+        for (ts, groups) in &st.buckets {
+            let got = &decoded[ts];
+            assert_eq!(got.len(), groups.len());
+            for (key, entry) in groups {
+                assert_eq!(got[key].dims, entry.dims);
+                assert_eq!(format!("{:?}", got[key].metrics), format!("{:?}", entry.metrics));
+            }
+        }
+    }
+
+    /// Page decode fails as soon as the groups decoded pass the view's `MAX_GROUPS`, so a
+    /// damaged page set is never held in memory whole before it is refused.
+    #[test]
+    fn page_decode_stops_at_the_group_cap() {
+        const CAP_GROUPS: usize = 100;
+        let eng = engine();
+        fill_big(&eng);
+        let v = view(&eng, "big");
+        let pages = {
+            let st = v.state.read().unwrap();
+            encode_aggregate_pages(&st.buckets, 512).unwrap()
+        };
+        let mut capped_def = v.def.clone();
+        capped_def.max_groups_per_view = CAP_GROUPS;
+        let capped = CompiledRollupView::new(capped_def);
+        let mut decoded = BTreeMap::new();
+        let mut decoded_groups = 0usize;
+        let err = pages
+            .iter()
+            .try_for_each(|page| {
+                decode_aggregate_page(page, &capped, &mut decoded, &mut decoded_groups)
+            })
+            .expect_err("pages holding more groups than MAX_GROUPS are refused")
+            .to_string();
+        assert!(err.contains("max_groups_per_view"), "{err}");
+        assert_eq!(decoded_groups, CAP_GROUPS);
+        let held: usize = decoded.values().map(HashMap::len).sum();
+        assert_eq!(held, CAP_GROUPS, "decoding stopped at the cap");
+    }
+
+    /// A save that fails after it wrote new aggregate pages, here when the snapshot file
+    /// itself cannot be written, removes those pages and keeps the ones the snapshot on disk
+    /// lists. Repeated failures while the view keeps changing never add page files.
+    #[test]
+    fn a_save_that_fails_after_writing_pages_removes_them() {
+        let dir = TempDir::new("failed_head");
+        let eng = engine();
+        fill_big(&eng);
+        save(&eng, &dir);
+        let listed = page_files(&dir);
+        assert!(!listed.is_empty());
+
+        save_faults::set_head(&dir.snapshot());
+        for i in 0..5 {
+            // `big` changes, so every attempt writes a full new set of pages first.
+            eng.ingest_batch(&[span(OTHER + i, 1, "model-1", 1.0, 1)])
+                .unwrap();
+            assert!(
+                eng.save_snapshot_with_caps(&dir.snapshot(), None, CAP, INLINE)
+                    .is_err()
+            );
+            assert_eq!(page_files(&dir), listed, "attempt {i}");
+        }
+        save_faults::clear_head(&dir.snapshot());
+
+        // The snapshot on disk still reads with the pages it lists.
+        let before = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert_eq!(count_and_sum(&before, "big"), (BIG, BIG as f64));
+        // The next save that succeeds writes new pages and removes the old ones.
+        save(&eng, &dir);
+        let after = page_files(&dir);
+        assert!(!after.is_empty());
+        assert!(after.is_disjoint(&listed), "{listed:?} -> {after:?}");
+        let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert_eq!(count_and_sum(&loaded, "big"), (BIG + 5, BIG as f64 + 5.0));
+    }
+
+    /// A page set whose write fails partway removes the pages it already wrote.
+    #[test]
+    fn a_page_set_that_fails_partway_removes_the_pages_it_wrote() {
+        let dir = TempDir::new("partial");
+        let runs = dir.0.join("runs");
+        // A directory where the second page goes makes its write fail.
+        std::fs::create_dir_all(runs.join(agg_page_file_name(7, 2)).join("blocker")).unwrap();
+        let payloads = [vec![1u8; 16], vec![2u8; 16], vec![3u8; 16]];
+        assert!(write_aggregate_pages(&runs, 7, 1, &payloads, None).is_err());
+        assert!(!runs.join(agg_page_file_name(7, 1)).exists());
+        assert!(!runs.join(agg_page_file_name(7, 3)).exists());
+    }
+
+    #[test]
+    fn a_failed_save_is_counted() {
+        let dir = TempDir::new("failures");
+        let eng = engine();
+        assert_eq!(eng.save_failures(), 0);
+        save_faults::set(&dir.snapshot(), false);
+        assert!(eng.save_snapshot(&dir.snapshot(), None).is_err());
+        save_faults::clear(&dir.snapshot());
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        assert_eq!(eng.save_failures(), 1);
+    }
+
+    #[test]
+    fn a_fill_that_missed_stored_spans_refuses_reads_until_rebuilt_across_a_save() {
+        let dir = TempDir::new("missed");
+        let eng = IncrementalRollupEngine::new();
+        let fill = eng.begin_backfill(def("v", Vec::new())).unwrap();
+        eng.backfill_batch(&fill, &[span(1, 0, "m", 2.0, 1)]).unwrap();
+        eng.finish_backfill_needing_rebuild(&fill).unwrap();
+        let err = eng
+            .query_rollup("v", "", None, &[])
+            .expect_err("totals that miss stored spans are refused")
+            .to_string();
+        assert!(err.contains("rebuilding"), "{err}");
+        assert!(eng.rebuild_marks().contains(&(String::new(), "v".to_string())));
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+
+        // Kept across a reopen, and not taken for a `CREATE` that never finished.
+        let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert!(loaded.take_abandoned_backfills().is_empty());
+        assert!(loaded.has_views_needing_rebuild());
+        assert!(loaded.query_rollup("v", "", None, &[]).is_err());
+    }
+
+    /// A `CREATE ROLLUP VIEW` fill marked for rebuild while it still fills: a rebuild started
+    /// meanwhile replaces it and fills it in full, and the original fill then ends without
+    /// touching the replacement. A snapshot saved while it fills keeps only the fill flag, so
+    /// after a crash the view is dropped at load as before.
+    #[test]
+    fn a_fill_marked_for_rebuild_is_replaced_by_a_rebuild_and_dropped_at_load_after_a_crash() {
+        let dir = TempDir::new("marked_fill");
+        let eng = IncrementalRollupEngine::new();
+        let fill = eng.begin_backfill(def("v", Vec::new())).unwrap();
+        eng.mark_fill_needing_rebuild(&fill).unwrap();
+        assert!(eng.has_views_needing_rebuild(), "a rebuild started now picks the view up");
+
+        eng.save_snapshot(&dir.snapshot(), None).unwrap();
+        let loaded = IncrementalRollupEngine::load_snapshot(&dir.snapshot(), None).unwrap();
+        assert!(loaded.list_views("").unwrap().is_empty());
+        assert_eq!(
+            loaded.take_abandoned_backfills(),
+            vec![(String::new(), "v".to_string())]
+        );
+        assert!(!loaded.has_views_needing_rebuild());
+
+        let fills = eng.begin_rebuilds().unwrap();
+        assert_eq!(fills.len(), 1);
+        eng.backfill_batch(&fills[0], &[span(1, 0, "m", 2.0, 1), span(2, 0, "m", 3.0, 1)])
+            .unwrap();
+        eng.finish_backfill(&fills[0]).unwrap();
+        // The original fill, whose snapshot missed span 2, ends after the rebuild.
+        eng.backfill_batch(&fill, &[span(1, 0, "m", 2.0, 1)]).unwrap();
+        eng.finish_backfill_needing_rebuild(&fill).unwrap();
+        assert_eq!(count_and_sum(&eng, "v"), (2, 5.0));
+        assert!(!eng.has_views_needing_rebuild());
+    }
 }

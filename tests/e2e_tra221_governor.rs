@@ -8,16 +8,20 @@
 //! nextest runs each test in its own process, and under plain `cargo test` they take TRA-216's
 //! `GOV_TEST_LOCK`, which serializes them only with the other permit-holding governor tests.
 //!
+//! `cancel_timeout_and_release` serves PGwire from governors the test owns, with a short wait
+//! timeout, so it needs neither the lock nor the 45 s timeout.
+//!
 //! The ignored test drives real Python clients and waits for the real 45 s timeout:
 //! TRAJECTDB_MAX_CONCURRENT_QUERIES=2 TRAJECTDB_MAX_HEAVY_CONCURRENT_QUERIES=1 \
 //! TRAJECTDB_TEST_PYTHON=/path/to/python \
-//! cargo test --test suite_query e2e_tra221_governor::cancel_timeout_and_release -- --ignored
+//! cargo test --test suite_query e2e_tra221_governor::cancel_timeout_and_release_python_clients -- --ignored
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::thread;
 use std::time::{Duration, Instant};
 use arrow_array::{RecordBatch, StringArray};
@@ -34,11 +38,13 @@ use trajectdb::server::grpc::{
     FLIGHT_SQL_CMD_STATEMENT_QUERY, GrpcServerConfig, spawn_grpc_server,
 };
 use trajectdb::server::http::{HttpRequest, spawn_server};
-use trajectdb::server::pgwire::spawn_pgwire_server;
+use trajectdb::server::pgwire::{
+    PgWireConfig, PgWireHandle, spawn_pgwire_server, spawn_pgwire_server_with_config,
+};
 use trajectdb::server::routes::handle_request;
 use trajectdb::server::{
-    DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT, QueryGovernorSnapshot, QueryLane, QueryPermit,
-    global_query_governor,
+    DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT, QueryConcurrencyGovernor, QueryGovernorSnapshot,
+    QueryLane, QueryPermit, global_query_governor,
 };
 
 const HEAVY: &str = "SELECT count(*) FROM spans WHERE input_text ILIKE '%x%'";
@@ -913,8 +919,9 @@ fn test_tra221_extended_protocol_and_flight_prepared_statement_take_one_permit()
 
 /// Check 3 without the 45 s timeout. With every heavy permit held, a Flight and a PGwire heavy
 /// query queue on the heavy lane. Once the heavy waiter cap is full, one more Flight heavy query
-/// is refused at once with RESOURCE_EXHAUSTED and one more PGwire heavy query with 53000, each
-/// counted in heavy_rejected_total. Releasing the held permits lets every queued query finish.
+/// (a worker of the bounded gRPC pool) is refused at once with RESOURCE_EXHAUSTED and counted in
+/// heavy_rejected_total, while one more PGwire heavy query (its own session thread) queues past
+/// the cap without being counted. Releasing the held permits lets every queued query finish.
 #[test]
 fn test_tra221_queued_queries_finish_on_release_and_flight_rejects_at_waiter_cap() {
     let _gov_guard = super::e2e_tra216_http_keepalive_governor_fairness::GOV_TEST_LOCK
@@ -982,27 +989,36 @@ fn test_tra221_queued_queries_finish_on_release_and_flight_rejects_at_waiter_cap
     assert_eq!(after.heavy_acquired_total, before.heavy_acquired_total);
     assert_eq!(after.heavy_waiting, max_heavy, "the queued queries keep waiting");
 
-    // A PGwire heavy query at the waiter cap gets SQLSTATE 53000 and is counted as rejected.
-    // This pins the current TRA-216 waiter cap, which also applies to PGwire. If the owner's
-    // check-4 ruling exempts PGwire waits from that cap, this step must change with it.
+    // A PGwire session has its own thread, so its heavy query is not refused at the lane waiter
+    // cap: it queues past it and is not counted as rejected. (A queued PGwire query that waits out
+    // the governor timeout gets 53000; the governor unit tests cover that timeout with a short
+    // timeout, so this test never waits 45 s.)
     let before = gov.snapshot();
-    let mut rejected_session = PgSession::connect(&pg.addr);
+    let over_cap_session = PgSession::connect(&pg.addr);
+    let queued_over_cap_pg = thread::spawn(move || {
+        let mut session = over_cap_session;
+        session.simple(HEAVY)
+    });
+    let after = wait_for("the PGwire query to queue past the waiter cap", |s| {
+        s.heavy_waiting == max_heavy + 1
+    });
     assert_eq!(
-        rejected_session.simple(HEAVY).map_err(|(code, _)| code),
-        Err("53000".to_string()),
-        "a PGwire heavy query at the waiter cap must get 53000"
+        after.heavy_rejected_total, before.heavy_rejected_total,
+        "a PGwire heavy query past the waiter cap must queue, not get 53000"
     );
-    let after = gov.snapshot();
-    assert_eq!(after.heavy_rejected_total, before.heavy_rejected_total + 1);
+    assert_eq!(after.rejected_total, before.rejected_total);
     assert_eq!(after.heavy_acquired_total, before.heavy_acquired_total);
-    assert_eq!(after.heavy_waiting, max_heavy, "the queued queries keep waiting");
-    drop(rejected_session);
 
     // Releasing the held permits lets every queued query finish.
     drop(held);
     let (status, msg) = queued_flight.join().unwrap();
     assert_eq!(status, 0, "queued Flight query after release: {msg}");
     assert_eq!(queued_pg.join().unwrap(), Ok(1), "queued PGwire query after release");
+    assert_eq!(
+        queued_over_cap_pg.join().unwrap(),
+        Ok(1),
+        "PGwire query queued past the waiter cap, after release"
+    );
     for filler in fillers {
         assert!(filler.join().unwrap(), "in-process heavy waiter after release");
     }
@@ -1011,10 +1027,14 @@ fn test_tra221_queued_queries_finish_on_release_and_flight_rejects_at_waiter_cap
     });
     assert_eq!(
         done.heavy_acquired_total - base.heavy_acquired_total,
-        max_heavy as u64,
+        max_heavy as u64 + 1,
         "each queued query took exactly one heavy permit"
     );
-    assert_eq!(done.heavy_rejected_total - base.heavy_rejected_total, 2);
+    assert_eq!(
+        done.heavy_rejected_total - base.heavy_rejected_total,
+        1,
+        "only the Flight query at the waiter cap is refused"
+    );
 
     pg.stop();
     grpc.stop();
@@ -1022,9 +1042,171 @@ fn test_tra221_queued_queries_finish_on_release_and_flight_rejects_at_waiter_cap
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A PGwire server whose sessions take their permits from `gov` and wait at most `timeout`.
+fn spawn_pgwire_with_governor(
+    db: &TrajectDb,
+    gov: &'static QueryConcurrencyGovernor,
+    timeout: Duration,
+) -> PgWireHandle {
+    let mut cfg = PgWireConfig::new("127.0.0.1:0");
+    cfg.query_governor = Some(gov);
+    cfg.query_wait_timeout = timeout;
+    spawn_pgwire_server_with_config(db.clone(), cfg).expect("spawn pgwire")
+}
+
+fn wait_on(
+    gov: &QueryConcurrencyGovernor,
+    what: &str,
+    cond: impl Fn(&QueryGovernorSnapshot) -> bool,
+) -> QueryGovernorSnapshot {
+    let start = Instant::now();
+    loop {
+        let snap = gov.snapshot();
+        if cond(&snap) {
+            return snap;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for {what}: {snap:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Check 4, cancel and the governor timeout, without the 45 s timeout. The PGwire sessions take
+/// permits from governors with heavy cap 1 that this test owns, so no other test's queries show
+/// in their counters:
+/// - three heavy queries queue behind a held permit, past the heavy waiter limit of 1, and run
+///   one at a time once it is released;
+/// - a CancelRequest ends a queued query with 57014 and is not counted as rejected;
+/// - with a 400 ms wait timeout, a queued query gets 53000 once it has waited that long, and
+///   heavy_rejected_total rises by 1.
+///
+/// The bounded-pool control, a Flight query refused with grpc-status 8 at the waiter cap, is
+/// the queued-queries test above.
+#[test]
+fn cancel_timeout_and_release() {
+    let (dir, db) = seeded_db("short_timeout");
+    let queue_gov: &'static QueryConcurrencyGovernor =
+        Box::leak(Box::new(QueryConcurrencyGovernor::with_lanes(2, 1)));
+    let timeout_gov: &'static QueryConcurrencyGovernor =
+        Box::leak(Box::new(QueryConcurrencyGovernor::with_lanes(2, 1)));
+    let pg = spawn_pgwire_with_governor(&db, queue_gov, Duration::from_secs(30));
+    let pg_short = spawn_pgwire_with_governor(&db, timeout_gov, Duration::from_millis(400));
+
+    // Three heavy queries queue behind the held permit and finish one at a time.
+    let held = queue_gov
+        .try_acquire_lane(QueryLane::Heavy)
+        .expect("the only heavy permit");
+    let sessions: Vec<PgSession> = (0..3).map(|_| PgSession::connect(&pg.addr)).collect();
+    let queued: Vec<_> = sessions
+        .into_iter()
+        .map(|session| {
+            thread::spawn(move || {
+                let mut session = session;
+                session.simple(HEAVY)
+            })
+        })
+        .collect();
+    let base = wait_on(queue_gov, "three PGwire heavy queries to queue", |s| {
+        s.heavy_waiting == 3
+    });
+    assert_eq!(
+        base.heavy_rejected_total, 0,
+        "PGwire heavy queries past the heavy waiter limit must queue, not get 53000"
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    // Set after the sampler's first read of heavy_active. The permit is released only after
+    // that, so the sampler records the held permit at least once, however late it starts and
+    // however fast the queued queries run.
+    let sampled = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let (stop, sampled) = (Arc::clone(&stop), Arc::clone(&sampled));
+        thread::spawn(move || {
+            let mut max_active = 0;
+            while !stop.load(AtomicOrdering::Acquire) {
+                max_active = max_active.max(queue_gov.heavy_active());
+                sampled.store(true, AtomicOrdering::Release);
+                thread::sleep(Duration::from_millis(1));
+            }
+            max_active
+        })
+    };
+    let started = Instant::now();
+    while !sampled.load(AtomicOrdering::Acquire) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the heavy_active sampler never took its first sample"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    drop(held);
+    for query in queued {
+        assert_eq!(query.join().unwrap(), Ok(1), "a queued PGwire heavy query after release");
+    }
+    stop.store(true, AtomicOrdering::Release);
+    assert_eq!(sampler.join().unwrap(), 1, "heavy cap 1: one heavy query at a time");
+    let done = queue_gov.snapshot();
+    assert_eq!(done.heavy_acquired_total, 4, "the held permit plus one per query");
+    assert_eq!(done.heavy_rejected_total, 0);
+    assert_eq!((done.heavy_active, done.heavy_waiting), (0, 0));
+
+    // A queued query ends on CancelRequest with 57014, not counted as rejected.
+    let held = queue_gov
+        .try_acquire_lane(QueryLane::Heavy)
+        .expect("the only heavy permit");
+    let before = queue_gov.snapshot();
+    let session = PgSession::connect(&pg.addr);
+    let (pid, secret) = (session.pid, session.secret);
+    let cancelled = thread::spawn(move || {
+        let mut session = session;
+        session.simple(HEAVY)
+    });
+    wait_on(queue_gov, "the PGwire query to queue", |s| s.heavy_waiting == 1);
+    pg_cancel(&pg.addr, pid, secret);
+    assert_eq!(
+        cancelled.join().unwrap().map_err(|(code, _)| code),
+        Err("57014".to_string())
+    );
+    let after = wait_on(queue_gov, "the cancelled query to leave the queue", |s| {
+        s.heavy_waiting == 0
+    });
+    assert_eq!(after.heavy_rejected_total, before.heavy_rejected_total);
+    assert_eq!(after.heavy_acquired_total, before.heavy_acquired_total);
+    drop(held);
+
+    // A queued query that waits out the timeout gets 53000 and is counted as rejected.
+    let held = timeout_gov
+        .try_acquire_lane(QueryLane::Heavy)
+        .expect("the only heavy permit");
+    let before = timeout_gov.snapshot();
+    let mut session = PgSession::connect(&pg_short.addr);
+    let started = Instant::now();
+    let res = session.simple(HEAVY);
+    let waited = started.elapsed();
+    assert_eq!(res.map_err(|(code, _)| code), Err("53000".to_string()));
+    assert!(
+        waited >= Duration::from_millis(400),
+        "the query must wait its full timeout before 53000: {waited:?}"
+    );
+    let after = timeout_gov.snapshot();
+    assert_eq!(after.heavy_rejected_total, before.heavy_rejected_total + 1);
+    assert_eq!(after.heavy_acquired_total, before.heavy_acquired_total);
+    assert_eq!(after.heavy_waiting, 0);
+    // The session stays usable: with the permit free, the same query runs.
+    drop(held);
+    assert_eq!(session.simple(HEAVY), Ok(1));
+
+    drop(session);
+    pg.stop();
+    pg_short.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 #[ignore = "requires Python clients from tests/support/query_governor.py, waits for a real 45s timeout"]
-fn cancel_timeout_and_release() {
+fn cancel_timeout_and_release_python_clients() {
     let gov = global_query_governor();
     assert_eq!((gov.max_concurrent(), gov.max_heavy_concurrent()), (2, 1));
     let dir = std::env::temp_dir().join(format!("tra221_{}", SpanId::new_random().to_hex()));
@@ -1040,8 +1222,9 @@ fn cancel_timeout_and_release() {
             .args([&pg.addr, &grpc.addr, &http.addr])
             .spawn()
             .unwrap();
-    // Allow the first two waiting queries to time out. Once both listeners
-    // have queued fresh requests, return the slot and expect both to succeed.
+    // A Flight query at the heavy waiter cap is refused at once and a queued PGwire query
+    // times out. Once both listeners have queued fresh requests, return the slot and expect
+    // both to succeed.
     let deadline = Instant::now() + DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT + Duration::from_secs(30);
     let mut released = false;
     while checks.try_wait().unwrap().is_none() && Instant::now() < deadline {

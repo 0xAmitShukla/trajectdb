@@ -1809,7 +1809,7 @@ class TrajectClient:
             f"/api/v1/iceberg/v1/namespaces/{ns_enc}/tables/{tbl_enc}/refs?ref={ref_enc}",
         )
 
-    # ── v1.11.0 Compliance POST, O(1) Rollup MVs, Streaming Sources & CDC Sinks, Geo-Residency & External Lakehouse ──
+    # ── v1.11.0 Compliance POST, Incremental Rollup MVs, Streaming Sources & CDC Sinks, Geo-Residency & External Lakehouse ──
 
     def verify_compliance(self) -> Dict[str, Any]:
         """Run 11-engine FIPS 140-3 style Crypto POST and fetch the Hybrid PQ signed ComplianceEvidenceBundle (SUPERUSER)."""
@@ -1828,7 +1828,7 @@ class TrajectClient:
         tenant_id: Optional[str] = None,
         if_not_exists: bool = False,
     ) -> Dict[str, Any]:
-        """Create a true O(1) incremental rollup materialized view (COUNT/SUM/MIN/MAX/AVG/DDSketch/HLL)."""
+        """Create an incremental rollup materialized view (COUNT/SUM/MIN/MAX/AVG/DDSketch/HLL)."""
         if bucket_secs is None and time_bucket_ns is None:
             raise ValueError("provide either 'bucket_secs' or 'time_bucket_ns'")
         body: Dict[str, Any] = {
@@ -1850,7 +1850,7 @@ class TrajectClient:
         return self._req("POST", "/api/v1/streaming/rollups", body)
 
     def list_rollup_views(self, *, tenant_id: Optional[str] = None) -> Dict[str, Any]:
-        """List O(1) incremental rollup materialized views visible to the caller's tenant scope."""
+        """List incremental rollup materialized views visible to the caller's tenant scope."""
         path = "/api/v1/streaming/rollups"
         if tenant_id is not None:
             path += f"?tenant_id={urllib.parse.quote(tenant_id, safe='')}"
@@ -1864,7 +1864,7 @@ class TrajectClient:
         end_ns: Optional[int] = None,
         tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Query an O(1) incremental rollup materialized view over an optional [start_ns, end_ns] range."""
+        """Query an incremental rollup materialized view over an optional [start_ns, end_ns] range."""
         name_enc = _encode_path_segment(name, "rollup view name")
         params: List[str] = []
         if start_ns is not None:
@@ -1883,7 +1883,7 @@ class TrajectClient:
         tenant_id: Optional[str] = None,
         if_exists: bool = False,
     ) -> Dict[str, Any]:
-        """Drop an O(1) incremental rollup materialized view."""
+        """Drop an incremental rollup materialized view."""
         name_enc = _encode_path_segment(name, "rollup view name")
         params: List[str] = []
         if tenant_id is not None:

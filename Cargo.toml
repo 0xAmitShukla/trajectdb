@@ -68,6 +68,12 @@ name = "e2e_tra337_matches_budget_alloc"
 path = "tests/e2e_tra337_matches_budget_alloc.rs"
 required-features = ["full"]
 
+# Asserts that a process-global decoded-span counter stays at 0, so no other test may share it.
+[[test]]
+name = "e2e_tra337_index_path_control_10k"
+path = "tests/e2e_tra337_index_path_control_10k.rs"
+required-features = ["full"]
+
 [[test]]
 name = "e2e_tra42_edge_checkpoint_dir_fsync"
 path = "tests/e2e_tra42_edge_checkpoint_dir_fsync.rs"
@@ -75,6 +81,29 @@ path = "tests/e2e_tra42_edge_checkpoint_dir_fsync.rs"
 [[test]]
 name = "e2e_tra96_ch_tcp_memory_bound"
 path = "tests/e2e_tra96_ch_tcp_memory_bound.rs"
+required-features = ["full"]
+
+# Raises the process-wide open-file limit for 3,000 client sockets.
+[[test]]
+name = "fd_budget_low_nofile"
+path = "tests/fd_budget_low_nofile.rs"
+required-features = ["full"]
+
+# Raises the process-wide open-file limit for 16,384 client sockets. Ignored by default.
+[[test]]
+name = "http_admission_burst"
+path = "tests/http_admission_burst.rs"
+required-features = ["full"]
+
+# Lowers the process-wide open-file limit.
+[[test]]
+name = "open_file_limit_library"
+path = "tests/open_file_limit_library.rs"
+required-features = ["full"]
+
+[[test]]
+name = "rollup_record_memory_bound"
+path = "tests/rollup_record_memory_bound.rs"
 required-features = ["full"]
 
 # Examples that use full-engine modules. The edge-only build
@@ -215,6 +244,7 @@ full = [
     "dep:sha2",
     "dep:getrandom",
     "dep:rustls",
+    "dep:ring",
     "dep:arrow-array",
     "dep:arrow-schema",
     "dep:arrow-ipc",
@@ -229,7 +259,11 @@ edge = []
 # Core storage engine, WAL, Merkle-DAG, columnar shredded store, BM25, HNSW, SQL/ATQL parser/executor,
 # RLVR engine, and Raft consensus are built from scratch in Rust. External crates provide
 # AES-256-GCM + HKDF-SHA256 (default TAE2 envelope), the rustls + ring TLS 1.3/mTLS stack,
-# Zstandard compression, and Apache Arrow IPC + Zstd Parquet v2 interoperability.
+# PBKDF2-HMAC-SHA256 for passphrase keys (ring::pbkdf2; `ring` is the same crate rustls already
+# links, so the lockfile gains no package), Zstandard compression, and Apache Arrow IPC + Zstd
+# Parquet v2 interoperability. The edge build has no external crates and derives PBKDF2 with the
+# in-tree src/crypto/blake3.rs implementation, which a full-build differential test checks
+# against ring.
 # In-tree implementations (src/crypto/, src/security/), not taken from external crates, are also on
 # production paths: ML-KEM-768, X25519, RSA (OIDC RS256 verification), XChaCha20-Poly1305, BLAKE3,
 # ML-DSA-65, Ed25519 and ECDSA P-256/P-384. The preferred TLS 1.3 key-exchange group,
@@ -240,6 +274,8 @@ hkdf = { version = "0.12", optional = true }
 sha2 = { version = "0.10", optional = true }
 getrandom = { version = "0.2", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+# Same version rustls resolves; used directly only for ring::pbkdf2 (src/crypto/blake3.rs).
+ring = { version = "0.17.14", default-features = false, optional = true }
 arrow-array = { version = "60", optional = true }
 arrow-schema = { version = "60", optional = true }
 arrow-ipc = { version = "60", optional = true }
@@ -250,6 +286,8 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], op
 
 [dev-dependencies]
 rcgen = "0.13"
+# Test-only oracle for the SQL regex functions (tests/regex_crate_differential.rs).
+regex = "1"
 
 [profile.test]
 opt-level = 1

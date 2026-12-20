@@ -1,5 +1,5 @@
 {
-  "benchmark": "TPC-H SF10.0 (22 Queries)",
+  "benchmark": "Derived from TPC-H SF10.0 (22 Queries)",
   "scale_factor": 10.0,
   "q11_fraction": 1e-05,
   "duckdb_version": "2.0.1",

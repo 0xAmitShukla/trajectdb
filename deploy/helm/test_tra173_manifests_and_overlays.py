@@ -150,6 +150,64 @@ class TestLocalDevOverlayInsecureBind(unittest.TestCase):
     def test_tls_install_ignores_allow_insecure_bind(self):
         self.assertNotIn("--allow-insecure-bind", self._render("--set", "allowInsecureBind=true"))
 
+    def _allowed_hosts(self, rendered):
+        config = self._workload(rendered, "ConfigMap", "trajectdb-config")
+        match = re.search(r'(?m)^  TRAJECTDB_ALLOWED_HOSTS: "([^"]*)"$', config)
+        return match.group(1).split(",") if match else None
+
+    def test_local_dev_overlay_allowlists_in_cluster_hosts(self):
+        # Without API keys a server rejects non-loopback Host headers unless allowlisted, so the
+        # coordinator's forwarded writes need the shard FQDNs exactly as it sends them.
+        hosts = self._allowed_hosts(self._render("-f", str(LOCAL_DEV), "--namespace", "trajectdb-dev"))
+        self.assertIsNotNone(hosts, "local-dev ConfigMap lacks TRAJECTDB_ALLOWED_HOSTS")
+        # Loopback names without a port: once the list is set, a 0.0.0.0 listener accepts only listed
+        # hosts, and kubectl port-forward sends Host 127.0.0.1:<local port> or localhost:<local port>.
+        for loopback in ("localhost", "127.0.0.1", "[::1]"):
+            self.assertIn(loopback, hosts)
+        for expected in (
+            "trajectdb-shard-0.trajectdb-shards.trajectdb-dev.svc.cluster.local:4318",
+            "trajectdb-shard-0.trajectdb-shards.trajectdb-dev.svc.cluster.local",
+            "trajectdb.trajectdb-dev.svc.cluster.local:4318",
+            "trajectdb:4318",
+        ):
+            self.assertIn(expected, hosts)
+        self.assertNotIn("*", hosts)
+        # <svc>.<namespace> can be a public domain name (namespace "app", "io", ...): never listed.
+        for short in ("trajectdb.trajectdb-dev", "trajectdb.trajectdb-dev:4318"):
+            self.assertNotIn(short, hosts)
+        self.assertFalse(any("readers" in h for h in hosts), "reader names are never listed")
+
+    def test_allowed_hosts_follow_the_shard_count(self):
+        hosts = self._allowed_hosts(self._render(
+            "-f", str(LOCAL_DEV), "--namespace", "dev", "--set", "shards.replicas=3",
+        ))
+        for i in range(3):
+            self.assertIn(f"trajectdb-shard-{i}.trajectdb-shards.dev.svc.cluster.local:4318", hosts)
+        self.assertNotIn("trajectdb-shard-3.trajectdb-shards.dev.svc.cluster.local:4318", hosts)
+
+    def test_local_dev_readers_also_accept_their_pod_ip(self):
+        # The coordinator calls readers by pod IP and sends it as Host.
+        out = self._render("-f", str(LOCAL_DEV), "--namespace", "trajectdb-dev", "--set", "readers.enabled=true")
+        readers = self._workload(out, "StatefulSet", "trajectdb-readers")
+        self.assertRegex(readers, r"(?m)^\s+- name: POD_IP\n\s+valueFrom:\n\s+fieldRef:\n\s+fieldPath: status\.podIP$")
+        match = re.search(r'(?m)^\s+- name: TRAJECTDB_ALLOWED_HOSTS\n\s+value: "([^"]*)"$', readers)
+        self.assertIsNotNone(match, "local-dev reader pods lack their own TRAJECTDB_ALLOWED_HOSTS")
+        hosts = match.group(1).split(",")
+        for expected in ("$(POD_IP):4318", "[$(POD_IP)]:4318", "127.0.0.1", "trajectdb.trajectdb-dev.svc.cluster.local:4318"):
+            self.assertIn(expected, hosts)
+        # POD_IP must be defined before the variable that expands it.
+        self.assertLess(readers.index("name: POD_IP"), readers.index("name: TRAJECTDB_ALLOWED_HOSTS"))
+
+    def test_authenticated_readers_get_no_pod_ip_allowlist(self):
+        out = self._render("-f", str(LOCAL_DEV), "--set", "readers.enabled=true", "--set", "auth.enabled=true")
+        readers = self._workload(out, "StatefulSet", "trajectdb-readers")
+        self.assertNotIn("TRAJECTDB_ALLOWED_HOSTS", readers)
+        self.assertNotIn("status.podIP", readers)
+
+    def test_authenticated_installs_set_no_host_allowlist(self):
+        self.assertIsNone(self._allowed_hosts(self._render()))
+        self.assertIsNone(self._allowed_hosts(self._render("-f", str(LOCAL_DEV), "--set", "auth.enabled=true")))
+
 
 @unittest.skipUnless(shutil.which("helm"), "helm CLI not installed")
 class TestChartServicesSecretsAndAlerts(unittest.TestCase):
@@ -202,7 +260,7 @@ class TestChartServicesSecretsAndAlerts(unittest.TestCase):
         self.assertIn('  TRAJECTDB_S3_CA_CERT: "/etc/trajectdb/object-store-ca/ca.crt"\n', config)
         for kind, name in (
             ("StatefulSet", "trajectdb-shard"),
-            ("Deployment", "trajectdb-readers"),
+            ("StatefulSet", "trajectdb-readers"),
             ("Deployment", "trajectdb-compactor"),
             ("CronJob", "trajectdb-gc"),
             ("Deployment", "trajectdb-pg-mirror"),

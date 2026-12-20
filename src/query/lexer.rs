@@ -1,5 +1,7 @@
 //! Lexer for SQL + ATQL (Agent Trajectory Query Language).
 
+use std::cell::Cell;
+
 use crate::error::{DbError, Result};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,15 +47,56 @@ pub enum Token {
 ///   while explicit `E'...'` decodes backslash escapes).
 /// - [`SqlDialect::ClickHouse`]: ClickHouse SQL single-quoted `'...'` literals decode ClickHouse
 ///   backslash escapes (`\\`, `\'`, `\"`, `\n`, `\t`, `\r`, `\0`, `\b`, `\f`, `\a`, `\v`, `\e`,
-///   `\xHH`) in addition to `''` doubling, while preserving unknown `\c` pairs (e.g. `\.`, `\_`,
-///   `\%`) as literal `\c`. Note: because TrajectDB strings are UTF-8, `\x80`–`\xFF` map to Unicode
-///   scalar values `U+0080`..`U+00FF` rather than raw non-UTF-8 bytes (differing from ClickHouse's
-///   byte-oriented `ReadHelpers::readQuotedStringInto` for high bytes).
+///   `\xHH`) in addition to `''` doubling. As in ClickHouse, a backslash before `/`, `=`, a
+///   backtick or an ASCII control character (bytes `0x00`..`0x1F`) is dropped, `\N` decodes to an
+///   empty string, and every other `\c` pair (e.g. `\.`, `\_`, `\%`) is kept as literal `\c`. A
+///   `\x` not followed by two hex digits is a syntax error. Note: because TrajectDB strings are
+///   UTF-8, `\x80`–`\xFF` map to Unicode scalar values `U+0080`..`U+00FF` rather than raw
+///   non-UTF-8 bytes (differing from ClickHouse's byte-oriented
+///   `ReadHelpers::readQuotedStringInto` for high bytes). While a replicated log entry is applied
+///   (and under `LegacyClickHouseEscapes`), the earlier rules apply instead: the backslash is
+///   kept before `/`, `=`, a backtick, a control character and `N`, and a `\x` without two hex
+///   digits stays as typed, so committed entries decode the same way on every version (`TRA-21`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SqlDialect {
     #[default]
     Standard,
     ClickHouse,
+}
+
+thread_local! {
+    static LEGACY_CLICKHOUSE_ESCAPES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Scope guard: while it lives, this thread lexes ClickHouse string literals with the escape
+/// rules that replicas use while applying a replicated log entry (see
+/// [`SqlDialect::ClickHouse`]). The Multi-Raft leader uses it to refuse a write whose literals
+/// would decode differently there.
+pub(crate) struct LegacyClickHouseEscapes {
+    prev: bool,
+}
+
+impl LegacyClickHouseEscapes {
+    pub(crate) fn enter() -> Self {
+        Self {
+            prev: LEGACY_CLICKHOUSE_ESCAPES.replace(true),
+        }
+    }
+}
+
+impl Drop for LegacyClickHouseEscapes {
+    fn drop(&mut self) {
+        LEGACY_CLICKHOUSE_ESCAPES.set(self.prev);
+    }
+}
+
+/// `true` when ClickHouse literals are lexed with the earlier escape rules: under
+/// [`LegacyClickHouseEscapes`], or while this thread applies a replicated entry (Raft apply
+/// determinism: an entry an older version committed decodes the same way on every replica).
+fn legacy_clickhouse_escapes() -> bool {
+    LEGACY_CLICKHOUSE_ESCAPES.get()
+        || crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
 }
 
 /// Scan a ClickHouse quoted literal starting at byte offset `start` (`sql.as_bytes()[start] == quote`)
@@ -95,6 +138,8 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
     let len = bytes.len();
     let mut i = 0usize;
     let mut tokens = Vec::new();
+    // Earlier ClickHouse escape rules while a replicated entry is applied (`TRA-21`).
+    let legacy_ch = dialect == SqlDialect::ClickHouse && legacy_clickhouse_escapes();
 
     while i < len {
         let b = bytes[i];
@@ -352,9 +397,12 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
             // Single-quoted and double-quoted literals:
             // - Under `SqlDialect::ClickHouse`, single-quoted `'...'` literals interpret ClickHouse
             //   backslash escapes (`\\`, `\'`, `\"`, `\n`, `\t`, `\r`, `\0`, `\b`, `\f`, `\a`,
-            //   `\v`, `\e`, `\xHH`) plus `''` doubling, keeping any other `\c` verbatim (`\.`, `\_`,
-            //   `\%`). Note: `\x80`–`\xFF` decode to Unicode scalars `U+0080`..`U+00FF` in UTF-8
-            //   strings rather than raw non-UTF-8 bytes (`TRA-21`).
+            //   `\v`, `\e`, `\xHH`) plus `''` doubling, drop the backslash before `/`, `=`, a
+            //   backtick or an ASCII control character, read `\N` as an empty string, refuse a
+            //   `\x` without two hex digits, and keep any other `\c` verbatim (`\.`, `\_`, `\%`).
+            //   Note: `\x80`–`\xFF` decode to Unicode scalars `U+0080`..`U+00FF` in UTF-8
+            //   strings rather than raw non-UTF-8 bytes. Replicated apply keeps the earlier rules
+            //   (`legacy_ch`, see `SqlDialect::ClickHouse`) (`TRA-21`).
             // - Under `SqlDialect::Standard` (PGwire, REST, default), `standard_conforming_strings = on`:
             //   backslash is an ordinary literal character and only doubled quotes (`''`/`""`) escape.
             b'\'' | b'"' => {
@@ -426,6 +474,25 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
                                 let lo = (bytes[i + 2] as char).to_digit(16).unwrap();
                                 s.push(((hi << 4) | lo) as u8 as char);
                                 i += 3;
+                            }
+                            // ClickHouse reads the two bytes after `\x` as hex digits, so
+                            // `'\x4'` (the closing quote taken as a digit) is a syntax error
+                            // there. Any `\x` without two hex digits is refused.
+                            b'x' if !legacy_ch => {
+                                return Err(DbError::QueryParse(
+                                    "invalid \\x escape in string literal: expected two hex digits"
+                                        .into(),
+                                ));
+                            }
+                            // ClickHouse reads `\N` (the text form of NULL) as an empty string.
+                            b'N' if !legacy_ch => {
+                                i += 1;
+                            }
+                            // ClickHouse drops the backslash before `/`, `=`, a backtick and an
+                            // ASCII control character (bytes 0x00..=0x1F, e.g. a raw TAB).
+                            c @ (b'/' | b'=' | b'`' | 0x00..=0x1F) if !legacy_ch => {
+                                s.push(c as char);
+                                i += 1;
                             }
                             _ => {
                                 // ClickHouse preserves unknown `\c` verbatim (e.g. `\.`, `\_`, `\%`).
@@ -547,4 +614,92 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
     }
     tokens.push(Token::Eof);
     Ok(tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first token of `sql` lexed as ClickHouse SQL, which must be a string literal.
+    fn ch_literal(sql: &str) -> Result<String> {
+        let tokens = tokenize_query_with_dialect(sql, SqlDialect::ClickHouse)?;
+        match tokens.into_iter().next() {
+            Some(Token::StringLit(s)) => Ok(s),
+            other => panic!("`{sql}`: expected a string literal, got {other:?}"),
+        }
+    }
+
+    /// TRA-21: the escapes a real ClickHouse 24.8 server decodes unlike a kept `\c` pair: `\/`,
+    /// `\=` and backslash-backtick give the bare character, a backslash before TAB (or any other
+    /// ASCII control character) gives that character, `\N` gives an empty string, and a `\x`
+    /// without two hex digits is a syntax error. Every other pair keeps its backslash.
+    #[test]
+    fn tra21_clickhouse_escapes_decode_like_clickhouse() {
+        for (sql, want) in [
+            (r"'\/'", "/"),
+            (r"'\='", "="),
+            ("'\\`'", "`"),
+            ("'\\\t'", "\t"),
+            ("'a\\\u{1}b'", "a\u{1}b"),
+            (r"'\N'", ""),
+            (r"'a\Nb'", "ab"),
+            (r"'\_'", r"\_"),
+            (r"'\%'", r"\%"),
+            (r"'\.'", r"\."),
+            (r"'\1'", r"\1"),
+            (r"'\n'", "\n"),
+            (r"'\x41'", "A"),
+            (r"'it\'s'", "it's"),
+        ] {
+            assert_eq!(ch_literal(sql).unwrap(), want, "`{sql}`");
+        }
+        for sql in [r"'\x4'", r"'\x'", r"'\xZZ'", r"'\x4g'"] {
+            let err = ch_literal(sql).expect_err(sql);
+            assert!(err.to_string().contains("\\x escape"), "`{sql}`: {err}");
+        }
+    }
+
+    /// TRA-21 control: Standard SQL keeps every backslash in a plain literal.
+    #[test]
+    fn tra21_standard_literals_keep_every_backslash() {
+        for sql in [r"'\/'", r"'\N'", "'\\`'", "'\\\t'", r"'\x4'"] {
+            let tokens = tokenize_query(sql).unwrap();
+            assert_eq!(
+                tokens[0],
+                Token::StringLit(sql[1..sql.len() - 1].to_string()),
+                "`{sql}`"
+            );
+        }
+    }
+
+    /// TRA-21: while a replicated log entry is applied, and under `LegacyClickHouseEscapes`, the
+    /// earlier rules hold, so an entry an older version committed decodes the same way on every
+    /// replica. Dropping the guard restores the current rules.
+    #[test]
+    fn tra21_replicated_apply_keeps_the_earlier_clickhouse_rules() {
+        let earlier = [
+            (r"'\/'", r"\/"),
+            (r"'\='", r"\="),
+            ("'\\`'", "\\`"),
+            ("'\\\t'", "\\\t"),
+            (r"'\N'", r"\N"),
+            (r"'\x4'", r"\x4"),
+            (r"'\x41'", "A"),
+            (r"'\_'", r"\_"),
+        ];
+        {
+            let _legacy = LegacyClickHouseEscapes::enter();
+            for (sql, want) in earlier {
+                assert_eq!(ch_literal(sql).unwrap(), want, "legacy guard: `{sql}`");
+            }
+        }
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            for (sql, want) in earlier {
+                assert_eq!(ch_literal(sql).unwrap(), want, "replicated apply: `{sql}`");
+            }
+        }
+        assert_eq!(ch_literal(r"'\/'").unwrap(), "/");
+        assert!(ch_literal(r"'\x4'").is_err());
+    }
 }

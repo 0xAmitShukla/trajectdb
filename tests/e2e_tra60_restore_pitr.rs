@@ -757,6 +757,11 @@ fn tra60_docs_state_one_shot_pitr_budget() {
     assert!(pitr.contains("the default <data_dir>/backups rejects the source"));
     let best = include_str!("../docs/guides/best-practices.md");
     assert!(!best.contains("within that window"));
+    // The retention window: plain PITR reaches back to the latest pruning flush, older targets
+    // need BASE, and object-store-primary backups are not a BASE recovery path.
+    assert!(best.contains("reaches back only to the most recent flush that could prune it"));
+    assert!(best.contains("backup-restore-pitr.md#pitr-from-a-retained-backup"));
+    assert!(pitr.contains("`RESTORE PITR ... BASE` is not a supported recovery path for its backups"));
     let deploy = include_str!("../docs/operations/production-deployment.md");
     assert!(!deploy.contains("configurable retention window"));
     let sql = include_str!("../docs/sql/statements-maintenance.md");

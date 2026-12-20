@@ -1,0 +1,630 @@
+//! Apply levels for Multi-Raft log entries.
+//!
+//! Each replica of a shard runs every committed log entry against its own copy of the data.
+//! During a rolling upgrade, replicas run different builds. An apply level names one set of
+//! apply semantics, so that a committed entry means the same thing on every build that accepts
+//! it:
+//!
+//! - The leader stamps each log entry with the level it was proposed under, in the
+//!   `apply_level` key of the log envelope (next to `purge_floor_ns`).
+//! - A replica halts before an entry whose level it does not support, instead of applying it
+//!   under other rules. Its applied index stays below the entry, `/readyz` reports 503 and the
+//!   shard status shows the error, as for an unknown command.
+//! - A replica refuses to open a shard whose recorded level (`apply_level.state` in the shard's
+//!   directory) it does not support, before it opens the shard's Raft log. It also refuses a
+//!   snapshot that carries such a level, before it installs anything, and reports the refusal in
+//!   its log and, unless its apply is halted, in the shard status.
+//! - Each chunk of the snapshot a shard writes when it compacts its log carries the shard's
+//!   level in the same `apply_level` key. Followers keep the received chunk bytes, so a
+//!   snapshot a follower passes on after it becomes leader keeps the level it was taken at.
+//! - An entry or snapshot with no level was written by a build that predates apply levels. It is
+//!   read as level 1 ([`APPLY_LEVEL_UNSTAMPED`]).
+//! - Every reply to a Raft RPC and every shard status advertises the range of levels the replica
+//!   supports (`apply_level_min`, `apply_level_max`), next to `supported_ops`. A replica that
+//!   advertises `supported_ops` but no range predates apply levels and applies level-1 entries
+//!   the same way; [`peer_apply_level_max`] counts it as level 1. A replica that advertises
+//!   neither skips commands it does not know; it counts as level 0 and supports no level.
+//!
+//! | Level | Meaning |
+//! |-------|---------|
+//! | 1 | The apply semantics of this release. Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`). |
+//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
+//!
+//! The leader stamps the shard's recorded level. Rules for later levels:
+//!
+//! - A shard may adopt a level above 1 only after its leader has applied its no-op for the
+//!   current term and every voter has reported, in a reply received in that term, that it
+//!   supports the level (`ShardRaftGroup::check_voters_support_apply_level`). A voter that is
+//!   down delays the adoption; it does not block ordinary writes.
+//! - A build with `APPLY_LEVEL_MIN = k` refuses to open a shard whose recorded level is below
+//!   `k`, and halts on an entry stamped below `k`. Raising the minimum one release after a level
+//!   is adopted lets the code for older levels be removed.
+//! - A new field in the payload of an existing command that changes what apply does (for
+//!   example a new key in a replicated span or score) belongs to a level as well, because the
+//!   op name does not show it. Below that level the shard leader removes the field, or refuses
+//!   the proposal with a retryable error, in its propose path after it decodes the command.
+//!   Coordinators encode payloads without knowing the shard's level, so the payload encoders
+//!   cannot make this check.
+//!
+//! In-process tests can run replicas of builds with different highest levels side by side, for
+//! example a replica of the previous release next to replicas of the candidate:
+//! `ShardRaftConfig::apply_level_max_override` replaces [`APPLY_LEVEL_MAX`] for one shard group.
+//! While that group opens, applies entries, installs snapshots, answers Raft RPCs and checks
+//! voter support, it holds a [`SupportedApplyLevelScope`] with its value, so every level check
+//! and every advertised range on that thread uses it. Group code on any other path that checks
+//! or advertises a level must enter that scope or take the group's level explicitly
+//! ([`supported_apply_level_max`]). The override accepts values from [`APPLY_LEVEL_MIN`] to one
+//! level above [`APPLY_LEVEL_MAX`]; the group refuses to open with any other value. No
+//! command-line flag or configuration key sets the override; without it a replica uses
+//! [`APPLY_LEVEL_MAX`].
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::codec::json::JsonValue;
+use crate::error::{DbError, Result};
+
+/// Lowest apply level this build applies.
+pub const APPLY_LEVEL_MIN: u32 = 1;
+
+/// Highest apply level this build applies. An entry, snapshot or shard directory above it is
+/// refused.
+pub const APPLY_LEVEL_MAX: u32 = 1;
+
+/// Level of a log entry or snapshot that carries no `apply_level` key, i.e. one written by a
+/// build that predates apply levels.
+pub const APPLY_LEVEL_UNSTAMPED: u32 = 1;
+
+/// First level at which Multi-Raft apply scales a fixed-unit interval by a fractional
+/// multiplier exactly and refuses a fractional multiplier on a calendar interval.
+pub const LEVEL_EXACT_INTERVAL_MULTIPLIER: u32 = 2;
+
+/// First level at which Multi-Raft apply evaluates a NULL INTERVAL count, or a nonnumeric count
+/// of a fixed unit, to NULL instead of one unit.
+pub const LEVEL_INTERVAL_COUNT_CHECKS: u32 = 2;
+
+/// First level at which Multi-Raft apply checks function names in `MATERIALIZED` and `ALIAS`
+/// column expressions and in analytics command operands.
+pub const LEVEL_ADDED_FUNCTION_CHECKS: u32 = 2;
+
+/// First level at which Multi-Raft apply runs the group key and aggregate argument check of an
+/// incremental materialized view body.
+pub const LEVEL_MV_BODY_CHECKS: u32 = 2;
+
+/// First level at which Multi-Raft apply refuses undecodable `Array`, `Tuple` and `Map` text in
+/// inserted and updated values. Below it, an SQL entry whose leader stamped it with
+/// `strict_write_values` (every peer advertised that capability) is checked the same way.
+pub const LEVEL_STRICT_CONTAINER_TEXT: u32 = 2;
+
+/// First level at which Multi-Raft apply builds the numeric index of an `IN (subquery)` set for a
+/// declared column operand of a DML statement, as a direct statement does: an `Int64` 500 then
+/// matches the text '500.0', and a `String` '500' matches the number 500. Below it, apply builds
+/// the index only for a dynamic operand.
+pub const LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX: u32 = 2;
+
+/// First level at which Multi-Raft apply skips an empty regular expression match that starts
+/// where the previous match ended (`extractAll('aaa-b', '(a*)')` is `['aaa', '', '']`), as a
+/// direct statement does. Below it, every empty match counts.
+pub const LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP: u32 = 2;
+
+/// First level at which a ClickHouse HTTP insert into a table that does not exist reports the
+/// `not_found` error class during Multi-Raft apply. A follower that lacks the table then halts
+/// before the entry instead of recording a client error and skipping the committed rows.
+pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
+
+/// First level at which Multi-Raft apply records a migration record or rollback whose statement
+/// or inverse fails with a deterministic error (an HTTP 5xx reply tagged `deterministic_client`)
+/// and advances on every replica, as for any other recorded client error. The client gets the
+/// statement's error and later writes keep applying (`TRA-15`). It is the lowest level, so every
+/// entry this release applies, an unstamped one included, records such a failure: recording no
+/// longer waits for a higher apply level. A node-local fault (I/O, storage, corruption, a lock,
+/// any error class other than `deterministic_client`, or a locked key ring or read-only replica
+/// named in the reply) still halts apply at every level.
+///
+/// A replica whose outcome differs from the leader's, for example one that stopped part way
+/// through a migration and fails its statement with "already exists" when it applies the entry
+/// again, is reported by the apply results check but not repaired automatically. A replica of an
+/// earlier release halts before such an entry, without applying it, until it is upgraded.
+pub const LEVEL_MIGRATION_STATEMENT_ERRORS: u32 = APPLY_LEVEL_MIN;
+
+/// Key of the apply level in a Multi-Raft log envelope and in a snapshot payload.
+pub const APPLY_LEVEL_LOG_KEY: &str = "apply_level";
+
+/// File in a shard's Raft directory that records the shard's apply level.
+pub const APPLY_LEVEL_STATE_FILE: &str = "apply_level.state";
+
+std::thread_local! {
+    static CURRENT_APPLY_LEVEL: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// RAII scope that sets the apply level of the entry being applied on this thread. Dropping it
+/// restores the enclosing level.
+#[must_use]
+pub struct ApplyLevelScope {
+    prev: Option<u32>,
+}
+
+impl ApplyLevelScope {
+    pub fn enter(level: u32) -> Self {
+        let prev = CURRENT_APPLY_LEVEL.with(|c| c.replace(Some(level)));
+        Self { prev }
+    }
+}
+
+impl Drop for ApplyLevelScope {
+    fn drop(&mut self) {
+        CURRENT_APPLY_LEVEL.with(|c| c.set(self.prev));
+    }
+}
+
+std::thread_local! {
+    static SUPPORTED_APPLY_LEVEL_MAX: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// RAII scope that sets the highest apply level of the replica working on this thread, in place
+/// of [`APPLY_LEVEL_MAX`]. `None` selects [`APPLY_LEVEL_MAX`]. Dropping it restores the enclosing
+/// value. A shard group enters it with `ShardRaftConfig::apply_level_max_override`, which only
+/// in-process tests set.
+#[must_use]
+pub struct SupportedApplyLevelScope {
+    prev: Option<u32>,
+}
+
+impl SupportedApplyLevelScope {
+    pub fn enter(max: Option<u32>) -> Self {
+        let prev = SUPPORTED_APPLY_LEVEL_MAX.with(|c| c.replace(max));
+        Self { prev }
+    }
+}
+
+impl Drop for SupportedApplyLevelScope {
+    fn drop(&mut self) {
+        SUPPORTED_APPLY_LEVEL_MAX.with(|c| c.set(self.prev));
+    }
+}
+
+/// Highest apply level the replica working on this thread applies and advertises: the value of
+/// an enclosing [`SupportedApplyLevelScope`], otherwise [`APPLY_LEVEL_MAX`].
+///
+/// The result is a shard group's highest level only inside that group's scope
+/// (`ShardRaftGroup::supported_apply_level_scope`). On a thread that has not entered it, the
+/// result is the build's [`APPLY_LEVEL_MAX`] and ignores
+/// `ShardRaftConfig::apply_level_max_override`, so a replica with an override would check or
+/// advertise the wrong level there. The same holds for the functions built on it
+/// ([`check_apply_level_supported`], [`parse_apply_level_field`],
+/// [`insert_apply_level_range`]). Group code that checks or advertises a level must either
+/// enter the group's scope first or take the group's level explicitly from
+/// `ShardRaftGroup::apply_level_max`. Prefer the explicit value on peer worker and propose
+/// threads.
+pub fn supported_apply_level_max() -> u32 {
+    SUPPORTED_APPLY_LEVEL_MAX
+        .with(|c| c.get())
+        .unwrap_or(APPLY_LEVEL_MAX)
+}
+
+/// Highest value a highest-level override may take: one level above [`APPLY_LEVEL_MAX`], which is
+/// enough to run a replica of the next release next to replicas of this build.
+const APPLY_LEVEL_OVERRIDE_MAX: u32 = APPLY_LEVEL_MAX + 1;
+
+/// Refuse a highest-level override below [`APPLY_LEVEL_MIN`], where a replica would support no
+/// level at all, or more than one level above [`APPLY_LEVEL_MAX`], where a replica would accept
+/// entries, snapshots and shard directories stamped at levels far past any this build knows.
+/// `None` (no override) is always accepted.
+pub fn check_apply_level_override(max: Option<u32>) -> Result<()> {
+    match max {
+        Some(m) if m < APPLY_LEVEL_MIN => Err(DbError::InvalidArgument(format!(
+            "apply level override {m} is below the lowest apply level this build applies \
+             ({APPLY_LEVEL_MIN})"
+        ))),
+        Some(m) if m > APPLY_LEVEL_OVERRIDE_MAX => Err(DbError::InvalidArgument(format!(
+            "apply level override {m} is above {APPLY_LEVEL_OVERRIDE_MAX}, one level past the \
+             highest apply level this build applies ({APPLY_LEVEL_MAX})"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Level of the entry applied on this thread: the level set by an enclosing [`ApplyLevelScope`],
+/// otherwise [`APPLY_LEVEL_UNSTAMPED`] inside a Multi-Raft entry, otherwise `None`.
+fn scoped_apply_level() -> Option<u32> {
+    CURRENT_APPLY_LEVEL.with(|c| c.get()).or_else(|| {
+        crate::cluster::multi_raft::current_raft_apply_entry().map(|_| APPLY_LEVEL_UNSTAMPED)
+    })
+}
+
+/// Apply level of the Multi-Raft entry applied on this thread, or [`APPLY_LEVEL_MAX`] outside
+/// any entry.
+pub fn current_apply_level() -> u32 {
+    scoped_apply_level().unwrap_or(APPLY_LEVEL_MAX)
+}
+
+/// `true` outside a Multi-Raft entry. Inside one, `true` only when the entry's level is at least
+/// `level`. Use it for a behaviour that Multi-Raft apply adopts at `level`, while statements run
+/// directly, including migration statements, always use it.
+pub fn apply_semantics_at_least(level: u32) -> bool {
+    scoped_apply_level().is_none_or(|l| l >= level)
+}
+
+/// `true` while a statement must keep the behaviour from before the feature that `level`
+/// introduces: inside a Multi-Raft entry stamped below `level`, or, outside any Multi-Raft
+/// entry, while a statement runs through the replicated-apply entry point (a migration
+/// statement). Use it where migration statements keep the earlier behaviour as well.
+pub fn replicated_apply_below(level: u32) -> bool {
+    match scoped_apply_level() {
+        Some(l) => l < level,
+        None => crate::engine::in_replicated_apply(),
+    }
+}
+
+/// Refuse `level` unless this build supports it: it must lie between [`APPLY_LEVEL_MIN`] and
+/// [`supported_apply_level_max`]. `what` names the entry, snapshot or shard directory that
+/// carries the level.
+pub fn check_apply_level_supported(level: u32, what: &str) -> Result<()> {
+    let max = supported_apply_level_max();
+    if level > max {
+        return Err(DbError::InvalidArgument(format!(
+            "{what} requires apply level {level}, but this build supports apply levels \
+             {APPLY_LEVEL_MIN} to {max}; upgrade this replica to a build that \
+             supports level {level}"
+        )));
+    }
+    if level < APPLY_LEVEL_MIN {
+        return Err(DbError::InvalidArgument(format!(
+            "{what} has apply level {level}, below the lowest level this build supports \
+             ({APPLY_LEVEL_MIN}); restore this replica from a snapshot of a current replica"
+        )));
+    }
+    Ok(())
+}
+
+/// Read the apply level of a log envelope or snapshot payload `obj`. A missing key reads as
+/// [`APPLY_LEVEL_UNSTAMPED`]. A present key must be an integer level this build supports;
+/// anything else is an error, never a default.
+pub fn parse_apply_level_field(obj: &JsonValue, what: &str) -> Result<u32> {
+    let level = match obj.get(APPLY_LEVEL_LOG_KEY) {
+        None => APPLY_LEVEL_UNSTAMPED,
+        Some(JsonValue::Int(i)) => u32::try_from(*i).map_err(|_| {
+            DbError::InvalidArgument(format!("{what} has an invalid apply level {i}"))
+        })?,
+        Some(_) => {
+            return Err(DbError::InvalidArgument(format!(
+                "{what} has an invalid apply level: expected an integer"
+            )));
+        }
+    };
+    check_apply_level_supported(level, what)?;
+    Ok(level)
+}
+
+/// `true` when `err` is a refusal from [`check_apply_level_supported`] or
+/// [`parse_apply_level_field`]: a level this build does not support, or a level key it cannot
+/// read. Other decode errors return `false`.
+pub fn is_apply_level_refusal(err: &DbError) -> bool {
+    matches!(err, DbError::InvalidArgument(msg) if msg.contains("apply level"))
+}
+
+/// Add the range of apply levels this build supports ([`APPLY_LEVEL_MIN`] to
+/// [`supported_apply_level_max`]) to a Raft reply or status object.
+pub fn insert_apply_level_range(m: &mut BTreeMap<String, JsonValue>) {
+    m.insert("apply_level_min".into(), JsonValue::Int(i64::from(APPLY_LEVEL_MIN)));
+    m.insert(
+        "apply_level_max".into(),
+        JsonValue::Int(i64::from(supported_apply_level_max())),
+    );
+}
+
+/// Highest apply level a replica reports in a Raft reply or status object, or 0 when it reports
+/// none (a build that predates apply levels).
+pub fn reported_apply_level_max(v: &JsonValue) -> u32 {
+    reported_level(v, "apply_level_max")
+}
+
+/// Lowest apply level a replica reports in a Raft reply or status object, or 0 when it reports
+/// none.
+pub fn reported_apply_level_min(v: &JsonValue) -> u32 {
+    reported_level(v, "apply_level_min")
+}
+
+fn reported_level(v: &JsonValue, key: &str) -> u32 {
+    v.get(key)
+        .and_then(JsonValue::as_u64)
+        .and_then(|l| u32::try_from(l).ok())
+        .unwrap_or(0)
+}
+
+/// Highest apply level a peer supports, judged from a Raft reply `v`: the advertised
+/// `apply_level_max`; otherwise [`APPLY_LEVEL_UNSTAMPED`] when it advertises `supported_ops`
+/// (a build that predates apply levels but halts on commands it does not know); otherwise 0
+/// (a build that skips commands it does not know, which supports no level).
+pub fn peer_apply_level_max(v: &JsonValue) -> u32 {
+    match reported_apply_level_max(v) {
+        0 if v.get("supported_ops").and_then(JsonValue::as_array).is_some() => {
+            APPLY_LEVEL_UNSTAMPED
+        }
+        reported => reported,
+    }
+}
+
+/// Lowest apply level a peer applies, judged from a Raft reply `v`: the advertised
+/// `apply_level_min`; otherwise [`APPLY_LEVEL_UNSTAMPED`] when the peer supports any level by
+/// [`peer_apply_level_max`] (a build that predates apply levels applies level-1 entries);
+/// otherwise 0. A peer applies a level only when it lies between this and
+/// [`peer_apply_level_max`].
+pub fn peer_apply_level_min(v: &JsonValue) -> u32 {
+    match reported_apply_level_min(v) {
+        0 if peer_apply_level_max(v) > 0 => APPLY_LEVEL_UNSTAMPED,
+        reported => reported,
+    }
+}
+
+/// Contents of `apply_level.state` for `level`.
+pub fn encode_apply_level_state(level: u32) -> String {
+    format!("active_level={level}\n")
+}
+
+/// Parse the contents of `apply_level.state`. Lines other than `active_level=` are ignored, so
+/// a later build can add keys.
+pub fn decode_apply_level_state(text: &str) -> Result<u32> {
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("active_level=") {
+            return v.trim().parse::<u32>().map_err(|_| {
+                DbError::Corruption(format!(
+                    "corrupt {APPLY_LEVEL_STATE_FILE} value '{}'",
+                    v.trim()
+                ))
+            });
+        }
+    }
+    Err(DbError::Corruption(format!(
+        "{APPLY_LEVEL_STATE_FILE} has no active_level line"
+    )))
+}
+
+/// Read the apply level recorded at `path`, or `None` when the file does not exist.
+pub fn load_apply_level_state(path: &Path) -> Result<Option<u32>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => decode_apply_level_state(&text).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::json;
+
+    fn obj(text: &str) -> JsonValue {
+        json::parse(text).unwrap()
+    }
+
+    #[test]
+    fn missing_level_reads_as_unstamped_and_supported_levels_parse() {
+        assert_eq!(
+            parse_apply_level_field(&obj(r#"{"op":"noop"}"#), "entry").unwrap(),
+            APPLY_LEVEL_UNSTAMPED
+        );
+        assert_eq!(
+            parse_apply_level_field(&obj(r#"{"op":"noop","apply_level":1}"#), "entry").unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn level_above_max_or_malformed_is_an_error_not_a_default() {
+        let above = format!(r#"{{"op":"noop","apply_level":{}}}"#, APPLY_LEVEL_MAX + 1);
+        let err = parse_apply_level_field(&obj(&above), "entry").unwrap_err();
+        assert!(err.to_string().contains("upgrade this replica"), "{err}");
+        for bad in [
+            r#"{"op":"noop","apply_level":0}"#,
+            r#"{"op":"noop","apply_level":-1}"#,
+            r#"{"op":"noop","apply_level":"1"}"#,
+            r#"{"op":"noop","apply_level":null}"#,
+            r#"{"op":"noop","apply_level":1.5}"#,
+            r#"{"op":"noop","apply_level":4294967297}"#,
+        ] {
+            assert!(
+                parse_apply_level_field(&obj(bad), "entry").is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn level_refusals_are_told_apart_from_other_errors() {
+        let above = format!(r#"{{"apply_level":{}}}"#, APPLY_LEVEL_MAX + 1);
+        for err in [
+            parse_apply_level_field(&obj(&above), "snapshot").unwrap_err(),
+            parse_apply_level_field(&obj(r#"{"apply_level":"1"}"#), "snapshot").unwrap_err(),
+            parse_apply_level_field(&obj(r#"{"apply_level":-1}"#), "snapshot").unwrap_err(),
+            check_apply_level_supported(0, "snapshot").unwrap_err(),
+        ] {
+            assert!(is_apply_level_refusal(&err), "{err}");
+        }
+        assert!(!is_apply_level_refusal(&DbError::Corruption("bad apply level".into())));
+        assert!(!is_apply_level_refusal(&DbError::InvalidArgument(
+            "stream snapshot chunk has an invalid fencing_term".into()
+        )));
+    }
+
+    #[test]
+    fn supported_range_check() {
+        assert!(check_apply_level_supported(APPLY_LEVEL_MIN, "x").is_ok());
+        assert!(check_apply_level_supported(APPLY_LEVEL_MAX, "x").is_ok());
+        assert!(check_apply_level_supported(APPLY_LEVEL_MAX + 1, "x").is_err());
+        assert!(check_apply_level_supported(0, "x").is_err());
+    }
+
+    #[test]
+    fn scope_selects_semantics_by_entry_level() {
+        // Outside any entry: current semantics, highest level.
+        assert_eq!(current_apply_level(), APPLY_LEVEL_MAX);
+        assert!(apply_semantics_at_least(LEVEL_STRICT_CONTAINER_TEXT));
+        assert!(!replicated_apply_below(LEVEL_EXACT_INTERVAL_MULTIPLIER));
+
+        // A migration statement outside Raft: `apply_semantics_at_least` stays current, while
+        // `replicated_apply_below` keeps the earlier behaviour, as before apply levels existed.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(apply_semantics_at_least(LEVEL_STRICT_CONTAINER_TEXT));
+            assert!(replicated_apply_below(LEVEL_EXACT_INTERVAL_MULTIPLIER));
+        }
+
+        // A Multi-Raft entry with no explicit level is an unstamped (level 1) entry.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            assert_eq!(current_apply_level(), APPLY_LEVEL_UNSTAMPED);
+            assert!(!apply_semantics_at_least(LEVEL_STRICT_CONTAINER_TEXT));
+            assert!(replicated_apply_below(LEVEL_EXACT_INTERVAL_MULTIPLIER));
+            {
+                let _level = ApplyLevelScope::enter(2);
+                assert_eq!(current_apply_level(), 2);
+                assert!(apply_semantics_at_least(LEVEL_STRICT_CONTAINER_TEXT));
+                assert!(!replicated_apply_below(LEVEL_EXACT_INTERVAL_MULTIPLIER));
+            }
+            assert_eq!(current_apply_level(), APPLY_LEVEL_UNSTAMPED);
+        });
+        assert_eq!(current_apply_level(), APPLY_LEVEL_MAX);
+    }
+
+    #[test]
+    fn state_file_round_trips_and_rejects_corruption() {
+        assert_eq!(decode_apply_level_state(&encode_apply_level_state(1)).unwrap(), 1);
+        assert_eq!(
+            decode_apply_level_state("future_key=9\nactive_level=3\n").unwrap(),
+            3,
+            "unknown lines are ignored"
+        );
+        assert!(decode_apply_level_state("active_level=x\n").is_err());
+        assert!(decode_apply_level_state("").is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_apply_level_state_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(APPLY_LEVEL_STATE_FILE);
+        assert_eq!(load_apply_level_state(&path).unwrap(), None);
+        std::fs::write(&path, encode_apply_level_state(1)).unwrap();
+        assert_eq!(load_apply_level_state(&path).unwrap(), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_level_follows_what_the_peer_advertises() {
+        let mut m = BTreeMap::new();
+        insert_apply_level_range(&mut m);
+        let v = JsonValue::Object(m);
+        assert_eq!(reported_apply_level_min(&v), APPLY_LEVEL_MIN);
+        assert_eq!(reported_apply_level_max(&v), APPLY_LEVEL_MAX);
+        assert_eq!(peer_apply_level_max(&v), APPLY_LEVEL_MAX);
+        assert_eq!(peer_apply_level_min(&v), APPLY_LEVEL_MIN);
+
+        // Advertises its ops but no range: predates apply levels, applies level 1.
+        let ops_only = obj(r#"{"term":1,"success":true,"supported_ops":["noop"]}"#);
+        assert_eq!(reported_apply_level_max(&ops_only), 0);
+        assert_eq!(reported_apply_level_min(&ops_only), 0);
+        assert_eq!(peer_apply_level_max(&ops_only), APPLY_LEVEL_UNSTAMPED);
+        assert_eq!(peer_apply_level_min(&ops_only), APPLY_LEVEL_UNSTAMPED);
+
+        // Advertises nothing: skips unknown commands, supports no level.
+        let bare = obj(r#"{"term":1,"success":true}"#);
+        assert_eq!(peer_apply_level_max(&bare), 0);
+        assert_eq!(peer_apply_level_min(&bare), 0);
+
+        // An advertised range wins over the ops list.
+        let future = obj(r#"{"supported_ops":["noop"],"apply_level_min":1,"apply_level_max":3}"#);
+        assert_eq!(peer_apply_level_max(&future), 3);
+        assert_eq!(peer_apply_level_min(&future), 1);
+        let raised = obj(r#"{"supported_ops":["noop"],"apply_level_min":2,"apply_level_max":3}"#);
+        assert_eq!(peer_apply_level_min(&raised), 2);
+    }
+
+    /// A highest-level override changes every check and every advertised range on its thread,
+    /// in both directions, and dropping it restores the build's value.
+    #[test]
+    fn supported_level_scope_overrides_the_build_maximum_and_restores_it() {
+        let next = APPLY_LEVEL_MAX + 1;
+        let advertised_max = || {
+            let mut m = BTreeMap::new();
+            insert_apply_level_range(&mut m);
+            reported_apply_level_max(&JsonValue::Object(m))
+        };
+        assert_eq!(supported_apply_level_max(), APPLY_LEVEL_MAX);
+        assert!(check_apply_level_supported(next, "entry").is_err());
+        let stamped_next = format!(r#"{{"op":"noop","apply_level":{next}}}"#);
+        {
+            // A replica of a build whose highest level is one above this build's.
+            let _newer = SupportedApplyLevelScope::enter(Some(next));
+            assert_eq!(supported_apply_level_max(), next);
+            assert_eq!(advertised_max(), next);
+            assert!(check_apply_level_supported(next, "entry").is_ok());
+            assert_eq!(parse_apply_level_field(&obj(&stamped_next), "entry").unwrap(), next);
+            let err = check_apply_level_supported(next + 1, "entry").unwrap_err();
+            assert!(is_apply_level_refusal(&err), "{err}");
+            assert!(err.to_string().contains(&format!("to {next}")), "{err}");
+            {
+                // `None` selects this build's value again, inside the override.
+                let _build = SupportedApplyLevelScope::enter(None);
+                assert_eq!(supported_apply_level_max(), APPLY_LEVEL_MAX);
+                assert!(check_apply_level_supported(next, "entry").is_err());
+            }
+            assert_eq!(supported_apply_level_max(), next);
+        }
+        assert_eq!(supported_apply_level_max(), APPLY_LEVEL_MAX);
+        assert_eq!(advertised_max(), APPLY_LEVEL_MAX);
+        assert!(parse_apply_level_field(&obj(&stamped_next), "entry").is_err());
+        {
+            // A replica capped at the lowest level refuses every level above it.
+            let _capped = SupportedApplyLevelScope::enter(Some(APPLY_LEVEL_MIN));
+            assert_eq!(advertised_max(), APPLY_LEVEL_MIN);
+            assert!(check_apply_level_supported(APPLY_LEVEL_MIN, "entry").is_ok());
+            assert!(check_apply_level_supported(APPLY_LEVEL_MIN + 1, "entry").is_err());
+        }
+        assert!(check_apply_level_override(None).is_ok());
+        assert!(check_apply_level_override(Some(APPLY_LEVEL_MIN)).is_ok());
+        assert!(check_apply_level_override(Some(next)).is_ok());
+        let err = check_apply_level_override(Some(APPLY_LEVEL_MIN - 1)).unwrap_err();
+        assert!(err.to_string().contains("apply level"), "{err}");
+        // An override may simulate at most the next release, so it cannot open a fence for
+        // levels far past this build's.
+        assert_eq!(APPLY_LEVEL_OVERRIDE_MAX, next);
+        for far in [next + 1, u32::MAX] {
+            let err = check_apply_level_override(Some(far)).unwrap_err();
+            assert!(is_apply_level_refusal(&err), "{err}");
+            assert!(err.to_string().contains(&format!("override {far}")), "{err}");
+        }
+    }
+
+    /// Every level this build applies records migration statement errors
+    /// ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`): recording no longer waits for a higher
+    /// apply level, so an unstamped entry, a level-1 entry and an entry of the next release all
+    /// record a deterministic migration failure instead of halting. Raising the constant would
+    /// bring back the permanent apply halt this ticket removed.
+    #[test]
+    fn migration_statement_errors_are_recorded_at_every_supported_level() {
+        let highest = supported_apply_level_max();
+        assert_eq!(highest, APPLY_LEVEL_MAX);
+        assert!(
+            check_apply_level_supported(LEVEL_MIGRATION_STATEMENT_ERRORS, "entry").is_ok(),
+            "this build must apply an entry stamped at LEVEL_MIGRATION_STATEMENT_ERRORS"
+        );
+        let _next = SupportedApplyLevelScope::enter(Some(APPLY_LEVEL_OVERRIDE_MAX));
+        for level in APPLY_LEVEL_MIN..=supported_apply_level_max() {
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+                let _level = ApplyLevelScope::enter(level);
+                assert!(
+                    apply_semantics_at_least(LEVEL_MIGRATION_STATEMENT_ERRORS),
+                    "an entry at level {level} must record migration statement errors"
+                );
+            });
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 8, || {
+            assert_eq!(current_apply_level(), APPLY_LEVEL_UNSTAMPED);
+            assert!(
+                apply_semantics_at_least(LEVEL_MIGRATION_STATEMENT_ERRORS),
+                "an unstamped entry must record migration statement errors"
+            );
+        });
+    }
+}

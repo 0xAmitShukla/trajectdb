@@ -2,7 +2,7 @@
 //!
 //! Exposes the full TrajectDB SQL/ATQL, Merkle-DAG, Eval LSM, FST full-text, and disk-paged
 //! IVF-RaBitQ vector engine directly in-process via `libtrajectdb.{dylib,so,dll}` with zero
-//! server processes, zero network hops, and zero additional crate dependencies (`0 CVEs`).
+//! server processes, zero network hops, and zero additional crate dependencies.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -535,7 +535,11 @@ pub unsafe extern "C" fn trajectdb_build_ivf_json(
     }
 }
 
-/// Search the disk-paged `.tivf` (or HNSW fallback) vector index in-process.
+/// Search the disk-paged `.tivf` (or HNSW fallback) vector index in-process. The response's
+/// `index` (repeated as `index_used`) is `ivf` for the `.tivf` index, or `hnsw` when none is
+/// attached and the in-memory HNSW index answered; `degraded_reason` says why when the answer
+/// did not come from an IVF index in good condition. With `"require_index":"ivf"` the call
+/// returns NULL with an error instead of an HNSW answer.
 ///
 /// # Safety
 /// `handle` must be live and `req_json` must be a valid NUL-terminated UTF-8 C string.
@@ -578,7 +582,30 @@ pub unsafe extern "C" fn trajectdb_vector_search_json(
             .unwrap_or(0)
             .max(0) as usize;
         let tenant_id = obj.get("tenant_id").and_then(|v| v.as_str());
-        let (hits, stats) = h.db_ref()?.search_vector_ivf(&q, k, nprobe, tenant_id)?;
+        // `"ivf"` refuses an answer from the HNSW fallback when no IVF index is attached.
+        let require_ivf = match obj.get("require_index") {
+            None | Some(JsonValue::Null) => false,
+            Some(JsonValue::String(s)) if s.trim().eq_ignore_ascii_case("ivf") => true,
+            Some(_) => {
+                return Err(DbError::InvalidArgument(
+                    "require_index must be \"ivf\" when present".into(),
+                ));
+            }
+        };
+        let db = h.db_ref()?;
+        let Some(outcome) = db.search_vector_index(&q, k, nprobe, tenant_id, require_ivf)? else {
+            let reason = db.ivf_unavailable_reason()?.unwrap_or("ivf_not_attached");
+            return Err(DbError::NotFound(format!(
+                "IVF vector index unavailable ({reason}); require_index is \"ivf\", so the search \
+                 was not answered from HNSW"
+            )));
+        };
+        let crate::engine::VectorSearchOutcome {
+            hits,
+            stats,
+            index,
+            degraded_reason,
+        } = outcome;
 
         let hits_json: Vec<JsonValue> = hits
             .into_iter()
@@ -613,6 +640,13 @@ pub unsafe extern "C" fn trajectdb_vector_search_json(
         let mut out = BTreeMap::new();
         out.insert("hits".into(), JsonValue::Array(hits_json));
         out.insert("stats".into(), JsonValue::Object(st));
+        out.insert("index".into(), JsonValue::String(index.as_str().into()));
+        // `index_used` repeats `index` for callers written against the earlier field name.
+        out.insert("index_used".into(), JsonValue::String(index.as_str().into()));
+        out.insert(
+            "degraded_reason".into(),
+            degraded_reason.map_or(JsonValue::Null, |r| JsonValue::String(r.into())),
+        );
         Ok(JsonValue::Object(out).to_canonical_string())
     }));
     match res {

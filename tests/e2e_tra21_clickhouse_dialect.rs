@@ -277,12 +277,25 @@ fn tra21_repro_corpus_and_1_0_on_4318() {
         (r"'\e'", 1, "1B"),
         (r"'\x41'", 1, "41"),
         (r"'a\\b'", 3, "615C62"),
+        // ClickHouse 24.8 drops the backslash before `/`, `=`, a backtick and a control
+        // character (here TAB), and reads `\N` as an empty string.
+        (r"'\/'", 1, "2F"),
+        (r"'\='", 1, "3D"),
+        ("'\\`'", 1, "60"),
+        ("'\\\t'", 1, "09"),
+        (r"'\N'", 0, ""),
     ] {
         let q = format!("SELECT length({lit}), hex({lit})");
         let (st, body) = send_http(&http.addr, "POST", "/", &[], q.as_bytes());
         assert_eq!(st, 200, "corpus `{q}` failed: {body}");
         assert_eq!(body, format!("{want_len}\t{want_hex}\n"), "corpus mismatch for {lit}");
     }
+
+    // `\x` with one hex digit before the closing quote is a syntax error in ClickHouse 24.8.
+    let bad_x = r"SELECT length('\x4'), hex('\x4')";
+    let (st_bad, body_bad) = send_http(&http.addr, "POST", "/", &[], bad_x.as_bytes());
+    assert_eq!(st_bad, 400, "`{bad_x}` must be a syntax error, got: {body_bad}");
+    assert!(body_bad.contains("Code: 62"), "`{bad_x}`: {body_bad}");
 
     // 3. LIKE and match print 1/0 on :4318 (TSV & JSONCompact)
     for &(sql, want) in &[
@@ -339,6 +352,32 @@ fn tra21_repro_corpus_and_1_0_on_4318() {
     };
     assert_eq!(sa, Some(2), "Standard /api/v1/query length('\\\\') must be 2: {body_std}");
     assert_eq!(sb, Some(1), "Standard /api/v1/query length(E'\\\\') must be 1: {body_std}");
+
+    // Standard SQL keeps the backslash in `'\/'` and `'\N'`: length 2 each.
+    let (st_std2, body_std2) = send_http(
+        &http.addr,
+        "POST",
+        "/api/v1/query",
+        &[("Content-Type", "application/json")],
+        br#"{"query":"SELECT length('\\/') AS a, length('\\N') AS b"}"#,
+    );
+    assert_eq!(st_std2, 200, "Standard query failed: {body_std2}");
+    let js2 = json::parse(&body_std2).unwrap();
+    let srow2 = js2
+        .get("rows")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .unwrap_or_else(|| panic!("missing row in Standard /api/v1/query response: {body_std2}"));
+    let (sa2, sb2) = if let Some(arr) = srow2.as_array() {
+        (arr[0].as_i64(), arr[1].as_i64())
+    } else {
+        (
+            srow2.get("a").and_then(|v| v.as_i64()),
+            srow2.get("b").and_then(|v| v.as_i64()),
+        )
+    };
+    assert_eq!(sa2, Some(2), "Standard length('\\/') must be 2: {body_std2}");
+    assert_eq!(sb2, Some(2), "Standard length('\\N') must be 2: {body_std2}");
 
     http.stop();
     let _ = std::fs::remove_dir_all(&dir);

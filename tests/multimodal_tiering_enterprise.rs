@@ -424,6 +424,136 @@ fn verify_media_reclaim(fast: bool) {
     fs::remove_dir_all(dir).unwrap();
 }
 
+fn upload_image(addr: &str, user: Option<&str>, pixels: &[u8]) -> Hash256 {
+    let user = user.map(|u| format!(r#""user_id":"{u}","#)).unwrap_or_default();
+    let body = format!(
+        r#"{{{user}"width":{},"height":1,"pixel_format":"rgb8","pixels_b64":"{}"}}"#,
+        pixels.len() / 3,
+        base64::base64_encode(pixels),
+    );
+    let (status, raw) = http_req_auth(addr, "POST", "/api/v1/media/image", body.as_bytes(), None);
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&raw));
+    let value = json::parse(std::str::from_utf8(&raw).unwrap()).unwrap();
+    Hash256::from_hex(value.get("media_hash").unwrap().as_str().unwrap()).unwrap()
+}
+
+/// A raw image uploaded with a `user_id` is recorded as that user's media asset, so `DELETE USER`
+/// erases it and `VACUUM` reclaims it. The same pixels uploaded by another user, and an image
+/// uploaded without an owner (a standalone upload), survive the erasure, the sweep and a reopen.
+#[test]
+fn delete_user_erases_raw_images_uploaded_with_its_user_id() {
+    let dir = std::env::temp_dir().join(format!("image_owner_{}", SpanId::new_random()));
+    let cfg = DbConfig::new(&dir);
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+    let mut rng = trajectdb::model::ids::Rng64::from_seed(2041);
+    // 384 * 8 bytes = 1,024 rgb8 pixels.
+    let mut pixels = || (0..384).flat_map(|_| rng.next_u64().to_le_bytes()).collect::<Vec<_>>();
+    let alice_px = pixels();
+    let shared_px = pixels();
+    let unowned_px = pixels();
+    let alice_img = upload_image(&srv.addr, Some("alice"), &alice_px);
+    let shared_img = upload_image(&srv.addr, Some("alice"), &shared_px);
+    assert_eq!(shared_img, upload_image(&srv.addr, Some("bob"), &shared_px));
+    let unowned_img = upload_image(&srv.addr, None, &unowned_px);
+    let get = |addr: &str, hash: Hash256| {
+        http_req_auth(addr, "GET", &format!("/api/v1/media/image/{hash}"), &[], None).0
+    };
+    for hash in [alice_img, shared_img, unowned_img] {
+        assert_eq!(get(&srv.addr, hash), 200);
+    }
+    // The byte scans look for the stored frames, not the pixels: an upload stores the pixels
+    // encoded (colour transform, filter, compression), so the raw pixels never reach the disk.
+    let alice_frame = db.read_multimodal_blob(alice_img).unwrap();
+    let shared_frame = db.read_multimodal_blob(shared_img).unwrap();
+    assert!(contains_canary(&dir, &alice_frame), "alice's stored image must be on disk before");
+    assert!(contains_canary(&dir, &shared_frame));
+
+    db.query("DELETE USER 'alice'").unwrap();
+    assert_eq!(get(&srv.addr, alice_img), 404, "alice's image must be erased by DELETE USER");
+    assert_eq!(get(&srv.addr, shared_img), 200, "bob's upload of the same pixels must survive");
+    assert_eq!(get(&srv.addr, unowned_img), 200, "a standalone upload is not erased");
+    let vacuum = db.query("VACUUM").unwrap();
+    assert_eq!(vacuum.rows[0][3].as_str(), Some("reclaimed_local"));
+    srv.stop();
+    drop(db);
+    assert!(!contains_canary(&dir, &alice_frame), "VACUUM must remove alice's stored image bytes");
+    assert!(contains_canary(&dir, &shared_frame), "bob's stored image must stay on disk");
+
+    let db = TrajectDb::open(cfg).unwrap();
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+    assert_eq!(db.stats().unwrap().media_assets_count, 1, "only bob's image asset remains");
+    assert_ne!(get(&srv.addr, alice_img), 200);
+    assert!(!matches!(db.get_raw_image_lossless(&alice_img, 1 << 24), Ok(Some(_))));
+    for (hash, px) in [(shared_img, &shared_px), (unowned_img, &unowned_px)] {
+        assert_eq!(get(&srv.addr, hash), 200);
+        assert_eq!(&db.get_raw_image_lossless(&hash, 1 << 24).unwrap().unwrap().pixels, px);
+    }
+    srv.stop();
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn edge_push(addr: &str, user: Option<&str>, chunk: &[u8]) -> Hash256 {
+    let hash = Hash256(trajectdb::crypto::blake3::hash(chunk));
+    let user = user.map(|u| format!(r#""user_id":"{u}","#)).unwrap_or_default();
+    let body = format!(
+        r#"{{"mode":"push",{user}"chunks":[{{"hash":"{hash}","data_b64":"{}"}}]}}"#,
+        base64::base64_encode(chunk),
+    );
+    let (status, raw) = http_req_auth(addr, "POST", "/api/v1/edge/sync", body.as_bytes(), None);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&raw));
+    hash
+}
+
+/// Chunks pushed through edge sync for a user are erased by `DELETE USER` and reclaimed by
+/// `VACUUM`. The same chunk pushed for another user survives until that user is erased, and a
+/// chunk pushed without a user (a standalone upload) survives both erasures.
+#[test]
+fn delete_user_erases_edge_sync_chunks_pushed_for_that_user() {
+    let dir = std::env::temp_dir().join(format!("edge_owner_{}", SpanId::new_random()));
+    let cfg = DbConfig::new(&dir);
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+    let mut rng = trajectdb::model::ids::Rng64::from_seed(2042);
+    let mut canary = || (0..512).flat_map(|_| rng.next_u64().to_le_bytes()).collect::<Vec<_>>();
+    let alice = canary();
+    let shared = canary();
+    let unowned = canary();
+    let alice_h = edge_push(&srv.addr, Some("alice"), &alice);
+    let shared_h = edge_push(&srv.addr, Some("alice"), &shared);
+    assert_eq!(shared_h, edge_push(&srv.addr, Some("bob"), &shared));
+    let unowned_h = edge_push(&srv.addr, None, &unowned);
+    for (hash, bytes) in [(alice_h, &alice), (shared_h, &shared), (unowned_h, &unowned)] {
+        assert_eq!(&db.read_multimodal_blob(hash).unwrap(), bytes);
+    }
+    assert!(contains_canary(&dir, &alice));
+
+    db.query("DELETE USER 'alice'").unwrap();
+    assert!(db.read_multimodal_blob(alice_h).is_err(), "alice's pushed chunk must be erased");
+    let vacuum = db.query("VACUUM").unwrap();
+    assert_eq!(vacuum.rows[0][3].as_str(), Some("reclaimed_local"));
+    let verify = |db: &TrajectDb| {
+        assert!(db.read_multimodal_blob(alice_h).is_err());
+        assert_eq!(db.read_multimodal_blob(shared_h).unwrap(), shared);
+        assert_eq!(db.read_multimodal_blob(unowned_h).unwrap(), unowned);
+    };
+    verify(&db);
+    srv.stop();
+    drop(db);
+    assert!(!contains_canary(&dir, &alice), "VACUUM must remove alice's pushed bytes");
+    assert!(contains_canary(&dir, &shared));
+
+    let db = TrajectDb::open(cfg).unwrap();
+    verify(&db);
+    // Bob's record kept the shared chunk; erasing bob removes it too.
+    db.query("DELETE USER 'bob'").unwrap();
+    assert!(db.read_multimodal_blob(shared_h).is_err());
+    assert_eq!(db.read_multimodal_blob(unowned_h).unwrap(), unowned);
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn purge_reclaims_interned_spans_and_recorded_heads_across_restart() {
     use trajectdb::crypto::blake3::Blake3Hasher;
@@ -1118,7 +1248,6 @@ fn test_multimodal_computer_use_cold_tape_and_enterprise_sql() {
         tape_after_secs: None,
         expire_after_secs: None,
         keep_eval_scores_forever: true,
-        rules: Vec::new(),
         created_ns: now_unix_nanos(),
     })
     .unwrap();

@@ -2016,7 +2016,7 @@ fn collect_stmt_col_names(stmt: &SelectStmt, out: &mut Vec<String>) {
 
 fn collect_expr_attr_keys(expr: &Expr, out: &mut Vec<String>) {
     match expr {
-        Expr::JsonExtract { column, path } if column.eq_ignore_ascii_case("attributes") => {
+        Expr::JsonExtract { column, path, .. } if column.eq_ignore_ascii_case("attributes") => {
             let clean = path.trim().trim_start_matches("$.").to_string();
             if !clean.is_empty() && !out.contains(&clean) {
                 out.push(clean);

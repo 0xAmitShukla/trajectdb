@@ -90,6 +90,19 @@ fn install_signal_handlers() {
     }
 }
 
+/// Commands that run network listeners and so raise the soft open-file limit at startup.
+const SERVER_COMMANDS: [&str; 4] = ["serve", "reader", "coordinator", "quickstart"];
+
+/// Raise the soft open-file limit to `min(hard limit, 65536)` before a server command starts its
+/// listeners, which size their connection limits from it. The program owns this process-wide
+/// limit, so it is raised here and never inside the library. Returns the soft limit for a server
+/// command, `None` for any other command.
+fn raise_open_file_limit_for_server_command(command: &str) -> Option<usize> {
+    SERVER_COMMANDS
+        .contains(&command)
+        .then(trajectdb::server::http::raise_open_file_limit)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -100,6 +113,7 @@ fn main() {
         let _ = writeln_stdout_pipe_safe(&usage);
         return;
     }
+    raise_open_file_limit_for_server_command(&args[1]);
 
     let res = match args[1].as_str() {
         "-V" | "--version" | "version" => {
@@ -123,6 +137,7 @@ fn main() {
         "verify-compliance" | "verify_compliance" => cmd_verify_compliance(&args[2..]),
         "doctor" => cmd_doctor(&args[2..]),
         "check-table" => cmd_check_table(&args[2..]),
+        "roles" => cmd_roles(&args[2..]),
         "shell" | "repl" => cmd_shell(&args[2..]),
         "query" => cmd_query(&args[2..]),
         "ingest" => cmd_ingest(&args[2..]),
@@ -135,6 +150,7 @@ fn main() {
         "rebuild-fst" | "rebuild_fst" => cmd_rebuild_fst(&args[2..]),
         "pack" => cmd_pack(&args[2..]),
         "unpack" => cmd_unpack(&args[2..]),
+        "embedded-recover" => cmd_embedded_recover(&args[2..]),
         #[cfg(unix)]
         "embedded-open" | "embedded-pack" => cmd_embedded_bundle(&args[1..]),
         "embedded-session" => cmd_embedded_session(&args[2..]),
@@ -172,6 +188,7 @@ const GENERIC_HELP_COMMANDS: &[(&str, &str)] = &[
     ("stats", "stats"),
     ("pack", "pack"),
     ("unpack", "unpack"),
+    ("embedded-recover", "embedded-recover"),
     ("scrub", "scrub"),
     ("verify", "scrub"),
 ];
@@ -214,12 +231,12 @@ fn usage_text() -> String {
          USAGE:\n\
            trajectdb --version\n\
            trajectdb serve       [--data DIR] [--node-id ID] [--bind ADDR] [--health-bind ADDR]\n\
-                                 [--pg-bind ADDR] [--pg-max-conns N] [--workers N] [--http-max-queue N] [--http-max-connections N]\n\
+                                 [--pg-bind ADDR] [--pg-max-conns N] [--workers N] [--http-max-queue N] [--http-max-connections N] [--http-max-pending-per-ip N]\n\
                                  [--tls-cert PEM --tls-key PEM [--tls-client-ca PEM]]\n\
                                  [--api-keys-file PATH] [--kms-key-file PATH | --kms-key-env VAR]\n\
                                  [--kms-provider local|vault|aws|gcp --kms-key-id ID [--kms-endpoint URL]]\n\
                                  [--oidc-issuer URL --oidc-audience AUD [--oidc-jwks-file PATH | --oidc-jwks-uri URL]]\n\
-                                 [--audit-log-path PATH] [--copy-allowed-dir DIR]\n\
+                                 [--audit-log-path PATH] [--audit-on-failure fail-operation|continue|shutdown] [--copy-allowed-dir DIR]\n\
                                  [--object-store URI | --object-store-dir DIR] [--object-store-primary] [--object-store-prefix P]\n\
                                  [--stateless-s3 [--stateless-s3-durability sync|async] [--stateless-s3-snapshot-every N] [--gc-grace-secs N]]\n\
                                  [--clickhouse-tcp-port PORT] [--wal-fsync-every N]\n\
@@ -230,7 +247,7 @@ fn usage_text() -> String {
                                  [--rate-limit-rps N] [--drain-secs N] [--pii-redact] [--allow-insecure-bind]\n\
            trajectdb reader      --object-store URI [--object-store-prefix P] [--bind ADDR] [--health-bind ADDR]\n\
                                  [--nvme-cache-dir DIR] [--nvme-cache-mb N | --nvme-cache-max-mb N | --nvme-cache-gb N] [--block-cache-mb N]\n\
-                                 [--manifest-poll-ms N | --sync-interval-secs N] [--workers N] [--http-max-queue N] [--http-max-connections N]\n\
+                                 [--manifest-poll-ms N | --sync-interval-secs N] [--workers N] [--http-max-queue N] [--http-max-connections N] [--http-max-pending-per-ip N]\n\
                                  [--clickhouse-tcp-port PORT] [--pg-bind ADDR] [--pg-max-conns N]\n\
                                  [--tls-cert PEM --tls-key PEM [--tls-client-ca PEM]]\n\
                                  [--api-keys-file PATH] [--kms-key-file PATH | --kms-key-env VAR]\n\
@@ -240,6 +257,7 @@ fn usage_text() -> String {
            trajectdb coordinator [--bind ADDR] [--health-bind ADDR] [--shards SPEC] [--multi-raft-shards SPEC] [--workers N]\n\
                                  [--reader-endpoints SPEC] [--readers-headless-dns HOST:PORT]\n\
                                  [--read-routing-policy writers|prefer-readers|readers-only]\n\
+                                 [--reader-max-staleness-ms N]\n\
                                 [--coord-query-cache|--no-coord-query-cache]\n\
                                 [--coordinator-replicas N]\n\
                                  [--broadcast-dimension-tables CSV] [--clickhouse-tcp-port PORT] [--pg-bind ADDR]\n\
@@ -261,7 +279,7 @@ fn usage_text() -> String {
                                  --slot NAME --publication NAME [--tables CSV]\n\
                                  [--target-url URL | --data DIR] [--compat-columns peerdb|native]\n\
                                  [--checkpoint PATH] [--metrics-bind ADDR] [--verify-parity]\n\
-           trajectdb gc          --object-store URI [--object-store-prefix P] [--kms-key-file PATH] [--gc-grace-secs N] [--keep-manifests N]\n\
+           trajectdb gc          --object-store URI [--object-store-prefix P] [--kms-key-file PATH] [--gc-grace-secs N] [--keep-manifests N] [--finalize-stateless-manifest]\n\
            trajectdb healthcheck --url URL [--ca-cert PEM] [--client-cert PEM --client-key PEM] [--timeout-secs N]\n\
            trajectdb flush       --url URL [--ca-cert PEM] [--client-cert PEM --client-key PEM] [--api-key-file PATH] [--timeout-secs N]\n\
            trajectdb migrate     <plan|up|status|validate> --dir DIR [--url URL | --data-dir DIR] [--api-key KEY]\n\
@@ -269,7 +287,7 @@ fn usage_text() -> String {
            trajectdb restore     --backup SRC --data-dir DST\n\
            trajectdb verify-backup --backup DIR\n\
            trajectdb audit-upgrade --legacy FILE --output FILE --expected-count N --expected-head HASH\n\
-           trajectdb verify-compliance (--bundle FILE | --url URL) [--public-key FILE|JSON]\n\
+           trajectdb verify-compliance (--bundle FILE [--url URL] | --url URL) [--public-key FILE|JSON]\n\
                                  [--api-key KEY] [--fetch-attestation-key] [--json]\n\
            trajectdb doctor      [--url URL | --data-dir DIR] [--api-key KEY] [--json]\n\
            trajectdb shell       [--url URL | --data-dir DIR] [--api-key KEY]\n\
@@ -279,6 +297,8 @@ fn usage_text() -> String {
            trajectdb compact     [--url URL | --data-dir DIR] [--table NAME] [--api-key KEY]\n\
            trajectdb rebuild-fst --data DIR [--workers N] [--kms-key-file PATH | --kms-key-env VAR] [--json]\n\
            trajectdb check-table [--url URL | --data-dir DIR] --table NAME [--api-key KEY]\n\
+           trajectdb roles       check --data DIR [--api-keys-file PATH] [--kms-key-file PATH | --kms-key-env VAR]\n\
+                                 Preview the startup role changes of a key list on a stopped data directory\n\
            trajectdb ingest      [--data DIR] --file F   Ingest JSONL spans or OTLP JSON file\n\
            trajectdb bulk-convert [--input-dir DIR | --spans FILE ...] [--companion TBL=FILE ...]\n\
                                  [--shards N] [--cutoff-ts ISO8601|UNIX_NS]\n\
@@ -293,6 +313,8 @@ fn usage_text() -> String {
            trajectdb stats       [--data DIR]            Print storage, Merkle-DAG & index stats\n\
            trajectdb pack        <SRC_DATA_DIR> <OUT_FILE.tdb>  Archive a stopped directory into a .tdb file\n\
            trajectdb unpack      <IN_FILE.tdb> <DST_DATA_DIR>   Expand a .tdb file into a separate directory\n\
+           trajectdb embedded-recover <FILE.tdb> (--inspect | --adopt DIR | --discard DIR)\n\
+                                 Inspect, adopt after verification, or set aside a workspace an open refuses\n\
            trajectdb scrub       [--data DIR]            Deep CRC32C + BLAKE3 bit-rot integrity scrub",
         env!("CARGO_PKG_VERSION")
     )
@@ -509,8 +531,41 @@ fn lake_policy(parsed: &ParsedArgs) -> Result<ExternalAccessPolicy> {
 }
 
 fn open_local_sql(parsed: &ParsedArgs, data_dir: &Path) -> Result<TrajectDb> {
-    TrajectDb::open(DbConfig::new(data_dir).with_external_access_policy(lake_policy(parsed)?))
+    let db =
+        TrajectDb::open(DbConfig::new(data_dir).with_external_access_policy(lake_policy(parsed)?))?;
+    // Statements run here (including migration files) on one node only. On a Multi-Raft
+    // replica's directory, custom-table compaction therefore merges and sorts segments without
+    // applying TTL or dropping delete rows, so this node keeps the rows its peers keep.
+    if data_dir_is_multi_raft_member(data_dir) {
+        db.custom_tables().set_multi_raft_member(true);
+    }
+    Ok(db)
 }
+
+/// `true` when `data_dir` holds a Multi-Raft replica's consensus groups
+/// (`<data_dir>/multi_raft/shard_<id>/`, written by `serve` on every group member).
+fn data_dir_is_multi_raft_member(data_dir: &Path) -> bool {
+    data_dir.join("multi_raft").is_dir()
+}
+
+/// Compact one custom table from an offline CLI command. On a Multi-Raft replica's directory
+/// the compaction is layout-only: TTL and delete-row cleanup are applied only through the Raft
+/// log, so this node does not remove rows the other replicas keep.
+fn compact_custom_table_offline(
+    db: &TrajectDb,
+    table: &str,
+    multi_raft_member: bool,
+) -> Result<trajectdb::storage::custom_tables::CustomTableCompactionReport> {
+    if multi_raft_member {
+        db.custom_tables().compact_table_with(
+            table,
+            trajectdb::storage::custom_tables::CompactionOptions::layout_only(),
+        )
+    } else {
+        db.custom_tables().compact_table(table)
+    }
+}
+
 fn is_loopback_bind(addr: &str) -> bool {
     let host = if let Some(rest) = addr.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
@@ -699,6 +754,49 @@ fn register_cli_api_key_roles(
     api_keys: &[(Option<String>, String)],
 ) -> Result<()> {
     db.sync_cli_api_key_roles(api_keys)
+}
+
+/// `--audit-on-failure` / `TRAJECTDB_AUDIT_ON_FAILURE`: what an authenticated HTTP request does
+/// when its `auth.success` audit record cannot be written. Default: fail-operation (HTTP 503 on
+/// an I/O error the ledger recovers from, 500 once the ledger needs an operator).
+fn audit_failure_policy(
+    parsed: &ParsedArgs,
+) -> Result<trajectdb::security::enterprise::AuditFailurePolicy> {
+    match parsed.val_or_env("--audit-on-failure", "TRAJECTDB_AUDIT_ON_FAILURE") {
+        Some(value) => trajectdb::security::enterprise::AuditFailurePolicy::parse(&value),
+        None => Ok(trajectdb::security::enterprise::AuditFailurePolicy::FailOperation),
+    }
+}
+
+/// Retry a degraded audit ledger in the background so `/readyz` turns ready again once storage
+/// recovers, even while load balancers send the node no traffic.
+fn spawn_audit_recovery_probe(
+    dbs: Vec<Arc<TrajectDb>>,
+    shutdown: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        while !shutdown.load(Ordering::Acquire) {
+            for db in &dbs {
+                if db.audit_logger().is_transient_degraded() {
+                    match db.audit_logger().try_recover_transient() {
+                        Ok(true) => eprintln!(
+                            "[trajectdb] audit ledger recovered from transient I/O failure; ready"
+                        ),
+                        Ok(false) => {}
+                        Err(e) => {
+                            eprintln!("[trajectdb] background audit recovery still degraded: {e}")
+                        }
+                    }
+                }
+            }
+            for _ in 0..20 {
+                if shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    })
 }
 
 /// Parse `--reader-endpoints` / `TRAJECTDB_READER_ENDPOINTS`:
@@ -1458,8 +1556,9 @@ fn print_serve_usage() {
            --pg-bind HOST:PORT                  PostgreSQL Wire Protocol v3.0 bind address\n\
            --grpc-bind HOST:PORT                Native HTTP/2 gRPC OTLP/Flight bind address\n\
            --clickhouse-tcp-port PORT           ClickHouse Native TCP protocol port, 0=disabled (env: TRAJECTDB_CLICKHOUSE_TCP_PORT)\n\
-           --workers N                          HTTP/gRPC worker pool size (env: TRAJECTDB_WORKERS)\n--http-max-queue N                   Ready HTTP requests queued for workers before 503; default RAM/128 KiB clamped to 4096..32768 (env: TRAJECTDB_HTTP_MAX_QUEUE)\n--http-max-connections N             Open HTTP connections (new + idle keep-alive) before 503; default RAM/64 KiB clamped to 4096..65536, at most 3/4 of the open-file limit (env: TRAJECTDB_HTTP_MAX_CONNECTIONS)\n\
+           --workers N                          HTTP/gRPC worker pool size (env: TRAJECTDB_WORKERS)\n--http-max-queue N                   Ready HTTP requests queued for workers before 503; default RAM/128 KiB clamped to 4096..32768, at most 3/4 of the open-file limit, the descriptor budget's serving share and RAM/16 KiB (env: TRAJECTDB_HTTP_MAX_QUEUE)\n--http-max-connections N             Open HTTP connections (new + idle keep-alive) before 503; default RAM/64 KiB clamped to 4096..65536, at most 3/4 of the open-file limit (env: TRAJECTDB_HTTP_MAX_CONNECTIONS)\n--http-max-pending-per-ip N          Connections from one IP waiting for their first request bytes before 503; default 0 (no cap) (env: TRAJECTDB_HTTP_MAX_PENDING_PER_IP)\n\
            --wal-fsync-every N                  WAL fsync cadence: 1=always (default), 0=buffered, N=every N (env: TRAJECTDB_WAL_FSYNC_EVERY)\n\
+           --compression-profile PROFILE        Segment compression profile: fast | balanced (default) | max_ratio (env: TRAJECTDB_COMPRESSION_PROFILE)\n\
            --stateless-s3                       Write spans to object-store micro-segments; the WAL and evaluation store use a fresh per-process scratch directory, so memories, sensor frames, plans and voice turns are lost on restart (env: TRAJECTDB_STATELESS_S3)\n\
            --stateless-s3-durability sync|async Stateless S3 durability mode (default: sync, env: TRAJECTDB_STATELESS_DURABILITY)\n\
            --stateless-s3-max-cas-retries N     CAS attempt limit (default: 32, env: TRAJECTDB_STATELESS_MAX_CAS_RETRIES)\n\
@@ -1480,7 +1579,7 @@ fn print_serve_usage() {
            --object-store-prefix PREFIX         Object store prefix (env: TRAJECTDB_OBJECT_STORE_PREFIX)\n\
            --multi-raft-shard-id U32            Multi-Raft data shard ID hosted on this node (env: TRAJECTDB_MULTI_RAFT_SHARD_ID)\n\
            --multi-raft-node-id U64             Multi-Raft replica node ID >= 1 (env: TRAJECTDB_MULTI_RAFT_NODE_ID)\n\
-           --multi-raft-bind HOST:PORT          Multi-Raft multiplexed TCP/mTLS bind address (env: TRAJECTDB_MULTI_RAFT_BIND)\n\
+           --multi-raft-bind HOST:PORT          Multi-Raft multiplexed TCP/TLS bind address; peers authenticate with mTLS (--tls-client-ca) or the shared --raft-peer-token (env: TRAJECTDB_MULTI_RAFT_BIND)\n\
            --multi-raft-peers SPEC              Multi-Raft peers '1=h1:7200,2=h2:7200,...' (env: TRAJECTDB_MULTI_RAFT_PEERS)\n\
            --multi-raft-ca PEM                  Optional CA PEM for outbound Multi-Raft peer mTLS\n\
            --multi-raft-client-cert PEM         Optional client cert PEM for outbound Multi-Raft peer mTLS\n\
@@ -1506,18 +1605,15 @@ fn print_serve_usage() {
            --wan-allowed-peers SPEC             Comma-separated REGION=SAN allowlist binding each WAN source_region to an exact client cert SAN. Replaces the default <region>/wan.<region> rule; frames from regions not listed are refused (use with --wan-tls-client-ca; env: TRAJECTDB_WAN_ALLOWED_PEERS)\n\
            --wan-tls-server-name NAME           Optional TLS SNI for outbound WAN mTLS connections (default: localhost; env: TRAJECTDB_WAN_TLS_SERVER_NAME)\n\
            --wan-poll-ms N                      Background WAN replicator poll interval in ms (default: 100, env: TRAJECTDB_WAN_POLL_MS)\n\
+           --wan-max-retained-bytes N           Outbound WAN log bytes kept for one peer; a peer further behind is marked needs_resync and must be rebuilt from a full copy (default: 1073741824, 0 = no cap; env: TRAJECTDB_WAN_MAX_RETAINED_BYTES)\n\
            --copy-allowed-dir DIR               Server root for backup/tape/PITR (default: <data_dir>/backups), COPY/Iceberg (default: <data_dir>/exports) and DLPack rings (default: <data_dir>/dlpack; e.g. /dev/shm for shared-memory rings). Overrides TRAJECTDB_COPY_ALLOWED_DIR on this start.\n\
            --cors-allow-origin ORIGIN           Explicit CORS allowlist origin(s) (repeatable or comma-separated, '*' forbidden; env: TRAJECTDB_CORS_ALLOW_ORIGINS)\n\
            --run-crypto-post                    Run FIPS 140-3 style 11-engine Crypto POST on startup (env: TRAJECTDB_RUN_CRYPTO_POST)\n\
            --disable-query-cache                Disable the SQL query result cache (env: TRAJECTDB_DISABLE_QUERY_CACHE)\n\
-           --iceberg-refresh-interval-secs N    Scheduled Iceberg v2 incremental refresh interval in seconds (env: TRAJECTDB_ICEBERG_REFRESH_INTERVAL_SECS)\n\
-           --iceberg-refresh-target DIR|PREFIX  Local export directory (under --copy-allowed-dir / <data_dir>/exports) or ObjectStore prefix for scheduled Iceberg refresh (env: TRAJECTDB_ICEBERG_REFRESH_TARGET)\n\
-           --iceberg-refresh-table NAME         Iceberg table name for scheduled refresh (default: spans; env: TRAJECTDB_ICEBERG_REFRESH_TABLE)\n\
-           --iceberg-refresh-query SQL          Read-only SELECT query for scheduled Iceberg refresh (default: SELECT * FROM spans; env: TRAJECTDB_ICEBERG_REFRESH_QUERY)\n\
-           --iceberg-refresh-object-store       Export scheduled Iceberg refresh snapshots to the attached ObjectStore instead of local disk (env: TRAJECTDB_ICEBERG_REFRESH_OBJECT_STORE)\n\
            --cors-allowed-origins CSV           Comma-separated explicit cross-origin browser origins (env: TRAJECTDB_CORS_ALLOWED_ORIGINS)\n\
            --allowed-hosts CSV                  Comma-separated extra allowed Host headers (env: TRAJECTDB_ALLOWED_HOSTS)\n\
            --drain-secs N                       Graceful shutdown drain period in seconds\n\
+           --exit-on-storage-fault              After a WAL write or fsync failure, drain and exit with status 1 so the node restarts and WAL recovery runs (default: on with Multi-Raft, off otherwise; env: TRAJECTDB_EXIT_ON_STORAGE_FAULT, 0 turns it off)\n\
            --allow-insecure-bind                Allow non-loopback plaintext bind (local dev only)\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -1538,7 +1634,7 @@ fn print_reader_usage() {
            --pg-bind HOST:PORT                  PostgreSQL Wire Protocol v3.0 bind address (env: TRAJECTDB_PG_BIND)\n\
            --pg-max-conns N                     Maximum concurrent PGwire sessions (env: TRAJECTDB_PG_MAX_CONNS)\n\
            --pg-require-password                Always require PGwire password challenge (env: TRAJECTDB_PG_REQUIRE_PASSWORD)\n\
-           --workers N                          HTTP query worker pool size (env: TRAJECTDB_WORKERS)\n--http-max-queue N                   Ready HTTP requests queued for workers before 503; default RAM/128 KiB clamped to 4096..32768 (env: TRAJECTDB_HTTP_MAX_QUEUE)\n--http-max-connections N             Open HTTP connections (new + idle keep-alive) before 503; default RAM/64 KiB clamped to 4096..65536, at most 3/4 of the open-file limit (env: TRAJECTDB_HTTP_MAX_CONNECTIONS)\n\
+           --workers N                          HTTP query worker pool size (env: TRAJECTDB_WORKERS)\n--http-max-queue N                   Ready HTTP requests queued for workers before 503; default RAM/128 KiB clamped to 4096..32768, at most 3/4 of the open-file limit, the descriptor budget's serving share and RAM/16 KiB (env: TRAJECTDB_HTTP_MAX_QUEUE)\n--http-max-connections N             Open HTTP connections (new + idle keep-alive) before 503; default RAM/64 KiB clamped to 4096..65536, at most 3/4 of the open-file limit (env: TRAJECTDB_HTTP_MAX_CONNECTIONS)\n--http-max-pending-per-ip N          Connections from one IP waiting for their first request bytes before 503; default 0 (no cap) (env: TRAJECTDB_HTTP_MAX_PENDING_PER_IP)\n\
            --object-store URI                   Object store URI (gs://bucket/prefix, s3://bucket/prefix, or file:///path) (env: TRAJECTDB_OBJECT_STORE)\n\
            --object-store-dir DIR               Local filesystem object store directory (env: TRAJECTDB_OBJECT_STORE_DIR)\n\
            --object-store-prefix PREFIX         Object store prefix (env: TRAJECTDB_OBJECT_STORE_PREFIX)\n\
@@ -1574,6 +1670,10 @@ fn print_reader_usage() {
            --allowed-hosts CSV                  Comma-separated extra allowed Host headers (env: TRAJECTDB_ALLOWED_HOSTS)\n\
            --drain-secs N                       Graceful shutdown drain period in seconds (env: TRAJECTDB_DRAIN_SECS)\n\
            --disable-query-cache                Disable the SQL query result cache (env: TRAJECTDB_DISABLE_QUERY_CACHE)\n\
+           --data DIR                           Scratch and audit ledger directory (ledgers under DIR/audit, or DIR/shard_<i>/audit with several prefixes)\n\
+           --audit-log-path PATH                One audit ledger file for every mounted shard (env: TRAJECTDB_AUDIT_LOG_PATH)\n\
+           --audit-ephemeral                    Accept an audit ledger in a temporary directory, lost on restart (env: TRAJECTDB_AUDIT_EPHEMERAL)\n\
+           --audit-on-failure MODE              fail-operation (default: HTTP 503 on an I/O error, 500 once the ledger needs an operator), continue or shutdown when an auth.success record cannot be written (env: TRAJECTDB_AUDIT_ON_FAILURE)\n\
            --allow-insecure-bind                Allow non-loopback plaintext bind (local dev only)\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -1598,7 +1698,8 @@ fn print_coordinator_usage() {
            --reader-endpoints SPEC              Stateless reader URLs 'http://r0:4318,http://r1:4318' or '0=http://r0:4318,...' (env: TRAJECTDB_READER_ENDPOINTS)\n\
            --readers-headless-dns HOST:PORT     K8s headless Service DNS for dynamic reader discovery (env: TRAJECTDB_READERS_HEADLESS_DNS)\n\
            --read-routing-policy MODE           Read routing policy: writers|prefer-readers|readers-only (env: TRAJECTDB_READ_ROUTING_POLICY)\n\
-          --coord-query-cache                  Enable process-local coordinator query cache (default: off; single-coordinator only; env: TRAJECTDB_COORD_QUERY_CACHE)\n\
+           --reader-max-staleness-ms N          Bound on Multi-Raft reader reply staleness in ms (default 10000; 0 is unbounded) (env: TRAJECTDB_READER_MAX_STALENESS_MS)\n\
+          --coord-query-cache                 Enable process-local coordinator query cache (default: off; single-coordinator only; env: TRAJECTDB_COORD_QUERY_CACHE)\n\
           --no-coord-query-cache               Explicitly disable process-local coordinator query cache\n\
           --coordinator-replicas N             Number of coordinator replicas in this deployment (env: TRAJECTDB_COORDINATOR_REPLICAS; refuses live rebalance if >1 without Raft)\n\
            --broadcast-dimension-tables CSV     Dimension tables broadcast-replicated to all shards (env: TRAJECTDB_BROADCAST_DIMENSION_TABLES)\n\
@@ -1623,7 +1724,8 @@ fn print_coordinator_usage() {
            --auto-split-max-spans N             Span count per shard that triggers the split (default: 50000000, env: TRAJECTDB_AUTO_SPLIT_MAX_SPANS)\n\
            --auto-split-rate N                  Limit split backfill to N spans/s (default: unthrottled, env: TRAJECTDB_AUTO_SPLIT_RATE)\n\
            --state-dir DIR                      Persistent directory for standalone rebalance state (env: TRAJECTDB_STATE_DIR)\n\
-           --coordinator-memory-limit-mb N      Coordinator shuffle/spill RAM budget in MiB (default: 256, env: TRAJECTDB_COORDINATOR_MEMORY_LIMIT_MB)\n\
+           --allow-ephemeral-oidc               Accept POST /api/v1/security/oidc without --state-dir/--raft-dir on a coordinator started without --oidc-*/TRAJECTDB_OIDC_* settings; the change is kept in memory only (tests; env: TRAJECTDB_ALLOW_EPHEMERAL_OIDC). A coordinator started with OIDC settings still refuses it with 400\n\
+           --coordinator-memory-limit-mb N     Coordinator shuffle/spill RAM budget in MiB (default: 256, env: TRAJECTDB_COORDINATOR_MEMORY_LIMIT_MB)\n\
            --broadcast-join-threshold-mb N      Max relation size in MiB eligible for BroadcastJoin (default: 16, env: TRAJECTDB_BROADCAST_JOIN_THRESHOLD_MB)\n\
            --drain-secs N                       Graceful drain timeout in seconds\n\
            --cors-allowed-origins CSV           Comma-separated explicit cross-origin browser origins (env: TRAJECTDB_CORS_ALLOWED_ORIGINS)\n\
@@ -1658,6 +1760,26 @@ fn parse_raft_peers(spec: &str, self_id: u64) -> Result<HashMap<u64, String>> {
 /// Read a minimal HTTP/1.1 request `(method, path, body)` from any `Read` stream (plaintext or TLS),
 /// bounded to 64 KiB headers and 1 MiB body, for Raft `/topology` & `POST /propose` listeners (`TRA-66`).
 fn read_simple_http_request<R: io::Read>(stream: &mut R) -> Option<(String, String, Vec<u8>)> {
+    read_simple_http_request_with(stream, |_, _| true)
+}
+
+/// Which part of a request [`read_simple_http_request_with`] is about to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestReadPhase {
+    /// Nothing has arrived yet.
+    FirstByte,
+    /// Some of the request line or headers have arrived.
+    Headers,
+    /// The headers are complete and the body is still short.
+    Body,
+}
+
+/// [`read_simple_http_request`] that calls `before_read` before every read. The hook can set a
+/// socket deadline for the phase; returning `false` abandons the request.
+fn read_simple_http_request_with<R: io::Read>(
+    stream: &mut R,
+    mut before_read: impl FnMut(&mut R, RequestReadPhase) -> bool,
+) -> Option<(String, String, Vec<u8>)> {
     let mut raw = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     let header_end = loop {
@@ -1667,7 +1789,19 @@ fn read_simple_http_request<R: io::Read>(stream: &mut R) -> Option<(String, Stri
         if raw.len() >= 64 * 1024 {
             return None;
         }
-        let n = stream.read(&mut tmp).ok()?;
+        let phase = if raw.is_empty() {
+            RequestReadPhase::FirstByte
+        } else {
+            RequestReadPhase::Headers
+        };
+        if !before_read(stream, phase) {
+            return None;
+        }
+        let n = match stream.read(&mut tmp) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
         if n == 0 {
             if raw.is_empty() {
                 return None;
@@ -1694,13 +1828,18 @@ fn read_simple_http_request<R: io::Read>(stream: &mut R) -> Option<(String, Stri
         return None;
     }
     let mut body = raw[header_end..].to_vec();
-    if body.len() > content_len {
-        body.truncate(content_len);
-    } else if body.len() < content_len {
-        let missing = content_len - body.len();
-        let old_len = body.len();
-        body.resize(content_len, 0);
-        stream.read_exact(&mut body[old_len..old_len + missing]).ok()?;
+    body.truncate(content_len);
+    while body.len() < content_len {
+        if !before_read(stream, RequestReadPhase::Body) {
+            return None;
+        }
+        let want = (content_len - body.len()).min(tmp.len());
+        match stream.read(&mut tmp[..want]) {
+            Ok(0) => return None,
+            Ok(n) => body.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
     }
     Some((method, path, body))
 }
@@ -1745,112 +1884,397 @@ fn spawn_simple_health_server_with_metrics(
             format!("cannot bind --health-bind {bind} for {role}: {e}"),
         )
     })?;
+    spawn_simple_health_listener(
+        listener,
+        SimpleHealthHandlers {
+            role,
+            ready_fn,
+            topology_fn,
+            propose_fn,
+            extra_metrics_fn,
+        },
+        shutdown,
+    )
+}
+
+/// Connections a raft or compactor `--health-bind` listener holds at once (`TRA-111`).
+const SIMPLE_HEALTH_MAX_CONNS: usize = 256;
+/// Connections one non-loopback peer address may hold on that listener.
+const SIMPLE_HEALTH_MAX_CONNS_PER_IP: usize = 64;
+/// Connections a loopback address may hold, so local clients cannot take every slot.
+const SIMPLE_HEALTH_MAX_CONNS_LOOPBACK: usize = 128;
+/// `POST /propose` requests handled at once. Each can wait up to 10 s for a Raft commit.
+const SIMPLE_HEALTH_MAX_PROPOSALS: usize = 16;
+/// Deadlines measured from accept, never restarted per read: the first byte, the complete
+/// request line and headers, and the whole request including a `/propose` body.
+const SIMPLE_HEALTH_FIRST_BYTE_TIMEOUT: Duration = Duration::from_millis(750);
+const SIMPLE_HEALTH_HEADER_TIMEOUT: Duration = Duration::from_millis(1500);
+const SIMPLE_HEALTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Callbacks behind a raft or compactor probe listener.
+struct SimpleHealthHandlers {
+    role: &'static str,
+    ready_fn: HealthCallback,
+    topology_fn: Option<HealthCallback>,
+    propose_fn: Option<ProposeCallback>,
+    extra_metrics_fn: Option<MetricsCallback>,
+}
+
+/// One open probe connection, as the accept loop sees it.
+struct SimpleProbeEntry {
+    ip: std::net::IpAddr,
+    accepted_at: Instant,
+    /// Set once the client has sent a byte; only silent connections are evicted.
+    got_bytes: Arc<AtomicBool>,
+    /// A handle on the same socket, used to shut down an evicted connection.
+    handle: TcpStream,
+}
+
+#[derive(Default)]
+struct SimpleProbeState {
+    next_id: u64,
+    conns: HashMap<u64, SimpleProbeEntry>,
+    per_ip: HashMap<std::net::IpAddr, usize>,
+}
+
+impl SimpleProbeState {
+    fn remove(&mut self, id: u64) -> Option<SimpleProbeEntry> {
+        let entry = self.conns.remove(&id)?;
+        if let Some(count) = self.per_ip.get_mut(&entry.ip) {
+            if *count <= 1 {
+                self.per_ip.remove(&entry.ip);
+            } else {
+                *count -= 1;
+            }
+        }
+        Some(entry)
+    }
+
+    /// The oldest connection that has sent nothing, from `ip` or from any address.
+    fn oldest_silent(&self, ip: Option<std::net::IpAddr>) -> Option<u64> {
+        self.conns
+            .iter()
+            .filter(|(_, e)| {
+                ip.is_none_or(|ip| e.ip == ip) && !e.got_bytes.load(Ordering::Acquire)
+            })
+            .min_by_key(|(_, e)| e.accepted_at)
+            .map(|(id, _)| *id)
+    }
+
+    /// Free a slot by closing a silent connection; its handler thread sees end of stream.
+    fn evict_oldest_silent(&mut self, ip: Option<std::net::IpAddr>) -> bool {
+        let Some(id) = self.oldest_silent(ip) else {
+            return false;
+        };
+        if let Some(entry) = self.remove(id) {
+            let _ = entry.handle.shutdown(std::net::Shutdown::Both);
+        }
+        true
+    }
+}
+
+/// Open probe connections of one listener, capped per address and in total.
+#[derive(Default)]
+struct SimpleProbeRegistry {
+    state: std::sync::Mutex<SimpleProbeState>,
+}
+
+/// A counted probe connection. Dropping it frees the slot unless it was evicted.
+struct SimpleProbeSlot {
+    registry: Arc<SimpleProbeRegistry>,
+    id: u64,
+    got_bytes: Arc<AtomicBool>,
+}
+
+impl Drop for SimpleProbeSlot {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.registry.state.lock() {
+            let _ = state.remove(self.id);
+        }
+    }
+}
+
+impl SimpleProbeRegistry {
+    /// Count a newly accepted connection, or return `None` to close it. At a cap, a silent
+    /// connection is closed to make room: one from the same address at the per-address cap, any
+    /// at the total cap. As in the `serve` probe reactor, a client can only evict its own idle
+    /// sockets at the per-address cap.
+    fn admit(
+        self: &Arc<Self>,
+        ip: std::net::IpAddr,
+        stream: &TcpStream,
+        accepted_at: Instant,
+    ) -> Option<SimpleProbeSlot> {
+        let handle = stream.try_clone().ok()?;
+        let mut state = self.state.lock().ok()?;
+        let ip_cap = if ip.is_loopback() {
+            SIMPLE_HEALTH_MAX_CONNS_LOOPBACK
+        } else {
+            SIMPLE_HEALTH_MAX_CONNS_PER_IP
+        };
+        if state.per_ip.get(&ip).copied().unwrap_or(0) >= ip_cap
+            && !state.evict_oldest_silent(Some(ip))
+        {
+            return None;
+        }
+        if state.conns.len() >= SIMPLE_HEALTH_MAX_CONNS && !state.evict_oldest_silent(None) {
+            return None;
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let got_bytes = Arc::new(AtomicBool::new(false));
+        state.conns.insert(
+            id,
+            SimpleProbeEntry {
+                ip,
+                accepted_at,
+                got_bytes: got_bytes.clone(),
+                handle,
+            },
+        );
+        *state.per_ip.entry(ip).or_insert(0) += 1;
+        drop(state);
+        Some(SimpleProbeSlot {
+            registry: self.clone(),
+            id,
+            got_bytes,
+        })
+    }
+}
+
+/// Holds one of the `SIMPLE_HEALTH_MAX_PROPOSALS` proposal slots until dropped.
+struct ProposalSlot<'a>(&'a AtomicUsize);
+
+impl Drop for ProposalSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_proposal_slot(in_flight: &AtomicUsize) -> Option<ProposalSlot<'_>> {
+    let mut current = in_flight.load(Ordering::Acquire);
+    loop {
+        if current >= SIMPLE_HEALTH_MAX_PROPOSALS {
+            return None;
+        }
+        match in_flight.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(ProposalSlot(in_flight)),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Set the socket read timeout to what is left of the phase's deadline from accept. `false`
+/// once that deadline has passed.
+fn simple_probe_read_deadline(
+    stream: &mut TcpStream,
+    accepted_at: Instant,
+    phase: RequestReadPhase,
+) -> bool {
+    let limit = match phase {
+        RequestReadPhase::FirstByte => SIMPLE_HEALTH_FIRST_BYTE_TIMEOUT,
+        RequestReadPhase::Headers => SIMPLE_HEALTH_HEADER_TIMEOUT,
+        RequestReadPhase::Body => SIMPLE_HEALTH_REQUEST_TIMEOUT,
+    };
+    let left = (accepted_at + limit).saturating_duration_since(Instant::now());
+    !left.is_zero() && stream.set_read_timeout(Some(left)).is_ok()
+}
+
+/// Build the full HTTP response for one raft or compactor probe request.
+fn simple_health_response(
+    h: &SimpleHealthHandlers,
+    req_method: &str,
+    req_path: &str,
+    req_body: &[u8],
+    proposals: &AtomicUsize,
+) -> String {
+    let role = h.role;
+    let path_only = req_path.split('?').next().unwrap_or(req_path);
+    let (code, text, ct, body) = if req_method == "POST" && path_only == "/propose" {
+        if let Some(ref pf) = h.propose_fn {
+            if let Some(_slot) = try_acquire_proposal_slot(proposals) {
+                let (c, b) = pf(req_body);
+                let reason = match c {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                (c, reason, "application/json", b)
+            } else {
+                (
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    r#"{"error":"too many concurrent proposals"}"#.into(),
+                )
+            }
+        } else {
+            (
+                404,
+                "Not Found",
+                "application/json",
+                r#"{"error":"propose not supported"}"#.into(),
+            )
+        }
+    } else if path_only == "/topology" {
+        if let Some(ref tf) = h.topology_fn {
+            match tf() {
+                Ok(json_body) => (200, "OK", "application/json", json_body),
+                Err(err) => (
+                    503,
+                    "Service Unavailable",
+                    "application/json",
+                    format!(r#"{{"error":"{err}"}}"#),
+                ),
+            }
+        } else {
+            (
+                404,
+                "Not Found",
+                "application/json",
+                r#"{"error":"topology not supported"}"#.into(),
+            )
+        }
+    } else if path_only == "/readyz" {
+        match (h.ready_fn)() {
+            Ok(info) => (
+                200,
+                "OK",
+                "application/json",
+                format!(r#"{{"status":"ready","role":"{role}","info":{info}}}"#),
+            ),
+            Err(err) => (
+                503,
+                "Service Unavailable",
+                "application/json",
+                format!(r#"{{"status":"not_ready","role":"{role}","error":"{err}"}}"#),
+            ),
+        }
+    } else if path_only == "/health" || path_only == "/healthz" {
+        (
+            200,
+            "OK",
+            "application/json",
+            format!(r#"{{"status":"ok","role":"{role}"}}"#),
+        )
+    } else if path_only == "/metrics" {
+        let ready_val = if (h.ready_fn)().is_ok() { 1 } else { 0 };
+        let mut prom = format!(
+            "# HELP trajectdb_component_ready Whether TrajectDB {role} component is ready \
+             (1=ready, 0=not_ready)\n\
+             # TYPE trajectdb_component_ready gauge\n\
+             trajectdb_component_ready{{role=\"{role}\"}} {ready_val}\n"
+        );
+        if let Some(ref mf) = h.extra_metrics_fn {
+            prom.push_str(&mf());
+        }
+        (200, "OK", "text/plain; version=0.0.4", prom)
+    } else {
+        (
+            404,
+            "Not Found",
+            "application/json",
+            format!(r#"{{"error":"not found","path":"{path_only}"}}"#),
+        )
+    };
+    format!(
+        "HTTP/1.1 {code} {text}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A probe socket reader that marks the connection as having sent data as soon as any read
+/// returns bytes (`TRA-111`). A request that arrives whole in the first read is then never
+/// taken for a silent connection and evicted while it is being answered.
+struct MarkOnRead<'a> {
+    stream: &'a mut TcpStream,
+    got_bytes: &'a AtomicBool,
+}
+
+impl Read for MarkOnRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        if n > 0 {
+            self.got_bytes.store(true, Ordering::Release);
+        }
+        Ok(n)
+    }
+}
+
+/// Read one request on its own thread, with deadlines from accept, and answer it.
+fn serve_simple_health_conn(
+    mut stream: TcpStream,
+    slot: SimpleProbeSlot,
+    accepted_at: Instant,
+    h: &SimpleHealthHandlers,
+    proposals: &AtomicUsize,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut reader = MarkOnRead {
+        stream: &mut stream,
+        got_bytes: &slot.got_bytes,
+    };
+    let request = read_simple_http_request_with(&mut reader, |r, phase| {
+        simple_probe_read_deadline(r.stream, accepted_at, phase)
+    });
+    let Some((req_method, req_path, req_body)) = request else {
+        return;
+    };
+    // The request is complete; the connection is no longer an eviction candidate.
+    slot.got_bytes.store(true, Ordering::Release);
+    let resp = simple_health_response(h, &req_method, &req_path, &req_body, proposals);
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+    drop(slot);
+}
+
+/// Accept probe connections on `listener` until `shutdown` is set (`TRA-111`). The accept loop
+/// never reads from a connection: each one is served on its own thread, so a client that sends
+/// slowly or not at all, a slow `/metrics` scrape or a `/propose` waiting for a Raft commit
+/// never delays another probe. Every connection has one first-byte and one header deadline
+/// from accept, and connections over the caps are closed instead of queued.
+fn spawn_simple_health_listener(
+    listener: TcpListener,
+    handlers: SimpleHealthHandlers,
+    shutdown: Arc<AtomicBool>,
+) -> Result<thread::JoinHandle<()>> {
     listener.set_nonblocking(true)?;
+    let role = handlers.role;
+    let handlers = Arc::new(handlers);
+    let registry = Arc::new(SimpleProbeRegistry::default());
+    let proposals = Arc::new(AtomicUsize::new(0));
     let j = thread::Builder::new()
         .name(format!("trajectdb-{role}-health"))
         .spawn(move || {
             while !shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((mut s, _)) => {
-                        let _ = s.set_nonblocking(false);
-                        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-                        let Some((req_method, req_path, req_body)) =
-                            read_simple_http_request(&mut s)
-                        else {
+                    Ok((stream, peer)) => {
+                        let accepted_at = Instant::now();
+                        let Some(slot) = registry.admit(peer.ip(), &stream, accepted_at) else {
+                            drop(stream);
                             continue;
                         };
-                        let path_only = req_path.split('?').next().unwrap_or(&req_path);
-                        let (code, text, ct, body) = if req_method == "POST"
-                            && path_only == "/propose"
-                        {
-                            if let Some(ref pf) = propose_fn {
-                                let (c, b) = pf(&req_body);
-                                let reason = match c {
-                                    200 => "OK",
-                                    400 => "Bad Request",
-                                    503 => "Service Unavailable",
-                                    _ => "Error",
-                                };
-                                (c, reason, "application/json", b)
-                            } else {
-                                (
-                                    404,
-                                    "Not Found",
-                                    "application/json",
-                                    r#"{"error":"propose not supported"}"#.into(),
-                                )
-                            }
-                        } else if path_only == "/topology" {
-                            if let Some(ref tf) = topology_fn {
-                                match tf() {
-                                    Ok(json_body) => (200, "OK", "application/json", json_body),
-                                    Err(err) => (
-                                        503,
-                                        "Service Unavailable",
-                                        "application/json",
-                                        format!(r#"{{"error":"{err}"}}"#),
-                                    ),
-                                }
-                            } else {
-                                (
-                                    404,
-                                    "Not Found",
-                                    "application/json",
-                                    r#"{"error":"topology not supported"}"#.into(),
-                                )
-                            }
-                        } else if path_only == "/readyz" {
-                            match ready_fn() {
-                                Ok(info) => (
-                                    200,
-                                    "OK",
-                                    "application/json",
-                                    format!(r#"{{"status":"ready","role":"{role}","info":{info}}}"#),
-                                ),
-                                Err(err) => (
-                                    503,
-                                    "Service Unavailable",
-                                    "application/json",
-                                    format!(r#"{{"status":"not_ready","role":"{role}","error":"{err}"}}"#),
-                                ),
-                            }
-                        } else if path_only == "/health" || path_only == "/healthz" {
-                            (
-                                200,
-                                "OK",
-                                "application/json",
-                                format!(r#"{{"status":"ok","role":"{role}"}}"#),
-                            )
-                        } else if path_only == "/metrics" {
-                            let ready_val = if ready_fn().is_ok() { 1 } else { 0 };
-                            let mut prom = format!(
-                                "# HELP trajectdb_component_ready Whether TrajectDB {role} component is ready (1=ready, 0=not_ready)\n\
-                                 # TYPE trajectdb_component_ready gauge\n\
-                                 trajectdb_component_ready{{role=\"{role}\"}} {ready_val}\n"
-                            );
-                            if let Some(ref mf) = extra_metrics_fn {
-                                prom.push_str(&mf());
-                            }
-                            (200, "OK", "text/plain; version=0.0.4", prom)
-                        } else {
-                            (
-                                404,
-                                "Not Found",
-                                "application/json",
-                                format!(r#"{{"error":"not found","path":"{path_only}"}}"#),
-                            )
-                        };
-                        let resp = format!(
-                            "HTTP/1.1 {code} {text}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = s.write_all(resp.as_bytes());
-                        let _ = s.flush();
+                        let h = handlers.clone();
+                        let p = proposals.clone();
+                        // If the thread cannot start, the closure drops the stream and the slot.
+                        let _ = thread::Builder::new()
+                            .name(format!("trajectdb-{role}-probe"))
+                            .spawn(move || {
+                                serve_simple_health_conn(stream, slot, accepted_at, &h, &p);
+                            });
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(20));
+                        thread::sleep(Duration::from_millis(10));
                     }
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => thread::sleep(Duration::from_millis(20)),
                 }
             }
@@ -1968,7 +2392,8 @@ fn spawn_tls_topology_server(
 
 /// Dedicated plaintext `/healthz`, `/readyz`, and `/metrics` listener for `trajectdb reader`
 /// emitting `trajectdb_component_ready{role="reader"}` alongside engine Prometheus metrics and
-/// flipping `/readyz -> 503 Service Unavailable` immediately upon graceful drain or while starting.
+/// flipping `/readyz -> 503 Service Unavailable` immediately upon graceful drain or while starting,
+/// and while any mounted shard has a degraded audit ledger or failing OIDC settings reloads.
 fn spawn_reader_health_server(
     bind: &str,
     groups_slot: Arc<std::sync::OnceLock<(Arc<ReaderGroups>, Vec<usize>)>>,
@@ -2001,6 +2426,18 @@ fn spawn_reader_health_server(
                             r#"{"status":"draining","role":"reader"}"#.to_string(),
                         )
                         .with_header("Retry-After", "5")
+                    } else if let Some(reason) = groups_slot.get().and_then(|(groups, ids)| {
+                        trajectdb::server::http::reader_groups_not_ready_reason(groups, ids)
+                    }) {
+                        // A degraded audit ledger or OIDC settings that keep failing to reload
+                        // on any mounted shard take the whole reader out of service.
+                        trajectdb::server::http::HttpResponse::json(
+                            503,
+                            format!(
+                                r#"{{"status":"not_ready","role":"reader","reason":{}}}"#,
+                                JsonValue::String(reason).to_canonical_string()
+                            ),
+                        )
                     } else if let Some((groups, ids)) = groups_slot.get() {
                         let mounted_shards = ids.len();
                         let shard_epochs: Vec<String> = ids
@@ -2057,20 +2494,115 @@ fn spawn_reader_health_server(
     Ok((local_addr, j))
 }
 
+/// Minimum interval between forced JWKS refreshes on the coordinator's OIDC verifier.
+const COORDINATOR_JWKS_FORCE_REFRESH_COOLDOWN_SECS: u64 = 30;
+
+/// Build the coordinator's OIDC verifier, shared by its HTTP, PGwire and ClickHouse TCP
+/// listeners. The HTTP listener verifies every JWT before decoding the request body, so a flood
+/// of tokens with unknown `kid`s reaches this verifier directly: it allows at most one forced
+/// JWKS refresh per 30 seconds (refreshes are already single-flight). The verifier also waits this
+/// long before retrying a failed TTL or startup fetch, so after a JWKS outage, or for a newly
+/// rotated key, the coordinator can refuse JWTs for up to 30 seconds. It does not fetch the JWKS;
+/// `build_coordinator_oidc_verifier` does that at startup.
+fn new_coordinator_oidc_verifier(
+    oc: Option<OidcConfig>,
+    allow_loopback_jwks: bool,
+) -> Arc<OidcVerifier> {
+    let v = OidcVerifier::new(oc).with_allow_loopback_jwks(allow_loopback_jwks);
+    v.set_jwks_force_refresh_cooldown_secs(COORDINATOR_JWKS_FORCE_REFRESH_COOLDOWN_SECS);
+    Arc::new(v)
+}
+
+/// The coordinator's Multi-Raft reader staleness bound in milliseconds from the raw
+/// `--reader-max-staleness-ms` value: [`DEFAULT_READER_MAX_STALENESS_MS`] when it is not given,
+/// and 0 (unbounded) only when asked for.
+///
+/// [`DEFAULT_READER_MAX_STALENESS_MS`]: trajectdb::cluster::coordinator::DEFAULT_READER_MAX_STALENESS_MS
+fn coordinator_reader_max_staleness_ms(raw: Option<String>) -> Result<u64> {
+    let Some(raw) = raw else {
+        return Ok(trajectdb::cluster::coordinator::DEFAULT_READER_MAX_STALENESS_MS);
+    };
+    raw.trim().parse::<u64>().map_err(|_| {
+        DbError::InvalidArgument(format!(
+            "invalid --reader-max-staleness-ms '{raw}' (expected milliseconds, 0 = unbounded)"
+        ))
+    })
+}
+
+/// The coordinator's own OIDC verifier, used by its HTTP, ClickHouse Native TCP and PGwire
+/// listeners, with the forced-refresh cooldown of `new_coordinator_oidc_verifier` and the
+/// startup JWKS fetch. It exists whether or not `cfg` holds a configuration, so settings applied
+/// later through `POST /api/v1/security/oidc` reach those listeners on a coordinator that started
+/// without OIDC, and keep the same cooldown.
+fn build_coordinator_oidc_verifier(
+    cfg: Option<OidcConfig>,
+    allow_loopback_jwks: bool,
+) -> Arc<OidcVerifier> {
+    let has_uri = cfg
+        .as_ref()
+        .and_then(|c| c.jwks_uri.as_deref())
+        .is_some_and(|u| !u.trim().is_empty());
+    let verifier = new_coordinator_oidc_verifier(cfg, allow_loopback_jwks);
+    if has_uri {
+        let _ = verifier.refresh_jwks_from_uri();
+    }
+    verifier
+}
+
+/// Hook that applies OIDC settings every shard accepted to the coordinator's own `verifier`,
+/// saving them under `directory` when one is given (`None` restores `startup`). Installed on
+/// every coordinator, including one started without OIDC.
+fn coordinator_oidc_apply_hook(
+    verifier: Arc<OidcVerifier>,
+    directory: Option<PathBuf>,
+    startup: Option<OidcConfig>,
+    ring: Option<KeyRing>,
+) -> trajectdb::cluster::coordinator::CoordinatorOidcApply {
+    Arc::new(move |next: Option<OidcConfig>| {
+        let applied = TrajectDb::apply_coordinator_oidc_settings(
+            directory.as_deref(),
+            &verifier,
+            startup.as_ref(),
+            next,
+            ring.as_ref(),
+        );
+        // Warn only about a change that actually applied.
+        if applied.is_ok() && directory.is_none() {
+            eprintln!(
+                "[trajectdb-coord] warning: OIDC settings posted through this coordinator apply to its ClickHouse TCP and PGwire listeners in memory only; pass --state-dir / TRAJECTDB_STATE_DIR (or --raft-dir) to keep them across a restart"
+            );
+        }
+        applied
+    })
+}
+
 /// Wrapper around Coordinator's `CoordinatorClickHouseHandler` that validates OIDC JWTs (with live
 /// `jwks_uri` TTL & unknown-`kid` auto-refresh), binds verified bearer tokens to each authenticated
-/// principal for shard forwarding with `exp` enforcement, and preserves API-key forwarding.
+/// principal for shard forwarding with `exp` enforcement, and preserves API-key forwarding. On a
+/// coordinator that started without OIDC settings, while the verifier holds no configuration, it
+/// hands authentication to the plain handler unchanged.
 struct OidcAwareClickHouseHandler {
     inner: Arc<trajectdb::cluster::coordinator::CoordinatorClickHouseHandler>,
     oidc: Arc<OidcVerifier>,
+    /// Whether the coordinator held OIDC settings when it started.
+    started_with_oidc: bool,
 }
 
 impl OidcAwareClickHouseHandler {
+    /// `started_with_oidc` is whether the verifier held OIDC settings when the coordinator
+    /// started, captured before its HTTP listener could accept a settings POST. Reading the
+    /// verifier here instead would let a reset that lands before the wrapper is built turn a
+    /// coordinator that started with OIDC into one that defers to the wrapped handler.
     fn new(
         inner: Arc<trajectdb::cluster::coordinator::CoordinatorClickHouseHandler>,
         oidc: Arc<OidcVerifier>,
+        started_with_oidc: bool,
     ) -> Self {
-        Self { inner, oidc }
+        Self {
+            inner,
+            oidc,
+            started_with_oidc,
+        }
     }
 }
 
@@ -2079,6 +2611,13 @@ impl ClickHouseTcpHandler for OidcAwareClickHouseHandler {
         &self,
         supplied_key: Option<&str>,
     ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
+        // A coordinator always installs this wrapper so a later POST /api/v1/security/oidc can
+        // configure it. A coordinator that started without OIDC settings behaves exactly like
+        // the wrapped handler while its verifier holds none. One that started with OIDC
+        // settings keeps requiring a credential whatever the verifier holds.
+        if !self.started_with_oidc && !self.oidc.is_configured() {
+            return self.inner.authenticate(supplied_key);
+        }
         let trimmed = supplied_key.map(str::trim).filter(|s| !s.is_empty());
         if let Some(tok) = trimmed
             && OidcVerifier::looks_like_jwt(tok)
@@ -2785,6 +3324,33 @@ fn spawn_coordinator_pgwire_server_with_budget(
     require_password: bool,
     max_frame_mem_bytes: usize,
 ) -> Result<CoordinatorPgWireHandle> {
+    spawn_coordinator_pgwire_server_with_fd_budget(
+        bind,
+        handler,
+        tls,
+        max_conns,
+        require_password,
+        max_frame_mem_bytes,
+        trajectdb::server::global_fd_budget(),
+    )
+}
+
+/// The coordinator's PGwire listener with its sessions counted in `fd_budget`, the process-wide
+/// descriptor budget the coordinator's HTTP listener also uses. Each session holds a share until
+/// its socket closes. Over the serving share a new client is answered SQLSTATE `53300` and
+/// closed; with the reject share used up as well, the listener stops accepting and new clients
+/// wait in the kernel backlog. This keeps a PGwire flood from using up the descriptors the
+/// coordinator needs for its shard connections.
+#[allow(clippy::too_many_arguments)]
+fn spawn_coordinator_pgwire_server_with_fd_budget(
+    bind: &str,
+    handler: Arc<dyn ClickHouseTcpHandler>,
+    tls: Option<TlsServerConfig>,
+    max_conns: usize,
+    require_password: bool,
+    max_frame_mem_bytes: usize,
+    fd_budget: &'static trajectdb::server::FdBudget,
+) -> Result<CoordinatorPgWireHandle> {
     let listener = TcpListener::bind(bind).map_err(|e| {
         let hint = if e.kind() == io::ErrorKind::AddrInUse {
             " (is PostgreSQL or another service already listening on this port? Override with --pg-bind)"
@@ -2812,13 +3378,45 @@ fn spawn_coordinator_pgwire_server_with_budget(
     let join = thread::Builder::new()
         .name("trajectdb-coord-pgwire".into())
         .spawn(move || {
+            // Whether the last poll found the descriptor budget used up; a pause is counted once.
+            let mut fd_paused = false;
             while !s_bg.load(Ordering::Acquire) && !d_bg.load(Ordering::Acquire) {
+                // Take the next session's descriptor share before accepting it: a serving share,
+                // else a reject share to answer it 53300, else leave it in the kernel backlog.
+                let fd_permit = match fd_budget.try_acquire() {
+                    Some(permit) => Ok(permit),
+                    None => match fd_budget.try_acquire_reject() {
+                        Some(permit) => Err(permit),
+                        None => {
+                            if !fd_paused {
+                                fd_paused = true;
+                                fd_budget.note_accept_paused();
+                            }
+                            thread::sleep(Duration::from_millis(15));
+                            continue;
+                        }
+                    },
+                };
+                fd_paused = false;
                 match listener.accept() {
                     Ok((stream, _)) => {
                         if d_bg.load(Ordering::Acquire) || s_bg.load(Ordering::Acquire) {
                             drop(stream);
                             break;
                         }
+                        let fd_permit = match fd_permit {
+                            Ok(permit) => permit,
+                            Err(_reject_share) => {
+                                // Over the serving share: answer and close. The share is given
+                                // back after the socket closes.
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                                let mut plain = MaybeTlsStream::Plain(stream);
+                                let _ = pg_write_error(&mut plain, "53300", "too many connections");
+                                let _ = plain.flush();
+                                continue;
+                            }
+                        };
                         if c_bg.load(Ordering::Acquire) >= cap {
                             drop(stream);
                             continue;
@@ -2833,6 +3431,8 @@ fn spawn_coordinator_pgwire_server_with_budget(
                         let spawned = thread::Builder::new()
                             .name("trajectdb-coord-pgwire-sess".into())
                             .spawn(move || {
+                                // Held until the session returns and its socket is closed.
+                                let _fd_permit = fd_permit;
                                 handle_coordinator_pg_session(
                                     stream,
                                     h_w,
@@ -2850,9 +3450,14 @@ fn spawn_coordinator_pgwire_server_with_budget(
                         }
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        // Hold no share while idle.
+                        drop(fd_permit);
                         thread::sleep(Duration::from_millis(15));
                     }
-                    Err(_) => thread::sleep(Duration::from_millis(15)),
+                    Err(_) => {
+                        drop(fd_permit);
+                        thread::sleep(Duration::from_millis(15));
+                    }
                 }
             }
             a_bg.store(true, Ordering::Release);
@@ -2936,7 +3541,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--grpc-bind",
             "--clickhouse-tcp-port",
             "--pg-max-conns",
-            "--workers", "--http-max-queue", "--http-max-connections",
+            "--workers", "--http-max-queue", "--http-max-connections", "--http-max-pending-per-ip",
             "--tls-cert",
             "--tls-key",
             "--tls-client-ca",
@@ -2965,6 +3570,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--oidc-write-roles",
             "--oidc-clock-skew-secs",
             "--audit-log-path",
+            "--audit-on-failure",
             "--object-store",
             "--object-store-dir",
             "--object-store-prefix",
@@ -3026,11 +3632,8 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--wan-allowed-peers",
             "--wan-tls-server-name",
             "--wan-poll-ms",
+            "--wan-max-retained-bytes",
             "--copy-allowed-dir",
-            "--iceberg-refresh-interval-secs",
-            "--iceberg-refresh-target",
-            "--iceberg-refresh-table",
-            "--iceberg-refresh-query",
         ],
         &[
             "--pii-redact",
@@ -3043,7 +3646,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             "--oidc-allow-loopback-jwks",
             "--allow-private-stream-brokers",
             "--disable-query-cache",
-            "--iceberg-refresh-object-store",
+            "--exit-on-storage-fault",
         ],
     )?;
     if !parsed.positionals.is_empty() {
@@ -3101,6 +3704,11 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         || mr_node_id_raw.is_some()
         || mr_bind_opt.is_some()
         || mr_peers_raw.is_some();
+    let exit_on_storage_fault = resolve_exit_on_storage_fault(
+        parsed.bools.contains("--exit-on-storage-fault"),
+        env::var("TRAJECTDB_EXIT_ON_STORAGE_FAULT").ok().as_deref(),
+        multi_raft_enabled,
+    )?;
 
     let tls = load_server_tls(&parsed)?;
     let has_client_ca = parsed
@@ -3355,6 +3963,15 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(100)
         .max(10);
+    let wan_max_retained_bytes: u64 =
+        match parsed.val_or_env("--wan-max-retained-bytes", "TRAJECTDB_WAN_MAX_RETAINED_BYTES") {
+            Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
+                DbError::InvalidArgument(format!(
+                    "invalid --wan-max-retained-bytes '{raw}' (expected a byte count, 0 for no cap)"
+                ))
+            })?,
+            None => trajectdb::cluster::geo_replication::DEFAULT_WAN_MAX_RETAINED_BYTES,
+        };
     let wan_peer_specs: Vec<(trajectdb::cluster::geo_replication::RegionId, String)> =
         if let Some(ref raw) = wan_peers_raw {
             let mut out = Vec::new();
@@ -3433,6 +4050,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     if let Some(audit_p) = parsed.val_or_env("--audit-log-path", "TRAJECTDB_AUDIT_LOG_PATH") {
         cfg.audit_log_path = Some(PathBuf::from(audit_p));
     }
+    let audit_on_failure = audit_failure_policy(&parsed)?;
     // Only the first unnamed bare key (`idx == 0`, mapped to superuser role `admin`) is placed
     // in `cfg.api_keys` for PGwire superuser-alias SCRAM fallback. Subsequent bare keys
     // (`user_1`, `user_2`, ...) and all named `role:key` entries are non-admin unless named
@@ -3511,50 +4129,6 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     }
     if parsed.bool_or_env("--disable-query-cache", "TRAJECTDB_DISABLE_QUERY_CACHE") {
         cfg.enable_query_cache = false;
-    }
-    if let Some(secs_raw) = parsed.val_or_env(
-        "--iceberg-refresh-interval-secs",
-        "TRAJECTDB_ICEBERG_REFRESH_INTERVAL_SECS",
-    ) {
-        let secs = secs_raw.trim().parse::<u64>().ok().filter(|&s| s > 0).ok_or_else(|| {
-            DbError::InvalidArgument(format!(
-                "invalid --iceberg-refresh-interval-secs '{secs_raw}' (expected positive integer)"
-            ))
-        })?;
-        cfg.iceberg_refresh_interval_secs = Some(secs);
-    }
-    if let Some(target_raw) = parsed.val_or_env(
-        "--iceberg-refresh-target",
-        "TRAJECTDB_ICEBERG_REFRESH_TARGET",
-    ) {
-        let trimmed = target_raw.trim();
-        if !trimmed.is_empty() {
-            cfg.iceberg_refresh_target = Some(trimmed.to_string());
-        }
-    }
-    if let Some(table_raw) = parsed.val_or_env(
-        "--iceberg-refresh-table",
-        "TRAJECTDB_ICEBERG_REFRESH_TABLE",
-    ) {
-        let trimmed = table_raw.trim();
-        if !trimmed.is_empty() {
-            cfg.iceberg_refresh_table = trimmed.to_string();
-        }
-    }
-    if let Some(query_raw) = parsed.val_or_env(
-        "--iceberg-refresh-query",
-        "TRAJECTDB_ICEBERG_REFRESH_QUERY",
-    ) {
-        let trimmed = query_raw.trim();
-        if !trimmed.is_empty() {
-            cfg.iceberg_refresh_query = trimmed.to_string();
-        }
-    }
-    if parsed.bool_or_env(
-        "--iceberg-refresh-object-store",
-        "TRAJECTDB_ICEBERG_REFRESH_OBJECT_STORE",
-    ) {
-        cfg.iceberg_refresh_object_store = true;
     }
 
     let object_store_opt = build_object_store(&parsed)?;
@@ -3661,6 +4235,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             return Err(e);
         }
     };
+    db.audit_logger().set_failure_policy(audit_on_failure);
     if oidc_allow_loopback_jwks(&parsed) {
         db.oidc_verifier().set_allow_loopback_jwks(true);
     }
@@ -3789,10 +4364,25 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         if let Some(et) = mr_et_ms {
             mcfg.election_timeout_ms = et;
         }
+        // Printed before the listener starts, so the warning is on stderr by the time the
+        // listener answers.
+        let peer_auth = trajectdb::cluster::multi_raft::multi_raft_peer_auth_mode(
+            mcfg.tls_server.as_ref(),
+            mcfg.peer_auth_token.as_deref(),
+        );
+        match peer_auth {
+            "none" => eprintln!(
+                "[trajectdb] warning: Multi-Raft listener {mr_bind} has no peer authentication (peer_auth=none): any client that reaches it can act as a replica and change this shard's data; configure mutual TLS (--tls-client-ca) or --raft-peer-token"
+            ),
+            "token" | "tls_token" => eprintln!(
+                "[trajectdb] warning: Multi-Raft listener {mr_bind} authenticates peers with the shared peer token (peer_auth={peer_auth}): every token holder is every peer and a cluster superuser at the consensus layer; use mutual TLS (--tls-client-ca) to bind each peer to one node id"
+            ),
+            _ => {}
+        }
         let node = MultiRaftClusterNode::spawn(mcfg)?;
         node.add_shard(mr_shard_id, mr_peers, Arc::new(db.clone()), None)?;
         println!(
-            "  Multi-Raft quorum group shard={mr_shard_id} node_id={mr_node_id} listening on {} (peers={peer_count}, tls={})",
+            "  Multi-Raft quorum group shard={mr_shard_id} node_id={mr_node_id} listening on {} (peers={peer_count}, tls={}, peer_auth={peer_auth})",
             node.addr(),
             tls.is_some()
         );
@@ -3865,9 +4455,12 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         let ckpt_path = Path::new(&data_dir)
             .join("cluster")
             .join("wan_checkpoint.twnc");
+        let outbound_dir = Path::new(&data_dir).join("cluster").join("wan_outbound");
         let mut scfg = WanStreamConfig::new(local_reg.clone())
             .with_compression(WanCompression::Zstd)
-            .with_checkpoint(ckpt_path, None);
+            .with_checkpoint(ckpt_path, None)
+            .with_outbound_log_dir(outbound_dir)
+            .with_max_retained_bytes(wan_max_retained_bytes);
         if let Some(k) = hmac_key {
             scfg = scfg.with_hmac_secret(k, true);
         }
@@ -4007,12 +4600,26 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         })
     };
 
-    // Wait cleanly for SIGTERM or SIGINT
+    // Wait cleanly for SIGTERM or SIGINT. With `--exit-on-storage-fault`, a failed WAL write or
+    // fsync also ends the wait: the node drains, skips the final flush and exits with status 1,
+    // so the orchestrator restarts it and WAL recovery decides what was durable. A corrupt
+    // object-store manifest or a read-only latch never exits; they keep `/readyz` at 503.
+    let mut wal_fault_exit = false;
     while !SIGNAL_STOP.load(Ordering::Acquire) {
+        if exit_on_storage_fault && db.wal_sync_fault_latched() {
+            wal_fault_exit = true;
+            break;
+        }
         thread::sleep(Duration::from_millis(100));
     }
 
-    eprintln!("[trajectdb] signal received — entering graceful drain ({drain_secs}s)...");
+    if wal_fault_exit {
+        eprintln!(
+            "[trajectdb] ERROR: WAL write or fsync failed; draining ({drain_secs}s), then exiting with status 1 so the node restarts and WAL recovery runs (--exit-on-storage-fault)"
+        );
+    } else {
+        eprintln!("[trajectdb] signal received — entering graceful drain ({drain_secs}s)...");
+    }
     scrub_shutdown.store(true, Ordering::Release);
     http_handle.begin_drain();
     if let Some(ref ch) = ch_tcp_handle {
@@ -4057,10 +4664,42 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         let _ = sh.join();
     }
     let _ = audit_recovery_handle.join();
+    if wal_fault_exit {
+        // No final flush: the WAL refuses writes, and recovery after the restart replays only
+        // what reached the disk.
+        eprintln!("[trajectdb] exiting with status 1 after a WAL storage fault");
+        std::process::exit(1);
+    }
     eprintln!("[trajectdb] flushing memtable, Merkle-DAG, Eval LSM, WAL fsync & S3 sync...");
     flush_then_checkpoint_audit(|| db.flush(), db.audit_logger())?;
     eprintln!("[trajectdb] shutdown complete.");
     Ok(())
+}
+
+/// Whether `serve` exits after a failed WAL write or fsync. `--exit-on-storage-fault` turns
+/// it on. Otherwise `TRAJECTDB_EXIT_ON_STORAGE_FAULT` decides (`1`, `true` or `yes` for on;
+/// `0`, `false` or `no` for off). Without either, it is on only for a Multi-Raft replica,
+/// where the other replicas keep serving while this one restarts. A single node stays up,
+/// not ready for writes, so it keeps serving reads until it is restarted.
+fn resolve_exit_on_storage_fault(
+    flag: bool,
+    env_value: Option<&str>,
+    multi_raft_enabled: bool,
+) -> Result<bool> {
+    if flag {
+        return Ok(true);
+    }
+    match env_value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => Ok(multi_raft_enabled),
+        Some(v) if v.is_empty() => Ok(multi_raft_enabled),
+        Some(v) => match v.as_str() {
+            "1" | "true" | "yes" => Ok(true),
+            "0" | "false" | "no" => Ok(false),
+            _ => Err(DbError::InvalidArgument(format!(
+                "invalid TRAJECTDB_EXIT_ON_STORAGE_FAULT '{v}' (expected 1, true, yes, 0, false or no)"
+            ))),
+        },
+    }
 }
 
 /// Run the shutdown storage flush, then anchor buffered audit records. The audit checkpoint runs
@@ -4095,7 +4734,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             "--pg-bind",
             "--pg-max-conns",
             "--clickhouse-tcp-port",
-            "--workers", "--http-max-queue", "--http-max-connections",
+            "--workers", "--http-max-queue", "--http-max-connections", "--http-max-pending-per-ip",
             "--object-store",
             "--object-store-dir",
             "--object-store-prefix",
@@ -4153,6 +4792,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             "--oidc-write-roles",
             "--oidc-clock-skew-secs",
             "--audit-log-path",
+            "--audit-on-failure",
             "--cors-allowed-origins",
             "--allowed-hosts",
             "--region-id",
@@ -4164,6 +4804,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             "--run-crypto-post",
             "--object-store-primary",
             "--disable-query-cache",
+            "--audit-ephemeral",
         ],
     )?;
     if !parsed.positionals.is_empty() {
@@ -4291,6 +4932,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
     let audit_log_path = parsed
         .val_or_env("--audit-log-path", "TRAJECTDB_AUDIT_LOG_PATH")
         .map(PathBuf::from);
+    let audit_on_failure = audit_failure_policy(&parsed)?;
     let block_cache_bytes_override = parsed
         .val_or_env("--block-cache-bytes", "TRAJECTDB_BLOCK_CACHE_BYTES")
         .and_then(|s| s.parse::<usize>().ok())
@@ -4329,6 +4971,32 @@ fn cmd_reader(args: &[String]) -> Result<()> {
         parsed.bool_or_env("--disable-query-cache", "TRAJECTDB_DISABLE_QUERY_CACHE");
     let allow_loopback_jwks = oidc_allow_loopback_jwks(&parsed);
     let has_nvme = nvme_cache_dir.is_some();
+
+    // Without --data or --audit-log-path the audit ledger lives in a temporary directory and is
+    // lost with it. Refuse that on a production-shaped reader (non-loopback bind or any
+    // authentication, whatever the TLS setting) unless the operator accepts it explicitly.
+    let audit_ephemeral = parsed.bool_or_env("--audit-ephemeral", "TRAJECTDB_AUDIT_EPHEMERAL");
+    let explicit_data_dir = parsed.val("--data").is_some() || parsed.val("--data-dir").is_some();
+    if !explicit_data_dir && audit_log_path.is_none() {
+        let auth_configured = !api_keys.is_empty()
+            || oidc_cfg.is_some()
+            || parsed
+                .val_or_env("--api-keys-file", "TRAJECTDB_API_KEYS_FILE")
+                .is_some()
+            || env::var("TRAJECTDB_API_KEYS").is_ok();
+        let production_shape =
+            non_loopback_http || non_loopback_pg || non_loopback_ch_tcp || auth_configured;
+        if production_shape && !audit_ephemeral {
+            return Err(DbError::InvalidArgument(format!(
+                "reader has no durable audit location: pass --data DIR (ledger under DIR/audit, or DIR/shard_<i>/audit with several prefixes) or --audit-log-path FILE, or --audit-ephemeral to accept losing audit history on restart (the ledger would otherwise live under the temporary directory '{}')",
+                scratch_data_dir.display()
+            )));
+        }
+        eprintln!(
+            "WARN: reader audit ledger is under the temporary directory '{}' and is lost when that directory is removed; pass --data DIR or --audit-log-path FILE to keep audit history across restarts",
+            scratch_data_dir.display()
+        );
+    }
 
     install_signal_handlers();
 
@@ -4446,6 +5114,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
                     };
                     let res = (|| -> Result<Arc<TrajectDb>> {
                         let shard_db = Arc::new(TrajectDb::open(cfg)?);
+                        shard_db.audit_logger().set_failure_policy(audit_on_failure);
                         if allow_loopback_jwks {
                             shard_db.oidc_verifier().set_allow_loopback_jwks(true);
                         }
@@ -4500,6 +5169,13 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             })
             .replicas.push(shard_db);
     }
+    tailer_handles.push(spawn_audit_recovery_probe(
+        groups
+            .values()
+            .flat_map(|g| g.replicas.iter().cloned())
+            .collect(),
+        tailer_shutdown.clone(),
+    ));
 
     let first_id = prefixes[0].0.unwrap_or(0);
     let mounts = &groups[&first_id];
@@ -4649,6 +5325,7 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
             "--reader-endpoints",
             "--readers-headless-dns",
             "--read-routing-policy",
+            "--reader-max-staleness-ms",
             "--coordinator-replicas",
             "--auto-split-target",
             "--auto-split-max-spans",
@@ -4703,6 +5380,7 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
         ],
         &[
             "--allow-insecure-bind",
+            "--allow-ephemeral-oidc",
             "--oidc-allow-loopback-jwks",
             "--pg-require-password",
             "--coord-query-cache",
@@ -4788,6 +5466,7 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
     }
 
     let startup_oidc = load_oidc_config(&parsed)?;
+    let had_startup_oidc = startup_oidc.is_some();
     let coordinator_ring = load_keyring(&parsed)?;
     let explicit_state_dir = parsed
         .val_or_env("--state-dir", "TRAJECTDB_STATE_DIR")
@@ -4798,24 +5477,21 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
     } else {
         startup_oidc.clone()
     };
-    let oidc_verifier: Option<Arc<OidcVerifier>> = oidc_cfg.map(|oc| {
-        let has_uri = oc
-            .jwks_uri
-            .as_deref()
-            .is_some_and(|u| !u.trim().is_empty());
-        let v = Arc::new(
-            OidcVerifier::new(Some(oc)).with_allow_loopback_jwks(oidc_allow_loopback_jwks(&parsed)),
-        );
-        if has_uri {
-            let _ = v.refresh_jwks_from_uri();
-        }
-        v
-    });
+    // The verifier always exists, unconfigured when no OIDC settings are known yet, so the
+    // settings hook below exists too and a POST /api/v1/security/oidc through this coordinator
+    // reaches its ClickHouse TCP and PGwire listeners even when it started without OIDC. It
+    // carries the coordinator's forced JWKS refresh cooldown either way, because the HTTP
+    // listener verifies JWTs with it before decoding a body.
+    let oidc_verifier =
+        build_coordinator_oidc_verifier(oidc_cfg, oidc_allow_loopback_jwks(&parsed));
+    // Startup checks use the settings in force at start; an unconfigured verifier is not auth.
+    // Captured before the HTTP listener can accept a settings POST.
+    let oidc_configured_at_start = oidc_verifier.is_configured();
 
     let non_loopback_ch_tcp = ch_tcp_bind.as_deref().is_some_and(|c| !is_loopback_bind(c));
     let non_loopback_pg = pg_bind.as_deref().is_some_and(|p| !is_loopback_bind(p));
     if (!is_loopback_bind(&bind) || non_loopback_ch_tcp || non_loopback_pg)
-        && (server_tls.is_none() || (cfg.api_key_hashes.is_empty() && oidc_verifier.is_none()))
+        && (server_tls.is_none() || (cfg.api_key_hashes.is_empty() && !oidc_configured_at_start))
         && !allow_insecure
     {
         return Err(DbError::InvalidArgument(
@@ -5009,30 +5685,36 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
     cfg.raft_client_tls = raft_tls;
     cfg.control_plane = raft_node.clone();
     cfg.raft_http_endpoints = raft_endpoints;
-    cfg.oidc_enabled = oidc_verifier.is_some();
-    // TRA-341: a POST through this coordinator also updates the verifier used by its own
-    // ClickHouse TCP and PGwire listeners, saved under the explicit state directory that
-    // `coordinator_oidc_settings` reads at the next start.
-    if let Some(verifier) = &oidc_verifier {
-        let verifier = Arc::clone(verifier);
-        let directory = explicit_state_dir.clone();
-        let ring = coordinator_ring.clone();
-        let startup = startup_oidc;
-        cfg.oidc_settings_apply = Some(Arc::new(move |next: Option<OidcConfig>| {
-            if directory.is_none() {
-                eprintln!(
-                    "[trajectdb-coord] warning: OIDC settings applied in memory only; pass --state-dir / TRAJECTDB_STATE_DIR (or --raft-dir) to keep them across a restart"
-                );
-            }
-            TrajectDb::apply_coordinator_oidc_settings(
-                directory.as_deref(),
-                &verifier,
-                startup.as_ref(),
-                next,
-                ring.as_ref(),
-            )
-        }));
-    }
+    // The same start-time fact the ClickHouse TCP and PGwire wrappers get below: HTTP admission
+    // keeps requiring a credential after a reset until restart (`CoordinatorState::oidc_active`).
+    cfg.oidc_enabled = oidc_configured_at_start;
+    // The HTTP listener verifies JWTs before decoding a body with the same Arc as the PGwire and
+    // ClickHouse TCP listeners, so the settings hook below updates all three.
+    cfg.oidc_verifier = Some(Arc::clone(&oidc_verifier));
+    // A POST through this coordinator also updates the verifier used by its own ClickHouse TCP
+    // and PGwire listeners, saved under the explicit state directory that
+    // `coordinator_oidc_settings` reads at the next start. The hook is installed even when the
+    // coordinator started without OIDC, so OIDC configured later reaches those listeners too.
+    cfg.oidc_settings_apply = Some(coordinator_oidc_apply_hook(
+        Arc::clone(&oidc_verifier),
+        explicit_state_dir.clone(),
+        startup_oidc,
+        coordinator_ring.clone(),
+    ));
+    // Without a place to save them, settings posted here would last only until a restart, while
+    // every shard keeps them. Refuse such a POST before any shard is changed, unless the operator
+    // opts in to memory-only settings (tests and throwaway clusters).
+    let oidc_settings_durable = explicit_state_dir.is_some();
+    cfg.refuse_memory_only_oidc_settings = !oidc_settings_durable
+        && !parsed.bool_or_env("--allow-ephemeral-oidc", "TRAJECTDB_ALLOW_EPHEMERAL_OIDC");
+    // A coordinator started with --oidc-* settings but without --state-dir or --raft-dir cannot
+    // save a posted OIDC change, and a restart would bring back those startup settings
+    // (including a rotated-out key) on its own ClickHouse TCP and PGwire listeners. Such a
+    // coordinator refuses the POST before any shard changes, and --allow-ephemeral-oidc does
+    // not lift this refusal. A coordinator started without OIDC settings has no startup key to
+    // bring back, so this refusal does not apply to it. The temp fallback directory below is
+    // not used for OIDC settings.
+    cfg.oidc_settings_memory_only = !oidc_settings_durable && had_startup_oidc;
     cfg.state_dir_is_temp_fallback = explicit_state_dir.is_none()
         && cfg.control_plane.is_none()
         && cfg.raft_http_endpoints.is_empty();
@@ -5153,6 +5835,9 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
         let policy = ReadRoutingPolicy::parse(&raw_policy)?;
         cfg = cfg.with_read_routing_policy(policy);
     }
+    let raw_reader_bound =
+        parsed.val_or_env("--reader-max-staleness-ms", "TRAJECTDB_READER_MAX_STALENESS_MS");
+    cfg = cfg.with_reader_max_staleness_ms(coordinator_reader_max_staleness_ms(raw_reader_bound)?);
     if let Some(raw_reps) =
         parsed.val_or_env("--coordinator-replicas", "TRAJECTDB_COORDINATOR_REPLICAS")
     {
@@ -5285,18 +5970,23 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
         "TrajectDB v{} Distributed Coordinator listening on {scheme}://{} ({count} initial shards, multi_raft_shards={multi_raft_shard_count}, readers={reader_pool_len}, readers_dns={has_readers_dns}, read_policy={read_policy_str}, broadcast_dims={broadcast_dims_len}, oidc={}, workers={workers}, raft={}, spill_tde={spill_tde_enabled})",
         env!("CARGO_PKG_VERSION"),
         handle.addr,
-        oidc_verifier.is_some(),
+        oidc_configured_at_start,
         raft_node.is_some()
     );
     if let Some(ref ha) = handle.health_addr {
         println!("  Health/Metrics probe port: http://{ha}/readyz");
     }
-    let coord_sql_handler: Arc<dyn ClickHouseTcpHandler> = match oidc_verifier {
-        Some(ref verifier) => {
-            let (concrete, _) = handle.clickhouse_tcp_handler_with_cancel();
-            Arc::new(OidcAwareClickHouseHandler::new(concrete, Arc::clone(verifier)))
-        }
-        None => handle.clickhouse_tcp_handler(),
+    // Always wrapped: on a coordinator that started without OIDC settings the wrapper hands
+    // every call to the plain handler while the verifier is unconfigured, and OIDC configured
+    // later through the API applies without a restart. One that started with OIDC settings
+    // keeps requiring a credential.
+    let coord_sql_handler: Arc<dyn ClickHouseTcpHandler> = {
+        let (concrete, _) = handle.clickhouse_tcp_handler_with_cancel();
+        Arc::new(OidcAwareClickHouseHandler::new(
+            concrete,
+            Arc::clone(&oidc_verifier),
+            oidc_configured_at_start,
+        ))
     };
     let ch_tcp_handle = if let Some(ref ch_addr) = ch_tcp_bind {
         let ch_cfg = ClickHouseTcpConfig::new(ch_addr)
@@ -5311,12 +6001,13 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    let pg_sql_handler: Arc<dyn ClickHouseTcpHandler> = match oidc_verifier {
-        Some(ref verifier) => {
-            let (concrete, _) = handle.pgwire_sql_handler_with_cancel();
-            Arc::new(OidcAwareClickHouseHandler::new(concrete, Arc::clone(verifier)))
-        }
-        None => handle.pgwire_sql_handler(),
+    let pg_sql_handler: Arc<dyn ClickHouseTcpHandler> = {
+        let (concrete, _) = handle.pgwire_sql_handler_with_cancel();
+        Arc::new(OidcAwareClickHouseHandler::new(
+            concrete,
+            Arc::clone(&oidc_verifier),
+            oidc_configured_at_start,
+        ))
     };
     let pg_handle = if let Some(ref paddr) = pg_bind {
         let pg = spawn_coordinator_pgwire_server(
@@ -5895,7 +6586,7 @@ fn cmd_gc(args: &[String]) -> Result<()> {
             "--gc-grace-secs",
             "--keep-manifests",
         ],
-        &["--gcs-use-gcloud-auth"],
+        &["--gcs-use-gcloud-auth", "--finalize-stateless-manifest"],
     )?;
     if !parsed.positionals.is_empty() {
         return Err(DbError::InvalidArgument(format!(
@@ -5921,6 +6612,9 @@ fn cmd_gc(args: &[String]) -> Result<()> {
         .val_or_env("--keep-manifests", "TRAJECTDB_KEEP_MANIFESTS")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(32);
+    // One-way switch of each stateless manifest to the format with the retired-segment queue.
+    // Releases that predate the format cannot read the prefix afterwards.
+    let finalize_stateless = parsed.bools.contains("--finalize-stateless-manifest");
 
     let mut total_deleted = 0usize;
     let mut total_pruned = 0usize;
@@ -5933,6 +6627,13 @@ fn cmd_gc(args: &[String]) -> Result<()> {
             scratch,
             keyring.clone(),
         )?;
+        if finalize_stateless
+            && let Some(version) = compactor.finalize_stateless_manifest(gc_grace_secs)?
+        {
+            println!(
+                "TrajectDB GC prefix='{prefix}': stateless manifest uses the retired-segment queue format from v{version}"
+            );
+        }
         let (merged, _, orphans) = compactor.maintain_stateless_ingest(gc_grace_secs)?;
         let deleted = compactor.gc_retired_segments(gc_grace_secs.saturating_mul(1_000_000_000))?;
         let catalog = ManifestCatalog::new(store.clone(), prefix.clone())
@@ -7672,7 +8373,6 @@ fn cmd_backup(args: &[String]) -> Result<()> {
         if let Ok(parsed_resp) = json::parse(&resp)
             && let Some(bdir) = parsed_resp.get("backup_dir").and_then(|v| v.as_str())
         {
-            println!("backup_dir={bdir}");
             println!(
                 "Note: backup written on the server at '{bdir}' (not in the current working directory). Verify with: trajectdb verify-backup --backup {bdir}"
             );
@@ -7690,9 +8390,41 @@ fn cmd_backup(args: &[String]) -> Result<()> {
 }
 
 fn cmd_restore(args: &[String]) -> Result<()> {
-    let parsed = ParsedArgs::parse(args, &["--backup", "--data-dir", "--data"], &["--help", "-h"])?;
+    let parsed = ParsedArgs::parse(
+        args,
+        &["--backup", "--data-dir", "--data", "--discard-legacy"],
+        &["--help", "-h"],
+    )?;
     if parsed.bools.contains("--help") || parsed.bools.contains("-h") {
-        println!("USAGE:\n  trajectdb restore --backup <SRC> --data-dir <DST>");
+        println!(
+            "USAGE:\n  trajectdb restore --backup <SRC> --data-dir <DST>\n  trajectdb restore --data-dir <DIR> --discard-legacy <LEGACY_DIR>"
+        );
+        return Ok(());
+    }
+    if let Some(legacy) = parsed.val("--discard-legacy") {
+        // Remove one directory left next to <DIR> by an older release's restore. Nothing is
+        // restored, so --backup is refused to keep the two operations apart.
+        if parsed.val("--backup").is_some() {
+            return Err(DbError::InvalidArgument(
+                "--discard-legacy cannot be combined with --backup".into(),
+            ));
+        }
+        let data_dir = resolve_cli_data_dir(&parsed).ok_or_else(|| {
+            DbError::InvalidArgument(
+                "--discard-legacy requires --data-dir <DIR>, the data directory the legacy directory sits next to".into(),
+            )
+        })?;
+        let removed = trajectdb::storage::backup::discard_legacy_restore_sibling(
+            &data_dir,
+            std::path::Path::new(&legacy),
+        )?;
+        println!(
+            "Removed legacy restore directory: {} ({}, {} bytes) next to data_dir={}",
+            removed.path.display(),
+            removed.kind,
+            removed.bytes,
+            data_dir.display()
+        );
         return Ok(());
     }
     let backup = parsed
@@ -7828,6 +8560,9 @@ fn cmd_doctor(args: &[String]) -> Result<()> {
         println!("Applied migrations: {migs}");
         println!("Integrity checks:   {}", if all_checks { "ALL PASSED" } else { "FAILED" });
         println!("Disk usage:         {disk} bytes");
+        for line in doctor_legacy_restore_lines(&report) {
+            println!("{line}");
+        }
         println!("Report JSON:        {}", report.to_canonical_string());
     }
     if !healthy {
@@ -7836,6 +8571,29 @@ fn cmd_doctor(args: &[String]) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The `doctor` text lines for legacy restore directories. A server from an earlier release
+/// has no `legacy_restore_siblings` field, so its report gives no count rather than zero.
+fn doctor_legacy_restore_lines(report: &JsonValue) -> Vec<String> {
+    let Some(legacy) = report
+        .get("legacy_restore_siblings")
+        .and_then(|v| v.as_array())
+    else {
+        return vec!["Legacy restore dirs: not reported by this server".to_string()];
+    };
+    let mut lines = vec![format!("Legacy restore dirs: {}", legacy.len())];
+    for sibling in legacy {
+        let field = |k: &str| sibling.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        lines.push(format!(
+            "  {} ({}, {} bytes). Kept until removed with: {}",
+            field("path"),
+            field("kind"),
+            sibling.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+            field("discard_command")
+        ));
+    }
+    lines
 }
 
 /// Write a single line to stdout without panicking on `EPIPE` / `BrokenPipe` (e.g. `| head`).
@@ -8018,6 +8776,10 @@ fn cmd_verify_compliance(args: &[String]) -> Result<()> {
             "USAGE:\n\
                Offline (zero-secret, no running server):\n\
                  trajectdb verify-compliance --bundle <FILE|-> --public-key <FILE_OR_JSON> [--json]\n\n\
+               Stored bundle plus a ledger check on the node (POST /api/v1/security/compliance-report/verify):\n\
+                 trajectdb verify-compliance --bundle <FILE|-> --public-key <FILE_OR_JSON> --url <http://...>\n\
+                                             [--api-key <KEY>] [--api-key-file <PATH>] [--ca-cert <PEM>]\n\
+                                             [--client-cert <PEM> --client-key <PEM>] [--timeout-secs N] [--json]\n\n\
                Online (fetches GET /api/v1/security/compliance-report):\n\
                  trajectdb verify-compliance --url <http://...> [--api-key <KEY>] [--api-key-file <PATH>]\n\
                                              [--public-key <FILE_OR_JSON>] [--fetch-attestation-key]\n\
@@ -8026,6 +8788,14 @@ fn cmd_verify_compliance(args: &[String]) -> Result<()> {
              NOTES:\n\
                --bundle      Accepts either a raw ComplianceEvidenceBundle JSON file (SQL VERIFY COMPLIANCE)\n\
                              or a saved GET /api/v1/security/compliance-report JSON envelope.\n\
+                             Alone it checks only the signed bundle and never reads the audit ledger.\n\
+               --url         With --bundle (explicit flag only, not TRAJECTDB_URL): after the offline\n\
+                             checks, ask that node whether the bundle's audit tip is still entry\n\
+                             audit_entries_count of its verified ledger (superuser key). The answer is\n\
+                             the node's own unsigned statement; send it to the node that issued the bundle.\n\
+                             With --json the answer is added as 'ledger_check'. That output is a report,\n\
+                             not --bundle input: it is rejected as an unexpected unsigned field. Keep the\n\
+                             original bundle or envelope to verify again.\n\
                --public-key  Path or inline JSON from GET /api/v1/security/attestation-key or\n\
                              SHOW ATTESTATION PUBLIC KEY (version, ed25519_pk, mldsa65_pk, key_id).",
         )?;
@@ -8035,6 +8805,13 @@ fn cmd_verify_compliance(args: &[String]) -> Result<()> {
     let bundle_opt = parsed.val("--bundle");
     let public_key_opt = parsed.val("--public-key");
     let force_fetch = parsed.bools.contains("--fetch-attestation-key");
+    // `--bundle` with an explicit `--url` flag (never TRAJECTDB_URL) also asks that node whether
+    // the bundle's audit tip is still in its verified ledger (`TRA-72`).
+    let ledger_url = if bundle_opt.is_some() {
+        parsed.val("--url")
+    } else {
+        None
+    };
 
     let (raw_envelope_opt, bundle, vk, is_offline) = if let Some(bundle_arg) = bundle_opt {
         if force_fetch && parsed.val_or_env("--url", "TRAJECTDB_URL").is_none() {
@@ -8187,7 +8964,7 @@ fn cmd_verify_compliance(args: &[String]) -> Result<()> {
         ))
     })?;
 
-    let report = if let Some(raw_env) = raw_envelope_opt {
+    let mut report = if let Some(raw_env) = raw_envelope_opt {
         validate_compliance_envelope(&raw_env, &bundle)?
     } else {
         let mut fields = canonical_compliance_envelope_fields(&bundle);
@@ -8200,6 +8977,16 @@ fn cmd_verify_compliance(args: &[String]) -> Result<()> {
         return Err(DbError::Corruption(
             "compliance verification failed: all_passed != true".into(),
         ));
+    }
+
+    let mut ledger_base_url: Option<String> = None;
+    if let Some(url) = ledger_url.as_deref() {
+        let (base_url, ledger_check) =
+            cli_check_compliance_bundle_in_ledger(&parsed, url, &bundle)?;
+        if let JsonValue::Object(ref mut m) = report {
+            m.insert("ledger_check".into(), ledger_check);
+        }
+        ledger_base_url = Some(base_url);
     }
 
     if parsed.bools.contains("--json") {
@@ -8217,7 +9004,7 @@ fn cmd_verify_compliance(args: &[String]) -> Result<()> {
         let pq_tls = bundle.security_posture.pq_tls_enabled;
         let rls = bundle.security_posture.rls_enabled;
         let mode_label = if is_offline { "offline (--bundle)" } else { "online (--url)" };
-        let lines = [
+        let mut lines = vec![
             "=== TrajectDB Compliance & Crypto POST Verification ===".to_string(),
             format!("Mode:               {mode_label}"),
             format!("Status:             PASS (all_passed={all_passed})"),
@@ -8230,8 +9017,11 @@ fn cmd_verify_compliance(args: &[String]) -> Result<()> {
             format!(
                 "Security Posture:   tde_enabled={tde}, pq_tls_enabled={pq_tls}, rls_enabled={rls}, controls={controls_count}"
             ),
-            format!("Report JSON:        {}", report.to_canonical_string()),
         ];
+        if let Some(base_url) = ledger_base_url.as_deref() {
+            lines.push(format!("Ledger Check:       PASS ({base_url})"));
+        }
+        lines.push(format!("Report JSON:        {}", report.to_canonical_string()));
         for line in &lines {
             if !writeln_stdout_pipe_safe(line)? {
                 break;
@@ -8239,6 +9029,47 @@ fn cmd_verify_compliance(args: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Ask the node at `url` to re-check a stored, already offline-verified bundle against its own
+/// audit ledger (`POST /api/v1/security/compliance-report/verify`, `TRA-72`). Returns the base URL
+/// and the server's answer. A signature the node rejects and a missing audit tip are reported
+/// as separate errors.
+fn cli_check_compliance_bundle_in_ledger(
+    parsed: &ParsedArgs,
+    url: &str,
+    bundle: &ComplianceEvidenceBundle,
+) -> Result<(String, JsonValue)> {
+    let http = CliHttpOpts::from_parsed(parsed, 30)?;
+    let trimmed_url = url.trim_end_matches('/');
+    let base_url = trimmed_url
+        .strip_suffix("/api/v1/security/compliance-report")
+        .unwrap_or(trimmed_url);
+    let payload = bundle.to_json_value().to_canonical_string();
+    let (status, body) = http.request(
+        base_url,
+        "/api/v1/security/compliance-report/verify",
+        "POST",
+        payload.as_bytes(),
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(DbError::Http(format!(
+            "POST /api/v1/security/compliance-report/verify failed with HTTP {status}: {body}"
+        )));
+    }
+    let answer = json::parse(&body)?;
+    if answer.get("signature_valid").and_then(JsonValue::as_bool) != Some(true) {
+        return Err(DbError::Corruption(
+            "compliance verification failed: the server did not accept the bundle signature (different attestation key?)".into(),
+        ));
+    }
+    if answer.get("audit_chain_valid").and_then(JsonValue::as_bool) != Some(true) {
+        let n = bundle.security_posture.audit_entries_count;
+        return Err(DbError::Corruption(format!(
+            "compliance verification failed: bundle audit tip (count {n}) is not entry {n} of the server's verified audit chain"
+        )));
+    }
+    Ok((base_url.to_string(), answer))
 }
 
 fn cmd_query(args: &[String]) -> Result<()> {
@@ -8839,12 +9670,21 @@ fn cmd_compact(args: &[String]) -> Result<()> {
             );
             return Ok(());
         }
+        let multi_raft_member = data_dir_is_multi_raft_member(&data_dir);
         let db = TrajectDb::open_path(data_dir)?;
+        if multi_raft_member {
+            db.custom_tables().set_multi_raft_member(true);
+        }
         if let Some(tbl) = table_opt
             && !tbl.eq_ignore_ascii_case("spans")
         {
-            let rep = db.custom_tables().compact_table(&tbl)?;
+            let rep = compact_custom_table_offline(&db, &tbl, multi_raft_member)?;
             println!("Compacted custom table '{tbl}': {rep:?}");
+            if rep.ttl_skipped {
+                println!(
+                    "TTL not applied: this directory belongs to a Multi-Raft replica, so TTL runs only through the Raft log (OPTIMIZE TABLE, VACUUM or SYSTEM COMPACT sent to the cluster)."
+                );
+            }
             return Ok(());
         }
         let res = db.query("COMPACT")?;
@@ -9027,6 +9867,243 @@ fn cmd_check_table(args: &[String]) -> Result<()> {
         }
         Ok(())
     }
+}
+
+fn print_roles_help() {
+    println!(
+        "USAGE:\n\
+           trajectdb roles check --data <DIR> [--api-keys-file <PATH>] [--kms-key-file <PATH> | --kms-key-env <VAR>]\n\
+                                 [--kms-provider local|vault|aws|gcp --kms-key-id ID [--kms-endpoint URL]]\n\
+                                 [--audit-log-path PATH] [--node-id ID]\n\
+                                 [--object-store URI | --object-store-dir DIR] [--object-store-prefix P] [--object-store-primary]\n\n\
+         Opens a stopped local data directory the way `serve` does at start and prints what the key list\n\
+         (--api-keys-file plus TRAJECTDB_API_KEYS) would change at the next start: the roles it would bind\n\
+         or drop, and each [SECURITY WARNING] the start would log. Pass the same data, key, KMS, audit-log,\n\
+         node ID and object-store settings as `serve`; the object-store and KMS flags read the same\n\
+         environment variables and credentials. Apart from what opening the directory and its object\n\
+         store does at any start (for example WAL recovery, or finishing a deferred erasure), it writes\n\
+         nothing: no role, role WAL record, role audit record or cli_auth_latched file. Stop the server first. Exits 1 when the start would be refused, for example\n\
+         when a keys-file role has the name of a role created by SQL or of an OIDC-scoped role, and names\n\
+         that line of the keys file. It also exits 1:\n\
+           - on a directory that is not empty and holds no TrajectDB data (an empty directory is checked as\n\
+             a fresh start);\n\
+           - on the data directory of an --object-store-primary node whose eval SSTs are in the object store,\n\
+             when that object store is not set, because its roles cannot then be read from the directory.\n\
+         It cannot check a --stateless-s3 node (it exits 1) or a reader: both load their roles from the\n\
+         object store at each start, so a result for their local directory would not describe the next start."
+    );
+}
+
+/// `trajectdb roles check`: on a stopped local data directory, report what reconciling the startup
+/// key list would change at the next start, without changing it. A conflict that would refuse the
+/// start is returned as an error, so the command exits 1.
+fn cmd_roles(args: &[String]) -> Result<()> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_roles_help();
+        return Ok(());
+    }
+    if args[0] != "check" {
+        return Err(DbError::InvalidArgument(format!(
+            "unknown roles subcommand '{}': expected check",
+            args[0]
+        )));
+    }
+    let parsed = ParsedArgs::parse(
+        &args[1..],
+        &[
+            "--data",
+            "--data-dir",
+            "--api-keys-file",
+            "--kms-key-file",
+            "--kms-key-env",
+            "--kms-provider",
+            "--kms-key-id",
+            "--kms-endpoint",
+            "--kms-local-secret",
+            "--kms-ca-cert",
+            "--kms-client-cert",
+            "--kms-client-key",
+            "--audit-log-path",
+            "--node-id",
+            "--object-store",
+            "--object-store-dir",
+            "--object-store-prefix",
+            "--s3-endpoint",
+            "--s3-bucket",
+            "--s3-region",
+            "--s3-access-key-env",
+            "--s3-secret-key-env",
+            "--s3-session-token-env",
+            "--s3-creds-file",
+            "--s3-ca-cert",
+            "--gcs-endpoint",
+            "--gcs-ca-cert",
+            "--gcs-access-token",
+        ],
+        &[
+            "--help",
+            "-h",
+            "--object-store-primary",
+            "--stateless-s3",
+            "--gcs-use-gcloud-auth",
+        ],
+    )?;
+    if parsed.bools.contains("--help") || parsed.bools.contains("-h") {
+        print_roles_help();
+        return Ok(());
+    }
+    if !parsed.positionals.is_empty() {
+        return Err(DbError::InvalidArgument(format!(
+            "unexpected positional arguments to 'roles check': {:?}",
+            parsed.positionals
+        )));
+    }
+    if parsed.bool_or_env("--stateless-s3", "TRAJECTDB_STATELESS_S3") {
+        return Err(DbError::InvalidArgument(
+            "roles check cannot check a --stateless-s3 node: it restores its roles from the object store into a temporary directory at each start, so no data directory describes its next start".into(),
+        ));
+    }
+    let dir = resolve_cli_data_dir(&parsed)
+        .or_else(|| {
+            env::var("TRAJECTDB_DATA_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .ok_or_else(|| DbError::InvalidArgument("roles check requires --data <DIR>".into()))?;
+    // Opening a missing directory would create an empty database and report no conflict.
+    if !dir.is_dir() {
+        return Err(DbError::InvalidArgument(format!(
+            "roles check: data directory '{}' does not exist",
+            dir.display()
+        )));
+    }
+    require_roles_check_layout(&dir)?;
+    let explicit_id = parsed.val_or_env("--node-id", "TRAJECTDB_NODE_ID");
+    if explicit_id.as_ref().is_some_and(|id| id.trim().is_empty()) {
+        return Err(DbError::InvalidArgument("--node-id must not be empty".into()));
+    }
+    let api_keys = load_api_keys(&parsed)?;
+    let mut cfg = DbConfig::new(&dir);
+    cfg.key_ring = load_keyring(&parsed)?;
+    if let Some((provider, key_id)) = load_kms_provider(&parsed)? {
+        cfg.kms_provider = Some(provider);
+        cfg.kms_key_id = Some(key_id);
+    }
+    if let Some(audit_path) = parsed.val_or_env("--audit-log-path", "TRAJECTDB_AUDIT_LOG_PATH") {
+        cfg.audit_log_path = Some(PathBuf::from(audit_path));
+    }
+    // Attach the object store as `serve` does, so an object-store primary directory mounts the
+    // eval SSTs that hold its roles. Without it, the preview refuses such a directory.
+    if let Some((store, prefix)) = build_object_store(&parsed)? {
+        cfg.cold_store = Some(store);
+        cfg.object_store_prefix = prefix;
+        cfg.object_store_primary =
+            parsed.bool_or_env("--object-store-primary", "TRAJECTDB_OBJECT_STORE_PRIMARY");
+    }
+    // Resolve the node ID as `serve` does, so a primary directory mounts the manifest it owns. A
+    // saved `object_store_node_id` is read when present and never written by this check.
+    cfg.persist_default_node_id =
+        explicit_id.is_none() && dir.join("object_store_node_id").is_file();
+    cfg.node_id = explicit_id
+        .or_else(|| env::var("POD_NAME").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "node-0".into());
+    let db = TrajectDb::open(cfg)?;
+    let preview = match db.preview_cli_api_key_roles(&api_keys) {
+        Ok(preview) => preview,
+        Err(err) => {
+            if let Some(path) = parsed.val_or_env("--api-keys-file", "TRAJECTDB_API_KEYS_FILE")
+                && let Ok(content) = fs::read_to_string(&path)
+                && let Some(line) = conflicting_api_keys_file_line(&content, &err.to_string())
+            {
+                eprintln!("roles check: the conflicting entry is line {line} of {path}");
+            }
+            return Err(err);
+        }
+    };
+    println!(
+        "roles check: {} key list entries checked against {}",
+        api_keys.len(),
+        dir.display()
+    );
+    for name in &preview.binds {
+        println!("bind {name}");
+    }
+    for name in &preview.drops {
+        println!("drop {name}");
+    }
+    for warning in &preview.warnings {
+        println!("[SECURITY WARNING] {warning}");
+    }
+    for change in &preview.privilege_changes {
+        println!("[SECURITY WARNING] CLI role reconciliation changed {change}");
+    }
+    println!(
+        "roles check: no conflict; the next start binds {} role(s) and drops {}",
+        preview.binds.len(),
+        preview.drops.len()
+    );
+    Ok(())
+}
+
+/// Refuse a `roles check` data directory that is not empty and holds no TrajectDB data, such as a
+/// wrong path or the parent of the data directory: opening it would create a new database there and
+/// report no conflict. An empty directory, or one that holds only the `lost+found` of a new volume,
+/// is a fresh start.
+fn require_roles_check_layout(dir: &Path) -> Result<()> {
+    if ["wal", "eval_lsm", ".trajectdb.lock"]
+        .iter()
+        .any(|entry| dir.join(entry).exists())
+    {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        if entry?.file_name() != "lost+found" {
+            return Err(DbError::InvalidArgument(format!(
+                "roles check: data directory '{}' is not empty but holds no TrajectDB data (no wal/, eval_lsm/ or .trajectdb.lock); pass the directory that serve uses as --data",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 1-based line of `content`, an `--api-keys-file`, holding the entry that a role-origin conflict
+/// error names (`CLI role '<name>' conflicts with ...`). Entries resolve to role names as the
+/// server resolves them: a `role:key` line by its role, bare keys as `admin`, `user_1`, ... in
+/// file order. `None` for any other error, or when no line of the file has that role.
+fn conflicting_api_keys_file_line(content: &str, error: &str) -> Option<usize> {
+    let start = error.find("CLI role '")? + "CLI role '".len();
+    let (role, rest) = error[start..].split_once('\'')?;
+    if !rest.starts_with(" conflicts with") {
+        return None;
+    }
+    let mut unnamed = 0usize;
+    for (index, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let name = match trimmed.split_once(':') {
+            Some((name, key)) if !name.trim().is_empty() && !key.trim().is_empty() => {
+                name.trim().to_ascii_lowercase()
+            }
+            _ => {
+                let position = unnamed;
+                unnamed += 1;
+                if position == 0 {
+                    "admin".to_owned()
+                } else {
+                    format!("user_{position}")
+                }
+            }
+        };
+        if name.eq_ignore_ascii_case(role) {
+            return Some(index + 1);
+        }
+    }
+    None
 }
 
 fn cmd_scrub(args: &[String]) -> Result<()> {
@@ -10374,6 +11451,40 @@ fn cmd_unpack(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Resolve a workspace that an open of a `.tdb` file refuses: report it, pack it into the bundle
+/// after verifying it, or move it out of the recovery namespace. Nothing is deleted.
+fn cmd_embedded_recover(args: &[String]) -> Result<()> {
+    use trajectdb::storage::bundle::{
+        ADOPT_SETTLE, adopt_legacy_workspace, inspect_workspaces, set_aside_workspace,
+    };
+
+    match args {
+        [bundle, action] if action == "--inspect" => {
+            println!("{}", inspect_workspaces(Path::new(bundle))?);
+        }
+        [bundle, action, dir] if action == "--adopt" => {
+            println!(
+                "{}",
+                adopt_legacy_workspace(Path::new(bundle), Path::new(dir), ADOPT_SETTLE)?
+            );
+        }
+        [bundle, action, dir] if action == "--discard" => {
+            let moved = set_aside_workspace(Path::new(bundle), Path::new(dir))?;
+            println!(
+                "Moved '{dir}' to '{}'. Nothing was deleted and '{bundle}' is unchanged.",
+                moved.display()
+            );
+        }
+        _ => {
+            return Err(DbError::InvalidArgument(
+                "usage: trajectdb embedded-recover <file.tdb> (--inspect | --adopt <dir> | --discard <dir>)"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn print_pg_mirror_usage() {
     println!(
         "USAGE:\n  trajectdb pg-mirror [OPTIONS]\n\n\
@@ -10423,6 +11534,8 @@ fn print_pg_mirror_usage() {
            --allow-private-endpoints    Allow RFC1918/loopback PG & TrajectDB endpoints (VPC/local dev)\n\
            --rebootstrap NEW_SLOT       Reset mirror targets with a new, unused slot, leaving --slot untouched (use a fresh checkpoint)\n\
            --allow-rebootstrap-on-missing-checkpoint  Explicitly drop an existing slot, truncate mirrored tables, and re-snapshot if checkpoint is missing\n\
+           --max-copy-row-mb N          Largest snapshot/backfill COPY row in MiB of wire text, 1..=128, at most 64 with --target-url or --snapshot-parallelism above 1; each snapshot worker holds about 6x this in memory, and the local sink stores at most 128 MiB of JSON-encoded row (default: 64; env TRAJECTDB_PG_MAX_COPY_ROW_MB)\n\
+           --clear-halt                 Delete the halt marker left by a row the mirror could not copy, then start (pass once; command line only)\n\
            --pgoutput-proto-version N   pgoutput protocol version 1|2|3|4 (default: 1; env TRAJECTDB_PG_PGOUTPUT_PROTO_VERSION)\n\
            --pgoutput-streaming         Stream large transactions, raising pgoutput to at least v2 (env TRAJECTDB_PG_PGOUTPUT_STREAMING)\n\
            --pgoutput-two-phase         Decode two-phase commit, raising pgoutput to at least v3 (env TRAJECTDB_PG_PGOUTPUT_TWO_PHASE)\n\
@@ -10503,6 +11616,7 @@ fn cmd_pg_mirror(args: &[String]) -> Result<()> {
             "--heartbeat-interval-secs",
             "--max-slot-lag-mb",
             "--max-slot-lag-hard-abort-mb",
+            "--max-copy-row-mb",
             "--pgoutput-proto-version",
             "--snapshot-parallelism",
             "--error-policy",
@@ -10516,6 +11630,7 @@ fn cmd_pg_mirror(args: &[String]) -> Result<()> {
             "--ignore-truncate",
             "--allow-private-endpoints",
             "--allow-rebootstrap-on-missing-checkpoint",
+            "--clear-halt",
             "--verify-parity",
             "--verify-parity-deep",
             "--heal-drift",
@@ -10721,6 +11836,33 @@ fn cmd_pg_mirror(args: &[String]) -> Result<()> {
         "--allow-rebootstrap-on-missing-checkpoint",
         "TRAJECTDB_PG_ALLOW_REBOOTSTRAP_ON_MISSING_CHECKPOINT",
     );
+    // One-shot: no environment mapping, so a supervisor's persistent settings cannot clear
+    // every new halt marker on each restart.
+    cfg.clear_halt = parsed.bools.contains("--clear-halt");
+    if let Some(raw) = parsed.val_or_env("--max-copy-row-mb", "TRAJECTDB_PG_MAX_COPY_ROW_MB") {
+        let mb = raw.trim().parse::<usize>().map_err(|_| {
+            DbError::InvalidArgument(format!(
+                "invalid --max-copy-row-mb '{raw}' (expected integer MiB, 1..=128)"
+            ))
+        })?;
+        if !(1..=128).contains(&mb) {
+            return Err(DbError::InvalidArgument(format!(
+                "--max-copy-row-mb must be 1..=128 MiB, got {mb}"
+            )));
+        }
+        // The HTTP sink sends each row in a request body of at most 64 MiB, so a larger COPY
+        // row could be read but never stored.
+        if mb > 64
+            && parsed
+                .val_or_env("--target-url", "TRAJECTDB_PG_TARGET_URL")
+                .is_some()
+        {
+            return Err(DbError::InvalidArgument(format!(
+                "--max-copy-row-mb {mb} needs a local --data sink; with --target-url the limit is at most 64 MiB"
+            )));
+        }
+        cfg.max_copy_row_bytes = mb * 1024 * 1024;
+    }
     if let Some(raw) =
         parsed.val_or_env("--pgoutput-proto-version", "TRAJECTDB_PG_PGOUTPUT_PROTO_VERSION")
     {
@@ -11045,12 +12187,220 @@ fn http_admission_overrides(parsed: &ParsedArgs, mut cfg: HttpServerConfig) -> R
     if let Some(raw) = parsed.val_or_env("--http-max-connections", "TRAJECTDB_HTTP_MAX_CONNECTIONS") {
         cfg.max_connections = Some(positive("--http-max-connections", raw)?);
     }
+    if let Some(raw) =
+        parsed.val_or_env("--http-max-pending-per-ip", "TRAJECTDB_HTTP_MAX_PENDING_PER_IP")
+    {
+        cfg.max_pending_per_ip = raw.trim().parse::<usize>().map_err(|_| {
+            DbError::InvalidArgument(format!(
+                "invalid --http-max-pending-per-ip '{raw}' (expected a non-negative integer; 0 sets no cap)"
+            ))
+        })?;
+    }
     Ok(cfg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server commands raise the soft open-file limit at startup (never lowering it); other
+    /// commands leave it alone.
+    #[test]
+    fn server_commands_raise_the_open_file_limit() {
+        use trajectdb::server::http::open_file_limit;
+        let before = open_file_limit();
+        assert_eq!(raise_open_file_limit_for_server_command("query"), None);
+        assert_eq!(raise_open_file_limit_for_server_command("backup"), None);
+        assert_eq!(open_file_limit(), before);
+        for command in SERVER_COMMANDS {
+            let raised = raise_open_file_limit_for_server_command(command)
+                .unwrap_or_else(|| panic!("{command} must raise the limit"));
+            assert!(raised >= before, "{command}: {raised} < {before}");
+            assert_eq!(open_file_limit(), raised);
+        }
+    }
+
+    /// The flag turns exit-on-storage-fault on; otherwise the environment decides, and without
+    /// either it is on only for Multi-Raft replicas. A malformed value stops startup.
+    #[test]
+    fn exit_on_storage_fault_defaults_on_only_for_multi_raft() {
+        for multi_raft in [false, true] {
+            assert!(resolve_exit_on_storage_fault(true, None, multi_raft).unwrap());
+            assert!(resolve_exit_on_storage_fault(true, Some("0"), multi_raft).unwrap());
+            assert_eq!(resolve_exit_on_storage_fault(false, None, multi_raft).unwrap(), multi_raft);
+            assert_eq!(resolve_exit_on_storage_fault(false, Some(" "), multi_raft).unwrap(), multi_raft);
+            for on in ["1", "true", "YES"] {
+                assert!(resolve_exit_on_storage_fault(false, Some(on), multi_raft).unwrap());
+            }
+            for off in ["0", "false", " No "] {
+                assert!(!resolve_exit_on_storage_fault(false, Some(off), multi_raft).unwrap());
+            }
+            let err = resolve_exit_on_storage_fault(false, Some("sometimes"), multi_raft).unwrap_err();
+            assert!(matches!(err, DbError::InvalidArgument(_)), "{err}");
+        }
+        let parsed = ParsedArgs::parse(
+            &["--exit-on-storage-fault".to_string()],
+            &[],
+            &["--exit-on-storage-fault"],
+        )
+        .unwrap();
+        assert!(parsed.bools.contains("--exit-on-storage-fault"));
+    }
+
+    /// Send `req` and return `(status, raw response, elapsed)`. Status 0 means no response
+    /// arrived within `timeout`.
+    fn probe_request(
+        addr: std::net::SocketAddr,
+        req: &str,
+        timeout: Duration,
+    ) -> (u16, String, Duration) {
+        let started = Instant::now();
+        let Ok(mut s) = TcpStream::connect_timeout(&addr, timeout) else {
+            return (0, String::new(), started.elapsed());
+        };
+        let _ = s.set_read_timeout(Some(timeout));
+        if s.write_all(req.as_bytes()).is_err() {
+            return (0, String::new(), started.elapsed());
+        }
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let raw = String::from_utf8_lossy(&raw).into_owned();
+        let code = raw
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, raw, started.elapsed())
+    }
+
+    /// True once `stream` has been closed by the server (end of stream or reset), false if
+    /// `wait` passed with the connection still open.
+    fn closed_by_server(stream: &mut TcpStream, wait: Duration) -> bool {
+        let _ = stream.set_read_timeout(Some(wait));
+        let mut buf = [0u8; 64];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    return !matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    );
+                }
+            }
+        }
+    }
+
+    /// TRA-111: the raft and compactor `--health-bind` listener. The old listener read each
+    /// connection inline on its one accept thread with a fresh 5 s timeout per read, so one
+    /// client sending a header line every 200 ms, or a few silent sockets, held every probe for
+    /// seconds, and a slow `/metrics` callback did too. Every probe below must answer within
+    /// 1 s while those clients are connected.
+    #[test]
+    fn simple_health_listener_answers_probes_beside_slow_idle_and_scrape_clients() {
+        // Goes through the entry point raft and compactor use, on a free loopback port.
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let ready_fn: HealthCallback = Arc::new(|| Ok("{}".to_string()));
+        let topology_fn: HealthCallback = Arc::new(|| Ok(r#"{"epoch":7}"#.to_string()));
+        let propose_fn: ProposeCallback =
+            Arc::new(|body: &[u8]| (200, format!(r#"{{"len":{}}}"#, body.len())));
+        let metrics_fn: MetricsCallback = Arc::new(|| {
+            thread::sleep(Duration::from_secs(3));
+            "tra111_slow_metric 1\n".to_string()
+        });
+        let accept = spawn_simple_health_server_with_metrics(
+            &addr.to_string(),
+            "raft",
+            ready_fn,
+            Some(topology_fn),
+            Some(propose_fn),
+            Some(metrics_fn),
+            shutdown.clone(),
+        )
+        .unwrap();
+        let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: probe\r\n\r\n");
+        let one_sec = Duration::from_secs(1);
+
+        // One client trickles header lines, one every 200 ms for 4 s.
+        let mut slow = TcpStream::connect(addr).unwrap();
+        let slow_opened = Instant::now();
+        slow.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        let mut slow_writer = slow.try_clone().unwrap();
+        let trickle = thread::spawn(move || {
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(200));
+                if slow_writer.write_all(b"X-Slow: 1\r\n").is_err() {
+                    break;
+                }
+            }
+        });
+        // Fifty more connect and send nothing.
+        let mut idle: Vec<TcpStream> = (0..50).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        thread::sleep(Duration::from_millis(100));
+
+        for path in ["/healthz", "/readyz", "/healthz", "/readyz", "/healthz"] {
+            let (code, raw, took) = probe_request(addr, &get(path), one_sec);
+            assert_eq!(code, 200, "{path} beside slow and idle clients ({took:?}): {raw}");
+            assert!(took < one_sec, "{path} took {took:?}");
+        }
+
+        // One deadline from accept closes the trickling client at 1.5 s, though it keeps
+        // sending; a per-line timeout would keep it open for the whole 4 s.
+        assert!(
+            closed_by_server(&mut slow, Duration::from_secs(3)),
+            "the slow-header client was never closed"
+        );
+        let slow_closed = slow_opened.elapsed();
+        assert!(
+            slow_closed < Duration::from_millis(2500),
+            "slow client closed after {slow_closed:?}"
+        );
+        // A silent client is closed at its first-byte deadline.
+        assert!(
+            closed_by_server(&mut idle[0], Duration::from_secs(2)),
+            "an idle client was never closed"
+        );
+        trickle.join().unwrap();
+
+        // A slow `/metrics` scrape runs on its own thread, so probes do not wait for it.
+        let scrape = thread::spawn(move || {
+            probe_request(addr, "GET /metrics HTTP/1.1\r\n\r\n", Duration::from_secs(6))
+        });
+        thread::sleep(Duration::from_millis(200));
+        let (code, raw, took) = probe_request(addr, &get("/healthz"), one_sec);
+        assert_eq!(code, 200, "/healthz during a slow /metrics scrape ({took:?}): {raw}");
+        let (m_code, m_raw, _) = scrape.join().unwrap();
+        assert_eq!(m_code, 200, "{m_raw}");
+        assert!(m_raw.contains("trajectdb_component_ready{role=\"raft\"} 1"), "{m_raw}");
+        assert!(m_raw.contains("tra111_slow_metric 1"), "{m_raw}");
+
+        // Positive controls: `/topology` and `POST /propose` with a body still work.
+        let (code, raw, _) = probe_request(addr, &get("/topology"), Duration::from_secs(2));
+        assert_eq!(code, 200, "{raw}");
+        assert!(raw.ends_with(r#"{"epoch":7}"#), "{raw}");
+        let propose = "POST /propose HTTP/1.1\r\nContent-Length: 5\r\n\r\nabcde";
+        let (code, raw, _) = probe_request(addr, propose, Duration::from_secs(2));
+        assert_eq!(code, 200, "{raw}");
+        assert!(raw.ends_with(r#"{"len":5}"#), "{raw}");
+
+        // At the loopback cap (128) a new connection replaces this address's oldest silent
+        // socket.
+        let filler: Vec<TcpStream> = (0..128).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        thread::sleep(Duration::from_millis(100));
+        let (code, raw, took) = probe_request(addr, &get("/healthz"), one_sec);
+        assert_eq!(code, 200, "/healthz at the loopback cap ({took:?}): {raw}");
+        drop(filler);
+        drop(idle);
+
+        shutdown.store(true, Ordering::Release);
+        accept.join().unwrap();
+    }
 
     /// TRA-394 A-9: `serve` and `reader` pass these flags through `http_admission_overrides`
     /// with `?`, so a malformed or zero value stops startup with InvalidArgument instead of
@@ -11081,6 +12431,98 @@ mod tests {
         assert_eq!((cfg.max_queue_depth, cfg.max_connections), (Some(512), Some(2048)));
     }
 
+    /// `doctor --url` against a server from an earlier release, whose report has no
+    /// `legacy_restore_siblings` field, prints no count instead of a definite zero.
+    #[test]
+    fn doctor_legacy_restore_lines_distinguish_absent_from_zero() {
+        let old_server = json::parse(r#"{"healthy":true}"#).unwrap();
+        assert_eq!(
+            doctor_legacy_restore_lines(&old_server),
+            ["Legacy restore dirs: not reported by this server"]
+        );
+        let none = json::parse(r#"{"legacy_restore_siblings":[]}"#).unwrap();
+        assert_eq!(doctor_legacy_restore_lines(&none), ["Legacy restore dirs: 0"]);
+        let one = json::parse(
+            r#"{"legacy_restore_siblings":[{"path":"/d/.trajectdb_restore_old_1_1","kind":"old","bytes":7,"discard_command":"trajectdb restore --data-dir /d/db --discard-legacy /d/.trajectdb_restore_old_1_1"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            doctor_legacy_restore_lines(&one),
+            [
+                "Legacy restore dirs: 1",
+                "  /d/.trajectdb_restore_old_1_1 (old, 7 bytes). Kept until removed with: trajectdb restore --data-dir /d/db --discard-legacy /d/.trajectdb_restore_old_1_1",
+            ]
+        );
+    }
+
+    /// Offline `compact --data-dir` and local SQL (which also runs migration files) on a
+    /// Multi-Raft replica's directory do not expire rows by this node's clock, since the other
+    /// replicas keep them; on any other directory they apply TTL as before.
+    #[test]
+    fn offline_compaction_on_a_multi_raft_replica_dir_keeps_expired_rows() -> Result<()> {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let old_ts = now_secs - 5 * 86_400;
+        let run = |member: bool| -> Result<((usize, bool), usize)> {
+            let dir =
+                env::temp_dir().join(format!("offline_compact_{}", SpanId::new_random().to_hex()));
+            if member {
+                fs::create_dir_all(dir.join("multi_raft").join("shard_0"))?;
+            }
+            let create = "CREATE TABLE ev (id Int64, ts Int64) ENGINE = MergeTree ORDER BY id \
+                          TTL ts + INTERVAL 1 DAY";
+            let insert = format!("INSERT INTO ev VALUES (1, {old_ts}), (2, {now_secs})");
+            // `trajectdb compact --data-dir <dir> --table ev`.
+            let cli = {
+                let db = TrajectDb::open_path(&dir)?;
+                db.query(create)?;
+                db.query(&insert)?;
+                let rep =
+                    compact_custom_table_offline(&db, "ev", data_dir_is_multi_raft_member(&dir))?;
+                let left = db.custom_tables().scan_rows("ev", false)?.len();
+                (left, rep.ttl_skipped)
+            };
+            // `trajectdb query` / `trajectdb migrate --data-dir <dir>`.
+            let sql_left = {
+                let parsed = ParsedArgs::parse(&[], &[], &[])?;
+                let db = open_local_sql(&parsed, &dir)?;
+                db.query(&format!("INSERT INTO ev VALUES (3, {old_ts})"))?;
+                db.query("OPTIMIZE TABLE ev FINAL")?;
+                db.query("SELECT id FROM ev")?.rows.len()
+            };
+            let _ = fs::remove_dir_all(&dir);
+            Ok((cli, sql_left))
+        };
+        assert_eq!(run(true)?, ((2, true), 3), "replica dir: expired rows stay");
+        assert_eq!(run(false)?, ((1, false), 1), "plain dir: TTL applies");
+        Ok(())
+    }
+
+    /// The per-IP pending cap is off unless set; `0` keeps it off and a malformed value stops
+    /// startup.
+    #[test]
+    fn http_max_pending_per_ip_is_opt_in() {
+        let flags = ["--http-max-pending-per-ip"];
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            let parsed = ParsedArgs::parse(&args, &flags, &[]).unwrap();
+            http_admission_overrides(&parsed, HttpServerConfig::new("127.0.0.1:0"))
+        };
+        if std::env::var_os("TRAJECTDB_HTTP_MAX_PENDING_PER_IP").is_none() {
+            assert_eq!(parse(&[]).unwrap().max_pending_per_ip, 0);
+        }
+        assert_eq!(parse(&["--http-max-pending-per-ip", "0"]).unwrap().max_pending_per_ip, 0);
+        assert_eq!(parse(&["--http-max-pending-per-ip", "256"]).unwrap().max_pending_per_ip, 256);
+        for bad in ["-1", "2k", "1.5"] {
+            let Err(err) = parse(&["--http-max-pending-per-ip", bad]) else {
+                panic!("{bad}: a malformed --http-max-pending-per-ip was accepted");
+            };
+            assert!(matches!(err, DbError::InvalidArgument(_)), "{bad}: {err:?}");
+        }
+    }
+
     #[test]
     fn generic_help_prints_only_the_requested_command_block() {
         let help = |cmd: &str, args: &[&str]| {
@@ -11104,6 +12546,35 @@ mod tests {
         assert!(help("raft", &["--id", "1"]).is_none());
         assert!(help("serve", &["--help"]).is_none());
         assert!(help("demo", &["--help"]).is_none());
+    }
+
+    /// `roles check` names the keys-file line of the entry a role-origin conflict refers to,
+    /// resolving bare keys to `admin`, `user_1`, ... the way the server does.
+    #[test]
+    fn roles_check_names_the_keys_file_line_of_a_conflicting_role() {
+        let file = "# comment\n\nbare-key-one\nIndependent:key-two\n  bare-key-three  \netl:key-four\n";
+        let conflict = |role: &str| {
+            format!(
+                "Invalid argument: CLI role '{role}' conflicts with a separately managed role: --api-keys-file lists '{role}', which is a role of the same name created by SQL; no roles were changed."
+            )
+        };
+        assert_eq!(conflicting_api_keys_file_line(file, &conflict("independent")), Some(4));
+        assert_eq!(conflicting_api_keys_file_line(file, &conflict("admin")), Some(3));
+        assert_eq!(conflicting_api_keys_file_line(file, &conflict("user_1")), Some(5));
+        assert_eq!(conflicting_api_keys_file_line(file, &conflict("etl")), Some(6));
+        assert_eq!(conflicting_api_keys_file_line(file, &conflict("absent")), None);
+        // Other errors name no line.
+        assert_eq!(
+            conflicting_api_keys_file_line(file, "Invalid argument: duplicate CLI role 'etl'"),
+            None
+        );
+        assert_eq!(
+            conflicting_api_keys_file_line(
+                file,
+                "Invalid argument: API key is already bound to another role 'etl'"
+            ),
+            None
+        );
     }
 
     #[test]
@@ -11178,6 +12649,158 @@ mod tests {
         assert!(!is_loopback_endpoint_url("https://s0a.svc.cluster.local:4318"));
     }
 
+    /// The coordinator's verifier, which its HTTP listener calls for every JWT before decoding a
+    /// body, limits forced JWKS refreshes on unknown `kid`s to one per 30 seconds.
+    #[test]
+    fn coordinator_oidc_verifier_limits_unknown_kid_refreshes() {
+        let cfg = OidcConfig::new("https://sso.example", "trajectdb-prod");
+        let default_cooldown = OidcVerifier::new(Some(cfg.clone())).jwks_force_refresh_cooldown_secs();
+        let verifier = new_coordinator_oidc_verifier(Some(cfg), false);
+        assert_eq!(verifier.jwks_force_refresh_cooldown_secs(), 30);
+        assert!(verifier.jwks_force_refresh_cooldown_secs() > default_cooldown);
+        assert!(verifier.is_configured());
+        // A coordinator started without OIDC gets the same cooldown, for settings posted later.
+        let unconfigured = build_coordinator_oidc_verifier(None, false);
+        assert!(!unconfigured.is_configured());
+        assert_eq!(unconfigured.jwks_force_refresh_cooldown_secs(), 30);
+    }
+
+    /// Tokens with random unknown `kid`s, sent concurrently through the coordinator's HTTP
+    /// listener, all get 401 and cause at most one forced JWKS fetch per 30 seconds on top of the
+    /// startup fetch.
+    #[test]
+    fn coordinator_http_unknown_kid_flood_fetches_jwks_at_most_once_per_cooldown() {
+        use trajectdb::security::base64url_encode;
+
+        fn post_with_bearer(addr: &str, token: &str) -> u16 {
+            let Ok(mut s) = TcpStream::connect(addr) else {
+                return 0;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
+            let body = r#"{"query":"SELECT 1"}"#;
+            // Head and body in one write, so a refusal cannot race a second write.
+            let request = format!(
+                "POST /api/v1/query HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            if s.write_all(request.as_bytes()).is_err() {
+                return 0;
+            }
+            let mut resp = Vec::new();
+            let _ = s.read_to_end(&mut resp);
+            String::from_utf8_lossy(&resp)
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0)
+        }
+
+        // A loopback JWKS endpoint that serves one key and counts the fetches it answers.
+        let jwks_body = format!(
+            r#"{{"keys":[{{"kty":"oct","kid":"live-key","alg":"HS256","use":"sig","k":"{}"}}]}}"#,
+            base64url_encode(b"coordinator-jwks-flood-test-secret")
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind JWKS endpoint");
+        let jwks_addr = listener.local_addr().expect("JWKS endpoint address");
+        listener.set_nonblocking(true).expect("non-blocking JWKS listener");
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let fetches = Arc::clone(&fetches);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 1024];
+                            let _ = stream.read(&mut buf);
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                jwks_body.len(),
+                                jwks_body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        // Build the verifier as `coordinator` does, including the startup fetch.
+        let mut oidc = OidcConfig::new("https://sso.example", "trajectdb-prod");
+        oidc.jwks_uri = Some(format!("http://{jwks_addr}/.well-known/jwks.json"));
+        let verifier = new_coordinator_oidc_verifier(Some(oidc), true);
+        assert_eq!(verifier.refresh_jwks_from_uri().expect("startup JWKS fetch"), 1);
+        assert_eq!(fetches.load(Ordering::SeqCst), 1, "the startup fetch is the first fetch");
+
+        const CLIENTS: usize = 8;
+        const REQUESTS_PER_CLIENT: usize = 125;
+        let mut coord_cfg = CoordinatorConfig::new("127.0.0.1:0");
+        coord_cfg.workers = CLIENTS;
+        coord_cfg.oidc_enabled = true;
+        coord_cfg.oidc_verifier = Some(Arc::clone(&verifier));
+        let coord = spawn_coordinator_with_config(ConsistentHashRing::new(16), coord_cfg)
+            .expect("spawn OIDC coordinator");
+
+        // RS256 tokens whose `kid` is new on every request. The signature is never checked
+        // against a key, because no key with that `kid` exists.
+        let payload = base64url_encode(
+            br#"{"iss":"https://sso.example","aud":"trajectdb-prod","sub":"flood","role":"admin","exp":4102444800}"#,
+        );
+        let signature = base64url_encode(&[7u8; 256]);
+        let flood_started = Instant::now();
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|_| {
+                let addr = coord.addr.clone();
+                let payload = payload.clone();
+                let signature = signature.clone();
+                thread::spawn(move || {
+                    (0..REQUESTS_PER_CLIENT)
+                        .map(|_| {
+                            let kid = SpanId::new_random().to_hex();
+                            let header = base64url_encode(
+                                format!(r#"{{"alg":"RS256","typ":"JWT","kid":"{kid}"}}"#).as_bytes(),
+                            );
+                            post_with_bearer(&addr, &format!("{header}.{payload}.{signature}"))
+                        })
+                        .collect::<Vec<u16>>()
+                })
+            })
+            .collect();
+        let mut statuses = Vec::with_capacity(CLIENTS * REQUESTS_PER_CLIENT);
+        for client in clients {
+            statuses.extend(client.join().expect("flood client"));
+        }
+        let elapsed_secs = flood_started.elapsed().as_secs();
+        coord.stop();
+        let total_fetches = fetches.load(Ordering::SeqCst);
+        stop.store(true, Ordering::Release);
+        server.join().expect("JWKS endpoint thread");
+
+        assert_eq!(statuses.len(), CLIENTS * REQUESTS_PER_CLIENT);
+        let not_401: Vec<u16> = statuses.iter().copied().filter(|&s| s != 401).collect();
+        assert!(not_401.is_empty(), "every unknown-kid token must get 401, got {not_401:?}");
+        let forced = total_fetches.saturating_sub(1);
+        assert!(forced >= 1, "an unknown kid must trigger one forced JWKS fetch");
+        // One forced fetch, plus one more for each full 30 seconds the flood ran.
+        let allowed = 1 + elapsed_secs as usize / 30;
+        assert!(
+            forced <= allowed,
+            "{forced} forced JWKS fetches for {} requests in {elapsed_secs}s; at most {allowed} allowed",
+            statuses.len()
+        );
+    }
+
     #[test]
     fn oidc_tenant_claim_distinguishes_scoped_invalid_and_absent() -> Result<()> {
         use trajectdb::security::sign_jwt_hs256;
@@ -11207,7 +12830,7 @@ mod tests {
         coord_cfg.oidc_enabled = true;
         let coord = spawn_coordinator_with_config(ConsistentHashRing::new(16), coord_cfg)?;
         let (inner, _) = coord.clickhouse_tcp_handler_with_cancel();
-        let tcp = OidcAwareClickHouseHandler::new(inner, Arc::clone(db.oidc_verifier()));
+        let tcp = OidcAwareClickHouseHandler::new(inner, Arc::clone(db.oidc_verifier()), true);
         let mint = |role: &str, tenant: Option<JsonValue>| {
             let mut claims = BTreeMap::from([
                 ("iss".into(), JsonValue::String("https://sso.example".into())),
@@ -11299,6 +12922,419 @@ mod tests {
         Ok(())
     }
 
+    /// A coordinator started without OIDC still builds its verifier and installs the settings
+    /// hook. Before any configuration its listeners behave exactly as the plain handler; after
+    /// settings are applied through the hook, they verify JWTs, refuse a login without
+    /// credentials, and the coordinator stops treating credential-less requests as anonymous.
+    /// A reset to the startup settings turns OIDC off again.
+    #[test]
+    fn coordinator_started_without_oidc_applies_oidc_configured_later() -> Result<()> {
+        use trajectdb::security::sign_jwt_hs256;
+
+        let verifier = build_coordinator_oidc_verifier(None, false);
+        assert!(!verifier.is_configured());
+        let mut coord_cfg = CoordinatorConfig::new("127.0.0.1:0");
+        coord_cfg.workers = 2;
+        coord_cfg.oidc_enabled = verifier.is_configured();
+        coord_cfg.oidc_verifier = Some(Arc::clone(&verifier));
+        let hook = coordinator_oidc_apply_hook(Arc::clone(&verifier), None, None, None);
+        coord_cfg.oidc_settings_apply = Some(Arc::clone(&hook));
+        let coord = spawn_coordinator_with_config(ConsistentHashRing::new(16), coord_cfg)?;
+        let (inner, _) = coord.clickhouse_tcp_handler_with_cancel();
+        // Started without OIDC, as `cmd_coordinator` passes `oidc_configured_at_start`.
+        let tcp = OidcAwareClickHouseHandler::new(
+            Arc::clone(&inner),
+            Arc::clone(&verifier),
+            verifier.is_configured(),
+        );
+
+        // Unconfigured: the same answers as the plain handler, including for a JWT-shaped key.
+        assert!(!coord.state().oidc_active());
+        let jwt_shaped = "aaa.bbb.ccc";
+        for key in [None, Some("default"), Some(jwt_shaped)] {
+            let wrapped = tcp.authenticate(key).map(|p| (p.actor, p.auth_method));
+            let plain = inner.authenticate(key).map(|p| (p.actor, p.auth_method));
+            assert_eq!(wrapped.is_ok(), plain.is_ok(), "{key:?}");
+            if let (Ok(w), Ok(p)) = (wrapped, plain) {
+                assert_eq!(w, p, "{key:?}");
+            }
+        }
+
+        let secret = "test-only-late-oidc-secret";
+        let mut cfg = OidcConfig::new("https://sso.example", "trajectdb-coord");
+        cfg.hs256_secret = Some(secret.into());
+        cfg.admin_roles = vec!["platform_admin".into()];
+        hook(Some(cfg))?;
+        assert!(verifier.is_configured());
+        assert!(coord.state().oidc_active(), "OIDC applied after startup is active");
+        assert!(matches!(tcp.authenticate(None), Err(HttpAuthFailure::Unauthorized(_))));
+        assert!(tcp.authenticate(Some(jwt_shaped)).is_err(), "an unverifiable JWT is refused");
+        let claims = BTreeMap::from([
+            ("iss".into(), JsonValue::String("https://sso.example".into())),
+            ("aud".into(), JsonValue::String("trajectdb-coord".into())),
+            ("exp".into(), JsonValue::Int(4_102_444_800)),
+            ("sub".into(), JsonValue::String("late-user".into())),
+            ("role".into(), JsonValue::String("platform_admin".into())),
+        ]);
+        let jwt = sign_jwt_hs256(None, &claims, secret.as_bytes());
+        let principal = tcp.authenticate(Some(&jwt)).expect("a valid JWT is accepted");
+        assert_eq!(principal.actor, "oidc:late-user");
+        assert_eq!(principal.auth_method, "oidc_jwt");
+        // ClickHouse's default user is no longer an anonymous superuser on the plain handler.
+        assert!(
+            inner
+                .authenticate(Some("default"))
+                .is_ok_and(|p| p.auth_method != "anonymous"),
+            "the default user must not map to anonymous while OIDC is active"
+        );
+
+        hook(None)?;
+        assert!(!verifier.is_configured());
+        assert!(!coord.state().oidc_active(), "a reset to startup turns OIDC off again");
+        coord.stop();
+        Ok(())
+    }
+
+    /// A coordinator started without OIDC flags but with OIDC settings saved by an earlier POST
+    /// starts with OIDC active, wired as `cmd_coordinator` wires it. A reset to the startup
+    /// settings leaves the verifier without a configuration, but the coordinator's HTTP
+    /// admission (`oidc_active`) keeps requiring a credential until the process restarts, as
+    /// its ClickHouse TCP and PGwire wrappers built with `started_with_oidc = true` do. This is
+    /// a deliberate fail-closed change: HTTP admission used to follow the verifier, so such a
+    /// coordinator with no API keys became credential-free on HTTP after a reset.
+    #[test]
+    fn coordinator_reset_keeps_oidc_loaded_from_saved_settings_until_restart() -> Result<()> {
+        let mut saved = OidcConfig::new("https://sso.example", "trajectdb-coord");
+        saved.hs256_secret = Some("test-only-saved-oidc-secret".into());
+        let verifier = build_coordinator_oidc_verifier(Some(saved), false);
+        assert!(verifier.is_configured());
+        let mut coord_cfg = CoordinatorConfig::new("127.0.0.1:0");
+        coord_cfg.workers = 2;
+        // `cmd_coordinator` sets this from the verifier it built from the saved record.
+        coord_cfg.oidc_enabled = verifier.is_configured();
+        coord_cfg.oidc_verifier = Some(Arc::clone(&verifier));
+        let hook = coordinator_oidc_apply_hook(Arc::clone(&verifier), None, None, None);
+        coord_cfg.oidc_settings_apply = Some(Arc::clone(&hook));
+        let coord = spawn_coordinator_with_config(ConsistentHashRing::new(16), coord_cfg)?;
+        let (inner, _) = coord.clickhouse_tcp_handler_with_cancel();
+        let addr = coord.addr.to_string();
+        // The status line of a query sent over HTTP with no credential at all.
+        let anonymous_query = || -> Result<String> {
+            let mut stream = TcpStream::connect(&addr)?;
+            stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+            write!(stream, "POST /api/v1/query HTTP/1.1\r\nHost: {addr}\r\n")?;
+            stream.write_all(b"Connection: close\r\nContent-Length: 0\r\n\r\n")?;
+            let mut raw = String::new();
+            let _ = stream.read_to_string(&mut raw);
+            Ok(raw.lines().next().unwrap_or_default().to_owned())
+        };
+        let default_is_anonymous = || {
+            inner
+                .authenticate(Some("default"))
+                .is_ok_and(|p| p.auth_method == "anonymous")
+        };
+        assert!(coord.state().oidc_active(), "saved OIDC settings are active at startup");
+        let status = anonymous_query()?;
+        assert!(status.contains(" 401"), "no credential, OIDC at startup: {status}");
+        assert!(!default_is_anonymous(), "no anonymous `default` user at startup");
+
+        hook(None)?;
+        assert!(!verifier.is_configured(), "the reset cleared the verifier");
+        assert!(
+            coord.state().oidc_active(),
+            "a coordinator that started with OIDC keeps it active after a reset until restart"
+        );
+        let status = anonymous_query()?;
+        assert!(status.contains(" 401"), "no credential, after a reset: {status}");
+        assert!(!default_is_anonymous(), "no anonymous `default` user after a reset");
+        coord.stop();
+        Ok(())
+    }
+
+    /// A coordinator started without OIDC settings still wraps its ClickHouse TCP and PGwire
+    /// handlers around an unconfigured verifier. The wrapper defers to the coordinator handler
+    /// until the settings hook configures the verifier, then accepts JWTs signed by the posted
+    /// key and refuses others.
+    #[test]
+    fn coordinator_without_startup_oidc_accepts_jwt_after_settings_hook() -> Result<()> {
+        use trajectdb::security::sign_jwt_hs256;
+
+        let coord = spawn_coordinator_with_config(
+            ConsistentHashRing::new(16),
+            CoordinatorConfig::new("127.0.0.1:0"),
+        )?;
+        let (inner, _) = coord.clickhouse_tcp_handler_with_cancel();
+        let (reference, _) = coord.clickhouse_tcp_handler_with_cancel();
+        let verifier = Arc::new(OidcVerifier::new(None));
+        let tcp = OidcAwareClickHouseHandler::new(inner, Arc::clone(&verifier), false);
+
+        let secret = "test-only-posted-hs256-fixture-secret";
+        let mint = |key: &str| {
+            let claims = BTreeMap::from([
+                ("iss".into(), JsonValue::String("https://sso.example".into())),
+                ("aud".into(), JsonValue::String("trajectdb-prod".into())),
+                ("exp".into(), JsonValue::Int(4_102_444_800)),
+                ("sub".into(), JsonValue::String("posted-admin".into())),
+                ("role".into(), JsonValue::String("platform_admin".into())),
+            ]);
+            sign_jwt_hs256(None, &claims, key.as_bytes())
+        };
+        let jwt = mint(secret);
+
+        // Unconfigured: identical answers to the unwrapped coordinator handler.
+        for supplied in [None, Some(jwt.as_str()), Some("plain-key")] {
+            let wrapped = tcp.authenticate(supplied).map(|p| p.auth_method);
+            let plain = reference.authenticate(supplied).map(|p| p.auth_method);
+            assert_eq!(wrapped.is_ok(), plain.is_ok(), "{supplied:?}");
+            if let (Ok(a), Ok(b)) = (wrapped, plain) {
+                assert_eq!(a, b, "{supplied:?}");
+            }
+        }
+
+        // The hook `cmd_coordinator` installs, with no state directory.
+        let mut posted = OidcConfig::new("https://sso.example", "trajectdb-prod");
+        posted.allowed_algs = vec!["HS256".into()];
+        posted.hs256_secret = Some(secret.into());
+        posted.admin_roles = vec!["platform_admin".into()];
+        TrajectDb::apply_coordinator_oidc_settings(None, &verifier, None, Some(posted), None)?;
+
+        let principal = tcp
+            .authenticate(Some(&jwt))
+            .expect("a JWT signed by the posted key is accepted");
+        assert_eq!(principal.auth_method, "oidc_jwt");
+        assert!(principal.is_superuser);
+        assert!(matches!(
+            tcp.authenticate(Some(&mint("another-signing-key-of-equal-length!!"))),
+            Err(HttpAuthFailure::Unauthorized(_))
+        ));
+        coord.stop();
+        Ok(())
+    }
+
+    /// A coordinator that started with OIDC settings keeps requiring a credential on its
+    /// ClickHouse TCP and PGwire listeners even when its verifier holds no settings by the time
+    /// the wrapper is built, for example after a reset POST that landed before the listeners
+    /// started. The startup state is passed in, not read from the verifier.
+    #[test]
+    fn coordinator_started_with_oidc_requires_a_credential_after_an_early_reset() -> Result<()> {
+        let coord = spawn_coordinator_with_config(
+            ConsistentHashRing::new(16),
+            CoordinatorConfig::new("127.0.0.1:0"),
+        )?;
+        let (inner, _) = coord.clickhouse_tcp_handler_with_cancel();
+        let (reference, _) = coord.clickhouse_tcp_handler_with_cancel();
+        let mut startup = OidcConfig::new("https://sso.example", "trajectdb-prod");
+        startup.allowed_algs = vec!["HS256".into()];
+        startup.hs256_secret = Some("test-only-startup-hs256-fixture-secret".into());
+        startup.admin_roles = vec!["platform_admin".into()];
+        let verifier = Arc::new(OidcVerifier::new(Some(startup)));
+        // The reset reaches the verifier before the wrapper exists (no state dir, no startup
+        // settings recorded for the hook).
+        TrajectDb::apply_coordinator_oidc_settings(None, &verifier, None, None, None)?;
+        assert!(!verifier.is_configured(), "precondition: the reset cleared the verifier");
+
+        let strict = OidcAwareClickHouseHandler::new(inner, Arc::clone(&verifier), true);
+        assert!(
+            reference.authenticate(None).is_ok(),
+            "precondition: the coordinator handler alone accepts a login without a credential"
+        );
+        assert!(
+            matches!(strict.authenticate(None), Err(HttpAuthFailure::Unauthorized(_))),
+            "a coordinator that started with OIDC must not fall back to the wrapped handler"
+        );
+        assert!(matches!(
+            strict.authenticate(Some("   ")),
+            Err(HttpAuthFailure::Unauthorized(_))
+        ));
+        coord.stop();
+        Ok(())
+    }
+
+    /// End to end for a coordinator started without OIDC settings and without a state
+    /// directory: a POST through the coordinator reaches the shard, the settings hook that
+    /// `cmd_coordinator` installs (no directory, no startup settings) applies it, and the PGwire
+    /// handler wrapper then accepts a JWT signed by the posted key.
+    #[cfg(unix)]
+    #[test]
+    fn coordinator_without_oidc_flags_applies_a_posted_config_to_pgwire() -> Result<()> {
+        use trajectdb::security::sign_jwt_hs256;
+
+        const ADMIN: &str = "coordinator-oidc-wiring-admin-key";
+        let dir = env::temp_dir().join(format!(
+            "trajectdb_coord_oidc_wiring_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut shard_cfg = DbConfig::new(dir.join("shard"));
+        shard_cfg.api_keys = vec![ADMIN.into()];
+        let shard =
+            trajectdb::server::http::spawn_server(TrajectDb::open(shard_cfg)?, "127.0.0.1:0", 4)?;
+        let mut ring = ConsistentHashRing::new(16);
+        ring.add_shard(0, vec![format!("http://{}", shard.addr)]);
+
+        // The coordinator's verifier and hook as `cmd_coordinator` builds them without
+        // --oidc-* flags and without --state-dir or --raft-dir.
+        let verifier = Arc::new(OidcVerifier::new(None));
+        let mut coord_cfg = CoordinatorConfig::new("127.0.0.1:0");
+        let hook_verifier = Arc::clone(&verifier);
+        coord_cfg.oidc_settings_apply = Some(Arc::new(move |next: Option<OidcConfig>| {
+            TrajectDb::apply_coordinator_oidc_settings(None, &hook_verifier, None, next, None)
+        }));
+        let coord = spawn_coordinator_with_config(ring, coord_cfg)?;
+        let (pg_inner, _) = coord.pgwire_sql_handler_with_cancel();
+        let pg = OidcAwareClickHouseHandler::new(pg_inner, Arc::clone(&verifier), false);
+
+        let secret = "test-only-coordinator-wiring-hs256-secret";
+        let claims = BTreeMap::from([
+            ("iss".into(), JsonValue::String("https://sso.example".into())),
+            ("aud".into(), JsonValue::String("trajectdb-prod".into())),
+            ("exp".into(), JsonValue::Int(4_102_444_800)),
+            ("sub".into(), JsonValue::String("posted-admin".into())),
+            ("role".into(), JsonValue::String("platform_admin".into())),
+        ]);
+        let jwt = sign_jwt_hs256(None, &claims, secret.as_bytes());
+        assert_ne!(
+            pg.authenticate(Some(&jwt)).map(|p| p.auth_method).ok(),
+            Some("oidc_jwt"),
+            "precondition: no OIDC settings before the POST"
+        );
+
+        let mut posted = OidcConfig::new("https://sso.example", "trajectdb-prod");
+        posted.allowed_algs = vec!["HS256".into()];
+        posted.admin_roles = vec!["platform_admin".into()];
+        let mut body = posted.to_public_json();
+        if let JsonValue::Object(ref mut fields) = body {
+            fields.remove("jwks_count");
+            fields.remove("has_hs256_secret");
+            fields.insert("hs256_secret".into(), JsonValue::String(secret.into()));
+        }
+        let body = body.to_canonical_string();
+        let coord_addr = coord.addr.to_string();
+        let mut stream = TcpStream::connect(&coord_addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.write_all(
+            format!(
+                "POST /api/v1/security/oidc HTTP/1.1\r\nHost: {coord_addr}\r\nAuthorization: Bearer {ADMIN}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )?;
+        let mut raw = String::new();
+        let _ = stream.read_to_string(&mut raw);
+        assert!(
+            raw.lines().next().is_some_and(|l| l.contains(" 200")),
+            "the POST through the coordinator must succeed: {raw}"
+        );
+
+        assert!(verifier.is_configured(), "the hook applied the posted settings");
+        let principal = pg
+            .authenticate(Some(&jwt))
+            .expect("a JWT signed by the posted key is accepted over PGwire");
+        assert_eq!(principal.auth_method, "oidc_jwt");
+        assert!(principal.is_superuser);
+        coord.stop();
+        shard.stop();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The reader's `--health-bind` listener, the port the Helm chart probes, reports `/readyz`
+    /// 503 naming the shard while a mounted shard's audit ledger is degraded, and 200 once it
+    /// recovers.
+    #[test]
+    fn reader_health_listener_readyz_reports_a_degraded_shard() -> Result<()> {
+        let dir = env::temp_dir().join(format!(
+            "trajectdb_reader_health_readyz_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut cfg = DbConfig::new(dir.join("shard7"));
+        cfg.api_keys = vec!["reader-health-readyz-admin-key".into()];
+        let db = Arc::new(TrajectDb::open(cfg)?);
+        let mut groups: ReaderGroups = HashMap::new();
+        groups.insert(
+            7,
+            ReaderGroup {
+                replicas: vec![Arc::clone(&db)],
+                require_checkpoint: false,
+            },
+        );
+        let slot = Arc::new(std::sync::OnceLock::new());
+        assert!(slot.set((Arc::new(groups), vec![7usize])).is_ok());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (addr, join) = spawn_reader_health_server(
+            "127.0.0.1:0",
+            Arc::clone(&slot),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&shutdown),
+        )?;
+        let probe = |path: &str| -> Result<(String, String)> {
+            let mut stream = TcpStream::connect(&addr)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: probe\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )?;
+            let mut raw = String::new();
+            let _ = stream.read_to_string(&mut raw);
+            let status = raw.lines().next().unwrap_or_default().to_string();
+            let body = raw.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+            Ok((status, body))
+        };
+        let readyz = || probe("/readyz");
+        let (status, body) = readyz()?;
+        assert!(status.contains(" 200"), "{status}: {body}");
+        // Both failure counters are on the probe port's `/metrics`, which the chart scrapes.
+        let (status, metrics) = probe("/metrics")?;
+        assert!(status.contains(" 200"), "{status}");
+        for family in [
+            "trajectdb_audit_append_failures_total",
+            "trajectdb_oidc_settings_reload_failures_total",
+        ] {
+            assert!(metrics.contains(family), "{family} missing from:\n{metrics}");
+        }
+
+        // A directory at the checkpoint's temporary path makes every synced append fail with an
+        // I/O error (the fault the audit ledger tests inject).
+        let audit_path = db.audit_logger().path();
+        let parent = audit_path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let anchor_dir = if parent.file_name().and_then(|n| n.to_str()) == Some("audit") {
+            parent.parent().map(Path::to_path_buf).unwrap_or(parent)
+        } else {
+            parent
+        };
+        let stem = audit_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("siem_audit")
+            .to_string();
+        let fault = anchor_dir.join(format!(".{stem}_anchor.json.tmp"));
+        fs::create_dir_all(&fault)?;
+        assert!(
+            db.audit_logger()
+                .log_event("probe", "admin", "*", "auth.success", "GET /x", "allow")
+                .is_err(),
+            "precondition: the injected fault fails the append"
+        );
+        assert!(db.audit_logger().checkpoint_problem().is_some());
+        let (status, body) = readyz()?;
+        assert!(status.contains(" 503"), "{status}: {body}");
+        assert!(
+            body.contains("shard 7") && body.contains("audit ledger degraded"),
+            "{body}"
+        );
+
+        fs::remove_dir(&fault)?;
+        assert!(db.audit_logger().try_recover_transient()?);
+        let (status, body) = readyz()?;
+        assert!(status.contains(" 200"), "{status}: {body}");
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = join.join();
+        drop(slot);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn test_coordinator_with_api_keys_file_loads_rbac_and_tenant_policies() {
         let path = env::temp_dir().join(format!(
@@ -11355,6 +13391,23 @@ mod tests {
         let parsed_bad =
             ParsedArgs::parse(&bad_args, &["--kms-key-file", "--kms-key-env"], &[]).unwrap();
         assert!(load_keyring(&parsed_bad).is_err());
+    }
+
+    /// Without `--reader-max-staleness-ms` the coordinator bounds Multi-Raft reader replies at
+    /// 10 s; `0` turns the bound off only when given, and a value that is not a whole number of
+    /// milliseconds is refused.
+    #[test]
+    fn coordinator_reader_staleness_bound_defaults_to_ten_seconds() {
+        assert_eq!(coordinator_reader_max_staleness_ms(None).unwrap(), 10_000);
+        assert_eq!(
+            coordinator_reader_max_staleness_ms(None).unwrap(),
+            trajectdb::cluster::coordinator::DEFAULT_READER_MAX_STALENESS_MS
+        );
+        assert_eq!(coordinator_reader_max_staleness_ms(Some("0".into())).unwrap(), 0);
+        assert_eq!(coordinator_reader_max_staleness_ms(Some(" 2500 ".into())).unwrap(), 2_500);
+        for bad in ["", "-1", "1.5", "10s"] {
+            assert!(coordinator_reader_max_staleness_ms(Some(bad.into())).is_err(), "{bad}");
+        }
     }
 
     struct MockPgHandler {
@@ -11538,8 +13591,8 @@ mod tests {
             let (pg, _) = coord.pgwire_sql_handler_with_cancel();
             let (ch, _) = coord.clickhouse_tcp_handler_with_cancel();
             check(
-                OidcAwareClickHouseHandler::new(pg, Arc::clone(&verifier)),
-                OidcAwareClickHouseHandler::new(ch, verifier),
+                OidcAwareClickHouseHandler::new(pg, Arc::clone(&verifier), true),
+                OidcAwareClickHouseHandler::new(ch, verifier, true),
                 rx,
             );
             coord.stop();
@@ -11814,6 +13867,227 @@ mod tests {
         handle.stop();
     }
 
+    /// Coordinator PGwire sessions hold a share of the process descriptor budget while they are
+    /// open. With the serving share used up, a new client is answered SQLSTATE 53300 instead of
+    /// being served, and the share of a closed session serves the next client.
+    #[test]
+    fn test_coordinator_pgwire_sessions_count_in_the_descriptor_budget() {
+        let budget: &'static trajectdb::server::FdBudget =
+            Box::leak(Box::new(trajectdb::server::FdBudget::new(256)));
+        let serving = budget.serving_limit();
+        // Leave exactly one serving share for the coordinator's sessions.
+        let held: Vec<_> = (0..serving - 1)
+            .map(|_| budget.try_acquire().expect("serving share"))
+            .collect();
+        let handler: Arc<dyn ClickHouseTcpHandler> = Arc::new(MockPgHandler {
+            expected_key: None,
+            query_delay: Duration::ZERO,
+            queries_run: Arc::new(AtomicUsize::new(0)),
+        });
+        let handle = spawn_coordinator_pgwire_server_with_fd_budget(
+            "127.0.0.1:0",
+            handler,
+            None,
+            16,
+            false,
+            1 << 20,
+            budget,
+        )
+        .expect("spawn coordinator pgwire");
+        let startup_completes = |c: &mut TcpStream| -> bool {
+            pg_send_startup(c, "admin");
+            loop {
+                match pg_read_frame(c) {
+                    Ok((b'Z', _)) => return true,
+                    Ok((b'E', _)) | Err(_) => return false,
+                    Ok(_) => {}
+                }
+            }
+        };
+
+        // The first client takes the last serving share and keeps it while its session is open.
+        let mut first = TcpStream::connect(&handle.addr).unwrap();
+        first.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(startup_completes(&mut first), "the first session is served");
+        assert!(budget.in_use() >= serving, "the open session holds a share");
+        assert!(budget.try_acquire().is_none(), "the serving share is used up");
+
+        // Over the serving share, a new client is refused at once with 53300.
+        let mut refused = TcpStream::connect(&handle.addr).unwrap();
+        refused.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (tag, payload) = pg_read_frame(&mut refused).expect("an ErrorResponse");
+        assert_eq!(tag, b'E');
+        assert!(
+            String::from_utf8_lossy(&payload).contains("53300"),
+            "{}",
+            String::from_utf8_lossy(&payload)
+        );
+        drop(refused);
+
+        // Closing the first session gives its share back, and the next client is served.
+        drop(first);
+        let start = Instant::now();
+        while budget.in_use() >= serving {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the closed session kept its share: {} in use",
+                budget.in_use()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut next = TcpStream::connect(&handle.addr).unwrap();
+        next.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(startup_completes(&mut next), "the freed share serves the next client");
+        drop(next);
+
+        handle.stop();
+        drop(held);
+        let start = Instant::now();
+        while budget.in_use() != 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{} shares still held after the listener stopped",
+                budget.in_use()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// (actor, resolved role, is_admin, is_superuser) of one forwarded query.
+    type SeenPrincipal = (String, Option<String>, bool, bool);
+
+    /// Accepts one non-admin API key and records the principal of every forwarded query.
+    struct PrincipalRecordingPgHandler {
+        seen: Arc<std::sync::Mutex<Vec<SeenPrincipal>>>,
+    }
+
+    impl ClickHouseTcpHandler for PrincipalRecordingPgHandler {
+        fn authenticate(
+            &self,
+            credential: Option<&str>,
+        ) -> std::result::Result<AuthenticatedPrincipal, HttpAuthFailure> {
+            match credential {
+                Some("reader-login-key") => Ok(AuthenticatedPrincipal {
+                    actor: "api_key:reader".into(),
+                    resolved_role: Some("reader".into()),
+                    is_admin: false,
+                    is_superuser: false,
+                    can_write: false,
+                    unscoped_single_tenant: false,
+                    tenant_scopes: Vec::new(),
+                    auth_method: "api_key",
+                    forwarding_credential: None,
+                }),
+                _ => Err(HttpAuthFailure::Unauthorized("bad credentials".into())),
+            }
+        }
+
+        fn execute_query(
+            &self,
+            _sql: &str,
+            principal: &AuthenticatedPrincipal,
+        ) -> Result<QueryResult> {
+            self.seen.lock().unwrap().push((
+                principal.actor.clone(),
+                principal.resolved_role.clone(),
+                principal.is_admin,
+                principal.is_superuser,
+            ));
+            Ok(QueryResult {
+                columns: vec!["ok".into()],
+                rows: vec![vec![JsonValue::Int(1)]],
+                elapsed_ms: 0.0,
+                segments_scanned: 0,
+                segments_pruned: 0,
+                text_output: None,
+                extra_json: None,
+            })
+        }
+
+        fn describe_insert_target(
+            &self,
+            _table: &str,
+            _requested_cols: &[String],
+            _principal: &AuthenticatedPrincipal,
+        ) -> Result<Vec<(String, ChType)>> {
+            Ok(Vec::new())
+        }
+
+        fn execute_insert(
+            &self,
+            _table: &str,
+            _rows: Vec<JsonValue>,
+            _principal: &AuthenticatedPrincipal,
+        ) -> Result<usize> {
+            Ok(0)
+        }
+    }
+
+    /// PostgreSQL answers a failed SET ROLE with ErrorResponse then ReadyForQuery and keeps the
+    /// session. The coordinator refuses role changes with 0A000 the same way: the connection
+    /// stays open, nothing is forwarded, and the next query runs as the login principal.
+    #[test]
+    fn test_coordinator_pgwire_refused_role_change_keeps_session_as_login_principal() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler: Arc<dyn ClickHouseTcpHandler> = Arc::new(PrincipalRecordingPgHandler {
+            seen: Arc::clone(&seen),
+        });
+        let handle = spawn_coordinator_pgwire_server_with_budget(
+            "127.0.0.1:0",
+            handler,
+            None,
+            16,
+            false,
+            1 << 20,
+        )
+        .expect("spawn coordinator pgwire");
+        let mut c = TcpStream::connect(&handle.addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        pg_send_startup(&mut c, "reader");
+        let (tag, payload) = pg_read_frame(&mut c).unwrap();
+        assert_eq!(tag, b'R');
+        assert_eq!(payload, 3u32.to_be_bytes(), "expected a password challenge");
+        let pw = b"reader-login-key\0";
+        let mut pmsg = vec![b'p'];
+        pmsg.extend_from_slice(&((pw.len() + 4) as u32).to_be_bytes());
+        pmsg.extend_from_slice(pw);
+        c.write_all(&pmsg).unwrap();
+        loop {
+            let (t, p) = pg_read_frame(&mut c).unwrap();
+            assert_ne!(t, b'E', "login failed: {}", String::from_utf8_lossy(&p));
+            if t == b'Z' {
+                break;
+            }
+        }
+
+        let login: SeenPrincipal = ("api_key:reader".into(), Some("reader".into()), false, false);
+        for sql in [
+            "SET ROLE admin",
+            "set role admin",
+            "SET\tROLE admin",
+            "SET SESSION ROLE admin",
+            "SET LOCAL ROLE admin",
+            "SET SESSION AUTHORIZATION admin",
+            "RESET ROLE",
+        ] {
+            let frames = pg_simple_query(&mut c, sql);
+            assert_eq!(frames.len(), 2, "{sql:?}: {frames:?}");
+            assert_eq!(frames[0].0, b'E', "{sql:?}: {frames:?}");
+            let error = String::from_utf8_lossy(&frames[0].1).into_owned();
+            assert!(error.contains("C0A000"), "{sql:?}: {error}");
+            assert_eq!(frames[1], (b'Z', b"I".to_vec()), "{sql:?}");
+            assert!(seen.lock().unwrap().is_empty(), "{sql:?}: forwarded");
+
+            let frames = pg_simple_query(&mut c, "SELECT 1");
+            assert!(!frames.iter().any(|(t, _)| *t == b'E'), "{sql:?}: {frames:?}");
+            assert_eq!(frames.last(), Some(&(b'Z', b"I".to_vec())), "{sql:?}");
+            let recorded = seen.lock().unwrap().pop();
+            assert_eq!(recorded.as_ref(), Some(&login), "{sql:?}");
+        }
+
+        handle.stop();
+    }
+
     #[test]
     fn test_coordinator_pgwire_hardening_ssl_password_drain_and_budget() {
         let queries_run = Arc::new(AtomicUsize::new(0));
@@ -12034,6 +14308,17 @@ mod tests {
         let err_extra = validate_compliance_envelope(&JsonValue::Object(extra_map), &bundle)
             .expect_err("unexpected unsigned top-level field must be rejected");
         assert!(format!("{err_extra}").contains("forged_claim"));
+
+        // 4. TRA-72: the unsigned `ledger_check` that `--bundle --url --json` adds to its report is
+        // not bundle input either; an envelope carrying one is rejected like any unknown field.
+        let mut ledger_check_map = valid_map.clone();
+        let mut ledger_check = BTreeMap::new();
+        ledger_check.insert("valid".to_string(), JsonValue::Bool(true));
+        ledger_check_map.insert("ledger_check".into(), JsonValue::Object(ledger_check));
+        let err_ledger_check =
+            validate_compliance_envelope(&JsonValue::Object(ledger_check_map), &bundle)
+                .expect_err("an envelope carrying ledger_check must be rejected");
+        assert!(format!("{err_ledger_check}").contains("ledger_check"));
 
         let _ = fs::remove_dir_all(&dir);
     }

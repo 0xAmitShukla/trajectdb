@@ -1,0 +1,178 @@
+name: Rust Gate
+
+# The one Rust quality gate: clippy, the full test suite with every skip switch on, doctests, the
+# release build and the release latency gate. ci.yml (pull requests and pushes), release.yml
+# (version tags) and publish-private.yml (version tags and manual runs) each call it with
+# `uses: ./.github/workflows/rust-gate.yml`. A local reusable workflow runs from the caller's
+# commit, so a tag or publish run gets exactly the environment and switches that CI gets.
+#
+# There is no concurrency block: a called workflow sees the caller's github.workflow, so the
+# caller's own concurrency group applies.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-check-and-test:
+    name: Rust Clippy, Unit, DST & E2E Tests
+    runs-on: ubuntu-latest
+    # The limit bounds clippy, the test build with two compile jobs, the full suite with the live
+    # PostgreSQL tests, the mixed-version matrix, the doctests, the release build and the release
+    # latency gate.
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/.ghcup
+          sudo apt-get clean
+          df -h /
+      - name: Add swap for the test build
+        # The runner (about 7.7 GiB RAM) is shut down with exit 143 while compiling the
+        # crate in test mode; extra swap and two build jobs keep the build alive.
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 8G /mnt/tdb-swapfile
+          sudo chmod 600 /mnt/tdb-swapfile
+          sudo mkswap /mnt/tdb-swapfile
+          sudo swapon /mnt/tdb-swapfile
+          free -h
+          df -h /
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install PostgreSQL 17 server & client and lld linker
+        # docs/interfaces/cli-reference.md gives PostgreSQL 15-17 as the tested source range.
+        # The image ships PostgreSQL 18 and its Ubuntu archive has no postgresql-17, so enable
+        # the PGDG repository with postgresql-common's script and install 17. PG_BIN_DIR points
+        # the e2e_v120 live-PG helper (which does not search PATH) at it.
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17 postgresql-client-17 lld
+          sudo systemctl stop postgresql || true
+          PG_BIN=/usr/lib/postgresql/17/bin
+          echo "$PG_BIN" >> "$GITHUB_PATH"
+          echo "PG_BIN_DIR=$PG_BIN" >> "$GITHUB_ENV"
+          "$PG_BIN/postgres" --version
+          "$PG_BIN/initdb" --version
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Pinned Python test venv (DuckDB, protobuf, pyarrow, PyYAML) first on PATH
+        # The real-DuckDB parity tests in examples/clickbench_100m.rs run bare `python3`, so the
+        # venv's bin directory goes first on PATH for the later steps. Installing into a venv
+        # keeps pip away from the runner's system Python (PEP 668, externally managed).
+        # --require-hashes makes pip refuse any wheel whose sha256 is not listed in the file.
+        run: |
+          python -m venv "$RUNNER_TEMP/tdb-test-venv"
+          "$RUNNER_TEMP/tdb-test-venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r tests/python/requirements-ci.txt
+          echo "$RUNNER_TEMP/tdb-test-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/tdb-test-venv/bin/python3" -c "import duckdb, google.protobuf, pyarrow, yaml; print('duckdb', duckdb.__version__, 'protobuf', google.protobuf.__version__, 'pyarrow', pyarrow.__version__, 'PyYAML', yaml.__version__)"
+      - name: Setup uv (for live Python clickhouse-driver TCP tests)
+        uses: astral-sh/setup-uv@v7
+      - name: Pre-warm clickhouse-driver + lz4 + clickhouse-cityhash
+        run: uv run --with clickhouse-driver --with lz4 --with clickhouse-cityhash python3 -c "import clickhouse_driver, lz4, clickhouse_cityhash"
+      - name: Flight SQL snapshot client imports from the pinned venv (pyarrow.flight + protobuf)
+        # tests/e2e_tra269_flight_snapshots.rs runs tests/support/flight_snapshots.py with
+        # TRAJECTDB_TEST_PYTHON, which the full-suite step sets to this venv's python3, so the
+        # client uses the hash-pinned pyarrow and protobuf, not an unpinned uv environment. This
+        # step fails early when the venv cannot import what that client uses.
+        run: |
+          "$RUNNER_TEMP/tdb-test-venv/bin/python3" -c "from google.protobuf import any_pb2, descriptor_pb2, descriptor_pool, message_factory; import pyarrow.flight; message_factory.GetMessageClass"
+      # Node.js 22.6+ and Go for the TypeScript and Go examples that
+      # tests/e2e_tra173_175_docs_ci.rs runs through scripts/check_interface_docs.py. The image's
+      # default Node.js is older, and under TDB_STRICT_SKIPS a missing toolchain fails that test.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+      - name: Verify all integration test files are registered in suites
+        run: python3 scripts/check_test_suites.py
+      - name: Clippy (-D warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Full Test Suite (Unit + DST + Fuzz + E2E)
+        # TDB_STRICT_SKIPS makes every require_or_skip site (tests/support/require.rs) panic
+        # instead of skipping. The older per-capability switches stay set as well. The ci
+        # profile (.config/nextest.toml) writes target/nextest/ci/junit.xml with the output of
+        # passing tests, which the next step scans.
+        env:
+          TDB_STRICT_SKIPS: "1"
+          TDB_REQUIRE_LIVE_PG: "1"
+          TDB_REQUIRE_DUCKDB: "1"
+          TRA23_REQUIRE_PYARROW: "1"
+          TRA23_PYTHON: ${{ runner.temp }}/tdb-test-venv/bin/python3
+          TRAJECTDB_TEST_PYTHON: ${{ runner.temp }}/tdb-test-venv/bin/python3
+          CARGO_BUILD_JOBS: "2"
+        run: cargo nextest run --locked --all-targets --no-fail-fast --profile ci
+      - name: Fail if a passing test printed a skip marker
+        run: python3 scripts/ci/check_no_silent_skips.py target/nextest/ci/junit.xml --min-testcases 1500
+      - name: Upload the nextest JUnit report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-gate-junit
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Mixed-version upgrade matrix against the previous release (v1.12.0 linux-amd64 binary)
+        # tests/e2e_mixed_version_matrix.rs starts Multi-Raft shards and a coordinator on the
+        # previous release's trajectdb binary and upgrades them to the candidate built here. The
+        # test is #[ignore] in the full suite above, which has no previous binary. This step
+        # downloads the public release archive, checks it against its published .sha256, and runs
+        # only that test. TDB_REQUIRE_MIXED_VERSION makes a missing binary fail the step instead of
+        # skipping. It uses the default nextest profile, so the JUnit report above is not
+        # overwritten. Move PREVIOUS_TAG to the latest published release after each release.
+        timeout-minutes: 45
+        env:
+          PREVIOUS_TAG: v1.12.0
+          TDB_REQUIRE_MIXED_VERSION: "1"
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          set -euo pipefail
+          prev_dir="$RUNNER_TEMP/tdb-previous-release"
+          rm -rf "$prev_dir"
+          mkdir -p "$prev_dir"
+          archive="trajectdb-${PREVIOUS_TAG}-linux-amd64.tar.gz"
+          base="https://github.com/future-agi/trajectdb/releases/download/${PREVIOUS_TAG}"
+          curl -fsSL --retry 3 -o "$prev_dir/$archive" "$base/$archive"
+          curl -fsSL --retry 3 -o "$prev_dir/$archive.sha256" "$base/$archive.sha256"
+          (cd "$prev_dir" && sha256sum -c "$archive.sha256")
+          tar -xzf "$prev_dir/$archive" -C "$prev_dir" trajectdb
+          chmod 0755 "$prev_dir/trajectdb"
+          "$prev_dir/trajectdb" --version
+          export TRAJECTDB_MIXED_VERSION_PREVIOUS_BIN="$prev_dir/trajectdb"
+          cargo nextest run --locked --test suite_cluster --no-fail-fast --run-ignored ignored-only -E 'test(=e2e_mixed_version_matrix::mixed_version_matrix_against_the_previous_release)'
+      - name: Rust Doctests
+        run: cargo test --locked --doc
+      - name: Free debug test binaries before release build
+        run: |
+          rm -rf target/debug
+          df -h /
+      - name: Release Build
+        run: cargo build --locked --release
+      - name: Release Latency Gate (<5ms zero-overflow Pass-0 queries)
+        run: |
+          cargo test --locked --release --test suite_query e2e_v104_fulltext_and_trajectory_fast::
+      - name: Release OIDC first sign-in timing bounds (TRA-369)
+        # The growth and lock-hold bounds hold only in optimized builds, so the debug suite above
+        # checks just the structure. This reuses the release suite_query binary from the step
+        # above; one test thread keeps the timed loops from competing for cores.
+        run: |
+          cargo test --locked --release --test suite_query e2e_tra369_oidc_onboarding_timing:: -- --test-threads=1 --nocapture

@@ -3,10 +3,11 @@
 Each version tag (`v*.*.*`) runs the
 [release workflow](https://github.com/future-agi/trajectdb/blob/main/.github/workflows/release.yml).
 It attaches files to a [GitHub release](https://github.com/future-agi/trajectdb/releases)
-and pushes one container image. It does not build the Python, TypeScript or Go
-SDK packages. Install them from a checkout or, for Go, with `go get`, as
-described below. Database API keys are separate from any GitHub or registry
-credential. Never use a registry token as a TrajectDB API key.
+and pushes one container image. The attached files include the Python SDK wheel
+and sdist. The workflow does not build the TypeScript or Go SDK packages.
+Install those from a checkout or, for Go, with `go get`, as described below.
+Database API keys are separate from any GitHub or registry credential. Never
+use a registry token as a TrajectDB API key.
 
 ## Release assets
 
@@ -20,11 +21,13 @@ The release workflow attaches these files. `<tag>` is the release tag, for examp
 | `trajectdb-edge-<tag>-windows-amd64.zip` | Compact `trajectdb-edge.exe` CLI for `windows-amd64` |
 | `trajectdb-wasm-<tag>.tar.gz` and `trajectdb.wasm` | WebAssembly package and the bare module. See the [browser playground](../playground.md) |
 | `server.py` and `index.html` | Studio files for that tag |
+| `trajectdb-<version>-py3-none-any.whl` and `trajectdb-<version>.tar.gz` | Python SDK wheel and sdist built from `sdk/python`. `<version>` comes from `sdk/python/pyproject.toml`, for example `1.12.0` |
 | `*.sha256` and `SHA256SUMS.txt` | One checksum file per asset and a combined list |
 
-The workflow attests build provenance for the archives, the WebAssembly files
-and the container image. Releases built before Windows support have no
-`windows-amd64` archives; check the asset list of the tag you install.
+The workflow attests build provenance for the archives, the WebAssembly files,
+the Python wheel and sdist, and the container image. Releases built before
+Windows support have no `windows-amd64` archives, and older releases may have
+no Python wheel or sdist; check the asset list of the tag you install.
 
 From a trusted checkout, `./scripts/install.sh` downloads the archive for your
 platform and `SHA256SUMS.txt` from
@@ -126,6 +129,17 @@ required dependencies.
 <!-- illustrative -->
 ```bash
 python3 -m pip install ./sdk/python
+```
+
+You can also install the wheel attached to a release. The pattern below
+downloads the wheel and its `.sha256` file; check the wheel before installing:
+
+<!-- illustrative -->
+```bash
+gh release download "${TRAJECTDB_VERSION:?set a release tag}" \
+  --repo future-agi/trajectdb -p 'trajectdb-*.whl*'
+sha256sum -c trajectdb-*.whl.sha256
+python3 -m pip install ./trajectdb-*.whl
 ```
 
 The HTTP client works without a native library. For `trajectdb.open()` see

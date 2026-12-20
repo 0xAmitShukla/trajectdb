@@ -313,7 +313,6 @@ pub enum Statement {
         table: String,
         columns: Vec<String>,
         values: Vec<Vec<Expr>>,
-        branch: Option<String>,
     },
     UpdateTable {
         database: Option<String>,
@@ -434,6 +433,9 @@ pub enum Statement {
         source_dir: String,
         target_dir: String,
         target_lsn: u64,
+        /// `BASE '<backup>'`: start from this retained backup instead of the WAL from LSN 1
+        /// or the local `pitr_base/` copy.
+        base_backup: Option<String>,
     },
     ShowTree {
         trace_id: String,
@@ -525,6 +527,8 @@ pub enum Statement {
         table: String,
         final_modifier: bool,
         deduplicate: bool,
+        /// `OPTIMIZE TABLE ... FINAL CLEANUP`: also drop `ReplacingMergeTree` delete rows.
+        cleanup: bool,
     },
     CheckTable {
         database: Option<String>,
@@ -854,8 +858,6 @@ pub struct SelectStmt {
     pub from_column_aliases: Vec<String>,
     /// Optional Apache Iceberg v2 time-travel selector (`AS OF SNAPSHOT`, `AS OF VERSION`, `AS OF TIMESTAMP`).
     pub time_travel: Option<IcebergReadTarget>,
-    /// Optional TrajectDB CoW data branch selector (`FROM spans BRANCH '<name>'` / `AS OF BRANCH '<name>'`).
-    pub branch: Option<String>,
     pub joins: Vec<JoinClause>,
     pub array_joins: Vec<ArrayJoinClause>,
     pub sample: Option<f64>,
@@ -1028,6 +1030,51 @@ pub(crate) fn combine_predicates(op: BinOp, terms: Vec<Expr>) -> Option<Expr> {
     level.pop_front()
 }
 
+/// The column name a map subscript was written with when the parser read it as a lookup on
+/// the span `attributes` map: `attrs_string` in `attrs_string['k']` or `t.attrs_string['k']`,
+/// and `attributes` in `attributes['k']`. It is `None` for the other `attributes` lookup forms
+/// (`attributes->'k'` and typed paths). The second field tells a subscript from
+/// `mapContains(attrs_string, 'k')`, which the parser reads as `attributes->'k' IS NOT NULL`
+/// ([`SubscriptForm`]).
+///
+/// The executor uses it to read a custom table's own `Map` column of that name instead of the
+/// span attributes, as ClickHouse reads `m[k]` from the source's column `m`. It records only
+/// how the query was written, so it never takes part in expression equality: `attrs_string['k']`
+/// and `attributes['k']` compare equal, as they did before it existed.
+#[derive(Debug, Clone, Default)]
+pub struct SubscriptSource(pub Option<String>, pub SubscriptForm);
+
+/// How a lookup that records its written column name ([`SubscriptSource`]) was written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SubscriptForm {
+    /// A subscript, `m['k']`.
+    #[default]
+    Subscript,
+    /// `mapContains(m, 'k')`. The parser reads it as `m['k'] IS NOT NULL`, so this marks the
+    /// `JsonExtract` inside that `IsNull`. On a custom `Map` column the two differ: a missing
+    /// key gives the value type's default, so `m['k'] IS NOT NULL` is true there.
+    MapContains,
+}
+
+impl PartialEq for SubscriptSource {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl SubscriptSource {
+    /// `column` (the parser's `attributes` or `<qualifier>.attributes`) spelled with the column
+    /// name the subscript was written with, keeping any qualifier. `None` when there is no
+    /// written name.
+    pub fn written_column(&self, column: &str) -> Option<String> {
+        let written = self.0.as_deref()?;
+        Some(match column.rsplit_once('.') {
+            Some((qualifier, _)) => format!("{qualifier}.{written}"),
+            None => written.to_string(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Literal(Literal),
@@ -1035,6 +1082,8 @@ pub enum Expr {
     JsonExtract {
         column: String,
         path: String,
+        /// The column name a subscript was written with; see [`SubscriptSource`].
+        source_column: SubscriptSource,
     },
     Function {
         name: String,

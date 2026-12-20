@@ -427,19 +427,21 @@ srv = subprocess.Popen(
     stderr=subprocess.PIPE,
 )
 try:
-    # Wait for health listener readiness
+    # Wait until the server is ready, not only listening: the early health listener answers
+    # /healthz 200 while the database is still opening, and /readyz 503 until it is open.
     ready = False
     for _ in range(300):
         try:
             with socket.create_connection(("127.0.0.1", {health_port}), timeout=0.5) as s:
-                s.sendall(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                s.sendall(b"GET /readyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
                 if b"200 OK" in s.recv(1024):
                     ready = True
                     break
         except OSError:
-            if srv.poll() is not None:
-                break
-            time.sleep(0.05)
+            pass
+        if srv.poll() is not None:
+            break
+        time.sleep(0.05)
     if not ready:
         srv.terminate()
         out, err = srv.communicate(timeout=5)
@@ -498,6 +500,12 @@ finally:
         );
         assert!(String::from_utf8_lossy(&py_out.stdout).contains("OME1685_300_OK 40/40"));
         let _ = fs::remove_dir_all(&sub_dir);
+    } else {
+        // Panics under TDB_STRICT_SKIPS=1 (CI); otherwise prints a skip line.
+        crate::require::require_or_skip(
+            crate::require::Capability::Python3,
+            "python3 is not on PATH, so the 300-idle-connection --health-bind check did not run",
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -935,6 +943,12 @@ fn test_ome1689_python_embedded_lib_discovery_and_typescript_sdk_dist() {
         );
         assert!(String::from_utf8_lossy(&node_out.stdout).contains("TS_OK"));
         let _ = fs::remove_dir_all(&consumer);
+    } else {
+        // Panics under TDB_STRICT_SKIPS=1 (CI); otherwise prints a skip line.
+        crate::require::require_or_skip(
+            crate::require::Capability::Node,
+            "node is not on PATH, so the TypeScript SDK consumer import check did not run",
+        );
     }
 
     // 6b. Python SDK native library discovery across bundled wheel, build-meta, and TRAJECTDB_LIB_PATH
@@ -1169,5 +1183,11 @@ with trajectdb.open("./agent_runs.tdb") as db:
             assert!(String::from_utf8_lossy(&real_run.stdout).contains("PY_EMBEDDED_OK"));
             let _ = fs::remove_dir_all(&real_cwd);
         }
+    } else {
+        // Panics under TDB_STRICT_SKIPS=1 (CI); otherwise prints a skip line.
+        crate::require::require_or_skip(
+            crate::require::Capability::Python3,
+            "python3 is not on PATH, so the Python SDK library discovery checks did not run",
+        );
     }
 }

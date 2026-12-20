@@ -3149,9 +3149,84 @@ fn format_opt_ms(v: Option<f64>) -> String {
     }
 }
 
+/// `arg` with each home directory (`/home/<user>`, `/Users/<user>`) shown as `~`, so a published
+/// report does not name the account that ran it.
+fn redact_home_dirs(arg: &str) -> String {
+    let mut out = arg.to_string();
+    for prefix in ["/home/", "/Users/"] {
+        while let Some(start) = out.find(prefix) {
+            let name_start = start + prefix.len();
+            let name_end = out[name_start..]
+                .find(|c: char| c == '/' || c == ',' || c.is_whitespace())
+                .map_or(out.len(), |i| name_start + i);
+            out.replace_range(start..name_end, "~");
+        }
+    }
+    out
+}
+
+/// Lower-case hex SHA-256 of the file at `path`, or None when it cannot be read.
+fn file_sha256_hex(path: &Path) -> Option<String> {
+    use std::fmt::Write as _;
+    let digest = trajectdb::crypto::blake3::sha256(&fs::read(path).ok()?);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+/// The `invocation` block of the report (TRA-98): this process's argv (home directories
+/// redacted), the file name and sha256 of the running binary, the commit and Cargo profile it was
+/// built with (both set by `build.rs`) and whether debug assertions were on, so a report can be
+/// tied to the build that produced it. A fact this process cannot read is null, never a
+/// placeholder. The binary is hashed once per process, the first time this is called (`main` does
+/// so before any timed work).
+fn invocation_json() -> JsonValue {
+    static INVOCATION: std::sync::OnceLock<JsonValue> = std::sync::OnceLock::new();
+    INVOCATION.get_or_init(build_invocation_json).clone()
+}
+
+fn build_invocation_json() -> JsonValue {
+    let argv: Vec<JsonValue> = std::env::args()
+        .map(|a| JsonValue::String(redact_home_dirs(&a)))
+        .collect();
+    let exe = std::env::current_exe().ok();
+    let opt_string = |v: Option<String>| v.map_or(JsonValue::Null, JsonValue::String);
+    let git_sha = match trajectdb::engine::BUILD_GIT_SHA {
+        "unknown" | "" => None,
+        sha => Some(sha.to_string()),
+    };
+    let mut o: BTreeMap<String, JsonValue> = BTreeMap::new();
+    o.insert("argv".into(), JsonValue::Array(argv));
+    o.insert(
+        "binary_name".into(),
+        opt_string(
+            exe.as_deref()
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().into_owned()),
+        ),
+    );
+    o.insert(
+        "binary_sha256".into(),
+        opt_string(exe.as_deref().and_then(file_sha256_hex)),
+    );
+    o.insert("git_sha".into(), opt_string(git_sha));
+    o.insert(
+        "build_profile".into(),
+        opt_string(option_env!("TRAJECTDB_BUILD_PROFILE").map(str::to_string)),
+    );
+    o.insert(
+        "debug_assertions".into(),
+        JsonValue::Bool(cfg!(debug_assertions)),
+    );
+    JsonValue::Object(o)
+}
+
 fn write_json_report(path: &Path, ctx: &ReportContext<'_>) -> Result<()> {
     let mut root: BTreeMap<String, JsonValue> = BTreeMap::new();
     root.insert("completed".into(), JsonValue::Bool(ctx.completed));
+    root.insert("invocation".into(), invocation_json());
     root.insert("total_rows".into(), JsonValue::Int(ctx.table_rows as i64));
     root.insert(
         "segment_count".into(),
@@ -4002,11 +4077,18 @@ fn run(args: &[String]) -> Result<()> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Hash the binary for the report's `invocation` block before any cache drop or timed query.
+    // This reads the whole executable into the page cache once, at process start.
+    let _ = invocation_json();
     if let Err(e) = run(&args) {
         eprintln!("ERROR: {e}");
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/require.rs"]
+mod require;
 
 #[cfg(test)]
 mod tests {
@@ -4018,6 +4100,93 @@ mod tests {
     #[test]
     fn tra3_clickbench_parity_self_test() {
         run_parity_self_test().expect("clickbench parity self-test must pass");
+    }
+
+    /// TRA-98: the report's `invocation` block ties it to a build: the argv with home directories
+    /// redacted, the running binary's sha256, the commit and the Cargo profile.
+    #[test]
+    fn invocation_records_argv_binary_hash_and_build() {
+        assert_eq!(
+            redact_home_dirs("--data-dir=/home/alice/hits,/Users/bob/x --out-json /mnt/r.json"),
+            "--data-dir=~/hits,~/x --out-json /mnt/r.json"
+        );
+        assert_eq!(redact_home_dirs("/home/alice"), "~");
+
+        let JsonValue::Object(o) = invocation_json() else {
+            panic!("invocation must be a JSON object");
+        };
+        let Some(JsonValue::Array(argv)) = o.get("argv") else {
+            panic!("invocation.argv must be an array");
+        };
+        assert!(!argv.is_empty());
+        let Some(JsonValue::String(sha)) = o.get("binary_sha256") else {
+            panic!("invocation.binary_sha256 must be the running binary's sha256");
+        };
+        assert_eq!(sha.len(), 64);
+        assert!(sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        let exe = std::env::current_exe().expect("current_exe");
+        assert_eq!(file_sha256_hex(&exe).as_deref(), Some(sha.as_str()));
+        let full_sha =
+            |s: &str| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let built = trajectdb::engine::BUILD_GIT_SHA;
+        match o.get("git_sha") {
+            Some(JsonValue::Null) => {
+                assert!(!full_sha(built), "the build records {built} but git_sha is null");
+            }
+            Some(JsonValue::String(s)) => {
+                assert!(full_sha(s.as_str()), "git_sha must be a full commit id: {s}");
+                assert_eq!(s, built);
+            }
+            _ => panic!("invocation.git_sha must be a string or null"),
+        }
+        // build.rs records the Cargo profile, so a cargo-built binary always names it.
+        let Some(JsonValue::String(profile)) = o.get("build_profile") else {
+            panic!("invocation.build_profile must name the Cargo profile");
+        };
+        assert!(profile.contains("opt-level"), "{profile}");
+        assert!(matches!(
+            o.get("debug_assertions"),
+            Some(JsonValue::Bool(_))
+        ));
+    }
+
+    /// TRA-98: the report file itself carries the `invocation` block at its root.
+    #[test]
+    fn written_report_carries_the_invocation_block() {
+        let dir = std::env::temp_dir().join(format!("cb_report_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cli = parse_cli(&[
+            "--data-dir".to_string(),
+            dir.display().to_string(),
+            "--skip-load".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        let disk = DiskBreakdown::default();
+        let ctx = ReportContext {
+            cli: &cli,
+            load: None,
+            disk: &disk,
+            table_rows: 0,
+            segment_count: 0,
+            open_ms: None,
+            effective_block_cache_mb: 0,
+            query_cache_hits: 0,
+            block_cache_stats: None,
+            queries: &[],
+            duckdb_version: None,
+            duckdb_bench: None,
+            completed: true,
+        };
+        let out_path = dir.join("report.json");
+        write_json_report(&out_path, &ctx).unwrap();
+        let text = fs::read_to_string(&out_path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let JsonValue::Object(root) = trajectdb::codec::json::parse(&text).unwrap() else {
+            panic!("the report must be a JSON object");
+        };
+        assert_eq!(root.get("invocation"), Some(&invocation_json()));
     }
 
     #[test]
@@ -4086,9 +4255,10 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success());
         if !has_duckdb {
-            assert!(
-                std::env::var("TDB_REQUIRE_DUCKDB").as_deref() != Ok("1"),
-                "TDB_REQUIRE_DUCKDB=1 set but python3 duckdb module is missing"
+            // Panics under TDB_STRICT_SKIPS=1 or TDB_REQUIRE_DUCKDB=1; otherwise prints a skip line.
+            crate::require::require_or_skip(
+                crate::require::Capability::DuckDb,
+                "python3 duckdb module is missing",
             );
             return;
         }
@@ -4195,11 +4365,11 @@ ast.parse(sys.argv[1])
             .args(["-c", "import duckdb"])
             .status()
             .is_ok_and(|s| s.success());
-        let require_duckdb = std::env::var("TDB_REQUIRE_DUCKDB").as_deref() == Ok("1");
         if !has_duckdb {
-            assert!(
-                !require_duckdb,
-                "TDB_REQUIRE_DUCKDB=1 set but python3 duckdb module is missing"
+            // Panics under TDB_STRICT_SKIPS=1 or TDB_REQUIRE_DUCKDB=1; otherwise prints a skip line.
+            crate::require::require_or_skip(
+                crate::require::Capability::DuckDb,
+                "python3 duckdb module is missing",
             );
             return;
         }

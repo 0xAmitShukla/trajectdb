@@ -53,6 +53,9 @@ fn send_request(addr: &str, method: &str, path: &str, body: &str) -> (u16, Strin
 
 #[test]
 fn idle_sockets_take_no_admission_slot_and_concurrent_ingest_succeeds() {
+    // This test holds about 730 sockets in one process. The library never raises the open-file
+    // limit, so the test program does, as the server commands do (macOS defaults to 256).
+    trajectdb::server::http::raise_open_file_limit();
     let dir = temp_dir("idle");
     let db = TrajectDb::open(DbConfig::new(&dir)).expect("open db");
     // The ready queue (128) holds all 64 writers at once but not the 300 silent sockets, so a

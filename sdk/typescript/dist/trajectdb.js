@@ -744,7 +744,7 @@ export class TrajectClient {
         const r = await this.requestRaw("DELETE", `/api/v1/iceberg/v1/namespaces/${nsEnc}/tables/${tblEnc}/refs?ref=${refEnc}`);
         return JSON.parse(r.data.toString("utf8"));
     }
-    // v1.11.0 Compliance POST, O(1) Rollup MVs, Streaming Sources & CDC Sinks, Geo-Residency & External Lakehouse
+    // v1.11.0 Compliance POST, Incremental Rollup MVs, Streaming Sources & CDC Sinks, Geo-Residency & External Lakehouse
     async verifyCompliance() {
         const r = await this.requestRaw("GET", "/api/v1/security/compliance-report");
         return JSON.parse(r.data.toString("utf8"));

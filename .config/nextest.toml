@@ -1,0 +1,11 @@
+# cargo-nextest configuration. The `ci` profile is the one the Rust gate workflow runs
+# (.github/workflows/rust-gate.yml); local runs keep the default profile.
+[profile.ci]
+fail-fast = false
+
+# JUnit report at target/nextest/ci/junit.xml. Passing tests keep their captured output so
+# scripts/ci/check_no_silent_skips.py can fail the run when a passing test printed a skip marker.
+[profile.ci.junit]
+path = "junit.xml"
+store-success-output = true
+store-failure-output = true

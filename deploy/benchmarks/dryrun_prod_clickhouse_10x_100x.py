@@ -552,7 +552,7 @@ def run_tier(label: str, total_spans: int, num_projects: int, num_scores: int, s
         # Q16–Q22: v0.6.0 Frontier-Lab Production Parity Queries (Multi-Series Graphs, Histograms,
         # Columnar Traces/Users/Sessions, Eval Semi-Joins, Regex/Any-Attr, Instant Attr Values, Clustering!)
         q_results.append(run_sql_bench(
-            "Q16", "Hourly Multi-Series Graph (HLL+P95+Err%)",
+            "Q16", "Hourly Multi-Series Graph (exact distinct+P95+Err%)",
             (
                 f"SELECT toStartOfHour(start_ns) AS hr, model, COUNT(*) AS spans, "
                 f"COUNT(DISTINCT trace_id) AS traces, COUNT(DISTINCT user_id) AS dau, "

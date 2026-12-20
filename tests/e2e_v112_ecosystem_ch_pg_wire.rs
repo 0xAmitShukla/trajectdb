@@ -648,7 +648,7 @@ fn test_v112_clickhouse_zstd_native_codec_params_and_drain() {
                 }
             }
             14 => {
-                // ProfileEvents (uncompressed empty block)
+                // ProfileEvents (uncompressed 0-row block with the sample column header)
                 let _ = read_ch_string(&mut client_a, 256).unwrap();
                 let _ = read_varint(&mut client_a).unwrap(); // field 1
                 let mut b1 = [0u8; 1];
@@ -657,8 +657,15 @@ fn test_v112_clickhouse_zstd_native_codec_params_and_drain() {
                 let mut b4 = [0u8; 4];
                 client_a.read_exact(&mut b4).unwrap();
                 let _ = read_varint(&mut client_a).unwrap(); // field 0
-                let _ = read_varint(&mut client_a).unwrap(); // 0 cols
+                let ncols = read_varint(&mut client_a).unwrap();
                 let _ = read_varint(&mut client_a).unwrap(); // 0 rows
+                for _ in 0..ncols {
+                    let _ = read_ch_string(&mut client_a, 256).unwrap(); // name
+                    let _ = read_ch_string(&mut client_a, 256).unwrap(); // type
+                    if rev >= 54454 {
+                        client_a.read_exact(&mut b1).unwrap();
+                    }
+                }
             }
             other => panic!("unexpected ClickHouse server packet {other} during ZSTD INSERT"),
         }
@@ -2137,6 +2144,42 @@ fn pg_execute_binary(s: &mut TcpStream, stmt: &str, describe: bool) -> PgQueryRe
     }
 }
 
+/// Bind text-format parameters, request binary results, Execute without Describe('P').
+fn pg_execute_binary_with_text_params(s: &mut TcpStream, stmt: &str, params: &[&str]) -> PgQueryResp {
+    let mut bind = vec![0];
+    bind.extend_from_slice(stmt.as_bytes());
+    bind.push(0);
+    bind.extend_from_slice(&0u16.to_be_bytes());
+    bind.extend_from_slice(&(params.len() as u16).to_be_bytes());
+    for param in params {
+        bind.extend_from_slice(&(param.len() as i32).to_be_bytes());
+        bind.extend_from_slice(param.as_bytes());
+    }
+    bind.extend_from_slice(&[0, 1, 0, 1]);
+    pg_write_msg(s, b'B', &bind);
+    pg_write_msg(s, b'E', &[0; 5]);
+    pg_write_msg(s, b'S', &[]);
+    s.flush().unwrap();
+    let mut resp = PgQueryResp {
+        cols: Vec::new(),
+        rows: Vec::new(),
+        params: Vec::new(),
+        command_tag: String::new(),
+        ready_status: b'I',
+        error_code: None,
+    };
+    loop {
+        let (tag, body) = pg_read_msg(s);
+        match tag {
+            b'T' => resp.cols = pg_parse_row_desc(&body),
+            b'D' => resp.rows.push(pg_parse_data_row(&body)),
+            b'E' => resp.error_code = Some(pg_extract_err_code(&body)),
+            b'Z' => return resp,
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn tra224_pgwire_described_binary_cells_use_the_announced_oids() {
     let dir = temp_dir("tra224");
@@ -2233,6 +2276,394 @@ fn tra224_pgwire_described_binary_cells_use_the_announced_oids() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The `_TYPEINFO` subquery of asyncpg's `asyncpg/introspection.py` for servers that report
+/// PostgreSQL 14 or later, as of asyncpg 0.32.0. The text is reconstructed from that source, not
+/// copied from a pinned file; a run with the real driver checks it. TrajectDB depends only on
+/// three parts of it: the statement starts with the CTE `typeinfo_tree(`, the OIDs are bound to
+/// `any($1::oid[])`, and the final SELECT returns the 14 columns asserted below.
+const ASYNCPG_TYPEINFO: &str = "\
+    (
+        SELECT
+            t.oid                           AS oid,
+            ns.nspname                      AS ns,
+            t.typname                       AS name,
+            t.typtype                       AS kind,
+            (CASE WHEN t.typtype = 'd' THEN
+                (WITH RECURSIVE typebases(oid, depth) AS (
+                    SELECT
+                        t2.typbasetype      AS oid,
+                        0                   AS depth
+                    FROM
+                        pg_type t2
+                    WHERE
+                        t2.oid = t.oid
+
+                    UNION ALL
+
+                    SELECT
+                        t2.typbasetype      AS oid,
+                        tb.depth + 1        AS depth
+                    FROM
+                        pg_type t2,
+                        typebases tb
+                    WHERE
+                       tb.oid = t2.oid
+                       AND t2.typbasetype != 0
+               ) SELECT oid FROM typebases ORDER BY depth DESC LIMIT 1)
+
+               ELSE NULL
+            END)                            AS basetype,
+            t.typelem                       AS elemtype,
+            elem_t.typdelim                 AS elemdelim,
+            COALESCE(
+                range_t.rngsubtype,
+                multirange_t.rngsubtype)    AS range_subtype,
+            (CASE WHEN t.typtype = 'c' THEN
+                (SELECT
+                    array_agg(ia.atttypid ORDER BY ia.attnum)
+                FROM
+                    pg_attribute ia
+                    INNER JOIN pg_class c
+                        ON (ia.attrelid = c.oid)
+                WHERE
+                    ia.attnum > 0 AND NOT ia.attisdropped
+                    AND c.reltype = t.oid)
+
+                ELSE NULL
+            END)                            AS attrtypoids,
+            (CASE WHEN t.typtype = 'c' THEN
+                (SELECT
+                    array_agg(ia.attname::text ORDER BY ia.attnum)
+                FROM
+                    pg_attribute ia
+                    INNER JOIN pg_class c
+                        ON (ia.attrelid = c.oid)
+                WHERE
+                    ia.attnum > 0 AND NOT ia.attisdropped
+                    AND c.reltype = t.oid)
+
+                ELSE NULL
+            END)                            AS attrnames
+        FROM
+            pg_catalog.pg_type AS t
+            INNER JOIN pg_catalog.pg_namespace ns ON (
+                ns.oid = t.typnamespace)
+            LEFT JOIN pg_type elem_t ON (
+                t.typlen = -1 AND
+                t.typelem != 0 AND
+                t.typelem = elem_t.oid
+            )
+            LEFT JOIN pg_range range_t ON (
+                t.oid = range_t.rngtypid
+            )
+            LEFT JOIN pg_range multirange_t ON (
+                t.oid = multirange_t.rngmultitypid
+            )
+    )
+";
+
+/// asyncpg's `INTRO_LOOKUP_TYPES` before `.format(typeinfo=_TYPEINFO)`.
+const ASYNCPG_INTRO_LOOKUP_TYPES: &str = "\
+WITH RECURSIVE typeinfo_tree(
+    oid, ns, name, kind, basetype, elemtype, elemdelim,
+    range_subtype, attrtypoids, attrnames, depth)
+AS (
+    SELECT
+        ti.oid, ti.ns, ti.name, ti.kind, ti.basetype,
+        ti.elemtype, ti.elemdelim, ti.range_subtype,
+        ti.attrtypoids, ti.attrnames, 0
+    FROM
+        {typeinfo} AS ti
+    WHERE
+        ti.oid = any($1::oid[])
+
+    UNION ALL
+
+    SELECT
+        ti.oid, ti.ns, ti.name, ti.kind, ti.basetype,
+        ti.elemtype, ti.elemdelim, ti.range_subtype,
+        ti.attrtypoids, ti.attrnames, tt.depth + 1
+    FROM
+        {typeinfo} ti,
+        typeinfo_tree tt
+    WHERE
+        (tt.elemtype IS NOT NULL AND ti.oid = tt.elemtype)
+        OR (tt.attrtypoids IS NOT NULL AND ti.oid = any(tt.attrtypoids))
+        OR (tt.range_subtype IS NOT NULL AND ti.oid = tt.range_subtype)
+        OR (tt.basetype IS NOT NULL AND ti.oid = tt.basetype)
+)
+
+SELECT DISTINCT
+    *,
+    basetype::regtype::text AS basetype_name,
+    elemtype::regtype::text AS elemtype_name,
+    range_subtype::regtype::text AS range_subtype_name
+FROM
+    typeinfo_tree
+ORDER BY
+    depth DESC
+";
+
+/// The introspection statement as asyncpg sends it.
+fn asyncpg_intro_lookup_types() -> String {
+    ASYNCPG_INTRO_LOOKUP_TYPES.replace("{typeinfo}", ASYNCPG_TYPEINFO)
+}
+
+/// Parse and Describe('S') a named statement; returns the ParameterDescription OIDs and the
+/// RowDescription.
+fn pg_describe_stmt_with_params(
+    stream: &mut TcpStream,
+    stmt_name: &str,
+    sql: &str,
+) -> (Vec<u32>, Vec<(String, u32, i16)>) {
+    let mut parse = Vec::new();
+    parse.extend_from_slice(stmt_name.as_bytes());
+    parse.push(0);
+    parse.extend_from_slice(sql.as_bytes());
+    parse.push(0);
+    parse.extend_from_slice(&0u16.to_be_bytes());
+    pg_write_msg(stream, b'P', &parse);
+    let mut desc = vec![b'S'];
+    desc.extend_from_slice(stmt_name.as_bytes());
+    desc.push(0);
+    pg_write_msg(stream, b'D', &desc);
+    pg_write_msg(stream, b'S', &[]);
+    stream.flush().unwrap();
+    let mut params = Vec::new();
+    let mut cols = Vec::new();
+    loop {
+        let (tag, body) = pg_read_msg(stream);
+        match tag {
+            b't' => {
+                let n = u16::from_be_bytes(body[0..2].try_into().unwrap()) as usize;
+                params = body[2..]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .take(n)
+                    .map(|c| u32::from_be_bytes(*c))
+                    .collect();
+            }
+            b'T' => cols = pg_parse_row_desc(&body),
+            b'E' => panic!("Describe('S') error: {}", String::from_utf8_lossy(&body)),
+            b'Z' => return (params, cols),
+            _ => {}
+        }
+    }
+}
+
+/// Bind one binary parameter, request binary results, optionally Describe('P'), then Execute.
+fn pg_execute_binary_param(
+    s: &mut TcpStream,
+    stmt: &str,
+    param: &[u8],
+    describe: bool,
+) -> PgQueryResp {
+    let mut bind = vec![0];
+    bind.extend_from_slice(stmt.as_bytes());
+    bind.push(0);
+    bind.extend_from_slice(&[0, 1, 0, 1, 0, 1]);
+    bind.extend_from_slice(&(param.len() as i32).to_be_bytes());
+    bind.extend_from_slice(param);
+    bind.extend_from_slice(&[0, 1, 0, 1]);
+    pg_write_msg(s, b'B', &bind);
+    if describe {
+        pg_write_msg(s, b'D', b"P\0");
+    }
+    pg_write_msg(s, b'E', &[0; 5]);
+    pg_write_msg(s, b'S', &[]);
+    s.flush().unwrap();
+    let mut resp = PgQueryResp {
+        cols: Vec::new(),
+        rows: Vec::new(),
+        params: Vec::new(),
+        command_tag: String::new(),
+        ready_status: b'I',
+        error_code: None,
+    };
+    loop {
+        let (tag, body) = pg_read_msg(s);
+        match tag {
+            b'T' => resp.cols = pg_parse_row_desc(&body),
+            b'D' => resp.rows.push(pg_parse_data_row(&body)),
+            b'E' => resp.error_code = Some(pg_extract_err_code(&body)),
+            b'Z' => return resp,
+            _ => {}
+        }
+    }
+}
+
+/// asyncpg has no built-in codec for `float4[]`, so before it decodes such a column it sends
+/// the jit preamble and then its `typeinfo_tree` introspection statement on the same
+/// connection, both prepared: Parse, Describe('S'), Bind with binary results, Execute. This
+/// replays that order on the raw wire, then decodes the array column with the introspected
+/// codec.
+#[test]
+fn tra224_pgwire_answers_asyncpg_type_introspection() {
+    let dir = temp_dir("tra224_intro");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.query("CREATE TABLE emb (id Int64, v Array(Float32)) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO emb VALUES (1,[0.1,0.2])").unwrap();
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let (mut s, _) = pg_connect_with_params(&pg.addr, &[("user", "trajectdb")]);
+    let named = |cols: &[(String, u32, i16)]| {
+        cols.iter().map(|c| (c.0.clone(), c.1)).collect::<Vec<_>>()
+    };
+    let show_jit = |s: &mut TcpStream| cell_str(&pg_simple(s, "SHOW jit").rows[0][0]);
+    assert_eq!(show_jit(&mut s).as_deref(), Some("off"));
+
+    // 1. The jit preamble. TrajectDB has no JIT, so jit reads `off` and asyncpg skips its reset.
+    let (params, cols) = pg_describe_stmt_with_params(
+        &mut s,
+        "jit",
+        "SELECT\n    current_setting('jit') AS cur,\n    set_config('jit', 'off', false) AS new\n",
+    );
+    assert!(params.is_empty());
+    assert_eq!(named(&cols), [("cur".to_string(), 25), ("new".to_string(), 25)]);
+    let jit = pg_execute_binary(&mut s, "jit", false);
+    assert_eq!(jit.error_code, None);
+    assert!(jit.cols.is_empty());
+    assert_eq!(jit.rows, vec![vec![Some(b"off".to_vec()), Some(b"off".to_vec())]]);
+    // set_config stores jit for the session, and current_setting and SHOW read it back.
+    let on = pg_simple(
+        &mut s,
+        "SELECT set_config('jit', 'on', false) AS new, current_setting('jit') AS now",
+    );
+    assert_eq!(on.error_code, None);
+    let on_cells: Vec<_> = on.rows[0].iter().map(cell_str).collect();
+    assert_eq!(on_cells, [Some("on".to_string()), Some("on".to_string())]);
+    assert_eq!(show_jit(&mut s).as_deref(), Some("on"));
+    let off = pg_simple(&mut s, "SELECT set_config('jit', 'off', false)");
+    assert_eq!(off.error_code, None);
+    assert_eq!(off.cols[0].0, "set_config");
+    assert_eq!(show_jit(&mut s).as_deref(), Some("off"));
+    // When jit was not `off`, asyncpg restores it after introspection with the old value bound
+    // to $1. The parameter is described as text, which asyncpg sends in binary as UTF-8 bytes.
+    let on_again = pg_simple(&mut s, "SELECT set_config('jit', 'on', false)");
+    assert_eq!(on_again.error_code, None);
+    let (params, cols) = pg_describe_stmt_with_params(
+        &mut s,
+        "jit_reset",
+        "SELECT\n    set_config('jit', $1, false)\n",
+    );
+    assert_eq!(params, [25]);
+    assert_eq!(named(&cols), [("set_config".to_string(), 25)]);
+    let reset = pg_execute_binary_param(&mut s, "jit_reset", b"off", false);
+    assert_eq!(reset.error_code, None);
+    assert_eq!(reset.rows, vec![vec![Some(b"off".to_vec())]]);
+    assert_eq!(show_jit(&mut s).as_deref(), Some("off"));
+    // Any other setting is refused, not echoed, and the whole statement changes nothing.
+    let other = pg_simple(
+        &mut s,
+        "SELECT set_config('jit', 'on', false), set_config('work_mem', '1MB', false)",
+    );
+    assert_eq!(other.error_code.as_deref(), Some("0A000"));
+    assert!(other.rows.is_empty());
+    assert_eq!(show_jit(&mut s).as_deref(), Some("off"));
+
+    // 2. The introspection statement for float4[] (OID 1021), with the OIDs as a binary oid[].
+    let intro_sql = asyncpg_intro_lookup_types();
+    let (params, cols) = pg_describe_stmt_with_params(&mut s, "intro", &intro_sql);
+    assert_eq!(params, [1028]);
+    let expected: Vec<(String, u32)> = [
+        ("oid", 26),
+        ("ns", 19),
+        ("name", 19),
+        ("kind", 18),
+        ("basetype", 26),
+        ("elemtype", 26),
+        ("elemdelim", 18),
+        ("range_subtype", 26),
+        ("attrtypoids", 1028),
+        ("attrnames", 1009),
+        ("depth", 23),
+        ("basetype_name", 25),
+        ("elemtype_name", 25),
+        ("range_subtype_name", 25),
+    ]
+    .into_iter()
+    .map(|(name, oid)| (name.to_string(), oid))
+    .collect();
+    assert_eq!(named(&cols), expected);
+    // One dimension, no NULLs, element type oid, length 1, lower bound 1; one 4-byte element.
+    let mut oids = Vec::new();
+    for field in [1i32, 0, 26, 1, 1, 4] {
+        oids.extend_from_slice(&field.to_be_bytes());
+    }
+    oids.extend_from_slice(&1021u32.to_be_bytes());
+    let intro = pg_execute_binary_param(&mut s, "intro", &oids, false);
+    assert_eq!(intro.error_code, None);
+    assert!(intro.cols.is_empty());
+    let oid = |v: u32| Some(v.to_be_bytes().to_vec());
+    let int4 = |v: i32| Some(v.to_be_bytes().to_vec());
+    let text = |v: &str| Some(v.as_bytes().to_vec());
+    // ORDER BY depth DESC: the element type float4 (one level deeper) comes first.
+    assert_eq!(
+        intro.rows,
+        vec![
+            vec![
+                oid(700),
+                text("pg_catalog"),
+                text("float4"),
+                text("b"),
+                None,
+                oid(0),
+                None,
+                None,
+                None,
+                None,
+                int4(1),
+                None,
+                // `0::regtype::text` is `-` in PostgreSQL.
+                text("-"),
+                None,
+            ],
+            vec![
+                oid(1021),
+                text("pg_catalog"),
+                text("_float4"),
+                text("b"),
+                None,
+                oid(700),
+                text(","),
+                None,
+                None,
+                None,
+                int4(0),
+                None,
+                text("real"),
+                None,
+            ],
+        ]
+    );
+    // Describe('P') reports the OIDs Describe('S') announced, and the same rows.
+    let portal = pg_execute_binary_param(&mut s, "intro", &oids, true);
+    assert_eq!(named(&portal.cols), expected);
+    assert_eq!(portal.rows, intro.rows);
+
+    // 3. With the float4[] codec built from those rows, the column decodes to [0.1, 0.2].
+    let v = pg_describe_stmt(&mut s, "v", "SELECT v FROM emb");
+    assert_eq!(v.iter().map(|c| c.1).collect::<Vec<_>>(), [1021]);
+    let result = pg_execute_binary(&mut s, "v", false);
+    assert_eq!(result.error_code, None);
+    let cell = result.rows[0][0].as_deref().expect("a float4[] cell");
+    let word = |at: usize| i32::from_be_bytes(cell[at..at + 4].try_into().unwrap());
+    // ndim 1, no NULLs, element float4, length 2, lower bound 1.
+    assert_eq!((0..5).map(|i| word(4 * i)).collect::<Vec<_>>(), [1, 0, 700, 2, 1]);
+    assert_eq!(cell.len(), 20 + 2 * 8, "no trailing or missing bytes");
+    for (i, want) in [0.1f32, 0.2].into_iter().enumerate() {
+        let at = 20 + 8 * i;
+        assert_eq!(word(at), 4);
+        let got = f32::from_be_bytes(cell[at + 4..at + 8].try_into().unwrap());
+        assert!((got - want).abs() < 1e-6, "element {i}: {got} != {want}");
+    }
+    drop(s);
+    pg.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn tra224_pgwire_portal_description_carries_the_executed_shape() {
     let dir = temp_dir("tra224_shape");
@@ -2248,8 +2679,8 @@ fn tra224_pgwire_portal_description_carries_the_executed_shape() {
     let types = |cols: &[(String, u32, i16)]| cols.iter().map(|c| c.1).collect::<Vec<_>>();
     // Shapes that are not a plain projection. The last element is the outcome of an Execute
     // without Describe('P'): `None` when Describe('S') predicts the executed shape and the rows
-    // arrive, 0A000 when it cannot. `SELECT *` over a JOIN is still described from the first
-    // FROM table only, so that case changes once JOIN stars are expanded statically.
+    // arrive, 0A000 when it cannot. `SELECT *` over a JOIN of custom tables is expanded over
+    // every joined table, so its rows arrive without Describe('P').
     let cases = [
         (
             "SELECT * FROM ja INNER JOIN jb USING (id)",
@@ -2259,7 +2690,7 @@ fn tra224_pgwire_portal_description_carries_the_executed_shape() {
                 Some(b"x".to_vec()),
                 Some(b"y".to_vec()),
             ]],
-            Some("0A000"),
+            None::<&str>,
         ),
         (
             "DESCRIBE ja",
@@ -2385,6 +2816,353 @@ fn tra224_pgwire_describe_shapes_for_spans_and_encrypted_columns() {
     drop(db);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// `SELECT *` over one JOIN of two custom tables in asyncpg order: Parse, Describe('S'), Bind with
+/// binary results, Execute, no Describe('P'). Describe('S') lists both tables' columns
+/// with the names and order of the executed RowDescription, so the rows arrive and decode with
+/// the announced OIDs. A column added between Describe('S') and Execute is still refused with
+/// 0A000, as PostgreSQL refuses a result shape that changed after PREPARE.
+#[test]
+fn pgwire_join_star_is_described_over_every_joined_table() {
+    let dir = temp_dir("join_star");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.query("CREATE TABLE js_a (id Int64, a String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE js_b (id Int64, b Float64, a_id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE js_c (k Int64, c String) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO js_a VALUES (1, 'x'), (2, 'z')").unwrap();
+    db.query("INSERT INTO js_b VALUES (1, 0.5, 1)").unwrap();
+    db.query("INSERT INTO js_c VALUES (1, 'w')").unwrap();
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let (mut s, _) = pg_connect_with_params(&pg.addr, &[("user", "trajectdb")]);
+    let shape = |cols: &[(String, u32, i16)]| {
+        cols.iter().map(|c| (c.0.clone(), c.1)).collect::<Vec<_>>()
+    };
+    let sorted = |mut rows: Vec<Vec<Option<Vec<u8>>>>| {
+        rows.sort();
+        rows
+    };
+    let int8 = |v: i64| Some(v.to_be_bytes().to_vec());
+    let text = |v: &str| Some(v.as_bytes().to_vec());
+    let float8 = |v: f64| Some(v.to_be_bytes().to_vec());
+    // The ON join keeps the left `id` and does not repeat the right one; USING returns `id`
+    // once, then the remaining left and right columns. The first FROM table alone has 2
+    // columns, so every description below covers the joined tables too.
+    let ab_names = ["id", "a", "b", "a_id"];
+    let ab_oids = [20u32, 25, 701, 20];
+    let cases = [
+        (
+            "SELECT * FROM js_a JOIN js_b ON js_a.id = js_b.a_id",
+            ab_names.to_vec(),
+            ab_oids.to_vec(),
+            Some(vec![vec![int8(1), text("x"), float8(0.5), int8(1)]]),
+        ),
+        (
+            "SELECT * FROM js_a LEFT JOIN js_b ON js_a.id = js_b.a_id",
+            ab_names.to_vec(),
+            ab_oids.to_vec(),
+            None,
+        ),
+        (
+            "SELECT * FROM js_a INNER JOIN js_b USING (id)",
+            ab_names.to_vec(),
+            ab_oids.to_vec(),
+            Some(vec![vec![int8(1), text("x"), float8(0.5), int8(1)]]),
+        ),
+        (
+            "SELECT * FROM js_a CROSS JOIN js_c",
+            vec!["id", "a", "k", "c"],
+            vec![20, 25, 20, 25],
+            None,
+        ),
+        (
+            "SELECT * FROM js_a AS l JOIN js_c AS r ON l.id = r.k",
+            vec!["id", "a", "k", "c"],
+            vec![20, 25, 20, 25],
+            Some(vec![vec![int8(1), text("x"), int8(1), text("w")]]),
+        ),
+    ];
+    for (i, (sql, names, oids, expected_rows)) in cases.into_iter().enumerate() {
+        let width = names.len();
+        let expected_shape: Vec<(String, u32)> = names
+            .iter()
+            .map(|n| n.to_string())
+            .zip(oids.iter().copied())
+            .collect();
+        let name = format!("join_star{i}");
+        let described = pg_describe_stmt(&mut s, &name, sql);
+        assert_eq!(shape(&described), expected_shape, "Describe(S) {sql}");
+        let direct = pg_execute_binary(&mut s, &name, false);
+        assert_eq!(direct.error_code, None, "Execute {sql}");
+        assert_eq!(direct.ready_status, b'I', "Execute {sql}");
+        assert!(
+            direct.rows.iter().all(|row| row.len() == width),
+            "Execute {sql}: {:?}",
+            direct.rows
+        );
+        let portal = pg_execute_binary(&mut s, &name, true);
+        assert_eq!(portal.error_code, None, "Describe(P) {sql}");
+        assert_eq!(
+            shape(&portal.cols),
+            shape(&described),
+            "Describe(S) must equal the executed RowDescription for {sql}"
+        );
+        assert_eq!(sorted(direct.rows.clone()), sorted(portal.rows.clone()), "{sql}");
+        assert_eq!(
+            shape(&pg_simple(&mut s, sql).cols),
+            shape(&described),
+            "Simple {sql}"
+        );
+        // Binary cells follow the announced OIDs: int8, text, float8.
+        if let Some(expected) = expected_rows {
+            assert_eq!(sorted(direct.rows.clone()), sorted(expected), "Execute {sql}");
+        } else {
+            assert!(!direct.rows.is_empty(), "Execute {sql}");
+        }
+    }
+    // A schema change between Describe('S') and Execute changes the width: refused with 0A000
+    // and no rows, never rows of a width the client did not expect.
+    let sql = "SELECT * FROM js_a JOIN js_c ON js_a.id = js_c.k";
+    assert_eq!(pg_describe_stmt(&mut s, "join_star_altered", sql).len(), 4, "{sql}");
+    db.query("ALTER TABLE js_c ADD COLUMN extra String").unwrap();
+    let altered = pg_execute_binary(&mut s, "join_star_altered", false);
+    assert_eq!(altered.error_code.as_deref(), Some("0A000"), "{sql}");
+    assert!(altered.rows.is_empty(), "{sql}");
+    assert_eq!(altered.ready_status, b'I', "{sql}");
+    drop(s);
+    pg.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `SELECT *` over a chain of joins, and `t.*` over a JOIN, in asyncpg order: Parse,
+/// Describe('S'), Bind with binary results, Execute, no Describe('P'). A chain that has an outer
+/// join runs in statement order, so Describe('S') lists every joined table with the names and
+/// order of the executed RowDescription, with or without `$n` parameters, and `t.*` over a
+/// described JOIN gets the executed columns too. Any other `*` or `t.*` over a JOIN arrives only
+/// under the announced names: a result whose names differ is refused with 0A000 and no rows,
+/// never sent with the OIDs of other columns.
+#[test]
+fn pgwire_join_star_chains_and_qualified_stars_are_described_or_refused() {
+    let dir = temp_dir("join_star_chain");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.query("CREATE TABLE js_a (id Int64, a String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE js_b (id Int64, b Float64, a_id Int64) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("CREATE TABLE js_c (k Int64, c String) ENGINE = MergeTree ORDER BY k")
+        .unwrap();
+    db.query("INSERT INTO js_a VALUES (1, 'x'), (2, 'z')").unwrap();
+    db.query("INSERT INTO js_b VALUES (1, 0.5, 1)").unwrap();
+    db.query("INSERT INTO js_c VALUES (1, 'w')").unwrap();
+    let pg = spawn_pgwire_server_with_config(db.clone(), PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let (mut s, _) = pg_connect_with_params(&pg.addr, &[("user", "trajectdb")]);
+    let shape = |cols: &[(String, u32, i16)]| {
+        cols.iter().map(|c| (c.0.clone(), c.1)).collect::<Vec<_>>()
+    };
+    let names = |cols: &[(String, u32, i16)]| {
+        cols.iter().map(|c| c.0.to_ascii_lowercase()).collect::<Vec<_>>()
+    };
+    let sorted = |mut rows: Vec<Vec<Option<Vec<u8>>>>| {
+        rows.sort();
+        rows
+    };
+    // js_b's `id` is already listed from js_a, so it is not repeated.
+    let chain_shape: Vec<(String, u32)> = [
+        ("id", 20u32),
+        ("a", 25),
+        ("b", 701),
+        ("a_id", 20),
+        ("k", 20),
+        ("c", 25),
+    ]
+    .iter()
+    .map(|&(name, oid)| (name.to_string(), oid))
+    .collect();
+    let chains = [
+        "SELECT * FROM js_a LEFT JOIN js_b ON js_a.id = js_b.a_id LEFT JOIN js_c ON js_a.id = js_c.k",
+        "SELECT * FROM js_a JOIN js_b ON js_a.id = js_b.a_id LEFT JOIN js_c ON js_a.id = js_c.k",
+    ];
+    for (i, sql) in chains.into_iter().enumerate() {
+        let name = format!("chain{i}");
+        let described = pg_describe_stmt(&mut s, &name, sql);
+        assert_eq!(shape(&described), chain_shape, "Describe(S) {sql}");
+        let direct = pg_execute_binary(&mut s, &name, false);
+        assert_eq!(direct.error_code, None, "Execute {sql}");
+        assert_eq!(direct.ready_status, b'I', "Execute {sql}");
+        assert!(!direct.rows.is_empty(), "Execute {sql}");
+        assert!(
+            direct.rows.iter().all(|row| row.len() == chain_shape.len()),
+            "Execute {sql}: {:?}",
+            direct.rows
+        );
+        let portal = pg_execute_binary(&mut s, &name, true);
+        assert_eq!(portal.error_code, None, "Describe(P) {sql}");
+        assert_eq!(
+            shape(&portal.cols),
+            shape(&described),
+            "Describe(S) must equal the executed RowDescription for {sql}"
+        );
+        assert_eq!(sorted(direct.rows), sorted(portal.rows), "{sql}");
+        assert_eq!(names(&pg_simple(&mut s, sql).cols), names(&described), "Simple {sql}");
+    }
+    // The same chain with a parameter: Describe('S') reads the joins with `$1` read as NULL.
+    let sql = "SELECT * FROM js_a LEFT JOIN js_b ON js_a.id = js_b.a_id \
+               LEFT JOIN js_c ON js_a.id = js_c.k WHERE js_a.id = $1";
+    let described = pg_describe_stmt(&mut s, "chain_param", sql);
+    assert_eq!(shape(&described), chain_shape, "Describe(S) {sql}");
+    let direct = pg_execute_binary_with_text_params(&mut s, "chain_param", &["1"]);
+    assert_eq!(direct.error_code, None, "Execute {sql}");
+    assert_eq!(direct.rows.len(), 1, "Execute {sql}: {:?}", direct.rows);
+    assert_eq!(direct.rows[0].len(), chain_shape.len(), "Execute {sql}");
+    assert_eq!(
+        names(&pg_simple(&mut s, &sql.replace("$1", "1")).cols),
+        names(&described),
+        "Simple {sql}"
+    );
+
+    // `t.*` over a JOIN that Describe('S') expands. The executor builds `t.*` from the joined
+    // column list with the same duplicate-name rule as `*`, so `l.*, r.*` returns js_b's `id`
+    // once, and the rows arrive under the announced names and OIDs.
+    let ab_shape: Vec<(String, u32)> = [("id", 20u32), ("a", 25), ("b", 701), ("a_id", 20)]
+        .iter()
+        .map(|&(name, oid)| (name.to_string(), oid))
+        .collect();
+    let ac_shape: Vec<(String, u32)> = [("id", 20u32), ("a", 25), ("k", 20), ("c", 25)]
+        .iter()
+        .map(|&(name, oid)| (name.to_string(), oid))
+        .collect();
+    let qualified = [
+        ("SELECT l.*, r.* FROM js_a AS l JOIN js_b AS r ON l.id = r.a_id", ab_shape.clone()),
+        ("SELECT l.*, r.* FROM js_a AS l LEFT JOIN js_b AS r ON l.id = r.a_id", ab_shape.clone()),
+        ("SELECT js_a.*, js_c.* FROM js_a JOIN js_c ON js_a.id = js_c.k", ac_shape),
+        // `t.*` alone returns the same columns as `*`, not only those of `t`, unlike
+        // PostgreSQL and ClickHouse (documented in docs/reference/unsupported-sql.md).
+        ("SELECT l.* FROM js_a AS l JOIN js_b AS r ON l.id = r.a_id", ab_shape.clone()),
+    ];
+    for (i, (sql, expected)) in qualified.into_iter().enumerate() {
+        let name = format!("qualified{i}");
+        let described = pg_describe_stmt(&mut s, &name, sql);
+        assert_eq!(shape(&described), expected, "Describe(S) {sql}");
+        let direct = pg_execute_binary(&mut s, &name, false);
+        assert_eq!(direct.error_code, None, "Execute {sql}");
+        assert_eq!(direct.ready_status, b'I', "Execute {sql}");
+        assert!(!direct.rows.is_empty(), "Execute {sql}");
+        let portal = pg_execute_binary(&mut s, &name, true);
+        assert_eq!(portal.error_code, None, "Describe(P) {sql}");
+        assert_eq!(
+            shape(&portal.cols),
+            shape(&described),
+            "Describe(S) must equal the executed RowDescription for {sql}"
+        );
+        assert_eq!(sorted(direct.rows), sorted(portal.rows), "{sql}");
+        assert_eq!(names(&pg_simple(&mut s, sql).cols), names(&described), "Simple {sql}");
+    }
+    let sql = "SELECT l.*, r.* FROM js_a AS l JOIN js_b AS r ON l.id = r.a_id WHERE l.id = $1";
+    let described = pg_describe_stmt(&mut s, "qualified_param", sql);
+    assert_eq!(shape(&described), ab_shape, "Describe(S) {sql}");
+    let direct = pg_execute_binary_with_text_params(&mut s, "qualified_param", &["1"]);
+    assert_eq!(direct.error_code, None, "Execute {sql}");
+    assert_eq!(direct.rows.len(), 1, "Execute {sql}: {:?}", direct.rows);
+    assert_eq!(direct.rows[0].len(), ab_shape.len(), "Execute {sql}");
+    // `LIMIT` takes only an integer literal, so with `$1` read as NULL these do not parse;
+    // Describe('S') reads the joins with `$1` read as 1. Listed from one table, `x.*, y.*`
+    // would be js_a's two columns twice: the executed width with other names and OIDs.
+    let limited = [
+        ("SELECT * FROM js_a LEFT JOIN js_b ON js_a.id = js_b.a_id LIMIT $1", 2usize),
+        ("SELECT x.*, y.* FROM js_a AS x JOIN js_b AS y ON x.id = y.a_id LIMIT $1", 1),
+    ];
+    for (i, (sql, row_count)) in limited.into_iter().enumerate() {
+        let name = format!("limited{i}");
+        let described = pg_describe_stmt(&mut s, &name, sql);
+        assert_eq!(shape(&described), ab_shape, "Describe(S) {sql}");
+        let direct = pg_execute_binary_with_text_params(&mut s, &name, &["10"]);
+        assert_eq!(direct.error_code, None, "Execute {sql}");
+        assert_eq!(direct.ready_status, b'I', "Execute {sql}");
+        assert_eq!(direct.rows.len(), row_count, "Execute {sql}: {:?}", direct.rows);
+        assert!(
+            direct.rows.iter().all(|row| row.len() == ab_shape.len()),
+            "Execute {sql}: {:?}",
+            direct.rows
+        );
+        assert_eq!(
+            names(&pg_simple(&mut s, &sql.replace("$1", "10")).cols),
+            names(&described),
+            "Simple {sql}"
+        );
+    }
+
+    // Two inner joins can be reordered by estimated cost, so `*` and `t.*` over this chain keep
+    // a one-table description. The Simple Query RowDescription is the executed shape: Execute
+    // without Describe('P') sends the rows only when it carries the announced names, and
+    // refuses any other shape with 0A000 and no rows.
+    let chain = "FROM js_a AS x JOIN js_b AS y ON x.id = y.a_id JOIN js_c AS z ON x.id = z.k";
+    let undescribed = [format!("SELECT * {chain}"), format!("SELECT x.*, y.*, z.* {chain}")];
+    for (i, sql) in undescribed.iter().enumerate() {
+        let name = format!("undescribed{i}");
+        let described = pg_describe_stmt(&mut s, &name, sql);
+        let executed = pg_simple(&mut s, sql);
+        assert_eq!(executed.error_code, None, "Simple {sql}");
+        assert!(!executed.rows.is_empty(), "Simple {sql}");
+        let direct = pg_execute_binary(&mut s, &name, false);
+        assert_eq!(direct.ready_status, b'I', "Execute {sql}");
+        if names(&described) == names(&executed.cols) {
+            assert_eq!(direct.error_code, None, "Execute {sql}");
+            assert_eq!(direct.rows.len(), executed.rows.len(), "Execute {sql}");
+        } else {
+            assert_eq!(
+                direct.error_code.as_deref(),
+                Some("0A000"),
+                "Execute {sql}: announced {:?}, executed {:?}",
+                names(&described),
+                names(&executed.cols)
+            );
+            assert!(direct.rows.is_empty(), "Execute {sql}");
+        }
+    }
+    // Each of `x.*`, `y.*` and `z.*` names an alias, so each lists js_a's two columns: six
+    // columns, `id` and `a` three times. The executed result also has six columns, all with
+    // different names. Only the name check stops the rows from being sent with OIDs announced
+    // for other columns (int8 for the float8 `b`).
+    let sql = format!("SELECT x.*, y.*, z.* {chain}");
+    let described = pg_describe_stmt(&mut s, "undescribed_same_width", &sql);
+    let executed = pg_simple(&mut s, &sql);
+    assert_eq!(described.len(), 6, "{sql}");
+    assert_eq!(executed.cols.len(), described.len(), "{sql}");
+    assert_ne!(names(&described), names(&executed.cols), "{sql}");
+    let direct = pg_execute_binary(&mut s, "undescribed_same_width", false);
+    assert_eq!(direct.error_code.as_deref(), Some("0A000"), "Execute {sql}");
+    assert!(direct.rows.is_empty(), "Execute {sql}");
+    // The same statement with `LIMIT $1`, which parses only with `$1` read as 1: the name check
+    // still applies, so the rows are refused, not sent with the OIDs of other columns.
+    let sql = format!("SELECT x.*, y.*, z.* {chain} LIMIT $1");
+    let described = pg_describe_stmt(&mut s, "undescribed_same_width_limit", &sql);
+    let executed = pg_simple(&mut s, &sql.replace("$1", "10"));
+    assert_eq!(executed.error_code, None, "Simple {sql}");
+    assert!(!executed.rows.is_empty(), "Simple {sql}");
+    assert_eq!(described.len(), 6, "{sql}");
+    assert_eq!(executed.cols.len(), described.len(), "{sql}");
+    assert_ne!(names(&described), names(&executed.cols), "{sql}");
+    let direct = pg_execute_binary_with_text_params(&mut s, "undescribed_same_width_limit", &["10"]);
+    assert_eq!(direct.error_code.as_deref(), Some("0A000"), "Execute {sql}");
+    assert!(direct.rows.is_empty(), "Execute {sql}");
+    assert_eq!(direct.ready_status, b'I', "Execute {sql}");
+    // A `t.*` over a JOIN that returns no rows has no cell to decode, so Execute succeeds with
+    // the announced description.
+    let sql = "SELECT l.*, r.* FROM js_a AS l JOIN js_b AS r ON l.id = r.a_id WHERE l.id = 99";
+    pg_describe_stmt(&mut s, "qualified_empty", sql);
+    let empty = pg_execute_binary(&mut s, "qualified_empty", false);
+    assert_eq!(empty.error_code, None, "Execute {sql}");
+    assert!(empty.rows.is_empty(), "Execute {sql}");
+    assert_eq!(empty.ready_status, b'I', "Execute {sql}");
+    drop(s);
+    pg.stop();
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn tra229_pgwire_sqlstate_is_independent_of_identifier_and_query_protocol() {
     let dir = temp_dir("tra229");
@@ -2649,6 +3427,52 @@ fn tra118_pgwire_catalog_like_escape() {
         let names: Vec<String> = r.rows.iter().filter_map(|row| cell_str(&row[0])).collect();
         assert_eq!(names, vec!["a_b"], "{sql}");
     }
+    drop(s);
+    pg.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A tableless SELECT whose item is an expression around a cast, such as `4::int4 + 1`, is
+/// computed by the SQL engine. It used to be answered by the driver-probe path with the leading
+/// literal (`4`, typed text), for asyncpg and psycopg alike.
+#[test]
+fn pgwire_tableless_cast_expressions_are_computed_not_echoed() {
+    let dir = temp_dir("pg-tableless-cast");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    let pg = spawn_pgwire_server_with_config(db, PgWireConfig::new("127.0.0.1:0")).unwrap();
+    let (mut s, _) = pg_connect_with_params(&pg.addr, &[("user", "trajectdb")]);
+    let one = |r: &PgQueryResp, sql: &str| -> String {
+        assert_eq!(r.error_code, None, "{sql}");
+        assert_eq!(r.rows.len(), 1, "{sql}");
+        cell_str(&r.rows[0][0]).unwrap_or_else(|| panic!("{sql}: NULL"))
+    };
+    let is_true = |v: &str| matches!(v, "t" | "true" | "1");
+
+    // Controls: a bare literal and a bare cast keep the probe path.
+    let sql = "SELECT 4::int4";
+    assert_eq!(one(&pg_simple(&mut s, sql), sql), "4");
+    let sql = "SELECT 1";
+    assert_eq!(one(&pg_simple(&mut s, sql), sql), "1");
+
+    let sql = "SELECT 4::int4 + 1";
+    assert_eq!(one(&pg_simple(&mut s, sql), sql), "5");
+    let sql = "SELECT 1.5::float8 * 2";
+    let v: f64 = one(&pg_simple(&mut s, sql), sql).parse().unwrap();
+    assert_eq!(v, 3.0, "{sql}");
+    let sql = "SELECT 5::int4 >= 4";
+    let v = one(&pg_simple(&mut s, sql), sql);
+    assert!(is_true(&v), "{sql}: {v}");
+    let sql = "SELECT 'abc'::text = 'abc'";
+    let v = one(&pg_simple(&mut s, sql), sql);
+    assert!(is_true(&v), "{sql}: {v}");
+
+    // Extended protocol with a bound parameter, as asyncpg sends it.
+    let r = pg_ext_query(&mut s, "SELECT $1::int4 + 1", &[23], &[0], &[Some(b"4")], &[0]);
+    assert_eq!(one(&r, "SELECT $1::int4 + 1"), "5");
+    let r = pg_ext_query(&mut s, "SELECT $1::numeric + 1", &[1700], &[0], &[Some(b"2.5")], &[0]);
+    let v: f64 = one(&r, "SELECT $1::numeric + 1").parse().unwrap();
+    assert_eq!(v, 3.5);
+
     drop(s);
     pg.stop();
     let _ = std::fs::remove_dir_all(dir);

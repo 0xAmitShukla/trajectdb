@@ -20,6 +20,7 @@ fn subcommand_help_prints_usage_without_side_effects() {
         ("stats", "trajectdb stats"),
         ("pack", "trajectdb pack"),
         ("unpack", "trajectdb unpack"),
+        ("embedded-recover", "trajectdb embedded-recover"),
         ("scrub", "trajectdb scrub"),
         ("verify", "trajectdb scrub"),
     ];

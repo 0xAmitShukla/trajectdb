@@ -358,6 +358,7 @@ pub(crate) fn reason_phrase(code: u16) -> &'static str {
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        507 => "Insufficient Storage",
         _ => "OK",
     }
 }
@@ -426,6 +427,10 @@ pub struct HttpSecurityPolicy {
     pub cors_allow_origins: Vec<String>,
     pub serving_port: Option<u16>,
     pub use_tls: bool,
+    /// Request bodies this listener decoded according to their `Content-Encoding`. Kept per
+    /// listener (and read through [`ServerHandle::body_decompression_count`]) so a check that a
+    /// refused request cost no decode is not affected by other servers in the same process.
+    pub body_decompressions: Arc<AtomicU64>,
 }
 
 /// Validate a single explicit `--cors-allow-origin` value (`http(s)://host[:port]`).
@@ -488,6 +493,12 @@ pub struct HttpServerConfig {
     /// from host RAM (or a quarter of a lower cgroup memory limit) and the open-file limit;
     /// explicit values below `64` are raised to `64`.
     pub max_connections: Option<usize>,
+    /// Accepted connections from one peer IP that may wait in the readiness reactor before
+    /// sending their first request bytes (`--http-max-pending-per-ip`). A connection over the
+    /// cap gets `503`. `0` (the default) sets no cap, which suits traffic that arrives through a
+    /// load balancer, NAT or ingress from a few addresses. The cap applies on Unix only, where the
+    /// readiness reactor runs; other targets log a warning at startup and apply no cap.
+    pub max_pending_per_ip: usize,
 }
 
 impl HttpServerConfig {
@@ -505,7 +516,15 @@ impl HttpServerConfig {
             allowed_hosts: Vec::new(),
             max_queue_depth: None,
             max_connections: None,
+            max_pending_per_ip: 0,
         }
+    }
+
+    /// Cap the connections from one peer IP that wait for their first request bytes (`0`: no
+    /// cap).
+    pub fn with_max_pending_per_ip(mut self, max_pending_per_ip: usize) -> Self {
+        self.max_pending_per_ip = max_pending_per_ip;
+        self
     }
 
     /// Override the number of ready requests buffered in the HTTP admission queue.
@@ -597,42 +616,92 @@ fn admission_memory_budget(mem_total: u64, cgroup_limit: Option<u64>) -> u64 {
     }
 }
 
+/// Read buffer each queued request holds, used to bound the default queue depth by memory.
+const QUEUED_ITEM_BUFFER_BYTES: u64 = 16 * 1024;
+
 /// `(max_queue_depth, max_connections)` for the HTTP admission path from host RAM, the soft
 /// open-file limit and the operator overrides. The queue defaults to RAM / 128 KiB clamped to
-/// `4096..=32768`. Connections default to RAM / 64 KiB clamped to `4096..=65536`, capped at 3/4
-/// of the open-file limit (never below `1024`). Overrides are raised to at least `16` / `64`.
+/// `4096..=32768`, and never more than 3/4 of the open-file limit, the serving share of the
+/// process descriptor budget (`FdBudget`) or RAM / 16 KiB: each queued request holds a
+/// socket, with its budget permit, and a read buffer, so the queue depth is a descriptor and
+/// memory bound (queue wait time is bounded separately, by the admission deadlines). Below a
+/// limit of about 1,280 descriptors the serving share is the lower of the two descriptor bounds.
+/// Connections default to RAM / 64 KiB clamped to `4096..=65536`, capped at 3/4 of the open-file
+/// limit, so the rest of the descriptors stay free for files, the WAL and the other listeners.
+/// Overrides are raised to at least `16` / `64`.
 fn http_admission_limits(
     mem_bytes: u64,
     nofile_limit: usize,
     max_queue_depth: Option<usize>,
     max_connections: Option<usize>,
 ) -> (usize, usize) {
-    let fd_cap = (nofile_limit.saturating_mul(3) / 4).max(1024);
+    let fd_cap = nofile_limit.saturating_mul(3) / 4;
+    let (fd_serving_share, _) = super::FdBudget::shares_for(nofile_limit);
     let mem_conns = (mem_bytes / (64 * 1024)).clamp(4_096, 65_536) as usize;
-    let default_queue = (mem_bytes / (128 * 1024)).clamp(4_096, 32_768) as usize;
+    let mem_queue_cap =
+        usize::try_from(mem_bytes / QUEUED_ITEM_BUFFER_BYTES).unwrap_or(usize::MAX);
+    let default_queue = ((mem_bytes / (128 * 1024)).clamp(4_096, 32_768) as usize)
+        .min(mem_queue_cap)
+        .min(fd_cap)
+        .min(fd_serving_share)
+        .max(16);
     (
         max_queue_depth.map_or(default_queue, |q| q.max(16)),
         max_connections.map_or(mem_conns.min(fd_cap), |c| c.max(64)),
     )
 }
 
-/// Resolve the HTTP admission limits for a new listener. On Unix this first lifts the soft
-/// `RLIMIT_NOFILE` to `min(hard limit, 65536)` so thousands of agent connections fit. "RAM"
-/// is `admission_memory_budget`: host memory, or a quarter of a lower cgroup memory limit.
+/// Resolve the HTTP admission limits for a new listener from the soft `RLIMIT_NOFILE` as it is
+/// now. The library reads that limit and never raises it: it is process-wide state that belongs
+/// to the program embedding the library. The `trajectdb` server commands raise it at startup
+/// with [`raise_open_file_limit`]. "RAM" is `admission_memory_budget`: host memory, or a quarter
+/// of a lower cgroup memory limit.
 fn resolve_http_admission_limits(
     max_queue_depth: Option<usize>,
     max_connections: Option<usize>,
 ) -> (usize, usize) {
-    #[cfg(unix)]
-    let nofile_limit = admission_sys::ensure_nofile_limit(65_536);
-    #[cfg(not(unix))]
-    let nofile_limit = 16_384usize;
+    let nofile_limit = fd_budget_soft_nofile_limit();
     http_admission_limits(
         admission_memory_budget(detect_host_memory_bytes(), detect_cgroup_memory_limit()),
         nofile_limit,
         max_queue_depth,
         max_connections,
     )
+}
+
+/// The soft open-file limit the process-wide connection descriptor budget is sized from. It is
+/// read, never raised, so sizing the budget changes no process state.
+pub(crate) fn fd_budget_soft_nofile_limit() -> usize {
+    #[cfg(unix)]
+    let limit = admission_sys::read_nofile_limit_for_fd_budget();
+    #[cfg(not(unix))]
+    let limit = 16_384usize;
+    limit
+}
+
+/// The soft open-file limit (`RLIMIT_NOFILE`) of this process as it is now, read without
+/// changing it. Listeners size their connection and queue limits from this value.
+pub fn open_file_limit() -> usize {
+    fd_budget_soft_nofile_limit()
+}
+
+/// Raise the soft open-file limit of this process to `min(hard limit, 65536)` and return the
+/// resulting soft limit (`4096` where it cannot be read, `16384` on non-Unix targets).
+///
+/// Only a program should call this, once at startup and before it starts listeners: the limit
+/// is process-wide, and code elsewhere in the process (for example `select(2)` callers, or child
+/// processes that inherit it) may depend on its current value. The `trajectdb` server commands
+/// call it; the library itself never does. A program that embeds the library and wants more
+/// connections than its current limit allows calls it, or raises the limit itself (the process
+/// descriptor budget then follows within about a second).
+pub fn raise_open_file_limit() -> usize {
+    #[cfg(unix)]
+    let soft = admission_sys::ensure_nofile_limit(65_536);
+    #[cfg(not(unix))]
+    let soft = 16_384usize;
+    // Listeners already running size new connections from the raised limit at once.
+    super::refresh_fd_budget_soft_limit();
+    soft
 }
 
 /// Raw `getrlimit`/`setrlimit` and `epoll` bindings used by the HTTP admission path. Each item is
@@ -668,6 +737,19 @@ mod admission_sys {
             fn setrlimit(resource: c_int, rlim: *const RLimit) -> c_int;
         }
 
+        /// The current soft limit, read without changing it.
+        pub fn read_soft_limit() -> Option<u64> {
+            let mut lim = RLimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `lim` is a valid, writable `struct rlimit` for this target.
+            if unsafe { getrlimit(RLIMIT_NOFILE, &mut lim) } != 0 {
+                return None;
+            }
+            Some(lim.rlim_cur)
+        }
+
         /// Raise the soft limit towards `min(hard, target)`, halving the request when the kernel
         /// refuses it (macOS caps it below `RLIM_INFINITY`). Returns the resulting soft limit.
         pub fn raise_soft_limit(target: u64) -> Option<u64> {
@@ -695,9 +777,29 @@ mod admission_sys {
         }
     }
 
+    /// The soft `RLIMIT_NOFILE` as it is now, without raising it, or `4096` when it cannot be
+    /// read on this target.
+    pub fn read_nofile_limit_for_fd_budget() -> usize {
+        #[cfg(any(
+            all(
+                any(target_os = "linux", target_os = "android"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            target_os = "macos",
+            target_os = "freebsd"
+        ))]
+        {
+            if let Some(cur) = nofile::read_soft_limit() {
+                return usize::try_from(cur).unwrap_or(usize::MAX);
+            }
+        }
+        4096
+    }
+
     /// Best-effort raise of the soft `RLIMIT_NOFILE` to `min(hard, target)` so many concurrent
     /// HTTP agents do not exhaust a default 1024-descriptor limit. Returns the resulting soft
-    /// limit (at least `1024`), or `4096` when it cannot be read on this target.
+    /// limit as the kernel reports it (sizing must not assume descriptors the process does not
+    /// have), or `4096` when it cannot be read on this target.
     pub fn ensure_nofile_limit(target: u64) -> usize {
         #[cfg(any(
             all(
@@ -709,7 +811,7 @@ mod admission_sys {
         ))]
         {
             if let Some(cur) = nofile::raise_soft_limit(target) {
-                return usize::try_from(cur).unwrap_or(usize::MAX).max(1024);
+                return usize::try_from(cur).unwrap_or(usize::MAX);
             }
         }
         let _ = target;
@@ -757,18 +859,98 @@ pub(crate) struct KeepAliveConn {
     pub(crate) peer_ip: String,
     pub(crate) requests_served: usize,
     pub(crate) idle_since: Instant,
+    /// The last request on this connection carried `X-TrajectDB-Overload-Aware: 1`, so its next
+    /// request may get an admission `503` after a queue deadline (see
+    /// `WorkQueue::drain_expired_ready`). Clients that never send the header, including
+    /// coordinators from releases that eject a replica on any `503`, keep queueing.
+    pub(crate) overload_aware: bool,
+    /// This connection's share of the process descriptor budget (`crate::server::FdBudget`).
+    /// Declared after `reader`, so the socket closes before the share is given back.
+    pub(crate) fd_permit: Option<crate::server::ConnPermit>,
 }
 
+/// Request header a client sends to accept an admission `503` for a keep-alive request that
+/// waited too long in the queue (lower-case, as stored in `HttpRequest::headers`).
+pub(crate) const OVERLOAD_AWARE_HEADER: &str = "x-trajectdb-overload-aware";
+
+/// Response header on every admission `503`: the node refused the request before running it
+/// because it is busy, not because it is failing, so a router should not mark it unhealthy.
+pub(crate) const OVERLOADED_HEADER: &str = "X-TrajectDB-Overloaded";
+
+/// Retry hint in the JSON body of every admission `503`, in milliseconds. It matches the
+/// `Retry-After: 1` header, so a coordinator that forwards only a shard's reply body can still
+/// give its own client a `Retry-After` header.
+pub(crate) const ADMISSION_RETRY_AFTER_MS: i64 = 1_000;
+
+/// JSON body of every admission `503`: the `error` message, `"reason": "overloaded"` and
+/// `retry_after_ms` (see [`ADMISSION_RETRY_AFTER_MS`]).
+pub(crate) fn admission_503_body(message: &str) -> String {
+    use crate::codec::json::JsonValue;
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("error".to_string(), JsonValue::String(message.to_string()));
+    m.insert("reason".to_string(), JsonValue::String("overloaded".to_string()));
+    m.insert(
+        "retry_after_ms".to_string(),
+        JsonValue::Int(ADMISSION_RETRY_AFTER_MS),
+    );
+    JsonValue::Object(m).to_canonical_string()
+}
+
+/// An admission `503` response: [`admission_503_body`], `Retry-After: 1` and
+/// `X-TrajectDB-Overloaded: admission`.
+pub(crate) fn admission_503_response(message: &str) -> HttpResponse {
+    HttpResponse::json(503, admission_503_body(message))
+        .with_header("Retry-After", "1")
+        .with_header(OVERLOADED_HEADER, "admission")
+}
+
+impl KeepAliveConn {
+    /// Record the per-request flags a later admission decision depends on.
+    pub(crate) fn note_request(&mut self, req: &HttpRequest) {
+        self.overload_aware = req
+            .headers
+            .get(OVERLOAD_AWARE_HEADER)
+            .is_some_and(|v| v.trim() == "1");
+    }
+}
+
+/// Answer a keep-alive request that waited too long in the admission queue with `503`,
+/// `Retry-After: 1`, `X-TrajectDB-Overloaded: admission` and `Connection: close`.
+pub(crate) fn write_ready_overload_503(conn: KeepAliveConn, message: &str) {
+    let mut transport = conn.reader.into_inner();
+    let _ = transport.set_write_timeout(Some(Duration::from_secs(3)));
+    if let MaybeTlsStream::Plain(s) = &transport {
+        discard_received_request_bytes(s);
+    }
+    let _ = write_http_response(&mut transport, admission_503_response(message), false, None);
+}
+
+/// A newly accepted socket and its share of the process descriptor budget, handed back by a
+/// queue or reactor that cannot take it so the caller can answer it `503`.
+pub(crate) type RefusedNewConn = (TcpStream, Option<crate::server::ConnPermit>);
+
 pub(crate) enum WorkItem {
-    New { stream: TcpStream, peer_ip: String },
+    /// A newly accepted socket. `fd_permit` is its descriptor budget share, declared after
+    /// `stream` so the socket closes first.
+    New {
+        stream: TcpStream,
+        peer_ip: String,
+        fd_permit: Option<crate::server::ConnPermit>,
+    },
     Ready(KeepAliveConn),
 }
 
+/// A keep-alive request from an overload-aware connection, which a queue deadline may expire.
+fn is_overload_aware_ready(item: &WorkItem) -> bool {
+    matches!(item, WorkItem::Ready(conn) if conn.overload_aware)
+}
+
 /// A connection the standalone listener answers with `503` + `Retry-After: 1`: a newly accepted
-/// socket (admission queue or reactor connection cap full, or admission wait expired), or a
-/// keep-alive connection whose next request found the admission queue full.
+/// socket (descriptor budget, admission queue or reactor connection cap full, or admission wait
+/// expired) with its descriptor budget share, or a keep-alive connection whose next request found
+/// the admission queue full.
 pub(crate) enum OverflowItem {
-    New(TcpStream),
+    New(TcpStream, Option<crate::server::ConnPermit>),
     #[cfg_attr(not(unix), allow(dead_code))]
     Ready(KeepAliveConn),
 }
@@ -794,16 +976,81 @@ fn discard_received_request_bytes(stream: &TcpStream) {
     let _ = stream.set_nonblocking(false);
 }
 
+/// Answer one connection from the standalone listener's overflow pool with an admission `503`
+/// (body from [`admission_503_body`], `Retry-After: 1`, `X-TrajectDB-Overloaded: admission`,
+/// `Connection: close`) and close it. Its descriptor budget share is given back just after the
+/// socket closes on every path: the reply written or not, and a TLS handshake that fails.
+fn answer_overflow_503(item: OverflowItem, tls: Option<&TlsServerConfig>, message: &str) {
+    HTTP_ADMISSION_REJECTED.fetch_add(1, Ordering::Relaxed);
+    // `_fd_permit` is bound before `transport`, so it is dropped after the socket closes at the
+    // end of this call.
+    let (_fd_permit, mut transport) = match item {
+        OverflowItem::New(s, fd_permit) => {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+            let transport = match tls {
+                Some(tcfg) => {
+                    match tcfg.accept_with_deadline(s, Instant::now() + Duration::from_secs(3)) {
+                        Ok(ts) => ts,
+                        Err(_) => return,
+                    }
+                }
+                None => {
+                    discard_received_request_bytes(&s);
+                    MaybeTlsStream::Plain(s)
+                }
+            };
+            (fd_permit, transport)
+        }
+        OverflowItem::Ready(mut conn) => {
+            let fd_permit = conn.fd_permit.take();
+            let transport = conn.reader.into_inner();
+            let _ = transport.set_write_timeout(Some(Duration::from_secs(3)));
+            if let MaybeTlsStream::Plain(s) = &transport {
+                discard_received_request_bytes(s);
+            }
+            (fd_permit, transport)
+        }
+    };
+    let body = admission_503_body(message);
+    let hdr = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\n{OVERLOADED_HEADER}: admission\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = transport.write_all(hdr.as_bytes());
+    let _ = transport.write_all(body.as_bytes());
+    let _ = transport.flush();
+}
+
 struct WorkQueueState {
     queue: VecDeque<(WorkItem, Instant)>,
     queued_new: usize,
+    /// Queued keep-alive requests from overload-aware connections, the only items
+    /// `drain_expired_ready` can take. While it is `0` that scan returns at once.
+    queued_aware_ready: usize,
     closed: bool,
+    /// When the queue was last seen empty: at creation, and whenever a pop leaves it empty or
+    /// finds it empty. A queue that has not been empty for `READY_STANDING_QUEUE_INTERVAL` is a
+    /// standing queue.
+    last_empty: Instant,
 }
 
 /// Longest time a newly accepted connection may wait in the admission queue for a worker before
 /// an overflow thread answers it with `503` + `Retry-After: 1` (standalone and coordinator
 /// listeners).
 pub(crate) const DEFAULT_ADMISSION_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Queue wait after which an overload-aware keep-alive request gets an admission `503` while the
+/// queue keeps emptying (a burst the workers are clearing).
+const READY_BURST_QUEUE_TIMEOUT: Duration = DEFAULT_ADMISSION_QUEUE_TIMEOUT;
+
+/// Queue wait after which an overload-aware keep-alive request gets an admission `503` while a
+/// standing queue persists (the workers are not keeping up), following the sojourn-time rule of
+/// CoDel (RFC 8289).
+const READY_STANDING_QUEUE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// How long the queue must stay non-empty before it counts as a standing queue.
+const READY_STANDING_QUEUE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Process-wide HTTP admission figures for `/metrics`, summed over every HTTP listener in the
 /// process: connections waiting in admission queues, connections parked in readiness reactors,
@@ -813,6 +1060,8 @@ static HTTP_ADMISSION_QUEUED: AtomicUsize = AtomicUsize::new(0);
 static HTTP_ADMISSION_TRACKED: AtomicUsize = AtomicUsize::new(0);
 static HTTP_ADMISSION_REJECTED: AtomicU64 = AtomicU64::new(0);
 static HTTP_ADMISSION_DROPPED: AtomicU64 = AtomicU64::new(0);
+static HTTP_ADMISSION_EVICTED: AtomicU64 = AtomicU64::new(0);
+static HTTP_ADMISSION_PER_IP_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn note_http_admission_dropped() {
     HTTP_ADMISSION_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -832,11 +1081,19 @@ fn http_admission_prometheus_metrics() -> String {
          trajectdb_http_admission_rejected_total {}\n\
          # HELP trajectdb_http_admission_dropped_total HTTP connections closed with no response because the 503 hand-off or the readiness reactor was full\n\
          # TYPE trajectdb_http_admission_dropped_total counter\n\
-         trajectdb_http_admission_dropped_total {}\n",
+         trajectdb_http_admission_dropped_total {}\n\
+         # HELP trajectdb_http_admission_evicted_total HTTP connections a full readiness reactor closed to make room for a keep-alive connection (sockets with no request bytes first, then keep-alive connections idle at least 1 s)\n\
+         # TYPE trajectdb_http_admission_evicted_total counter\n\
+         trajectdb_http_admission_evicted_total {}\n\
+         # HELP trajectdb_http_admission_per_ip_refused_total New HTTP connections answered 503 because their peer IP had reached the pending-connection cap\n\
+         # TYPE trajectdb_http_admission_per_ip_refused_total counter\n\
+         trajectdb_http_admission_per_ip_refused_total {}\n",
         HTTP_ADMISSION_QUEUED.load(Ordering::Relaxed),
         HTTP_ADMISSION_TRACKED.load(Ordering::Relaxed),
         HTTP_ADMISSION_REJECTED.load(Ordering::Relaxed),
         HTTP_ADMISSION_DROPPED.load(Ordering::Relaxed),
+        HTTP_ADMISSION_EVICTED.load(Ordering::Relaxed),
+        HTTP_ADMISSION_PER_IP_REFUSED.load(Ordering::Relaxed),
     )
 }
 
@@ -854,7 +1111,9 @@ impl WorkQueue {
             inner: Mutex::new(WorkQueueState {
                 queue: VecDeque::with_capacity(max_queue.min(4096)),
                 queued_new: 0,
+                queued_aware_ready: 0,
                 closed: false,
+                last_empty: Instant::now(),
             }),
             cv: Condvar::new(),
             queued_total: AtomicUsize::new(0),
@@ -886,7 +1145,14 @@ impl WorkQueue {
         if matches!(item, WorkItem::New { .. }) {
             st.queued_new += 1;
         }
-        st.queue.push_back((item, Instant::now()));
+        if is_overload_aware_ready(&item) {
+            st.queued_aware_ready += 1;
+        }
+        let now = Instant::now();
+        if st.queue.is_empty() {
+            st.last_empty = now;
+        }
+        st.queue.push_back((item, now));
         self.note_enqueued();
         self.cv.notify_one();
         Ok(())
@@ -894,15 +1160,31 @@ impl WorkQueue {
 
     /// Queue a newly accepted connection directly (coordinator listener, and the standalone
     /// listener on non-Unix targets) while fewer than `max_queue` new connections are waiting.
-    pub(crate) fn try_push_new(&self, stream: TcpStream, peer_ip: String) -> std::result::Result<(), TcpStream> {
+    /// The connection keeps `fd_permit` while it waits; a refused one is handed back with it.
+    pub(crate) fn try_push_new(
+        &self,
+        stream: TcpStream,
+        peer_ip: String,
+        fd_permit: Option<crate::server::ConnPermit>,
+    ) -> std::result::Result<(), RefusedNewConn> {
         let Ok(mut st) = self.inner.lock() else {
-            return Err(stream);
+            return Err((stream, fd_permit));
         };
         if st.closed || st.queued_new >= self.max_queue {
-            return Err(stream);
+            return Err((stream, fd_permit));
         }
-        st.queue
-            .push_back((WorkItem::New { stream, peer_ip }, Instant::now()));
+        let now = Instant::now();
+        if st.queue.is_empty() {
+            st.last_empty = now;
+        }
+        st.queue.push_back((
+            WorkItem::New {
+                stream,
+                peer_ip,
+                fd_permit,
+            },
+            now,
+        ));
         st.queued_new += 1;
         self.note_enqueued();
         self.cv.notify_one();
@@ -916,7 +1198,14 @@ impl WorkQueue {
         if st.closed {
             return;
         }
-        st.queue.push_back((WorkItem::Ready(conn), Instant::now()));
+        let now = Instant::now();
+        if st.queue.is_empty() {
+            st.last_empty = now;
+        }
+        if conn.overload_aware {
+            st.queued_aware_ready += 1;
+        }
+        st.queue.push_back((WorkItem::Ready(conn), now));
         self.note_enqueued();
         self.cv.notify_one();
     }
@@ -928,9 +1217,16 @@ impl WorkQueue {
                 if matches!(item, WorkItem::New { .. }) {
                     st.queued_new = st.queued_new.saturating_sub(1);
                 }
+                if is_overload_aware_ready(&item) {
+                    st.queued_aware_ready = st.queued_aware_ready.saturating_sub(1);
+                }
+                if st.queue.is_empty() {
+                    st.last_empty = Instant::now();
+                }
                 self.note_dequeued(1);
                 return Some(item);
             }
+            st.last_empty = Instant::now();
             if st.closed {
                 return None;
             }
@@ -938,10 +1234,66 @@ impl WorkQueue {
         }
     }
 
+    /// Extract keep-alive requests from overload-aware connections (see
+    /// `KeepAliveConn::overload_aware`) whose queue wait passed the current sojourn bound, so
+    /// overflow threads can answer them `503` + `Retry-After` while every worker is busy:
+    /// `READY_BURST_QUEUE_TIMEOUT` while the queue has been empty within the last
+    /// `READY_STANDING_QUEUE_INTERVAL`, and `READY_STANDING_QUEUE_TIMEOUT` while a standing queue
+    /// persists. Requests from other connections keep waiting, as before.
+    pub(crate) fn drain_expired_ready(&self) -> Vec<KeepAliveConn> {
+        self.drain_expired_ready_at(Instant::now())
+    }
+
+    fn drain_expired_ready_at(&self, now: Instant) -> Vec<KeepAliveConn> {
+        let Ok(mut st) = self.inner.lock() else {
+            return Vec::new();
+        };
+        // Nothing to take: return without scanning a queue of requests from clients that never
+        // sent the header, which may be long while the node is overloaded.
+        if st.queued_aware_ready == 0 {
+            return Vec::new();
+        }
+        let standing =
+            now.saturating_duration_since(st.last_empty) >= READY_STANDING_QUEUE_INTERVAL;
+        let max_wait = if standing {
+            READY_STANDING_QUEUE_TIMEOUT
+        } else {
+            READY_BURST_QUEUE_TIMEOUT
+        };
+        // Items are queued in arrival order, so nothing can have expired while the oldest
+        // item is still within the bound.
+        match st.queue.front() {
+            Some((_, enqueued_at)) if now.saturating_duration_since(*enqueued_at) >= max_wait => {}
+            _ => return Vec::new(),
+        }
+        let mut expired = Vec::new();
+        let len = st.queue.len();
+        for _ in 0..len {
+            let Some((item, enqueued_at)) = st.queue.pop_front() else {
+                break;
+            };
+            match item {
+                WorkItem::Ready(conn)
+                    if conn.overload_aware
+                        && now.saturating_duration_since(enqueued_at) >= max_wait =>
+                {
+                    st.queued_aware_ready = st.queued_aware_ready.saturating_sub(1);
+                    self.note_dequeued(1);
+                    expired.push(conn);
+                }
+                other => st.queue.push_back((other, enqueued_at)),
+            }
+        }
+        if st.queue.is_empty() {
+            st.last_empty = now;
+        }
+        expired
+    }
+
     /// Extract newly accepted connections that have waited longer than `max_wait` in the
     /// admission queue so overflow responder threads can return a fast HTTP 503 + Retry-After
-    /// even while all workers are busy.
-    pub(crate) fn drain_expired_new(&self, max_wait: Duration) -> Vec<TcpStream> {
+    /// even while all workers are busy. Each keeps its descriptor budget share until it closes.
+    pub(crate) fn drain_expired_new(&self, max_wait: Duration) -> Vec<RefusedNewConn> {
         let Ok(mut st) = self.inner.lock() else {
             return Vec::new();
         };
@@ -957,10 +1309,12 @@ impl WorkQueue {
             };
             if now.saturating_duration_since(enqueued_at) >= max_wait {
                 match item {
-                    WorkItem::New { stream, .. } => {
+                    WorkItem::New {
+                        stream, fd_permit, ..
+                    } => {
                         st.queued_new = st.queued_new.saturating_sub(1);
                         self.note_dequeued(1);
-                        expired.push(stream);
+                        expired.push((stream, fd_permit));
                     }
                     other => st.queue.push_back((other, enqueued_at)),
                 }
@@ -1007,8 +1361,13 @@ impl Drop for WorkQueue {
 /// A connection parked in the readiness reactor until request bytes arrive.
 #[cfg(unix)]
 enum MuxConn {
-    /// Accepted socket that has not sent its first request bytes yet.
-    New { stream: TcpStream, peer_ip: String },
+    /// Accepted socket that has not sent its first request bytes yet, with its descriptor budget
+    /// share (declared after `stream`, so the socket closes first).
+    New {
+        stream: TcpStream,
+        peer_ip: String,
+        fd_permit: Option<crate::server::ConnPermit>,
+    },
     /// Idle HTTP/1.1 keep-alive connection between requests.
     KeepAlive(KeepAliveConn),
 }
@@ -1019,6 +1378,87 @@ struct MuxEntry {
     parked_at: Instant,
     /// Close the connection if no bytes arrive within this time of `parked_at`.
     deadline: Duration,
+    /// The per-IP pending count this new socket holds; released when the entry leaves the
+    /// reactor in any way (request bytes arrived, deadline, eviction or shutdown).
+    _ip_slot: Option<PendingIpSlot>,
+}
+
+/// Count of reactor sockets from one peer IP that have sent no request bytes yet.
+#[cfg(unix)]
+type PendingPerIp = Arc<Mutex<HashMap<String, usize>>>;
+
+/// One socket's share of the per-IP pending count; dropping it gives the share back.
+#[cfg(unix)]
+struct PendingIpSlot {
+    table: PendingPerIp,
+    ip: String,
+}
+
+#[cfg(unix)]
+impl Drop for PendingIpSlot {
+    fn drop(&mut self) {
+        let mut map = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = map.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// A keep-alive connection must have been idle at least this long before the reactor closes it
+/// to make room, so the race with the client's next request stays small.
+#[cfg(unix)]
+const KEEPALIVE_EVICT_MIN_IDLE: Duration = Duration::from_secs(1);
+
+/// The parked connection to close when the reactor holds more than its cap, as
+/// `(key, evicted_other)`: the oldest socket that has sent no request bytes, else the oldest
+/// keep-alive connection idle for at least `KEEPALIVE_EVICT_MIN_IDLE` (`evicted_other` true),
+/// else the most recently parked keep-alive connection, whose park went over the cap
+/// (`evicted_other` false: the previous behaviour of closing it).
+#[cfg(unix)]
+fn pick_eviction_victim<'a, K: Copy>(
+    entries: impl Iterator<Item = (K, &'a MuxEntry)>,
+    now: Instant,
+) -> Option<(K, bool)> {
+    let mut oldest_new: Option<(K, Instant)> = None;
+    let mut oldest_idle: Option<(K, Instant)> = None;
+    let mut newest_keepalive: Option<(K, Instant)> = None;
+    for (key, entry) in entries {
+        let at = entry.parked_at;
+        match entry.conn {
+            MuxConn::New { .. } => {
+                if oldest_new.is_none_or(|(_, t)| at < t) {
+                    oldest_new = Some((key, at));
+                }
+            }
+            MuxConn::KeepAlive(_) => {
+                if now.saturating_duration_since(at) >= KEEPALIVE_EVICT_MIN_IDLE
+                    && oldest_idle.is_none_or(|(_, t)| at < t)
+                {
+                    oldest_idle = Some((key, at));
+                }
+                if newest_keepalive.is_none_or(|(_, t)| at >= t) {
+                    newest_keepalive = Some((key, at));
+                }
+            }
+        }
+    }
+    oldest_new
+        .or(oldest_idle)
+        .map(|(k, _)| (k, true))
+        .or(newest_keepalive.map(|(k, _)| (k, false)))
+}
+
+/// Count a connection the reactor closed to get back under its cap.
+#[cfg(unix)]
+fn note_reactor_eviction(evicted_other: bool) {
+    if evicted_other {
+        HTTP_ADMISSION_EVICTED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        note_http_admission_dropped();
+    }
 }
 
 /// Readiness reactor shared by the HTTP worker pools: accepted sockets waiting for their first
@@ -1029,9 +1469,13 @@ pub(crate) struct KeepAliveMux {
     inbox: Mutex<VecDeque<MuxEntry>>,
     wake_tx: Mutex<std::os::unix::net::UnixStream>,
     wake_signalled: AtomicBool,
-    /// Connections in `inbox` plus those the reactor thread is watching.
+    /// Connections in `inbox` plus those the reactor thread is watching. It can exceed
+    /// `max_conns` for a moment after a keep-alive park; the reactor then evicts.
     tracked_count: AtomicUsize,
     max_conns: usize,
+    /// Cap on sockets from one peer IP that have sent no request bytes (`0`: no cap).
+    max_pending_per_ip: AtomicUsize,
+    pending_per_ip: PendingPerIp,
 }
 
 #[cfg(unix)]
@@ -1046,8 +1490,36 @@ impl KeepAliveMux {
             wake_signalled: AtomicBool::new(false),
             tracked_count: AtomicUsize::new(0),
             max_conns: max_conns.max(64),
+            max_pending_per_ip: AtomicUsize::new(0),
+            pending_per_ip: Arc::new(Mutex::new(HashMap::new())),
         });
         Ok((mux, wake_rx))
+    }
+
+    /// Set the cap on sockets from one peer IP that have sent no request bytes (`0`: no cap).
+    pub(crate) fn set_max_pending_per_ip(&self, cap: usize) {
+        self.max_pending_per_ip.store(cap, Ordering::Relaxed);
+    }
+
+    /// Take one per-IP pending share for `peer_ip`, or `Err(())` when the cap is set and full.
+    fn take_ip_slot(&self, peer_ip: &str) -> std::result::Result<Option<PendingIpSlot>, ()> {
+        let cap = self.max_pending_per_ip.load(Ordering::Relaxed);
+        if cap == 0 {
+            return Ok(None);
+        }
+        let mut map = self
+            .pending_per_ip
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let count = map.entry(peer_ip.to_string()).or_insert(0);
+        if *count >= cap {
+            return Err(());
+        }
+        *count += 1;
+        Ok(Some(PendingIpSlot {
+            table: Arc::clone(&self.pending_per_ip),
+            ip: peer_ip.to_string(),
+        }))
     }
 
     pub(crate) fn wake(&self) {
@@ -1077,19 +1549,36 @@ impl KeepAliveMux {
 
     /// Park a newly accepted socket until its first request bytes arrive (or the header deadline
     /// passes), so idle and slow clients take no worker and no admission-queue slot. Hands the
-    /// socket back when `max_conns` connections are already parked.
-    pub(crate) fn register_new(&self, stream: TcpStream, peer_ip: String) -> std::result::Result<(), TcpStream> {
+    /// socket back when `max_conns` connections are already parked, or when the per-IP pending
+    /// cap is set and `peer_ip` already has that many sockets waiting for their first bytes.
+    /// The socket keeps `fd_permit` while parked; a refused socket is handed back with it.
+    pub(crate) fn register_new(
+        &self,
+        stream: TcpStream,
+        peer_ip: String,
+        fd_permit: Option<crate::server::ConnPermit>,
+    ) -> std::result::Result<(), RefusedNewConn> {
         if !self.try_reserve() {
-            return Err(stream);
+            return Err((stream, fd_permit));
         }
+        let Ok(ip_slot) = self.take_ip_slot(&peer_ip) else {
+            self.release(1);
+            HTTP_ADMISSION_PER_IP_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return Err((stream, fd_permit));
+        };
         let Ok(mut q) = self.inbox.lock() else {
             self.release(1);
-            return Err(stream);
+            return Err((stream, fd_permit));
         };
         q.push_back(MuxEntry {
-            conn: MuxConn::New { stream, peer_ip },
+            conn: MuxConn::New {
+                stream,
+                peer_ip,
+                fd_permit,
+            },
             parked_at: Instant::now(),
             deadline: Duration::from_secs(HEADER_DEADLINE_SECS),
+            _ip_slot: ip_slot,
         });
         drop(q);
         self.wake();
@@ -1097,13 +1586,14 @@ impl KeepAliveMux {
     }
 
     /// Park an idle keep-alive connection until its next request arrives (or the idle timeout
-    /// passes). Closes it instead when `max_conns` connections are already parked.
+    /// passes). When `max_conns` connections are already parked, it is parked anyway and the
+    /// reactor closes one connection to get back under the cap (see `pick_eviction_victim`):
+    /// a socket that has sent no request bytes or a long-idle keep-alive connection first.
     pub(crate) fn park(&self, mut conn: KeepAliveConn) {
         conn.idle_since = Instant::now();
-        if !self.try_reserve() {
-            note_http_admission_dropped();
-            return;
-        }
+        // Over the cap, take the slot anyway; the reactor evicts on its next pass.
+        self.tracked_count.fetch_add(1, Ordering::AcqRel);
+        HTTP_ADMISSION_TRACKED.fetch_add(1, Ordering::Relaxed);
         let Ok(mut q) = self.inbox.lock() else {
             self.release(1);
             return;
@@ -1113,6 +1603,7 @@ impl KeepAliveMux {
             conn: MuxConn::KeepAlive(conn),
             parked_at,
             deadline: KEEPALIVE_IDLE_TIMEOUT,
+            _ip_slot: None,
         });
         drop(q);
         self.wake();
@@ -1330,9 +1821,14 @@ impl HttpOriginPolicy {
                 if sfs_low == "cross-site" || sfs_low == "same-site" {
                     let is_mutating_method =
                         !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+                    // The handler matches the decoded parameter name (`%71uery=` is `query=`).
+                    let has_query_param =
+                        || crate::server::routes::parse_query_param(&req.query, "query").is_some();
                     let is_sql_get = req.method == "GET"
                         && ((req.path == "/"
-                            && (req.query.starts_with("query=") || req.query.contains("&query=")))
+                            && (req.query.starts_with("query=")
+                                || req.query.contains("&query=")
+                                || has_query_param()))
                             || req.path.trim_end_matches('/') == "/api/v1/query");
                     if is_mutating_method || is_sql_get {
                         return Err(HttpResponse::error_json(
@@ -1403,6 +1899,7 @@ pub struct ServerHandle {
     keepalive_join: Option<thread::JoinHandle<()>>,
     health_join: Option<thread::JoinHandle<()>>,
     worker_joins: Vec<thread::JoinHandle<()>>,
+    body_decompressions: Arc<AtomicU64>,
 }
 
 pub(crate) fn wake_blocking_listener(local_addr: &str) {
@@ -1432,6 +1929,12 @@ pub(crate) fn wake_blocking_listener(local_addr: &str) {
 }
 
 impl ServerHandle {
+    /// Number of request bodies this listener has decoded according to their `Content-Encoding`.
+    /// Counted per listener, so it is not affected by other servers in the same process.
+    pub fn body_decompression_count(&self) -> u64 {
+        self.body_decompressions.load(Ordering::Relaxed)
+    }
+
     /// Flip `/readyz` -> `503 Service Unavailable` so K8s/LB stops sending new traffic during graceful drain.
     pub fn begin_drain(&self) {
         self.draining.store(true, Ordering::SeqCst);
@@ -1697,7 +2200,9 @@ fn spawn_with_groups(
             .collect(),
         serving_port: Some(local_sock.port()),
         use_tls: cfg.tls.is_some(),
+        body_decompressions: Arc::new(AtomicU64::new(0)),
     });
+    let body_decompressions = Arc::clone(&security_policy.body_decompressions);
 
     let (shutdown, draining, prebound_health) = if let Some(pre) = cfg.prebound_health {
         let sd = pre.shutdown.clone();
@@ -1763,6 +2268,7 @@ fn spawn_with_groups(
     #[cfg(unix)]
     let (keepalive_mux, keepalive_join) = {
         let (mux, wake_rx) = KeepAliveMux::new(max_connections)?;
+        mux.set_max_pending_per_ip(cfg.max_pending_per_ip);
         let mux_t = mux.clone();
         let wq_t = work_queue.clone();
         let ov_t = ov_tx.clone();
@@ -1779,6 +2285,14 @@ fn spawn_with_groups(
     let keepalive_join: Option<thread::JoinHandle<()>> = None;
     #[cfg(not(unix))]
     let _ = max_connections;
+    // The per-IP cap lives in the readiness reactor, which only Unix targets have.
+    #[cfg(not(unix))]
+    if cfg.max_pending_per_ip > 0 {
+        eprintln!(
+            "warning: --http-max-pending-per-ip {} has no effect on this platform; the per-IP cap applies on Unix only",
+            cfg.max_pending_per_ip
+        );
+    }
 
     let mut worker_joins = Vec::with_capacity(num_workers);
 
@@ -1816,10 +2330,15 @@ fn spawn_with_groups(
                     let mux_c = mux_w.clone();
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                         let conn = match item {
-                            WorkItem::New { stream: s, peer_ip } => {
+                            WorkItem::New {
+                                stream: s,
+                                peer_ip,
+                                fd_permit,
+                            } => {
                                 // Shutdown closes a new connection before its TLS handshake
                                 // or request read, so `stop()` never waits on either.
                                 if sd_c.load(Ordering::Acquire) {
+                                    drop(s);
                                     return;
                                 }
                                 crate::storage::kernel_io::tune_tcp_stream(&s);
@@ -1840,6 +2359,8 @@ fn spawn_with_groups(
                                     peer_ip,
                                     requests_served: 0,
                                     idle_since: Instant::now(),
+                                    overload_aware: false,
+                                    fd_permit,
                                 }
                             }
                             WorkItem::Ready(c) => c,
@@ -1886,42 +2407,6 @@ fn spawn_with_groups(
         let j = thread::Builder::new()
             .name("trajectdb-http-503".into())
             .spawn(move || {
-                let send_503 = |item: OverflowItem, body: &[u8]| {
-                    HTTP_ADMISSION_REJECTED.fetch_add(1, Ordering::Relaxed);
-                    let mut transport = match item {
-                        OverflowItem::New(s) => {
-                            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-                            let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
-                            match tls_o {
-                                Some(ref tcfg) => match tcfg
-                                    .accept_with_deadline(s, Instant::now() + Duration::from_secs(3))
-                                {
-                                    Ok(ts) => ts,
-                                    Err(_) => return,
-                                },
-                                None => {
-                                    discard_received_request_bytes(&s);
-                                    MaybeTlsStream::Plain(s)
-                                }
-                            }
-                        }
-                        OverflowItem::Ready(conn) => {
-                            let transport = conn.reader.into_inner();
-                            let _ = transport.set_write_timeout(Some(Duration::from_secs(3)));
-                            if let MaybeTlsStream::Plain(s) = &transport {
-                                discard_received_request_bytes(s);
-                            }
-                            transport
-                        }
-                    };
-                    let hdr = format!(
-                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = transport.write_all(hdr.as_bytes());
-                    let _ = transport.write_all(body);
-                    let _ = transport.flush();
-                };
                 loop {
                     let recv_res = {
                         let Ok(lock) = orx.lock() else {
@@ -1930,16 +2415,28 @@ fn spawn_with_groups(
                         lock.recv_timeout(Duration::from_millis(100))
                     };
                     match recv_res {
-                        Ok(item) => {
-                            send_503(item, b"{\"error\":\"server overloaded: admission queue full\"}");
-                        }
+                        Ok(item) => answer_overflow_503(
+                            item,
+                            tls_o.as_ref(),
+                            "server overloaded: admission queue full",
+                        ),
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    for expired in wq_o.drain_expired_new(DEFAULT_ADMISSION_QUEUE_TIMEOUT) {
-                        send_503(
-                            OverflowItem::New(expired),
-                            b"{\"error\":\"server overloaded: admission queue timeout\"}",
+                    for (expired, fd_permit) in
+                        wq_o.drain_expired_new(DEFAULT_ADMISSION_QUEUE_TIMEOUT)
+                    {
+                        answer_overflow_503(
+                            OverflowItem::New(expired, fd_permit),
+                            tls_o.as_ref(),
+                            "server overloaded: admission queue timeout",
+                        );
+                    }
+                    for expired in wq_o.drain_expired_ready() {
+                        answer_overflow_503(
+                            OverflowItem::Ready(expired),
+                            tls_o.as_ref(),
+                            "server overloaded: admission queue timeout",
                         );
                     }
                 }
@@ -1955,7 +2452,13 @@ fn spawn_with_groups(
     let accept_join = thread::Builder::new()
         .name("trajectdb-http-accept".into())
         .spawn(move || {
+            let mut fd_paused = false;
             while !sd_clone.load(Ordering::SeqCst) {
+                // Take the next connection's share of the process descriptor budget before
+                // accepting it. With the budget used up, new clients wait in the kernel backlog.
+                let Some(fd_admission) = super::fd_admission_before_accept(&mut fd_paused) else {
+                    continue;
+                };
                 match listener.accept() {
                     Ok((stream, peer)) => {
                         if sd_clone.load(Ordering::SeqCst) {
@@ -1963,15 +2466,29 @@ fn spawn_with_groups(
                             break;
                         }
                         crate::storage::kernel_io::tune_tcp_stream(&stream);
+                        // `accept()` may have blocked for a long time: decide again now.
+                        let fd_permit = match super::fd_admission_after_accept(fd_admission) {
+                            super::FdAdmission::Serve(permit) => permit,
+                            super::FdAdmission::Refuse(permit) => {
+                                // Over the serving share: answer `503` and close.
+                                if ov_tx
+                                    .try_send(OverflowItem::New(stream, Some(permit)))
+                                    .is_err()
+                                {
+                                    note_http_admission_dropped();
+                                }
+                                continue;
+                            }
+                        };
                         let peer_ip = peer.ip().to_string();
                         // Unix: park the socket in the readiness reactor until request bytes
                         // arrive. Elsewhere: queue it for a worker directly.
                         #[cfg(unix)]
-                        let admitted = mux_accept.register_new(stream, peer_ip);
+                        let admitted = mux_accept.register_new(stream, peer_ip, Some(fd_permit));
                         #[cfg(not(unix))]
-                        let admitted = wq_accept.try_push_new(stream, peer_ip);
-                        if let Err(s) = admitted
-                            && ov_tx.try_send(OverflowItem::New(s)).is_err()
+                        let admitted = wq_accept.try_push_new(stream, peer_ip, Some(fd_permit));
+                        if let Err((s, p)) = admitted
+                            && ov_tx.try_send(OverflowItem::New(s, p)).is_err()
                         {
                             note_http_admission_dropped();
                         }
@@ -2003,6 +2520,7 @@ fn spawn_with_groups(
         keepalive_join,
         health_join,
         worker_joins,
+        body_decompressions,
     })
 }
 
@@ -2068,19 +2586,33 @@ fn dispatch_ready_mux_conn(
     let Some(ov_tx) = overflow else {
         match conn {
             MuxConn::KeepAlive(c) => work_queue.push_ready(c),
-            MuxConn::New { stream, peer_ip } => {
-                let _ = work_queue.try_push_new(stream, peer_ip);
+            MuxConn::New {
+                stream,
+                peer_ip,
+                fd_permit,
+            } => {
+                let _ = work_queue.try_push_new(stream, peer_ip, fd_permit);
             }
         }
         return;
     };
     let item = match conn {
-        MuxConn::New { stream, peer_ip } => WorkItem::New { stream, peer_ip },
+        MuxConn::New {
+            stream,
+            peer_ip,
+            fd_permit,
+        } => WorkItem::New {
+            stream,
+            peer_ip,
+            fd_permit,
+        },
         MuxConn::KeepAlive(c) => WorkItem::Ready(c),
     };
     if let Err(rejected) = work_queue.try_push(item) {
         let item = match rejected {
-            WorkItem::New { stream, .. } => OverflowItem::New(stream),
+            WorkItem::New {
+                stream, fd_permit, ..
+            } => OverflowItem::New(stream, fd_permit),
             WorkItem::Ready(c) => OverflowItem::Ready(c),
         };
         if ov_tx.try_send(item).is_err() {
@@ -2179,6 +2711,19 @@ pub(crate) fn run_keepalive_mux(
                 mux.release(1);
                 dispatch_ready_mux_conn(entry.conn, &work_queue, overflow.as_ref());
             }
+        }
+
+        // A keep-alive park may have gone over the cap: close connections until it holds.
+        while tracked.len() > mux.max_conns {
+            let victim = pick_eviction_victim(
+                tracked.iter().map(|(&tok, (entry, _))| (tok, entry)),
+                Instant::now(),
+            );
+            let Some((tok, evicted_other)) = victim else {
+                break;
+            };
+            drop(untrack(&mut tracked, tok));
+            note_reactor_eviction(evicted_other);
         }
 
         // Close connections past their deadline about once a second, draining or not. Draining
@@ -2292,6 +2837,19 @@ fn run_keepalive_mux_poll(
                     parked.push(entry);
                 }
             }
+        }
+
+        // A keep-alive park may have gone over the cap: close connections until it holds.
+        while parked.len() > mux.max_conns {
+            let Some((idx, evicted_other)) =
+                pick_eviction_victim(parked.iter().enumerate(), Instant::now())
+            else {
+                break;
+            };
+            let victim = parked.swap_remove(idx);
+            mux.release(1);
+            drop(victim);
+            note_reactor_eviction(evicted_other);
         }
 
         // Same sweep as the `epoll` loop: deadlines about once a second, draining or not, and
@@ -2712,24 +3270,32 @@ fn run_health_probe_listener(
                                     "starting: opening database and mounting storage",
                                 )
                                 .with_header("Retry-After", "5")
-                            } else if db_slot
+                            } else if let Some(db) = db_slot
                                 .get()
-                                .is_some_and(|db| db.is_multi_raft_apply_halted())
+                                .filter(|db| db.is_multi_raft_apply_halted())
                             {
                                 HttpResponse::error_json(
                                     503,
-                                    "not ready: Multi-Raft state-machine apply halted",
+                                    &crate::cluster::multi_raft::apply_halted_readiness_message(db),
                                 )
-                            } else if let Some(problem) = db_slot
-                                .get()
-                                .and_then(|db| db.audit_logger().checkpoint_problem())
+                            } else if let Some(reason) =
+                                db_slot.get().and_then(db_not_ready_reason)
+                            {
+                                HttpResponse::error_json(503, &format!("not ready: {reason}"))
+                            } else if let Some(reason) =
+                                db_slot.get().and_then(|db| db.write_fault_reason())
                             {
                                 HttpResponse::error_json(
                                     503,
-                                    &format!("not ready: audit ledger degraded: {problem}"),
+                                    &format!("not ready: writes refused: {reason}"),
                                 )
+                                .with_header("Retry-After", "10")
                             } else {
-                                HttpResponse::json(200, "{\"status\":\"ready\"}".into())
+                                let extra = db_slot
+                                    .get()
+                                    .map(db_ready_extra_fields)
+                                    .unwrap_or_default();
+                                HttpResponse::json(200, format!("{{\"status\":\"ready\"{extra}}}"))
                             }
                         }
                         _ => HttpResponse::error_json(
@@ -3639,21 +4205,25 @@ fn handle_health_probe_connection(
             } else if !ready.load(Ordering::Acquire) {
                 HttpResponse::error_json(503, "starting: opening database and mounting storage")
                     .with_header("Retry-After", "5")
-            } else if db_slot
+            } else if let Some(db) = db_slot
                 .get()
-                .is_some_and(|db| db.is_multi_raft_apply_halted())
-            {
-                HttpResponse::error_json(503, "not ready: Multi-Raft state-machine apply halted")
-            } else if let Some(problem) = db_slot
-                .get()
-                .and_then(|db| db.audit_logger().checkpoint_problem())
+                .filter(|db| db.is_multi_raft_apply_halted())
             {
                 HttpResponse::error_json(
                     503,
-                    &format!("not ready: audit ledger degraded: {problem}"),
+                    &crate::cluster::multi_raft::apply_halted_readiness_message(db),
                 )
+            } else if let Some(reason) = db_slot.get().and_then(db_not_ready_reason) {
+                HttpResponse::error_json(503, &format!("not ready: {reason}"))
+            } else if let Some(reason) = db_slot.get().and_then(|db| db.write_fault_reason()) {
+                HttpResponse::error_json(503, &format!("not ready: writes refused: {reason}"))
+                    .with_header("Retry-After", "10")
             } else {
-                HttpResponse::json(200, "{\"status\":\"ready\"}".into())
+                let extra = db_slot
+                    .get()
+                    .map(db_ready_extra_fields)
+                    .unwrap_or_default();
+                HttpResponse::json(200, format!("{{\"status\":\"ready\"{extra}}}"))
             }
         }
         _ => HttpResponse::error_json(404, "probe listener serves /healthz, /readyz, /metrics only"),
@@ -3684,6 +4254,23 @@ fn append_server_prometheus_metrics_with_role(
     if !body.contains("trajectdb_http_admission_queue_depth") {
         body.push_str(&http_admission_prometheus_metrics());
     }
+    if !body.contains("trajectdb_raft_peer_term_refused_total") {
+        body.push_str(&crate::cluster::multi_raft::raft_peer_trust_prometheus_metrics());
+    }
+    if !body.contains("trajectdb_multi_raft_peer_auth_mode")
+        && let Some(mode) = crate::cluster::multi_raft::multi_raft_peer_auth_mode_metric()
+    {
+        body.push_str(&format!(
+            "# HELP trajectdb_multi_raft_peer_auth_mode Peer authentication of this process's Multi-Raft listener (the active mode is 1)\n\
+             # TYPE trajectdb_multi_raft_peer_auth_mode gauge\n\
+             trajectdb_multi_raft_peer_auth_mode{{mode=\"{mode}\"}} 1\n"
+        ));
+    }
+    if !body.contains("trajectdb_process_fd_budget")
+        && let Some(budget) = crate::server::fd_budget_if_started()
+    {
+        body.push_str(&budget.prometheus_metrics());
+    }
     if !body.contains("trajectdb_component_ready") {
         let ready_val = if is_draining { 0 } else { 1 };
         body.push_str(&format!(
@@ -3709,8 +4296,15 @@ fn is_process_wide_engine_metric(name: &str) -> bool {
             | "trajectdb_column_cache_misses_total"
             | "trajectdb_column_cache_bytes"
             | "trajectdb_multi_raft_apply_errors_total"
+            | "trajectdb_multi_raft_apply_results_mismatch_total"
+            | "trajectdb_multi_raft_span_parts_legacy_batches_total"
+            | "trajectdb_raft_snapshot_install_refused_total"
     )
 }
+
+/// Counter of the audit ledger a mount writes to. Mounts opened with one `--audit-log-path`
+/// share one ledger and so one counter, which a multi-mount reader renders once per ledger.
+const AUDIT_APPEND_FAILURES_METRIC: &str = "trajectdb_audit_append_failures_total";
 
 /// Render Prometheus `/metrics` across all mounted logical shards of a stateless reader.
 /// A reader with a single mount keeps its unlabelled engine series. Otherwise every mount is
@@ -3721,7 +4315,8 @@ fn is_process_wide_engine_metric(name: &str) -> bool {
 /// change of serving replica does not make a series jump. `trajectdb_reader_replica_selected`
 /// marks the replica that currently serves reads. Every family keeps one `# TYPE` line, and
 /// process-wide families (column cache, kernel caps, governor, latency histogram, readiness)
-/// are emitted once.
+/// are emitted once. `trajectdb_audit_append_failures_total` is emitted once per audit ledger,
+/// labelled with the first mount that writes to it.
 pub fn render_reader_groups_prometheus_metrics(
     groups: &ReaderGroups,
     ids: &[usize],
@@ -3762,6 +4357,7 @@ pub fn render_reader_groups_prometheus_metrics(
     let mut families: HashMap<String, FamilyBuf> = HashMap::new();
     let mut selected_samples: Vec<String> = Vec::new();
     let mut process_wide_rendered = false;
+    let mut rendered_ledgers = std::collections::HashSet::new();
 
     for id in ids {
         let Some(group) = groups.get(id) else {
@@ -3788,10 +4384,15 @@ pub fn render_reader_groups_prometheus_metrics(
             };
             let emit_process_wide = !process_wide_rendered;
             process_wide_rendered = true;
+            // The audit failure counter belongs to the ledger, so it is rendered for the first
+            // mount of each ledger only; a sum over the scrape then counts each failure once.
+            let ledger = db.audit_logger().path();
+            let emit_ledger = ledger.as_os_str().is_empty() || rendered_ledgers.insert(ledger);
             render_reader_mount_samples(
                 &raw,
                 &labels,
                 emit_process_wide,
+                emit_ledger,
                 &mut family_order,
                 &mut families,
             );
@@ -3802,6 +4403,7 @@ pub fn render_reader_groups_prometheus_metrics(
         raw: &str,
         labels: &str,
         emit_process_wide: bool,
+        emit_ledger: bool,
         family_order: &mut Vec<String>,
         families: &mut HashMap<String, FamilyBuf>,
     ) {
@@ -3851,7 +4453,9 @@ pub fn render_reader_groups_prometheus_metrics(
                 .split(|c: char| c == '{' || c.is_ascii_whitespace())
                 .next()
                 .unwrap_or("");
-            if metric_name.is_empty() {
+            if metric_name.is_empty()
+                || (!emit_ledger && metric_name == AUDIT_APPEND_FAILURES_METRIC)
+            {
                 continue;
             }
             let entry = families.entry(metric_name.to_string()).or_insert_with(|| {
@@ -3916,6 +4520,8 @@ pub fn render_reader_groups_prometheus_metrics(
 }
 
 fn is_query_http_request(req: &HttpRequest) -> bool {
+    // The handler matches the decoded parameter name (`%71uery=` is `query=`).
+    let decoded_query = || crate::server::routes::parse_query_param(&req.query, "query");
     matches!(
         req.path.as_str(),
         "/api/v1/query" | "/api/v1/sql" | "/api/v1/flight/query" | "/clickhouse"
@@ -3924,7 +4530,8 @@ fn is_query_http_request(req: &HttpRequest) -> bool {
             || req
                 .query
                 .split('&')
-                .any(|kv| kv.starts_with("query=") || kv == "query")))
+                .any(|kv| kv.starts_with("query=") || kv == "query")
+            || decoded_query().is_some()))
 }
 
 /// Dispatch an HTTP request with optional multi-shard reader map (`X-TrajectDB-Target-Shard: <id>`).
@@ -3952,8 +4559,12 @@ pub fn handle_request_with_shards(
     )
 }
 
-fn decompress_req_body_in_place(req: &mut HttpRequest) -> Option<HttpResponse> {
+fn decompress_req_body_in_place(
+    req: &mut HttpRequest,
+    policy: &HttpSecurityPolicy,
+) -> Option<HttpResponse> {
     let ce_raw = req.headers.get("content-encoding").cloned()?;
+    policy.body_decompressions.fetch_add(1, Ordering::Relaxed);
     let raw_body = std::mem::take(&mut req.body);
     match decompress_http_request_body_owned(raw_body, &ce_raw, MAX_DECOMPRESSED_HTTP_BODY_BYTES) {
         Ok(decompressed) => {
@@ -3993,7 +4604,7 @@ fn handle_request_auth_then_decompress(
         // Public probe/UI GETs run as the anonymous principal and never read the body, so an
         // unauthenticated caller must not make the server inflate one (`TRA-100`). Drop it.
         discard_unread_req_body(req);
-    } else if let Some(err_resp) = decompress_req_body_in_place(req) {
+    } else if let Some(err_resp) = decompress_req_body_in_place(req, policy) {
         return err_resp;
     }
     crate::server::routes::handle_authenticated_request_with_replica_guard(
@@ -4005,6 +4616,54 @@ fn handle_request_auth_then_decompress(
 /// without applying a log entry. Untagged, non-replicated mounts retain their configured ID.
 pub fn reader_replica(id: usize, group: &ReaderGroup) -> Option<&TrajectDb> {
     select_reader_replica(id, &group.replicas, group.require_checkpoint).map(|(db, _)| db)
+}
+
+/// Age in milliseconds, measured at `now_ns`, of a reader checkpoint whose writer had applied
+/// every committed entry by `captured_ns`; `None` when the writer recorded no time. A time ahead
+/// of the local clock counts as age 0.
+pub(crate) fn checkpoint_age_ms(captured_ns: u64, now_ns: u64) -> Option<u64> {
+    if captured_ns == 0 {
+        None
+    } else {
+        Some(now_ns.saturating_sub(captured_ns) / 1_000_000)
+    }
+}
+
+/// JSON fields, each with a leading comma, that a ready `/readyz` answer for `db` appends to its
+/// object: `"span_ingest":"disabled"` and `"span_ingest_reason"` while the writer refuses every
+/// main WAL append because its database key ring is vault-only. The node stays ready, because
+/// reads and stores that do not use the main WAL keep working. Empty otherwise, so the usual
+/// answer is unchanged.
+pub fn db_ready_extra_fields(db: &TrajectDb) -> String {
+    match db.main_wal_writes_disabled_reason() {
+        Some(reason) => format!(
+            r#","span_ingest":"disabled","span_ingest_reason":{}"#,
+            crate::codec::json::JsonValue::String(reason.to_string()).to_canonical_string()
+        ),
+        None => String::new(),
+    }
+}
+
+/// Why `db` should report `/readyz` not ready, besides draining and startup: a degraded audit
+/// ledger, or saved OIDC settings that have kept failing to reload on a read-only node.
+pub fn db_not_ready_reason(db: &TrajectDb) -> Option<String> {
+    if let Some(problem) = db.audit_logger().checkpoint_problem() {
+        return Some(format!("audit ledger degraded: {problem}"));
+    }
+    db.oidc_settings_reload_degraded().then(|| {
+        "saved OIDC settings could not be reloaded; the settings in force are kept".to_string()
+    })
+}
+
+/// [`db_not_ready_reason`] for every mount of a stateless reader, naming the first logical shard
+/// (the `X-TrajectDB-Target-Shard` id) that has a problem. Every shard runs its own manifest
+/// tailer and audit ledger, so a problem on any of them makes the reader not ready.
+pub fn reader_groups_not_ready_reason(groups: &ReaderGroups, ids: &[usize]) -> Option<String> {
+    ids.iter().find_map(|id| {
+        groups.get(id)?.replicas.iter().find_map(|db| {
+            db_not_ready_reason(db).map(|reason| format!("shard {id}: {reason}"))
+        })
+    })
 }
 
 fn select_reader_replica(
@@ -4047,13 +4706,17 @@ fn dispatch_reader_request_auth_then_decompress<T>(
     let Some(map) = shard_dbs else {
         return handle_request_auth_then_decompress(default_db, req, policy);
     };
+    // The handler matches the decoded parameter name (`%71uery=` is `query=`).
+    let has_query_param =
+        || crate::server::routes::parse_query_param(&req.query, "query").is_some();
     let is_clickhouse_sql = req.path == "/"
         && (req.method == "POST"
             || (req.method == "GET"
-                && req
+                && (req
                     .query
                     .split('&')
-                    .any(|kv| kv.starts_with("query=") || kv == "query")));
+                    .any(|kv| kv.starts_with("query=") || kv == "query")
+                    || has_query_param())));
     let is_public_probe = req.method == "GET"
         && !is_clickhouse_sql
         && matches!(
@@ -4115,9 +4778,17 @@ fn dispatch_reader_request_auth_then_decompress<T>(
             return response;
         }
         if let Some(cp) = checkpoint {
-            return response
+            let response = response
                 .with_header("X-TrajectDB-Served-Shard", cp.shard_id.to_string())
                 .with_header("X-TrajectDB-Raft-Index", cp.applied_index.to_string());
+            // How long ago the writer had applied every committed entry this checkpoint holds.
+            // Absent when the writer did not record it (an earlier release, or no caught-up pass).
+            return match checkpoint_age_ms(cp.captured_ns, crate::model::ids::now_unix_nanos()) {
+                Some(age_ms) => {
+                    response.with_header("X-TrajectDB-Checkpoint-Age-Ms", age_ms.to_string())
+                }
+                None => response,
+            };
         }
         return response.with_header("X-TrajectDB-Served-Shard", id.to_string());
     }
@@ -4273,7 +4944,6 @@ fn serve_single_http_request(
         return false;
     }
     let is_keepalive_idle = conn.requests_served > 0;
-    let peer_ip = conn.peer_ip.as_str();
 
     // Read HTTP headers & raw body WITHOUT decompressing yet so rate limiting (when enabled)
     // and authentication both execute BEFORE any Content-Encoding decompression CPU/RAM is spent!
@@ -4293,6 +4963,8 @@ fn serve_single_http_request(
     conn.requests_served += 1;
 
     let mut req = parsed.req;
+    conn.note_request(&req);
+    let peer_ip = conn.peer_ip.as_str();
     let client_wants_keepalive = parsed.keep_alive
         && !shutdown.load(Ordering::Acquire)
         && !draining.load(Ordering::Acquire)
@@ -4314,11 +4986,19 @@ fn serve_single_http_request(
                 HttpResponse::error_json(503, "server draining for graceful shutdown")
                     .with_header("Retry-After", "5")
             } else if req.path == "/readyz" && db.is_multi_raft_apply_halted() {
-                HttpResponse::error_json(503, "not ready: Multi-Raft state-machine apply halted")
+                HttpResponse::error_json(
+                    503,
+                    &crate::cluster::multi_raft::apply_halted_readiness_message(db),
+                )
             } else if req.path == "/readyz"
                 && let Some(problem) = db.audit_logger().checkpoint_problem()
             {
                 HttpResponse::error_json(503, &format!("not ready: audit ledger degraded: {problem}"))
+            } else if req.path == "/readyz"
+                && let Some(reason) = db.write_fault_reason()
+            {
+                HttpResponse::error_json(503, &format!("not ready: writes refused: {reason}"))
+                    .with_header("Retry-After", "10")
             } else if req.method == "OPTIONS" {
                 HttpResponse::empty(204)
             } else {
@@ -4331,13 +5011,17 @@ fn serve_single_http_request(
                 {
                     // Key rate limiter by authenticated principal ONLY when verified; unauthenticated
                     // or garbage headers fall back strictly to `peer_ip` so header rotation cannot bypass limits!
+                    // The handler matches the decoded parameter name (`%71uery=` is `query=`).
+                    let has_query_param =
+                        || crate::server::routes::parse_query_param(&req.query, "query").is_some();
                     let is_clickhouse_sql = req.path == "/"
                         && (req.method == "POST"
                             || (req.method == "GET"
-                                && req
+                                && (req
                                     .query
                                     .split('&')
-                                    .any(|kv| kv.starts_with("query=") || kv == "query")));
+                                    .any(|kv| kv.starts_with("query=") || kv == "query")
+                                    || has_query_param())));
                     let supplied =
                         crate::server::routes::extract_supplied_api_key(&req, is_clickhouse_sql);
                     let rl_key_owned: String = db
@@ -4732,7 +5416,6 @@ pub(crate) fn check_cross_site_request_with_policy(
         return Ok(());
     }
 
-    let is_state_changing = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
     let origin_opt = req.headers.get("origin").map(String::as_str);
     let explicitly_allowed =
         origin_opt.is_some_and(|o| is_explicitly_allowed_cors_origin_with_policy(o, policy));
@@ -4771,35 +5454,47 @@ pub(crate) fn check_cross_site_request_with_policy(
         }
     }
 
-    // 4. Defense-in-depth on state-changing browser writes: reject `Sec-Fetch-Mode: no-cors` and
-    //    require a non-simple `Content-Type` (e.g. `application/json`) or custom header whenever
-    //    an `Origin` header is present so simple form/`text/plain` CSRF requests cannot mutate data.
-    if is_state_changing {
-        if let Some(sfm) = req.headers.get("sec-fetch-mode").map(String::as_str)
-            && sfm.trim().eq_ignore_ascii_case("no-cors")
-        {
+    // 4. Defense-in-depth on state-changing browser writes.
+    check_browser_write_proof(req, explicitly_allowed)
+}
+
+/// Defense-in-depth on state-changing browser writes, shared by standalone nodes and the
+/// coordinator. Call it only after the `Origin` header, when present, has been accepted.
+///
+/// A request whose method is not `GET`, `HEAD` or `OPTIONS` is refused when it carries
+/// `Sec-Fetch-Mode: no-cors`, or when it carries `Origin` without a non-simple `Content-Type`
+/// (e.g. `application/json`) or custom header. A same-origin `POST /` with no query string whose
+/// body parses as a read-only SQL statement passes. `explicitly_allowed` is true when `Origin`
+/// matched the operator allow-list; the read-only exception then does not apply.
+pub(crate) fn check_browser_write_proof(
+    req: &HttpRequest,
+    explicitly_allowed: bool,
+) -> std::result::Result<(), String> {
+    let is_state_changing = !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+    if !is_state_changing {
+        return Ok(());
+    }
+    if let Some(sfm) = req.headers.get("sec-fetch-mode").map(String::as_str)
+        && sfm.trim().eq_ignore_ascii_case("no-cors")
+    {
+        return Err("forbidden: no-cors state-changing browser request rejected".to_string());
+    }
+    if req.headers.contains_key("origin") && !has_non_simple_browser_write_proof(req) {
+        let is_same_origin_readonly_sql = !explicitly_allowed
+            && req.method == "POST"
+            && req.path == "/"
+            && req.query.trim().is_empty()
+            && std::str::from_utf8(&req.body)
+                .ok()
+                .and_then(|s| crate::query::parser::parse_query(s).ok())
+                .is_some_and(|stmt| crate::query::executor::is_read_only_sql_stmt(&stmt));
+        if !is_same_origin_readonly_sql {
             return Err(
-                "forbidden: no-cors state-changing browser request rejected".to_string(),
+                "forbidden: browser-Origin write requires non-simple Content-Type (e.g. application/json) or custom header (e.g. X-Requested-With)"
+                    .to_string(),
             );
         }
-        if origin_opt.is_some() && !has_non_simple_browser_write_proof(req) {
-            let is_same_origin_readonly_sql = !explicitly_allowed
-                && req.method == "POST"
-                && req.path == "/"
-                && req.query.trim().is_empty()
-                && std::str::from_utf8(&req.body)
-                    .ok()
-                    .and_then(|s| crate::query::parser::parse_query(s).ok())
-                    .is_some_and(|stmt| crate::query::executor::is_read_only_sql_stmt(&stmt));
-            if !is_same_origin_readonly_sql {
-                return Err(
-                    "forbidden: browser-Origin write requires non-simple Content-Type (e.g. application/json) or custom header (e.g. X-Requested-With)"
-                        .to_string(),
-                );
-            }
-        }
     }
-
     Ok(())
 }
 
@@ -5628,6 +6323,7 @@ mod p1_security_hardening_tests {
             cors_allow_origins: Vec::new(),
             serving_port: Some(4318),
             use_tls: false,
+            ..Default::default()
         };
         let host = Some("127.0.0.1:4318");
 
@@ -5672,6 +6368,7 @@ mod p1_security_hardening_tests {
             cors_allow_origins: vec!["http://localhost:3000".into()],
             serving_port: Some(4318),
             use_tls: false,
+            ..Default::default()
         };
         assert_eq!(
             allowed_cors_origin_with_policy(Some("http://localhost:3000"), host, true, &allow_policy),
@@ -5831,6 +6528,145 @@ mod p1_security_hardening_tests {
     }
 }
 
+/// TRA-364: the HTTP layer matches the ClickHouse `query` parameter by its decoded name, as the
+/// handler does, so `GET /?%71uery=...` is ClickHouse SQL everywhere.
+#[cfg(test)]
+mod tra364_decoded_query_name_tests {
+    use super::*;
+
+    fn get(query: &str, headers: &[(&str, &str)]) -> HttpRequest {
+        HttpRequest {
+            method: "GET".into(),
+            path: "/".into(),
+            query: query.into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    /// The Origin-less Sec-Fetch-Site check refuses a cross-site SQL `GET` named by an encoded
+    /// `query` parameter, and the query classification counts it. A bare `?query` is still the UI.
+    #[test]
+    fn csrf_check_and_query_classification_match_decoded_query_name() {
+        let policy =
+            HttpOriginPolicy::from_listener("127.0.0.1:4318".parse().unwrap(), false, &[], &[]);
+        let cross_site = [("host", "127.0.0.1:4318"), ("sec-fetch-site", "cross-site")];
+        for query in [
+            "query=SELECT%201",
+            "%71uery=SELECT%201",
+            "a=1&%71uery=SELECT%201",
+        ] {
+            let resp = policy
+                .validate_request(&get(query, &cross_site))
+                .expect_err(query);
+            assert_eq!(resp.status, 403, "{query}");
+            assert!(is_query_http_request(&get(query, &[])), "{query}");
+        }
+        for query in ["query", "", "x=1"] {
+            assert!(
+                matches!(policy.validate_request(&get(query, &cross_site)), Ok(None)),
+                "{query}"
+            );
+        }
+        assert!(!is_query_http_request(&get("x=1", &[])));
+    }
+
+    /// A multi-mount reader authenticates before it routes. For ClickHouse SQL named by an
+    /// encoded `query` parameter it reads `?password=`, as the handler does.
+    #[test]
+    fn reader_pre_auth_reads_password_for_encoded_query_name() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb_tra364_reader_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let open = |name: &str| {
+            let mut cfg = crate::engine::DbConfig::new(root.join(name));
+            cfg.api_keys = vec!["reader-key".into()];
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let mounts = HashMap::from([(0usize, open("a")), (1usize, open("b"))]);
+        let shard = [("x-trajectdb-target-shard", "0")];
+        for query in [
+            "query=SELECT%201&password=reader-key",
+            "%71uery=SELECT%201&password=reader-key",
+        ] {
+            let resp = handle_request_with_shards(&mounts[&0], Some(&mounts), &get(query, &shard));
+            assert_eq!(
+                resp.status,
+                200,
+                "{query}: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        // Control: without the password the request is refused.
+        let no_password = get("%71uery=SELECT%201", &shard);
+        let resp = handle_request_with_shards(&mounts[&0], Some(&mounts), &no_password);
+        assert_eq!(resp.status, 401);
+        drop(mounts);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod reader_audit_ledger_metric_tests {
+    use super::*;
+
+    fn count_samples(body: &str) -> usize {
+        body.lines()
+            .filter(|l| l.starts_with(AUDIT_APPEND_FAILURES_METRIC))
+            .count()
+    }
+
+    /// Mounts opened with one audit ledger path share one failure counter, so a multi-mount
+    /// reader renders `trajectdb_audit_append_failures_total` once for that ledger and a sum
+    /// over the scrape counts each failure once. Mounts with their own ledgers keep one series
+    /// each.
+    #[test]
+    fn shared_audit_ledger_counter_is_rendered_once_per_ledger() {
+        let root = std::env::temp_dir().join(format!(
+            "tdb_reader_audit_ledger_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shared = root.join("shared").join("events.jsonl");
+        let open = |name: &str, audit: Option<&std::path::Path>| {
+            let mut cfg = crate::engine::DbConfig::new(root.join(name));
+            cfg.audit_log_path = audit.map(std::path::Path::to_path_buf);
+            Arc::new(TrajectDb::open(cfg).unwrap())
+        };
+        let group = |db: Arc<TrajectDb>| ReaderGroup {
+            replicas: vec![db],
+            require_checkpoint: false,
+        };
+        let mut groups = ReaderGroups::new();
+        groups.insert(0, group(open("a", Some(shared.as_path()))));
+        groups.insert(1, group(open("b", Some(shared.as_path()))));
+        let body = render_reader_groups_prometheus_metrics(&groups, &[0, 1], false);
+        assert_eq!(count_samples(&body), 1, "{body}");
+
+        // Positive control: mounts on their own ledgers keep one series each.
+        let mut own = ReaderGroups::new();
+        own.insert(0, group(open("c", None)));
+        own.insert(1, group(open("d", None)));
+        let body = render_reader_groups_prometheus_metrics(&own, &[0, 1], false);
+        assert_eq!(count_samples(&body), 2, "{body}");
+
+        drop(groups);
+        drop(own);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 #[cfg(test)]
 mod http_admission_limit_tests {
     use super::*;
@@ -5843,9 +6679,11 @@ mod http_admission_limit_tests {
         assert_eq!(http_admission_limits(4 * GIB, 1 << 20, None, None), (32_768, 65_536));
         // 256 MiB: both defaults sit at their lower clamps.
         assert_eq!(http_admission_limits(GIB / 4, 1 << 20, None, None), (4_096, 4_096));
-        // Connections stay within 3/4 of the open-file limit, but never below 1,024.
+        // Connections stay within 3/4 of the open-file limit, also when that limit is small: a
+        // 256-descriptor limit gives at most 192, never a floor above what the process has.
         assert_eq!(http_admission_limits(4 * GIB, 8_192, None, None).1, 6_144);
-        assert_eq!(http_admission_limits(4 * GIB, 256, None, None).1, 1_024);
+        assert_eq!(http_admission_limits(4 * GIB, 1_024, None, None).1, 768);
+        assert_eq!(http_admission_limits(4 * GIB, 256, None, None).1, 192);
         // Explicit values win and are raised to the floors of 16 and 64.
         assert_eq!(http_admission_limits(4 * GIB, 8_192, Some(1), Some(1)), (16, 64));
         assert_eq!(
@@ -5878,6 +6716,46 @@ mod http_admission_limit_tests {
             http_admission_limits(64 * GIB, 65_536, None, None).1,
             49_152
         );
+    }
+
+    /// The default queue depth is a descriptor and memory bound: it never exceeds 3/4 of the
+    /// open-file limit, the serving share of the process descriptor budget or memory / 16 KiB,
+    /// even where that is below the 4,096 floor. Explicit depths still win.
+    #[test]
+    fn default_queue_depth_stays_within_descriptor_and_memory_shares() {
+        // A 1,024- or 256-descriptor limit caps the queue at the budget's serving share (720 and
+        // 180), which is below 3/4 of the limit, the connection cap (768 and 192). A queued
+        // request holds a serving permit, so a deeper default queue could never fill.
+        assert_eq!(http_admission_limits(4 * GIB, 1_024, None, None), (720, 768));
+        assert_eq!(http_admission_limits(4 * GIB, 256, None, None), (180, 192));
+        for nofile in [256, 1_024, 4_096, 65_536] {
+            let (queue, _) = http_admission_limits(4 * GIB, nofile, None, None);
+            assert!(queue <= crate::server::FdBudget::shares_for(nofile).0, "nofile {nofile}");
+            assert!(queue <= nofile * 3 / 4, "nofile {nofile}");
+        }
+        // Above about 1,280 descriptors 3/4 of the limit is the lower bound: 4,096 gives 3,072.
+        assert_eq!(http_admission_limits(4 * GIB, 4_096, None, None).0, 3_072);
+        // 32 MiB of memory: 16 KiB per queued item allows 2,048, below the 4,096 floor.
+        let small = 32 * 1024 * 1024;
+        assert_eq!(http_admission_limits(small, 1 << 20, None, None).0, 2_048);
+        // Under a 1 GiB cgroup limit the queue's buffers fit its memory share.
+        let budget = admission_memory_budget(64 * GIB, Some(GIB));
+        let (queue, _) = http_admission_limits(budget, 1 << 20, None, None);
+        assert!(queue as u64 * QUEUED_ITEM_BUFFER_BYTES <= budget);
+        // Never below 16, and explicit values are not capped by the defaults' shares.
+        assert_eq!(http_admission_limits(4 * GIB, 8, None, None).0, 16);
+        assert_eq!(http_admission_limits(4 * GIB, 256, Some(10_000), None).0, 10_000);
+    }
+
+    /// Sizing a listener reads the open-file limit and leaves it unchanged; only
+    /// `raise_open_file_limit`, which programs call, may change it.
+    #[test]
+    fn resolving_admission_limits_does_not_change_the_open_file_limit() {
+        let before = open_file_limit();
+        let (queue, conns) = resolve_http_admission_limits(None, None);
+        assert_eq!(open_file_limit(), before);
+        assert!(conns <= before.saturating_mul(3) / 4);
+        assert!(queue <= (before.saturating_mul(3) / 4).max(16));
     }
 
     /// TRA-394 A-8: `/metrics` carries the HTTP admission families once, and the counters move.
@@ -5920,7 +6798,7 @@ mod http_admission_limit_tests {
         let mut clients = Vec::new();
         for (client, server) in socket_pairs(3) {
             clients.push(client);
-            assert!(queue.try_push_new(server, "127.0.0.1".into()).is_ok());
+            assert!(queue.try_push_new(server, "127.0.0.1".into(), None).is_ok());
         }
         let (client, server) = socket_pairs(1).pop().unwrap();
         clients.push(client);
@@ -5929,6 +6807,8 @@ mod http_admission_limit_tests {
             peer_ip: "127.0.0.1".into(),
             requests_served: 1,
             idle_since: Instant::now(),
+            overload_aware: false,
+            fd_permit: None,
         });
         queue.close();
         assert!(matches!(queue.pop(), Some(WorkItem::Ready(_))));
@@ -5972,6 +6852,7 @@ mod http_admission_limit_tests {
             let item = WorkItem::New {
                 stream: server,
                 peer_ip: "127.0.0.1".into(),
+                fd_permit: None,
             };
             if queue.try_push(item).is_err() {
                 refused += 1;
@@ -5984,6 +6865,7 @@ mod http_admission_limit_tests {
         let item = WorkItem::New {
             stream: server,
             peer_ip: "127.0.0.1".into(),
+            fd_permit: None,
         };
         assert!(queue.try_push(item).is_ok(), "a popped slot must be reusable");
 
@@ -5992,7 +6874,7 @@ mod http_admission_limit_tests {
         let mut refused = 0;
         for (client, server) in socket_pairs(65) {
             clients.push(client);
-            if mux.register_new(server, "127.0.0.1".into()).is_err() {
+            if mux.register_new(server, "127.0.0.1".into(), None).is_err() {
                 refused += 1;
             }
         }
@@ -6003,9 +6885,535 @@ mod http_admission_limit_tests {
         let (client, server) = socket_pairs(1).pop().unwrap();
         clients.push(client);
         assert!(
-            mux.register_new(server, "127.0.0.1".into()).is_ok(),
+            mux.register_new(server, "127.0.0.1".into(), None).is_ok(),
             "a released slot must be reusable"
         );
+    }
+
+    /// A queued keep-alive request from an overload-aware connection expires after 2 s while the
+    /// queue keeps emptying and after 250 ms once a standing queue has persisted for 1 s. A
+    /// request from a connection that never sent the header keeps waiting.
+    #[cfg(unix)]
+    #[test]
+    fn ready_items_expire_by_sojourn_only_on_overload_aware_connections() {
+        let queue = WorkQueue::new(16);
+        let mut clients = Vec::new();
+        let mut push = |aware: bool| {
+            let (client, server) = socket_pairs(1).pop().unwrap();
+            clients.push(client);
+            queue.push_ready(KeepAliveConn {
+                reader: BufReader::new(MaybeTlsStream::Plain(server)),
+                peer_ip: "127.0.0.1".into(),
+                requests_served: 1,
+                idle_since: Instant::now(),
+                overload_aware: aware,
+                fd_permit: None,
+            });
+        };
+        push(true);
+        push(false);
+        let t0 = Instant::now();
+        // The queue was empty a moment ago, so the 2 s bound applies.
+        assert!(queue.drain_expired_ready_at(t0 + Duration::from_millis(500)).is_empty());
+        // After 1 s without emptying it is a standing queue: the 250 ms bound applies, and only
+        // the overload-aware request is taken.
+        let expired = queue.drain_expired_ready_at(t0 + Duration::from_millis(1_500));
+        assert_eq!(expired.len(), 1);
+        assert!(expired[0].overload_aware);
+        assert!(queue.drain_expired_ready_at(t0 + Duration::from_secs(60)).is_empty());
+        assert!(matches!(queue.pop(), Some(WorkItem::Ready(c)) if !c.overload_aware));
+        assert!(queue.is_empty());
+    }
+
+    /// The queue counts the overload-aware keep-alive requests it holds through every way in
+    /// and out, so the expiry scan can skip a queue that holds none of them.
+    #[cfg(unix)]
+    #[test]
+    fn queue_counts_overload_aware_ready_items_for_the_expiry_scan() {
+        let aware_count = |q: &WorkQueue| q.inner.lock().unwrap().queued_aware_ready;
+        let queue = WorkQueue::new(16);
+        let mut clients = Vec::new();
+        let mut conn = |aware: bool| {
+            let (client, server) = socket_pairs(1).pop().unwrap();
+            clients.push(client);
+            let mut c = keepalive_conn(server);
+            c.overload_aware = aware;
+            c
+        };
+
+        // Requests from clients that never sent the header are never counted or taken.
+        for _ in 0..3 {
+            queue.push_ready(conn(false));
+        }
+        assert_eq!(aware_count(&queue), 0);
+        let t0 = Instant::now();
+        assert!(queue.drain_expired_ready_at(t0 + Duration::from_secs(60)).is_empty());
+        assert_eq!(queue.inner.lock().unwrap().queue.len(), 3);
+
+        // Pushed through `push_ready` and `try_push`, given back by `pop` and by the expiry.
+        queue.push_ready(conn(true));
+        assert!(queue.try_push(WorkItem::Ready(conn(true))).is_ok());
+        assert_eq!(aware_count(&queue), 2);
+        for _ in 0..3 {
+            assert!(matches!(queue.pop(), Some(WorkItem::Ready(c)) if !c.overload_aware));
+        }
+        assert!(matches!(queue.pop(), Some(WorkItem::Ready(c)) if c.overload_aware));
+        assert_eq!(aware_count(&queue), 1);
+        let expired = queue.drain_expired_ready_at(Instant::now() + Duration::from_secs(60));
+        assert_eq!(expired.len(), 1);
+        assert_eq!(aware_count(&queue), 0);
+
+        // `close()` keeps queued keep-alive requests for the workers, and their count with them.
+        queue.push_ready(conn(true));
+        queue.close();
+        assert_eq!(aware_count(&queue), 1);
+        assert!(matches!(queue.pop(), Some(WorkItem::Ready(c)) if c.overload_aware));
+        assert_eq!(aware_count(&queue), 0);
+        assert!(queue.is_empty());
+    }
+
+    #[cfg(unix)]
+    fn keepalive_conn(server: TcpStream) -> KeepAliveConn {
+        KeepAliveConn {
+            reader: BufReader::new(MaybeTlsStream::Plain(server)),
+            peer_ip: "127.0.0.1".into(),
+            requests_served: 1,
+            idle_since: Instant::now(),
+            overload_aware: false,
+            fd_permit: None,
+        }
+    }
+
+    /// The per-IP pending cap is off by default; when set it refuses the next socket from a
+    /// full IP only, and a socket leaving the reactor gives its share back.
+    #[cfg(unix)]
+    #[test]
+    fn per_ip_pending_cap_is_opt_in_and_per_address() {
+        let mut clients = Vec::new();
+        let (mux, _wake_rx) = KeepAliveMux::new(1).unwrap();
+        for (client, server) in socket_pairs(10) {
+            clients.push(client);
+            assert!(mux.register_new(server, "127.0.0.2".into(), None).is_ok(), "no cap by default");
+        }
+        mux.inbox.lock().unwrap().clear();
+        mux.release(10);
+
+        mux.set_max_pending_per_ip(3);
+        let before = HTTP_ADMISSION_PER_IP_REFUSED.load(Ordering::Relaxed);
+        for (i, (client, server)) in socket_pairs(4).into_iter().enumerate() {
+            clients.push(client);
+            let res = mux.register_new(server, "127.0.0.2".into(), None);
+            assert_eq!(res.is_ok(), i < 3, "socket {i} from a capped IP");
+        }
+        assert!(HTTP_ADMISSION_PER_IP_REFUSED.load(Ordering::Relaxed) > before);
+        let (client, server) = socket_pairs(1).pop().unwrap();
+        clients.push(client);
+        assert!(
+            mux.register_new(server, "127.0.0.3".into(), None).is_ok(),
+            "another IP is unaffected"
+        );
+        // Entries leaving the reactor return their shares.
+        mux.inbox.lock().unwrap().clear();
+        mux.release(4);
+        assert!(mux.pending_per_ip.lock().unwrap().is_empty());
+        let (client, server) = socket_pairs(1).pop().unwrap();
+        clients.push(client);
+        assert!(mux.register_new(server, "127.0.0.2".into(), None).is_ok());
+    }
+
+    /// Victim order: a socket with no request bytes, then a keep-alive connection idle at least
+    /// 1 s, and only then the newest keep-alive connection.
+    #[cfg(unix)]
+    #[test]
+    fn eviction_prefers_zero_byte_sockets_then_long_idle_keepalive() {
+        let mut pairs = socket_pairs(4);
+        let now = Instant::now();
+        let entry = |conn: MuxConn, idle: Duration| MuxEntry {
+            conn,
+            parked_at: now - idle,
+            deadline: KEEPALIVE_IDLE_TIMEOUT,
+            _ip_slot: None,
+        };
+        let (_c0, s0) = pairs.pop().unwrap();
+        let (_c1, s1) = pairs.pop().unwrap();
+        let (_c2, s2) = pairs.pop().unwrap();
+        let (_c3, s3) = pairs.pop().unwrap();
+        let entries = [
+            entry(MuxConn::KeepAlive(keepalive_conn(s0)), Duration::from_millis(100)),
+            entry(MuxConn::KeepAlive(keepalive_conn(s1)), Duration::from_secs(5)),
+            entry(
+                MuxConn::New {
+                    stream: s2,
+                    peer_ip: "127.0.0.1".into(),
+                    fd_permit: None,
+                },
+                Duration::from_millis(10),
+            ),
+            entry(MuxConn::KeepAlive(keepalive_conn(s3)), Duration::from_millis(0)),
+        ];
+        assert_eq!(pick_eviction_victim(entries.iter().enumerate(), now), Some((2, true)));
+        let no_new = [0usize, 1, 3];
+        assert_eq!(
+            pick_eviction_victim(no_new.iter().map(|&i| (i, &entries[i])), now),
+            Some((1, true))
+        );
+        let fresh_only = [0usize, 3];
+        assert_eq!(
+            pick_eviction_victim(fresh_only.iter().map(|&i| (i, &entries[i])), now),
+            Some((3, false)),
+            "with no other victim, the connection whose park went over the cap is closed"
+        );
+    }
+
+    /// A full reactor keeps a keep-alive connection that is parked again after a response and
+    /// closes the oldest socket that has sent nothing instead.
+    #[cfg(unix)]
+    #[test]
+    fn full_reactor_evicts_a_zero_byte_socket_for_a_keepalive_park() {
+        let (mux, wake_rx) = KeepAliveMux::new(64).unwrap();
+        let queue = Arc::new(WorkQueue::new(16));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
+        let reactor = {
+            let (m, q, s, d) = (mux.clone(), queue.clone(), shutdown.clone(), draining.clone());
+            thread::spawn(move || run_keepalive_mux(m, wake_rx, q, None, s, d))
+        };
+        // Each parked socket holds a share of its own descriptor budget.
+        let budget: &'static crate::server::FdBudget =
+            Box::leak(Box::new(crate::server::FdBudget::new(1_024)));
+        let mut zero_byte_clients = Vec::new();
+        for (client, server) in socket_pairs(64) {
+            zero_byte_clients.push(client);
+            let permit = budget.try_acquire().expect("descriptor permit");
+            assert!(mux.register_new(server, "127.0.0.2".into(), Some(permit)).is_ok());
+            // Distinct parked_at values so the first socket is the oldest.
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(budget.in_use(), 64);
+        let (mut ka_client, ka_server) = socket_pairs(1).pop().unwrap();
+        let evicted_before = HTTP_ADMISSION_EVICTED.load(Ordering::Relaxed);
+        mux.park(keepalive_conn(ka_server));
+
+        // The oldest zero-byte socket is closed: its client reads EOF.
+        let oldest = &zero_byte_clients[0];
+        oldest.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!((&*oldest).read(&mut buf).unwrap(), 0, "the oldest zero-byte socket is evicted");
+        // The reactor counts the eviction just after it closes the socket, so the client can
+        // read EOF before the count moves; wait for it, as for the descriptor share below.
+        let start = Instant::now();
+        while HTTP_ADMISSION_EVICTED.load(Ordering::Relaxed) <= evicted_before {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the eviction was never counted: {} evicted, {evicted_before} before the park",
+                HTTP_ADMISSION_EVICTED.load(Ordering::Relaxed)
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(mux.tracked_count.load(Ordering::Acquire), 64);
+        // The share is given back just after the socket closes.
+        let start = Instant::now();
+        while budget.in_use() != 63 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the evicted socket kept its descriptor share: {} in use",
+                budget.in_use()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // The keep-alive connection is still parked: its next request reaches the queue.
+        ka_client.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+        let start = Instant::now();
+        while queue.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(5), "keep-alive request never queued");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(queue.pop(), Some(WorkItem::Ready(_))));
+
+        shutdown.store(true, Ordering::Release);
+        mux.wake();
+        reactor.join().unwrap();
+    }
+
+    /// A new connection keeps its descriptor budget share in the reactor and the admission
+    /// queue, gets it back with the socket when either refuses it or when its queue wait expires,
+    /// and gives it back only when the socket is dropped (served, answered `503`, or closed at
+    /// shutdown).
+    #[cfg(unix)]
+    #[test]
+    fn descriptor_permits_stay_with_the_socket_until_it_closes() {
+        let budget: &'static crate::server::FdBudget =
+            Box::leak(Box::new(crate::server::FdBudget::new(1_024)));
+        let permit = || Some(budget.try_acquire().expect("descriptor permit"));
+        let mut clients = Vec::new();
+
+        // Reactor: 64 parked sockets hold 64 shares; the refused 65th comes back with its own.
+        let (mux, _wake_rx) = KeepAliveMux::new(1).unwrap();
+        for (client, server) in socket_pairs(64) {
+            clients.push(client);
+            assert!(mux.register_new(server, "127.0.0.1".into(), permit()).is_ok());
+        }
+        assert_eq!(budget.in_use(), 64);
+        let (client, server) = socket_pairs(1).pop().unwrap();
+        clients.push(client);
+        let Err(refused) = mux.register_new(server, "127.0.0.1".into(), permit()) else {
+            panic!("a full reactor must hand the socket back");
+        };
+        assert!(refused.1.is_some(), "the refused socket keeps its share for its 503");
+        assert_eq!(budget.in_use(), 65);
+        drop(refused);
+        assert_eq!(budget.in_use(), 64);
+        // Entries leaving the reactor give their shares back.
+        let parked: Vec<MuxEntry> = mux.inbox.lock().unwrap().drain(..).collect();
+        mux.release(parked.len());
+        drop(parked);
+        assert_eq!(budget.in_use(), 0);
+
+        // Queue: an expired new connection is handed out with its share for the 503.
+        let queue = WorkQueue::new(16);
+        for (client, server) in socket_pairs(3) {
+            clients.push(client);
+            assert!(queue.try_push_new(server, "127.0.0.1".into(), permit()).is_ok());
+        }
+        assert_eq!(budget.in_use(), 3);
+        let expired = queue.drain_expired_new(Duration::ZERO);
+        assert_eq!(expired.len(), 3);
+        assert!(expired.iter().all(|(_, p)| p.is_some()));
+        assert_eq!(budget.in_use(), 3, "expired connections keep their shares until answered");
+        drop(expired);
+        assert_eq!(budget.in_use(), 0);
+
+        // A keep-alive connection carries its share through the queue; close() drops the queued
+        // new connections and their shares at once.
+        for (client, server) in socket_pairs(2) {
+            clients.push(client);
+            assert!(queue.try_push_new(server, "127.0.0.1".into(), permit()).is_ok());
+        }
+        let (client, server) = socket_pairs(1).pop().unwrap();
+        clients.push(client);
+        let mut conn = keepalive_conn(server);
+        conn.fd_permit = permit();
+        queue.push_ready(conn);
+        assert_eq!(budget.in_use(), 3);
+        queue.close();
+        assert_eq!(budget.in_use(), 1);
+        let ready = queue.pop();
+        assert!(matches!(&ready, Some(WorkItem::Ready(c)) if c.fd_permit.is_some()));
+        assert_eq!(budget.in_use(), 1, "a popped connection keeps its share while it is served");
+        drop(ready);
+        assert_eq!(budget.in_use(), 0);
+
+        // A full queue hands a new connection back with its share.
+        let full = WorkQueue::new(16);
+        for (client, server) in socket_pairs(16) {
+            clients.push(client);
+            assert!(full.try_push_new(server, "127.0.0.1".into(), None).is_ok());
+        }
+        let (client, server) = socket_pairs(1).pop().unwrap();
+        clients.push(client);
+        let Err((_stream, refused_permit)) = full.try_push_new(server, "127.0.0.1".into(), permit())
+        else {
+            panic!("a full queue must hand the connection back");
+        };
+        assert!(refused_permit.is_some());
+        drop(refused_permit);
+        assert_eq!(budget.in_use(), 0);
+    }
+
+    /// Everything a client reads until the server closes the socket.
+    #[cfg(unix)]
+    fn read_until_closed(client: &TcpStream) -> String {
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut raw = Vec::new();
+        let mut reader = client;
+        let _ = reader.read_to_end(&mut raw);
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    /// The JSON body of a raw HTTP response.
+    #[cfg(unix)]
+    fn response_json(raw: &str) -> crate::codec::json::JsonValue {
+        let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+        crate::codec::json::parse(body).unwrap_or_else(|e| panic!("{e}: {raw}"))
+    }
+
+    /// Every admission `503` body carries `"reason": "overloaded"` and a `retry_after_ms` of
+    /// 1000 next to its message, so a coordinator that forwards only the body can still give
+    /// its client `Retry-After`.
+    #[test]
+    fn admission_503_body_and_response_carry_the_retry_hint() {
+        let v = crate::codec::json::parse(&admission_503_body("server overloaded: admission queue full"))
+            .expect("JSON body");
+        assert_eq!(
+            v.get("error").and_then(|x| x.as_str()),
+            Some("server overloaded: admission queue full")
+        );
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("overloaded"));
+        assert_eq!(v.get("retry_after_ms").and_then(|x| x.as_u64()), Some(1_000));
+        let resp = admission_503_response("coordinator overloaded: admission queue timeout");
+        assert_eq!(resp.status, 503);
+        let header = |name: &str| {
+            resp.extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(header("Retry-After").as_deref(), Some("1"));
+        assert_eq!(header(OVERLOADED_HEADER).as_deref(), Some("admission"));
+        assert!(String::from_utf8_lossy(&resp.body).contains("admission queue timeout"));
+    }
+
+    /// The overflow pool's `503` gives the descriptor budget share back once the socket is
+    /// closed, for a new connection and for a keep-alive connection, and the client reads the
+    /// whole admission `503` with its retry hint first.
+    #[cfg(unix)]
+    #[test]
+    fn overflow_503_answers_and_gives_the_descriptor_share_back() {
+        let budget: &'static crate::server::FdBudget =
+            Box::leak(Box::new(crate::server::FdBudget::new(1_024)));
+
+        // A new connection refused at the descriptor budget, the queue or the reactor cap.
+        let (mut client, server) = socket_pairs(1).pop().unwrap();
+        client.write_all(b"GET /api/v1/query HTTP/1.1\r\n\r\n").unwrap();
+        let permit = budget.try_acquire().expect("descriptor permit");
+        assert_eq!(budget.in_use(), 1);
+        answer_overflow_503(
+            OverflowItem::New(server, Some(permit)),
+            None,
+            "server overloaded: admission queue full",
+        );
+        assert_eq!(budget.in_use(), 0, "the share is given back once the 503 is sent");
+        let raw = read_until_closed(&client);
+        assert!(raw.starts_with("HTTP/1.1 503"), "{raw}");
+        assert!(raw.contains("Retry-After: 1\r\n"), "{raw}");
+        assert!(raw.contains("X-TrajectDB-Overloaded: admission\r\n"), "{raw}");
+        let v = response_json(&raw);
+        assert_eq!(v.get("retry_after_ms").and_then(|x| x.as_u64()), Some(1_000));
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("overloaded"));
+
+        // A keep-alive connection whose next request found the queue full or waited too long.
+        let (client, server) = socket_pairs(1).pop().unwrap();
+        let mut conn = keepalive_conn(server);
+        conn.fd_permit = Some(budget.try_acquire().expect("descriptor permit"));
+        assert_eq!(budget.in_use(), 1);
+        answer_overflow_503(
+            OverflowItem::Ready(conn),
+            None,
+            "server overloaded: admission queue timeout",
+        );
+        assert_eq!(budget.in_use(), 0);
+        let raw = read_until_closed(&client);
+        assert!(raw.starts_with("HTTP/1.1 503"), "{raw}");
+        assert!(raw.contains("admission queue timeout"), "{raw}");
+    }
+
+    /// A new socket parked in the reactor that never sends a byte is closed by the deadline
+    /// sweep, and its descriptor budget share comes back with it.
+    #[cfg(unix)]
+    #[test]
+    fn reactor_deadline_sweep_gives_the_descriptor_share_back() {
+        let budget: &'static crate::server::FdBudget =
+            Box::leak(Box::new(crate::server::FdBudget::new(1_024)));
+        let (mux, wake_rx) = KeepAliveMux::new(64).unwrap();
+        let queue = Arc::new(WorkQueue::new(16));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
+        let reactor = {
+            let (m, q, s, d) = (mux.clone(), queue.clone(), shutdown.clone(), draining.clone());
+            thread::spawn(move || run_keepalive_mux(m, wake_rx, q, None, s, d))
+        };
+        let (client, server) = socket_pairs(1).pop().unwrap();
+        // Park it as `register_new` does, with a deadline that has already passed.
+        assert!(mux.try_reserve());
+        mux.inbox.lock().unwrap().push_back(MuxEntry {
+            conn: MuxConn::New {
+                stream: server,
+                peer_ip: "127.0.0.1".into(),
+                fd_permit: Some(budget.try_acquire().expect("descriptor permit")),
+            },
+            parked_at: Instant::now(),
+            deadline: Duration::ZERO,
+            _ip_slot: None,
+        });
+        mux.wake();
+        assert_eq!(budget.in_use(), 1);
+        // The sweep runs about once a second.
+        let start = Instant::now();
+        while budget.in_use() != 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the expired socket kept its descriptor share"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(read_until_closed(&client).is_empty(), "closed without a response");
+        assert!(queue.is_empty(), "an expired socket never reaches a worker");
+        // The `poll(2)` reactor releases its slots just after it closes the sockets.
+        while mux.tracked_count.load(Ordering::Acquire) != 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "the reactor kept the slot");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        shutdown.store(true, Ordering::Release);
+        mux.wake();
+        reactor.join().unwrap();
+    }
+
+    /// A worker that panics while serving a connection gives the connection's descriptor budget
+    /// share back as it unwinds, because the share lives inside the connection the worker owns.
+    #[cfg(unix)]
+    #[test]
+    fn worker_panic_gives_the_descriptor_share_back() {
+        let budget: &'static crate::server::FdBudget =
+            Box::leak(Box::new(crate::server::FdBudget::new(1_024)));
+        let (client, server) = socket_pairs(1).pop().unwrap();
+        let mut conn = keepalive_conn(server);
+        conn.fd_permit = Some(budget.try_acquire().expect("descriptor permit"));
+        let item = WorkItem::Ready(conn);
+        assert_eq!(budget.in_use(), 1);
+        // The same shape as the worker loop: the item moves into a `catch_unwind` closure.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let WorkItem::Ready(conn) = item else {
+                return;
+            };
+            let _serving = conn;
+            panic!("request handler panicked");
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(budget.in_use(), 0, "the panicking worker kept the descriptor share");
+        assert!(read_until_closed(&client).is_empty(), "the socket is closed");
+    }
+
+    /// The flag follows the last request on the connection.
+    #[cfg(unix)]
+    #[test]
+    fn overload_aware_flag_follows_the_request_header() {
+        let (_client, server) = socket_pairs(1).pop().unwrap();
+        let mut conn = KeepAliveConn {
+            reader: BufReader::new(MaybeTlsStream::Plain(server)),
+            peer_ip: "127.0.0.1".into(),
+            requests_served: 0,
+            idle_since: Instant::now(),
+            overload_aware: false,
+            fd_permit: None,
+        };
+        let mut req = HttpRequest {
+            method: "GET".into(),
+            path: "/health".into(),
+            query: String::new(),
+            headers: Default::default(),
+            body: Vec::new(),
+        };
+        req.headers
+            .insert(OVERLOAD_AWARE_HEADER.to_string(), "1".to_string());
+        conn.note_request(&req);
+        assert!(conn.overload_aware);
+        req.headers.remove(OVERLOAD_AWARE_HEADER);
+        conn.note_request(&req);
+        assert!(!conn.overload_aware);
     }
 }
 
@@ -6156,6 +7564,8 @@ mod non_unix_listener_tests {
             peer_ip: "127.0.0.1".into(),
             requests_served: 0,
             idle_since: Instant::now(),
+            overload_aware: false,
+            fd_permit: None,
         };
         // A new connection gets the header deadline.
         assert_eq!(

@@ -800,7 +800,13 @@ fn test_03_multi_raft_shared_db_snapshot_isolation_and_score_quorum_replication(
     drop(shared_dbs.remove(lag_idx));
 
     router
-        .propose_delete_by_filter_quorum(0, Some(s0_delete.to_hex()), None, Duration::from_secs(5))
+        .propose_delete_by_filter_quorum(
+            0,
+            Some(s0_delete.to_hex()),
+            None,
+            None,
+            Duration::from_secs(5),
+        )
         .expect("delete s0_delete on shard 0");
     let sc0_extra = EvalScore::from_json(
         &json::parse(&format!(

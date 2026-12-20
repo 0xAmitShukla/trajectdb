@@ -19,15 +19,10 @@ impl TrajectDb {
                     return Ok(0);
                 }
                 let pins = self.branches.pinned_segment_refcounts();
-                let barriers = self.active_iceberg_watermark_barriers();
-                allow_reconcile &=
-                    barriers.is_empty() && db.span_memtable.is_empty() && pins.is_empty();
-                let plan = db.columnar.plan_hot_merge_with_barriers(
-                    true,
-                    allow_reconcile,
-                    |id| pins.contains_key(&id),
-                    &barriers,
-                )?;
+                allow_reconcile &= db.span_memtable.is_empty() && pins.is_empty();
+                let plan = db
+                    .columnar
+                    .plan_hot_merge(true, allow_reconcile, |id| pins.contains_key(&id))?;
                 (plan, db.data_generation.load(Ordering::Acquire))
             };
             let report = plan.report;
@@ -52,17 +47,13 @@ impl TrajectDb {
                 return Ok(0);
             }
             let pins = self.branches.pinned_segment_refcounts();
-            let current_barriers = self.active_iceberg_watermark_barriers();
-            let barriers_conflict = plan.has_barrier_conflict(&current_barriers);
-            let full_still_valid = current_barriers.is_empty()
-                && pins.is_empty()
+            let full_still_valid = pins.is_empty()
                 && output.inputs.len() == db.columnar.segments.len()
                 && !db.columnar.has_pending_cold()
                 && db.span_memtable.is_empty()
                 && db.flushing_span_memtable.is_empty()
                 && generation == db.data_generation.load(Ordering::Acquire);
-            if barriers_conflict
-                || !output.inputs_current(&db.columnar, |id| pins.contains_key(&id))
+            if !output.inputs_current(&db.columnar, |id| pins.contains_key(&id))
                 || (report.fully_reconciled && !full_still_valid)
             {
                 // This candidate may have dropped a winning tombstone. A
@@ -253,8 +244,20 @@ impl TrajectDb {
                 &stage.0.join("vectors.thnsw"),
                 keys.as_ref(),
             )?;
+            // The rebuilt sketches follow the current sketch input rule.
+            fs::write(
+                stage.0.join(SKETCH_INPUT_STAMP_FILE),
+                sketch_input_stamp(&stage.0.join("vectors.thnsw"))?,
+            )?;
             fs::write(stage.0.join("watermark.lsn"), format!("{watermark}\n"))?;
 
+            // Spans whose winning row is a delete, before the tombstones and the journal (which
+            // also lists updated spans) are merged in. Their IDs leave the update delta below.
+            let erased = if ivf.is_some() {
+                rebuilt.excluded.clone()
+            } else {
+                HashSet::new()
+            };
             rebuilt.excluded.extend(tombstones);
             let current_path = dir.join("vectors.tivf");
             let before = IvfVectorIndex::file_fingerprint(&current_path).ok();
@@ -266,6 +269,11 @@ impl TrajectDb {
                     rebuilt.excluded.extend(journal.excluded_ids);
                     traces.extend(journal.excluded_traces);
                 }
+                // A remote `.tivf` cannot be compacted locally. With exclusions it is detached
+                // fail-closed (`Detach`), after the excluded IDs are masked and journaled under
+                // the write lock below so that attaching it again masks them. As in
+                // `reconcile_ivf_index_excluding`, it is detached also when that journal write
+                // fails; the failure is logged with the detach warning.
                 if prev.summary().is_remote {
                     if !rebuilt.excluded.is_empty() || !traces.is_empty() {
                         update = IvfUpdate::Detach;
@@ -293,13 +301,56 @@ impl TrajectDb {
                 .indexes
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if let Some(prev) = &ivf {
+            // `Some` once the IDs excluded from a remote index were journaled (or that failed).
+            let mut journaled = None;
+            // `Keep` means the local file was scanned and holds none of these ids or traces (or
+            // there were none), so masking them would hide nothing and only inflate
+            // `masked_vectors` and `needs_rebuild`.
+            if let Some(prev) = &ivf
+                && !matches!(update, IvfUpdate::Keep)
+            {
                 prev.mark_deleted_packed(&rebuilt.excluded);
                 prev.mark_deleted_traces(&traces);
+                if prev.summary().is_remote && !self.read_only {
+                    journaled = Some(journal_remote_ivf_exclusions(
+                        &root,
+                        &rebuilt.excluded,
+                        &traces,
+                        keys.as_ref(),
+                    ));
+                }
             }
             let next_ivf = match update {
                 IvfUpdate::Keep => ivf,
-                IvfUpdate::Detach => None,
+                IvfUpdate::Detach => {
+                    // A remote file cannot be compacted here. Vector search reports why it
+                    // answers from HNSW, and `require_index` refuses instead. The detach happens
+                    // also when the journal write failed (fail-closed).
+                    note_ivf_dropped(&db.config.data_dir, IVF_REASON_REMOTE_DETACHED);
+                    // Only a journal written here makes attaching the object again safe.
+                    let reattach = if matches!(journaled, Some(Ok(()))) {
+                        "The excluded IDs are journaled in ivf_exclusions_remote.bin, so \
+                         attaching this object again masks them; if that journal was lost or \
+                         deletes ran on an earlier release, build a new index instead"
+                    } else {
+                        "Do not attach the detached object again: it still holds the deleted \
+                         vectors and can serve them"
+                    };
+                    eprintln!(
+                        "[trajectdb] warning: VACUUM detached the remote IVF vector index because \
+                         deletes or updates must exclude vectors from it; vector search answers \
+                         from HNSW until a new IVF index is built, or an index built after these \
+                         deletes is attached. {reattach}"
+                    );
+                    if let Some(Err(e)) = &journaled {
+                        eprintln!(
+                            "[trajectdb] warning: could not journal the vectors excluded from the \
+                             remote IVF vector index VACUUM detached ({e}); attaching that object \
+                             again can serve them"
+                        );
+                    }
+                    None
+                }
                 IvfUpdate::Remove => {
                     fs::remove_file(&current_path)?;
                     let _ = clear_ivf_exclusions(&root);
@@ -326,6 +377,21 @@ impl TrajectDb {
                 rebuilt.vector.len() >= MAX_AUTO_SKETCH_HNSW_NODES,
                 Ordering::Relaxed,
             );
+            // Updated spans whose vector the IVF index cannot return stay scored from HNSW or the
+            // explicit-vector sidecar (not only HNSW), also after compaction removes their old
+            // vector from the file. Erased spans are dropped first, since a linked record can keep
+            // a vector under their ID in HNSW.
+            let carried_delta = std::mem::take(&mut indexes.ivf_delta);
+            let carried_vectors = std::mem::take(&mut indexes.ivf_delta_vectors);
+            let (ivf_delta, ivf_delta_vectors) = super::ivf_delta::retain_after_rebuild(
+                carried_delta,
+                carried_vectors,
+                &erased,
+                &traces,
+                next_ivf.as_deref(),
+                &rebuilt.vector,
+                false,
+            );
             let old = std::mem::replace(
                 &mut *indexes,
                 SecondaryIndexes {
@@ -334,12 +400,20 @@ impl TrajectDb {
                     vector: rebuilt.vector,
                     ivf_vector: next_ivf,
                     ivf_covered_segments: coverage,
+                    sketches_current: true,
+                    ivf_delta,
+                    ivf_delta_vectors,
                     dirty: true,
                 },
             );
             db.data_generation.fetch_add(1, Ordering::Release);
             // The watermark must never advance ahead of either backing file.
-            for file in ["fulltext.tidx", "vectors.thnsw", "watermark.lsn"] {
+            for file in [
+                "fulltext.tidx",
+                "vectors.thnsw",
+                SKETCH_INPUT_STAMP_FILE,
+                "watermark.lsn",
+            ] {
                 fs::rename(stage.0.join(file), dir.join(file))?;
             }
             crate::storage::kernel_io::sync_dir(dir)?;

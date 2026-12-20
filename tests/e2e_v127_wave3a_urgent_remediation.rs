@@ -161,6 +161,23 @@ fn skip_block_info(s: &mut TcpStream) {
     }
 }
 
+/// Skip a Server::ProfileEvents payload: an uncompressed 0-row block that carries the
+/// ClickHouse sample column header (name, type and, from rev 54454, a custom-serialization byte).
+fn skip_profile_events_block(s: &mut TcpStream, rev: u64) {
+    let _tbl = read_ch_string(s, 256).unwrap();
+    skip_block_info(s);
+    let ncols = read_varint(s).unwrap();
+    let _nrows = read_varint(s).unwrap();
+    for _ in 0..ncols {
+        let _name = read_ch_string(s, 4096).unwrap();
+        let _ty = read_ch_string(s, 4096).unwrap();
+        if rev >= 54454 {
+            let mut cs = [0u8; 1];
+            s.read_exact(&mut cs).unwrap();
+        }
+    }
+}
+
 fn ch_tcp_insert_raw_single_col(
     addr: &str,
     table: &str,
@@ -257,12 +274,7 @@ fn ch_tcp_insert_raw_single_col(
                     let _ = read_varint(&mut s).unwrap();
                 }
             }
-            14 => {
-                let _tbl = read_ch_string(&mut s, 256).unwrap();
-                skip_block_info(&mut s);
-                let _ = read_varint(&mut s).unwrap();
-                let _ = read_varint(&mut s).unwrap();
-            }
+            14 => skip_profile_events_block(&mut s, rev),
             other => return Err(format!("unexpected packet {other}")),
         }
     }

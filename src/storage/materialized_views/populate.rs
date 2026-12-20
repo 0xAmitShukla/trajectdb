@@ -4,11 +4,22 @@ use super::*;
 use crate::query::executor::QueryExecutionContext;
 use crate::storage::stateless_ingest::span_memory_bytes;
 use std::sync::{Condvar, Mutex, MutexGuard};
+use std::thread::ThreadId;
 
 #[derive(Default)]
 struct GateCounters {
     readers: usize,
     writer: bool,
+    /// Cuts waiting for the readers to leave. While one waits, new readers wait as well.
+    waiting_cuts: usize,
+    /// Reads held, per acquiring thread.
+    holders: HashMap<ThreadId, usize>,
+}
+
+impl GateCounters {
+    fn idle(&self) -> bool {
+        self.readers == 0 && !self.writer && self.waiting_cuts == 0
+    }
 }
 
 #[derive(Default)]
@@ -23,6 +34,8 @@ pub(super) struct Populations {
 pub(crate) struct SourceWriteGuard<'a> {
     populations: &'a Populations,
     source: MvSourceTable,
+    /// The thread that took the read. The guard may be dropped on another thread.
+    thread: ThreadId,
 }
 
 impl Drop for SourceWriteGuard<'_> {
@@ -31,7 +44,13 @@ impl Drop for SourceWriteGuard<'_> {
             && let Some(c) = map.get_mut(&self.source)
         {
             c.readers = c.readers.saturating_sub(1);
-            if c.readers == 0 && !c.writer {
+            if let Some(held) = c.holders.get_mut(&self.thread) {
+                *held = held.saturating_sub(1);
+                if *held == 0 {
+                    c.holders.remove(&self.thread);
+                }
+            }
+            if c.idle() {
                 map.remove(&self.source);
             }
             self.populations.gate_cv.notify_all();
@@ -50,7 +69,7 @@ impl Drop for SourceCutGuard<'_> {
             && let Some(c) = map.get_mut(&self.source)
         {
             c.writer = false;
-            if c.readers == 0 {
+            if c.idle() {
                 map.remove(&self.source);
             }
             self.populations.gate_cv.notify_all();
@@ -91,30 +110,47 @@ impl Populations {
         }
     }
 
+    /// A writer waits while a cut holds the source or waits for it. A thread that already
+    /// holds a read on the source does not wait for a waiting cut: that cut cannot go ahead
+    /// before the thread's first read is released, so waiting would deadlock.
     fn acquire_read(&self, source: &MvSourceTable) -> Result<SourceWriteGuard<'_>> {
         let key = Self::normalize_source(source);
+        let thread = std::thread::current().id();
         let mut map = self
             .gates
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        while map.get(&key).is_some_and(|c| c.writer) {
+        while map.get(&key).is_some_and(|c| {
+            c.writer || (c.waiting_cuts > 0 && !c.holders.contains_key(&thread))
+        }) {
             map = self
                 .gate_cv
                 .wait(map)
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         }
-        map.entry(key.clone()).or_default().readers += 1;
+        let c = map.entry(key.clone()).or_default();
+        c.readers += 1;
+        *c.holders.entry(thread).or_default() += 1;
         Ok(SourceWriteGuard {
             populations: self,
             source: key,
+            thread,
         })
     }
 
-    /// Readers are not held back by a waiting cut: span ingest takes this gate after the
-    /// memtable flush gate, while the LWW tombstone phase takes it before the flush gate,
-    /// so a waiting-writer preference could deadlock the two. Steady overlapping writers
-    /// can therefore delay the cut or the publish; the wait gives up when the DDL is
-    /// cancelled or passes its deadline instead of waiting forever.
+    /// A waiting cut holds back new writers of the source, so steady overlapping writers
+    /// cannot delay the cut or the publish until the DDL deadline. Holding them back adds no
+    /// wait cycle for writers that take their locks in the documented order (see
+    /// `TrajectDb::memtable_flush_gate`): `s3_publish_lock`, then the erasure gate, then this
+    /// gate, then the memtable flush gate, then `inner`. A writer blocked here then holds none
+    /// of the later locks, and a writer that already holds this gate never waits for it again
+    /// (see `acquire_read`). One known path breaks that order, so the gate is not deadlock-free
+    /// as a whole: the LWW tombstone phase holds this gate (spans) and the flush gate, then
+    /// feeds rollup views through `rollup_ingest_guard`, a read of `tde_transition_lock`, while
+    /// `rotate_encryption_key` takes `tde_transition_lock` before the flush gate. With rollup
+    /// views, an LWW batch and a key rotation can deadlock on those two locks whether or not a
+    /// cut is waiting here. The wait still gives up when the DDL is cancelled or passes its
+    /// deadline.
     fn acquire_write(
         &self,
         source: &MvSourceTable,
@@ -125,22 +161,48 @@ impl Populations {
             .gates
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        while map
-            .get(&key)
-            .is_some_and(|c| c.writer || c.readers > 0)
-        {
-            ctx.check()?;
-            map = self
+        map.entry(key.clone()).or_default().waiting_cuts += 1;
+        let waited = loop {
+            if map
+                .get(&key)
+                .is_none_or(|c| !c.writer && c.readers == 0)
+            {
+                break Ok(());
+            }
+            if let Err(e) = ctx.check() {
+                break Err(e);
+            }
+            match self
                 .gate_cv
                 .wait_timeout(map, std::time::Duration::from_millis(50))
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                .0;
+            {
+                Ok((guard, _)) => map = guard,
+                Err(poisoned) => {
+                    let e = DbError::LockPoisoned(poisoned.to_string());
+                    map = poisoned.into_inner().0;
+                    break Err(e);
+                }
+            }
+        };
+        let c = map.entry(key.clone()).or_default();
+        c.waiting_cuts = c.waiting_cuts.saturating_sub(1);
+        match waited {
+            Ok(()) => {
+                c.writer = true;
+                Ok(SourceCutGuard {
+                    populations: self,
+                    source: key,
+                })
+            }
+            Err(e) => {
+                // Writers held back by this cut wait without a timeout: wake them.
+                if c.idle() {
+                    map.remove(&key);
+                }
+                self.gate_cv.notify_all();
+                Err(e)
+            }
         }
-        map.entry(key.clone()).or_default().writer = true;
-        Ok(SourceCutGuard {
-            populations: self,
-            source: key,
-        })
     }
 
     pub(super) fn active(&self, source: &MvSourceTable) -> bool {
@@ -245,6 +307,15 @@ pub(crate) struct Population<'a> {
 impl MaterializedViewCatalog {
     pub(crate) fn source_write(&self, source: &MvSourceTable) -> Result<SourceWriteGuard<'_>> {
         self.populations.acquire_read(source)
+    }
+    /// Exclude every writer of `source` until the guard drops, without a catch-up queue.
+    /// `CREATE ROLLUP VIEW` registers its view and pins its snapshot under this cut.
+    pub(crate) fn source_cut(
+        &self,
+        source: &MvSourceTable,
+        ctx: &QueryExecutionContext,
+    ) -> Result<SourceCutGuard<'_>> {
+        self.populations.acquire_write(source, ctx)
     }
     /// Outside a replicated apply, return `None` for a same-scope `IF NOT EXISTS` retry.
     /// A preceding POPULATE can publish the name while this one waits for the serial lock.
@@ -1096,6 +1167,54 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A custom-source POPULATE pins the table under the cut and scans the pin after releasing
+    /// it, so an insert into the source made while the scan runs finishes at once and is
+    /// replayed at publish. Flushed segments and memtable rows are both in the pin.
+    #[test]
+    fn custom_source_insert_completes_while_the_backfill_scan_runs() {
+        let dir =
+            std::env::temp_dir().join(format!("populate-pin-{}", SpanId::new_random().to_hex()));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE events (id Int64, kind String) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO events VALUES (1,'a')").unwrap();
+        db.custom_tables().flush_all().unwrap();
+        db.query("INSERT INTO events VALUES (2,'a')").unwrap();
+        let sql = "CREATE MATERIALIZED VIEW m TO m_t POPULATE AS SELECT kind, countState() AS c FROM events GROUP BY kind";
+        let (paused, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            let db = &db;
+            let worker = scope.spawn(move || {
+                crate::storage::custom_tables::PINNED_SCAN_STARTED.with(|slot| {
+                    slot.replace(Some(Box::new(move || {
+                        paused.send(()).unwrap();
+                        let _ = resume.recv_timeout(Duration::from_secs(30));
+                    })))
+                });
+                db.query(sql)
+            });
+            wait.recv_timeout(Duration::from_secs(30))
+                .expect("the backfill must scan a pinned snapshot");
+            let (done, finished) = mpsc::channel();
+            scope.spawn(move || {
+                done.send(db.query("INSERT INTO events VALUES (3,'a')").map(|_| ()))
+                    .unwrap();
+            });
+            let inserted = finished.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            worker.join().unwrap().unwrap();
+            inserted
+                .expect("the insert must not wait for the backfill scan")
+                .unwrap();
+        });
+        for sql in ["SELECT countMerge(c) FROM m_t", "SELECT count() FROM events"] {
+            assert_eq!(db.query(sql).unwrap().rows[0][0].as_u64(), Some(3), "{sql}");
+        }
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Acceptance 1 for the scores source: a score writer whose store write has landed but
     /// whose MV feed has not run yet still holds the Scores gate, so the cut waits for it and
     /// the snapshot counts that score once. A score stored after the snapshot is queued and
@@ -1311,5 +1430,238 @@ mod tests {
         );
         drop(catalog);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Wait until a cut on `source` is registered as waiting.
+    fn wait_for_waiting_cut(populations: &Populations, source: &MvSourceTable) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while populations
+            .gates
+            .lock()
+            .unwrap()
+            .get(source)
+            .is_none_or(|c| c.waiting_cuts == 0)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cut never started waiting"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Sixteen writers that overlap continuously, so the source always has a reader, must not
+    /// keep a cut waiting: once the cut waits, new writers wait behind it.
+    #[test]
+    fn cut_is_not_starved_by_overlapping_writers() {
+        let populations = Populations::default();
+        let source = MvSourceTable::Spans;
+        let stop = AtomicBool::new(false);
+        let ctx = QueryExecutionContext::new(Some(5_000), 0, None);
+        let (p, s, halt) = (&populations, &source, &stop);
+        thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(move || {
+                    while !halt.load(AtomicOrdering::Acquire) {
+                        let read = p.acquire_read(s).unwrap();
+                        thread::sleep(Duration::from_millis(5));
+                        drop(read);
+                    }
+                });
+            }
+            thread::sleep(Duration::from_millis(100));
+            let started = std::time::Instant::now();
+            let cut = populations.acquire_write(&source, &ctx);
+            let waited = started.elapsed();
+            stop.store(true, AtomicOrdering::Release);
+            drop(cut.expect("the cut must not time out behind overlapping writers"));
+            assert!(
+                waited < Duration::from_secs(1),
+                "the cut waited {waited:?} behind overlapping writers"
+            );
+        });
+        assert!(populations.gates.lock().unwrap().is_empty());
+    }
+
+    /// A thread that already holds a read on a source takes a second one without waiting for
+    /// a waiting cut, which itself waits for the first read.
+    #[test]
+    fn nested_read_does_not_wait_for_a_waiting_cut() {
+        let populations = Populations::default();
+        let source = MvSourceTable::Scores;
+        let ctx = QueryExecutionContext::new(Some(20_000), 0, None);
+        let (p, s, c) = (&populations, &source, &ctx);
+        let outer = populations.acquire_read(&source).unwrap();
+        thread::scope(|scope| {
+            let (done, cut_done) = mpsc::channel();
+            scope.spawn(move || done.send(p.acquire_write(s, c).map(drop)).unwrap());
+            wait_for_waiting_cut(p, s);
+            let (inner_done, inner_seen) = mpsc::channel();
+            scope.spawn(move || {
+                // Another thread holds no read, so it waits for the cut.
+                inner_done.send(p.acquire_read(s).map(drop)).unwrap();
+            });
+            let nested = populations.acquire_read(&source).unwrap();
+            assert!(
+                inner_seen.recv_timeout(Duration::from_millis(200)).is_err(),
+                "a thread without a read must wait for the waiting cut"
+            );
+            drop(nested);
+            drop(outer);
+            cut_done
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .expect("the cut goes ahead once both reads are released");
+            inner_seen.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        });
+        assert!(populations.gates.lock().unwrap().is_empty());
+    }
+
+    /// A cut that gives up at its deadline wakes the writers it held back.
+    #[test]
+    fn cut_timeout_releases_waiting_writers() {
+        let populations = Populations::default();
+        let source = MvSourceTable::Spans;
+        let ctx = QueryExecutionContext::new(Some(2_000), 0, None);
+        let (p, s, c) = (&populations, &source, &ctx);
+        let held = populations.acquire_read(&source).unwrap();
+        thread::scope(|scope| {
+            let (done, cut_done) = mpsc::channel();
+            scope.spawn(move || done.send(p.acquire_write(s, c).map(drop)).unwrap());
+            wait_for_waiting_cut(p, s);
+            let (read_done, read_seen) = mpsc::channel();
+            scope.spawn(move || read_done.send(p.acquire_read(s).map(drop)).unwrap());
+            let timed_out = cut_done.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(timed_out.is_err(), "the cut must give up at its deadline");
+            read_seen
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the held-back writer must be woken")
+                .unwrap();
+        });
+        drop(held);
+        assert!(populations.gates.lock().unwrap().is_empty());
+    }
+
+    /// Every writer takes the source gate before the memtable flush gate. A span ingest held
+    /// back by a waiting POPULATE cut therefore holds no flush gate, so a writer that holds
+    /// the source gate and then needs the flush gate exclusively (as the LWW tombstone phase
+    /// does) gets it, and the cut, the ingest and that writer all finish.
+    #[test]
+    fn ingest_held_back_by_a_cut_does_not_hold_the_flush_gate() {
+        use crate::query::{executor::execute_statement_with_ctx, parser::parse_query};
+        let dir =
+            std::env::temp_dir().join(format!("populate-order-{}", SpanId::new_random().to_hex()));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let span = |n: u8| Span {
+            trace_id: TraceId([n; 16]),
+            span_id: SpanId([n; 8]),
+            start_ns: 1,
+            end_ns: 2,
+            model: "m".into(),
+            ..Default::default()
+        };
+        db.ingest_spans(vec![span(1), span(2)]).unwrap();
+        let sql = "CREATE MATERIALIZED VIEW m TO m_t POPULATE AS SELECT model, countState() AS c FROM spans GROUP BY model";
+        let ctx = QueryExecutionContext::new(Some(30_000), 0, None);
+        thread::scope(|scope| {
+            let db = &db;
+            let ctx = &ctx;
+            // Stands in for the LWW tombstone phase, which takes the source gate first.
+            let held = db.mv_catalog().source_write(&MvSourceTable::Spans).unwrap();
+            let populate = scope.spawn(move || {
+                execute_statement_with_ctx(db, parse_query(sql).unwrap(), None, "test", ctx)
+                    .map(drop)
+            });
+            wait_for_waiting_cut(&db.mv_catalog().populations, &MvSourceTable::Spans);
+            let (ingested, ingest_done) = mpsc::channel();
+            scope.spawn(move || ingested.send(db.ingest_spans(vec![span(3)]).map(drop)).unwrap());
+            assert!(
+                ingest_done.recv_timeout(Duration::from_millis(200)).is_err(),
+                "a new writer must wait for the waiting cut"
+            );
+            let (locked, lock_done) = mpsc::channel();
+            scope.spawn(move || {
+                locked
+                    .send(db.quiesce_bg_flush_and_lock_write().map(drop))
+                    .unwrap()
+            });
+            let exclusive = lock_done.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            exclusive
+                .expect("the flush gate must be free while the ingest waits for the cut")
+                .unwrap();
+            populate.join().unwrap().unwrap();
+            ingest_done.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
+        });
+        for sql in ["SELECT countMerge(c) FROM m_t", "SELECT count() FROM spans"] {
+            assert_eq!(db.query(sql).unwrap().rows[0][0].as_u64(), Some(3), "{sql}");
+        }
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Stateless span ingest does not read the erasure gate. A POPULATE paused in its backfill
+    /// holds that gate and a user erasure queues behind it there; ingest still finishes at
+    /// once, the erasure still waits for the POPULATE, and the view counts every span once.
+    #[test]
+    fn stateless_ingest_is_not_held_back_by_an_erasure_queued_behind_populate() {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::stateless_ingest::{StatelessDurability, StatelessS3Config};
+        const HANG: Duration = Duration::from_secs(30);
+        let dir = std::env::temp_dir().join(format!(
+            "populate-stateless-{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        let mut s3 = StatelessS3Config::new("populate", &dir);
+        s3.durability = StatelessDurability::Sync;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        cfg.stateless_s3 = Some((store, s3));
+        let db = TrajectDb::open(cfg).unwrap();
+        let span = |n: u8| Span {
+            trace_id: TraceId([n; 16]),
+            span_id: SpanId([n; 8]),
+            start_ns: 1,
+            end_ns: 2,
+            model: "m".into(),
+            ..Default::default()
+        };
+        db.ingest_spans(vec![span(1), span(2)]).unwrap();
+        let sql = "CREATE MATERIALIZED VIEW m TO m_t POPULATE AS SELECT model, countState() AS c FROM spans GROUP BY model";
+        let (paused, wait) = mpsc::channel();
+        let (release, resume) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            let db = &db;
+            let worker = scope.spawn(move || {
+                FOLD_HOOK.with(|slot| {
+                    slot.replace(Some(Box::new(move |_| {
+                        paused.send(()).unwrap();
+                        let _ = resume.recv_timeout(HANG);
+                    })))
+                });
+                db.query(sql).map(drop)
+            });
+            wait.recv_timeout(HANG).unwrap();
+            let (erased, erase_done) = mpsc::channel();
+            scope.spawn(move || erased.send(db.delete_user_data("nobody").map(drop)).unwrap());
+            // Give the erasure time to queue on the erasure gate.
+            thread::sleep(Duration::from_millis(200));
+            let (ingested, ingest_done) = mpsc::channel();
+            scope.spawn(move || ingested.send(db.ingest_spans(vec![span(3)]).map(drop)).unwrap());
+            let ingest = ingest_done.recv_timeout(Duration::from_secs(2));
+            let erased_early = erase_done.try_recv().is_ok();
+            release.send(()).unwrap();
+            worker.join().unwrap().unwrap();
+            assert!(!erased_early, "the erasure must wait for the POPULATE to publish");
+            erase_done.recv_timeout(HANG).unwrap().unwrap();
+            ingest
+                .expect("stateless ingest must not wait for the queued erasure")
+                .unwrap();
+        });
+        for sql in ["SELECT countMerge(c) FROM m_t", "SELECT count() FROM spans"] {
+            assert_eq!(db.query(sql).unwrap().rows[0][0].as_u64(), Some(3), "{sql}");
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
     }
 }

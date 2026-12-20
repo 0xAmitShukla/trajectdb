@@ -193,6 +193,9 @@ fn test_distributed_3_shard_cluster_scatter_gather_and_replica_failover() {
     let (st, coord_metrics) = http_req(&coord_addr, "GET", "/metrics", &[]);
     assert_eq!(st, 200);
     assert!(coord_metrics.contains("trajectdb_coordinator_shards 3"));
+    // The coordinator listener takes its connections from the process descriptor budget.
+    assert!(coord_metrics.contains("# TYPE trajectdb_process_fd_budget gauge"));
+    assert!(coord_metrics.contains("# TYPE trajectdb_process_fd_in_use gauge"));
     let failovers: u64 = coord_metrics
         .lines()
         .find(|l| l.starts_with("trajectdb_coordinator_replica_failovers_total "))

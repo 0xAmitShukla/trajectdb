@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::codec::base64::hex_encode;
@@ -1056,11 +1056,36 @@ pub const S3_MULTIPART_MIN_PART_BYTES: usize = 5 * 1024 * 1024;
 /// Convenience alias matching stateless S3 architecture docs.
 pub type S3ObjectStore = S3HttpObjectStore;
 
+/// Status code, response headers and body of one S3 HTTP response.
+type S3HttpResponse = (u16, HashMap<String, String>, Vec<u8>);
+
+enum RequestFailure {
+    BeforeSend(DbError),
+    AfterSend(DbError),
+}
+
+impl RequestFailure {
+    fn into_error(self) -> DbError {
+        match self {
+            Self::BeforeSend(error) | Self::AfterSend(error) => error,
+        }
+    }
+}
+
+/// Production S3-compatible HTTP/HTTPS ObjectStore.
+///
+/// Multipart cleanup aborts only upload IDs returned by a successful create response. S3 does not
+/// expose a create request's ownership marker in `ListMultipartUploads`, so an ambiguous create
+/// response is never cleaned up by deleting a list-discovered ID. Deployments must configure an S3
+/// bucket lifecycle rule such as `AbortIncompleteMultipartUpload` to reclaim uploads whose create
+/// response is lost or unusable.
 pub struct S3HttpObjectStore {
     cfg: S3HttpConfig,
     cred_source: S3CredentialSource,
     cached_creds: RwLock<Option<CachedS3Creds>>,
 }
+
+static MULTIPART_KEY_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
 
 impl S3HttpObjectStore {
     pub fn new(cfg: S3HttpConfig) -> Self {
@@ -1069,6 +1094,27 @@ impl S3HttpObjectStore {
             cred_source: S3CredentialSource::Static,
             cached_creds: RwLock::new(None),
         }
+    }
+
+    fn multipart_key_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let clean_key = key.trim_start_matches('/');
+        let mut locks = MULTIPART_KEY_LOCKS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Drop idle entries so the lock table follows concurrent work rather than the total
+        // number of multipart object keys written over the store's lifetime.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        // Scope by endpoint and bucket so uploads to the same key in different stores in one
+        // process do not serialize each other.
+        let scoped = format!(
+            "{}:{}/{}/{}",
+            self.cfg.endpoint_host, self.cfg.endpoint_port, self.cfg.bucket, clean_key
+        );
+        locks
+            .entry(scoped)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub fn with_credential_source(mut self, source: S3CredentialSource) -> Self {
@@ -1329,7 +1375,22 @@ impl S3HttpObjectStore {
         range_hdr: Option<&str>,
         if_none_match: Option<&str>,
     ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
-        let creds = self.resolve_credentials()?;
+        self.request_once_with_state(method, key, query, body, range_hdr, if_none_match)
+            .map_err(RequestFailure::into_error)
+    }
+
+    fn request_once_with_state(
+        &self,
+        method: &str,
+        key: &str,
+        query: &str,
+        body: &[u8],
+        range_hdr: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> std::result::Result<S3HttpResponse, RequestFailure> {
+        let creds = self
+            .resolve_credentials()
+            .map_err(RequestFailure::BeforeSend)?;
         let (amz_date, date_stamp) = current_amz_dates();
         let uri = if key.is_empty() {
             format!("/{}", aws_uri_encode(&self.cfg.bucket))
@@ -1356,24 +1417,29 @@ impl S3HttpObjectStore {
             format!("{uri}?{query}")
         };
         let addr = format!("{}:{}", self.cfg.endpoint_host, self.cfg.endpoint_port);
-        let tcp = TcpStream::connect(&addr)?;
+        let tcp = TcpStream::connect(&addr)
+            .map_err(|error| RequestFailure::BeforeSend(DbError::Io(error)))?;
         let timeout = Some(Duration::from_secs(self.cfg.timeout_secs.max(5)));
-        tcp.set_read_timeout(timeout)?;
-        tcp.set_write_timeout(timeout)?;
+        tcp.set_read_timeout(timeout)
+            .map_err(|error| RequestFailure::BeforeSend(DbError::Io(error)))?;
+        tcp.set_write_timeout(timeout)
+            .map_err(|error| RequestFailure::BeforeSend(DbError::Io(error)))?;
         let mut stream = if self.cfg.use_tls {
             let tls_cfg = self.cfg.tls_config.as_ref().ok_or_else(|| {
-                DbError::InvalidArgument(
+                RequestFailure::BeforeSend(DbError::InvalidArgument(
                     "S3 HTTPS (use_tls=true) requires tls_config with trusted CA certificates"
                         .into(),
-                )
+                ))
             })?;
-            tls_cfg.connect(&self.cfg.endpoint_host, tcp)?
+            tls_cfg
+                .connect(&self.cfg.endpoint_host, tcp)
+                .map_err(RequestFailure::BeforeSend)?
         } else {
             if !is_loopback_host(&self.cfg.endpoint_host) {
-                return Err(DbError::InvalidArgument(format!(
+                return Err(RequestFailure::BeforeSend(DbError::InvalidArgument(format!(
                     "refusing plain-HTTP S3 request with credentials to non-loopback host '{}'; enable use_tls=true",
                     self.cfg.endpoint_host
-                )));
+                ))));
             }
             MaybeTlsStream::Plain(tcp)
         };
@@ -1395,26 +1461,62 @@ impl S3HttpObjectStore {
             "{method} {req_target} HTTP/1.1\r\nHost: {addr}\r\nX-Amz-Date: {amz_date}\r\nX-Amz-Content-Sha256: {payload_hash}\r\n{st_line}Authorization: {auth}\r\n{inm_line}{range_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        stream.write_all(req_head.as_bytes())?;
-        if !body.is_empty() {
-            stream.write_all(body)?;
+        let mut request_sent = false;
+        for bytes in [req_head.as_bytes(), body] {
+            let mut offset = 0;
+            while offset < bytes.len() {
+                match stream.write(&bytes[offset..]) {
+                    Ok(0) => {
+                        let error = DbError::Io(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "S3 request stream accepted no bytes",
+                        ));
+                        return Err(if request_sent {
+                            RequestFailure::AfterSend(error)
+                        } else {
+                            RequestFailure::BeforeSend(error)
+                        });
+                    }
+                    Ok(written) => {
+                        offset += written;
+                        request_sent = true;
+                    }
+                    Err(error) => {
+                        let failure = if request_sent {
+                            RequestFailure::AfterSend(DbError::Io(error))
+                        } else {
+                            RequestFailure::BeforeSend(DbError::Io(error))
+                        };
+                        return Err(failure);
+                    }
+                }
+            }
         }
-        stream.flush()?;
+        stream
+            .flush()
+            .map_err(|error| RequestFailure::AfterSend(DbError::Io(error)))?;
 
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw)?;
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|error| RequestFailure::AfterSend(DbError::Io(error)))?;
         let split = raw
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| DbError::Http("malformed S3 HTTP response".into()))?;
-        let head = std::str::from_utf8(&raw[..split])
-            .map_err(|e| DbError::Http(format!("invalid S3 header utf8: {e}")))?;
+            .ok_or_else(|| {
+                RequestFailure::AfterSend(DbError::Http("malformed S3 HTTP response".into()))
+            })?;
+        let head = std::str::from_utf8(&raw[..split]).map_err(|e| {
+            RequestFailure::AfterSend(DbError::Http(format!("invalid S3 header utf8: {e}")))
+        })?;
         let status: u16 = head
             .lines()
             .next()
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|c| c.parse().ok())
-            .ok_or_else(|| DbError::Http("missing S3 status code".into()))?;
+            .ok_or_else(|| {
+                RequestFailure::AfterSend(DbError::Http("missing S3 status code".into()))
+            })?;
         let mut resp_headers = HashMap::new();
         for l in head.lines().skip(1) {
             if let Some((k, v)) = l.split_once(':') {
@@ -1429,17 +1531,17 @@ impl S3HttpObjectStore {
             .and_then(|v| v.parse::<usize>().ok());
         let raw_body = &raw[split + 4..];
         let body_out = if is_chunked {
-            decode_http_chunked(raw_body)?
+            decode_http_chunked(raw_body).map_err(RequestFailure::AfterSend)?
         } else {
             // Verify full Content-Length arrived (except on HEAD where body is always empty)
             if !method.eq_ignore_ascii_case("HEAD")
                 && let Some(cl) = expected_cl
                 && raw_body.len() != cl
             {
-                return Err(DbError::Http(format!(
+                return Err(RequestFailure::AfterSend(DbError::Http(format!(
                     "S3 truncated response body: expected {cl} bytes, got {}",
                     raw_body.len()
-                )));
+                ))));
             }
             raw_body.to_vec()
         };
@@ -1467,46 +1569,204 @@ impl S3HttpObjectStore {
         range_hdr: Option<&str>,
         if_none_match: Option<&str>,
     ) -> Result<(u16, HashMap<String, String>, Vec<u8>)> {
+        self.request_with_headers_state(method, key, query, body, range_hdr, if_none_match)
+            .map_err(RequestFailure::into_error)
+    }
+
+    fn request_with_headers_state(
+        &self,
+        method: &str,
+        key: &str,
+        query: &str,
+        body: &[u8],
+        range_hdr: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> std::result::Result<S3HttpResponse, RequestFailure> {
+        let is_create = method.eq_ignore_ascii_case("POST") && query == "uploads=";
         let mut last_err = DbError::Storage("S3 request failed".into());
         for attempt in 0..3u32 {
-            match self.request_once(method, key, query, body, range_hdr, if_none_match) {
+            match self.request_once_with_state(method, key, query, body, range_hdr, if_none_match) {
                 Ok((status, _, _))
-                    if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < 2 =>
+                    if (!is_create && matches!(status, 429 | 500 | 502 | 503 | 504)
+                        || is_create && matches!(status, 429 | 503))
+                        && attempt < 2 =>
                 {
                     last_err = DbError::Storage(format!("S3 transient HTTP {status}"));
                     std::thread::sleep(Duration::from_millis(50 * (1u64 << attempt)));
                 }
                 Ok(ok) => return Ok(ok),
-                Err(e) if attempt < 2 => {
-                    last_err = e;
+                Err(failure @ RequestFailure::BeforeSend(_)) if is_create && attempt < 2 => {
+                    last_err = failure.into_error();
                     std::thread::sleep(Duration::from_millis(50 * (1u64 << attempt)));
                 }
-                Err(e) => return Err(e),
+                Err(failure) if !is_create && attempt < 2 => {
+                    last_err = failure.into_error();
+                    std::thread::sleep(Duration::from_millis(50 * (1u64 << attempt)));
+                }
+                Err(failure) => return Err(failure),
             }
         }
-        Err(last_err)
+        Err(RequestFailure::BeforeSend(last_err))
+    }
+
+    /// Return all active multipart upload IDs for `key`, following ListMultipartUploads pages.
+    #[cfg(test)]
+    fn list_multipart_upload_ids_for_key(&self, key: &str) -> Result<Vec<String>> {
+        let clean_key = key.trim_start_matches('/');
+        let mut upload_ids = Vec::new();
+        let mut key_marker: Option<String> = None;
+        let mut upload_id_marker: Option<String> = None;
+
+        loop {
+            // Keep the wire query in SigV4's canonical lexicographical order. The signer
+            // signs this string verbatim, so appending continuation markers after `prefix`
+            // would make the second request fail with SignatureDoesNotMatch.
+            let mut query_params = vec![
+                ("prefix", aws_uri_encode(clean_key)),
+                ("uploads", String::new()),
+            ];
+            if let Some(marker) = key_marker.as_deref() {
+                query_params.push(("key-marker", aws_uri_encode(marker)));
+            }
+            if let Some(marker) = upload_id_marker.as_deref() {
+                query_params.push(("upload-id-marker", aws_uri_encode(marker)));
+            }
+            query_params.sort_unstable_by_key(|(left, _)| *left);
+            let query = query_params
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("&");
+
+            let (status, _, body) =
+                self.request_with_headers("GET", "", &query, &[], None, None)?;
+            if !(200..300).contains(&status) {
+                return Err(DbError::Storage(format!(
+                    "S3 ListMultipartUploads {clean_key} failed with HTTP {status}"
+                )));
+            }
+            let xml = String::from_utf8_lossy(&body);
+            for upload_id in extract_multipart_upload_ids(&xml, clean_key) {
+                if !upload_ids.contains(&upload_id) {
+                    upload_ids.push(upload_id);
+                }
+            }
+
+            let is_truncated = extract_xml_tag(&xml, "IsTruncated")
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+            if !is_truncated {
+                return Ok(upload_ids);
+            }
+
+            let next_key_marker = extract_xml_tag(&xml, "NextKeyMarker")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            let next_upload_id_marker = extract_xml_tag(&xml, "NextUploadIdMarker")
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            let (Some(next_key), Some(next_upload_id)) =
+                (next_key_marker, next_upload_id_marker)
+            else {
+                return Err(DbError::Storage(
+                    "S3 ListMultipartUploads response missing pagination markers".into(),
+                ));
+            };
+            if key_marker.as_deref() == Some(next_key.as_str())
+                && upload_id_marker.as_deref() == Some(next_upload_id.as_str())
+            {
+                return Err(DbError::Storage(
+                    "S3 ListMultipartUploads pagination did not advance".into(),
+                ));
+            }
+            key_marker = Some(next_key);
+            upload_id_marker = Some(next_upload_id);
+        }
+    }
+
+    /// Abort one upload ID that this call received from `CreateMultipartUpload`.
+    ///
+    /// Never derive an ID to delete from `ListMultipartUploads`: a lost create response does not
+    /// identify which listed upload belongs to this call, so that case is left to the bucket's
+    /// `AbortIncompleteMultipartUpload` lifecycle rule.
+    fn abort_known_multipart_upload(&self, key: &str, upload_id: &str) -> Result<()> {
+        let clean_key = key.trim_start_matches('/');
+        match self.request(
+            "DELETE",
+            clean_key,
+            &format!("uploadId={}", aws_uri_encode(upload_id)),
+            &[],
+            None,
+        ) {
+            Ok((status, _)) if !(200..300).contains(&status) => {
+                let error = DbError::Storage(format!(
+                    "S3 AbortMultipartUpload {clean_key} upload ID {upload_id} failed with HTTP {status}"
+                ));
+                eprintln!("{error}");
+                Err(error)
+            }
+            Err(error) => {
+                eprintln!(
+                    "S3 AbortMultipartUpload {clean_key} upload ID {upload_id} failed: {error}"
+                );
+                Err(error)
+            }
+            Ok(_) => Ok(()),
+        }
     }
 
     /// Perform an S3 Multipart Upload (`CreateMultipartUpload` -> `UploadPart` x N -> `CompleteMultipartUpload`),
-    /// aborting cleanly via `AbortMultipartUpload` on any error so no orphaned parts leak storage cost.
+    /// aborting via `AbortMultipartUpload` only for an upload ID returned by S3. If the create
+    /// response is lost or lacks a usable ID, the unknown upload is left for the bucket's
+    /// `AbortIncompleteMultipartUpload` lifecycle rule.
     pub fn put_multipart_with_part_size(
         &self,
         key: &str,
         data: &[u8],
         part_size: usize,
     ) -> Result<()> {
+        let key = key.trim_start_matches('/');
+        let multipart_key_lock = self.multipart_key_lock(key);
+        let _multipart_key_guard = multipart_key_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let chunk_sz = part_size.max(1);
-        let (init_st, _, init_body) =
-            self.request_with_headers("POST", key, "uploads=", &[], None, None)?;
+        // Do not list multipart uploads before create. ListMultipartUploads is not required by
+        // the normal create/part/complete permission set, and its results cannot identify an
+        // upload owned by this call. Unknown IDs from an ambiguous create remain lifecycle-owned.
+        let (init_st, _, init_body) = match self
+            .request_with_headers_state("POST", key, "uploads=", &[], None, None)
+        {
+            Ok(response) => response,
+            Err(RequestFailure::AfterSend(error)) => {
+                eprintln!(
+                    "S3 CreateMultipartUpload {key} response was ambiguous; configure AbortIncompleteMultipartUpload to reclaim any accepted upload: {error}"
+                );
+                return Err(error);
+            }
+            Err(RequestFailure::BeforeSend(error)) => return Err(error),
+        };
         if !(200..300).contains(&init_st) {
+            if (500..600).contains(&init_st) {
+                eprintln!(
+                    "S3 CreateMultipartUpload {key} response was ambiguous after HTTP {init_st}; configure AbortIncompleteMultipartUpload to reclaim any accepted upload"
+                );
+            }
             return Err(DbError::Storage(format!(
                 "S3 CreateMultipartUpload {key} failed with HTTP {init_st}"
             )));
         }
         let init_xml = String::from_utf8_lossy(&init_body);
-        let upload_id = extract_xml_tag(&init_xml, "UploadId").ok_or_else(|| {
-            DbError::Storage("S3 CreateMultipartUpload response missing <UploadId>".into())
-        })?;
+        let upload_id = extract_xml_tag(&init_xml, "UploadId")
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        let Some(upload_id) = upload_id else {
+            eprintln!(
+                "S3 CreateMultipartUpload {key} returned no usable UploadId; configure AbortIncompleteMultipartUpload to reclaim any accepted upload"
+            );
+            return Err(DbError::Storage(
+                "S3 CreateMultipartUpload response missing <UploadId>".into(),
+            ));
+        };
         let enc_uid = aws_uri_encode(&upload_id);
 
         let mut parts: Vec<(usize, String)> = Vec::new();
@@ -1518,8 +1778,7 @@ impl S3HttpObjectStore {
                 Ok((st, hdrs, _)) if (200..300).contains(&st) => {
                     let Some(etag) = hdrs.get("etag").cloned().filter(|e| !e.trim().is_empty())
                     else {
-                        let _ =
-                            self.request("DELETE", key, &format!("uploadId={enc_uid}"), &[], None);
+                        let _ = self.abort_known_multipart_upload(key, &upload_id);
                         return Err(DbError::Storage(format!(
                             "S3 UploadPart {key} part {part_num} missing required ETag response header"
                         )));
@@ -1527,13 +1786,13 @@ impl S3HttpObjectStore {
                     parts.push((part_num, etag));
                 }
                 Ok((st, _, _)) => {
-                    let _ = self.request("DELETE", key, &format!("uploadId={enc_uid}"), &[], None);
+                    let _ = self.abort_known_multipart_upload(key, &upload_id);
                     return Err(DbError::Storage(format!(
                         "S3 UploadPart {key} part {part_num} failed with HTTP {st}"
                     )));
                 }
                 Err(e) => {
-                    let _ = self.request("DELETE", key, &format!("uploadId={enc_uid}"), &[], None);
+                    let _ = self.abort_known_multipart_upload(key, &upload_id);
                     return Err(e);
                 }
             }
@@ -1560,7 +1819,7 @@ impl S3HttpObjectStore {
             Ok((comp_st, _, comp_body)) => {
                 let comp_str = String::from_utf8_lossy(&comp_body);
                 if !(200..300).contains(&comp_st) || comp_str.contains("<Error>") {
-                    let _ = self.request("DELETE", key, &format!("uploadId={enc_uid}"), &[], None);
+                    let _ = self.abort_known_multipart_upload(key, &upload_id);
                     return Err(DbError::Storage(format!(
                         "S3 CompleteMultipartUpload {key} failed (HTTP {comp_st})"
                     )));
@@ -1572,7 +1831,7 @@ impl S3HttpObjectStore {
                 if self.exists(key).unwrap_or(false) {
                     Ok(())
                 } else {
-                    let _ = self.request("DELETE", key, &format!("uploadId={enc_uid}"), &[], None);
+                    let _ = self.abort_known_multipart_upload(key, &upload_id);
                     Err(e)
                 }
             }
@@ -1969,6 +2228,30 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     Some(xml_unescape(&xml[start..start + end]))
 }
 
+// Only the test-only `list_multipart_upload_ids_for_key` uses this since uploads abort by
+// self-recorded IDs instead of listing.
+#[cfg(test)]
+fn extract_multipart_upload_ids(xml: &str, key: &str) -> Vec<String> {
+    let mut upload_ids = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Upload>") {
+        rest = &rest[start + "<Upload>".len()..];
+        let Some(end) = rest.find("</Upload>") else {
+            break;
+        };
+        let entry = &rest[..end];
+        if extract_xml_tag(entry, "Key").as_deref() == Some(key)
+            && let Some(upload_id) = extract_xml_tag(entry, "UploadId")
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+        {
+            upload_ids.push(upload_id);
+        }
+        rest = &rest[end + "</Upload>".len()..];
+    }
+    upload_ids
+}
+
 fn current_amz_dates() -> (String, String) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2234,6 +2517,726 @@ mod tests {
     }
 
     #[test]
+    fn test_s3_multipart_failed_create_never_aborts_unknown_uploads() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let active_uploads = Arc::new(Mutex::new(vec![
+            "writer-id".to_string(),
+            "preexisting-later".to_string(),
+        ]));
+        let seen_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let active_srv = Arc::clone(&active_uploads);
+        let targets_srv = Arc::clone(&seen_targets);
+
+        // The explicit paginated list call verifies continuation signing. The multipart create
+        // itself must not require that permission: it is accepted but its response is lost, and
+        // because no upload ID is recorded, no list-discovered ID is deleted.
+        let srv = std::thread::spawn(move || {
+            let signing_store = S3ObjectStore::new(S3HttpConfig {
+                endpoint_host: "127.0.0.1".into(),
+                endpoint_port: port,
+                bucket: "tdb".into(),
+                region: "us-east-1".into(),
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                session_token: None,
+                timeout_secs: 1,
+                use_tls: false,
+                tls_config: None,
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut grace_deadline = None;
+            let mut request_no = 0;
+            while Instant::now() < grace_deadline.unwrap_or(deadline) {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let first_line = String::from_utf8_lossy(&raw)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let mut fields = first_line.split_whitespace();
+                let method = fields.next().unwrap_or("");
+                let target = fields.next().unwrap_or("").to_string();
+                let mut headers = HashMap::new();
+                for line in String::from_utf8_lossy(&raw).lines().skip(1) {
+                    if let Some((name, value)) = line.split_once(':') {
+                        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                    }
+                }
+                targets_srv.lock().unwrap().push(target.clone());
+
+                match request_no {
+                    0 => {
+                        assert_eq!(method, "GET");
+                        assert!(target.contains("prefix=segments%2Fambiguous.tseg&uploads="));
+                        let body = "<ListMultipartUploadsResult><IsTruncated>true</IsTruncated><NextKeyMarker>segments/ambiguous.tseg</NextKeyMarker><NextUploadIdMarker>writer-id</NextUploadIdMarker><Upload><Key>segments/ambiguous.tseg</Key><UploadId>writer-id</UploadId></Upload></ListMultipartUploadsResult>";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(response.as_bytes()).unwrap();
+                    }
+                    1 => {
+                        assert_eq!(method, "GET");
+                        assert!(target.contains(
+                            "?key-marker=segments%2Fambiguous.tseg&prefix=segments%2Fambiguous.tseg&upload-id-marker=writer-id&uploads="
+                        ));
+                        let query = target.split_once('?').unwrap().1;
+                        let amz_date = headers.get("x-amz-date").unwrap();
+                        let authorization = headers.get("authorization").unwrap();
+                        let (expected, _) = signing_store.sign_sigv4(
+                            "GET",
+                            "/tdb",
+                            query,
+                            &[],
+                            amz_date,
+                            &amz_date[..8],
+                        );
+                        assert_eq!(authorization, &expected, "continuation query must verify under SigV4");
+                        let body = "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated><Upload><Key>segments/ambiguous.tseg</Key><UploadId>preexisting-later</UploadId></Upload></ListMultipartUploadsResult>";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(response.as_bytes()).unwrap();
+                    }
+                    2 => {
+                        assert_eq!(method, "POST");
+                        assert!(target.ends_with("/tdb/segments/ambiguous.tseg?uploads="));
+                        active_srv.lock().unwrap().push("orphan-1".into());
+                        // Simulate S3 accepting the create and dropping the response.
+                    }
+                    _ => {
+                        let response =
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        sock.write_all(response).unwrap();
+                    }
+                }
+                request_no += 1;
+                if request_no == 3 {
+                    grace_deadline = Some(Instant::now() + Duration::from_millis(200));
+                }
+            }
+        });
+
+        let store = S3ObjectStore::new(S3HttpConfig {
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port: port,
+            bucket: "tdb".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            timeout_secs: 1,
+            use_tls: false,
+            tls_config: None,
+        });
+
+        assert_eq!(
+            store
+                .list_multipart_upload_ids_for_key("/segments/ambiguous.tseg")
+                .unwrap(),
+            vec!["writer-id", "preexisting-later"]
+        );
+        assert!(store
+            .put_multipart_with_part_size("/segments/ambiguous.tseg", b"part", 1)
+            .is_err());
+        srv.join().unwrap();
+
+        let targets = seen_targets.lock().unwrap();
+        assert_eq!(targets.len(), 3);
+        assert!(targets.iter().all(|target| !target.contains("prefix=%2Fsegments")));
+        assert!(targets.iter().all(|target| !target.contains("uploadId=")));
+        assert_eq!(
+            active_uploads.lock().unwrap().as_slice(),
+            &["writer-id", "preexisting-later", "orphan-1"],
+            "ambiguous cleanup must leave all unknown uploads for lifecycle cleanup"
+        );
+    }
+
+    #[test]
+    fn test_multipart_key_lock_is_shared_across_store_instances() {
+        let cfg = S3HttpConfig {
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port: 9000,
+            bucket: "tdb".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            timeout_secs: 1,
+            use_tls: false,
+            tls_config: None,
+        };
+        let mut other_bucket_cfg = cfg.clone();
+        other_bucket_cfg.bucket = "tdb-other".into();
+        let first = S3ObjectStore::new(cfg.clone());
+        let second = S3ObjectStore::new(cfg);
+        let other = S3ObjectStore::new(other_bucket_cfg);
+        let first_lock = first.multipart_key_lock("segments/shared.tseg");
+        let second_lock = second.multipart_key_lock("segments/shared.tseg");
+        assert!(std::sync::Arc::ptr_eq(&first_lock, &second_lock));
+        // The same key in another bucket gets its own lock.
+        let other_lock = other.multipart_key_lock("segments/shared.tseg");
+        assert!(!std::sync::Arc::ptr_eq(&first_lock, &other_lock));
+    }
+
+    #[test]
+    fn test_s3_multipart_create_failure_does_not_retry() {
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let saw_create = Arc::new(AtomicUsize::new(0));
+        let saw_list = Arc::new(AtomicUsize::new(0));
+        let saw_create_srv = Arc::clone(&saw_create);
+        let saw_list_srv = Arc::clone(&saw_list);
+        let srv = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut request_no = 0;
+            while request_no < 1 && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let mut raw = Vec::new();
+                        let mut buf = [0u8; 1024];
+                        loop {
+                            let n = sock.read(&mut buf).unwrap();
+                            if n == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&buf[..n]);
+                            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let raw_text = String::from_utf8_lossy(&raw);
+                        let first_line = raw_text.lines().next().unwrap_or("").to_string();
+                        if first_line.starts_with("POST ") {
+                            saw_create_srv.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            assert!(first_line.starts_with("GET "));
+                            saw_list_srv.fetch_add(1, Ordering::SeqCst);
+                        }
+                        sock.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                        request_no += 1;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            }
+        });
+
+        let store = S3ObjectStore::new(S3HttpConfig {
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port: port,
+            bucket: "tdb".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            timeout_secs: 1,
+            use_tls: false,
+            tls_config: None,
+        });
+        assert!(store
+            .put_multipart_with_part_size("segments/no-snapshot.tseg", b"part", 1)
+            .is_err());
+        srv.join().unwrap();
+        assert_eq!(saw_create.load(Ordering::SeqCst), 1);
+        assert_eq!(saw_list.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_s3_multipart_create_retries_only_safe_statuses() {
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::{Duration, Instant};
+
+        for retry_status in [429u16, 503u16] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let create_count = Arc::new(AtomicUsize::new(0));
+            let uploads_created = Arc::new(AtomicUsize::new(0));
+            let create_count_srv = Arc::clone(&create_count);
+            let uploads_created_srv = Arc::clone(&uploads_created);
+            let srv = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let mut request_no = 0;
+                while request_no < 4 && Instant::now() < deadline {
+                    let (mut sock, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(error) => panic!("accept failed: {error}"),
+                    };
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let n = sock.read(&mut buf).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let first_line = String::from_utf8_lossy(&raw)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    let method = first_line.split_whitespace().next().unwrap_or("");
+                    match request_no {
+                        0 => {
+                            assert_eq!(method, "POST");
+                            create_count_srv.fetch_add(1, Ordering::SeqCst);
+                            let response = format!(
+                                "HTTP/1.1 {retry_status} Retry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            sock.write_all(response.as_bytes()).unwrap();
+                        }
+                        1 => {
+                            assert_eq!(method, "POST");
+                            create_count_srv.fetch_add(1, Ordering::SeqCst);
+                            uploads_created_srv.fetch_add(1, Ordering::SeqCst);
+                            let body = "<InitiateMultipartUploadResult><UploadId>retry-id</UploadId></InitiateMultipartUploadResult>";
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            sock.write_all(response.as_bytes()).unwrap();
+                        }
+                        2 => {
+                            assert_eq!(method, "PUT");
+                            sock.write_all(
+                                b"HTTP/1.1 200 OK\r\nETag: retry-etag\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .unwrap();
+                        }
+                        3 => {
+                            assert_eq!(method, "POST");
+                            sock.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                    request_no += 1;
+                }
+                assert_eq!(request_no, 4, "safe create retry must complete one upload");
+            });
+
+            let store = S3ObjectStore::new(S3HttpConfig {
+                endpoint_host: "127.0.0.1".into(),
+                endpoint_port: port,
+                bucket: "tdb".into(),
+                region: "us-east-1".into(),
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                session_token: None,
+                timeout_secs: 1,
+                use_tls: false,
+                tls_config: None,
+            });
+            store
+                .put_multipart_with_part_size("segments/retry.tseg", b"p", 1)
+                .unwrap();
+            srv.join().unwrap();
+            assert_eq!(create_count.load(Ordering::SeqCst), 2);
+            assert_eq!(uploads_created.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn test_s3_multipart_create_does_not_require_list_permission() {
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            // Generous: the loop ends as soon as the expected requests are served, and a short
+            // deadline makes the mock server exit before a loaded test runner's client connects.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut request_no = 0;
+            while request_no < 3 && Instant::now() < deadline {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let first_line = String::from_utf8_lossy(&raw)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let mut fields = first_line.split_whitespace();
+                let method = fields.next().unwrap_or("");
+                let target = fields.next().unwrap_or("");
+                match request_no {
+                    0 => {
+                        assert_eq!(method, "POST");
+                        assert!(target.ends_with("/tdb/segments/no-list.tseg?uploads="));
+                        let body = "<InitiateMultipartUploadResult><UploadId>known-id</UploadId></InitiateMultipartUploadResult>";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(response.as_bytes()).unwrap();
+                    }
+                    1 => {
+                        assert_eq!(method, "PUT");
+                        assert!(target.contains("partNumber=1&uploadId=known-id"));
+                        sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nETag: etag\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                    }
+                    2 => {
+                        assert_eq!(method, "POST");
+                        assert!(target.contains("uploadId=known-id"));
+                        sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                request_no += 1;
+            }
+            assert_eq!(request_no, 3, "multipart create must work without a list request");
+        });
+
+        let store = S3ObjectStore::new(S3HttpConfig {
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port: port,
+            bucket: "tdb".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            timeout_secs: 1,
+            use_tls: false,
+            tls_config: None,
+        });
+        store
+            // One byte at part size 1 is exactly one part: create, one PUT, complete.
+            .put_multipart_with_part_size("segments/no-list.tseg", b"p", 1)
+            .unwrap();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_s3_multipart_empty_upload_id_is_left_for_lifecycle() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let active_uploads = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let active_srv = Arc::clone(&active_uploads);
+        let targets_srv = Arc::clone(&seen_targets);
+
+        let srv = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut grace_deadline = None;
+            let mut request_no = 0;
+            while Instant::now() < grace_deadline.unwrap_or(deadline) {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let target = String::from_utf8_lossy(&raw)
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                targets_srv.lock().unwrap().push(target.clone());
+                match request_no {
+                    0 => {
+                        assert!(target.ends_with("/tdb/segments/empty-id.tseg?uploads="));
+                        active_srv.lock().unwrap().push("orphan-empty".into());
+                        let body = "<InitiateMultipartUploadResult><UploadId>   </UploadId></InitiateMultipartUploadResult>";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(response.as_bytes()).unwrap();
+                    }
+                    _ => {
+                        let response =
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        sock.write_all(response).unwrap();
+                    }
+                }
+                request_no += 1;
+                if request_no == 1 {
+                    grace_deadline = Some(Instant::now() + Duration::from_millis(200));
+                }
+            }
+            assert_eq!(request_no, 1, "exactly one create request may use an empty UploadId");
+        });
+
+        let store = S3ObjectStore::new(S3HttpConfig {
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port: port,
+            bucket: "tdb".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            timeout_secs: 1,
+            use_tls: false,
+            tls_config: None,
+        });
+
+        assert!(store
+            .put_multipart_with_part_size("segments/empty-id.tseg", b"part", 1)
+            .is_err());
+        srv.join().unwrap();
+        assert_eq!(active_uploads.lock().unwrap().as_slice(), &["orphan-empty"]);
+        let targets = seen_targets.lock().unwrap();
+        assert_eq!(targets.len(), 1, "empty UploadId must not issue a part request");
+        assert!(targets[0].ends_with("/tdb/segments/empty-id.tseg?uploads="));
+    }
+
+    #[test]
+    fn test_s3_multipart_known_upload_id_is_aborted_directly() {
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            // Generous: the loop ends as soon as the expected requests are served, and a short
+            // deadline makes the mock server exit before a loaded test runner's client connects.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut request_no = 0;
+            while request_no < 3 && Instant::now() < deadline {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let first_line = String::from_utf8_lossy(&raw)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let mut fields = first_line.split_whitespace();
+                let method = fields.next().unwrap_or("");
+                let target = fields.next().unwrap_or("");
+                match request_no {
+                    0 => {
+                        assert_eq!(method, "POST");
+                        assert!(target.ends_with("/tdb/segments/known.tseg?uploads="));
+                        let body = "<InitiateMultipartUploadResult><UploadId>known-id</UploadId></InitiateMultipartUploadResult>";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        sock.write_all(response.as_bytes()).unwrap();
+                    }
+                    1 => {
+                        assert_eq!(method, "PUT");
+                        assert!(target.contains("partNumber=1&uploadId=known-id"));
+                        sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                    }
+                    2 => {
+                        assert_eq!(method, "DELETE");
+                        assert!(target.contains("uploadId=known-id"));
+                        sock.write_all(
+                            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                request_no += 1;
+            }
+            assert_eq!(request_no, 3, "the returned upload ID must be aborted on part failure");
+        });
+
+        let store = S3ObjectStore::new(S3HttpConfig {
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port: port,
+            bucket: "tdb".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            timeout_secs: 1,
+            use_tls: false,
+            tls_config: None,
+        });
+        assert!(store
+            .put_multipart_with_part_size("/segments/known.tseg", b"part", 1)
+            .is_err());
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_s3_abort_logs_and_reports_non_success_status() {
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut request_no = 0;
+            while request_no < 1 && Instant::now() < deadline {
+                let (mut sock, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let first_line = String::from_utf8_lossy(&raw)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                assert!(first_line.starts_with("DELETE "));
+                assert!(first_line.contains("uploadId=known-id"));
+                sock.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+                request_no += 1;
+            }
+            assert_eq!(request_no, 1);
+        });
+
+        let store = S3ObjectStore::new(S3HttpConfig {
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port: port,
+            bucket: "tdb".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            timeout_secs: 1,
+            use_tls: false,
+            tls_config: None,
+        });
+        let error = store
+            .abort_known_multipart_upload("segments/status.tseg", "known-id")
+            .expect_err("a non-success abort response must be reported");
+        assert!(error.to_string().contains("HTTP 400"));
+        srv.join().unwrap();
+    }
+
+    #[test]
     fn test_coalesced_multi_range_parallel_8_disjoint_order_stats_and_fail_fast() {
         struct InstrumentedRangeStore {
             inner: InMemoryObjectStore,
@@ -2385,6 +3388,43 @@ mod tests {
         assert!(!disabled.enabled);
         assert_eq!(disabled.min_delay_ms, 90);
         assert_eq!(disabled.max_delay_ms, 750);
+    }
+
+    #[test]
+    fn test_s3_multipart_same_key_lock_serializes_concurrent_operations() {
+        use std::sync::mpsc;
+
+        let store = Arc::new(S3ObjectStore::new(S3HttpConfig {
+            endpoint_host: "127.0.0.1".into(),
+            endpoint_port: 9000,
+            bucket: "tdb".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            session_token: None,
+            timeout_secs: 1,
+            use_tls: false,
+            tls_config: None,
+        }));
+        let key_lock = store.multipart_key_lock("segments/race.tseg");
+        let held = key_lock.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let store2 = Arc::clone(&store);
+        let worker = std::thread::spawn(move || {
+            let lock = store2.multipart_key_lock("/segments/race.tseg");
+            let _guard = lock.lock().unwrap();
+            started_tx.send(()).unwrap();
+        });
+
+        assert!(
+            started_rx.recv_timeout(Duration::from_millis(25)).is_err(),
+            "a same-key multipart operation must wait for the active operation"
+        );
+        drop(held);
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("waiting multipart operation should proceed after the active operation");
+        worker.join().unwrap();
     }
 
     #[test]

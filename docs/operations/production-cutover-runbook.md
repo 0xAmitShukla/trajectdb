@@ -6,7 +6,7 @@ Use this runbook after [mapping your source](clickhouse-source-schema.md). Agree
 
 Use a read-only replica or snapshot. Check the largest partition, plus any full-table verification scans. Size `--max-bytes-per-query` above the largest expected read within the replica's budget. If the source cannot accommodate this, split staging tables or reduce scope. The [migrator defaults](https://github.com/future-agi/trajectdb/blob/main/deploy/migration/clickhouse_to_trajectdb.py) are 500,000,000 bytes per query, 60 seconds for `--max-execution-time` and 4 workers. These are per-query limits. Concurrent scans, `FINAL` and retries still consume CPU, I/O and memory. Monitor replication lag and stop if it rises.
 
-> **Known compatibility issue.** With a username and password, the source client sends both `X-ClickHouse-User` and `X-ClickHouse-Key` alongside HTTP Basic authentication. Some ClickHouse configurations may reject this combination. Validate the exact password-protected source in staging before scheduling a migration. Stop on an authentication failure and resolve client compatibility before continuing.
+> The source client authenticates with `X-ClickHouse-User` and `X-ClickHouse-Key` only. Validate the password-protected source in staging before scheduling a migration.
 
 Use an isolated ClickHouse database with the mapped `spans` and `scores` tables and an empty, authenticated TrajectDB target. The example uses local HTTP endpoints. Use HTTPS for remote services. In Bash, run from the repository root and keep the same session throughout. Set the source username and provide the secrets through your environment or secret manager. The client also accepts `--ch-password-file` and `--tdb-api-key-file` pointing to separate owner-readable files with raw values.
 
@@ -112,6 +112,15 @@ Stop expanding read traffic. Verify that ClickHouse has all acknowledged writes 
 ## Decommission
 
 After the rollback window, confirm that restored backups are queryable and that all retry queues are empty. Agree on a final write position, compare through that position and archive the source and reports under the applicable retention policy. Disable ClickHouse writes only after approval. From then on, returning to ClickHouse requires replaying newer writes.
+
+## Benchmark cutover helper stages
+
+The [benchmark cutover helper](https://github.com/future-agi/trajectdb/blob/main/benchmarks/prod_10k_suite/cutover_pipeline.py) has one subcommand per phase. `phase1-export`, `phase2-convert` and `phase4-cutover` default to a dry run: they write their plan under `--out-dir` and change nothing else until you pass `--execute`. `phase3-shadow` has no `--execute`; it only writes files under `--out-dir` and, if asked, reads a metrics endpoint.
+
+- `phase1-export` exports each table up to `--cutoff-ts` from a backup snapshot or a read-only replica (`--source-mode backup-snapshot` or `readonly-replica`). Every export query runs with the ClickHouse settings `readonly = 1`, `max_threads` from `--max-threads` (default 4) and `max_network_bandwidth` from `--max-bandwidth-mbps` (default 150). A live export needs both `--execute` and `--i-understand-prod-readonly`. Never point it at a server that takes production writes.
+- `phase2-convert` runs `trajectdb bulk-convert` with the same cutoff into the `--gcs-out` prefix. It then fails unless the conversion report lists every shard with an integrity pass and the cutoff manifest names the expected shard count. With `--local-shards-dir`, it also runs `trajectdb scrub` on each local shard copy.
+- `phase3-shadow` writes the environment patch that turns on dual-write and shadow reads in the application. You apply the patch. With `--monitor-metrics-url`, it also runs the soak monitor described under Phase 3 shadow metrics.
+- `phase4-cutover --stage` moves reads to TrajectDB in steps: `5pct`, `25pct`, `100pct`, then `trajectdb-only`. Dual-write stays on through `100pct`; `trajectdb-only` turns it off. Hold each stage until errors and latency have been compared with ClickHouse. `--stage rollback` clears TrajectDB read routing and keeps dual-write on, as described under Phase 4 rollback history.
 
 ## Limits
 

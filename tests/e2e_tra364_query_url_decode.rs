@@ -204,6 +204,33 @@ fn assert_checks_1_to_4(addr: &str) {
     assert!(vals.contains(&"bob@acme.com"), "autocomplete vals={vals:?}");
 }
 
+/// Check 7, regression controls: each value is decoded exactly once. The result is parsed and
+/// its single value checked, not a substring.
+fn assert_check_7(addr: &str) {
+    let (st, b) = http_call(addr, "GET", "/api/v1/query?query=SELECT%201", b"");
+    assert_eq!(st, 200, "b={b}");
+    assert_eq!(single_query_value(&b), json::JsonValue::Int(1), "SELECT%201: {b}");
+
+    for (encoded, decoded) in [("%2541", "%41"), ("%2527", "%27")] {
+        let (st, b) = http_call(
+            addr,
+            "GET",
+            &format!("/api/v1/query?query=SELECT%20%27{encoded}%27"),
+            b"",
+        );
+        assert_eq!(st, 200, "b={b}");
+        assert_eq!(
+            single_query_value(&b),
+            json::JsonValue::String(decoded.into()),
+            "single-decode {decoded}: {b}"
+        );
+    }
+
+    let (st, b) = http_call(addr, "POST", "/?param_x=a%2540b", b"SELECT {x:String} AS v");
+    assert_eq!(st, 200);
+    assert_eq!(b.trim(), "a%40b");
+}
+
 #[test]
 fn test_single_node_and_coordinator_query_url_decoding() {
     let dir = make_temp_dir("single");
@@ -244,27 +271,7 @@ fn test_single_node_and_coordinator_query_url_decoding() {
         "voice: {b}"
     );
 
-    // 7. Regression controls: parse the result and check the single value, not a substring.
-    let (st, b) = http_call(&addr, "GET", "/api/v1/query?query=SELECT%201", b"");
-    assert_eq!(st, 200, "b={b}");
-    assert_eq!(single_query_value(&b), json::JsonValue::Int(1), "SELECT%201: {b}");
-
-    let (st, b) = http_call(&addr, "GET", "/api/v1/query?query=SELECT%20%27%2541%27", b"");
-    assert_eq!(st, 200, "b={b}");
-    assert_eq!(
-        single_query_value(&b),
-        json::JsonValue::String("%41".into()),
-        "single-decode %41: {b}"
-    );
-
-    let (st, b) = http_call(
-        &addr,
-        "POST",
-        "/?param_x=a%2540b",
-        b"SELECT {x:String} AS v",
-    );
-    assert_eq!(st, 200);
-    assert_eq!(b.trim(), "a%40b");
+    assert_check_7(&addr);
 
     // 6. Coordinator with 2 shards
     let cdir = make_temp_dir("coord");
@@ -283,4 +290,5 @@ fn test_single_node_and_coordinator_query_url_decoding() {
 
     seed_repro_data(&coord.addr);
     assert_checks_1_to_4(&coord.addr);
+    assert_check_7(&coord.addr);
 }

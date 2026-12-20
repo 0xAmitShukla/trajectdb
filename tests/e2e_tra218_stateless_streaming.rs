@@ -12,6 +12,7 @@ use std::{
 use trajectdb::{
     DbConfig, Result, Span, SpanId, TraceId, TrajectDb,
     codec::json::JsonValue as J,
+    query::{executor::execute_statement_with_ctx, parser::parse_query},
     server::http::spawn_server,
     storage::{
         object_store::{InMemoryObjectStore, ObjectStore},
@@ -121,6 +122,232 @@ fn top_k_filters_before_retaining_rows_and_charges_unbounded_results() {
         assert!(err.to_string().contains("max_query_memory_bytes"), "{err}");
     });
 }
+/// Check 1 with traces split across segments: each of 1,200 traces has one span in every one of
+/// 21 segments of 1,200 rows (three row groups each). The newest segment also holds a
+/// higher-`_version` rename and a tombstone for two of the newest gpt-4o spans; both sit in its
+/// third row group, as do the rows they replace. Under a 16 MiB budget and a 60 s deadline the
+/// ordered LIMIT 50 page must return the 50 newest live gpt-4o rows, and finding LWW rivals must
+/// decode each probed row group about once: at most segment pairs x row groups decodes, however
+/// many traces there are. Before the per-query rival cache every trace of every segment decoded
+/// one row group in each newer segment, about 1,200 x 210 = 252,000 decodes for this data.
+#[test]
+fn ordered_page_over_split_traces_decodes_each_rival_row_group_once() {
+    const SEGMENTS: u64 = 20;
+    const TRACES: u64 = 1_200;
+    const BASE: u64 = 1_000_000;
+    let dir = std::env::temp_dir().join(SpanId::new_random().to_hex());
+    let store = Arc::new(Counted::default());
+    let cfg = StatelessS3Config::new("lake", dir.join("cache")).with_manifest_poll_ttl_ms(0);
+    let mut dbcfg = DbConfig::new(dir.join("db")).with_stateless_s3(store, cfg);
+    dbcfg.max_query_memory_bytes = 16 * 1024 * 1024;
+    dbcfg.max_query_ms = Some(60_000);
+    let db = TrajectDb::open(dbcfg).unwrap();
+    let eng = db.stateless_s3().unwrap();
+    // Trace ids sort by `t`, so trace `t` is row `t` of every segment.
+    let prefix = TraceId::new_random().0;
+    let trace = |t: u64| {
+        let mut id = prefix;
+        id[8..].copy_from_slice(&t.to_be_bytes());
+        TraceId(id)
+    };
+    let span = |s: u64, t: u64, start_ns: u64| Span {
+        trace_id: trace(t),
+        span_id: SpanId::new_random(),
+        name: format!("s{s}t{t}"),
+        model: if t.is_multiple_of(2) { "gpt-4o" } else { "other" }.into(),
+        start_ns,
+        end_ns: start_ns + 5,
+        ..Default::default()
+    };
+    let mut newest = Vec::new();
+    for s in 0..SEGMENTS {
+        let batch: Vec<Span> = (0..TRACES)
+            .map(|t| span(s, t, BASE + s * TRACES + t))
+            .collect();
+        newest.clone_from(&batch);
+        eng.ingest(batch).unwrap();
+    }
+    // The 21st segment: one more span per trace with a start_ns far below the page, except a
+    // `_version` 2 rename of the newest span of trace 1198 and a tombstone of trace 1196's.
+    let (renamed, deleted) = (TRACES - 2, TRACES - 4);
+    let lww: Vec<Span> = (0..TRACES)
+        .map(|t| {
+            if t != renamed && t != deleted {
+                return span(SEGMENTS, t, 1 + t);
+            }
+            let mut sp = newest[t as usize].clone();
+            sp.attributes.insert("_version".into(), J::Int(2));
+            if t == renamed {
+                sp.name = "renamed".into();
+            } else {
+                sp.attributes.insert("is_deleted".into(), J::Int(1));
+            }
+            sp
+        })
+        .collect();
+    eng.ingest(lww).unwrap();
+    let segments = SEGMENTS + 1;
+    assert_eq!(eng.list_active_segments().unwrap().len() as u64, segments);
+
+    let sql = "SELECT trace_id, name, duration_ms FROM spans WHERE model = 'gpt-4o' \
+               ORDER BY start_ns DESC LIMIT 50";
+    let qctx = db.default_query_ctx(None);
+    let page = execute_statement_with_ctx(&db, parse_query(sql).unwrap(), None, "", &qctx)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let got: Vec<&str> = page.rows.iter().map(|r| r[1].as_str().unwrap()).collect();
+    let mut want = vec!["renamed".to_string()];
+    want.extend((0..49).map(|k| format!("s{}t{}", SEGMENTS - 1, TRACES - 6 - 2 * k)));
+    assert_eq!(got, want);
+
+    let decodes = qctx.exec_stats.stateless_rival_group_decodes();
+    let groups = TRACES.div_ceil(512);
+    let bound = segments * (segments + 1) / 2 * groups;
+    eprintln!("ordered page decoded {decodes} rival row groups (bound {bound})");
+    assert!(decodes > 0, "the page must probe the newer segments for rivals");
+    assert!(
+        decodes <= bound,
+        "{decodes} rival row-group decodes for {segments} segments of {groups} row groups"
+    );
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The check above with multi-span traces in two tenants and a rival cache smaller than its
+/// working set. Each of 400 traces has three spans in every one of 8 segments of 1,200 rows
+/// (three row groups each), so a visit also probes its own segment through the cache, and as
+/// 512 and 1,024 are not multiples of 3 a trace straddles each row-group boundary. Even traces
+/// belong to tenant `acme`, odd ones to `globex`. A 9th segment renames, tombstones and moves
+/// three of the newest gpt-4o spans with `_version` 2. The 2 MiB budget caps the cache at
+/// 256 KiB, about five full row groups, while a visit of one of the three oldest segments
+/// probes up to nine, so there probes beyond the cap are refused and decode just the trace's
+/// range. The ordered page must equal the expected rows and the same query on a local server.
+/// Finding LWW rivals must never decode more than one row group per probe, the count without
+/// the cache: at most traces x segment pairs (a segment with itself included, since each trace
+/// has several spans in its own segment). It must also decode fewer than the ordinary
+/// segments' probes, so the cache served some of them.
+#[test]
+fn ordered_page_with_rival_cache_over_its_cap_matches_a_local_server() {
+    const SEGMENTS: u64 = 8;
+    const TRACES: u64 = 400;
+    const SPANS: u64 = 3;
+    const BASE: u64 = 1_000_000;
+    let dir = std::env::temp_dir().join(SpanId::new_random().to_hex());
+    let store = Arc::new(InMemoryObjectStore::default());
+    let cfg = StatelessS3Config::new("lake", dir.join("cache")).with_manifest_poll_ttl_ms(0);
+    let mut dbcfg = DbConfig::new(dir.join("db")).with_stateless_s3(store, cfg);
+    dbcfg.max_query_memory_bytes = 2 * 1024 * 1024;
+    dbcfg.max_query_ms = Some(60_000);
+    let db = TrajectDb::open(dbcfg).unwrap();
+    let local_dir = std::env::temp_dir().join(SpanId::new_random().to_hex());
+    let local = TrajectDb::open(DbConfig::new(&local_dir)).unwrap();
+    let eng = db.stateless_s3().unwrap();
+    // Trace ids sort by `t`.
+    let prefix = TraceId::new_random().0;
+    let trace = |t: u64| {
+        let mut id = prefix;
+        id[8..].copy_from_slice(&t.to_be_bytes());
+        TraceId(id)
+    };
+    let span = |s: u64, t: u64, k: u64| {
+        let start_ns = BASE + (s * TRACES + t) * SPANS + k;
+        let mut sp = Span {
+            trace_id: trace(t),
+            span_id: SpanId::new_random(),
+            name: format!("s{s}t{t}k{k}"),
+            model: if k < 2 { "gpt-4o" } else { "other" }.into(),
+            start_ns,
+            end_ns: start_ns + 1,
+            ..Default::default()
+        };
+        let tenant = if t.is_multiple_of(2) { "acme" } else { "globex" };
+        sp.attributes
+            .insert("tenant_id".into(), J::String(tenant.into()));
+        sp
+    };
+    let mut all = Vec::new();
+    for s in 0..SEGMENTS {
+        let mut batch = Vec::new();
+        for t in 0..TRACES {
+            for k in 0..SPANS {
+                batch.push(span(s, t, k));
+            }
+        }
+        eng.ingest(batch.clone()).unwrap();
+        local.ingest_spans(batch.clone()).unwrap();
+        all.extend(batch);
+    }
+    // The 9th segment, in both tenants: a rename of the newest gpt-4o span (globex), a
+    // tombstone of the third newest (acme) and a move of another (globex) below the page.
+    let last = SEGMENTS - 1;
+    let pick = |t: u64, k: u64| {
+        let name = format!("s{last}t{t}k{k}");
+        all.iter().find(|sp| sp.name == name).unwrap().clone()
+    };
+    let mut renamed = pick(TRACES - 1, 1);
+    renamed.name = "renamed".into();
+    let mut deleted = pick(TRACES - 2, 1);
+    deleted.attributes.insert("is_deleted".into(), J::Int(1));
+    let mut moved = pick(TRACES - 3, 0);
+    moved.name = "moved".into();
+    moved.start_ns = 5;
+    moved.end_ns = 6;
+    let mut lww = vec![renamed, deleted, moved];
+    for sp in &mut lww {
+        sp.attributes.insert("_version".into(), J::Int(2));
+    }
+    eng.ingest(lww.clone()).unwrap();
+    local.ingest_spans(lww.clone()).unwrap();
+    let segments = SEGMENTS + 1;
+    assert_eq!(eng.list_active_segments().unwrap().len() as u64, segments);
+
+    let mut live: Vec<(u64, String, String)> = all
+        .iter()
+        .filter(|sp| !lww.iter().any(|w| w.span_id == sp.span_id))
+        .chain(lww.iter().filter(|sp| !sp.is_lww_deleted()))
+        .map(|sp| (sp.start_ns, sp.name.clone(), sp.model.clone()))
+        .collect();
+    live.sort_by_key(|row| row.0);
+    let mut want = expected(&live, Some("gpt-4o"), 0, true);
+    want.truncate(50);
+    assert_eq!(want[0], "renamed");
+    assert!(!want.iter().any(|n| n == "moved"));
+
+    let sql = "SELECT name FROM spans WHERE model = 'gpt-4o' \
+               ORDER BY start_ns DESC LIMIT 50";
+    let qctx = db.default_query_ctx(None);
+    let page = execute_statement_with_ctx(&db, parse_query(sql).unwrap(), None, "", &qctx)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let got: Vec<&str> = page.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+    assert_eq!(got, want, "stateless: {sql}");
+    assert_eq!(names(&local, sql), want, "local: {sql}");
+
+    let decodes = qctx.exec_stats.stateless_rival_group_decodes();
+    let pairs = segments * (segments + 1) / 2;
+    let probes = TRACES * pairs;
+    let groups = (TRACES * SPANS).div_ceil(512);
+    eprintln!("over-cap page decoded {decodes} rival row groups (at most {probes} probes)");
+    assert!(
+        decodes <= probes,
+        "{decodes} rival row-group decodes, more than one per probe ({probes})"
+    );
+    // Had the cache held every probed group, about segment pairs x row groups would do.
+    assert!(
+        decodes > pairs * groups,
+        "{decodes} rival row-group decodes: the cache never reached its cap"
+    );
+    // The ordinary segments alone take this many probes; with the cache off from the start
+    // each would decode once. Fewer decodes show that the cache still served probes.
+    let uncached = TRACES * SEGMENTS * (SEGMENTS + 1) / 2;
+    assert!(
+        decodes < uncached,
+        "{decodes} rival row-group decodes: the cache served no probe ({uncached} uncached)"
+    );
+    drop(db);
+    drop(local);
+    fs::remove_dir_all(dir).unwrap();
+    let _ = fs::remove_dir_all(local_dir);
+}
+
 #[test]
 fn unordered_limit_reads_at_most_two_segments() {
     run(0, 20, 128, |db, store| {

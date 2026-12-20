@@ -410,6 +410,8 @@ impl<'a> Snapshot<'a> {
                 if !complete {
                     let seg = engine.reader().open_remote_segment(meta)?;
                     self.qctx.check()?;
+                    // TRA-80: as below, a legacy zonemap prunes only after its whole-file CRC.
+                    seg.verify_legacy_crc_before_prune()?;
                     segment(seg.as_ref(), i as u64)?;
                 }
             }

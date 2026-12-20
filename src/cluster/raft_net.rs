@@ -1649,3 +1649,74 @@ fn decode_client_propose_resp(b: &[u8]) -> Result<ClientProposeResp> {
         error,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::raft::{MAX_RAFT_TERM, MAX_RAFT_TERM_JUMP, TERM_ADVANCE_RATE_PER_SEC};
+
+    /// The control-plane Raft runs the same `RaftNode` handlers as Multi-Raft, so its listener
+    /// applies the peer-term admission ceiling: an `AppendEntries` from a roster peer at
+    /// `MAX_RAFT_TERM`, or far above the ceiling, gets no reply and leaves the term unchanged,
+    /// and a small honest term step is admitted.
+    #[test]
+    fn control_plane_listener_applies_the_peer_term_ceiling() {
+        let mut peers = HashMap::new();
+        peers.insert(2u64, "127.0.0.1:1".to_string());
+        let mut cfg = RaftNetConfig::new(1, "127.0.0.1:0", peers);
+        // Long enough that the node does not campaign during the test.
+        cfg.election_timeout_ms = 60_000;
+        let node = NetworkedRaftNode::spawn(cfg).unwrap();
+        let send_append = |term: u64| -> Option<AppendEntriesResp> {
+            let tcp = TcpStream::connect(&node.addr).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut stream = MaybeTlsStream::Plain(tcp);
+            let req = AppendEntriesReq {
+                term,
+                leader_id: 2,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![],
+                leader_commit: 0,
+            };
+            write_frame(&mut stream, MSG_APPEND_ENTRIES_REQ, &encode_append_entries_req(&req))
+                .unwrap();
+            let (msg_type, payload) = read_frame(&mut stream).ok()?;
+            assert_eq!(msg_type, MSG_APPEND_ENTRIES_RESP);
+            Some(decode_append_entries_resp(&payload).unwrap())
+        };
+
+        let term0 = node.status().unwrap().current_term;
+        // The ceiling is at most 1e9 + 1e6 per second of uptime above the starting term, so
+        // 1e12 above it stays refused for the first 999 seconds.
+        for refused in [MAX_RAFT_TERM, term0 + 1_000_000_000_000] {
+            assert!(send_append(refused).is_none(), "term {refused} must get no reply");
+            assert_eq!(node.status().unwrap().current_term, term0);
+        }
+
+        // On a clock frozen 10 s after the anchor the ceiling is exactly
+        // anchor + MAX_RAFT_TERM_JUMP + 10 * TERM_ADVANCE_RATE_PER_SEC. That is above the earlier
+        // per-message window (current_term + MAX_RAFT_TERM_JUMP), so this checks the time-based
+        // rule itself on the control-plane path.
+        let anchor = {
+            let mut rt = node.runtime.lock().unwrap();
+            rt.node.set_term_admission_elapsed(Some(Duration::from_secs(10)));
+            rt.node.admission_anchor_term()
+        };
+        let edge = anchor + MAX_RAFT_TERM_JUMP + 10 * TERM_ADVANCE_RATE_PER_SEC;
+        assert!(edge > term0 + MAX_RAFT_TERM_JUMP);
+        assert!(send_append(edge + 1).is_none(), "one above the ceiling gets no reply");
+        assert_eq!(node.status().unwrap().current_term, term0);
+        let resp = send_append(edge).expect("a term at the ceiling is admitted");
+        assert!(resp.success);
+        assert_eq!(resp.term, edge);
+        assert_eq!(node.status().unwrap().current_term, edge);
+
+        let honest = edge + 2;
+        let resp = send_append(honest).expect("an honest term step is admitted");
+        assert!(resp.success);
+        assert_eq!(resp.term, honest);
+        assert_eq!(node.status().unwrap().current_term, honest);
+        node.stop();
+    }
+}

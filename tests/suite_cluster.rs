@@ -3,6 +3,8 @@
 mod cluster_http_common;
 #[path = "support/postgres.rs"]
 mod postgres_fixture;
+#[path = "support/require.rs"]
+mod require;
 
 #[path = "distributed_cluster.rs"]
 mod distributed_cluster;
@@ -24,6 +26,14 @@ mod e2e_cdc_live_tra373;
 mod e2e_cdc_live_tra92;
 #[path = "e2e_cdc_live_tra94.rs"]
 mod e2e_cdc_live_tra94;
+#[path = "e2e_cluster_bench_node_metrics.rs"]
+mod e2e_cluster_bench_node_metrics;
+// Compiles examples/multinode_cluster_bench.rs, which requires the `full` feature.
+#[cfg(feature = "full")]
+#[path = "e2e_cluster_bench_require_uncached.rs"]
+mod e2e_cluster_bench_require_uncached;
+#[path = "e2e_mixed_version_matrix.rs"]
+mod e2e_mixed_version_matrix;
 #[path = "e2e_tra100_multiraft_auth_before_decompression.rs"]
 mod e2e_tra100_multiraft_auth_before_decompression;
 #[path = "e2e_tra123_coordinator_clickhouse_funcs.rs"]

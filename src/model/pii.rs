@@ -102,13 +102,16 @@ fn redact_string(text: &mut String) -> u64 {
 }
 
 /// Redact emails, API keys, and SSNs from structural identifier columns without
-/// collapsing 13-19 digit Luhn-valid numeric IDs (snowflakes, nanosecond IDs,
-/// prefixed call/session IDs) to `[REDACTED_CARD]`.
+/// collapsing single-token 13-19 digit Luhn-valid numeric IDs (snowflakes,
+/// nanosecond IDs, prefixed call/session IDs) to `[REDACTED_CARD]`. A value
+/// that contains ASCII whitespace is treated as free text and also gets card
+/// detection.
 fn redact_identifier_string(text: &mut String) -> u64 {
     if text.is_empty() {
         return 0;
     }
-    let (clean, report) = redact(text, false, false);
+    let redact_cards = text.bytes().any(|b| b.is_ascii_whitespace());
+    let (clean, report) = redact(text, false, redact_cards);
     let count = report.total() as u64;
     if count > 0 {
         *text = clean;
@@ -273,8 +276,10 @@ fn redact_parts(message: &mut crate::model::span::ChatMessage) -> u64 {
 pub fn redact_span_pii(sp: &mut crate::model::span::Span) -> u64 {
     let mut total = 0;
     // Structural ID/metadata columns: still redact emails, API keys, and SSNs,
-    // but do NOT apply Luhn card redaction so numeric snowflake/nanosecond IDs
-    // never collapse to `[REDACTED_CARD]`.
+    // but do NOT apply Luhn card redaction to single-token values, so numeric
+    // snowflake/nanosecond IDs never collapse to `[REDACTED_CARD]`. A value
+    // that contains ASCII whitespace is treated as free text and also gets
+    // card detection.
     for id_field in [
         &mut sp.user_id,
         &mut sp.session_id,
@@ -538,9 +543,104 @@ fn match_email(bytes: &[u8], i: usize, at: usize, sql_preview: bool) -> Option<u
     Some(match_api_key(bytes, domain_start).map_or(j, |end| end.max(j)))
 }
 
+/// Prefix of a keyed identifier pseudonym (see [`pseudonymize_identifier`]).
+pub const PSEUDONYM_PREFIX: &str = "pid1:";
+
+/// Deterministic keyed pseudonym of an identity value: [`PSEUDONYM_PREFIX`] followed by the
+/// unpadded lowercase RFC 4648 base32 encoding of HMAC-SHA256(`key`, `value`). Under one key,
+/// equal values give equal pseudonyms and different values give different ones, so erasure and
+/// row-level security can still tell users apart, unlike a constant marker. A value that already
+/// has the exact pseudonym form (the prefix and 52 base32 characters) is returned unchanged, so
+/// applying the function twice changes nothing. Any other value, including one that only starts
+/// with the prefix, is pseudonymized.
+///
+/// Span redaction does not call this function yet. Using it requires one cluster-wide key kept
+/// under the key ring and re-wrapped, not re-derived, on key rotation, so that every replica and
+/// every later leader computes the same pseudonym. `DELETE USER`, row-level security policies and
+/// `user_id` predicates must also map their literals through it.
+pub fn pseudonymize_identifier(key: &[u8; 32], value: &str) -> String {
+    if is_identifier_pseudonym(value) {
+        return value.to_string();
+    }
+    let mac = crate::crypto::blake3::hmac_sha256(key, value.as_bytes());
+    let mut out = String::with_capacity(PSEUDONYM_PREFIX.len() + 52);
+    out.push_str(PSEUDONYM_PREFIX);
+    push_base32_lower(&mut out, &mac);
+    out
+}
+
+/// `true` when `value` has the exact form [`pseudonymize_identifier`] produces: the prefix
+/// followed by 52 characters of the lowercase base32 alphabet.
+pub fn is_identifier_pseudonym(value: &str) -> bool {
+    value.strip_prefix(PSEUDONYM_PREFIX).is_some_and(|body| {
+        body.len() == 52
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+    })
+}
+
+/// Append the unpadded lowercase RFC 4648 base32 encoding of `bytes` to `out`.
+fn push_base32_lower(out: &mut String, bytes: &[u8]) {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in bytes {
+        buffer = ((buffer << 8) | u32::from(b)) & 0xffff;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(char::from(ALPHABET[((buffer >> bits) & 0x1f) as usize]));
+        }
+    }
+    if bits > 0 {
+        out.push(char::from(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize]));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base32_matches_rfc4648_vectors() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "my"),
+            ("fo", "mzxq"),
+            ("foo", "mzxw6"),
+            ("foob", "mzxw6yq"),
+            ("fooba", "mzxw6ytb"),
+            ("foobar", "mzxw6ytboi"),
+        ] {
+            let mut out = String::new();
+            push_base32_lower(&mut out, input.as_bytes());
+            assert_eq!(out, expected, "base32 of {input:?}");
+        }
+    }
+
+    #[test]
+    fn identifier_pseudonyms_are_keyed_distinct_and_idempotent() {
+        let key = [7u8; 32];
+        let alice = pseudonymize_identifier(&key, "alice@example.com");
+        let bob = pseudonymize_identifier(&key, "bob@example.com");
+        assert_ne!(alice, bob, "two users must never share a pseudonym");
+        assert_eq!(alice, pseudonymize_identifier(&key, "alice@example.com"));
+        assert_eq!(pseudonymize_identifier(&key, &alice), alice, "already pseudonymized");
+        assert_ne!(alice, pseudonymize_identifier(&[8u8; 32], "alice@example.com"));
+        assert!(is_identifier_pseudonym(&alice));
+        assert_eq!(alice.len(), PSEUDONYM_PREFIX.len() + 52);
+        assert!(!alice.contains("alice"));
+        // A value that only starts with the prefix is not a pseudonym and is not kept verbatim.
+        let spoofed = "pid1:alice@example.com";
+        assert!(!is_identifier_pseudonym(spoofed));
+        let mapped = pseudonymize_identifier(&key, spoofed);
+        assert_ne!(mapped, spoofed);
+        assert!(is_identifier_pseudonym(&mapped));
+        assert!(!is_identifier_pseudonym(&format!("{alice}x")));
+        // The output is not itself PII: redaction leaves it unchanged.
+        assert_eq!(redact_pii(&alice).1.total(), 0);
+    }
 
     #[test]
     fn structured_values_are_filtered_once_and_keep_their_shape() {
@@ -801,6 +901,51 @@ mod tests {
             span.input_messages[0].tool_call_id.as_deref(),
             Some("[REDACTED_SSN]")
         );
+    }
+
+    #[test]
+    fn identifier_fields_card_redact_only_whitespace_values() {
+        use crate::codec::json::JsonValue;
+        use crate::model::span::Span;
+
+        // Identifier values that contain whitespace are free text and get card detection.
+        let mut span = Span {
+            conversation_id: "dispute 4111 1111 1111 1111".into(),
+            session_id: "4111 1111 1111 1111".into(),
+            output_text: "card 4111111111111111".into(),
+            ..Span::default()
+        };
+        span.attributes.insert(
+            "session.id".into(),
+            JsonValue::String("4111 1111 1111 1111".into()),
+        );
+        span.attributes.insert(
+            "livekit.room.name".into(),
+            JsonValue::String("dispute 4111 1111 1111 1111".into()),
+        );
+        assert_eq!(redact_span_pii(&mut span), 5);
+        assert_eq!(span.conversation_id, "dispute [REDACTED_CARD]");
+        assert_eq!(span.session_id, "[REDACTED_CARD]");
+        assert_eq!(
+            span.attributes["session.id"].as_str(),
+            Some("[REDACTED_CARD]")
+        );
+        assert_eq!(
+            span.attributes["livekit.room.name"].as_str(),
+            Some("dispute [REDACTED_CARD]")
+        );
+        // Positive control: free-text columns always get card detection.
+        assert_eq!(span.output_text, "card [REDACTED_CARD]");
+
+        // Single-token Luhn-valid numeric IDs stay as received.
+        let mut other = Span {
+            session_id: "1765555200000000002".into(),
+            user_id: "4111111111111111".into(),
+            ..Span::default()
+        };
+        assert_eq!(redact_span_pii(&mut other), 0);
+        assert_eq!(other.session_id, "1765555200000000002");
+        assert_eq!(other.user_id, "4111111111111111");
     }
 
     #[test]

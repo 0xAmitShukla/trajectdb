@@ -9,7 +9,7 @@ Most [REST failures](https://github.com/future-agi/trajectdb/blob/main/src/serve
 | HTTP status | Meaning | Retry decision |
 | --- | --- | --- |
 | 400, 404, 405, 415 | Bad input, missing resource, method or encoding mismatch | Fix the request first. Arrow and Parquet map many execution failures to 400. |
-| 401, 403 | Missing credentials or denied access | Check authentication, role, tenant and table scope. Correct the cause before retrying. |
+| 401, 403 | Missing credentials or denied access | Check authentication, role, tenant and table scope. Correct the cause before retrying. A `403` whose message says span ingest and other writes to the main write-ahead log are disabled because the database key ring is vault-only is not about credentials: configure a master key, then retry. |
 | 408, 504 | Request or execution timeout | Narrow the query or split the upload. Reconcile writes. |
 | 409 | A matching idempotency reservation can be pending | Wait and retry the same request and key on the same node. |
 | 413 | A [size limit](../interfaces/http-rest-api.md#limits) was exceeded | Reduce the batch size. |
@@ -30,8 +30,10 @@ Most [REST failures](https://github.com/future-agi/trajectdb/blob/main/src/serve
 | 102, 271 | Unexpected packet, bad framing or corrupt data | Check the driver and input. Inspect repeated corruption before resuming. |
 | 159, 241 | Timeout, memory or size limit | Reduce work or split the data. |
 | 202 | Too many simultaneous queries | Reduce concurrency and retry with backoff. |
+| 243 | Not enough disk space on the server (ClickHouse HTTP status 507) | Free space on the named volume, then retry. The same write fails again until then. |
 | 394 | Cancelled query | Confirm the caller still needs the result before resubmitting. |
 | 497, 516 | Access or authentication failure | Correct credentials or grants first. |
+| 1002 | The server cannot serve the statement now (ClickHouse HTTP 503 with `Retry-After`), a write whose outcome is unknown (HTTP 500), or, over HTTP, another unclassified server error | For 503 retry after `Retry-After`, or on another node. For an outcome-unknown write, check whether it took effect before resending a non-idempotent write. Otherwise inspect the message and server logs. |
 
 ## PostgreSQL SQLSTATE
 
@@ -41,11 +43,19 @@ The [PGwire handler](https://github.com/future-agi/trajectdb/blob/main/src/serve
 | --- | --- | --- |
 | `08P01`, `0A000` | Protocol violation or unsupported feature | Fix the driver request or use a supported operation. |
 | `22P02`, `42000` | Invalid text representation or general SQL failure | Correct the input or statement. |
-| `25P02` | Transaction is in a failed state | Roll back before retrying a corrected transaction. |
 | `25006` | Read-only replica or transaction | Choose a writable target or transaction for an authorized write. |
+| `25P02` | Transaction is in a failed state | Roll back before retrying a corrected transaction. |
 | `28P01`, `42501` | Bad password or insufficient privilege | Check [login mode](../interfaces/pgwire-and-flight-sql.md#credentials-by-subcommand) and grants. |
+| `40003` | Statement completion unknown: a write that may already have been applied, for example a Multi-Raft write whose earlier attempt may have committed | Check whether the write took effect before resending a non-idempotent write. |
+| `42804` | A value of the wrong type for an `Array`, `Tuple` or `Map` column | Correct the value. The same statement fails again until then. |
+| `53100` | Disk full or disk quota exhausted | Free space on the named volume, then retry. The same write fails again until then. |
 | `53200` | Memory budget or deadline | Reduce query scope or revisit the budget. |
+| `55000` | The write needs a master key: the database key ring is vault-only, so span ingest and other writes to the main write-ahead log are disabled | Configure a master key, for example with a TDE upgrade, then retry. The same write fails until then. |
 | `57014`, `57P01` | Cancellation or shutdown | Honor cancellation. For shutdown reconnect with backoff, checking pending writes. |
+| `57P03` | This node cannot serve the statement now, for example a `SIMILAR_TO` ranking that cannot read a candidate's stored text (instead of returning fewer rows), or a node that is not accepting writes until it recovers | Retry after a delay, or on another node. REST returns 503 with `Retry-After` for the same condition. |
+| `58030` | A read or write did not complete: a local I/O error, or an object store or peer that kept failing after the server's own retries | Inspect the message and server logs before retrying, as for REST 500. An object store or peer failure (REST 502) can be retried with backoff once the store is reachable. A local I/O error needs operator attention first. |
+| `XX000` | Internal error | Do not retry. Report the message and server logs. |
+| `XX001` | Stored data failed an integrity check. The server log names the affected span for a `SIMILAR_TO` ranking | Do not retry. Inspect the server log and restore the affected data from a backup or replica. |
 
 ## gRPC
 

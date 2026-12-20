@@ -25,6 +25,84 @@ pub(super) struct ReclaimState {
     revision: u64,
     standalone: HashSet<Hash256>,
     new_pins: Vec<u8>,
+    // Chunks pushed through edge sync by an attributed user: one record per
+    // (owner digest, hash), with the local WAL position of the push. Like a
+    // standalone pin, an owned hash is never erased; erasing the owner drops
+    // its records.
+    edge_refs: HashMap<([u8; 32], Hash256), u64>,
+    edge_owned: HashMap<Hash256, usize>,
+    edge_generation: u64,
+}
+
+/// Edge-sync chunk ownership journal. It sits next to the Merkle directory,
+/// like tape inventories, so a repack never copies or rejects it and earlier
+/// builds ignore it.
+const EDGE_OWNERS: &str = "edge_chunk_owners.refs";
+/// Owner digest (32), chunk hash (32), local WAL LSN at the push (8), CRC32C (4).
+const EDGE_RECORD_LEN: usize = 76;
+
+fn edge_record(owner: &[u8; 32], hash: &Hash256, lsn: u64) -> [u8; EDGE_RECORD_LEN] {
+    let mut rec = [0; EDGE_RECORD_LEN];
+    rec[..32].copy_from_slice(owner);
+    rec[32..64].copy_from_slice(&hash.0);
+    rec[64..72].copy_from_slice(&lsn.to_le_bytes());
+    let crc = crc32c(&rec[..72]);
+    rec[72..].copy_from_slice(&crc.to_le_bytes());
+    rec
+}
+
+/// Whether the record of `record_owner` written at `record_lsn` belongs to an
+/// erasure of `owner`; with `before_lsn`, only records written before it.
+fn edge_record_released(
+    record_owner: &[u8; 32],
+    record_lsn: u64,
+    owner: &[u8; 32],
+    before_lsn: Option<u64>,
+) -> bool {
+    record_owner == owner && before_lsn.is_none_or(|lsn| record_lsn < lsn)
+}
+
+fn edge_record_valid(rec: &[u8; EDGE_RECORD_LEN]) -> bool {
+    crc32c(&rec[..72]).to_le_bytes() == rec[72..]
+}
+
+// Append-only like the standalone pin log: drop a torn final record, keep the
+// rest strict, and truncate only when opened by a writer. Several records for
+// one (owner, hash) keep the latest WAL position, so a WAL replay of an
+// erasure between them still protects the chunk.
+fn read_edge_refs(path: &Path, repair: bool) -> Result<HashMap<([u8; 32], Hash256), u64>> {
+    if !path.try_exists()? {
+        return Ok(HashMap::new());
+    }
+    let bytes = fs::read(path)?;
+    let (records, remainder) = bytes.as_chunks::<EDGE_RECORD_LEN>();
+    let mut end = bytes.len() - remainder.len();
+    let mut complete = records.len();
+    if remainder.is_empty() && records.last().is_some_and(|last| !edge_record_valid(last)) {
+        end -= EDGE_RECORD_LEN;
+        complete -= 1;
+    }
+    let mut refs: HashMap<([u8; 32], Hash256), u64> = HashMap::with_capacity(complete);
+    for rec in &records[..complete] {
+        if !edge_record_valid(rec) {
+            return Err(DbError::Corruption(format!("bad edge reference checksum in {path:?}")));
+        }
+        let mut owner = [0; 32];
+        owner.copy_from_slice(&rec[..32]);
+        let mut hash = [0; 32];
+        hash.copy_from_slice(&rec[32..64]);
+        let mut lsn = [0; 8];
+        lsn.copy_from_slice(&rec[64..72]);
+        let lsn = u64::from_le_bytes(lsn);
+        let kept = refs.entry((owner, Hash256(hash))).or_insert(lsn);
+        *kept = (*kept).max(lsn);
+    }
+    if repair && end != bytes.len() {
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(end as u64)?;
+        file.sync_data()?;
+    }
+    Ok(refs)
 }
 
 fn read_hashes(path: &Path) -> Result<HashSet<Hash256>> {
@@ -90,10 +168,17 @@ fn hash_record(h: Hash256) -> [u8; 36] {
 impl ReclaimState {
     pub(super) fn load(dir: &Path, repair_pins: bool) -> Result<Self> {
         let pending = read_hashes(&dir.join(PENDING))?;
+        let edge_refs = read_edge_refs(&dir.with_file_name(EDGE_OWNERS), repair_pins)?;
+        let mut edge_owned: HashMap<Hash256, usize> = HashMap::new();
+        for (_, hash) in edge_refs.keys() {
+            *edge_owned.entry(*hash).or_default() += 1;
+        }
         Ok(Self {
             erased: pending.clone(),
             pending: Arc::new(pending),
             standalone: read_pins(&dir.join(STANDALONE), repair_pins)?,
+            edge_refs,
+            edge_owned,
             ..Self::default()
         })
     }
@@ -203,6 +288,141 @@ impl MerkleDagStore {
         Ok(())
     }
 
+    /// Digest that identifies a user in the edge-sync ownership journal, so the
+    /// journal stores no user identifier.
+    pub(crate) fn edge_owner_digest(user_id: &str) -> [u8; 32] {
+        let mut h = Blake3Hasher::new();
+        h.update(b"trajectdb-edge-chunk-owner-v1\0");
+        h.update(user_id.as_bytes());
+        h.finalize()
+    }
+
+    fn edge_refs_path(&self) -> PathBuf {
+        self.dir.with_file_name(EDGE_OWNERS)
+    }
+
+    /// Record chunks pushed through edge sync on behalf of `owner` (see
+    /// [`Self::edge_owner_digest`]). Like a standalone pin, an owned chunk is never
+    /// erased; erasing the owner drops its records, after which the chunk is erased
+    /// unless another owner, a standalone pin or a live row still references it.
+    /// `lsn` is the local WAL position at the push, so a WAL replay of an earlier
+    /// erasure never drops records written after it. Durable before returning.
+    ///
+    /// A chunk already recorded for `owner` appends nothing, so repeated pushes do
+    /// not grow the journal. The kept record was written after the owner's last
+    /// completed erasure (a crash during an erasure is finished by the WAL replay at
+    /// open, before any push), so it protects the chunk until the owner's next
+    /// erasure, as a new record would.
+    pub(crate) fn pin_edge_owned(
+        &mut self,
+        hashes: impl IntoIterator<Item = Hash256>,
+        owner: &[u8; 32],
+        lsn: u64,
+    ) -> Result<()> {
+        let mut added = HashSet::new();
+        let mut bytes = Vec::new();
+        for hash in hashes {
+            self.reference_payload(&hash);
+            if !self.reclaim.edge_refs.contains_key(&(*owner, hash)) && added.insert(hash) {
+                bytes.extend_from_slice(&edge_record(owner, &hash, lsn));
+            }
+        }
+        if added.is_empty() {
+            return Ok(());
+        }
+        let path = self.edge_refs_path();
+        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+        let disk_len = f.metadata()?.len();
+        let len = disk_len - disk_len % EDGE_RECORD_LEN as u64;
+        if len != disk_len {
+            f.set_len(len)?;
+        }
+        if let Err(e) = f.write_all(&bytes) {
+            f.set_len(len)?;
+            return Err(e.into());
+        }
+        f.sync_data()?;
+        if len == 0
+            && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            crate::storage::kernel_io::sync_dir(parent)?;
+        }
+        for hash in added {
+            *self.reclaim.edge_owned.entry(hash).or_default() += 1;
+            self.reclaim.edge_refs.insert((*owner, hash), lsn);
+        }
+        self.reclaim.edge_generation = self.reclaim.edge_generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Chunks recorded for `owner` by edge sync. With `before_lsn`, only records
+    /// written before that WAL position (a WAL replay of an erasure).
+    pub(crate) fn edge_owner_hashes(
+        &self,
+        owner: &[u8; 32],
+        before_lsn: Option<u64>,
+    ) -> HashSet<Hash256> {
+        self.reclaim
+            .edge_refs
+            .iter()
+            .filter(|(key, lsn)| edge_record_released(&key.0, **lsn, owner, before_lsn))
+            .map(|(key, _)| key.1)
+            .collect()
+    }
+
+    /// Drop `owner`'s edge-sync records after their hashes were journaled by
+    /// [`Self::queue_purge`]. A hash no other owner or standalone pin protects
+    /// becomes erased now, as it does after a reopen.
+    pub(crate) fn release_edge_owner(
+        &mut self,
+        owner: &[u8; 32],
+        before_lsn: Option<u64>,
+    ) -> Result<()> {
+        let released: Vec<Hash256> = self
+            .reclaim
+            .edge_refs
+            .iter()
+            .filter(|(key, lsn)| edge_record_released(&key.0, **lsn, owner, before_lsn))
+            .map(|(key, _)| key.1)
+            .collect();
+        if released.is_empty() {
+            return Ok(());
+        }
+        // The rewrite also drops any duplicate records of one (owner, hash).
+        let bytes: Vec<u8> = self
+            .reclaim
+            .edge_refs
+            .iter()
+            .filter(|(key, lsn)| !edge_record_released(&key.0, **lsn, owner, before_lsn))
+            .flat_map(|(key, lsn)| edge_record(&key.0, &key.1, *lsn))
+            .collect();
+        atomic_write_bytes(&self.edge_refs_path(), &bytes)?;
+        for hash in &released {
+            self.reclaim.edge_refs.remove(&(*owner, *hash));
+            let gone = match self.reclaim.edge_owned.get_mut(hash) {
+                Some(count) => {
+                    *count = count.saturating_sub(1);
+                    *count == 0
+                }
+                None => false,
+            };
+            if gone {
+                self.reclaim.edge_owned.remove(hash);
+            }
+        }
+        self.reclaim.edge_generation = self.reclaim.edge_generation.wrapping_add(1);
+        self.invalidate_visibility();
+        for hash in released {
+            if self.reclaim.pending.contains(&hash)
+                && !self.reclaim.standalone.contains(&hash)
+                && !self.reclaim.edge_owned.contains_key(&hash)
+            {
+                self.reclaim.erased.insert(hash);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn requires_segment_only_restore(&self) -> Result<bool> {
         Ok(self.purge_pending() || self.dir.join(REPACKED).try_exists()?)
     }
@@ -285,7 +505,9 @@ impl MerkleDagStore {
     }
 
     fn purge_candidate(&self, hash: &Hash256) -> bool {
-        self.reclaim.pending.contains(hash) && !self.reclaim.standalone.contains(hash)
+        self.reclaim.pending.contains(hash)
+            && !self.reclaim.standalone.contains(hash)
+            && !self.reclaim.edge_owned.contains_key(hash)
     }
 
     pub(crate) fn invalidate_visibility(&mut self) {
@@ -409,7 +631,9 @@ impl MerkleDagStore {
         // Deny newly captured addresses until the engine has applied the row
         // removals and marked surviving references, even on partial failure.
         self.invalidate_visibility();
-        self.reclaim.erased.extend(hashes.iter().copied().filter(|h| !self.reclaim.standalone.contains(h)));
+        self.reclaim.erased.extend(hashes.iter().copied().filter(|h| {
+            !self.reclaim.standalone.contains(h) && !self.reclaim.edge_owned.contains_key(h)
+        }));
         if !hashes.is_subset(&self.reclaim.pending) {
             hashes.extend(self.reclaim.pending.iter().copied());
             let bytes: Vec<u8> = hashes.iter().copied().flat_map(hash_record).collect();
@@ -450,6 +674,7 @@ impl MerkleDagStore {
         let idx = self.compaction_edges.read().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         roots.compaction(&idx, |_| true);
         roots.chunks.extend(&self.reclaim.standalone);
+        roots.chunks.extend(self.reclaim.edge_owned.keys().copied());
         Ok(())
     }
 
@@ -512,6 +737,7 @@ pub(crate) struct LocalRepack {
     // preserve visibility must prevent publishing a stale copy.
     compaction_len: u64,
     standalone_count: usize,
+    edge_generation: u64,
     revision: u64,
     erased_count: usize,
     active_kid: Option<u32>,
@@ -872,6 +1098,7 @@ impl MerkleDagStore {
             dag_len: self.dag_log.metadata()?.len(),
             compaction_len: self.compaction_log.metadata()?.len(),
             standalone_count: self.reclaim.standalone.len(),
+            edge_generation: self.reclaim.edge_generation,
             revision: self.reclaim.revision,
             erased_count: self.reclaim.erased.len(),
             active_kid: self.key_ring.as_ref().map(KeyRing::active_kid).transpose()?,
@@ -885,6 +1112,7 @@ impl MerkleDagStore {
         Ok(Arc::ptr_eq(&self.index, &plan.handle.index)
             && self.remote_store.is_none()
             && self.reclaim.standalone.len() == plan.standalone_count
+            && self.reclaim.edge_generation == plan.edge_generation
             && self.key_ring.as_ref().map(KeyRing::active_kid).transpose()? == plan.active_kid
             && self.reclaim.revision == plan.revision
             && self.compaction_log.metadata()?.len() == plan.compaction_len
@@ -1123,6 +1351,104 @@ mod tests {
         assert!(store.read_blob(base.media_hash).is_err());
         assert!(store.read_blob(frame.media_hash).is_err());
         assert_eq!(store.read_blob(shared).unwrap(), b"still referenced");
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn edge_owned_chunks_follow_their_owners_across_replay_and_reopen() {
+        let root = std::env::temp_dir().join(format!("edge_owned_{}", SpanId::new_random()));
+        let dir = root.join("chunks");
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        let alice = MerkleDagStore::edge_owner_digest("alice");
+        let bob = MerkleDagStore::edge_owner_digest("bob");
+        assert_ne!(alice, bob);
+        let only_alice = store.intern_blob(b"pushed for alice only").unwrap();
+        let shared = store.intern_blob(b"pushed for alice and bob").unwrap();
+        let later = store.intern_blob(b"pushed for alice after the purge").unwrap();
+        store.pin_edge_owned([only_alice, shared], &alice, 10).unwrap();
+        store.pin_edge_owned([shared], &bob, 11).unwrap();
+        store.pin_edge_owned([later], &alice, 20).unwrap();
+        // An owned chunk is protected like a standalone pin.
+        assert!(!store.purge_candidate(&only_alice));
+
+        // A WAL replay of a purge at LSN 15 takes only alice's records written before it.
+        let taken = store.edge_owner_hashes(&alice, Some(15));
+        assert_eq!(taken, HashSet::from([only_alice, shared]));
+        let mut roots = MerkleRoots::default();
+        roots.chunks.extend(taken);
+        store
+            .queue_purge(roots, &HashSet::new(), HashMap::new(), HashMap::new())
+            .unwrap();
+        // Journaled but still owned: nothing is erased until the records are dropped.
+        assert!(!store.payload_erased(&only_alice));
+        store.release_edge_owner(&alice, Some(15)).unwrap();
+        assert!(store.payload_erased(&only_alice));
+        assert!(store.purge_candidate(&only_alice));
+        assert!(!store.payload_erased(&shared), "bob's record still protects the shared chunk");
+        assert!(!store.purge_candidate(&shared));
+        assert!(!store.payload_erased(&later));
+        let mut live = MerkleRoots::default();
+        store.mark_store_roots(&mut live).unwrap();
+        assert!(live.chunks.contains(&shared) && live.chunks.contains(&later));
+        assert!(!live.chunks.contains(&only_alice));
+
+        // Reopen after a torn final append: the complete records stay.
+        drop(store);
+        let mut f = OpenOptions::new().append(true).open(root.join(EDGE_OWNERS)).unwrap();
+        f.write_all(&[7; EDGE_RECORD_LEN - 1]).unwrap();
+        drop(f);
+        let store = MerkleDagStore::open(&dir).unwrap();
+        assert_eq!(store.edge_owner_hashes(&alice, None), HashSet::from([later]));
+        assert_eq!(store.edge_owner_hashes(&bob, None), HashSet::from([shared]));
+        assert!(store.purge_candidate(&only_alice));
+        assert!(!store.purge_candidate(&shared));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repeated_edge_push_of_a_recorded_chunk_does_not_grow_the_journal() {
+        let root = std::env::temp_dir().join(format!("edge_repeat_{}", SpanId::new_random()));
+        let dir = root.join("chunks");
+        let path = root.join(EDGE_OWNERS);
+        let len = || fs::metadata(&path).unwrap().len();
+        let one = EDGE_RECORD_LEN as u64;
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        let alice = MerkleDagStore::edge_owner_digest("alice");
+        let chunk = store.intern_blob(b"pushed again and again").unwrap();
+        store.pin_edge_owned([chunk], &alice, 10).unwrap();
+        assert_eq!(len(), one);
+        // Retries and repeated pushes, including duplicates within one push, append nothing.
+        for lsn in 11..40 {
+            store.pin_edge_owned([chunk, chunk], &alice, lsn).unwrap();
+        }
+        assert_eq!(len(), one);
+        // The kept record predates a WAL replay of an erasure at LSN 15, so that erasure takes it.
+        assert_eq!(store.edge_owner_hashes(&alice, Some(15)), HashSet::from([chunk]));
+        store.release_edge_owner(&alice, None).unwrap();
+        assert!(store.edge_owner_hashes(&alice, None).is_empty());
+        assert_eq!(len(), 0);
+        // After the erasure, a new push is recorded again.
+        store.pin_edge_owned([chunk], &alice, 50).unwrap();
+        assert_eq!(len(), one);
+        assert!(store.edge_owner_hashes(&alice, Some(50)).is_empty());
+        assert_eq!(store.edge_owner_hashes(&alice, Some(51)), HashSet::from([chunk]));
+        drop(store);
+
+        // Several records of one (owner, hash) load as the latest push, so a WAL replay of an
+        // erasure between them keeps the chunk protected; the next rewrite drops the duplicate.
+        let bob = MerkleDagStore::edge_owner_digest("bob");
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&edge_record(&bob, &chunk, 60)).unwrap();
+        f.write_all(&edge_record(&bob, &chunk, 80)).unwrap();
+        drop(f);
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        assert_eq!(store.edge_owner_hashes(&bob, Some(70)), HashSet::new());
+        assert_eq!(store.edge_owner_hashes(&bob, Some(81)), HashSet::from([chunk]));
+        store.release_edge_owner(&alice, None).unwrap();
+        assert_eq!(len(), one);
+        assert_eq!(store.edge_owner_hashes(&bob, None), HashSet::from([chunk]));
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

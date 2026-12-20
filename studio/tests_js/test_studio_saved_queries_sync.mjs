@@ -67,6 +67,11 @@ try {
     await p.goto("about:blank");
     await p.goto(`${studioBase}/#secret=${secret}`);
     await p.waitFor("document.getElementById('sql-editor') !== null", { what: "studio loaded" });
+    // The editor is static markup; the Saved Queries list is drawn only once the catalog has
+    // loaded. Wait for the sidebar so the checks below read the drawn list, not the placeholder.
+    await p.waitFor("document.querySelector('#tree-body .tree-sec-hdr') !== null", {
+      what: "sidebar rendered",
+    });
   };
   await reloadPage(pageA);
   await reloadPage(pageB);

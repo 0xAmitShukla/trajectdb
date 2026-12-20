@@ -5,8 +5,21 @@
 use super::{DbError, HashMap, HashSet, PathBuf, Result, TableState, remove_ctseg_and_sidecars};
 use std::{
     ops::{Deref, DerefMut},
-    sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
 };
+
+/// Shared count of table state changes (`TRA-392`). Every change to a published table state,
+/// and every table added, renamed, dropped or replaced, bumps it once the change is visible.
+/// Readers of the count may therefore assume that every change it counts is already in the
+/// states they read afterwards.
+type WriteCounter = Arc<AtomicU64>;
+
+fn bump(writes: &AtomicU64) {
+    writes.fetch_add(1, AtomicOrdering::AcqRel);
+}
 
 fn poison<T>(e: std::sync::PoisonError<T>) -> DbError {
     DbError::LockPoisoned(e.to_string())
@@ -30,10 +43,20 @@ pub(super) struct Slot {
     published: RwLock<Option<Arc<TableState>>>,
     pins: Mutex<Pins>,
     drained: Condvar,
+    // Set once a caller waits, or is about to wait, for every pin of this slot to drop. A long
+    // pin holder (a snapshot export) checks it and releases its pin early.
+    release_requested: std::sync::atomic::AtomicBool,
+    /// The registry's change counter.
+    writes: WriteCounter,
 }
 
 impl Slot {
+    #[cfg(test)]
     fn new(state: TableState) -> Self {
+        Self::with_writes(state, WriteCounter::default())
+    }
+
+    fn with_writes(state: TableState, writes: WriteCounter) -> Self {
         Self {
             rewrite: Mutex::new(()),
             building: std::sync::atomic::AtomicBool::new(false),
@@ -41,7 +64,14 @@ impl Slot {
             published: RwLock::new(Some(Arc::new(state))),
             pins: Mutex::default(),
             drained: Condvar::new(),
+            release_requested: std::sync::atomic::AtomicBool::new(false),
+            writes,
         }
+    }
+
+    fn request_release(&self) {
+        self.release_requested
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn snapshot(self: &Arc<Self>) -> Result<Option<Snapshot>> {
@@ -59,6 +89,7 @@ impl Slot {
     // Caller has the DDL latch and this slot's writer lock. Stop new pins
     // before reusing directory paths. Never wait while holding the name map.
     fn drain(&self) {
+        self.request_release();
         let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
         while pins.count > 0 {
             pins = self.drained.wait(pins).unwrap_or_else(|e| e.into_inner());
@@ -68,6 +99,7 @@ impl Slot {
     fn publish(&self, mut state: TableState) {
         let retired = std::mem::take(&mut state.retired_files);
         *self.published.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(state));
+        bump(&self.writes);
         if !retired.is_empty() {
             let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
             if pins.count > 0 {
@@ -92,6 +124,15 @@ impl Deref for Snapshot {
         &self.state
     }
 }
+impl Snapshot {
+    /// Whether a DROP, RENAME or replacement of this table, or a whole-store maintenance
+    /// operation, waits for this pin. A caller that holds a pin for long should drop it soon.
+    pub fn release_requested(&self) -> bool {
+        self.slot
+            .release_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
 impl Drop for Snapshot {
     fn drop(&mut self) {
         let mut pins = self.slot.pins.lock().unwrap_or_else(|e| e.into_inner());
@@ -111,12 +152,13 @@ struct Index {
     folded: HashMap<String, HashSet<String>>,
 }
 impl Index {
-    fn insert(&mut self, name: String, state: TableState) {
+    fn insert(&mut self, name: String, state: TableState, writes: &WriteCounter) {
         self.folded
             .entry(name.to_ascii_lowercase())
             .or_default()
             .insert(name.clone());
-        self.exact.insert(name, Arc::new(Slot::new(state)));
+        self.exact
+            .insert(name, Arc::new(Slot::with_writes(state, writes.clone())));
     }
     fn remove(&mut self, name: &str) {
         let key = name.to_ascii_lowercase();
@@ -143,19 +185,65 @@ pub(super) struct Registry {
     names: RwLock<Index>,
     maintenance: RwLock<()>,
     ddl: Mutex<()>,
+    // Whole-store maintenance operations waiting for, or draining under, the maintenance gate.
+    maintenance_waiting: std::sync::atomic::AtomicUsize,
+    // Bumped by an operation after which no export that started earlier may finish (a key purge).
+    export_cancels: std::sync::atomic::AtomicU64,
+    writes: WriteCounter,
 }
 
 impl Registry {
     pub fn new(tables: HashMap<String, TableState>) -> Self {
+        // Rows replayed from a table WAL at open sit in a memtable and are in no published
+        // segment yet, so they start the count as one unpublished change.
+        let replayed = tables.values().any(|state| !state.memtable.is_empty());
+        let writes = WriteCounter::new(AtomicU64::new(u64::from(replayed)));
         let mut names = Index::default();
         for (name, state) in tables {
-            names.insert(name, state);
+            names.insert(name, state, &writes);
         }
         Self {
             names: RwLock::new(names),
             maintenance: RwLock::new(()),
             ddl: Mutex::new(()),
+            maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
+            export_cancels: std::sync::atomic::AtomicU64::new(0),
+            writes,
         }
+    }
+
+    /// Number of table state changes since this registry was built, plus one if it was built
+    /// with rows in a memtable, plus each [`Registry::count_change`]. A change is counted only
+    /// after it is visible to [`Registry::read`] and [`Registry::lookup`].
+    pub fn write_count(&self) -> u64 {
+        self.writes.load(AtomicOrdering::Acquire)
+    }
+
+    /// Count one change that is not in any table state change counted so far, such as local
+    /// state left unpublished before a restart.
+    pub fn count_change(&self) {
+        bump(&self.writes);
+    }
+
+    /// Whether a whole-store maintenance operation is waiting for pins to drop. A long pin
+    /// holder (a snapshot export) checks this and releases its pin early.
+    pub fn maintenance_requested(&self) -> bool {
+        self.maintenance_waiting
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+
+    /// Stop every export that started before this call: each one fails at its next check.
+    pub fn cancel_exports(&self) {
+        self.export_cancels
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Changes whenever [`Self::cancel_exports`] runs. An export reads it when it starts and
+    /// stops once the value differs.
+    pub fn export_cancel_generation(&self) -> u64 {
+        self.export_cancels
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn lookup(&self, name: &str, fold: bool) -> Result<Option<Snapshot>> {
@@ -204,6 +292,15 @@ impl Registry {
         self.names.read().map(|n| n.exact.len()).unwrap_or(0)
     }
 
+    /// Whether a whole-store maintenance operation holds the maintenance gate (tests only).
+    #[cfg(test)]
+    pub fn maintenance_locked(&self) -> bool {
+        matches!(
+            self.maintenance.try_read(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
     pub fn flush_all(&self, mut flush: impl FnMut(&str, &Slot) -> Result<()>) -> Result<()> {
         let _gate = self.maintenance.read().map_err(poison)?;
         let entries = self.names.read().map_err(poison)?.exact.clone();
@@ -221,6 +318,18 @@ impl Registry {
     // Explicit whole-store operation. Do not retain a guard on the name
     // index while waiting for snapshots or calling any I/O routine.
     pub fn write(&self) -> Result<Maintenance<'_>> {
+        // Announced before waiting for the gate and kept until every pin has drained, so a pin
+        // holder that checks `maintenance_requested` releases its pin instead of making this
+        // operation, and every lookup queued behind the gate, wait for it.
+        struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+        self.maintenance_waiting
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _waiting = Waiting(&self.maintenance_waiting);
         let gate = self.maintenance.write().map_err(poison)?;
         let entries = self.names.read().map_err(poison)?.exact.clone();
         let mut states = HashMap::with_capacity(entries.len());
@@ -261,13 +370,14 @@ impl Drop for Maintenance<'_> {
             for p in state.retired_files.drain(..) {
                 remove_ctseg_and_sidecars(&p);
             }
-            names.insert(name, state);
+            names.insert(name, state, &self.registry.writes);
         }
         *self
             .registry
             .names
             .write()
             .unwrap_or_else(|e| e.into_inner()) = names;
+        bump(&self.registry.writes);
     }
 }
 
@@ -291,18 +401,23 @@ impl Ddl<'_> {
             .names
             .write()
             .map_err(poison)?
-            .insert(name, state);
+            .insert(name, state, &self.registry.writes);
+        bump(&self.registry.writes);
         Ok(())
     }
     pub fn replace(&self, name: &str, old: &Slot, replacement: Option<TableState>) -> Result<()> {
         {
             let mut index = self.registry.names.write().map_err(poison)?;
+            // Before the name leaves the index: a pin holder that no longer finds the table
+            // also sees that its pin is awaited.
+            old.request_release();
             *old.published.write().map_err(poison)? = None;
             index.remove(name);
             if let Some(st) = replacement {
-                index.insert(st.schema.name.clone(), st);
+                index.insert(st.schema.name.clone(), st, &self.registry.writes);
             }
         }
+        bump(&self.registry.writes);
         old.drain();
         Ok(())
     }
@@ -395,8 +510,24 @@ impl Slot {
             staged.next_seq = current.next_seq;
             staged.clean_deduped = false;
             staged.tde_encrypted_memtable |= current.tde_encrypted_memtable;
-            staged.applied_raft_indices = current.applied_raft_indices.clone();
-            staged.applied_raft_steps = current.applied_raft_steps.clone();
+            // Keep the Raft steps of both sides: the appends' and the one the rebuild recorded
+            // (a compaction applied from a Raft entry), so a replay of either stays skipped.
+            let built_indices = std::mem::replace(
+                &mut staged.applied_raft_indices,
+                current.applied_raft_indices.clone(),
+            );
+            let built_steps = std::mem::replace(
+                &mut staged.applied_raft_steps,
+                current.applied_raft_steps.clone(),
+            );
+            for (shard_id, index) in built_indices {
+                let slot = staged.applied_raft_indices.entry(shard_id).or_insert(index);
+                *slot = (*slot).max(index);
+            }
+            for (shard_id, step) in built_steps {
+                let slot = staged.applied_raft_steps.entry(shard_id).or_insert(step);
+                *slot = (*slot).max(step);
+            }
             // The op_id ledger must cover every batch published so far, or
             // a retry of an op_id appended during the build would insert
             // its rows a second time.
@@ -420,11 +551,17 @@ impl Slot {
     ) -> Result<()> {
         let mut published = self.published.write().map_err(poison)?;
         let st = published.as_mut().expect("append holds the table writer");
-        if apply(Arc::make_mut(st)) && !self.building.load(std::sync::atomic::Ordering::Acquire) {
+        let should_flush = apply(Arc::make_mut(st));
+        if should_flush && !self.building.load(std::sync::atomic::Ordering::Acquire) {
             let mut staged = (**st).clone();
             drop(published);
+            // The appended rows are visible from here, whether or not the flush succeeds.
+            bump(&self.writes);
             flush(&mut staged)?;
             self.publish(staged);
+        } else {
+            drop(published);
+            bump(&self.writes);
         }
         Ok(())
     }
@@ -497,5 +634,98 @@ mod tests {
         assert!(panicked.is_err());
         assert!(!slot.building.load(Ordering::Acquire));
         assert_eq!(slot.current().unwrap().next_seq, 1);
+    }
+
+    fn test_state(name: &str) -> TableState {
+        let schema = CustomTableSchema::new(
+            name,
+            vec![CustomColDef::new("id", CustomColType::Int64)],
+            CustomTableEngine::MergeTree,
+            vec!["id".into()],
+        );
+        TableState::new(schema, Vec::new(), Vec::new(), 1, 1, 0, true, 0, 0)
+    }
+
+    /// TRA-392: the change counter moves on every table state change an object-store publish
+    /// has to carry, and stays put on reads and on a failed rewrite.
+    #[test]
+    fn write_count_tracks_state_changes_not_reads() {
+        let mut initial = HashMap::new();
+        initial.insert("t_a".to_string(), test_state("t_a"));
+        let registry = Registry::new(initial);
+        assert_eq!(registry.write_count(), 0, "opening counts no change");
+
+        // Reads never count.
+        let _ = registry.read().unwrap();
+        let _ = registry.lookup("T_A", true).unwrap();
+        let _ = registry.get("t_a").unwrap();
+        assert_eq!(registry.write_count(), 0);
+
+        // An append without a flush changes the published state in place.
+        let lease = registry.lease("t_a", false).unwrap();
+        {
+            let _writer = lease.lock_append("t_a").unwrap();
+            lease
+                .append(
+                    |st| {
+                        st.next_seq += 1;
+                        false
+                    },
+                    |_| panic!("no flush requested"),
+                )
+                .unwrap();
+        }
+        let after_append = registry.write_count();
+        assert!(after_append > 0, "an append must count");
+        assert_eq!(lease.current().unwrap().next_seq, 2);
+
+        // An edit publishes when dropped.
+        {
+            let mut edit = lease.edit("t_a").unwrap();
+            edit.next_seq += 1;
+        }
+        let after_edit = registry.write_count();
+        assert!(after_edit > after_append, "an edit must count");
+
+        // A rewrite that fails publishes nothing and counts nothing.
+        let _ = lease.rewrite::<()>(
+            "t_a",
+            |_| Err(DbError::Storage("simulated".into())),
+            || Ok(()),
+        );
+        assert_eq!(registry.write_count(), after_edit);
+        drop(lease);
+
+        // Adding, replacing and dropping tables count.
+        {
+            let ddl = registry.ddl().unwrap();
+            ddl.insert("t_b".to_string(), test_state("t_b")).unwrap();
+        }
+        let after_insert = registry.write_count();
+        assert!(after_insert > after_edit, "a new table must count");
+        {
+            let ddl = registry.ddl().unwrap();
+            let slot = ddl.find("t_b", false).unwrap().unwrap();
+            ddl.replace("t_b", &slot, None).unwrap();
+        }
+        let after_drop = registry.write_count();
+        assert!(after_drop > after_insert, "a dropped table must count");
+        assert!(registry.lookup("t_b", false).unwrap().is_none());
+
+        // A whole-store maintenance pass counts once it puts the states back.
+        drop(registry.write().unwrap());
+        assert!(registry.write_count() > after_drop, "a maintenance pass must count");
+
+        // Rows replayed into a memtable at open are not published yet.
+        let mut replayed = test_state("t_wal");
+        let mut row = super::super::CustomRow::new();
+        row.insert("id".into(), crate::codec::json::JsonValue::Int(1));
+        replayed.memtable.push(super::super::StoredRow {
+            write_seq: 1,
+            data: Arc::new(row),
+        });
+        let mut initial = HashMap::new();
+        initial.insert("t_wal".to_string(), replayed);
+        assert_eq!(Registry::new(initial).write_count(), 1);
     }
 }

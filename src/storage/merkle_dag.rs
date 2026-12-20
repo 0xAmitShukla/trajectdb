@@ -1336,6 +1336,86 @@ pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     false
 }
 
+/// `true` when a raw-byte miss of `needle_lower` in a message chunk proves that no decoded value
+/// of the chunk contains it either. The caller has already searched the raw bytes for the needle.
+///
+/// Message chunks are written by `ChatMessage::canonical_bytes`. Its string escaper
+/// (`json::write_escaped_str`) writes `"` and `\` as `\"` and `\\`; U+0008, U+000C, line feed,
+/// carriage return and tab as `\b`, `\f`, `\n`, `\r` and `\t`; other characters below U+0020 as
+/// `\u00xx`; and every other character, `/` included, as itself. The JSON parser refuses a raw
+/// control character inside a string. So in a chunk with no `\u` sequence, a value that contains an
+/// ASCII needle holds the needle's escaped form in the raw bytes, character for character; for a
+/// needle without `"`, `\` or control characters the escaped form is the needle itself. A miss of
+/// both forms is therefore definite.
+///
+/// Other JSON writers may also write `/` as `\/` and any character as `\uXXXX`. A chunk with a
+/// `\u` sequence always goes to decoding, and so does a chunk with a `\/` pair when the needle
+/// contains `/`.
+fn raw_message_miss_is_definite(chunk: &[u8], needle_lower: &[u8]) -> bool {
+    if !needle_lower.is_ascii() || chunk.windows(2).any(|w| w == b"\\u") {
+        return false;
+    }
+    if needle_lower.contains(&b'/') && chunk.windows(2).any(|w| w == b"\\/") {
+        return false;
+    }
+    if !needle_lower
+        .iter()
+        .any(|&b| b < 0x20 || matches!(b, b'"' | b'\\'))
+    {
+        return true;
+    }
+    // An ASCII needle is valid UTF-8, and its escaped form is lowercase ASCII like the needle.
+    let Ok(needle) = std::str::from_utf8(needle_lower) else {
+        return false;
+    };
+    let mut quoted = String::with_capacity(needle.len() + 16);
+    json::write_escaped_str(needle, &mut quoted);
+    let escaped = &quoted.as_bytes()[1..quoted.len() - 1];
+    !contains_ascii_ci(chunk, escaped)
+}
+
+/// `true` when one of the searchable field values of `msg` contains `needle_lower`.
+///
+/// The fields are `role`, `content`, `name`, `tool_call_id` and each tool call's `id`, `name` and
+/// `arguments`: the same set that the inline span matcher, the row projection and the `.tidx`
+/// text index search. JSON keys and `parts` are not searchable.
+pub(crate) fn chat_message_values_contain_ascii_ci(msg: &ChatMessage, needle_lower: &[u8]) -> bool {
+    let hit = |s: &str| contains_ascii_ci(s.as_bytes(), needle_lower);
+    hit(&msg.role)
+        || hit(&msg.content)
+        || msg.name.as_deref().is_some_and(hit)
+        || msg.tool_call_id.as_deref().is_some_and(hit)
+        || msg
+            .tool_calls
+            .iter()
+            .any(|tc| hit(&tc.id) || hit(&tc.name) || hit(&tc.arguments))
+}
+
+/// Value-only ASCII-case-insensitive search over one stored message chunk.
+///
+/// The raw bytes serve as a negative prefilter when `raw_message_miss_is_definite` allows it.
+/// Otherwise the chunk is decoded exactly as message hydration decodes it
+/// (`ChatMessage::from_json_owned`), so JSON keys, `parts` and escape sequences never match, and
+/// an escaped character in a value (`"`, `\`, a newline) does. A chunk that is not valid JSON keeps
+/// the raw byte match.
+pub(crate) fn message_chunk_values_contain_ascii_ci(chunk: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let raw_hit = contains_ascii_ci(chunk, needle_lower);
+    if !raw_hit && raw_message_miss_is_definite(chunk, needle_lower) {
+        return false;
+    }
+    let decoded = std::str::from_utf8(chunk)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+        .and_then(ChatMessage::from_json_owned);
+    match decoded {
+        Some(msg) => chat_message_values_contain_ascii_ci(&msg, needle_lower),
+        None => raw_hit,
+    }
+}
+
 /// Metadata returned when storing a FastCDC-chunked multimodal blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredBlobInfo {
@@ -5428,6 +5508,55 @@ impl MerkleReadHandle {
         Ok(false)
     }
 
+    /// Value-only ASCII-case-insensitive check over one stored message chunk: `true` when the
+    /// message's `role`, `content`, `name`, `tool_call_id` or a tool call's `id`, `name` or
+    /// `arguments` contains the needle. JSON keys, `parts` and escape sequences never match.
+    /// `needle_lower` MUST already be ASCII lowercase.
+    pub fn message_chunk_values_contain_ascii_ci(
+        &self,
+        chunk_hash: Hash256,
+        needle_lower: &[u8],
+    ) -> Result<bool> {
+        if needle_lower.is_empty() {
+            return Ok(true);
+        }
+        let Some(bytes) = self.read_blob_optional(chunk_hash)? else {
+            return Ok(false);
+        };
+        Ok(message_chunk_values_contain_ascii_ci(&bytes, needle_lower))
+    }
+
+    /// Value-only form of [`Self::messages_contain_ascii_ci`]: `true` when any message of the
+    /// chain matches [`Self::message_chunk_values_contain_ascii_ci`]. This is the check that
+    /// `SEARCH_TEXT` uses on offloaded messages, so it agrees with the inline messages of an
+    /// unflushed span. `needle_lower` MUST already be ASCII lowercase.
+    pub fn messages_contain_values_ascii_ci(
+        &self,
+        head: Hash256,
+        needle_lower: &[u8],
+    ) -> Result<bool> {
+        if needle_lower.is_empty() {
+            return Ok(true);
+        }
+        let chain = self.node_chain(head)?;
+        for node in chain {
+            if self.message_chunk_values_contain_ascii_ci(node.chunk_hash, needle_lower)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Value-only form of [`Self::search_dag_heads_ascii_ci`], with the same memoization.
+    /// Matches exactly the heads for which [`Self::messages_contain_values_ascii_ci`] is `true`.
+    pub fn search_dag_heads_values_ascii_ci(
+        &self,
+        heads: &[(TraceId, Hash256)],
+        needle: &[u8],
+    ) -> Result<(Vec<TraceId>, MerkleDagSearchStats)> {
+        self.search_dag_heads_with(heads, needle, true)
+    }
+
     /// DAG-memoized compressed-domain ASCII-case-insensitive search across a fleet of
     /// `(trace_id, context_dag_head)` pairs.
     ///
@@ -5443,6 +5572,17 @@ impl MerkleReadHandle {
         &self,
         heads: &[(TraceId, Hash256)],
         needle: &[u8],
+    ) -> Result<(Vec<TraceId>, MerkleDagSearchStats)> {
+        self.search_dag_heads_with(heads, needle, false)
+    }
+
+    /// Shared walk of [`Self::search_dag_heads_ascii_ci`] (raw chunk bytes) and
+    /// [`Self::search_dag_heads_values_ascii_ci`] (`values_only`: message field values).
+    fn search_dag_heads_with(
+        &self,
+        heads: &[(TraceId, Hash256)],
+        needle: &[u8],
+        values_only: bool,
     ) -> Result<(Vec<TraceId>, MerkleDagSearchStats)> {
         let mut stats = MerkleDagSearchStats::default();
         if heads.is_empty() {
@@ -5526,7 +5666,11 @@ impl MerkleReadHandle {
                     cached
                 } else {
                     stats.unique_chunks_scanned += 1;
-                    let scanned = self.blob_contains_ascii_ci(node.chunk_hash, &needle_lower)?;
+                    let scanned = if values_only {
+                        self.message_chunk_values_contain_ascii_ci(node.chunk_hash, &needle_lower)?
+                    } else {
+                        self.blob_contains_ascii_ci(node.chunk_hash, &needle_lower)?
+                    };
                     chunk_hit.insert(node.chunk_hash, scanned);
                     scanned
                 };
@@ -7278,6 +7422,16 @@ impl MerkleDagStore {
         needle: &[u8],
     ) -> Result<(Vec<TraceId>, MerkleDagSearchStats)> {
         self.read_handle().search_dag_heads_ascii_ci(heads, needle)
+    }
+
+    /// Value-only form of [`Self::search_dag_heads_ascii_ci`]: message field values only, never
+    /// JSON keys, `parts` or escape sequences.
+    pub fn search_dag_heads_values_ascii_ci(
+        &self,
+        heads: &[(TraceId, Hash256)],
+        needle: &[u8],
+    ) -> Result<(Vec<TraceId>, MerkleDagSearchStats)> {
+        self.read_handle().search_dag_heads_values_ascii_ci(heads, needle)
     }
 
     /// Analyze prompt-cache reuse and detect exact prefix-cache invalidations across an agent trace!
@@ -9737,6 +9891,270 @@ mod tests {
         assert_eq!(got, expected);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn values_hit(msg: &ChatMessage, needle: &[u8]) -> bool {
+        message_chunk_values_contain_ascii_ci(&msg.canonical_bytes(), needle)
+    }
+
+    #[test]
+    fn message_values_search_ignores_keys_and_parts_and_decodes_escapes() {
+        use crate::model::span::ToolCall;
+
+        // JSON keys are in every stored chunk but are not searchable values.
+        let plain = ChatMessage::new("user", "hello there");
+        let raw = plain.canonical_bytes();
+        let keys: [&[u8]; 2] = [b"role", b"content"];
+        for key in keys {
+            assert!(contains_ascii_ci(&raw, key), "fixture: raw chunk holds the key");
+            assert!(!values_hit(&plain, key), "key {:?} must not match", String::from_utf8_lossy(key));
+        }
+        assert!(values_hit(&plain, b"user"));
+        assert!(values_hit(&plain, b"hello there"));
+        assert!(values_hit(&plain, b""), "an empty needle matches like the raw scan");
+
+        let mut call = ChatMessage::new("assistant", "calling");
+        call.name = Some("AgentSmith".into());
+        call.tool_call_id = Some("call_zz9".into());
+        call.tool_calls = vec![ToolCall {
+            id: "c1".into(),
+            name: "Lookup".into(),
+            arguments: r#"{"q":"kiwi"}"#.into(),
+        }];
+        let call_keys: [&[u8]; 3] = [b"tool_calls", b"arguments", b"tool_call_id"];
+        for key in call_keys {
+            assert!(!values_hit(&call, key), "key {:?} must not match", String::from_utf8_lossy(key));
+        }
+        let call_values: [&[u8]; 5] = [b"agentsmith", b"call_zz9", b"c1", b"lookup", b"kiwi"];
+        for value in call_values {
+            assert!(values_hit(&call, value), "value {:?} must match", String::from_utf8_lossy(value));
+        }
+        // The arguments value holds `"q"`; the stored chunk holds it escaped as `\"q\"`.
+        assert!(!contains_ascii_ci(&call.canonical_bytes(), b"\"q\""));
+        assert!(values_hit(&call, b"\"q\""), "an escaped quote in a value must match");
+
+        let quoted = ChatMessage::new("user", "a\"b");
+        assert!(!contains_ascii_ci(&quoted.canonical_bytes(), b"a\"b"));
+        assert!(values_hit(&quoted, b"a\"b"));
+        let lines = ChatMessage::new("user", "line1\nline2\tend");
+        assert!(values_hit(&lines, b"1\nl"));
+        assert!(values_hit(&lines, b"2\te"));
+        assert!(!values_hit(&lines, b"1\\nl"), "the escape sequence itself is not a value");
+        let path = ChatMessage::new("user", "C:\\temp\\kiwi");
+        assert!(values_hit(&path, b"c:\\temp\\kiwi"));
+        assert!(!values_hit(&path, b"\\\\temp"), "a doubled escape backslash is not a value");
+        let unicode = ChatMessage::new("user", "Zürich KIWI");
+        assert!(values_hit(&unicode, b"rich kiwi"));
+        // A control character is stored as `\u0001`; the escape text never matches.
+        let control = ChatMessage::new("user", "x\u{1}y");
+        assert!(contains_ascii_ci(&control.canonical_bytes(), b"u0001"));
+        assert!(!values_hit(&control, b"u0001"));
+        assert!(values_hit(&control, b"x\x01y"));
+
+        // `parts` are not searchable (inline, row and `.tidx` paths skip them too).
+        let with_parts = ChatMessage::from_json(
+            &json::parse(
+                r#"{"role":"user","content":"plain","parts":[{"type":"text","content":"partsonlyword"}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let parts_raw = with_parts.canonical_bytes();
+        assert!(contains_ascii_ci(&parts_raw, b"partsonlyword"));
+        assert!(!values_hit(&with_parts, b"partsonlyword"));
+        assert!(!values_hit(&with_parts, b"parts"));
+        assert!(values_hit(&with_parts, b"plain"));
+
+        // A chunk that is not JSON keeps the raw byte match.
+        assert!(message_chunk_values_contain_ascii_ci(b"not json kiwi", b"kiwi"));
+        assert!(!message_chunk_values_contain_ascii_ci(b"not json kiwi", b"zzz"));
+    }
+
+    /// A raw-byte miss skips decoding for needles with `/`, `"`, `\` or control characters too,
+    /// unless the chunk may spell a matching value another way (`\/` or a `\u` escape).
+    #[test]
+    fn raw_miss_is_definite_unless_the_chunk_can_spell_the_needle_another_way() {
+        // `/` is stored as itself, so a path needle needs no decoding when the chunk has no `\/`.
+        let url = ChatMessage::new("user", "GET /api/v2/items");
+        let raw = url.canonical_bytes();
+        assert!(raw_message_miss_is_definite(&raw, b"api/v1"));
+        assert!(!values_hit(&url, b"api/v1"));
+        assert!(values_hit(&url, b"api/v2"));
+        // Another writer's `\/` decodes to `/`, so that chunk is decoded.
+        let escaped_slash: &[u8] = br#"{"content":"GET \/api\/v1\/items","role":"user"}"#;
+        assert!(!raw_message_miss_is_definite(escaped_slash, b"api/v1"));
+        assert!(message_chunk_values_contain_ascii_ci(escaped_slash, b"api/v1"));
+        assert!(raw_message_miss_is_definite(escaped_slash, b"zzz"), "no `/` in the needle");
+
+        // `"`, `\` and control characters are looked up in their escaped form.
+        let quoted = ChatMessage::new("user", "say \"hi\" to C:\\temp\nnow");
+        let raw = quoted.canonical_bytes();
+        assert!(raw_message_miss_is_definite(&raw, b"\"bye\""));
+        assert!(!values_hit(&quoted, b"\"bye\""));
+        assert!(!raw_message_miss_is_definite(&raw, b"\"hi\""));
+        assert!(values_hit(&quoted, b"\"hi\""));
+        assert!(!raw_message_miss_is_definite(&raw, b"c:\\temp\nnow"));
+        assert!(values_hit(&quoted, b"c:\\temp\nnow"));
+        assert!(raw_message_miss_is_definite(&raw, b"temp\nlater"));
+        assert!(!values_hit(&quoted, b"temp\nlater"));
+        // A `\u` escape (here `\u0022` for `"`) always sends the chunk to decoding.
+        let unicode_quote: &[u8] = br#"{"content":"say \u0022hi\u0022","role":"user"}"#;
+        assert!(!raw_message_miss_is_definite(unicode_quote, b"\"hi\""));
+        assert!(message_chunk_values_contain_ascii_ci(unicode_quote, b"\"hi\""));
+    }
+
+    /// Seeded property test: over 10,000 random messages (escapes, non-ASCII text, JSON-key words
+    /// inside values, tool calls and `parts`), the value-only search of the stored chunks equals a
+    /// direct check of the message fields, per chunk, per chain and through the fleet search.
+    #[test]
+    fn message_values_search_matches_message_fields_on_random_messages() {
+        use crate::model::span::ToolCall;
+
+        struct XorShift(u64);
+        impl XorShift {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() % n as u64) as usize
+            }
+        }
+        const WORDS: [&str; 22] = [
+            "role", "content", "name", "tool_calls", "arguments", "parts", "id", "kiwi",
+            "Lookup", "alpha", "BETA", "x\"y", "back\\slash", "line\nbreak", "tab\there",
+            "Zürich", "naïve", "path/to", "\u{1}ctl", "emoji\u{1F600}", "{\"q\":1}", "Role_Admin",
+        ];
+        const ROLES: [&str; 5] = ["user", "assistant", "system", "tool", "Role_Admin"];
+        let needles: [&[u8]; 17] = [
+            b"role", b"content", b"name", b"tool_calls", b"arguments", b"parts", b"type", b"kiwi",
+            b"lookup", b"x\"y", b"\\slash", b"e\nb", b"b\th", b"rich", b"path/to", b"ctl",
+            b"\"q\":",
+        ];
+        fn text(rng: &mut XorShift) -> String {
+            let n = rng.below(5);
+            let mut out = String::new();
+            for i in 0..n {
+                if i > 0 {
+                    out.push_str([" ", "_", ""][rng.below(3)]);
+                }
+                out.push_str(WORDS[rng.below(WORDS.len())]);
+            }
+            out
+        }
+        fn field_hit(s: &str, needle: &[u8]) -> bool {
+            s.to_lowercase().contains(std::str::from_utf8(needle).unwrap())
+        }
+        fn oracle(m: &ChatMessage, needle: &[u8]) -> bool {
+            field_hit(&m.role, needle)
+                || field_hit(&m.content, needle)
+                || m.name.as_deref().is_some_and(|s| field_hit(s, needle))
+                || m.tool_call_id.as_deref().is_some_and(|s| field_hit(s, needle))
+                || m.tool_calls.iter().any(|tc| {
+                    field_hit(&tc.id, needle) || field_hit(&tc.name, needle) || field_hit(&tc.arguments, needle)
+                })
+        }
+
+        let mut rng = XorShift(0x5EED_7A33_6000_0001);
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_merkle_values_search_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = MerkleDagStore::open(&dir).unwrap();
+        store.begin_solid_batch();
+        let mut conversations: Vec<(TraceId, Hash256, Vec<ChatMessage>)> = Vec::new();
+        let mut total = 0usize;
+        while total < 10_000 {
+            let len = 1 + rng.below(4);
+            let mut msgs = Vec::with_capacity(len);
+            for _ in 0..len {
+                let mut m = ChatMessage::new(ROLES[rng.below(ROLES.len())], text(&mut rng));
+                if rng.below(4) == 0 {
+                    m.name = Some(text(&mut rng));
+                }
+                if rng.below(4) == 0 {
+                    m.tool_call_id = Some(text(&mut rng));
+                }
+                for _ in 0..rng.below(3) {
+                    m.tool_calls.push(ToolCall {
+                        id: text(&mut rng),
+                        name: text(&mut rng),
+                        arguments: text(&mut rng),
+                    });
+                }
+                if rng.below(5) == 0 {
+                    let mut part = BTreeMap::new();
+                    part.insert("type".to_string(), JsonValue::String("text".into()));
+                    part.insert("content".to_string(), JsonValue::String(text(&mut rng)));
+                    m.parts = Some(Arc::from(vec![JsonValue::Object(part)]));
+                }
+                // Per chunk: the stored form decodes to the same message, and the value-only
+                // search of its bytes equals the direct field check.
+                let bytes = m.canonical_bytes();
+                let decoded =
+                    ChatMessage::from_json_owned(json::parse(std::str::from_utf8(&bytes).unwrap()).unwrap())
+                        .unwrap();
+                assert_eq!(decoded, m, "canonical chunk must round-trip");
+                for needle in needles {
+                    assert_eq!(
+                        message_chunk_values_contain_ascii_ci(&bytes, needle),
+                        oracle(&m, needle),
+                        "chunk {:?} needle {:?}",
+                        String::from_utf8_lossy(&bytes),
+                        String::from_utf8_lossy(needle)
+                    );
+                }
+                msgs.push(m);
+            }
+            total += len;
+            let (head, _) = store.intern_messages(&msgs).unwrap();
+            conversations.push((TraceId::new_random(), head.unwrap(), msgs));
+        }
+        store.end_solid_batch().unwrap();
+        store.sync_local_only().unwrap();
+        let handle = store.read_handle();
+        let heads: Vec<(TraceId, Hash256)> = conversations.iter().map(|(t, h, _)| (*t, *h)).collect();
+
+        for needle in needles {
+            let mut expected = Vec::new();
+            for (tid, head, msgs) in &conversations {
+                let want = msgs.iter().any(|m| oracle(m, needle));
+                assert_eq!(
+                    handle.messages_contain_values_ascii_ci(*head, needle).unwrap(),
+                    want,
+                    "chain needle {:?}",
+                    String::from_utf8_lossy(needle)
+                );
+                if want && !expected.contains(tid) {
+                    expected.push(*tid);
+                }
+            }
+            let (got, stats) = handle.search_dag_heads_values_ascii_ci(&heads, needle).unwrap();
+            assert_eq!(got, expected, "fleet needle {:?}", String::from_utf8_lossy(needle));
+            assert_eq!(
+                stats.nodes_visited,
+                stats.unique_chunks_scanned + stats.duplicate_chunks_skipped
+            );
+        }
+        // The key-name needles match only where a value holds the word: never on every chain.
+        let key_needles: [&[u8]; 4] = [b"role", b"content", b"tool_calls", b"arguments"];
+        for needle in key_needles {
+            let (got, _) = handle.search_dag_heads_values_ascii_ci(&heads, needle).unwrap();
+            assert!(
+                got.len() < heads.len(),
+                "{:?} must not match every chain",
+                String::from_utf8_lossy(needle)
+            );
+        }
+        let (got, _) = handle.search_dag_heads_values_ascii_ci(&heads, b"type").unwrap();
+        assert!(got.is_empty(), "`type` occurs only as a `parts` key");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     struct CountingDelayedRemoteStore {

@@ -389,3 +389,198 @@ fn tra276_rejects_group_keys_and_aggregate_args_the_view_cannot_compute() {
         "constant ARRAY JOIN view must equal its base SELECT"
     );
 }
+
+/// `migrate up` runs its statements the way replicated apply does, so it must check every
+/// incremental view body before any statement of any pending migration runs: a refused view
+/// leaves no table, view or record behind, also when the same file creates its source table.
+#[test]
+fn migrations_dir_refuses_view_bodies_the_query_path_refuses() {
+    let dir = TempDirGuard::new("tdb_mv_migrate_dir");
+    let db = TrajectDb::open(DbConfig::new(dir.0.join("db"))).expect("open db");
+    let mig_dir = dir.0.join("migrations");
+    fs::create_dir_all(&mig_dir).unwrap();
+    let table_exists = |name: &str| {
+        db.custom_tables()
+            .list_tables()
+            .unwrap()
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(name))
+    };
+
+    let bodies = [
+        ("SELECT isNull(model) AS b, countState() AS c FROM mig_src GROUP BY b", "isnull"),
+        ("SELECT countState() AS c FROM mig_src GROUP BY isNull(model)", "isnull"),
+        ("SELECT model, sumState(isNotNull(model)) AS c FROM mig_src GROUP BY model", "isnotnull"),
+        ("SELECT cost > 1 AS b, countState() AS c FROM mig_src GROUP BY b", "cost > 1"),
+    ];
+    for (body, needle) in bodies {
+        // Parity: the query path refuses the same body.
+        let query_err = db
+            .query(&format!("CREATE MATERIALIZED VIEW q_mv TO q_mv_t AS {body}"))
+            .expect_err("the query path must refuse this body");
+        assert!(
+            query_err.to_string().to_ascii_lowercase().contains(needle),
+            "query path: {query_err}"
+        );
+
+        // An earlier migration file, the source table and the view are all pending together.
+        fs::write(
+            mig_dir.join("0001_source.sql"),
+            "CREATE TABLE mig_other (id Int64) ENGINE = MergeTree ORDER BY id;\n",
+        )
+        .unwrap();
+        fs::write(
+            mig_dir.join("0002_view.sql"),
+            format!(
+                "CREATE TABLE mig_src (model String, cost Float64) ENGINE = MergeTree ORDER BY model;\n\
+                 CREATE MATERIALIZED VIEW mig_mv TO mig_mv_t AS {body};\n"
+            ),
+        )
+        .unwrap();
+        let err = match db.apply_migrations_dir(&mig_dir, None) {
+            Ok(applied) => panic!("{body}: migrate must fail, but applied {}", applied.len()),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.to_ascii_lowercase().contains(needle), "{body}: {err}");
+        assert!(err.contains("statement 2/2"), "{body}: {err}");
+        assert!(!table_exists("mig_other"), "{body}: an earlier migration must not run");
+        assert!(!table_exists("mig_src"), "{body}: an earlier statement must not run");
+        assert!(db.mv_catalog().get_mv("mig_mv").unwrap().is_none(), "{body}");
+        assert!(
+            db.migrations().list_applied().unwrap().is_empty(),
+            "{body}: nothing may be recorded"
+        );
+    }
+
+    // Positive control: a view the evaluator can compute applies with its source table.
+    fs::write(
+        mig_dir.join("0002_view.sql"),
+        "CREATE TABLE mig_src (model String, cost Float64) ENGINE = MergeTree ORDER BY model;\n\
+         CREATE MATERIALIZED VIEW mig_mv TO mig_mv_t AS \
+         SELECT model, countState() AS c FROM mig_src GROUP BY model;\n",
+    )
+    .unwrap();
+    let applied = db
+        .apply_migrations_dir(&mig_dir, None)
+        .expect("a computable view migration must apply");
+    assert_eq!(applied.len(), 2);
+    assert!(table_exists("mig_other"));
+    assert!(table_exists("mig_src"));
+    assert!(db.mv_catalog().get_mv("mig_mv").unwrap().is_some());
+}
+
+/// Every view body that the query path refuses for its group keys, aggregate arguments or
+/// qualifiers is refused the same way when it arrives in a migrations directory: before the
+/// statement ahead of it runs, with no view, table or record left behind.
+#[test]
+fn migrations_dir_refuses_every_view_body_the_query_path_refuses() {
+    let dir = TempDirGuard::new("tdb_mv_migrate_parity");
+    let db = TrajectDb::open(DbConfig::new(dir.0.join("db"))).expect("open db");
+    let mig_dir = dir.0.join("migrations");
+    fs::create_dir_all(&mig_dir).unwrap();
+    let table_exists = |name: &str| {
+        db.custom_tables()
+            .list_tables()
+            .unwrap()
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(name))
+    };
+
+    let refused = [
+        (
+            "mv_isnull",
+            "SELECT isNull(model) AS b, countState() AS c FROM spans GROUP BY b",
+            "isnull",
+        ),
+        (
+            "mv_cmp",
+            "SELECT cost_usd > 1 AS b, countState() AS c FROM spans GROUP BY b",
+            "cost_usd > 1",
+        ),
+        (
+            "mv_cast",
+            "SELECT CAST(status AS String) AS b, countState() AS c FROM spans GROUP BY b",
+            "cast",
+        ),
+        (
+            "mv_ornull",
+            "SELECT toInt64OrNull(model) AS b, countState() AS c FROM spans GROUP BY b",
+            "toint64ornull",
+        ),
+        (
+            "mv_nested_attr",
+            "SELECT coalesce(attributes['team'], 'none') AS b, countState() AS c FROM spans GROUP BY b",
+            "attributes",
+        ),
+        (
+            "mv_if_and",
+            "SELECT if(cost_usd > 1 AND model = 'gpt-4o', 'a', 'b') AS b, countState() AS c \
+             FROM spans GROUP BY b",
+            " and ",
+        ),
+        (
+            "mv_if_str_cmp",
+            "SELECT if(model > 'm', 'a', 'b') AS b, countState() AS c FROM spans GROUP BY b",
+            "numeric literal",
+        ),
+        (
+            "mv_if_col_cmp",
+            "SELECT if(input_tokens > output_tokens, 'a', 'b') AS b, countState() AS c \
+             FROM spans GROUP BY b",
+            "numeric literal",
+        ),
+        (
+            "mv_gb_isnull",
+            "SELECT countState() AS c FROM spans GROUP BY isNull(model)",
+            "isnull",
+        ),
+        (
+            "mv_agg_isnotnull",
+            "SELECT model, sumState(isNotNull(model)) AS c FROM spans GROUP BY model",
+            "isnotnull",
+        ),
+        (
+            "mv_agg_mod",
+            "SELECT model, sumState(cost_usd % 2) AS c FROM spans GROUP BY model",
+            "%",
+        ),
+        (
+            "mv_gb_foreign_q",
+            "SELECT team, countState() AS c FROM spans GROUP BY x.team",
+            "qualifier 'x'",
+        ),
+    ];
+    for (name, body, needle) in refused {
+        let query_err = db
+            .query(&format!("CREATE MATERIALIZED VIEW {name} TO {name}_t AS {body}"))
+            .expect_err("the query path must refuse this body");
+        assert!(
+            query_err.to_string().to_ascii_lowercase().contains(needle),
+            "{name}: query path: {query_err}"
+        );
+
+        fs::write(
+            mig_dir.join("0001_view.sql"),
+            format!(
+                "CREATE TABLE parity_marker (id Int64) ENGINE = MergeTree ORDER BY id;\n\
+                 CREATE MATERIALIZED VIEW {name} TO {name}_t AS {body};\n"
+            ),
+        )
+        .unwrap();
+        let err = match db.apply_migrations_dir(&mig_dir, None) {
+            Ok(applied) => panic!("{name}: migrate must fail, but applied {}", applied.len()),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.to_ascii_lowercase().contains(needle), "{name}: {err}");
+        assert!(err.contains("statement 2/2"), "{name}: {err}");
+        assert!(
+            !table_exists("parity_marker"),
+            "{name}: the statement ahead of the view must not run"
+        );
+        assert!(db.mv_catalog().get_mv(name).unwrap().is_none(), "{name}");
+        assert!(
+            db.migrations().list_applied().unwrap().is_empty(),
+            "{name}: nothing may be recorded"
+        );
+    }
+}

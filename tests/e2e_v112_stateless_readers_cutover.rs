@@ -1416,7 +1416,10 @@ fn test_04_helm_chart_grafana_zero_phantom_metrics_and_cutover_tools() {
         "readers-deployment.yaml must exist"
     );
     let readers_tpl = fs::read_to_string(chart_dir.join("templates/readers-deployment.yaml")).unwrap();
-    assert!(readers_tpl.contains("kind: Deployment"));
+    // Readers run as a StatefulSet so each pod keeps its audit ledger on its own volume.
+    assert!(readers_tpl.contains("kind: StatefulSet"));
+    assert!(readers_tpl.contains("volumeClaimTemplates:"));
+    assert!(readers_tpl.contains("- --data"));
     assert!(readers_tpl.contains("-readers"));
     assert!(readers_tpl.contains("readOnlyRootFilesystem: true"));
     assert!(readers_tpl.contains("/var/cache/trajectdb"));
@@ -1468,9 +1471,10 @@ fn test_04_helm_chart_grafana_zero_phantom_metrics_and_cutover_tools() {
         "GKE overlay must NOT use legacy S3 HMAC secrets"
     );
 
-    // Live `helm lint --strict` + `helm template` checks when `helm` CLI is available! The Rust
-    // CI job does not install helm; the Helm CI job, which does, runs the same replicasPerShard
-    // reader-mount render checks in deploy/helm/test_helm_security_and_upgrade.py.
+    // Live `helm lint --strict` + `helm template` checks. Without `helm` the else branch calls
+    // require_or_skip, which fails the test when TDB_STRICT_SKIPS=1 is set. The Helm CI job also
+    // runs the replicasPerShard reader-mount render checks in
+    // deploy/helm/test_helm_security_and_upgrade.py.
     if Command::new("helm").arg("version").output().is_ok_and(|o| o.status.success()) {
         for rps in [2, 3] {
             let values = format!(
@@ -1640,6 +1644,11 @@ fn test_04_helm_chart_grafana_zero_phantom_metrics_and_cutover_tools() {
             "default chart must not render TRAJECTDB_S3_ENDPOINT"
         );
         assert!(default_render.contains("TRAJECTDB_S3_REGION: \"us-east-1\""));
+    } else {
+        crate::require::require_or_skip(
+            crate::require::Capability::Helm,
+            "helm is not on PATH, so helm lint and helm template did not run",
+        );
     }
 
     // 4B. Grafana Dashboard Zero-Phantom-Metric Validation (`P1-1`)

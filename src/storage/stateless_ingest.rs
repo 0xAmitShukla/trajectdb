@@ -26,8 +26,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -107,7 +108,9 @@ pub struct StatelessS3Config {
     pub max_batch_spans: usize,
     pub max_batch_bytes: usize,
     /// Limit on estimated buffered plus in-flight span bytes. Requests that would
-    /// exceed it get `DbError::ResourceExhausted`. Zero disables buffering.
+    /// exceed it get `DbError::ResourceExhausted`. Zero disables buffering. In async
+    /// durability, a request that alone exceeds a nonzero limit is never buffered: it is
+    /// committed synchronously after the spans already buffered.
     pub max_retry_bytes: usize,
     pub flush_interval_ms: u64,
     pub local_cache_dir: PathBuf,
@@ -696,6 +699,83 @@ pub enum ManifestFormat {
     },
 }
 
+/// `format` tag of a Full manifest in the queued format, which carries the retired-segment queue.
+/// Releases that predate the queued format reject this tag, so once a prefix is finalized they
+/// can neither write a manifest that drops the queue nor run an orphan GC that deletes queued
+/// segments.
+pub const STATELESS_MANIFEST_FORMAT_FULL_QUEUED: &str = "full.v2";
+/// `format` tag of a Delta manifest in the queued format. A Delta never changes the queue.
+pub const STATELESS_MANIFEST_FORMAT_DELTA_QUEUED: &str = "delta.v2";
+
+/// A segment that a compaction retired while the prefix used the queued manifest format.
+/// Orphan GC keeps its objects until the GC grace period has passed since its retirement, and
+/// deletes them only after a manifest compare-and-swap has removed the entry from the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetiredSegmentEntry {
+    /// The segment as the manifest listed it, so that it can be restored, without its inline
+    /// TraceId Bloom filter (`trace_bloom_b64` is `None`). Every Full manifest repeats the
+    /// queue, so the filter, up to about 2,700 bytes of base64 per segment, is not kept; a
+    /// restored segment is then read for every trace lookup. Its zonemap lists are kept,
+    /// because an empty list makes filtered scans skip the segment.
+    pub segment: StatelessManifestSegment,
+    /// Writer clock time, in Unix nanoseconds, of the commit that retired the segment.
+    pub retired_at_ns: u64,
+    /// Version of the manifest that retired the segment. GC also reads the Last-Modified time
+    /// of that manifest object and counts the grace from the later of the two times.
+    pub retired_at_version: u64,
+    /// Object key of the compaction output that replaced the segment, if the commit wrote one.
+    pub replaced_by: Option<String>,
+}
+
+impl RetiredSegmentEntry {
+    fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("segment".into(), self.segment.to_json());
+        m.insert("retired_at_ns".into(), u64_to_json(self.retired_at_ns));
+        m.insert(
+            "retired_at_version".into(),
+            u64_to_json(self.retired_at_version),
+        );
+        if let Some(ref out) = self.replaced_by {
+            m.insert("replaced_by".into(), JsonValue::String(out.clone()));
+        }
+        JsonValue::Object(m)
+    }
+
+    fn from_json(v: &JsonValue) -> Result<Self> {
+        let segment = StatelessManifestSegment::from_json(v.get("segment").ok_or_else(|| {
+            DbError::Corruption("stateless retired-segment entry missing segment".into())
+        })?)?;
+        let retired_at_version = v
+            .get("retired_at_version")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| {
+                DbError::Corruption(
+                    "stateless retired-segment entry missing retired_at_version".into(),
+                )
+            })?;
+        Ok(Self {
+            segment,
+            retired_at_ns: v.get("retired_at_ns").and_then(|x| x.as_u64()).unwrap_or(0),
+            retired_at_version,
+            replaced_by: v
+                .get("replaced_by")
+                .and_then(|x| x.as_str())
+                .map(str::to_string),
+        })
+    }
+}
+
+/// The retired-segment queue and GC grace that manifests in the queued format carry. Every Full
+/// manifest in that format lists the whole queue, so a periodic Full snapshot keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RetiredSegmentQueue {
+    /// Largest GC grace, in seconds, of any writer that committed in the queued format. Orphan
+    /// GC waits at least this long, whatever its own setting.
+    pub gc_grace_secs: u64,
+    pub entries: Vec<RetiredSegmentEntry>,
+}
+
 /// Raw immutable manifest entry persisted at `stateless_manifests/v{version:010}.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatelessManifestEntry {
@@ -717,6 +797,13 @@ impl StatelessManifestEntry {
     }
 
     pub fn to_json_bytes(&self) -> Vec<u8> {
+        self.to_json_bytes_with_queue(None)
+    }
+
+    /// Encode the entry. With `queue`, the entry is written in the queued format: its `format`
+    /// tag is [`STATELESS_MANIFEST_FORMAT_FULL_QUEUED`] or [`STATELESS_MANIFEST_FORMAT_DELTA_QUEUED`],
+    /// it records the queue's GC grace, and a Full entry also lists every queue entry.
+    pub fn to_json_bytes_with_queue(&self, queue: Option<&RetiredSegmentQueue>) -> Vec<u8> {
         let mut m = BTreeMap::new();
         m.insert("version".into(), u64_to_json(self.version));
         m.insert("parent_version".into(), u64_to_json(self.parent_version));
@@ -729,20 +816,39 @@ impl StatelessManifestEntry {
             "commit_nonce".into(),
             JsonValue::String(self.commit_nonce.clone()),
         );
+        if let Some(q) = queue {
+            m.insert("gc_grace_secs".into(), u64_to_json(q.gc_grace_secs));
+        }
         match &self.format {
             ManifestFormat::Full { segments } => {
-                m.insert("format".into(), JsonValue::String("full".into()));
+                let tag = if queue.is_some() {
+                    STATELESS_MANIFEST_FORMAT_FULL_QUEUED
+                } else {
+                    "full"
+                };
+                m.insert("format".into(), JsonValue::String(tag.into()));
                 m.insert(
                     "segments".into(),
                     JsonValue::Array(segments.iter().map(|s| s.to_json()).collect()),
                 );
+                if let Some(q) = queue {
+                    m.insert(
+                        "retired_segments".into(),
+                        JsonValue::Array(q.entries.iter().map(RetiredSegmentEntry::to_json).collect()),
+                    );
+                }
             }
             ManifestFormat::Delta {
                 base_version,
                 added_segments,
                 retired_segment_ids,
             } => {
-                m.insert("format".into(), JsonValue::String("delta".into()));
+                let tag = if queue.is_some() {
+                    STATELESS_MANIFEST_FORMAT_DELTA_QUEUED
+                } else {
+                    "delta"
+                };
+                m.insert("format".into(), JsonValue::String(tag.into()));
                 m.insert("base_version".into(), u64_to_json(*base_version));
                 m.insert(
                     "added_segments".into(),
@@ -764,7 +870,17 @@ impl StatelessManifestEntry {
         JsonValue::Object(m).to_canonical_string().into_bytes()
     }
 
+    /// Decode an entry in either format. The retired-segment queue of an entry in the queued
+    /// format is dropped; [`Self::from_json_bytes_with_queue`] returns it.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_json_bytes_with_queue(bytes).map(|(entry, _)| entry)
+    }
+
+    /// Decode an entry, with its retired-segment queue when it is in the queued format. A Delta
+    /// in that format returns its GC grace and no queue entries.
+    pub fn from_json_bytes_with_queue(
+        bytes: &[u8],
+    ) -> Result<(Self, Option<RetiredSegmentQueue>)> {
         let s = std::str::from_utf8(bytes)
             .map_err(|_| DbError::Corruption("non-utf8 StatelessManifestEntry".into()))?;
         let v = json::parse(s)?;
@@ -789,16 +905,36 @@ impl StatelessManifestEntry {
             .to_string();
 
         let format_tag = v.get("format").and_then(|x| x.as_str());
-        let is_delta = match format_tag {
-            Some("delta") => true,
-            Some("full") => false,
+        let (is_delta, queued) = match format_tag {
+            Some("delta") => (true, false),
+            Some("full") => (false, false),
+            Some(STATELESS_MANIFEST_FORMAT_DELTA_QUEUED) => (true, true),
+            Some(STATELESS_MANIFEST_FORMAT_FULL_QUEUED) => (false, true),
             Some(other) => {
                 return Err(DbError::Corruption(format!(
                     "unsupported stateless manifest format '{other}'"
                 )));
             }
             // Legacy v0.8.0 manifests omit `"format"` and carry `"segments"` directly.
-            None => v.get("segments").is_none() && v.get("base_version").is_some(),
+            None => (
+                v.get("segments").is_none() && v.get("base_version").is_some(),
+                false,
+            ),
+        };
+        let queue = if queued {
+            let mut entries = Vec::new();
+            if !is_delta && let Some(arr) = v.get("retired_segments").and_then(|x| x.as_array()) {
+                entries.reserve(arr.len());
+                for item in arr {
+                    entries.push(RetiredSegmentEntry::from_json(item)?);
+                }
+            }
+            Some(RetiredSegmentQueue {
+                gc_grace_secs: v.get("gc_grace_secs").and_then(|x| x.as_u64()).unwrap_or(0),
+                entries,
+            })
+        } else {
+            None
         };
 
         let format = if is_delta {
@@ -840,15 +976,24 @@ impl StatelessManifestEntry {
             ManifestFormat::Full { segments }
         };
 
-        Ok(Self {
-            version,
-            parent_version,
-            created_ns,
-            writer_pod_id,
-            commit_nonce,
-            format,
-        })
+        Ok((
+            Self {
+                version,
+                parent_version,
+                created_ns,
+                writer_pod_id,
+                commit_nonce,
+                format,
+            },
+            queue,
+        ))
     }
+}
+
+/// The retired-segment queue of an encoded manifest entry: `None` for an entry in the legacy
+/// format, and for a Delta in the queued format a queue with no entries.
+pub fn stateless_manifest_retired_queue(bytes: &[u8]) -> Result<Option<RetiredSegmentQueue>> {
+    StatelessManifestEntry::from_json_bytes_with_queue(bytes).map(|(_, queue)| queue)
 }
 
 /// Immutable, monotonically versioned resolved S3 manifest view.
@@ -919,9 +1064,28 @@ impl StatelessManifest {
 pub struct ResolvedManifestState {
     pub manifest: StatelessManifest,
     pub last_full_version: u64,
+    /// The retired-segment queue once the prefix uses the queued manifest format, else `None`.
+    /// The format is kept by every later commit, so `Some` never returns to `None`. Shared, so
+    /// that cloning a cached state and committing a Delta do not copy the queue.
+    pub retired_queue: Option<Arc<RetiredSegmentQueue>>,
 }
 
-fn apply_manifest_entry(state: &mut ResolvedManifestState, entry: StatelessManifestEntry) {
+/// Apply `entry`, decoded with its retired-segment `queue` (see
+/// [`StatelessManifestEntry::from_json_bytes_with_queue`]). A Full entry replaces the queue; a
+/// Delta keeps the queue entries and only raises the recorded GC grace.
+fn apply_manifest_entry(
+    state: &mut ResolvedManifestState,
+    entry: StatelessManifestEntry,
+    queue: Option<RetiredSegmentQueue>,
+) {
+    if entry.is_full() {
+        state.retired_queue = queue.map(Arc::new);
+    } else if let Some(q) = queue {
+        let current = state.retired_queue.get_or_insert_default();
+        if q.gc_grace_secs > current.gc_grace_secs {
+            Arc::make_mut(current).gc_grace_secs = q.gc_grace_secs;
+        }
+    }
     match entry.format {
         ManifestFormat::Full { segments } => {
             state.last_full_version = entry.version;
@@ -973,16 +1137,25 @@ fn read_manifest_entry(
     prefix: &str,
     version: u64,
 ) -> Result<StatelessManifestEntry> {
+    read_manifest_entry_with_queue(store, prefix, version).map(|(entry, _)| entry)
+}
+
+/// [`read_manifest_entry`] with the entry's retired-segment queue (queued format only).
+fn read_manifest_entry_with_queue(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    version: u64,
+) -> Result<(StatelessManifestEntry, Option<RetiredSegmentQueue>)> {
     let key = stateless_manifest_key(prefix, version);
     let bytes = store.get(&key)?;
-    let entry = StatelessManifestEntry::from_json_bytes(&bytes)?;
+    let (entry, queue) = StatelessManifestEntry::from_json_bytes_with_queue(&bytes)?;
     if entry.version != version {
         return Err(DbError::Corruption(format!(
             "stateless manifest version mismatch: key '{key}' implies {version}, payload says {}",
             entry.version
         )));
     }
-    Ok(entry)
+    Ok((entry, queue))
 }
 
 fn parse_manifest_version_from_key(key: &str) -> Option<u64> {
@@ -1072,14 +1245,16 @@ fn resolve_manifest_version(
         return Ok(c.clone());
     }
 
-    let target_entry = read_manifest_entry(store, prefix, target_version)?;
+    let (target_entry, target_queue) =
+        read_manifest_entry_with_queue(store, prefix, target_version)?;
     match &target_entry.format {
         ManifestFormat::Full { .. } => {
             let mut state = ResolvedManifestState {
                 manifest: StatelessManifest::empty(""),
                 last_full_version: target_version,
+                retired_queue: None,
             };
-            apply_manifest_entry(&mut state, target_entry);
+            apply_manifest_entry(&mut state, target_entry, target_queue);
             Ok(state)
         }
         ManifestFormat::Delta { base_version, .. } => {
@@ -1098,17 +1273,18 @@ fn resolve_manifest_version(
             {
                 let mut state = c.clone();
                 for ver in (c.manifest.version + 1)..target_version {
-                    let entry = read_manifest_entry(store, prefix, ver)?;
-                    apply_manifest_entry(&mut state, entry);
+                    let (entry, queue) = read_manifest_entry_with_queue(store, prefix, ver)?;
+                    apply_manifest_entry(&mut state, entry, queue);
                 }
-                apply_manifest_entry(&mut state, target_entry);
+                apply_manifest_entry(&mut state, target_entry, target_queue);
                 return Ok(state);
             }
 
             // Cold start (or cache older than latest Full snapshot): fetch base snapshot; if base
             // itself is defensively a delta, walk backwards to the nearest Full checkpoint.
-            let mut fetched: BTreeMap<u64, StatelessManifestEntry> = BTreeMap::new();
-            fetched.insert(target_version, target_entry);
+            let mut fetched: BTreeMap<u64, (StatelessManifestEntry, Option<RetiredSegmentQueue>)> =
+                BTreeMap::new();
+            fetched.insert(target_version, (target_entry, target_queue));
 
             let mut hops = 0usize;
             let full_ver = loop {
@@ -1118,10 +1294,11 @@ fn resolve_manifest_version(
                         "stateless delta manifest chain exceeded 4096 hops without Full base snapshot".into(),
                     ));
                 }
-                let base_entry = read_manifest_entry(store, prefix, base_ver)?;
+                let (base_entry, base_queue) =
+                    read_manifest_entry_with_queue(store, prefix, base_ver)?;
                 match &base_entry.format {
                     ManifestFormat::Full { .. } => {
-                        fetched.insert(base_ver, base_entry);
+                        fetched.insert(base_ver, (base_entry, base_queue));
                         break base_ver;
                     }
                     ManifestFormat::Delta {
@@ -1134,7 +1311,7 @@ fn resolve_manifest_version(
                                 "invalid chained delta base_version {next_base} at v{base_ver}"
                             )));
                         }
-                        fetched.insert(base_ver, base_entry);
+                        fetched.insert(base_ver, (base_entry, base_queue));
                         base_ver = next_base;
                     }
                 }
@@ -1143,19 +1320,20 @@ fn resolve_manifest_version(
             let mut state = ResolvedManifestState {
                 manifest: StatelessManifest::empty(""),
                 last_full_version: full_ver,
+                retired_queue: None,
             };
-            let full_entry = fetched.remove(&full_ver).ok_or_else(|| {
+            let (full_entry, full_queue) = fetched.remove(&full_ver).ok_or_else(|| {
                 DbError::Corruption(format!("missing resolved full base snapshot v{full_ver}"))
             })?;
-            apply_manifest_entry(&mut state, full_entry);
+            apply_manifest_entry(&mut state, full_entry, full_queue);
 
             for ver in (full_ver + 1)..=target_version {
-                let entry = if let Some(e) = fetched.remove(&ver) {
+                let (entry, queue) = if let Some(e) = fetched.remove(&ver) {
                     e
                 } else {
-                    read_manifest_entry(store, prefix, ver)?
+                    read_manifest_entry_with_queue(store, prefix, ver)?
                 };
-                apply_manifest_entry(&mut state, entry);
+                apply_manifest_entry(&mut state, entry, queue);
             }
             Ok(state)
         }
@@ -1211,6 +1389,15 @@ pub struct GcStats {
     pub orphans_deleted: usize,
     pub tseg_deleted: usize,
     pub tidx_deleted: usize,
+    /// Queued (retired) segments kept because their grace period has not passed. Queued
+    /// format only.
+    pub retired_kept: usize,
+    /// Objects of queued segments deleted after the queue entry was removed by a manifest
+    /// compare-and-swap. They are also counted in `orphans_deleted`. Queued format only.
+    pub retired_deleted: usize,
+    /// Queued segments put back into the manifest because the compaction output that replaced
+    /// them is listed but missing from the object store. Queued format only.
+    pub retired_restored: usize,
 }
 
 /// Summary statistics returned by [`StatelessS3Ingestor::compact_segments`] /
@@ -1265,12 +1452,15 @@ fn gc_orphan_segments_checked<F>(
 where
     F: Fn(&str) -> Result<Option<u64>>,
 {
-    let effective_grace_secs = grace_period_secs.max(MIN_STATELESS_GC_GRACE_SECS);
+    let mut effective_grace_secs = grace_period_secs.max(MIN_STATELESS_GC_GRACE_SECS);
     let seg_prefix = stateless_segments_prefix(prefix);
     let listed_keys = store.list(&seg_prefix)?;
 
     let mut referenced: HashSet<String> = HashSet::new();
     let mut manifest_version = 0u64;
+    // Queue entries whose grace has passed, by (segment id, retiring version).
+    let mut expired_retired: HashSet<(u64, u64)> = HashSet::new();
+    let mut retired_kept = 0usize;
 
     if let Some(resolved) = load_latest_stateless_manifest_incremental(store, prefix, None, 0)? {
         manifest_version = resolved.manifest.version;
@@ -1308,10 +1498,39 @@ where
                 }
             }
         }
+        // Queued format: the grace counts from each segment's retirement, and is at least the
+        // largest grace any writer recorded in the manifest. Every queued object is kept by the
+        // orphan scan below; one whose grace has passed is deleted only after a manifest
+        // compare-and-swap has removed its entry.
+        if let Some(ref queue) = resolved.retired_queue {
+            effective_grace_secs = effective_grace_secs.max(queue.gc_grace_secs);
+            // Last-Modified time of each retiring manifest object; `None` when it cannot be read.
+            let mut retiring_manifest_times: HashMap<u64, Option<Option<u64>>> = HashMap::new();
+            for entry in &queue.entries {
+                referenced.extend(segment_object_keys(&entry.segment));
+                let server = *retiring_manifest_times
+                    .entry(entry.retired_at_version)
+                    .or_insert_with(|| {
+                        last_modified_secs(&stateless_manifest_key(
+                            prefix,
+                            entry.retired_at_version,
+                        ))
+                        .ok()
+                    });
+                let expired = retired_at_secs(entry, server)
+                    .is_some_and(|at| now_secs.saturating_sub(at) >= effective_grace_secs);
+                if expired {
+                    expired_retired.insert((entry.segment.segment_id, entry.retired_at_version));
+                } else {
+                    retired_kept += 1;
+                }
+            }
+        }
     }
 
     let mut stats = GcStats {
         manifest_version,
+        retired_kept,
         ..GcStats::default()
     };
 
@@ -1359,21 +1578,296 @@ where
         }
     }
 
+    if !expired_retired.is_empty()
+        && let Some((version, change)) =
+            commit_retired_queue_change(store, prefix, &expired_retired)?
+    {
+        // The committed manifest neither lists nor queues these segments any more.
+        stats.manifest_version = version;
+        stats.retired_restored = change.restored;
+        for seg in &change.deleted {
+            for key in segment_object_keys(seg) {
+                store.delete(&key)?;
+                stats.orphans_deleted += 1;
+                stats.retired_deleted += 1;
+                if key.ends_with(".tseg") {
+                    stats.tseg_deleted += 1;
+                } else if key.ends_with(".tidx") {
+                    stats.tidx_deleted += 1;
+                }
+            }
+        }
+    }
+
     Ok(stats)
 }
 
+/// The object keys of `seg`: its `.tseg` and every name its `.tidx` sidecar may have.
+fn segment_object_keys(seg: &StatelessManifestSegment) -> Vec<String> {
+    let mut keys = vec![seg.object_key.clone(), tidx_key_for_segment_key(&seg.object_key)];
+    if let Some(ref tk) = seg.tidx_object_key
+        && !keys.contains(tk)
+    {
+        keys.push(tk.clone());
+    }
+    keys
+}
+
+/// When `entry` was retired, in Unix seconds: the later of the retiring writer's clock and
+/// `manifest_modified`, the object store's Last-Modified time of the manifest object that
+/// retired it, so that neither a fast writer clock nor a slow one shortens the grace.
+/// `manifest_modified` is `Some(None)` when the store reports no time, and `None` when the time
+/// could not be read; the entry is then kept (`None`).
+fn retired_at_secs(entry: &RetiredSegmentEntry, manifest_modified: Option<Option<u64>>) -> Option<u64> {
+    let stamp = entry.retired_at_ns / 1_000_000_000;
+    match manifest_modified {
+        Some(Some(server)) => Some(stamp.max(server)),
+        Some(None) => Some(stamp),
+        None => None,
+    }
+}
+
+/// What one orphan GC pass changes in a manifest in the queued format.
+struct RetiredQueueChange {
+    segments: Vec<StatelessManifestSegment>,
+    queue: RetiredSegmentQueue,
+    /// Queued segments whose objects are deleted once the change is committed.
+    deleted: Vec<StatelessManifestSegment>,
+    /// Queued segments put back into `segments`.
+    restored: usize,
+}
+
+/// The first object of `seg` that is missing from the store, or whose existence cannot be read.
+fn missing_segment_object_in(store: &dyn ObjectStore, seg: &StatelessManifestSegment) -> Option<String> {
+    let mut keys = vec![seg.object_key.clone()];
+    if let Some(ref tk) = seg.tidx_object_key {
+        keys.push(tk.clone());
+    }
+    keys.into_iter().find(|key| !matches!(store.exists(key), Ok(true)))
+}
+
+/// Plan the queue change for the queue entries in `expired` against `base`, the latest manifest.
+/// An expired entry whose segment is live again leaves the queue and nothing is deleted. An
+/// expired entry whose replacing compaction output is still listed but missing from the store
+/// is restored with every other entry that output replaced, at the output's rank, provided all
+/// of their objects exist; otherwise those entries stay queued and nothing of them is deleted.
+/// Any other expired entry leaves the queue and its objects are deleted after the commit.
+/// Returns `None` when nothing changes.
+fn plan_retired_queue_change(
+    store: &dyn ObjectStore,
+    base: &ResolvedManifestState,
+    expired: &HashSet<(u64, u64)>,
+) -> Option<RetiredQueueChange> {
+    let queue = base.retired_queue.as_ref()?;
+    let is_expired =
+        |e: &RetiredSegmentEntry| expired.contains(&(e.segment.segment_id, e.retired_at_version));
+    let mut segments = base.manifest.segments.clone();
+    let mut restore_outputs: Vec<String> = Vec::new();
+    let mut held_outputs: HashSet<String> = HashSet::new();
+    for entry in queue.entries.iter().filter(|e| is_expired(e)) {
+        let Some(out) = entry.replaced_by.as_deref() else {
+            continue;
+        };
+        if restore_outputs.iter().any(|o| o == out)
+            || held_outputs.contains(out)
+            || !segments.iter().any(|s| s.object_key == out)
+        {
+            // An output that is no longer listed was itself replaced or rolled back.
+            continue;
+        }
+        match store.exists(out) {
+            Ok(true) => {}
+            Ok(false) => restore_outputs.push(out.to_string()),
+            Err(e) => {
+                eprintln!(
+                    "[trajectdb] WARN: stateless GC kept the retired inputs of '{out}' queued: existence check failed: {e}"
+                );
+                held_outputs.insert(out.to_string());
+            }
+        }
+    }
+    let mut restored = 0usize;
+    for out in &restore_outputs {
+        let group: Vec<&RetiredSegmentEntry> = queue
+            .entries
+            .iter()
+            .filter(|e| e.replaced_by.as_deref() == Some(out.as_str()))
+            .collect();
+        if let Some(missing) = group
+            .iter()
+            .find_map(|e| missing_segment_object_in(store, &e.segment))
+        {
+            eprintln!(
+                "[trajectdb] ERROR: stateless compaction output '{out}' is listed but missing, and its retired input '{missing}' is missing too; the inputs stay queued and nothing is deleted"
+            );
+            held_outputs.insert(out.clone());
+            continue;
+        }
+        let Some(pos) = segments.iter().position(|s| &s.object_key == out) else {
+            continue;
+        };
+        segments.remove(pos);
+        let mut at = pos;
+        for e in group {
+            if !segments.iter().any(|s| s.segment_id == e.segment.segment_id) {
+                segments.insert(at, e.segment.clone());
+                at += 1;
+            }
+        }
+        restored += at - pos;
+        eprintln!(
+            "[trajectdb] WARN: stateless GC restored {} retired input segment(s) of compaction output '{out}', which is listed but missing from the object store",
+            at - pos
+        );
+    }
+    let live: HashSet<u64> = segments.iter().map(|s| s.segment_id).collect();
+    let mut entries = Vec::with_capacity(queue.entries.len());
+    let mut deleted = Vec::new();
+    let mut changed = restored > 0;
+    for entry in &queue.entries {
+        if live.contains(&entry.segment.segment_id) {
+            changed = true;
+            continue;
+        }
+        let held = entry
+            .replaced_by
+            .as_ref()
+            .is_some_and(|out| held_outputs.contains(out));
+        if is_expired(entry) && !held {
+            deleted.push(entry.segment.clone());
+            changed = true;
+            continue;
+        }
+        entries.push(entry.clone());
+    }
+    if !changed {
+        return None;
+    }
+    Some(RetiredQueueChange {
+        segments,
+        queue: RetiredSegmentQueue {
+            gc_grace_secs: queue.gc_grace_secs,
+            entries,
+        },
+        deleted,
+        restored,
+    })
+}
+
+/// Commit the queue change that [`plan_retired_queue_change`] derives from the latest manifest,
+/// as a Full manifest in the queued format, with the conditional create and commit-nonce
+/// read-back that writers use. The plan is derived again after each lost compare-and-swap, so a
+/// writer's rollback that restored a segment first keeps it. Returns `None` when nothing changes.
+fn commit_retired_queue_change(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    expired: &HashSet<(u64, u64)>,
+) -> Result<Option<(u64, RetiredQueueChange)>> {
+    let pod_id = format!("gc-{}", SpanId::new_random().to_hex());
+    let mut rng = Rng64::from_entropy();
+    let mut cached: Option<ResolvedManifestState> = None;
+    for attempt in 0..DEFAULT_MAX_CAS_RETRIES {
+        let Some(base) = load_latest_stateless_manifest_incremental(store, prefix, cached.as_ref(), 0)?
+        else {
+            return Ok(None);
+        };
+        let Some(change) = plan_retired_queue_change(store, &base, expired) else {
+            return Ok(None);
+        };
+        let version = base
+            .manifest
+            .version
+            .checked_add(1)
+            .ok_or_else(|| DbError::Storage("stateless manifest version overflow".into()))?;
+        let candidate = StatelessManifestEntry {
+            version,
+            parent_version: base.manifest.version,
+            created_ns: now_unix_nanos(),
+            writer_pod_id: pod_id.clone(),
+            commit_nonce: SpanId::new_random().to_hex(),
+            format: ManifestFormat::Full {
+                segments: change.segments.clone(),
+            },
+        };
+        let key = stateless_manifest_key(prefix, version);
+        let payload = candidate.to_json_bytes_with_queue(Some(&change.queue));
+        let committed = match store.put_if_absent(&key, &payload) {
+            Ok(true) => true,
+            // Refused or ambiguous: the commit is ours only if the stored nonce is ours.
+            Ok(false) => matches!(
+                read_manifest_entry(store, prefix, version),
+                Ok(entry) if entry.commit_nonce == candidate.commit_nonce
+            ),
+            Err(error) => match read_manifest_entry(store, prefix, version) {
+                Ok(entry) => entry.commit_nonce == candidate.commit_nonce,
+                Err(_) => return Err(error),
+            },
+        };
+        if committed {
+            let _ = store.put(&stateless_current_key(prefix), version.to_string().as_bytes());
+            return Ok(Some((version, change)));
+        }
+        cached = Some(base);
+        if attempt + 1 < DEFAULT_MAX_CAS_RETRIES {
+            let cap_ms = (1u64 << attempt.min(5)).min(32);
+            std::thread::sleep(Duration::from_millis(
+                (rng.next_u64() % cap_ms).saturating_add(1),
+            ));
+        }
+    }
+    Err(DbError::Storage(format!(
+        "stateless retired-segment queue update lost {DEFAULT_MAX_CAS_RETRIES} manifest compare-and-swap attempts under pod contention"
+    )))
+}
+
+/// Object written by each orphan GC pass on a prefix in the queued format. Its Last-Modified
+/// time gives the pass the object store's clock.
+fn stateless_gc_clock_key(prefix: &str) -> String {
+    join_prefix(prefix, "stateless_gc/clock")
+}
+
+/// The current time for an orphan GC pass on a prefix in the queued format: the earlier of
+/// `local_now` and the object store's clock, read as the Last-Modified time of a probe object
+/// written now. Taking the earlier time makes objects look younger, so a fast local clock cannot
+/// shorten the grace. `local_now` alone when the store reports no time.
+fn stateless_gc_now_secs(store: &dyn ObjectStore, prefix: &str, local_now: u64) -> u64 {
+    let key = stateless_gc_clock_key(prefix);
+    let server = store
+        .put(&key, local_now.to_string().as_bytes())
+        .ok()
+        .and_then(|_| store.last_modified_secs(&key).ok().flatten());
+    server.map_or(local_now, |at| at.min(local_now))
+}
+
+/// Whether the latest manifest under `prefix` is in the queued format. Every manifest written
+/// after the switch is, so the latest entry alone decides.
+fn latest_manifest_is_queued(store: &dyn ObjectStore, prefix: &str) -> Result<bool> {
+    let Some((latest, _)) = discover_latest_manifest_version(store, prefix, 0)? else {
+        return Ok(false);
+    };
+    Ok(read_manifest_entry_with_queue(store, prefix, latest)?.1.is_some())
+}
+
 /// Safe grace-period orphan segment GC over `<prefix>/stateless_segments/` using store
-/// `last_modified_secs` (falling back to embedded UTC key creation timestamps).
+/// `last_modified_secs` (falling back to embedded UTC key creation timestamps). On a prefix in
+/// the queued format the pass also reads the object store's clock (see
+/// [`stateless_gc_now_secs`]).
 pub fn gc_orphan_segments(
     store: &dyn ObjectStore,
     prefix: &str,
     grace_period_secs: u64,
 ) -> Result<GcStats> {
+    let local_now = now_unix_secs();
+    let now_secs = if latest_manifest_is_queued(store, prefix)? {
+        stateless_gc_now_secs(store, prefix, local_now)
+    } else {
+        local_now
+    };
     gc_orphan_segments_checked(
         store,
         prefix,
         grace_period_secs,
-        now_unix_secs(),
+        now_secs,
         |k| store.last_modified_secs(k),
     )
 }
@@ -1418,6 +1912,28 @@ struct IngestBuffer {
     approx_bytes: usize,
     in_flight_bytes: usize,
     oldest_insert: Option<Instant>,
+    /// Ticket of the next batch drained for a flush. Tickets increase with every drain, so a
+    /// smaller ticket was drained earlier.
+    next_drain_ticket: u64,
+    /// Drained batches whose flush has not finished, plus failed ones that an oversized request
+    /// is still waiting for.
+    drains: BTreeMap<u64, DrainWatch>,
+}
+
+/// Flush state of a drained batch, as seen by oversized requests that wait for it.
+struct DrainWatch {
+    /// The flush failed and put the batch back in the buffer (or dropped it on a cap error).
+    failed: bool,
+    /// Oversized requests waiting for this batch.
+    waiters: usize,
+}
+
+/// What the drained batches an oversized request waits for have done so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchedDrains {
+    Committed,
+    InFlight,
+    Failed,
 }
 
 impl IngestBuffer {
@@ -1427,6 +1943,8 @@ impl IngestBuffer {
             approx_bytes: 0,
             in_flight_bytes: 0,
             oldest_insert: None,
+            next_drain_ticket: 0,
+            drains: BTreeMap::new(),
         }
     }
 
@@ -1496,26 +2014,106 @@ impl IngestBuffer {
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(cfg.flush_interval_ms))
     }
 
-    fn drain_for_flush(&mut self) -> (Vec<Span>, usize) {
+    /// Take every buffered span for one flush. Returns the spans, their estimated bytes (now
+    /// counted as in flight) and the drain ticket. A non-empty batch stays recorded until
+    /// [`Self::finish_drain`] reports how its flush ended.
+    fn drain_for_flush(&mut self) -> (Vec<Span>, usize, u64) {
         let bytes = self.approx_bytes;
         self.approx_bytes = 0;
         self.in_flight_bytes = self.in_flight_bytes.saturating_add(bytes);
         self.oldest_insert = None;
-        (std::mem::take(&mut self.spans), bytes)
+        let spans = std::mem::take(&mut self.spans);
+        let ticket = self.next_drain_ticket;
+        self.next_drain_ticket += 1;
+        if !spans.is_empty() {
+            self.drains.insert(
+                ticket,
+                DrainWatch {
+                    failed: false,
+                    waiters: 0,
+                },
+            );
+        }
+        (spans, bytes, ticket)
+    }
+
+    /// Record the end of the flush of the batch drained with `ticket`. A failed batch stays
+    /// recorded while oversized requests wait for it, so they see the failure.
+    fn finish_drain(&mut self, bytes: usize, ticket: u64, committed: bool) {
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = self.drains.entry(ticket)
+        {
+            if committed || entry.get().waiters == 0 {
+                entry.remove();
+            } else {
+                entry.get_mut().failed = true;
+            }
+        }
+    }
+
+    /// Register an oversized request as a waiter on every drained batch whose flush has not
+    /// finished, and return their tickets. A batch whose flush already failed is back in the
+    /// buffer, so the request drains it itself instead.
+    fn watch_drains_in_flight(&mut self) -> Vec<u64> {
+        let mut tickets = Vec::new();
+        for (&ticket, watch) in self.drains.iter_mut() {
+            if !watch.failed {
+                watch.waiters += 1;
+                tickets.push(ticket);
+            }
+        }
+        tickets
+    }
+
+    fn watched_drains(&self, tickets: &[u64]) -> WatchedDrains {
+        let mut in_flight = false;
+        for ticket in tickets {
+            match self.drains.get(ticket) {
+                Some(watch) if watch.failed => return WatchedDrains::Failed,
+                Some(_) => in_flight = true,
+                None => {}
+            }
+        }
+        if in_flight {
+            WatchedDrains::InFlight
+        } else {
+            WatchedDrains::Committed
+        }
+    }
+
+    /// Withdraw an oversized request's registration, and forget failed batches that no other
+    /// request waits for.
+    fn unwatch_drains(&mut self, tickets: &[u64]) {
+        for &ticket in tickets {
+            if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                self.drains.entry(ticket)
+            {
+                let watch = entry.get_mut();
+                watch.waiters = watch.waiters.saturating_sub(1);
+                if watch.failed && watch.waiters == 0 {
+                    entry.remove();
+                }
+            }
+        }
     }
 }
 
+/// Holds the in-flight reservation of a drained batch while it is flushed. If the flush
+/// unwinds before [`Self::disarm`], dropping it releases the bytes and records the batch as
+/// failed, so oversized requests do not wait for it until their deadline.
 struct InFlightBytesGuard<'a> {
-    buffer: &'a Mutex<IngestBuffer>,
+    core: &'a StatelessIngestorCore,
     bytes: usize,
+    ticket: u64,
     armed: bool,
 }
 
 impl<'a> InFlightBytesGuard<'a> {
-    fn new(buffer: &'a Mutex<IngestBuffer>, bytes: usize) -> Self {
+    fn new(core: &'a StatelessIngestorCore, bytes: usize, ticket: u64) -> Self {
         Self {
-            buffer,
+            core,
             bytes,
+            ticket,
             armed: true,
         }
     }
@@ -1528,9 +2126,34 @@ impl<'a> InFlightBytesGuard<'a> {
 impl Drop for InFlightBytesGuard<'_> {
     fn drop(&mut self) {
         if self.armed
+            && let Ok(mut g) = self.core.buffer.lock()
+        {
+            g.finish_drain(self.bytes, self.ticket, false);
+            self.core.drain_done.notify_all();
+        }
+    }
+}
+
+/// An oversized request's registration on drained batches. Dropping it withdraws whatever is
+/// still registered, so it must never be dropped while the buffer lock is held.
+struct DrainWaiter<'a> {
+    buffer: &'a Mutex<IngestBuffer>,
+    tickets: Vec<u64>,
+}
+
+impl DrainWaiter<'_> {
+    fn release(&mut self, buffer: &mut IngestBuffer) {
+        buffer.unwatch_drains(&self.tickets);
+        self.tickets.clear();
+    }
+}
+
+impl Drop for DrainWaiter<'_> {
+    fn drop(&mut self) {
+        if !self.tickets.is_empty()
             && let Ok(mut g) = self.buffer.lock()
         {
-            g.in_flight_bytes = g.in_flight_bytes.saturating_sub(self.bytes);
+            g.unwatch_drains(&self.tickets);
         }
     }
 }
@@ -1726,12 +2349,27 @@ impl Drop for BgFlushHandle {
     }
 }
 
+/// What a manifest commit does with the segments it retires once the prefix uses the queued
+/// manifest format. On a prefix in the legacy format every mode except `Finalize` behaves alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetireMode {
+    /// Drop them from the manifest; orphan GC reclaims them by object age. Used by span
+    /// appends and by delete and erasure rewrites, whose retired inputs hold deleted rows.
+    Drop,
+    /// Queue them, with the output that replaced them: compaction and its rollback.
+    Queue,
+    /// Switch the prefix to the queued format with this commit.
+    Finalize,
+}
+
 struct StatelessIngestorCore {
     store: Arc<dyn ObjectStore>,
     config: StatelessS3Config,
     pod_id: String,
     key_ring: Option<Arc<KeyRing>>,
     buffer: Mutex<IngestBuffer>,
+    /// Signalled, with `buffer`, whenever the flush of a drained batch ends.
+    drain_done: Condvar,
     cached_manifest: RwLock<Option<ResolvedManifestState>>,
     spans_ingested_total: AtomicU64,
     spans_flushed_total: AtomicU64,
@@ -1744,15 +2382,163 @@ struct StatelessIngestorCore {
     backpressure_rejections: AtomicU64,
     s3_errors_total: AtomicU64,
     last_manifest_version: AtomicU64,
+    /// Set while the last manifest load failed to decode; cleared by the next successful load,
+    /// from a commit or from the readiness recheck. `/readyz` reports 503 while it is set.
+    manifest_faulted: AtomicBool,
+    /// The fault text and when the manifest was last loaded or rechecked.
+    manifest_fault_detail: Mutex<Option<(String, Instant)>>,
+    manifest_faults_total: AtomicU64,
+    /// Set while a background manifest recheck started by a readiness probe is running, so a
+    /// slow or hung object store never accumulates recheck threads.
+    manifest_recheck_running: AtomicBool,
 }
 
+/// Retry delay sent with a corrupt-manifest error. Repairing object-store state takes an
+/// operator or another writer, so clients back off longer than for a failed PUT.
+const MANIFEST_CORRUPT_RETRY_MS: u64 = 30_000;
+
+/// Retry delay sent when the key ring cannot seal a new segment.
+const KEY_RING_UNAVAILABLE_RETRY_MS: u64 = 10_000;
+
+/// Classify a failure to encode a new segment. The writer decodes no stored bytes, and its
+/// per-row encoding has no failure that depends on span content, so a `Corruption` from it can
+/// only come from sealing with the key ring (an active KMS key that is missing or locked). That
+/// is a fault of this node, not of any caller's spans: report it as a retryable `Unavailable`
+/// so OTLP exporters retry instead of dropping the batch. Every other class is kept.
+fn segment_encode_error(e: DbError) -> DbError {
+    match e {
+        DbError::Corruption(msg) => DbError::unavailable(
+            "key_ring_unavailable",
+            KEY_RING_UNAVAILABLE_RETRY_MS,
+            false,
+            format!("cannot seal the new stateless segment: {msg}"),
+        ),
+        other => other,
+    }
+}
+
+/// Whether an async-mode flush failure that is not retained in the retry buffer keeps its own
+/// class instead of becoming retryable `ResourceExhausted` backpressure:
+/// - `Unavailable` keeps its reason and retry delay (corrupt manifest, locked key ring).
+/// - `Corruption` and `Codec` stay permanent (OTLP/gRPC 13): retrying the same request cannot
+///   succeed. Node-state causes of these classes are already converted to `Unavailable` where
+///   they arise.
+fn keeps_class_on_async_flush_failure(e: &DbError) -> bool {
+    matches!(
+        e,
+        DbError::Unavailable { .. } | DbError::Corruption(_) | DbError::Codec(_)
+    )
+}
+
+/// While the manifest is faulted, a readiness check reloads it at most this often, so the
+/// fault clears after a repair even when the not-ready pod receives no ingest traffic.
+const MANIFEST_FAULT_RECHECK: Duration = Duration::from_secs(10);
+
 impl StatelessIngestorCore {
-    fn flush_batch(&self, batch: Vec<Span>, batch_bytes: usize) -> Result<StatelessFlushReceipt> {
-        let mut in_flight = InFlightBytesGuard::new(&self.buffer, batch_bytes);
+    /// Classify a failure to load the current manifest during a commit. The manifest is shared
+    /// object-store state and never contains request input, so a manifest that fails to decode
+    /// (`Corruption`, `Json` or `Codec`) is a node-side fault: it becomes a retryable
+    /// `Unavailable { reason: "manifest_corrupt" }` and marks this ingestor not ready. Every
+    /// other error, such as a failed GET, keeps its class.
+    fn manifest_load_error(&self, e: DbError) -> DbError {
+        if !matches!(e, DbError::Corruption(_) | DbError::Json(_) | DbError::Codec(_)) {
+            return e;
+        }
+        let detail = e.to_string();
+        self.manifest_faults_total.fetch_add(1, Ordering::Relaxed);
+        let msg = format!("stateless manifest cannot be loaded: {detail}");
+        *self
+            .manifest_fault_detail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((msg.clone(), Instant::now()));
+        if !self.manifest_faulted.swap(true, Ordering::AcqRel) {
+            eprintln!("[trajectdb] ERROR: {msg}; ingest answers 503 until a manifest load succeeds");
+        }
+        DbError::unavailable("manifest_corrupt", MANIFEST_CORRUPT_RETRY_MS, false, msg)
+    }
+
+    fn clear_manifest_fault(&self) {
+        if self.manifest_faulted.load(Ordering::Acquire)
+            && self.manifest_faulted.swap(false, Ordering::AcqRel)
+        {
+            eprintln!("[trajectdb] stateless manifest loads again; ingest is ready");
+        }
+    }
+
+    /// `true` while a manifest-load fault is unresolved. Never touches the object store.
+    fn manifest_faulted(&self) -> bool {
+        self.manifest_faulted.load(Ordering::Acquire)
+    }
+
+    /// The unresolved manifest-load fault, if any. While faulted, reload the manifest at most
+    /// once per [`MANIFEST_FAULT_RECHECK`] and clear the fault when it decodes again.
+    fn manifest_fault(&self) -> Option<String> {
+        if !self.manifest_faulted() {
+            return None;
+        }
+        if self.manifest_recheck_due() {
+            self.recheck_manifest();
+        }
+        if !self.manifest_faulted() {
+            return None;
+        }
+        Some(
+            self.manifest_fault_detail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or_else(|| "stateless manifest cannot be loaded".into(), |(msg, _)| msg.clone()),
+        )
+    }
+
+    /// `true` when the manifest is faulted and was last loaded or rechecked at least
+    /// [`MANIFEST_FAULT_RECHECK`] ago. Claims the recheck by resetting the timestamp, so
+    /// concurrent callers start at most one reload per interval.
+    fn manifest_recheck_due(&self) -> bool {
+        if !self.manifest_faulted() {
+            return false;
+        }
+        let mut slot = self
+            .manifest_fault_detail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match slot.as_mut() {
+            Some((_, checked)) if checked.elapsed() >= MANIFEST_FAULT_RECHECK => {
+                *checked = Instant::now();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Reload the current manifest from the object store and clear the fault if it loads.
+    fn recheck_manifest(&self) {
+        let cached = self.cached_manifest.read().ok().and_then(|g| g.clone());
+        let loaded = load_latest_stateless_manifest_incremental(
+            self.store.as_ref(),
+            &self.config.prefix,
+            cached.as_ref(),
+            self.last_manifest_version.load(Ordering::Acquire),
+        );
+        if loaded.is_ok() {
+            self.clear_manifest_fault();
+        }
+    }
+
+    fn flush_batch(
+        &self,
+        batch: Vec<Span>,
+        batch_bytes: usize,
+        ticket: u64,
+    ) -> Result<StatelessFlushReceipt> {
+        let mut in_flight = InFlightBytesGuard::new(self, batch_bytes, ticket);
         let res = self.flush_batch_inner(&batch);
         if let Ok(mut guard) = self.buffer.lock() {
             in_flight.disarm();
-            guard.in_flight_bytes = guard.in_flight_bytes.saturating_sub(batch_bytes);
+            // Under the same lock that puts a failed batch back, so a waiter that sees the
+            // failure also finds the spans buffered again.
+            guard.finish_drain(batch_bytes, ticket, res.is_ok());
+            self.drain_done.notify_all();
             if res.is_err()
                 && let Err(cap_err) = guard.prepend_on_error(batch, self.config.max_retry_bytes)
             {
@@ -1774,8 +2560,8 @@ impl StatelessIngestorCore {
                 None
             }
         };
-        if let Some((batch, batch_bytes)) = batch_to_flush {
-            let _ = self.flush_batch(batch, batch_bytes);
+        if let Some((batch, batch_bytes, ticket)) = batch_to_flush {
+            let _ = self.flush_batch(batch, batch_bytes, ticket);
         }
     }
 
@@ -1807,7 +2593,8 @@ impl StatelessIngestorCore {
             kr_owned,
             None,
             false,
-        )?;
+        )
+        .map_err(segment_encode_error)?;
 
         let zm = seg.zonemap.clone();
         let seg_path = seg.path.clone();
@@ -1931,18 +2718,35 @@ impl StatelessIngestorCore {
         new_seg: &StatelessManifestSegment,
         upload_started: Option<Instant>,
     ) -> Result<(u64, u32)> {
-        self.commit_manifest_change_cas(Some(new_seg), &[], false, None, upload_started)?
-            .ok_or_else(|| {
-                DbError::Storage(
-                    "unexpected conflict abort on append-only stateless manifest commit".into(),
-                )
-            })
+        self.commit_manifest_change_cas(
+            Some(new_seg),
+            &[],
+            false,
+            None,
+            upload_started,
+            RetireMode::Drop,
+        )?
+        .ok_or_else(|| {
+            DbError::Storage(
+                "unexpected conflict abort on append-only stateless manifest commit".into(),
+            )
+        })
     }
 
+    /// Whether `seg` still exists and its commit is within the commit deadline. The age is
+    /// measured three ways, and any one past the deadline fails the check: with the writer's
+    /// monotonic clock since `cas_started`, with the writer's clock against the segment's
+    /// Last-Modified time, and, when `manifest_key` names the manifest object that lists `seg`,
+    /// in object-store time alone, as that object's Last-Modified time minus the segment's. The
+    /// last does not depend on the writer's clock: an orphan GC pass that read the manifest
+    /// before that commit took its current time no later than the store's clock at that read,
+    /// so it saw the segment no older than this age plus the commit's own duration, which the
+    /// monotonic age bounds.
     fn verify_segment_live_within_deadline(
         &self,
         seg: &StatelessManifestSegment,
         cas_started: Option<Instant>,
+        manifest_key: Option<&str>,
     ) -> Result<std::result::Result<(), String>> {
         let grace_secs = self.config.effective_gc_grace_secs();
         let commit_deadline_secs = self.config.commit_deadline_secs();
@@ -1959,17 +2763,27 @@ impl StatelessIngestorCore {
                 "stateless segment index '{tk}' no longer exists in object store (reclaimed by GC)"
             )));
         }
-        let seg_ref_secs = self
-            .store
-            .last_modified_secs(&seg.object_key)
-            .ok()
-            .flatten()
-            .unwrap_or(seg.created_ns / 1_000_000_000);
+        let seg_modified_secs = self.store.last_modified_secs(&seg.object_key).ok().flatten();
+        let seg_ref_secs = seg_modified_secs.unwrap_or(seg.created_ns / 1_000_000_000);
         let wall_age = now_unix_secs().saturating_sub(seg_ref_secs);
         let mono_age = cas_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        if mono_age >= commit_deadline_secs || wall_age >= commit_deadline_secs {
+        // Without both Last-Modified times there is no store-time age; an orphan GC pass also
+        // keeps an object whose age the store cannot report.
+        let store_age = match (manifest_key, seg_modified_secs) {
+            (Some(key), Some(seg_secs)) => self
+                .store
+                .last_modified_secs(key)
+                .ok()
+                .flatten()
+                .map_or(0, |manifest_secs| manifest_secs.saturating_sub(seg_secs)),
+            _ => 0,
+        };
+        if mono_age >= commit_deadline_secs
+            || wall_age >= commit_deadline_secs
+            || store_age >= commit_deadline_secs
+        {
             return Ok(Err(format!(
-                "stateless segment '{}' exceeded commit deadline ({commit_deadline_secs}s < gc_grace_secs {grace_secs}s; mono_age={mono_age}s, wall_age={wall_age}s)",
+                "stateless segment '{}' exceeded commit deadline ({commit_deadline_secs}s < gc_grace_secs {grace_secs}s; mono_age={mono_age}s, wall_age={wall_age}s, store_age={store_age}s)",
                 seg.object_key
             )));
         }
@@ -1994,18 +2808,23 @@ impl StatelessIngestorCore {
         None
     }
 
+    /// Roll back a commit of `seg` that failed its post-commit check. `queued` is true when the
+    /// commit queued `retired_inputs` in the queued manifest format: they are then protected by
+    /// the queue, so they are restored even while `seg` is still present, and `seg` is queued.
     fn attempt_safe_rollback(
         &self,
         seg: &StatelessManifestSegment,
         retired_inputs: &[StatelessManifestSegment],
         reason: &str,
         context_label: &str,
+        queued: bool,
     ) -> DbError {
         if !retired_inputs.is_empty() {
-            // For a committed compaction whose output object still exists in object storage,
-            // leaving the GC-protected output in place is strictly safer than racing to
-            // restore unreferenced retired inputs that another pod's GC could reclaim mid-CAS.
-            if self.missing_segment_object(std::slice::from_ref(seg)).is_none() {
+            // Legacy format: for a committed compaction whose output object still exists in
+            // object storage, leaving the GC-protected output in place is strictly safer than
+            // racing to restore unreferenced retired inputs that another pod's GC could reclaim
+            // mid-CAS.
+            if !queued && self.missing_segment_object(std::slice::from_ref(seg)).is_none() {
                 eprintln!(
                     "[trajectdb] WARN: {context_label} skipped compaction rollback for '{}' ({reason}): committed compaction output is still present in object store",
                     seg.object_key
@@ -2025,27 +2844,46 @@ impl StatelessIngestorCore {
                 ));
             }
         }
-        match self.rollback_committed_manifest_change(seg, retired_inputs) {
-            Ok((rb_ver, _)) => DbError::Storage(format!(
-                "{reason}; rolled back {context_label} with compensating Full snapshot v{rb_ver} without ACK"
-            )),
-            Err(rb_err) => {
-                eprintln!(
-                    "[trajectdb] ERROR: {context_label} rollback failed for '{}' ({reason}): {rb_err}",
-                    seg.object_key
-                );
-                DbError::Storage(format!(
-                    "{reason}; CRITICAL: compensating rollback ({context_label}) ALSO failed ({rb_err}); no ACK returned"
-                ))
+        let rb_err = match self.rollback_committed_manifest_change(seg, retired_inputs, queued) {
+            Ok(Some((rb_ver, _))) => {
+                return DbError::Storage(format!(
+                    "{reason}; rolled back {context_label} with compensating Full snapshot v{rb_ver} without ACK"
+                ));
             }
-        }
+            // Queued format only: orphan GC removed an input from the queue, which it does only
+            // after checking that `seg` is listed and present, so the compaction stays committed.
+            // This is the safe outcome, not a failed rollback.
+            Ok(None) if queued => {
+                return DbError::Storage(format!(
+                    "{reason}; compaction kept ({context_label}): its retired inputs left the retired-segment queue after orphan GC verified that the output '{}' is listed and present; no ACK returned",
+                    seg.object_key
+                ));
+            }
+            Ok(None) => DbError::Storage(format!(
+                "compensating rollback of segment '{}' aborted unexpectedly",
+                seg.object_key
+            )),
+            Err(rb_err) => rb_err,
+        };
+        eprintln!(
+            "[trajectdb] ERROR: {context_label} rollback failed for '{}' ({reason}): {rb_err}",
+            seg.object_key
+        );
+        DbError::Storage(format!(
+            "{reason}; CRITICAL: compensating rollback ({context_label}) ALSO failed ({rb_err}); no ACK returned"
+        ))
     }
 
+    /// Commit the compensating Full snapshot that retires `bad_seg` and restores `restore_segs`.
+    /// Returns `None`, writing nothing, when the prefix is in the queued format (`queued`) and
+    /// orphan GC has already removed one of `restore_segs` from the retired-segment queue: the
+    /// compaction that retired them then stays committed.
     fn rollback_committed_manifest_change(
         &self,
         bad_seg: &StatelessManifestSegment,
         restore_segs: &[StatelessManifestSegment],
-    ) -> Result<(u64, u32)> {
+        queued: bool,
+    ) -> Result<Option<(u64, u32)>> {
         self.commit_manifest_change_cas_inner(
             None,
             &[bad_seg.segment_id],
@@ -2055,13 +2893,12 @@ impl StatelessIngestorCore {
             None,
             None,
             true,
-        )?
-        .ok_or_else(|| {
-            DbError::Storage(format!(
-                "compensating rollback of segment '{}' aborted unexpectedly",
-                bad_seg.object_key
-            ))
-        })
+            if queued {
+                RetireMode::Queue
+            } else {
+                RetireMode::Drop
+            },
+        )
     }
 
     fn commit_manifest_change_cas(
@@ -2071,6 +2908,7 @@ impl StatelessIngestorCore {
         force_full: bool,
         required_base_version: Option<u64>,
         cas_started: Option<Instant>,
+        retire_mode: RetireMode,
     ) -> Result<Option<(u64, u32)>> {
         let retired_ids: Vec<u64> = retired_inputs.iter().map(|s| s.segment_id).collect();
         self.commit_manifest_change_cas_inner(
@@ -2082,6 +2920,7 @@ impl StatelessIngestorCore {
             required_base_version,
             cas_started,
             false,
+            retire_mode,
         )
     }
 
@@ -2096,6 +2935,7 @@ impl StatelessIngestorCore {
         required_base_version: Option<u64>,
         cas_started: Option<Instant>,
         is_rollback: bool,
+        retire_mode: RetireMode,
     ) -> Result<Option<(u64, u32)>> {
         let known_min = self.last_manifest_version.load(Ordering::Acquire);
         let mut retry_base: Option<ResolvedManifestState> = None;
@@ -2111,7 +2951,8 @@ impl StatelessIngestorCore {
                     self.store.as_ref(),
                     &self.config.prefix,
                     base.manifest.version,
-                )?;
+                )
+                .map_err(|e| self.manifest_load_error(e))?;
                 if tail == base.manifest.version {
                     base
                 } else {
@@ -2120,7 +2961,8 @@ impl StatelessIngestorCore {
                         &self.config.prefix,
                         tail,
                         Some(&base),
-                    )?
+                    )
+                    .map_err(|e| self.manifest_load_error(e))?
                 }
             } else {
                 let cached = self.cached_manifest.read().ok().and_then(|g| g.clone());
@@ -2129,12 +2971,19 @@ impl StatelessIngestorCore {
                     &self.config.prefix,
                     cached.as_ref(),
                     known_min,
-                )?
+                )
+                .map_err(|e| self.manifest_load_error(e))?
                 .unwrap_or_else(|| ResolvedManifestState {
                     manifest: StatelessManifest::empty(&self.pod_id),
                     last_full_version: 0,
+                    retired_queue: None,
                 })
             };
+            self.clear_manifest_fault();
+            // The queued format, once a prefix uses it, is kept by every commit.
+            let base_queued = base_state.retired_queue.is_some();
+            let queued_format = base_queued || retire_mode == RetireMode::Finalize;
+            let queue_retired = queued_format && retire_mode == RetireMode::Queue;
 
             // Check whether a prior ambiguous attempt already landed `seg` BEFORE running the
             // pre-CAS deadline abort so retries past the deadline always roll back cleanly (`TRA-20`).
@@ -2145,7 +2994,15 @@ impl StatelessIngestorCore {
                     .iter()
                     .any(|s| s.object_key == seg.object_key)
             {
-                let live_check = match self.verify_segment_live_within_deadline(seg, cas_started) {
+                // The manifest that lists `seg` was written no earlier than the commit that
+                // added it, so its store-time age is at least that commit's.
+                let listing_key =
+                    stateless_manifest_key(&self.config.prefix, base_state.manifest.version);
+                let live_check = match self.verify_segment_live_within_deadline(
+                    seg,
+                    cas_started,
+                    Some(listing_key.as_str()),
+                ) {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(reason)) => Err(reason),
                     Err(head_err) => Err(format!(
@@ -2161,6 +3018,7 @@ impl StatelessIngestorCore {
                         retired_inputs_for_already_present,
                         &reason,
                         &format!("already-present manifest v{}", base_state.manifest.version),
+                        queue_retired,
                     ));
                 }
                 if let Ok(mut w) = self.cached_manifest.write()
@@ -2175,7 +3033,7 @@ impl StatelessIngestorCore {
             // Pre-CAS guard (`TRA-20`): abort BEFORE writing a manifest if the uploaded object was
             // already reclaimed or has reached the commit deadline (`<= 30s`).
             if let Some(seg) = new_seg
-                && let Err(reason) = self.verify_segment_live_within_deadline(seg, cas_started)?
+                && let Err(reason) = self.verify_segment_live_within_deadline(seg, cas_started, None)?
             {
                 return Err(DbError::Storage(format!(
                     "{reason}; aborting CAS without ACK"
@@ -2209,12 +3067,16 @@ impl StatelessIngestorCore {
                 DbError::Storage("stateless manifest version overflow".into())
             })?;
             let base_full_version = base_state.last_full_version;
+            // The switch to the queued format, and every change to the queue, is a Full entry,
+            // so a Delta never changes the queue.
             let write_full = force_full
                 || next_version == 1
                 || snapshot_every <= 1
                 || base_full_version == 0
                 || next_version.is_multiple_of(snapshot_every)
-                || next_version.saturating_sub(base_full_version) >= snapshot_every;
+                || next_version.saturating_sub(base_full_version) >= snapshot_every
+                || (queued_format && !base_queued)
+                || (queue_retired && !retired_set.is_empty());
 
             let commit_nonce = SpanId::new_random().to_hex();
             let created_ns = now_unix_nanos();
@@ -2283,7 +3145,77 @@ impl StatelessIngestorCore {
                 format,
             };
 
+            // Queued format: carry the queue and raise its GC grace to this writer's. A Delta
+            // lists no queue entries, so it shares the base queue instead of copying it. A Full
+            // entry drops the entries of segments that are listed again (restored inputs) and
+            // queues the segments this commit retires, without their TraceId Bloom filters, with
+            // the output that replaced them; the output of a rolled-back compaction is queued
+            // with no replacement.
+            let commit_queue: Option<Arc<RetiredSegmentQueue>> = queued_format.then(|| {
+                let grace = self.config.effective_gc_grace_secs();
+                let base_queue = base_state.retired_queue.clone().unwrap_or_default();
+                if !write_full {
+                    let mut shared = base_queue;
+                    if shared.gc_grace_secs < grace {
+                        Arc::make_mut(&mut shared).gc_grace_secs = grace;
+                    }
+                    return shared;
+                }
+                let live: HashSet<u64> = merged_segments.iter().map(|s| s.segment_id).collect();
+                let mut entries: Vec<RetiredSegmentEntry> = base_queue
+                    .entries
+                    .iter()
+                    .filter(|e| !live.contains(&e.segment.segment_id))
+                    .cloned()
+                    .collect();
+                if queue_retired {
+                    let replaced_by = if is_rollback {
+                        None
+                    } else {
+                        new_seg.map(|s| s.object_key.clone())
+                    };
+                    for seg in &retired_segments_for_rollback {
+                        entries.push(RetiredSegmentEntry {
+                            segment: StatelessManifestSegment {
+                                trace_bloom_b64: None,
+                                ..seg.clone()
+                            },
+                            retired_at_ns: created_ns,
+                            retired_at_version: next_version,
+                            replaced_by: replaced_by.clone(),
+                        });
+                    }
+                }
+                Arc::new(RetiredSegmentQueue {
+                    gc_grace_secs: base_queue.gc_grace_secs.max(grace),
+                    entries,
+                })
+            });
+
             if is_rollback && !retired_segments_for_rollback.is_empty() && !restore_segs.is_empty() {
+                // Queued format: an input that is neither listed nor queued was removed from the
+                // queue by an orphan GC pass, which first checked that this compaction's output
+                // is listed and present. The compaction then stays committed, and the rollback
+                // returns `Ok(None)`, the only `None` a rollback returns, so the caller reports
+                // the kept compaction instead of a failed rollback.
+                if queue_retired {
+                    let queued: HashSet<u64> = base_state
+                        .retired_queue
+                        .iter()
+                        .flat_map(|q| q.entries.iter().map(|e| e.segment.segment_id))
+                        .chain(base_state.manifest.segments.iter().map(|s| s.segment_id))
+                        .collect();
+                    if let Some(gone) = restore_segs
+                        .iter()
+                        .find(|s| !queued.contains(&s.segment_id))
+                    {
+                        eprintln!(
+                            "[trajectdb] WARN: stateless compaction kept: retired input '{}' left the retired-segment queue before rollback CAS v{next_version}, after orphan GC verified that the compaction output is listed and present",
+                            gone.object_key
+                        );
+                        return Ok(None);
+                    }
+                }
                 // Re-check every restored input immediately before each rollback CAS attempt so a
                 // concurrent GC pass on another pod during CAS retry cannot cause the rollback
                 // manifest to reference a deleted object.
@@ -2295,24 +3227,24 @@ impl StatelessIngestorCore {
             }
 
             let target_key = stateless_manifest_key(&self.config.prefix, next_version);
-            let payload = candidate.to_json_bytes();
+            let payload = candidate.to_json_bytes_with_queue(commit_queue.as_deref());
 
             enum CasOutcome {
                 Committed,
-                Competing(StatelessManifestEntry),
+                Competing(StatelessManifestEntry, Option<RetiredSegmentQueue>),
                 AmbiguousRetry,
             }
             let outcome = match self.store.put_if_absent(&target_key, &payload) {
                 Ok(true) => CasOutcome::Committed,
-                Ok(false) => match read_manifest_entry(
+                Ok(false) => match read_manifest_entry_with_queue(
                     self.store.as_ref(),
                     &self.config.prefix,
                     next_version,
                 ) {
-                    Ok(entry) if entry.commit_nonce == candidate.commit_nonce => {
+                    Ok((entry, _)) if entry.commit_nonce == candidate.commit_nonce => {
                         CasOutcome::Committed
                     }
-                    Ok(entry) => CasOutcome::Competing(entry),
+                    Ok((entry, queue)) => CasOutcome::Competing(entry, queue),
                     Err(_) => {
                         // Transient read-back failure after 412 leaves the outcome ambiguous:
                         // preserve uploads for GC and fall back to fresh manifest discovery (`TRA-20`).
@@ -2324,22 +3256,22 @@ impl StatelessIngestorCore {
                     // Preserve uploads after ambiguous transport outcomes, even
                     // if a later attempt reaches the contention limit.
                     confirmed_losses_only = false;
-                    match read_manifest_entry(
+                    match read_manifest_entry_with_queue(
                         self.store.as_ref(),
                         &self.config.prefix,
                         next_version,
                     ) {
-                        Ok(entry) if entry.commit_nonce == candidate.commit_nonce => {
+                        Ok((entry, _)) if entry.commit_nonce == candidate.commit_nonce => {
                             CasOutcome::Committed
                         }
-                        Ok(entry) => CasOutcome::Competing(entry),
+                        Ok((entry, queue)) => CasOutcome::Competing(entry, queue),
                         Err(_) => return Err(error),
                     }
                 }
             };
             let (committed, winner) = match outcome {
                 CasOutcome::Committed => (true, None),
-                CasOutcome::Competing(entry) => (false, Some(entry)),
+                CasOutcome::Competing(entry, queue) => (false, Some((entry, queue))),
                 CasOutcome::AmbiguousRetry => (false, None),
             };
 
@@ -2350,7 +3282,11 @@ impl StatelessIngestorCore {
                 // snapshot retiring `seg.segment_id` AND restoring any retired compaction inputs,
                 // check its result (never silently discard with `let _ =`), and return `Err`.
                 if let Some(seg) = new_seg {
-                    let post_check = match self.verify_segment_live_within_deadline(seg, cas_started) {
+                    let post_check = match self.verify_segment_live_within_deadline(
+                        seg,
+                        cas_started,
+                        Some(target_key.as_str()),
+                    ) {
                         Ok(Ok(())) => Ok(()),
                         Ok(Err(reason)) => Err(reason),
                         Err(head_err) => Err(format!(
@@ -2366,6 +3302,7 @@ impl StatelessIngestorCore {
                             &retired_segments_for_rollback,
                             &reason,
                             &format!("manifest v{next_version}"),
+                            queue_retired,
                         ));
                     }
                 }
@@ -2392,6 +3329,7 @@ impl StatelessIngestorCore {
                     } else {
                         base_full_version
                     },
+                    retired_queue: commit_queue,
                 };
                 if let Ok(mut w) = self.cached_manifest.write()
                     && w.as_ref()
@@ -2407,9 +3345,9 @@ impl StatelessIngestorCore {
             self.cas_conflicts.fetch_add(1, Ordering::Relaxed);
             // Reuse the verified competing entry (including full checkpoints)
             // instead of fetching CURRENT and the same version on every loss.
-            if let Some(entry) = winner {
+            if let Some((entry, queue)) = winner {
                 let mut next = base_state;
-                apply_manifest_entry(&mut next, entry);
+                apply_manifest_entry(&mut next, entry, queue);
                 if let Some(seg) = new_seg
                     && next
                         .manifest
@@ -2484,6 +3422,7 @@ impl StatelessS3Ingestor {
             pod_id: pod_id.into(),
             key_ring: None,
             buffer: Mutex::new(IngestBuffer::new()),
+            drain_done: Condvar::new(),
             cached_manifest: RwLock::new(None),
             spans_ingested_total: AtomicU64::new(0),
             spans_flushed_total: AtomicU64::new(0),
@@ -2496,11 +3435,58 @@ impl StatelessS3Ingestor {
             backpressure_rejections: AtomicU64::new(0),
             s3_errors_total: AtomicU64::new(0),
             last_manifest_version: AtomicU64::new(0),
+            manifest_faulted: AtomicBool::new(false),
+            manifest_fault_detail: Mutex::new(None),
+            manifest_faults_total: AtomicU64::new(0),
+            manifest_recheck_running: AtomicBool::new(false),
         });
         Self {
             core,
             bg_flusher: Mutex::new(None),
         }
+    }
+
+    /// The unresolved corrupt-manifest fault seen by the last manifest load, if any. Ingest
+    /// answers `503` and `/readyz` reports not ready while it is set. While faulted, this call
+    /// reloads the manifest from the object store at most once every 10 s and clears the fault
+    /// when it decodes again.
+    pub fn manifest_fault(&self) -> Option<String> {
+        self.core.manifest_fault()
+    }
+
+    /// `true` while a corrupt-manifest fault is unresolved. Unlike [`Self::manifest_fault`],
+    /// this never touches the object store.
+    pub fn manifest_faulted(&self) -> bool {
+        self.core.manifest_faulted()
+    }
+
+    /// `true` while a corrupt-manifest fault is unresolved, for readiness probes. The call
+    /// itself never touches the object store. While faulted, it starts at most one background
+    /// manifest reload per 10 s, and never a second one while a reload is still running, so a
+    /// not-ready pod with no ingest traffic still clears the fault after a repair.
+    pub fn manifest_faulted_recheck_in_background(&self) -> bool {
+        let faulted = self.core.manifest_faulted();
+        if faulted
+            && self.core.manifest_recheck_due()
+            && !self.core.manifest_recheck_running.swap(true, Ordering::AcqRel)
+        {
+            let core = Arc::clone(&self.core);
+            let spawned = std::thread::Builder::new()
+                .name("tdb-manifest-recheck".into())
+                .spawn(move || {
+                    core.recheck_manifest();
+                    core.manifest_recheck_running.store(false, Ordering::Release);
+                });
+            if spawned.is_err() {
+                self.core.manifest_recheck_running.store(false, Ordering::Release);
+            }
+        }
+        faulted
+    }
+
+    /// Number of commits that found the object-store manifest corrupt.
+    pub fn manifest_faults_total(&self) -> u64 {
+        self.core.manifest_faults_total.load(Ordering::Relaxed)
     }
 
     fn stop_bg_flusher(&self) {
@@ -2652,6 +3638,9 @@ impl StatelessS3Ingestor {
     ///   background timer flush on `flush_interval_ms`) and auto-flushes when `max_batch_spans`,
     ///   `max_batch_bytes`, or `flush_interval_ms` is reached, failing closed with
     ///   `DbError::ResourceExhausted` backpressure if `max_retry_bytes` would be exceeded.
+    ///   A request whose estimated bytes alone exceed a nonzero `max_retry_bytes` is not
+    ///   buffered: it is committed synchronously after the spans already buffered, and
+    ///   acknowledged only after its manifest commit.
     pub fn ingest_spans(&self, spans: Vec<Span>) -> Result<StatelessFlushReceipt> {
         match self.core.config.durability {
             StatelessDurability::Sync => self.ingest_spans_sync(spans),
@@ -2687,6 +3676,7 @@ impl StatelessS3Ingestor {
                     receipt.spans_accepted = accepted;
                     Ok(receipt)
                 }
+                Err(e) if keeps_class_on_async_flush_failure(&e) => Err(e),
                 Err(e) => {
                     self.core
                         .backpressure_rejections
@@ -2699,6 +3689,11 @@ impl StatelessS3Ingestor {
         }
 
         let incoming_bytes = estimate_batch_bytes(&spans);
+        // A request that can never fit in the retry buffer is committed synchronously instead
+        // of being refused on every attempt.
+        if incoming_bytes > self.core.config.max_retry_bytes {
+            return self.ingest_oversized_async(spans);
+        }
         let (batch_to_flush, prior_accepted_count) = {
             let mut guard = self
                 .core
@@ -2727,14 +3722,15 @@ impl StatelessS3Ingestor {
             }
         };
 
-        if let Some((batch, batch_bytes)) = batch_to_flush {
-            let mut in_flight = InFlightBytesGuard::new(&self.core.buffer, batch_bytes);
+        if let Some((batch, batch_bytes, ticket)) = batch_to_flush {
+            let mut in_flight = InFlightBytesGuard::new(&self.core, batch_bytes, ticket);
             let flush_res = self.core.flush_batch_inner(&batch);
             match flush_res {
                 Ok(mut receipt) => {
                     if let Ok(mut guard) = self.core.buffer.lock() {
                         in_flight.disarm();
-                        guard.in_flight_bytes = guard.in_flight_bytes.saturating_sub(batch_bytes);
+                        guard.finish_drain(batch_bytes, ticket, true);
+                        self.core.drain_done.notify_all();
                     }
                     self.core
                         .spans_ingested_total
@@ -2749,7 +3745,9 @@ impl StatelessS3Ingestor {
                         .lock()
                         .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
                     in_flight.disarm();
-                    guard.in_flight_bytes = guard.in_flight_bytes.saturating_sub(batch_bytes);
+                    // Recorded under the lock that also puts the earlier spans back.
+                    guard.finish_drain(batch_bytes, ticket, false);
+                    self.core.drain_done.notify_all();
                     if guard.approx_bytes.saturating_add(batch_bytes)
                         <= self.core.config.max_retry_bytes
                     {
@@ -2788,6 +3786,11 @@ impl StatelessS3Ingestor {
                         if !prior_spans.is_empty() {
                             let _ = guard.prepend_on_error(prior_spans, usize::MAX);
                         }
+                        // A failure that keeps its own class is not backpressure; count only
+                        // the rejections reported as `ResourceExhausted`.
+                        if keeps_class_on_async_flush_failure(&flush_err) {
+                            return Err(flush_err);
+                        }
                         self.core
                             .backpressure_rejections
                             .fetch_add(1, Ordering::Relaxed);
@@ -2814,8 +3817,129 @@ impl StatelessS3Ingestor {
         }
     }
 
+    /// Commit a request whose estimated bytes exceed a nonzero `max_retry_bytes`. It can never
+    /// be held in the retry buffer, so it is committed synchronously and acknowledged only after
+    /// its manifest commit, as with `max_retry_bytes = 0`, and nothing of it is retained when
+    /// that commit fails.
+    ///
+    /// Spans that earlier requests had acknowledged into the buffer must not commit after this
+    /// request: stateless reads rank last-write-wins versions by manifest order, so an older
+    /// write would win over this newer one. On arrival it therefore takes the spans buffered at
+    /// that moment and flushes them itself, and it waits for the flushes of batches that other
+    /// threads had drained from the buffer before it arrived. It never flushes or waits for
+    /// spans pushed after it arrived: those requests are concurrent with this one, so steady
+    /// ingest from other clients cannot hold it back. When any of the earlier spans cannot be
+    /// flushed they are back in the buffer, and this request is refused with a retryable error
+    /// without being written; the failure is not caused by its spans. When the earlier flushes
+    /// have not all finished within the commit deadline, it is refused with retryable
+    /// backpressure. During replicated apply it never reads the clock or waits: an earlier
+    /// flush still in flight refuses it at once with that retryable error, which halts apply
+    /// until the entry is applied again.
+    fn ingest_oversized_async(&self, spans: Vec<Span>) -> Result<StatelessFlushReceipt> {
+        let accepted = spans.len();
+        let max_retry_bytes = self.core.config.max_retry_bytes;
+        let wait_secs = self.core.config.commit_deadline_secs();
+        let in_apply = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let deadline = (!in_apply).then(|| Instant::now() + Duration::from_secs(wait_secs));
+        // The only drain round: the spans buffered now, plus a registration on every batch that
+        // other threads drained earlier and are still flushing.
+        let (own_drain, mut waiter) = {
+            let mut guard = self
+                .core
+                .buffer
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let tickets = guard.watch_drains_in_flight();
+            let own_drain = if guard.spans.is_empty() {
+                None
+            } else {
+                Some(guard.drain_for_flush())
+            };
+            let waiter = DrainWaiter {
+                buffer: &self.core.buffer,
+                tickets,
+            };
+            (own_drain, waiter)
+        };
+        if let Some((batch, batch_bytes, ticket)) = own_drain {
+            // On failure `flush_batch` puts the earlier spans back in the buffer.
+            if let Err(e) = self.core.flush_batch(batch, batch_bytes, ticket) {
+                if matches!(e, DbError::Unavailable { .. }) {
+                    return Err(e);
+                }
+                self.core
+                    .backpressure_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(DbError::ResourceExhausted(format!(
+                    "stateless ingest batch larger than max_retry_bytes={max_retry_bytes}B was not written because the spans buffered before it could not be flushed: {e}"
+                )));
+            }
+        }
+        {
+            let mut guard = self
+                .core
+                .buffer
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            loop {
+                let refusal = match guard.watched_drains(&waiter.tickets) {
+                    WatchedDrains::Committed => break,
+                    WatchedDrains::Failed => "the spans buffered before it could not be flushed",
+                    WatchedDrains::InFlight => {
+                        // `None` during replicated apply, which never reads the clock or waits.
+                        let remaining = deadline
+                            .and_then(|d| d.checked_duration_since(Instant::now()))
+                            .filter(|r| !r.is_zero());
+                        match remaining {
+                            Some(remaining) => {
+                                guard = self
+                                    .core
+                                    .drain_done
+                                    .wait_timeout(guard, remaining)
+                                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                                    .0;
+                                continue;
+                            }
+                            None => "earlier buffered spans were still being flushed",
+                        }
+                    }
+                };
+                waiter.release(&mut guard);
+                drop(guard);
+                self.core
+                    .backpressure_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(DbError::ResourceExhausted(format!(
+                    "stateless ingest batch larger than max_retry_bytes={max_retry_bytes}B was not written because {refusal}"
+                )));
+            }
+            waiter.release(&mut guard);
+        }
+        match self.core.flush_batch_inner(&spans) {
+            Ok(mut receipt) => {
+                self.core
+                    .spans_ingested_total
+                    .fetch_add(accepted as u64, Ordering::Relaxed);
+                receipt.spans_accepted = accepted;
+                Ok(receipt)
+            }
+            Err(e) if keeps_class_on_async_flush_failure(&e) => Err(e),
+            Err(e) => {
+                self.core
+                    .backpressure_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(DbError::ResourceExhausted(format!(
+                    "stateless ingest flush of a batch larger than max_retry_bytes={max_retry_bytes}B failed (nothing was retained): {e}"
+                )))
+            }
+        }
+    }
+
     /// Push `spans` and unconditionally flush immediately to S3 + optimistic-CAS manifest commit
-    /// (retaining failed batches in the bounded retry buffer up to `max_retry_bytes`).
+    /// (retaining failed batches in the bounded retry buffer up to `max_retry_bytes`). A request
+    /// whose estimated bytes alone exceed a nonzero `max_retry_bytes` is committed as in
+    /// [`Self::ingest_spans`] with async durability.
     pub fn ingest_and_flush(&self, spans: Vec<Span>) -> Result<StatelessFlushReceipt> {
         let accepted = spans.len();
         if self.core.config.max_retry_bytes == 0 {
@@ -2840,6 +3964,7 @@ impl StatelessS3Ingestor {
                     receipt.spans_accepted = accepted;
                     Ok(receipt)
                 }
+                Err(e) if keeps_class_on_async_flush_failure(&e) => Err(e),
                 Err(e) => {
                     self.core
                         .backpressure_rejections
@@ -2852,7 +3977,11 @@ impl StatelessS3Ingestor {
         }
 
         let incoming_bytes = estimate_batch_bytes(&spans);
-        let (batch, batch_bytes) = {
+        if incoming_bytes > self.core.config.max_retry_bytes {
+            return self.ingest_oversized_async(spans);
+        }
+        // An empty drain records no batch, so the early return below leaves nothing in flight.
+        let (batch, batch_bytes, ticket) = {
             let mut guard = self
                 .core
                 .buffer
@@ -2888,14 +4017,14 @@ impl StatelessS3Ingestor {
                 cas_retries: 0,
             });
         }
-        let mut receipt = self.core.flush_batch(batch, batch_bytes)?;
+        let mut receipt = self.core.flush_batch(batch, batch_bytes, ticket)?;
         receipt.spans_accepted = accepted;
         Ok(receipt)
     }
 
     /// Force an immediate flush of any currently buffered spans to S3 and commit via optimistic CAS.
     pub fn flush_now(&self) -> Result<Option<StatelessFlushReceipt>> {
-        let (batch, batch_bytes) = {
+        let (batch, batch_bytes, ticket) = {
             let mut guard = self
                 .core
                 .buffer
@@ -2906,7 +4035,7 @@ impl StatelessS3Ingestor {
             }
             guard.drain_for_flush()
         };
-        let mut receipt = self.core.flush_batch(batch, batch_bytes)?;
+        let mut receipt = self.core.flush_batch(batch, batch_bytes, ticket)?;
         receipt.spans_accepted = receipt.spans_flushed;
         Ok(Some(receipt))
     }
@@ -2972,8 +4101,12 @@ impl StatelessS3Ingestor {
         let output_rows = output_spans.len();
 
         let required_base_version = compacting_all.then_some(resolved.manifest.version);
-        let Some((manifest_version, new_segment)) =
-            self.commit_replacement(candidates, &output_spans, required_base_version)?
+        let Some((manifest_version, new_segment)) = self.commit_replacement(
+            candidates,
+            &output_spans,
+            required_base_version,
+            RetireMode::Queue,
+        )?
         else {
             return Ok(None);
         };
@@ -2993,6 +4126,7 @@ impl StatelessS3Ingestor {
         retired_inputs: &[StatelessManifestSegment],
         output_spans: &[Span],
         required_base_version: Option<u64>,
+        retire_mode: RetireMode,
     ) -> Result<Option<(u64, Option<StatelessManifestSegment>)>> {
         // Compaction and DELETE/erasure rewrites count a failed segment upload or manifest CAS
         // commit in `s3_errors_total`, as span flushes do in `flush_batch_inner` (`TRA-346`).
@@ -3015,6 +4149,7 @@ impl StatelessS3Ingestor {
             true,
             required_base_version,
             cas_started,
+            retire_mode,
         );
         let Some((manifest_version, _)) = cas_res.inspect_err(|_| {
             self.core.s3_errors_total.fetch_add(1, Ordering::Relaxed);
@@ -3055,6 +4190,52 @@ impl StatelessS3Ingestor {
             rows = rows.saturating_add(pass.input_rows);
         }
         Ok((segments, rows))
+    }
+
+    /// Switch this prefix to the queued manifest format, in which compaction queues the
+    /// segments it retires and orphan GC keeps them for the GC grace period after their
+    /// retirement (see [`RetiredSegmentQueue`]). Commits one Full manifest with the same
+    /// segments; later commits by any pod keep the format. Releases that predate the format
+    /// cannot read these manifests, so run this only after every pod that reads or writes the
+    /// prefix runs a release that reads it. Returns the version of the first manifest in the
+    /// queued format, or of the latest one if the prefix already uses it.
+    pub fn finalize_retired_segment_queue(&self) -> Result<u64> {
+        let cached = self
+            .core
+            .cached_manifest
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let known = self.core.last_manifest_version.load(Ordering::Acquire);
+        if let Some(resolved) = load_latest_stateless_manifest_incremental(
+            self.core.store.as_ref(),
+            &self.core.config.prefix,
+            cached.as_ref(),
+            known,
+        )? && resolved.retired_queue.is_some()
+        {
+            return Ok(resolved.manifest.version);
+        }
+        let (version, _) = self
+            .core
+            .commit_manifest_change_cas_inner(
+                None,
+                &[],
+                &[],
+                &[],
+                true,
+                None,
+                None,
+                false,
+                RetireMode::Finalize,
+            )?
+            .ok_or_else(|| {
+                DbError::Storage("stateless manifest format switch aborted unexpectedly".into())
+            })?;
+        self.core
+            .last_manifest_version
+            .fetch_max(version, Ordering::AcqRel);
+        Ok(version)
     }
 
     /// Safe grace-period orphan segment garbage collection over `<prefix>/stateless_segments/`.
@@ -4962,7 +6143,12 @@ impl StatelessS3Reader {
                     Arc::clone(&self.store),
                     self.key_ring.as_deref().cloned(),
                 )?;
-                if !filter.matches_zonemap(&remote_seg.zonemap) {
+                // A legacy segment's zonemap is trusted only after its whole-file CRC32C is
+                // verified (TRA-80): it is not pruned here, and the cached open below verifies
+                // the file before its zonemap is checked.
+                if !remote_seg.legacy_crc_pending()
+                    && !filter.matches_zonemap(&remote_seg.zonemap)
+                {
                     segments_pruned_zonemap += 1;
                     continue;
                 }
@@ -5118,9 +6304,12 @@ impl Drop for PendingSyncLeader<'_> {
 /// The error a sync group follower receives when the shared commit fails (the leader gets the
 /// original). `ResourceExhausted`, `Timeout`, `Corruption` and `Codec` keep their class, so a
 /// corruption or codec failure answers OTLP/gRPC 13 to every caller in the group, as it does to
-/// the leader (`TRA-185`). Every other class becomes `Storage`.
+/// the leader (`TRA-185`). `Unavailable` keeps its reason and retry delay. Every other class
+/// becomes `Storage`.
 fn sync_follower_error(error: &DbError) -> DbError {
     match error {
+        // A node fault such as a corrupt manifest reaches every caller with its retry delay.
+        DbError::Unavailable { .. } => error.clone_class(),
         DbError::ResourceExhausted(e) => DbError::ResourceExhausted(e.clone()),
         DbError::Timeout(e) => DbError::Timeout(e.clone()),
         DbError::Corruption(e) => DbError::Corruption(e.clone()),
@@ -5512,13 +6701,22 @@ impl StatelessS3ServerEngine {
 
     pub(crate) fn visit_span_winners(
         &self,
-        mut visit: impl FnMut(&mut [Span]) -> Result<()>,
+        visit: impl FnMut(&mut [Span]) -> Result<()>,
     ) -> Result<()> {
         let Some(manifest) = self.refresh_manifest()? else {
             return Ok(());
         };
-        let losers = self.superseded_rows(&manifest.segments)?;
-        for (seg, skip) in manifest.segments.iter().zip(losers) {
+        self.visit_span_winners_in(&manifest.segments, visit)
+    }
+
+    /// [`Self::visit_span_winners`] over segments the caller pinned from one manifest.
+    pub(crate) fn visit_span_winners_in(
+        &self,
+        segments: &[StatelessSegmentMeta],
+        mut visit: impl FnMut(&mut [Span]) -> Result<()>,
+    ) -> Result<()> {
+        let losers = self.superseded_rows(segments)?;
+        for (seg, skip) in segments.iter().zip(losers) {
             let mut spans = self.read_spans(seg, None)?;
             let mut row = 0;
             spans.retain(|_| {
@@ -5540,7 +6738,11 @@ impl StatelessS3ServerEngine {
         retired: &[StatelessSegmentMeta],
         spans: &[Span],
     ) -> Result<Option<StatelessSegmentMeta>> {
-        let result = self.ingestor.commit_replacement(retired, spans, None);
+        // Inputs of a delete or erasure rewrite hold the deleted rows, so they are not queued:
+        // orphan GC reclaims them by object age, as before the queued format.
+        let result = self
+            .ingestor
+            .commit_replacement(retired, spans, None, RetireMode::Drop);
         self.reader.invalidate_poll_ttl();
         result?.map(|(_, replacement)| replacement).ok_or_else(|| {
             DbError::Storage("stateless delete input was concurrently replaced; retry".into())
@@ -5728,6 +6930,9 @@ impl StatelessS3ServerEngine {
 
         let mut scanned = 0;
         let mut seen = HashSet::new();
+        // Every trace of every visited segment probes the same few row groups of each rival
+        // segment. Decode each probed group once per query while it fits (`TRA-218`).
+        let mut cache = RivalGroups::new(qctx);
         for (i, seg) in segments.iter().enumerate().rev() {
             qctx.check()?;
             if !seen.insert(&seg.object_key)
@@ -5739,6 +6944,7 @@ impl StatelessS3ServerEngine {
             scanned += 1;
             let source = self.reader.open_remote_segment(seg)?;
             qctx.check()?;
+            cache.start_scan();
             // A trace is contiguous in a physical segment. Retain just its
             // competing keys and ranks, never other segments' row payloads.
             let mut trace = None;
@@ -5774,7 +6980,11 @@ impl StatelessS3ServerEngine {
                         } else {
                             let probe = self.reader.open_remote_segment(other)?;
                             qctx.check()?;
-                            if !probe.zonemap.may_match_trace(&tid) {
+                            // An unverified legacy zonemap does not skip the probe (TRA-80):
+                            // the reads below verify the file's CRC32C first.
+                            if !probe.legacy_crc_pending()
+                                && !probe.zonemap.may_match_trace(&tid)
+                            {
                                 continue;
                             }
                             let index = if probe.has_trace_index() {
@@ -5796,30 +7006,38 @@ impl StatelessS3ServerEngine {
                         } else {
                             None
                         };
+                        let mut note = |row: usize, key: &SpanLwwKey, ver: u64, del: bool| {
+                            let rank = (ver, del, j, row);
+                            if let Some(old) = rivals.get_mut(key) {
+                                *old = (*old).max(rank);
+                            } else {
+                                keys.reserve(
+                                    160 + key.tenant_scope.len()
+                                        + key.raw_span_id.as_ref().map_or(0, String::len),
+                                )?;
+                                rivals.insert(key.clone(), rank);
+                            }
+                            Ok::<(), DbError>(())
+                        };
                         // Probe only the trace's physical range, ignoring time
                         // pruning so a timestamp-shifted update still wins.
+                        if cache.visit(j, &probe, range.clone(), tid, &mut note)? {
+                            continue;
+                        }
+                        // No trace index, a legacy segment, or no room: decode just the range.
+                        qctx.exec_stats.note_stateless_rival_group_decode();
                         probe.visit_query_rows(
                             qctx,
                             (None, None),
                             range,
                             |other_row, candidate| {
                                 if candidate.trace_id == tid {
-                                    let key = candidate.lww_key();
-                                    let rank = (
+                                    note(
+                                        other_row,
+                                        &candidate.lww_key(),
                                         candidate.lww_version(),
                                         candidate.is_lww_deleted(),
-                                        j,
-                                        other_row,
-                                    );
-                                    if let Some(old) = rivals.get_mut(&key) {
-                                        *old = (*old).max(rank);
-                                    } else {
-                                        keys.reserve(
-                                            160 + key.tenant_scope.len()
-                                                + key.raw_span_id.as_ref().map_or(0, String::len),
-                                        )?;
-                                        rivals.insert(key, rank);
-                                    }
+                                    )?;
                                 }
                                 Ok(true)
                             },
@@ -5854,6 +7072,14 @@ impl StatelessS3ServerEngine {
             self.reader.invalidate_poll_ttl();
         }
         Ok(res)
+    }
+
+    /// Switch the prefix to the queued manifest format; see
+    /// [`StatelessS3Ingestor::finalize_retired_segment_queue`].
+    pub fn finalize_retired_segment_queue(&self) -> Result<u64> {
+        let version = self.ingestor.finalize_retired_segment_queue()?;
+        self.reader.invalidate_poll_ttl();
+        Ok(version)
     }
 
     /// Convenience helper compacting whenever at least 2 active micro-segments exist.
@@ -5953,10 +7179,339 @@ impl StatelessS3ServerEngine {
     }
 }
 
+/// Cap on the rival cache of one stateless query: an eighth of its memory budget, and never
+/// more than this (also the cap of a query without a budget).
+const RIVAL_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// One probed row, reduced to the fields that LWW resolution compares.
+struct RivalRow {
+    row: usize,
+    key: SpanLwwKey,
+    version: u64,
+    deleted: bool,
+}
+
+impl RivalRow {
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.key.tenant_scope.len()
+            + self.key.raw_span_id.as_ref().map_or(0, String::len)
+    }
+}
+
+/// The rival rows of one decoded row group, charged to the query while they are cached.
+struct RivalGroup<'q> {
+    rows: Vec<RivalRow>,
+    bytes: usize,
+    last_use: u64,
+    last_scan: u64,
+    _charge: crate::query::executor::QueryScratch<'q>,
+}
+
+/// Per-query cache of the row groups that `visit_query_spans` probes for LWW rivals
+/// (`TRA-218`). Every trace of a visited segment probes its own row range in each candidate
+/// segment. Without the cache each probe decompressed and decoded a whole row group, so a
+/// query over traces split across many segments cost traces x segments^2 row-group decodes.
+/// Here each probed group is decoded once into its rows' LWW keys and ranks and kept, charged
+/// to the query, up to an eighth of the query's memory budget (`RIVAL_CACHE_MAX_BYTES`).
+///
+/// A segment is visited in trace order, so each candidate segment is probed one row group
+/// after another. To make room the cache first drops the groups that a candidate segment has
+/// moved past, then groups that the current segment's visit has not used. It never drops a
+/// group the current visit still uses: when those alone fill the cap, a new group is not cached
+/// and the caller decodes just the trace's range, as without the cache. Once the query uses
+/// more than three quarters of its budget, or the budget cannot hold a group, the cache
+/// empties itself, gives back its charge and stays off for the rest of the query, so it never
+/// takes memory that the rest of the query needs.
+struct RivalGroups<'q> {
+    qctx: &'q crate::query::executor::QueryExecutionContext,
+    cap: usize,
+    bytes: usize,
+    tick: u64,
+    scan: u64,
+    disabled: bool,
+    bounds: HashMap<usize, Arc<[Range<usize>]>>,
+    groups: HashMap<(usize, usize), RivalGroup<'q>>,
+    meta: crate::query::executor::QueryScratch<'q>,
+}
+
+impl<'q> RivalGroups<'q> {
+    fn new(qctx: &'q crate::query::executor::QueryExecutionContext) -> Self {
+        let cap = match qctx.max_memory_bytes {
+            0 => RIVAL_CACHE_MAX_BYTES,
+            budget => (budget / 8).min(RIVAL_CACHE_MAX_BYTES),
+        };
+        Self {
+            qctx,
+            cap,
+            bytes: 0,
+            tick: 0,
+            scan: 0,
+            disabled: false,
+            bounds: HashMap::new(),
+            groups: HashMap::new(),
+            meta: crate::query::executor::QueryScratch::new(qctx),
+        }
+    }
+
+    /// Start the visit of the next segment.
+    fn start_scan(&mut self) {
+        self.scan += 1;
+    }
+
+    /// Drop every cached group and release its charge.
+    fn clear(&mut self) {
+        self.groups.clear();
+        self.bytes = 0;
+    }
+
+    /// Drop every cached group and the row-group bounds, release their charge, and stop
+    /// caching for the rest of the query. Clearing alone would give back only the cache's own
+    /// charge, and the next probe would refill it, decoding a whole row group each time.
+    fn disable(&mut self) {
+        self.clear();
+        self.bounds.clear();
+        self.meta = crate::query::executor::QueryScratch::new(self.qctx);
+        self.disabled = true;
+    }
+
+    /// True once the query as a whole uses more than three quarters of its budget.
+    fn tight(&self) -> bool {
+        let budget = self.qctx.max_memory_bytes;
+        budget > 0 && self.qctx.used_bytes.load(Ordering::Relaxed) > budget / 4 * 3
+    }
+
+    /// Free room for `need` more bytes before caching group `g` of segment `j`. Drops segment
+    /// `j`'s groups before `g` first, then the least recently used group that the current
+    /// segment's visit has not touched. Returns `false`, having dropped what it could, when
+    /// only groups in use by the current visit remain.
+    fn make_room(&mut self, j: usize, g: usize, need: usize) -> bool {
+        while self.bytes.saturating_add(need) > self.cap {
+            let scan = self.scan;
+            let victim = self
+                .groups
+                .iter()
+                .filter(|(key, group)| (key.0 == j && key.1 < g) || group.last_scan < scan)
+                .min_by_key(|(key, group)| (!(key.0 == j && key.1 < g), group.last_use))
+                .map(|(key, _)| *key);
+            let Some(victim) = victim else {
+                return false;
+            };
+            if let Some(group) = self.groups.remove(&victim) {
+                self.bytes -= group.bytes;
+            }
+        }
+        true
+    }
+
+    /// Sorted row ranges of segment `j`'s row groups, read once per query.
+    fn bounds(&mut self, j: usize, probe: &ColumnarSegment) -> Result<Arc<[Range<usize>]>> {
+        if let Some(bounds) = self.bounds.get(&j) {
+            return Ok(Arc::clone(bounds));
+        }
+        let mut bounds: Vec<Range<usize>> = probe
+            .read_row_group_dir()?
+            .iter()
+            .map(|g| {
+                let start = g.start_row as usize;
+                start..start.saturating_add(g.row_count as usize)
+            })
+            .collect();
+        bounds.sort_unstable_by_key(|r| r.start);
+        let size = 64 + bounds.len() * std::mem::size_of::<Range<usize>>();
+        self.meta.reserve(size)?;
+        let bounds: Arc<[Range<usize>]> = bounds.into();
+        self.bounds.insert(j, Arc::clone(&bounds));
+        Ok(bounds)
+    }
+
+    /// Note every row of segment `j` (opened as `probe`) that lies in the trace's physical
+    /// `range` and belongs to trace `tid`. Returns `false` when the cache cannot serve the
+    /// probe: the cache is off, no trace index gave a range, the budget is tight, or no room
+    /// is left for a group. The caller must then probe the range itself. Rows noted before
+    /// that are noted again, which is harmless: a key keeps its highest rank.
+    fn visit<F>(
+        &mut self,
+        j: usize,
+        probe: &ColumnarSegment,
+        range: Option<Range<usize>>,
+        tid: TraceId,
+        mut note: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(usize, &SpanLwwKey, u64, bool) -> Result<()>,
+    {
+        if self.disabled {
+            return Ok(false);
+        }
+        // Without a trace index every probe reads every group, and a legacy segment without
+        // row groups is one section; keep the direct path for both.
+        let Some(range) = range else {
+            return Ok(false);
+        };
+        if !probe.has_row_groups() {
+            return Ok(false);
+        }
+        if self.tight() {
+            self.disable();
+            return Ok(false);
+        }
+        let bounds = self.bounds(j, probe)?;
+        let first = bounds.partition_point(|g| g.end <= range.start);
+        for (g, group) in bounds.iter().enumerate().skip(first) {
+            if group.start >= range.end {
+                break;
+            }
+            self.qctx.check()?;
+            self.tick += 1;
+            if let Some(cached) = self.groups.get_mut(&(j, g)) {
+                cached.last_use = self.tick;
+                cached.last_scan = self.scan;
+                Self::note_rows(&cached.rows, &range, tid, &mut note)?;
+                continue;
+            }
+            let estimate = group.len().saturating_mul(std::mem::size_of::<RivalRow>());
+            if !self.make_room(j, g, estimate) {
+                return Ok(false);
+            }
+            let Some(mut fresh) = self.fill(probe, group.clone())? else {
+                // Give the budget back before the caller decodes the range directly, and
+                // stay off so later probes do not refill and clear the cache again.
+                self.disable();
+                return Ok(false);
+            };
+            Self::note_rows(&fresh.rows, &range, tid, &mut note)?;
+            if self.make_room(j, g, fresh.bytes) {
+                fresh.last_use = self.tick;
+                fresh.last_scan = self.scan;
+                self.bytes += fresh.bytes;
+                self.groups.insert((j, g), fresh);
+            }
+        }
+        Ok(true)
+    }
+
+    fn note_rows<F>(
+        rows: &[RivalRow],
+        range: &Range<usize>,
+        tid: TraceId,
+        note: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, &SpanLwwKey, u64, bool) -> Result<()>,
+    {
+        let start = rows.partition_point(|r| r.row < range.start);
+        for r in rows[start..].iter().take_while(|r| r.row < range.end) {
+            if r.key.trace_id == tid {
+                note(r.row, &r.key, r.version, r.deleted)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode one row group of `probe` into rival rows, charging each row to the query. A
+    /// budget that cannot hold them all gives `None`; a deadline or cancel is an error.
+    fn fill(&self, probe: &ColumnarSegment, rg: Range<usize>) -> Result<Option<RivalGroup<'q>>> {
+        let qctx = self.qctx;
+        qctx.exec_stats.note_stateless_rival_group_decode();
+        let mut charge = crate::query::executor::QueryScratch::new(qctx);
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        let mut full = false;
+        probe.visit_query_rows(qctx, (None, None), Some(rg), |row, sp| {
+            let entry = RivalRow {
+                row,
+                key: sp.lww_key(),
+                version: sp.lww_version(),
+                deleted: sp.is_lww_deleted(),
+            };
+            let size = entry.bytes();
+            if charge.reserve(size).is_err() {
+                full = true;
+                return Ok(false);
+            }
+            bytes += size;
+            rows.push(entry);
+            Ok(true)
+        })?;
+        if full {
+            qctx.check()?;
+            return Ok(None);
+        }
+        Ok(Some(RivalGroup {
+            rows,
+            bytes,
+            last_use: 0,
+            last_scan: 0,
+            _charge: charge,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::object_store::InMemoryObjectStore;
+
+    /// An orphan GC pass on a prefix in the queued format takes the earlier of its own clock and
+    /// the object store's clock, and its own clock when the store reports no time.
+    #[test]
+    fn queued_gc_clock_takes_the_earlier_of_local_and_store_time() {
+        let store = InMemoryObjectStore::new();
+        let probe = stateless_gc_clock_key("p");
+        assert_eq!(stateless_gc_now_secs(&store, "p", 5_000), 5_000);
+        assert!(store.exists(&probe).unwrap(), "the pass writes its clock probe");
+        store.set_last_modified_secs(&probe, 1_000);
+        assert_eq!(stateless_gc_now_secs(&store, "p", 5_000), 1_000);
+        store.set_last_modified_secs(&probe, 9_000);
+        assert_eq!(stateless_gc_now_secs(&store, "p", 5_000), 5_000);
+    }
+
+    /// The retirement time is the later of the writer's stamp and the retiring manifest's
+    /// Last-Modified time, and an unreadable Last-Modified time keeps the entry.
+    #[test]
+    fn retired_at_takes_the_later_of_writer_and_store_time() {
+        let entry = RetiredSegmentEntry {
+            segment: StatelessManifestSegment::from_json(&json::parse(
+                r#"{"segment_id":7,"object_key":"p/stateless_segments/seg_7.tseg","file_size_bytes":1}"#,
+            ).unwrap())
+            .unwrap(),
+            retired_at_ns: 2_000 * 1_000_000_000,
+            retired_at_version: 4,
+            replaced_by: Some("p/stateless_segments/seg_8.tseg".into()),
+        };
+        assert_eq!(retired_at_secs(&entry, Some(Some(3_000))), Some(3_000));
+        assert_eq!(retired_at_secs(&entry, Some(Some(1_000))), Some(2_000));
+        assert_eq!(retired_at_secs(&entry, Some(None)), Some(2_000));
+        assert_eq!(retired_at_secs(&entry, None), None);
+
+        // A Full entry in the queued format round-trips its queue; a legacy one has none.
+        let full = StatelessManifestEntry {
+            version: 5,
+            parent_version: 4,
+            created_ns: 1,
+            writer_pod_id: "pod".into(),
+            commit_nonce: "n".into(),
+            format: ManifestFormat::Full {
+                segments: Vec::new(),
+            },
+        };
+        let queue = RetiredSegmentQueue {
+            gc_grace_secs: 3_600,
+            entries: vec![entry],
+        };
+        let bytes = full.to_json_bytes_with_queue(Some(&queue));
+        let (decoded, decoded_queue) =
+            StatelessManifestEntry::from_json_bytes_with_queue(&bytes).unwrap();
+        assert_eq!(decoded, full);
+        assert_eq!(decoded_queue, Some(queue));
+        assert_eq!(
+            StatelessManifestEntry::from_json_bytes_with_queue(&full.to_json_bytes())
+                .unwrap()
+                .1,
+            None
+        );
+    }
 
     /// Sync group followers get the leader's class for corruption and codec failures, so
     /// OTLP/gRPC answers 13 to the whole group (`TRA-185`). Other classes become `Storage`.
@@ -5973,14 +7528,294 @@ mod tests {
             (DbError::LockPoisoned("writer".into()), "ERR_STORAGE"),
             (DbError::NotFound("segment".into()), "ERR_STORAGE"),
             (DbError::InvalidArgument("bad span".into()), "ERR_STORAGE"),
+            (
+                DbError::unavailable("manifest_corrupt", 30_000, false, "bad manifest"),
+                "ERR_UNAVAILABLE",
+            ),
         ];
         for (err, code) in cases {
             assert_eq!(sync_follower_error(&err).error_code(), code, "{err}");
         }
+        let follower = sync_follower_error(&DbError::unavailable(
+            "manifest_corrupt",
+            30_000,
+            false,
+            "bad manifest",
+        ));
+        assert_eq!(follower.retry_after_ms(), Some(30_000));
+    }
+
+    /// Segment PUTs fail with the configured error; everything else goes to memory.
+    struct FailingSegmentStore {
+        inner: InMemoryObjectStore,
+        fail_with: fn() -> DbError,
+    }
+
+    impl ObjectStore for FailingSegmentStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            if key.ends_with(".tseg") {
+                return Err((self.fail_with)());
+            }
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// With async durability and no retry space, a corruption or codec failure keeps its
+    /// permanent class (OTLP/gRPC 13) instead of becoming retryable backpressure, while a
+    /// storage outage stays retryable `ResourceExhausted`.
+    #[test]
+    fn async_flush_failure_keeps_permanent_classes() {
+        // The injected segment PUT failure and the error code the flush must answer.
+        type FailCase = (fn() -> DbError, &'static str);
+        let cases: [FailCase; 3] = [
+            (|| DbError::Corruption("bad block".into()), "ERR_CORRUPTION"),
+            (|| DbError::Codec("bad encoding".into()), "ERR_CODEC"),
+            (|| DbError::Storage("PUT failed".into()), "ERR_RESOURCE_EXHAUSTED"),
+        ];
+        for (fail_with, code) in cases {
+            let cfg = StatelessS3Config {
+                durability: StatelessDurability::Async,
+                max_retry_bytes: 0,
+                local_cache_dir: std::env::temp_dir()
+                    .join(format!("tdb-async-class-{}", SpanId::new_random().to_hex())),
+                ..StatelessS3Config::default()
+            };
+            let cache_dir = cfg.local_cache_dir.clone();
+            let store = Arc::new(FailingSegmentStore {
+                inner: InMemoryObjectStore::new(),
+                fail_with,
+            });
+            let ingestor = StatelessS3Ingestor::new(store, cfg);
+            let err = ingestor
+                .ingest_spans(vec![make_span(1_760_000_000_000_000_000, "async")])
+                .expect_err("the flush must fail");
+            assert_eq!(err.error_code(), code, "{err}");
+            assert_eq!(ingestor.stats().spans_buffered, 0, "nothing is retained");
+            let _ = fs::remove_dir_all(&cache_dir);
+        }
+    }
+
+    /// A locked key ring is a fault of this node, not of the caller's spans: the commit must
+    /// answer a retryable `Unavailable` error (OTLP 14), not `Corruption` (OTLP 13, which makes
+    /// exporters drop the batch).
+    #[test]
+    fn locked_key_ring_is_a_retryable_node_fault() {
+        let store = Arc::new(InMemoryObjectStore::new());
+        let cache_dir = std::env::temp_dir()
+            .join(format!("tdb-locked-ring-{}", SpanId::new_random().to_hex()));
+        let key_ring = Arc::new(KeyRing::new(1, [0x5au8; 32]));
+        let engine = StatelessS3ServerEngine::new(
+            store,
+            StatelessS3Config::new("locked-ring", &cache_dir),
+            Some(Arc::clone(&key_ring)),
+        )
+        .unwrap();
+        key_ring.lock_and_zeroize().unwrap();
+        let err = engine
+            .ingest_sync(vec![make_span(1_760_000_000_000_000_000, "locked")])
+            .expect_err("a locked key ring cannot seal the segment");
+        assert_eq!(err.error_code(), "ERR_UNAVAILABLE", "{err}");
+        assert_eq!(err.retry_after_ms(), Some(KEY_RING_UNAVAILABLE_RETRY_MS));
+        assert!(err.is_retryable());
+
+        let other = segment_encode_error(DbError::Storage("section too large".into()));
+        assert_eq!(other.error_code(), "ERR_STORAGE");
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    /// A manifest that cannot be decoded is a fault of shared object-store state, not of the
+    /// request: the commit answers a retryable `Unavailable` error with a long delay, and the
+    /// ingestor reports a fault until a later commit loads the manifest again.
+    #[test]
+    fn corrupt_manifest_is_a_retryable_node_fault_until_repaired() {
+        let store = Arc::new(InMemoryObjectStore::new());
+        let cache_dir = std::env::temp_dir()
+            .join(format!("tdb-manifest-fault-{}", SpanId::new_random().to_hex()));
+        let prefix = "manifest-fault";
+        let engine = StatelessS3ServerEngine::new(
+            store.clone(),
+            StatelessS3Config::new(prefix, &cache_dir),
+            None,
+        )
+        .unwrap();
+        let ts = 1_760_000_000_000_000_000u64;
+        let manifest_v1 = stateless_manifest_key(prefix, 1);
+        store.put(&manifest_v1, &[0xff, 0xfe, 0x00]).unwrap();
+
+        let err = engine
+            .ingest_sync(vec![make_span(ts, "corrupt")])
+            .expect_err("a commit on a corrupt manifest must fail");
+        assert_eq!(err.error_code(), "ERR_UNAVAILABLE", "{err}");
+        assert_eq!(err.retry_after_ms(), Some(MANIFEST_CORRUPT_RETRY_MS));
+        assert!(!err.is_ambiguous());
+        assert!(engine.ingestor().manifest_fault().is_some());
+        assert!(engine.ingestor().manifest_faulted());
+        assert_eq!(engine.ingestor().manifest_faults_total(), 1);
+
+        // The repair is seen without ingest traffic: once the recheck interval has passed, the
+        // readiness check reloads the manifest and clears the fault.
+        store.delete(&manifest_v1).unwrap();
+        assert!(engine.ingestor().manifest_fault().is_some(), "no recheck before the interval");
+        {
+            let core = &engine.ingestor().core;
+            let mut slot = core.manifest_fault_detail.lock().unwrap();
+            let (_, checked) = slot.as_mut().expect("fault detail");
+            *checked = Instant::now()
+                .checked_sub(MANIFEST_FAULT_RECHECK + Duration::from_secs(1))
+                .expect("monotonic clock far enough from its origin");
+        }
+        assert_eq!(engine.ingestor().manifest_fault(), None);
+        assert!(!engine.ingestor().manifest_faulted());
+
+        let receipt = engine
+            .ingest_sync(vec![make_span(ts + 1, "repaired")])
+            .expect("the commit after the repair must succeed");
+        assert_eq!(receipt.spans_accepted, 1);
+        assert_eq!(engine.ingestor().manifest_fault(), None);
+        let _ = fs::remove_dir_all(&cache_dir);
         assert_eq!(
             sync_follower_error(&DbError::Corruption("bad manifest".into())).to_string(),
             "Data corruption: bad manifest"
         );
+    }
+
+    /// Readiness probes never wait on the object store: while the manifest is faulted, the
+    /// probe answers from the flag and starts at most one background reload per recheck
+    /// interval. That reload clears the fault after a repair, without any ingest traffic.
+    #[test]
+    fn readiness_recheck_of_a_corrupt_manifest_runs_in_the_background() {
+        let store = Arc::new(InMemoryObjectStore::new());
+        let cache_dir = std::env::temp_dir()
+            .join(format!("tdb-manifest-bg-recheck-{}", SpanId::new_random().to_hex()));
+        let prefix = "manifest-bg-recheck";
+        let engine = StatelessS3ServerEngine::new(
+            store.clone(),
+            StatelessS3Config::new(prefix, &cache_dir),
+            None,
+        )
+        .unwrap();
+        let manifest_v1 = stateless_manifest_key(prefix, 1);
+        store.put(&manifest_v1, &[0xff, 0xfe, 0x00]).unwrap();
+        engine
+            .ingest_sync(vec![make_span(1_760_000_000_000_000_000, "corrupt")])
+            .expect_err("a commit on a corrupt manifest must fail");
+        let ingestor = engine.ingestor();
+        assert!(ingestor.manifest_faulted_recheck_in_background());
+
+        // Before the interval has passed no reload starts, so the repair is not seen yet.
+        store.delete(&manifest_v1).unwrap();
+        assert!(ingestor.manifest_faulted_recheck_in_background());
+        assert!(!ingestor.core.manifest_recheck_running.load(Ordering::Acquire));
+        assert!(ingestor.manifest_faulted());
+
+        {
+            let mut slot = ingestor.core.manifest_fault_detail.lock().unwrap();
+            let (_, checked) = slot.as_mut().expect("fault detail");
+            *checked = Instant::now()
+                .checked_sub(MANIFEST_FAULT_RECHECK + Duration::from_secs(1))
+                .expect("monotonic clock far enough from its origin");
+        }
+        // The probe returns the current flag; the reload runs on its own thread.
+        assert!(ingestor.manifest_faulted_recheck_in_background());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while ingestor.manifest_faulted() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!ingestor.manifest_faulted(), "the background reload must clear the fault");
+        assert!(!ingestor.manifest_faulted_recheck_in_background());
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    /// `TRA-218`: the rival cache makes room from the groups a segment has moved past, then from
+    /// the least recently used group the current segment's visit has not touched. It refuses,
+    /// dropping nothing more, rather than evict a group the current visit uses, so a working
+    /// set above the cap falls back to direct range probes instead of evicting in a cycle. It
+    /// also gives way, and stays off, once the query uses more than three quarters of its budget.
+    #[test]
+    fn tra218_rival_cache_never_evicts_groups_the_current_visit_uses() {
+        use crate::query::executor::{QueryExecutionContext, QueryScratch};
+        fn put<'q>(
+            cache: &mut RivalGroups<'q>,
+            qctx: &'q QueryExecutionContext,
+            key: (usize, usize),
+        ) {
+            cache.tick += 1;
+            cache.bytes += 100;
+            let group = RivalGroup {
+                rows: Vec::new(),
+                bytes: 100,
+                last_use: cache.tick,
+                last_scan: cache.scan,
+                _charge: QueryScratch::new(qctx),
+            };
+            cache.groups.insert(key, group);
+        }
+        let qctx = QueryExecutionContext::new(None, 3_200, None);
+        let mut cache = RivalGroups::new(&qctx);
+        assert_eq!(cache.cap, 400);
+        cache.start_scan();
+        put(&mut cache, &qctx, (2, 0));
+        put(&mut cache, &qctx, (5, 0));
+        cache.start_scan();
+        put(&mut cache, &qctx, (1, 0));
+        put(&mut cache, &qctx, (1, 1));
+
+        // Segment 1 moves on to group 2: its own earlier groups go before the stale ones.
+        assert!(cache.make_room(1, 2, 100));
+        assert!(!cache.groups.contains_key(&(1, 0)));
+        for key in [(1, 1), (2, 0), (5, 0)] {
+            assert!(cache.groups.contains_key(&key), "{key:?}");
+        }
+        put(&mut cache, &qctx, (1, 2));
+
+        // A new segment: the least recently used group of an earlier visit goes.
+        assert!(cache.make_room(3, 0, 100));
+        assert!(!cache.groups.contains_key(&(2, 0)));
+        assert!(cache.groups.contains_key(&(5, 0)));
+        put(&mut cache, &qctx, (3, 0));
+
+        // Every cached group is in use by this visit: refuse and keep them all.
+        cache.groups.get_mut(&(5, 0)).unwrap().last_scan = cache.scan;
+        assert!(!cache.make_room(4, 0, 100));
+        assert_eq!(cache.groups.len(), 4);
+        assert_eq!(cache.bytes, 400);
+
+        // The next segment's visit may reuse or replace any of them.
+        cache.start_scan();
+        assert!(cache.make_room(4, 0, 100));
+        assert_eq!(cache.groups.len(), 3);
+
+        assert!(!cache.tight());
+        qctx.reserve_memory(2_500).unwrap();
+        assert!(cache.tight());
+        cache.clear();
+        assert!(cache.groups.is_empty());
+        assert_eq!(cache.bytes, 0);
+
+        // Giving way turns the cache off for the rest of the query, bounds included.
+        put(&mut cache, &qctx, (4, 0));
+        cache.disable();
+        assert!(cache.disabled);
+        assert!(cache.groups.is_empty() && cache.bounds.is_empty());
+        assert_eq!(cache.bytes, 0);
     }
 
     /// Segment PUTs for the group-commit test below: the first blocks until the test releases
@@ -6108,6 +7943,142 @@ mod tests {
         let _ = fs::remove_dir_all(&cache_dir);
     }
 
+    /// Segment PUTs for the shared manifest test below: the first blocks until the test
+    /// releases it (or 30 s pass), and every later one succeeds. Everything else goes to the
+    /// in-memory store.
+    struct BlockFirstSegmentPutStore {
+        inner: InMemoryObjectStore,
+        segment_puts: AtomicU64,
+        entered: Mutex<std::sync::mpsc::Sender<()>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ObjectStore for BlockFirstSegmentPutStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            if key.ends_with(".tseg") && self.segment_puts.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = self.entered.lock().unwrap_or_else(|e| e.into_inner()).send(());
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv_timeout(Duration::from_secs(30));
+            }
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_bounded(&self, key: &str, max_bytes: u64) -> Result<Vec<u8>> {
+            self.inner.get_bounded(key, max_bytes)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// A manifest that cannot be decoded is node state, not any caller's input. When a sync
+    /// group of three callers (a leader and two followers) shares one commit on such a manifest,
+    /// every caller gets the retryable `Unavailable` error with the corrupt-manifest delay
+    /// (OTLP/gRPC 14 with `RetryInfo`), none gets a permanent error, and the ingestor reports
+    /// the fault so `/readyz` answers 503.
+    #[test]
+    fn shared_manifest_corruption_reaches_every_caller_of_a_sync_group() {
+        fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !ready() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(BlockFirstSegmentPutStore {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        });
+        let cache_dir = std::env::temp_dir()
+            .join(format!("tdb-group-manifest-{}", SpanId::new_random().to_hex()));
+        let prefix = "group-manifest";
+        let engine = StatelessS3ServerEngine::new(
+            store.clone(),
+            StatelessS3Config::new(prefix, &cache_dir),
+            None,
+        )
+        .unwrap();
+        store
+            .put(&stateless_manifest_key(prefix, 1), &[0xff, 0xfe, 0x00])
+            .unwrap();
+        let ts = 1_760_000_000_000_000_000u64;
+        // Rows queued behind the leader of the pending group: `None` while no group is pending.
+        let queued_followers = || {
+            engine
+                .sync_group
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|group| group.replies.len())
+        };
+        let (first, callers) = thread::scope(|s| {
+            let first = s.spawn(|| engine.ingest_sync(vec![make_span(ts, "first")]));
+            // The first caller has detached its own group and holds the writer.
+            entered_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the first commit must reach the store");
+            let leader = s.spawn(|| engine.ingest_sync(vec![make_span(ts + 1, "leader")]));
+            wait_until("the next group's leader", || queued_followers() == Some(0));
+            let follower_a = s.spawn(|| engine.ingest_sync(vec![make_span(ts + 2, "follower-a")]));
+            wait_until("the first follower to join", || queued_followers() == Some(1));
+            let follower_b = s.spawn(|| engine.ingest_sync(vec![make_span(ts + 3, "follower-b")]));
+            wait_until("the second follower to join", || queued_followers() == Some(2));
+            release_tx.send(()).unwrap();
+            (
+                first.join().unwrap(),
+                [
+                    ("leader", leader.join().unwrap()),
+                    ("follower a", follower_a.join().unwrap()),
+                    ("follower b", follower_b.join().unwrap()),
+                ],
+            )
+        });
+        let first = first.expect_err("the first commit also loads the corrupt manifest");
+        assert_eq!(first.error_code(), "ERR_UNAVAILABLE", "first: {first}");
+        for (who, result) in callers {
+            let err = result.expect_err("the shared commit must fail");
+            assert_eq!(err.error_code(), "ERR_UNAVAILABLE", "{who}: {err}");
+            assert!(err.is_retryable(), "{who}: {err}");
+            assert!(!err.is_ambiguous(), "{who}: {err}");
+            assert_eq!(err.retry_after_ms(), Some(MANIFEST_CORRUPT_RETRY_MS), "{who}: {err}");
+        }
+        assert_eq!(
+            store.segment_puts.load(Ordering::SeqCst),
+            2,
+            "the leader and both followers must share one commit"
+        );
+        assert!(engine.ingestor().manifest_faulted());
+        assert!(engine.ingestor().manifest_fault().is_some());
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
     fn make_span(ts: u64, model: &str) -> Span {
         Span {
             trace_id: TraceId::new_random(),
@@ -6192,15 +8163,21 @@ mod tests {
         StatelessS3Ingestor::new(Arc::new(InMemoryObjectStore::new()), cfg)
     }
 
+    /// Event bytes count toward the retry-buffer estimate: a span whose event alone exceeds
+    /// `max_retry_bytes` is never buffered. It is committed synchronously instead of being
+    /// refused on every attempt, and the buffer reserves nothing for it.
     #[test]
     fn tra187_reject_large_event() {
         let ingestor = tra187_ingestor(4096);
-        let result = ingestor.ingest_spans(vec![tra187_span(8192)]);
-        assert!(
-            matches!(result, Err(DbError::ResourceExhausted(_))),
-            "{result:?}"
-        );
+        let receipt = ingestor
+            .ingest_spans(vec![tra187_span(8192)])
+            .expect("a batch larger than max_retry_bytes is committed synchronously");
+        assert!(receipt.flushed, "the oversized span must bypass the buffer: {receipt:?}");
+        assert_eq!(receipt.spans_accepted, 1);
+        assert_eq!(receipt.spans_flushed, 1);
         assert_eq!(ingestor.core.buffer.lock().unwrap().reserved_bytes(), 0);
+        assert_eq!(ingestor.stats().spans_buffered, 0);
+        let _ = fs::remove_dir_all(&ingestor.core.config.local_cache_dir);
     }
 
     #[test]
@@ -6211,10 +8188,11 @@ mod tests {
             "exception.stacktrace".into(),
             JsonValue::String("x".repeat(8192)),
         );
-        assert!(matches!(
-            ingestor.ingest_spans(vec![span]),
-            Err(DbError::ResourceExhausted(_))
-        ));
+        // Attribute bytes count too: this span alone exceeds `max_retry_bytes`, so it is
+        // committed synchronously rather than buffered.
+        let receipt = ingestor.ingest_spans(vec![span]).unwrap();
+        assert!(receipt.flushed, "{receipt:?}");
+        assert_eq!(ingestor.core.buffer.lock().unwrap().reserved_bytes(), 0);
         assert!(!ingestor.ingest_spans(vec![tra187_span(0)]).unwrap().flushed);
         assert!(
             !ingestor
@@ -6223,6 +8201,7 @@ mod tests {
                 .flushed
         );
         assert_eq!(ingestor.stats().spans_buffered, 2);
+        let _ = fs::remove_dir_all(&ingestor.core.config.local_cache_dir);
     }
 
     #[test]
@@ -6245,7 +8224,7 @@ mod tests {
         buffer
             .push_all_bounded(vec![span.clone()], bytes, 4096)
             .unwrap();
-        let (batch, drained) = buffer.drain_for_flush();
+        let (batch, drained, _ticket) = buffer.drain_for_flush();
         assert_eq!(drained, bytes);
         assert!(matches!(
             buffer.push_all_bounded(vec![span], bytes, 4096),
@@ -6255,6 +8234,585 @@ mod tests {
         buffer.prepend_on_error(batch, 4096).unwrap();
         assert_eq!(buffer.reserved_bytes(), bytes);
         assert!(buffer.reserved_bytes() > 3000);
+    }
+
+    /// An async request whose estimated bytes alone exceed `max_retry_bytes` is committed
+    /// synchronously, and only after the spans that earlier requests had acknowledged into the
+    /// buffer. Stateless reads rank last-write-wins versions by manifest order, so the older
+    /// buffered write must commit first.
+    #[test]
+    fn oversized_async_batch_commits_after_the_spans_buffered_before_it() {
+        let ingestor = tra187_ingestor(4096);
+        let older = tra187_span(0);
+        assert!(!ingestor.ingest_spans(vec![older.clone()]).unwrap().flushed);
+        assert_eq!(ingestor.stats().spans_buffered, 1);
+
+        // A newer version of the same span, too large for the retry buffer.
+        let mut newer = older;
+        newer.name = "newer".into();
+        newer
+            .attributes
+            .insert("payload".into(), JsonValue::String("x".repeat(8192)));
+        let receipt = ingestor.ingest_spans(vec![newer]).unwrap();
+        assert!(receipt.flushed, "{receipt:?}");
+        assert_eq!(receipt.spans_accepted, 1);
+        assert_eq!(receipt.spans_flushed, 1);
+        assert_eq!(
+            receipt.manifest_version, 2,
+            "the buffered span must commit first, as manifest version 1"
+        );
+        let stats = ingestor.stats();
+        assert_eq!(stats.spans_buffered, 0);
+        assert_eq!(stats.spans_ingested_total, 2);
+        assert_eq!(stats.spans_flushed_total, 2);
+        assert_eq!(ingestor.core.buffer.lock().unwrap().reserved_bytes(), 0);
+
+        // Both writes share one last-write-wins key; the newer one wins on read.
+        let reader = StatelessS3Reader::new(
+            Arc::clone(&ingestor.core.store),
+            ingestor.core.config.clone(),
+        )
+        .unwrap();
+        let live = reader.scan_all().unwrap();
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert_eq!(live[0].name, "newer");
+        let _ = fs::remove_dir_all(&ingestor.core.config.local_cache_dir);
+    }
+
+    /// When the spans buffered before an oversized request cannot be flushed, the request is
+    /// not written ahead of them. They stay buffered, and the request gets retryable
+    /// backpressure, even though the earlier flush failed with a permanent class: the failure
+    /// was not caused by this request's spans.
+    #[test]
+    fn oversized_async_batch_is_not_written_while_earlier_buffered_spans_cannot_flush() {
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_retry_bytes: 4096,
+            max_batch_bytes: 65_536,
+            flush_interval_ms: 60_000,
+            local_cache_dir: std::env::temp_dir()
+                .join(format!("tdb-oversized-outage-{}", SpanId::new_random().to_hex())),
+            ..StatelessS3Config::default()
+        };
+        let cache_dir = cfg.local_cache_dir.clone();
+        let store = Arc::new(FailingSegmentStore {
+            inner: InMemoryObjectStore::new(),
+            fail_with: || DbError::Corruption("injected segment PUT failure".into()),
+        });
+        let ingestor = StatelessS3Ingestor::new(store, cfg);
+        assert!(!ingestor.ingest_spans(vec![tra187_span(0)]).unwrap().flushed);
+
+        let err = ingestor
+            .ingest_spans(vec![tra187_span(8192)])
+            .expect_err("the oversized batch must not commit ahead of the buffered span");
+        assert_eq!(err.error_code(), "ERR_RESOURCE_EXHAUSTED", "{err}");
+        assert!(err.is_retryable(), "{err}");
+        let stats = ingestor.stats();
+        assert_eq!(stats.spans_buffered, 1, "the earlier span must stay buffered");
+        assert_eq!(stats.spans_ingested_total, 1, "the refused request is not counted");
+        assert_eq!(stats.cas_commits, 0);
+        assert_eq!(stats.backpressure_rejections, 1);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    /// Segment PUTs for the in-flight tests below: the first blocks until the test releases it
+    /// (or 30 s pass), and then fails when `fail_first` is set. Everything else goes to the
+    /// in-memory store.
+    struct FirstSegmentPutBlocks {
+        inner: InMemoryObjectStore,
+        segment_puts: AtomicU64,
+        entered: Mutex<std::sync::mpsc::Sender<()>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        fail_first: bool,
+    }
+
+    impl ObjectStore for FirstSegmentPutBlocks {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            if key.ends_with(".tseg") && self.segment_puts.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = self.entered.lock().unwrap_or_else(|e| e.into_inner()).send(());
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv_timeout(Duration::from_secs(30));
+                if self.fail_first {
+                    return Err(DbError::Storage("injected segment PUT failure".into()));
+                }
+            }
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_bounded(&self, key: &str, max_bytes: u64) -> Result<Vec<u8>> {
+            self.inner.get_bounded(key, max_bytes)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// An oversized async request also waits for a flush that another request already drained
+    /// from the buffer and is still uploading, so it commits after that flush.
+    #[test]
+    fn oversized_async_batch_waits_for_a_flush_already_in_flight() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(FirstSegmentPutBlocks {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+            fail_first: false,
+        });
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_retry_bytes: 4096,
+            // The first request fills a batch and flushes at once.
+            max_batch_spans: 1,
+            max_batch_bytes: 65_536,
+            flush_interval_ms: 60_000,
+            local_cache_dir: std::env::temp_dir()
+                .join(format!("tdb-oversized-in-flight-{}", SpanId::new_random().to_hex())),
+            ..StatelessS3Config::default()
+        };
+        let cache_dir = cfg.local_cache_dir.clone();
+        let ingestor = StatelessS3Ingestor::new(store, cfg);
+        let (older, newer) = thread::scope(|s| {
+            let older = s.spawn(|| ingestor.ingest_spans(vec![tra187_span(0)]));
+            entered_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the first flush must reach the store");
+            let newer = s.spawn(|| ingestor.ingest_spans(vec![tra187_span(8192)]));
+            // Without the wait, the oversized batch would commit while the first flush is
+            // blocked in the store.
+            thread::sleep(Duration::from_millis(200));
+            let commits_while_blocked = ingestor.stats().cas_commits;
+            release_tx.send(()).unwrap();
+            let results = (older.join().unwrap(), newer.join().unwrap());
+            assert_eq!(
+                commits_while_blocked, 0,
+                "the oversized batch must wait for the flush in flight"
+            );
+            results
+        });
+        let older = older.expect("the first flush must succeed");
+        let newer = newer.expect("the oversized batch must commit after it");
+        assert!(older.flushed && newer.flushed);
+        assert_eq!(older.manifest_version, 1);
+        assert_eq!(newer.manifest_version, 2);
+        assert_eq!(ingestor.core.buffer.lock().unwrap().reserved_bytes(), 0);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    /// Drain tickets: a waiter sees the batches drained before it as in flight until they
+    /// finish, sees a failure until it withdraws, and never waits for a batch that had already
+    /// failed when it arrived. A failed batch that nobody waits for is forgotten at once.
+    #[test]
+    fn drain_tickets_track_waiters_and_failures() {
+        let mut buffer = IngestBuffer::new();
+        let span = tra187_span(0);
+        let bytes = estimate_span_bytes(&span);
+        buffer
+            .push_all_bounded(vec![span.clone()], bytes, 1 << 20)
+            .unwrap();
+        let (_, bytes0, ticket0) = buffer.drain_for_flush();
+        buffer
+            .push_all_bounded(vec![span.clone()], bytes, 1 << 20)
+            .unwrap();
+        let (_, bytes1, ticket1) = buffer.drain_for_flush();
+        assert!(ticket0 < ticket1);
+        let (empty, _, _) = buffer.drain_for_flush();
+        assert!(empty.is_empty());
+        assert_eq!(buffer.drains.len(), 2, "an empty drain records nothing");
+
+        let watched = buffer.watch_drains_in_flight();
+        assert_eq!(watched, vec![ticket0, ticket1]);
+        assert_eq!(buffer.watched_drains(&watched), WatchedDrains::InFlight);
+        buffer.finish_drain(bytes0, ticket0, true);
+        assert_eq!(buffer.watched_drains(&watched), WatchedDrains::InFlight);
+        buffer.finish_drain(bytes1, ticket1, false);
+        assert_eq!(buffer.watched_drains(&watched), WatchedDrains::Failed);
+        assert!(
+            buffer.watch_drains_in_flight().is_empty(),
+            "a later request drains the failed spans itself instead of waiting for them"
+        );
+        buffer.unwatch_drains(&watched);
+        assert!(buffer.drains.is_empty());
+        assert_eq!(buffer.reserved_bytes(), 0);
+
+        buffer.push_all_bounded(vec![span], bytes, 1 << 20).unwrap();
+        let (_, bytes2, ticket2) = buffer.drain_for_flush();
+        buffer.finish_drain(bytes2, ticket2, false);
+        assert!(buffer.drains.is_empty());
+        assert_eq!(buffer.reserved_bytes(), 0);
+    }
+
+    /// When a flush that another request drained before the oversized request arrived fails,
+    /// its spans are back in the buffer. The oversized request is then refused with retryable
+    /// backpressure instead of committing ahead of them, and nothing of it is written.
+    #[test]
+    fn oversized_async_batch_is_refused_when_an_earlier_flush_in_flight_fails() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(FirstSegmentPutBlocks {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+            fail_first: true,
+        });
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_retry_bytes: 4096,
+            // Every request flushes at once, and no background flusher starts, so the span put
+            // back by the failed flush stays buffered.
+            max_batch_spans: 1,
+            max_batch_bytes: 65_536,
+            flush_interval_ms: 0,
+            local_cache_dir: std::env::temp_dir().join(format!(
+                "tdb-oversized-failed-in-flight-{}",
+                SpanId::new_random().to_hex()
+            )),
+            ..StatelessS3Config::default()
+        };
+        let cache_dir = cfg.local_cache_dir.clone();
+        let ingestor = StatelessS3Ingestor::new(store, cfg);
+        let (older, newer) = thread::scope(|s| {
+            let older = s.spawn(|| ingestor.ingest_spans(vec![tra187_span(0)]));
+            entered_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the first flush must reach the store");
+            let newer = s.spawn(|| ingestor.ingest_spans(vec![tra187_span(8192)]));
+            // Let the first PUT fail only once the oversized request waits for it.
+            let registered_by = Instant::now() + Duration::from_secs(30);
+            while !ingestor
+                .core
+                .buffer
+                .lock()
+                .unwrap()
+                .drains
+                .values()
+                .any(|w| w.waiters == 1)
+            {
+                assert!(
+                    Instant::now() < registered_by,
+                    "the oversized request must wait for the flush in flight"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            release_tx.send(()).unwrap();
+            (older.join().unwrap(), newer.join().unwrap())
+        });
+        let older = older.expect("the failed flush keeps the first request's span buffered");
+        assert!(!older.flushed, "{older:?}");
+        let err = newer.expect_err("the oversized batch must not commit ahead of the failed spans");
+        assert_eq!(err.error_code(), "ERR_RESOURCE_EXHAUSTED", "{err}");
+        assert!(err.is_retryable(), "{err}");
+        let stats = ingestor.stats();
+        assert_eq!(stats.spans_buffered, 1, "the failed span is buffered again");
+        assert_eq!(stats.cas_commits, 0);
+        assert_eq!(stats.backpressure_rejections, 1);
+        assert!(ingestor.core.buffer.lock().unwrap().drains.is_empty());
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    /// During replicated apply an oversized request never waits: while a flush drained before
+    /// it is still in flight, it is refused at once with retryable backpressure, which halts
+    /// apply until the entry is applied again.
+    #[test]
+    fn oversized_async_batch_in_replicated_apply_never_waits() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(FirstSegmentPutBlocks {
+            inner: InMemoryObjectStore::new(),
+            segment_puts: AtomicU64::new(0),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+            fail_first: false,
+        });
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_retry_bytes: 4096,
+            // The first request fills a batch and flushes at once.
+            max_batch_spans: 1,
+            max_batch_bytes: 65_536,
+            flush_interval_ms: 60_000,
+            local_cache_dir: std::env::temp_dir().join(format!(
+                "tdb-oversized-apply-in-flight-{}",
+                SpanId::new_random().to_hex()
+            )),
+            ..StatelessS3Config::default()
+        };
+        let cache_dir = cfg.local_cache_dir.clone();
+        let ingestor = StatelessS3Ingestor::new(store, cfg);
+        let (older, newer) = thread::scope(|s| {
+            let older = s.spawn(|| ingestor.ingest_spans(vec![tra187_span(0)]));
+            entered_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the first flush must reach the store");
+            // Joined while the first flush is still blocked in the store.
+            let newer = s
+                .spawn(|| {
+                    let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+                    ingestor.ingest_spans(vec![tra187_span(8192)])
+                })
+                .join()
+                .unwrap();
+            let commits_while_blocked = ingestor.stats().cas_commits;
+            release_tx.send(()).unwrap();
+            assert_eq!(commits_while_blocked, 0);
+            (older.join().unwrap(), newer)
+        });
+        let older = older.expect("the first flush must succeed");
+        assert!(older.flushed, "{older:?}");
+        assert_eq!(older.manifest_version, 1);
+        let err = newer.expect_err("the apply thread must not wait for the flush in flight");
+        assert_eq!(err.error_code(), "ERR_RESOURCE_EXHAUSTED", "{err}");
+        assert!(err.is_retryable(), "{err}");
+        assert_eq!(ingestor.stats().cas_commits, 1);
+        let buffer = ingestor.core.buffer.lock().unwrap();
+        assert!(buffer.drains.is_empty());
+        assert_eq!(buffer.reserved_bytes(), 0);
+        drop(buffer);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    /// Every segment PUT takes `delay`, so a flush lasts long enough for other clients to push
+    /// spans while it runs. Counts segment PUTs.
+    struct DelayedSegmentPuts {
+        inner: InMemoryObjectStore,
+        delay: Duration,
+        segment_puts: AtomicU64,
+    }
+
+    impl ObjectStore for DelayedSegmentPuts {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            if key.ends_with(".tseg") {
+                self.segment_puts.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(self.delay);
+            }
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn last_modified_secs(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.last_modified_secs(key)
+        }
+        fn get_bounded(&self, key: &str, max_bytes: u64) -> Result<Vec<u8>> {
+            self.inner.get_bounded(key, max_bytes)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// Commit an oversized request while another thread keeps pushing small batches and every
+    /// segment PUT takes 25 ms, so the buffer is never empty while the request runs. The
+    /// request flushes the spans buffered when it arrived, then commits itself: exactly two
+    /// segment PUTs. Every span acknowledged before it is committed before it, and it wins the
+    /// last-write-wins comparison against an older buffered version of the same span.
+    fn oversized_commit_during_steady_ingest(in_apply: bool) {
+        let store = Arc::new(DelayedSegmentPuts {
+            inner: InMemoryObjectStore::new(),
+            delay: Duration::from_millis(25),
+            segment_puts: AtomicU64::new(0),
+        });
+        let cfg = StatelessS3Config {
+            durability: StatelessDurability::Async,
+            max_retry_bytes: 64 * 1024,
+            // Small pushes stay buffered, so only the oversized request flushes.
+            max_batch_spans: 1_000_000,
+            max_batch_bytes: 8 * 1024 * 1024,
+            flush_interval_ms: 60_000,
+            local_cache_dir: std::env::temp_dir().join(format!(
+                "tdb-oversized-steady-{}",
+                SpanId::new_random().to_hex()
+            )),
+            ..StatelessS3Config::default()
+        };
+        let cache_dir = cfg.local_cache_dir.clone();
+        let ingestor = StatelessS3Ingestor::new(store.clone(), cfg);
+        let older = tra187_span(0);
+        let mut newer = older.clone();
+        newer.name = "newer".into();
+        newer
+            .attributes
+            .insert("payload".into(), JsonValue::String("x".repeat(128 * 1024)));
+        let stop = AtomicBool::new(false);
+        let acked: Mutex<Vec<(TraceId, SpanId)>> = Mutex::new(Vec::new());
+        let (receipt, acked_before, puts_during) = thread::scope(|s| {
+            let pusher = s.spawn(|| {
+                // Bounded, so a regression ends instead of pushing forever.
+                for _ in 0..5_000 {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let span = tra187_span(0);
+                    let id = (span.trace_id, span.span_id);
+                    if ingestor.ingest_spans(vec![span]).is_ok() {
+                        acked.lock().unwrap().push(id);
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let warm_up_by = Instant::now() + Duration::from_secs(30);
+            while acked.lock().unwrap().len() < 5 {
+                assert!(
+                    Instant::now() < warm_up_by,
+                    "the other client's spans must be acknowledged"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!ingestor.ingest_spans(vec![older.clone()]).unwrap().flushed);
+            let mut acked_before = acked.lock().unwrap().clone();
+            acked_before.push((older.trace_id, older.span_id));
+            let puts_before = store.segment_puts.load(Ordering::SeqCst);
+            let receipt = {
+                let _apply = in_apply.then(|| crate::engine::ReplicatedApplyGuard::enter(0));
+                ingestor.ingest_spans(vec![newer])
+            };
+            let puts_during = store.segment_puts.load(Ordering::SeqCst) - puts_before;
+            stop.store(true, Ordering::Release);
+            pusher.join().unwrap();
+            (receipt, acked_before, puts_during)
+        });
+        let receipt =
+            receipt.expect("steady ingest from another client must not hold the batch back");
+        assert!(receipt.flushed, "{receipt:?}");
+        assert_eq!(receipt.spans_flushed, 1);
+        assert_eq!(
+            puts_during, 2,
+            "one flush of the spans buffered on arrival, then the batch itself"
+        );
+        assert_eq!(
+            receipt.manifest_version, 2,
+            "the spans buffered on arrival must commit first, as manifest version 1"
+        );
+        let reader = StatelessS3Reader::new(
+            Arc::clone(&ingestor.core.store),
+            ingestor.core.config.clone(),
+        )
+        .unwrap();
+        let live = reader.scan_all().unwrap();
+        let live_ids: HashSet<(TraceId, SpanId)> =
+            live.iter().map(|s| (s.trace_id, s.span_id)).collect();
+        assert!(
+            acked_before.iter().all(|id| live_ids.contains(id)),
+            "every span acknowledged before the batch must be committed before it"
+        );
+        let versions: Vec<&Span> = live
+            .iter()
+            .filter(|s| s.trace_id == older.trace_id && s.span_id == older.span_id)
+            .collect();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].name, "newer");
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    /// Under steady async ingest from another client the buffer is never empty, yet an
+    /// oversized request commits: it never flushes or waits for spans pushed after it arrived.
+    #[test]
+    fn oversized_async_batch_commits_under_steady_ingest_from_other_clients() {
+        oversized_commit_during_steady_ingest(false);
+    }
+
+    /// During replicated apply the oversized request also takes a single drain round, so
+    /// spans that other clients push afterwards never keep the apply thread flushing.
+    #[test]
+    fn oversized_async_batch_in_replicated_apply_takes_one_drain_round() {
+        oversized_commit_during_steady_ingest(true);
+    }
+
+    /// The segment writer that a sync group commit shares has no error that depends on span
+    /// content (its errors come from the key ring, file I/O and a 4 GiB per-section limit), so
+    /// one caller's spans cannot fail the other callers. Spans with unusual content commit in
+    /// one segment together with ordinary ones.
+    #[test]
+    fn segment_encoder_accepts_unusual_span_content() {
+        let cache_dir = std::env::temp_dir()
+            .join(format!("tdb-unusual-content-{}", SpanId::new_random().to_hex()));
+        let engine = StatelessS3ServerEngine::new(
+            Arc::new(InMemoryObjectStore::new()),
+            StatelessS3Config::new("unusual-content", &cache_dir),
+            None,
+        )
+        .unwrap();
+        let ts = 1_760_000_000_000_000_000u64;
+        let mut nested = JsonValue::Int(1);
+        for depth in 0..32 {
+            nested = JsonValue::Object(BTreeMap::from([(format!("level{depth}"), nested)]));
+        }
+        let mut odd = make_span(ts, "");
+        odd.name = String::new();
+        odd.output_text = "\u{1}\t\r\n \u{feff}\u{1F600}\u{202E} ß İ".repeat(64);
+        odd.tags = vec![String::new(), "\u{7f}".into()];
+        odd.end_ns = odd.start_ns - 1;
+        odd.attributes = BTreeMap::from([
+            ("nan".into(), JsonValue::Float(f64::NAN)),
+            ("inf".into(), JsonValue::Float(f64::INFINITY)),
+            ("min".into(), JsonValue::Int(i64::MIN)),
+            ("max".into(), JsonValue::Int(i64::MAX)),
+            ("null".into(), JsonValue::Null),
+            ("nested".into(), nested),
+            (
+                "array".into(),
+                JsonValue::Array(vec![JsonValue::Bool(true), JsonValue::String(String::new())]),
+            ),
+        ]);
+        let mut duplicate = make_span(ts + 1, "gpt-4o");
+        duplicate.trace_id = odd.trace_id;
+        duplicate.span_id = odd.span_id;
+        // Tokens longer than the longest term the text index may hold (128 bytes). The writer
+        // reads its new text index back before the upload, so a stored term over that length
+        // would fail the commit.
+        let mut long_tokens = make_span(ts + 3, &"m".repeat(300));
+        long_tokens.name = "é".repeat(200);
+        long_tokens.output_text = format!("{} {}", "a".repeat(300), "b_".repeat(150));
+        long_tokens.attributes = BTreeMap::from([(
+            "k".repeat(300),
+            JsonValue::String(format!("{} {}", "v".repeat(300), "ж".repeat(200))),
+        )]);
+        let batch = vec![make_span(ts + 2, "gpt-4o"), odd, duplicate, long_tokens];
+        let receipt = engine
+            .ingest_sync(batch)
+            .expect("span content must never fail a shared commit");
+        assert_eq!(receipt.spans_accepted, 4);
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 
     #[test]

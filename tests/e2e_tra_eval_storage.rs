@@ -375,6 +375,14 @@ fn tra134_legacy_siblings_do_not_open_an_empty_database() {
             assert!(!target.exists());
         } else {
             TrajectDb::restore_from_backup(&backup, &target).unwrap();
+            assert!(
+                !fs::read_dir(&target).unwrap().any(|e| e
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".trajectdb_restore_")),
+                "restore must leave no .trajectdb_restore_* working directory under the target"
+            );
             assert_eq!(counts(&TrajectDb::open_path(&target).unwrap()), [3, 1, 1]);
             // No target identity in legacy sibling names. Preserve the five-span
             // predecessor and staging tree for the owner to disambiguate.
@@ -382,6 +390,346 @@ fn tra134_legacy_siblings_do_not_open_an_empty_database() {
             assert!(stage.is_dir());
         }
     }
+}
+
+#[test]
+fn tra134_legacy_siblings_are_reported_and_removed_only_on_request() {
+    use trajectdb::storage::backup::{
+        discard_legacy_restore_sibling, legacy_restore_discard_command, legacy_restore_siblings,
+        DataDirLock,
+    };
+
+    let root = Temp::new();
+    let target = root.0.join("db");
+    let old = root.0.join(".trajectdb_restore_old_1_1");
+    let stage = root.0.join(".trajectdb_restore_staging_1_1");
+    let other_old = root.0.join(".trajectdb_restore_old_2_2");
+    let backup = root.0.join("backup");
+    let db = seed_backup(&target);
+    db.backup_to(&backup).unwrap();
+    db.ingest_spans(vec![span(), span()]).unwrap();
+    db.flush().unwrap();
+    drop(db);
+    fs::rename(&target, &old).unwrap();
+    stage_manifest_files(&backup, &stage);
+    fs::create_dir(&other_old).unwrap();
+    fs::write(other_old.join("keep"), b"x").unwrap();
+    // Names that are not the legacy pattern are never listed or removed.
+    let lookalike = root.0.join(".trajectdb_restore_old_1_x");
+    fs::create_dir(&lookalike).unwrap();
+    TrajectDb::restore_from_backup(&backup, &target).unwrap();
+
+    // With the data directory present, both members of each pair are reported with sizes.
+    let listed = legacy_restore_siblings(&target);
+    let names: Vec<String> = listed
+        .iter()
+        .map(|s| s.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ".trajectdb_restore_old_1_1",
+            ".trajectdb_restore_old_2_2",
+            ".trajectdb_restore_staging_1_1"
+        ]
+    );
+    assert_eq!(
+        listed.iter().map(|s| s.kind).collect::<Vec<_>>(),
+        ["old", "old", "staging"]
+    );
+    assert!(listed.iter().all(|s| s.bytes > 0), "{listed:?}");
+
+    // `doctor` lists the same directories with the removal command.
+    {
+        let db = TrajectDb::open_path(&target).unwrap();
+        let report = db.doctor_report();
+        let entries = report
+            .get("legacy_restore_siblings")
+            .and_then(|v| v.as_array())
+            .expect("doctor must list legacy restore directories");
+        assert_eq!(entries.len(), 3, "{}", report.to_canonical_string());
+        let first_cmd = entries[0]
+            .get("discard_command")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        // The temp path may be quoted (a space, or `~` on Unix), so compare without the quote.
+        assert!(
+            first_cmd.starts_with("trajectdb restore --data-dir ")
+                && first_cmd.contains("--discard-legacy ")
+                && first_cmd
+                    .trim_end_matches(['\'', '"'])
+                    .ends_with(".trajectdb_restore_old_1_1"),
+            "{first_cmd}"
+        );
+        assert_eq!(first_cmd, legacy_restore_discard_command(&target, &listed[0].path));
+        assert_eq!(counts(&db), [3, 1, 1]);
+        // `/metrics` counts the same directories.
+        let prom = db.prometheus_metrics().unwrap();
+        assert!(
+            prom.contains("\ntrajectdb_legacy_restore_dirs 3\n"),
+            "metrics must count the legacy restore directories: {prom}"
+        );
+    }
+
+    // The `doctor` command opens the data directory, which prints one warning per legacy
+    // directory on stderr, and then lists the count and each removal command on stdout.
+    {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_trajectdb"))
+            .arg("doctor")
+            .arg("--data-dir")
+            .arg(&target)
+            .env_remove("TRAJECTDB_URL")
+            .output()
+            .expect("run trajectdb doctor");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for name in [
+            ".trajectdb_restore_old_1_1",
+            ".trajectdb_restore_old_2_2",
+            ".trajectdb_restore_staging_1_1",
+        ] {
+            assert!(
+                stderr
+                    .lines()
+                    .any(|l| l.contains("WARN: legacy restore directory") && l.contains(name)),
+                "opening the data directory must warn about {name}: {stderr}"
+            );
+            assert!(stdout.contains(name), "doctor must list {name}: {stdout}");
+        }
+        assert!(
+            stdout.contains("Legacy restore dirs: 3"),
+            "doctor must count the legacy restore directories: {stdout}"
+        );
+        assert!(
+            !stderr.contains(".trajectdb_restore_old_1_x"),
+            "a name outside the legacy pattern must not be reported: {stderr}"
+        );
+        assert!(lookalike.is_dir() && old.is_dir() && stage.is_dir() && other_old.is_dir());
+    }
+
+    // Refusals: the data directory itself, a non-matching name, a missing data directory,
+    // a directory in another parent, and a directory whose lock is held.
+    let err = discard_legacy_restore_sibling(&target, &target).unwrap_err();
+    assert!(err.to_string().contains("refusing to discard"), "{err}");
+    let err = discard_legacy_restore_sibling(&target, &lookalike).unwrap_err();
+    assert!(err.to_string().contains("the name is not"), "{err}");
+    assert!(lookalike.is_dir());
+    let err = discard_legacy_restore_sibling(&root.0.join("missing_db"), &old).unwrap_err();
+    assert!(err.to_string().contains("does not exist"), "{err}");
+    let nested = root.0.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let nested_old = nested.join(".trajectdb_restore_old_3_3");
+    fs::create_dir(&nested_old).unwrap();
+    let err = discard_legacy_restore_sibling(&target, &nested_old).unwrap_err();
+    assert!(err.to_string().contains("not next to data directory"), "{err}");
+    assert!(nested_old.is_dir());
+    {
+        let _held = DataDirLock::acquire_existing_dir(&old).unwrap();
+        let err = discard_legacy_restore_sibling(&target, &old).unwrap_err();
+        assert!(err.to_string().contains("lock is held"), "{err}");
+    }
+    // On Windows a server keeps its lock file open but holds no `flock`: any open handle to
+    // the lock file refuses the removal.
+    #[cfg(windows)]
+    {
+        let _open = fs::OpenOptions::new()
+            .read(true)
+            .open(old.join(".trajectdb.lock"))
+            .unwrap();
+        let err = discard_legacy_restore_sibling(&target, &old).unwrap_err();
+        assert!(err.to_string().contains("lock is held"), "{err}");
+    }
+    // A legacy-named directory given as the data directory is refused as the data directory.
+    let err = discard_legacy_restore_sibling(&old, &old).unwrap_err();
+    assert!(err.to_string().contains("it is the data directory"), "{err}");
+    // A legacy-named symbolic link to a directory, and a legacy-named regular file, are refused;
+    // the link target is left alone.
+    #[cfg(unix)]
+    {
+        let link_target = root.0.join("link_target");
+        fs::create_dir(&link_target).unwrap();
+        fs::write(link_target.join("keep"), b"x").unwrap();
+        let link = root.0.join(".trajectdb_restore_old_9_9");
+        std::os::unix::fs::symlink(&link_target, &link).unwrap();
+        let err = discard_legacy_restore_sibling(&target, &link).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
+        assert!(link_target.join("keep").is_file());
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let file = root.0.join(".trajectdb_restore_staging_9_9");
+        fs::write(&file, b"x").unwrap();
+        let err = discard_legacy_restore_sibling(&target, &file).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
+        assert!(file.is_file());
+        // Neither is listed.
+        assert_eq!(legacy_restore_siblings(&target).len(), 3);
+    }
+    // The five-span predecessor survives every refusal.
+    assert_eq!(count(&TrajectDb::open_path(&old).unwrap(), "spans"), 5);
+
+    // The explicit command removes exactly the named directory.
+    let removed = discard_legacy_restore_sibling(&target, &old).unwrap();
+    assert_eq!(removed.kind, "old");
+    assert!(!old.exists());
+    assert!(stage.is_dir() && other_old.is_dir() && lookalike.is_dir());
+    assert_eq!(legacy_restore_siblings(&target).len(), 2);
+    let prom = TrajectDb::open_path(&target).unwrap().prometheus_metrics().unwrap();
+    assert!(
+        prom.contains("\ntrajectdb_legacy_restore_dirs 2\n"),
+        "metrics must drop a removed directory: {prom}"
+    );
+
+    // The CLI flag runs the same check and removal.
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let run = |args: &[&std::ffi::OsStr]| {
+        std::process::Command::new(bin)
+            .args(args)
+            .output()
+            .expect("run trajectdb restore")
+    };
+    let refused = run(&[
+        "restore".as_ref(),
+        "--data-dir".as_ref(),
+        target.as_os_str(),
+        "--discard-legacy".as_ref(),
+        lookalike.as_os_str(),
+    ]);
+    assert!(!refused.status.success(), "non-matching name must be refused");
+    assert!(lookalike.is_dir());
+    let ok = run(&[
+        "restore".as_ref(),
+        "--data-dir".as_ref(),
+        target.as_os_str(),
+        "--discard-legacy".as_ref(),
+        stage.as_os_str(),
+    ]);
+    assert!(
+        ok.status.success(),
+        "discard failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(!stage.exists());
+    assert!(other_old.join("keep").is_file());
+    assert_eq!(counts(&TrajectDb::open_path(&target).unwrap()), [3, 1, 1]);
+}
+
+/// With the data directory given as a symbolic link, every directory the listing reports can be
+/// removed with the printed command, and so can one next to the resolved directory.
+#[cfg(unix)]
+#[test]
+fn legacy_siblings_of_a_symlinked_data_dir_can_be_discarded() {
+    use trajectdb::storage::backup::{discard_legacy_restore_sibling, legacy_restore_siblings};
+
+    let root = Temp::new();
+    let disk = root.0.join("disk");
+    let real = disk.join("tdb");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("data"), b"x").unwrap();
+    let link = root.0.join("tdb");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let old = root.0.join(".trajectdb_restore_old_4_4");
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("keep"), b"x").unwrap();
+    let resolved_side = disk.join(".trajectdb_restore_staging_5_5");
+    fs::create_dir(&resolved_side).unwrap();
+
+    let listed = legacy_restore_siblings(&link);
+    assert_eq!(
+        listed.iter().map(|s| s.path.clone()).collect::<Vec<_>>(),
+        std::slice::from_ref(&old)
+    );
+    for sibling in &listed {
+        discard_legacy_restore_sibling(&link, &sibling.path).unwrap();
+    }
+    assert!(!old.exists());
+    discard_legacy_restore_sibling(&link, &resolved_side).unwrap();
+    assert!(!resolved_side.exists());
+    // The data directory and its link survive.
+    assert!(real.join("data").is_file());
+    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    // The link itself is never a removable sibling.
+    let err = discard_legacy_restore_sibling(&link, &link).unwrap_err();
+    assert!(err.to_string().contains("the name is not"), "{err}");
+
+    // A legacy directory that contains the resolved data directory is refused, even though it
+    // sits next to the link and its own lock is free while a server holds the nested one.
+    let outer = root.0.join(".trajectdb_restore_old_7_7");
+    let inner = outer.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    fs::write(inner.join("data"), b"x").unwrap();
+    let nested_link = root.0.join("db7");
+    std::os::unix::fs::symlink(&inner, &nested_link).unwrap();
+    let _server = trajectdb::storage::backup::DataDirLock::acquire_existing_dir(&inner).unwrap();
+    let err = discard_legacy_restore_sibling(&nested_link, &outer).unwrap_err();
+    assert!(err.to_string().contains("it contains the data directory"), "{err}");
+    assert!(inner.join("data").is_file());
+}
+
+/// A read-only replica of an object store keeps its files in a scratch directory under the OS
+/// temp directory. Legacy restore directories next to that scratch directory belong to no
+/// database the replica serves, so `doctor` lists none (and prints no removal command for
+/// them) and `/metrics` reports `0`.
+#[test]
+fn legacy_restore_dirs_are_not_reported_by_an_object_store_reader() {
+    use std::sync::Arc;
+    use trajectdb::model::ids::now_unix_nanos;
+    use trajectdb::storage::object_store::InMemoryObjectStore;
+
+    struct Planted(PathBuf);
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = Temp::new();
+    let store = Arc::new(InMemoryObjectStore::new());
+    let prefix = "legacy-scan/shard-0";
+    let mut w_cfg = DbConfig::new(root.0.join("writer"));
+    w_cfg.cold_store = Some(store.clone());
+    w_cfg.object_store_primary = true;
+    w_cfg.object_store_prefix = prefix.to_string();
+    let writer = TrajectDb::open(w_cfg).unwrap();
+    let now = now_unix_nanos();
+    let spans: Vec<Span> = (0..2)
+        .map(|_| Span {
+            start_ns: now,
+            end_ns: now + 1_000_000,
+            ..span()
+        })
+        .collect();
+    writer.ingest_spans(spans).unwrap();
+    writer.flush().unwrap();
+
+    // A legacy-named directory in the OS temp directory, where the reader's scratch directory
+    // is created. The name is unique to this run, and only an `old` member exists, so no
+    // other open treats it as an interrupted legacy restore. It is removed on drop.
+    let planted = Planted(std::env::temp_dir().join(format!(
+        ".trajectdb_restore_old_{}_{}",
+        std::process::id(),
+        now_unix_nanos()
+    )));
+    fs::create_dir(&planted.0).unwrap();
+    fs::write(planted.0.join("keep"), b"x").unwrap();
+
+    let mut r_cfg = DbConfig::new(root.0.join("reader")).with_read_only(true);
+    r_cfg.cold_store = Some(store.clone());
+    r_cfg.object_store_prefix = prefix.to_string();
+    let reader = TrajectDb::open(r_cfg).unwrap();
+    assert_eq!(count(&reader, "spans"), 2, "the reader must mount the published spans");
+    let report = reader.doctor_report();
+    let listed = report
+        .get("legacy_restore_siblings")
+        .and_then(|v| v.as_array())
+        .expect("doctor must report legacy restore directories");
+    assert!(listed.is_empty(), "{}", report.to_canonical_string());
+    let prom = reader.prometheus_metrics().unwrap();
+    assert!(
+        prom.contains("\ntrajectdb_legacy_restore_dirs 0\n"),
+        "a reader has no local data directory to report on: {prom}"
+    );
+    assert!(planted.0.join("keep").is_file());
+    drop(reader);
+    drop(writer);
 }
 
 #[test]

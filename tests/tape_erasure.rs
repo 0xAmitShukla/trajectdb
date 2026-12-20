@@ -13,6 +13,7 @@ use trajectdb::model::span::Span;
 use trajectdb::storage::columnar_seg::{ColumnarSegment, ColumnarStore};
 use trajectdb::storage::object_store::{LocalFsObjectStore, ObjectStore};
 use trajectdb::storage::tiering::{read_and_verify_tape_archive, write_tape_archive};
+use trajectdb::storage::wal::{list_wal_segments, read_wal_segment_entries, WalRecordType};
 
 struct Fixture {
     root: PathBuf,
@@ -305,14 +306,31 @@ fn encrypted_tape_purges_survive_reopen() -> Result<()> {
     fs::write(&path, &damaged)?;
     assert!(TrajectDb::open(cfg.clone()).is_err());
     assert_eq!(fs::read(&path)?, damaged);
-    // An interrupted encrypted append is cut back without losing either target.
-    let mut torn = ledger.clone();
-    torn.extend_from_slice(&ledger[8..64]);
-    fs::write(&path, torn)?;
+    // A copy of a committed frame's first bytes after the last frame. Both purge records are
+    // already in the ledger, so no retained WAL record the ledger lacks covers the damaged
+    // frame: the open refuses and leaves the bytes as found.
+    let mut copied = ledger.clone();
+    copied.extend_from_slice(&ledger[8..64]);
+    fs::write(&path, &copied)?;
+    let Err(err) = TrajectDb::open(cfg.clone()) else {
+        panic!("an encrypted damaged tail that no retained WAL record covers must fail closed");
+    };
+    assert!(err.to_string().contains("not covered by retained WAL"), "{err}");
+    assert_eq!(fs::read(&path)?, copied, "a refused open must not modify the ledger");
+    // A real torn append: a third purge, not flushed, whose sealed frame lost its last byte.
+    // Its record is still in wal/, so the open rebuilds the frame and keeps every erasure.
+    fs::write(&path, &ledger)?;
+    let db = TrajectDb::open(cfg.clone())?;
+    db.purge_trace(&f.spans[3].trace_id)?;
+    drop(db);
+    let three = fs::read(&path)?;
+    assert!(three.starts_with(&ledger) && three.len() > ledger.len());
+    fs::write(&path, &three[..three.len() - 1])?;
     let db = TrajectDb::open(cfg)?;
-    assert_eq!(fs::metadata(&path)?.len(), ledger.len() as u64);
+    // The rewrite seals fresh nonces, so compare the length, not the bytes.
+    assert_eq!(fs::metadata(&path)?.len(), three.len() as u64);
     db.restore_from_tape(tape)?;
-    check_live(&db, &f.spans[3..])
+    check_live(&db, &f.spans[4..])
 }
 
 #[test]
@@ -359,11 +377,12 @@ fn live_purges_append_fixed_size_records_without_raw_ids() -> Result<()> {
     check_live(&db, &f.spans[3..4])
 }
 
-// An interrupted append after a committed SQL erasure: a read-only open refuses every such
-// tail and leaves the bytes as found, and a writable open cuts the file back to exactly the
-// committed frames, so the SQL erasure survives without depending on a rebuilt frame.
+// A damaged tail after a committed SQL erasure whose own record (still in wal/) the ledger
+// already holds: no retained WAL record the ledger lacks covers it, so nothing shows it was a
+// torn append that the open can rebuild. A read-only open and a writable open both refuse it and
+// leave the bytes as found. A torn append whose record is still in wal/ is rebuilt instead.
 #[test]
-fn incomplete_tape_append_preserves_sql_erasures_without_wal_replay() -> Result<()> {
+fn incomplete_tape_append_without_wal_record_fails_closed_and_with_record_recovers() -> Result<()> {
     let f = Fixture::new()?;
     let db = f.seed()?;
     let tape = f.root.join("tail.ttape");
@@ -381,13 +400,32 @@ fn incomplete_tape_append_preserves_sql_erasures_without_wal_replay() -> Result<
         let cfg = DbConfig::new(f.root.join("data")).with_read_only(true);
         assert_ledger_refused(TrajectDb::open(cfg), "read-only open of a torn ledger tail");
         assert_eq!(fs::read(&path)?, torn);
-        drop(f.open()?);
-        assert_eq!(fs::read(&path)?, committed);
+        let Err(err) = f.open() else {
+            panic!("a damaged tail that no retained WAL record covers must fail closed");
+        };
+        let message = err.to_string();
+        if tail.len() > frame.len() {
+            // Longer than one frame: refused by the shape rules before any WAL check.
+            assert!(message.contains("tape purge ledger"), "{message}");
+        } else {
+            assert!(message.contains("not covered by retained WAL"), "{message}");
+        }
+        assert_eq!(fs::read(&path)?, torn, "a refused open must not modify the ledger");
     }
+
+    // A covered torn append: a trace purge whose record is still in wal/, cut to its header and
+    // 3 body bytes. The open rebuilds the frame and keeps both erasures.
+    fs::write(&path, &committed)?;
     let db = f.open()?;
     db.purge_trace(&f.spans[1].trace_id)?;
     drop(db);
+    assert!(wal_dir_has_record(&f.root.join("data/wal"), WalRecordType::GdprPurgeTrace)?);
+    let with_trace = fs::read(&path)?;
+    assert!(with_trace.starts_with(&committed) && with_trace.len() == committed.len() + frame.len());
+    fs::write(&path, &with_trace[..committed.len() + 8 + 3])?;
     let db = f.open()?;
+    // Plaintext, one record per kind: the snapshot rewrite reproduces the appended bytes.
+    assert_eq!(fs::read(&path)?, with_trace);
     db.restore_from_tape(tape)?;
     check_live(&db, &f.spans[3..4])
 }
@@ -440,17 +478,39 @@ fn upgrade_imports_archived_purges_but_keeps_post_purge_rows() -> Result<()> {
     check_live(&db, &[f.spans[1].clone(), f.spans[3].clone(), later])
 }
 
-fn wal_dir_has_span_delete(dir: &Path) -> Result<bool> {
-    use trajectdb::storage::wal::{list_wal_segments, read_wal_segment_entries, WalRecordType};
+fn wal_dir_has_record(dir: &Path, record_type: WalRecordType) -> Result<bool> {
     for (_, path) in list_wal_segments(dir)? {
         if read_wal_segment_entries(&path)?
             .iter()
-            .any(|e| e.record_type == WalRecordType::SpanDelete)
+            .any(|e| e.record_type == record_type)
         {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn wal_dir_has_span_delete(dir: &Path) -> Result<bool> {
+    wal_dir_has_record(dir, WalRecordType::SpanDelete)
+}
+
+/// Simulate `wal_archive/` pruning: remove the archived WAL segments that hold a `record_type`
+/// record, or every archived segment when `all` (sealed segments cannot be read without the
+/// key). Returns the number removed. Never sets the process-wide `TRAJECTDB_WAL_ARCHIVE_MAX_*`
+/// variables, which other tests in the same process would see.
+fn prune_archived_wal(data: &Path, record_type: WalRecordType, all: bool) -> Result<usize> {
+    let mut removed = 0;
+    for (_, path) in list_wal_segments(&data.join("wal_archive"))? {
+        if all
+            || read_wal_segment_entries(&path)?
+                .iter()
+                .any(|e| e.record_type == record_type)
+        {
+            fs::remove_file(path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// A refused open must name the tape purge ledger, so an unrelated open failure cannot pass.
@@ -688,13 +748,13 @@ fn torn_tail_ledger_recovers_span_delete_and_user_purge_while_rejecting_mid_file
     Ok(())
 }
 
-// A full-length final frame with a bad CRC or a corrupt length is media damage, not a
-// torn append. So is a plaintext final frame whose length was raised to another in-range
-// value: every plaintext record has the same length, and a cut would drop the erasure once
-// wal_archive pruned its record. Once a flush has moved the purge record into wal_archive,
-// the open must fail and leave the ledger byte-for-byte unchanged, or a later tape restore
-// would bring the erased rows back. An all-zero or truncated tail is repaired instead and
-// backfilled from the archive.
+// A full-length final frame with a bad CRC that does not end in a zero run (a flipped byte) or
+// a corrupt length is media damage, not a torn append. So is a plaintext final frame whose
+// length was raised to another in-range value: every plaintext record has the same length.
+// These fail closed even while the purge record is in wal_archive, and the ledger stays
+// byte-for-byte unchanged, or a later tape restore could bring the erased rows back. A torn
+// body (header, first body bytes, zeros up to the frame length) is a torn append instead; see
+// torn_body_with_archived_wal_record_recovers.
 #[test]
 fn damaged_final_frame_with_archived_wal_record_fails_closed() -> Result<()> {
     for damage in ["crc", "length", "length_in_range"] {
@@ -742,6 +802,246 @@ fn damaged_final_frame_with_archived_wal_record_fails_closed() -> Result<()> {
         check_live(&db, &[f.spans[3].clone(), f.spans[4].clone()])?;
     }
     Ok(())
+}
+
+// A crash after the final frame's header and first 10 body bytes reached disk, with zeros up to
+// the frame's length: the header is not zero and the CRC32C fails, but the frame ends in a zero
+// run reaching EOF, so it is a torn append. Its purge record is in wal_archive on a database
+// that already finished its archive import, and the surviving bytes match it, so a writable open
+// rebuilds the frame and keeps both erasures. A read-only open still refuses it.
+#[test]
+fn torn_body_with_archived_wal_record_recovers() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.seed()?;
+    let tape = f.root.join("archived_torn_body.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    let ledger = f.root.join("data/segments/tape_purges.ledger");
+    let before = fs::read(&ledger)?;
+    db.query(&format!(
+        "DELETE FROM spans WHERE trace_id = '{}'",
+        f.spans[1].trace_id.to_hex()
+    ))?;
+    db.query("DELETE FROM spans WHERE user_id = 'alice'")?;
+    // This flush checkpoints both purge records into wal_archive.
+    db.ingest_spans(f.spans[4..].to_vec())?;
+    db.flush()?;
+    drop(db);
+    assert!(!wal_dir_has_span_delete(&f.root.join("data/wal"))?, "delete still in active WAL");
+    assert!(wal_dir_has_span_delete(&f.root.join("data/wal_archive"))?, "delete not archived");
+    let intact = fs::read(&ledger)?;
+    assert!(intact.starts_with(&before) && intact.len() > before.len());
+    let frame = (intact.len() - before.len()) / 2;
+    let last = intact.len() - frame;
+    let mut damaged = intact.clone();
+    damaged[last + 8 + 10..].fill(0);
+    fs::write(&ledger, &damaged)?;
+    let ro = DbConfig::new(f.root.join("data")).with_read_only(true);
+    assert_ledger_refused(TrajectDb::open(ro), "read-only open of a torn body");
+    assert_eq!(fs::read(&ledger)?, damaged);
+    let db = f.open()?;
+    // Rebuilt as a snapshot (frames in kind order), so compare the length, not the bytes.
+    assert_eq!(fs::read(&ledger)?.len(), intact.len());
+    db.restore_from_tape(&tape)?;
+    let live = [f.spans[3].clone(), f.spans[4].clone()];
+    check_live(&db, &live)?;
+    drop(db);
+    check_live(&f.open()?, &live)
+}
+
+// The filed scenario: DELETE USER, then a crash after the ledger frame's header and first 10 body
+// bytes reached disk, the rest of the frame zero. The purge record is still in wal/, so a
+// writable open rebuilds the frame and the erasure survives a tape restore.
+#[test]
+fn torn_body_crash_with_record_in_wal_recovers() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.seed()?;
+    let tape = f.root.join("torn_body.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    let ledger = f.root.join("data/segments/tape_purges.ledger");
+    let before = fs::read(&ledger)?;
+    db.query("DELETE USER 'alice'")?;
+    drop(db);
+    assert!(wal_dir_has_record(&f.root.join("data/wal"), WalRecordType::GdprPurgeUser)?);
+    let intact = fs::read(&ledger)?;
+    assert!(intact.starts_with(&before) && intact.len() > before.len());
+    let last = before.len();
+    let mut damaged = intact.clone();
+    damaged[last + 8 + 10..].fill(0);
+    fs::write(&ledger, &damaged)?;
+    let db = f.open()?;
+    // Plaintext, one record: the snapshot rewrite reproduces the full frame.
+    assert_eq!(fs::read(&ledger)?, intact);
+    db.restore_from_tape(&tape)?;
+    check_live(&db, &[f.spans[1].clone(), f.spans[3].clone()])
+}
+
+// Rule (d): on a plaintext ledger the torn frame's surviving bytes must match a target that
+// retained WAL notes and the ledger lacks. Here alice's purge record is still in wal/ and the
+// ledger lacks it, but the torn frame names another digest, a frame for an identifier that was
+// never purged. The open refuses and leaves the bytes as found.
+#[test]
+fn torn_body_matching_no_missing_target_fails_closed() -> Result<()> {
+    let f = Fixture::new()?;
+    let db = f.seed()?;
+    let tape = f.root.join("mismatch.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    let ledger = f.root.join("data/segments/tape_purges.ledger");
+    let before = fs::read(&ledger)?;
+    db.query("DELETE USER 'alice'")?;
+    drop(db);
+    let intact = fs::read(&ledger)?;
+    assert!(intact.starts_with(&before) && intact.len() > before.len());
+    let last = before.len();
+    let mut damaged = intact.clone();
+    // The first digest byte of the record, then zeros after the first 10 body bytes.
+    damaged[last + 8 + 1] ^= 0xff;
+    damaged[last + 8 + 10..].fill(0);
+    fs::write(&ledger, &damaged)?;
+    let Err(err) = f.open() else {
+        panic!("a torn frame that matches no missing target must fail closed");
+    };
+    assert!(err.to_string().contains("not covered by retained WAL"), "{err}");
+    assert_eq!(fs::read(&ledger)?, damaged, "a refused open must not modify the ledger");
+    // Positive control: the intact ledger opens and keeps alice erased.
+    fs::write(&ledger, &intact)?;
+    let db = f.open()?;
+    db.restore_from_tape(&tape)?;
+    check_live(&db, &[f.spans[1].clone(), f.spans[3].clone()])
+}
+
+// Once wal_archive pruning has removed a purge record, nothing shows that a damaged final frame
+// was that record's torn append rather than lost data. Every damaged shape then fails the
+// writable open with an error naming the missing WAL coverage and the ledger as found, instead
+// of cutting the frame and silently dropping the erasure. A read-only open refuses too, and the
+// intact ledger still opens and keeps the erasure.
+#[test]
+fn pruned_wal_damaged_final_frame_fails_closed() -> Result<()> {
+    for encrypted in [false, true] {
+        let shapes: &[&str] = if encrypted {
+            &["zero_frame", "past_eof"]
+        } else {
+            &["zero_frame", "short_header", "past_eof", "torn_body"]
+        };
+        for &damage in shapes {
+            let f = Fixture::new()?;
+            let data = f.root.join("data");
+            let mut cfg = DbConfig::new(&data);
+            cfg.copy_allowed_dir = Some(f.root.clone());
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            if encrypted {
+                cfg.encryption_key = Some([0x5a; 32]);
+            }
+            let db = TrajectDb::open(cfg.clone())?;
+            db.ingest_spans(f.spans[..4].to_vec())?;
+            db.query("FLUSH")?;
+            let tape = f.root.join("pruned.ttape");
+            db.archive_to_tape(&tape, None, true)?;
+            let ledger = data.join("segments/tape_purges.ledger");
+            let before = fs::read(&ledger)?;
+            db.query("DELETE USER 'alice'")?;
+            db.ingest_spans(f.spans[4..].to_vec())?;
+            // This flush checkpoints the purge record into wal_archive.
+            db.flush()?;
+            drop(db);
+            if !encrypted {
+                assert!(
+                    !wal_dir_has_record(&data.join("wal"), WalRecordType::GdprPurgeUser)?,
+                    "{damage}: purge still in active WAL"
+                );
+            }
+            // Sealed archive segments cannot be read here, so the encrypted run removes them
+            // all; the refusal below then shows the record is gone.
+            assert!(
+                prune_archived_wal(&data, WalRecordType::GdprPurgeUser, encrypted)? > 0,
+                "{damage}: purge not archived"
+            );
+            assert!(data.join("segments/tape_purges.span_delete_backfilled").try_exists()?);
+            let intact = fs::read(&ledger)?;
+            assert!(intact.starts_with(&before) && intact.len() > before.len());
+            let last = before.len();
+            let mut damaged = intact.clone();
+            match damage {
+                "zero_frame" => damaged[last..].fill(0),
+                "short_header" => damaged.truncate(last + 5),
+                "past_eof" => damaged.truncate(intact.len() - 5),
+                _ => damaged[last + 8 + 10..].fill(0),
+            }
+            fs::write(&ledger, &damaged)?;
+            let Err(err) = TrajectDb::open(cfg.clone()) else {
+                panic!("{damage} (encrypted={encrypted}): an uncovered damaged frame must fail closed");
+            };
+            assert!(
+                err.to_string().contains("not covered by retained WAL"),
+                "{damage} (encrypted={encrypted}): {err}"
+            );
+            assert_eq!(fs::read(&ledger)?, damaged, "{damage}: a refused open must not modify the ledger");
+            assert_ledger_refused(
+                TrajectDb::open(cfg.clone().with_read_only(true)),
+                "read-only open of a damaged final frame",
+            );
+            assert_eq!(fs::read(&ledger)?, damaged);
+
+            // Positive control: the intact ledger opens and keeps alice erased for tape restore.
+            fs::write(&ledger, &intact)?;
+            let db = TrajectDb::open(cfg)?;
+            db.restore_from_tape(&tape)?;
+            check_live(&db, &[f.spans[1].clone(), f.spans[3].clone(), f.spans[4].clone()])?;
+        }
+    }
+    Ok(())
+}
+
+// With database encryption every sealed frame of a ledger has one length, so an encrypted final
+// frame whose length was raised to another in-range value is damage too. Cutting it would drop
+// the erasure once wal_archive pruned its record, so the open must fail and leave the ledger
+// byte-for-byte unchanged. A torn append keeps its true sealed length and is still cut
+// (encrypted_tape_purges_survive_reopen).
+#[test]
+fn encrypted_final_frame_with_raised_in_range_length_fails_closed() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut cfg = DbConfig::new(f.root.join("data"));
+    cfg.copy_allowed_dir = Some(f.root.clone());
+    cfg.auto_sketch_embeddings = false;
+    cfg.async_secondary_indexing = false;
+    cfg.encryption_key = Some([0x5a; 32]);
+    let db = TrajectDb::open(cfg.clone())?;
+    db.ingest_spans(f.spans[..4].to_vec())?;
+    db.query("FLUSH")?;
+    let tape = f.root.join("encrypted_archived_wal.ttape");
+    db.archive_to_tape(&tape, None, true)?;
+    let ledger = f.root.join("data/segments/tape_purges.ledger");
+    let before = fs::read(&ledger)?;
+    db.query(&format!(
+        "DELETE FROM spans WHERE trace_id = '{}'",
+        f.spans[1].trace_id.to_hex()
+    ))?;
+    db.query("DELETE FROM spans WHERE user_id = 'alice'")?;
+    // This flush checkpoints both purge records into wal_archive.
+    db.ingest_spans(f.spans[4..].to_vec())?;
+    db.flush()?;
+    drop(db);
+    let intact = fs::read(&ledger)?;
+    assert!(intact.starts_with(&before) && intact.len() > before.len());
+    let frame = (intact.len() - before.len()) / 2;
+    let last = intact.len() - frame;
+    let body = u32::from_le_bytes(intact[last..last + 4].try_into().unwrap());
+    assert_eq!(body as usize + 8, frame, "both appended frames have one sealed length");
+    assert!(trajectdb::crypto::aead::is_aead_envelope(&intact[last + 8..]));
+    let mut damaged = intact.clone();
+    damaged[last..last + 4].copy_from_slice(&(body + 256).to_le_bytes());
+    fs::write(&ledger, &damaged)?;
+    let err = TrajectDb::open(cfg.clone())
+        .err()
+        .expect("an encrypted final frame with a raised in-range length must fail closed");
+    assert!(err.to_string().contains("tape purge ledger"), "{err}");
+    assert_eq!(fs::read(&ledger)?, damaged, "a failed open must not modify the ledger");
+
+    // The intact ledger still opens and keeps both erasures for tape restore.
+    fs::write(&ledger, &intact)?;
+    let db = TrajectDb::open(cfg)?;
+    db.restore_from_tape(&tape)?;
+    check_live(&db, &[f.spans[3].clone(), f.spans[4].clone()])
 }
 
 /// Key ID of the first sealed record in a tape purge ledger image (8-byte magic, then a

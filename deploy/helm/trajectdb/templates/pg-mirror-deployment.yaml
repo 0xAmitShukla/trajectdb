@@ -7,6 +7,29 @@
 {{- end }}
 {{- $full := include "trajectdb.fullname" . -}}
 {{- $targetCaSecret := .Values.pgMirror.targetCaSecret | default .Values.tls.existingSecret -}}
+{{- /* The checkpoint and the transaction spill files share /var/run/trajectdb. On emptyDir the
+       volume has a size limit, so the kubelet evicts the Pod with a stated reason before the
+       mirror meets a full disk, and one transaction's spill ceiling must fit under that limit. */}}
+{{- $spill := .Values.pgMirror.spill | default dict -}}
+{{- $spillPersist := dig "persistence" "enabled" false $spill -}}
+{{- $spillLimitMb := int64 (dig "sizeLimitMb" 8192 $spill) -}}
+{{- $maxSpillMb := int64 (.Values.pgMirror.maxTxSpillMb | default 4096) -}}
+{{- if and (not $spillPersist) (le $spillLimitMb 0) -}}
+{{- fail "pgMirror.spill.sizeLimitMb must be a positive number of MiB" -}}
+{{- end -}}
+{{- if and (not $spillPersist) (ge $maxSpillMb $spillLimitMb) -}}
+{{- fail (printf "pgMirror.maxTxSpillMb (%d) must be smaller than pgMirror.spill.sizeLimitMb (%d): one spilled transaction plus the checkpoint must fit in the spill volume; raise pgMirror.spill.sizeLimitMb or enable pgMirror.spill.persistence" $maxSpillMb $spillLimitMb) -}}
+{{- end -}}
+{{- /* An emptyDir spill volume uses node disk, so request that much ephemeral storage unless the
+       user set the request. A spill volume on a PersistentVolumeClaim reserves no node disk. */}}
+{{- $mirrorResources := deepCopy (.Values.pgMirror.resources | default dict) -}}
+{{- if not $spillPersist -}}
+{{- $mirrorRequests := get $mirrorResources "requests" | default dict -}}
+{{- if not (hasKey $mirrorRequests "ephemeral-storage") -}}
+{{- $_ := set $mirrorRequests "ephemeral-storage" (printf "%dMi" $spillLimitMb) -}}
+{{- end -}}
+{{- $_ := set $mirrorResources "requests" $mirrorRequests -}}
+{{- end -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -27,6 +50,26 @@ spec:
     - name: health
       port: {{ .Values.pgMirror.metricsPort | default 8082 }}
       targetPort: {{ .Values.pgMirror.metricsPort | default 8082 }}
+{{- if $spillPersist }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $full }}-pg-mirror-spill
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "trajectdb.commonLabels" . | nindent 4 }}
+    app: {{ $full }}-pg-mirror
+    app.kubernetes.io/component: pg-mirror
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with (dig "persistence" "storageClass" "" $spill) }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ dig "persistence" "size" "16Gi" $spill | quote }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -241,7 +284,7 @@ spec:
             periodSeconds: 15
             failureThreshold: 3
           resources:
-            {{- toYaml .Values.pgMirror.resources | nindent 12 }}
+            {{- toYaml $mirrorResources | nindent 12 }}
           volumeMounts:
             {{- if .Values.objectStore.caSecret }}
             {{- include "trajectdb.objectStoreCaMount" . | nindent 12 }}
@@ -275,7 +318,13 @@ spec:
         {{- include "trajectdb.objectStoreCaVolume" . | nindent 8 }}
         {{- end }}
         - name: runtime
-          emptyDir: {}
+          {{- if $spillPersist }}
+          persistentVolumeClaim:
+            claimName: {{ $full }}-pg-mirror-spill
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ printf "%dMi" $spillLimitMb | quote }}
+          {{- end }}
         - name: tmp
           emptyDir: {}
         {{- if .Values.tls.enabled }}

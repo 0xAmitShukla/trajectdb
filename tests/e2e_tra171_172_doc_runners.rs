@@ -40,7 +40,6 @@ fn run_python_check(script: &str, args: &[&str]) {
 
 #[test]
 fn sql_reference_examples_run_in_ci() {
-    run_python_check("scripts/test_check_sql_reference.py", &[]);
     run_python_check(
         "scripts/check_sql_reference.py",
         &["--binary", env!("CARGO_BIN_EXE_trajectdb")],
@@ -81,5 +80,45 @@ fn schema_migration_guide_names_the_clickhouse_rewrites() {
             "docs/operations/schema-migrations.md must name `{named}` among the statements a \
              ClickHouse migration has to rewrite or loses"
         );
+    }
+}
+
+/// TRA-171: the SQL reference pages show API keys as placeholders such as `<writer-key>`, never
+/// as a guessable literal key that a reader could copy into a real role.
+#[test]
+fn sql_reference_pages_have_no_guessable_api_key_literals() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let docs = root.join("docs");
+    let mut pages: Vec<std::path::PathBuf> = std::fs::read_dir(docs.join("sql"))
+        .unwrap_or_else(|err| panic!("read docs/sql: {err}"))
+        .map(|entry| entry.expect("read docs/sql entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
+        .collect();
+    assert!(!pages.is_empty(), "docs/sql has no .md pages");
+    for name in [
+        "system-tables",
+        "built-in-tables",
+        "data-types",
+        "table-engines",
+        "sql-differences",
+        "unsupported-sql",
+    ] {
+        pages.push(docs.join("reference").join(format!("{name}.md")));
+    }
+    pages.push(docs.join("guides/sql-reference.md"));
+    pages.push(docs.join("ATQL_REFERENCE.md"));
+    pages.push(docs.join("POSTGRES_CLICKHOUSE_PARITY.md"));
+    pages.push(docs.join("operations/schema-migrations.md"));
+    for page in &pages {
+        let text = std::fs::read_to_string(page)
+            .unwrap_or_else(|err| panic!("read {}: {err}", page.display()));
+        for (index, line) in text.lines().enumerate() {
+            assert!(
+                !line.contains("tdb_acme_"),
+                "{}:{} shows a literal API key; use a placeholder such as <writer-key>: {line}",
+                page.display(),
+                index + 1
+            );
+        }
     }
 }

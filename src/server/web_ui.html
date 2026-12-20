@@ -44,6 +44,8 @@
   <h1><span>TrajectDB</span> &middot; AI Agent Telemetry &amp; Eval Observatory</h1>
   <div class="row" style="margin:0">
     <span class="badge" id="engineBadge">Zero-Dependency Rust · Sharded · RL · Memory · Robotics</span>
+    <span class="badge err hidden" id="authStatus" role="alert"></span>
+    <input id="apiKeyInput" type="password" placeholder="API key (session only)" autocomplete="off" aria-label="API key" oninput="persistApiKey()" style="width:190px" />
     <button class="secondary" onclick="refreshAll()">Refresh</button>
     <button class="secondary" onclick="compactDb()">Compact</button>
   </div>
@@ -66,14 +68,6 @@
     <button class="secondary" onclick="setQ('DESCRIBE observations')">Describe Columns</button>
   </div>
   <div id="acBar" class="row" style="margin:0 0 10px 0;gap:6px"></div>
-  <div id="savedSearchRow" class="row" style="margin:0 0 10px 0;gap:6px;flex-wrap:wrap;align-items:center">
-    <input id="savedSearchName" placeholder="Saved search name..." style="min-width:190px" />
-    <button id="saveSearchBtn" class="secondary" type="button">Save Search</button>
-    <select id="savedSearchSelect" aria-label="Saved Searches" style="min-width:210px;background:#0f1628;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px"></select>
-    <button id="openSearchBtn" class="secondary" type="button">Open Saved</button>
-    <button id="deleteSearchBtn" class="secondary" type="button">Delete</button>
-    <span style="color:var(--muted);font-size:11px">Saved searches persist browser-locally per origin (not shared across users/devices).</span>
-  </div>
   <textarea id="sqlInput" rows="4">SELECT trace_id, agent_name, experiment_id, span_count, duration_ms, cost_usd, error_count, anomalies FROM traces ORDER BY cost_usd DESC LIMIT 25</textarea>
   <div class="row">
     <button class="primary" onclick="runQuery()">Run Query</button>
@@ -137,8 +131,65 @@ function showTab(name, btn) {
 }
 function setQ(q) { document.getElementById('sqlInput').value = q; runQuery(); }
 
+const API_KEY_STORAGE = 'trajectdb-api-key';
+
+function readStoredApiKey() {
+  try {
+    return sessionStorage.getItem(API_KEY_STORAGE) || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function persistApiKey() {
+  const key = document.getElementById('apiKeyInput').value.trim();
+  try {
+    if (key) sessionStorage.setItem(API_KEY_STORAGE, key);
+    else sessionStorage.removeItem(API_KEY_STORAGE);
+  } catch (_) {
+    // Private browsing and blocked storage should not prevent the console from loading.
+  }
+}
+
+function showAuthError() {
+  const status = document.getElementById('authStatus');
+  status.textContent = 'API key required/invalid. Enter a valid key above.';
+  status.classList.remove('hidden');
+}
+
+function clearAuthError() {
+  document.getElementById('authStatus').classList.add('hidden');
+}
+
+function currentApiKey() {
+  const input = document.getElementById('apiKeyInput');
+  return input ? input.value.trim() : readStoredApiKey();
+}
+
+function apiFetch(input, init = {}) {
+  const headers = new Headers(init.headers || {});
+  const key = currentApiKey();
+  if (key) {
+    headers.set('X-API-Key', key);
+    try {
+      sessionStorage.setItem(API_KEY_STORAGE, key);
+    } catch (_) {
+      // Private browsing and blocked storage should not prevent requests without a key.
+    }
+  }
+  return fetch(input, {...init, headers}).then(r => {
+    if (r.status === 401 || r.status === 403) showAuthError();
+    else if (r.ok) clearAuthError();
+    return r;
+  });
+}
+
 async function loadStats() {
-  const r = await fetch('/api/v1/stats');
+  const r = await apiFetch('/api/v1/stats');
+  if (!r.ok) {
+    document.getElementById('statsGrid').innerHTML = '';
+    return;
+  }
   const s = await r.json();
   const cards = [
     ['Traces / Spans', `${s.total_traces} / ${s.total_spans}`, `${s.columnar_segments} .tseg segs`],
@@ -157,7 +208,7 @@ let lastExplicitReadQuery = null;
 async function executeQuery(q, { readOnly = false, recordExplicit = false } = {}) {
   const headers = {'Content-Type':'application/json'};
   if (readOnly) headers['X-TrajectDB-Read-Only'] = '1';
-  const r = await fetch('/api/v1/query', { method: 'POST', headers, body: JSON.stringify({query: q}) });
+  const r = await apiFetch('/api/v1/query', { method: 'POST', headers, body: JSON.stringify({query: q}) });
   const d = await r.json();
   if (d.error) {
     if (recordExplicit && !readOnly) lastExplicitReadQuery = null;
@@ -210,8 +261,8 @@ async function inspectTrace() {
   const view = document.getElementById('traceView');
   try {
     const [tr, ca] = await Promise.all([
-      fetch(`/api/v1/traces/${enc}/tree`).then(r => r.json()),
-      fetch(`/api/v1/traces/${enc}/cache`).then(r => r.json()),
+      apiFetch(`/api/v1/traces/${enc}/tree`).then(r => r.json()),
+      apiFetch(`/api/v1/traces/${enc}/cache`).then(r => r.json()),
     ]);
     view.innerHTML =
       `<h3>Execution Tree &amp; Critical Path</h3><pre>${escapeHtml(traceTreeText(tr))}</pre>` +
@@ -264,7 +315,7 @@ async function createReplay() {
   const tid = document.getElementById('traceIdInput').value.trim();
   const step = document.getElementById('replayStepInput').value || 1;
   if (!tid) return;
-  const r = await fetch(`/api/v1/replay/${encodeURIComponent(tid)}/${encodeURIComponent(step)}`, { method: 'POST', headers: {'Content-Type':'application/json'} }).then(r => r.json());
+  const r = await apiFetch(`/api/v1/replay/${encodeURIComponent(tid)}/${encodeURIComponent(step)}`, { method: 'POST', headers: {'Content-Type':'application/json'} }).then(r => r.json());
   document.getElementById('traceView').innerHTML = `<h3>Forkable Replay Plan (Step ${escapeHtml(step)})</h3><pre>${escapeHtml(JSON.stringify(r, null, 2))}</pre>`;
 }
 
@@ -272,7 +323,7 @@ async function runDiff() {
   const exp_a = document.getElementById('expA').value.trim();
   const exp_b = document.getElementById('expB').value.trim();
   const metric = document.getElementById('diffMetric').value.trim() || 'correctness';
-  const r = await fetch('/api/v1/experiments/diff', {
+  const r = await apiFetch('/api/v1/experiments/diff', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({exp_a, exp_b, metric})
   }).then(r => r.json());
@@ -281,7 +332,7 @@ async function runDiff() {
 
 async function runHybrid() {
   const query = document.getElementById('hybridQuery').value.trim();
-  const r = await fetch('/api/v1/search/hybrid', {
+  const r = await apiFetch('/api/v1/search/hybrid', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({query, limit: 15})
   }).then(r => r.json());
@@ -289,7 +340,7 @@ async function runHybrid() {
 }
 
 async function runClusters() {
-  const r = await fetch('/api/v1/failures/cluster', {
+  const r = await apiFetch('/api/v1/failures/cluster', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({k: 3})
   }).then(r => r.json());
@@ -297,7 +348,7 @@ async function runClusters() {
 }
 
 async function compactDb() {
-  const r = await fetch('/api/v1/admin/compact', { method: 'POST', headers: {'Content-Type':'application/json'} });
+  const r = await apiFetch('/api/v1/admin/compact', { method: 'POST', headers: {'Content-Type':'application/json'} });
   const d = await r.json().catch(() => null);
   if (!r.ok || (d && d.error)) {
     const msg = (d && d.error) ? d.error : `HTTP ${r.status}`;
@@ -340,7 +391,7 @@ document.getElementById('acBar').addEventListener('click', (e) => {
 
 async function runAutocomplete() {
   const q = document.getElementById('acInput').value.trim();
-  const r = await fetch(`/api/v1/autocomplete?prefix=${encodeURIComponent(q)}&limit=8`).then(x => x.json()).catch(() => null);
+  const r = await apiFetch(`/api/v1/autocomplete?prefix=${encodeURIComponent(q)}&limit=8`).then(x => x.json()).catch(() => null);
   if (!r) return;
   const chips = [];
   for (const t of (r.tables || []).slice(0, 4)) chips.push(`<span class="pill" style="cursor:pointer" data-ac-token="${escapeHtml(t)}">table: <b>${escapeHtml(t)}</b></span>`);
@@ -350,92 +401,6 @@ async function runAutocomplete() {
   document.getElementById('acBar').innerHTML = chips.join('');
 }
 
-const SAVED_SEARCHES_KEY = "tdb_ui_saved_searches";
-const MAX_SAVED_SEARCHES = 60;
-
-function readSavedSearches() {
-  try {
-    const raw = localStorage.getItem(SAVED_SEARCHES_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed.filter(x => x && typeof x.name === "string" && typeof x.query === "string") : [];
-  } catch (_) {
-    return [];
-  }
-}
-
-function writeSavedSearches(items) {
-  try {
-    localStorage.setItem(SAVED_SEARCHES_KEY, JSON.stringify(items.slice(0, MAX_SAVED_SEARCHES)));
-  } catch (_) {}
-}
-
-function renderSavedSearches(selectedName = "") {
-  const sel = document.getElementById("savedSearchSelect");
-  if (!sel) return;
-  const items = readSavedSearches();
-  sel.innerHTML = "";
-  const placeholder = document.createElement("option");
-  placeholder.value = "";
-  placeholder.textContent = items.length ? "Saved searches (" + items.length + ")" : "No saved searches yet";
-  sel.appendChild(placeholder);
-  for (const item of items) {
-    const opt = document.createElement("option");
-    opt.value = item.name;
-    opt.textContent = item.filter ? item.name + " [filter: " + item.filter + "]" : item.name;
-    if (selectedName && item.name === selectedName) opt.selected = true;
-    sel.appendChild(opt);
-  }
-}
-
-function saveCurrentSearch() {
-  const nameEl = document.getElementById("savedSearchName");
-  const name = (nameEl && nameEl.value ? nameEl.value : "").trim();
-  const sqlEl = document.getElementById("sqlInput");
-  const acEl = document.getElementById("acInput");
-  const query = (sqlEl && sqlEl.value ? sqlEl.value : "").trim();
-  const filter = (acEl && acEl.value ? acEl.value : "").trim();
-  if (!name || !query) {
-    document.getElementById("queryMeta").innerHTML = '<span class="err">Enter both a saved search name and a query.</span>';
-    return;
-  }
-  const existing = readSavedSearches().filter(x => x.name !== name);
-  existing.unshift({ name, query, filter, savedAt: new Date().toISOString() });
-  writeSavedSearches(existing);
-  renderSavedSearches(name);
-  document.getElementById("queryMeta").textContent = 'Saved search "' + name + '" locally in browser storage.';
-}
-
-function openSelectedSearch(nameOverride = null) {
-  const sel = document.getElementById("savedSearchSelect");
-  const targetName = nameOverride !== null ? nameOverride : (sel && sel.value ? sel.value : "");
-  if (!targetName) return;
-  const entry = readSavedSearches().find(x => x.name === targetName);
-  if (!entry) return;
-  document.getElementById("sqlInput").value = entry.query;
-  document.getElementById("acInput").value = entry.filter || "";
-  const nameEl = document.getElementById("savedSearchName");
-  if (nameEl) nameEl.value = entry.name;
-  runAutocomplete();
-  runQuery();
-}
-
-function deleteSelectedSearch() {
-  const sel = document.getElementById("savedSearchSelect");
-  const targetName = sel && sel.value ? sel.value : "";
-  if (!targetName) return;
-  const next = readSavedSearches().filter(x => x.name !== targetName);
-  writeSavedSearches(next);
-  renderSavedSearches();
-}
-
-document.getElementById("saveSearchBtn")?.addEventListener("click", saveCurrentSearch);
-document.getElementById("openSearchBtn")?.addEventListener("click", () => openSelectedSearch());
-document.getElementById("deleteSearchBtn")?.addEventListener("click", deleteSelectedSearch);
-document.getElementById("savedSearchSelect")?.addEventListener("change", (e) => {
-  if (e.target.value) openSelectedSearch(e.target.value);
-});
-renderSavedSearches();
-
 async function refreshAll() {
   await loadStats();
   if (lastExplicitReadQuery !== null) {
@@ -443,6 +408,7 @@ async function refreshAll() {
   }
   await runAutocomplete();
 }
+document.getElementById('apiKeyInput').value = readStoredApiKey();
 refreshAll();
 </script>
 <div id="tab-connect" class="content hidden">

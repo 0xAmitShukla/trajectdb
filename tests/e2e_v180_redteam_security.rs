@@ -1407,7 +1407,8 @@ fn test_p0_7_and_p1_3_clickhouse_tcp_low_cardinality_bomb_and_is_superuser_rls()
     for _ in 0..8 {
         let p = read_varint(&mut reader).unwrap();
         if p == 14 {
-            // Server::ProfileEvents: drain empty block (tmp_table_name + BlockInfo + ncols + nrows)
+            // Server::ProfileEvents: drain the 0-row block (tmp_table_name + BlockInfo + ncols +
+            // nrows + the sample column header)
             let _ = read_ch_string(&mut reader, 4096).unwrap();
             loop {
                 let f = read_varint(&mut reader).unwrap();
@@ -1424,8 +1425,16 @@ fn test_p0_7_and_p1_3_clickhouse_tcp_low_cardinality_bomb_and_is_superuser_rls()
                     _ => break,
                 }
             }
-            let _ = read_varint(&mut reader).unwrap(); // ncols = 0
+            let pe_cols = read_varint(&mut reader).unwrap();
             let _ = read_varint(&mut reader).unwrap(); // nrows = 0
+            for _ in 0..pe_cols {
+                let _ = read_ch_string(&mut reader, 4096).unwrap(); // name
+                let _ = read_ch_string(&mut reader, 4096).unwrap(); // type
+                if used_rev >= 54454 {
+                    let mut cs = [0u8; 1];
+                    reader.read_exact(&mut cs).unwrap();
+                }
+            }
             continue;
         }
         if p == 2 {

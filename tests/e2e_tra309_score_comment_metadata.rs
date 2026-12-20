@@ -562,3 +562,176 @@ fn tra309_score_mv_over_rationale_sees_the_plain_comment() -> Result<()> {
     assert_eq!(rows[0][1].as_i64(), Some(2), "{rows:?}");
     Ok(())
 }
+
+/// Every score `GET /api/v1/internal/shard/export_scores` returns, keyed by `score_id`.
+fn export_scores(db: &TrajectDb) -> Result<BTreeMap<String, EvalScore>> {
+    let resp = handle_request(
+        db,
+        &HttpRequest {
+            method: "GET".into(),
+            path: "/api/v1/internal/shard/export_scores".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        },
+    );
+    assert_eq!(
+        resp.status,
+        200,
+        "GET /api/v1/internal/shard/export_scores failed: {}",
+        String::from_utf8_lossy(&resp.body)
+    );
+    let v = json::parse(&String::from_utf8_lossy(&resp.body))?;
+    let rows = v
+        .get("scores")
+        .and_then(|x| x.as_array())
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    assert_eq!(v.get("count").and_then(|x| x.as_u64()), Some(rows.len() as u64));
+    let mut out = BTreeMap::new();
+    for row in &rows {
+        let sc = EvalScore::from_json(row)?;
+        out.insert(sc.score_id.clone(), sc);
+    }
+    Ok(out)
+}
+
+/// A rebalance moves scores with the shard's internal score export, which returns each score in
+/// its lossless replication form. A score scoped only by `tenant_id`, `org_id` or `workspace_id`
+/// (none has a SQL column), or carrying a comment, a non-canonical span ID and other metadata,
+/// keeps its key, scope, comment and metadata on the target shard after the coordinator imports
+/// it through `POST /api/v1/scores`. The SQL export, which the coordinator still uses for a source
+/// shard on an earlier release, loses such a scope.
+#[test]
+fn rebalance_score_export_keeps_scope_that_has_no_sql_column() -> Result<()> {
+    let src_dir = TempDir::new("export_src");
+    let dst_dir = TempDir::new("export_dst");
+    let src = TrajectDb::open(DbConfig::new(&src_dir.0))?;
+    let dst = TrajectDb::open(DbConfig::new(&dst_dir.0))?;
+    let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let scopes = [("t1", "tenant_id", "tenant-a"), ("o1", "org_id", "org-a"), ("w1", "workspace_id", "ws-a")];
+    for (id, key, value) in scopes {
+        post_scores(
+            &src,
+            &format!(
+                r#"{{"score_id":"{id}","trace_id":"{trace}","name":"correctness","value":0.9,"version_ns":5,"{key}":"{value}","comment":"checked by reviewer"}}"#
+            ),
+        );
+    }
+    post_scores(
+        &src,
+        &format!(
+            r#"{{"score_id":"p1","trace_id":"{trace}","span_id":"obs-7","name":"helpfulness","value":0.7,"version_ns":5,"project_id":"acme","session_id":"sess-1","custom_eval_config_id":"cfg-1","annotator_id":"u7","target_type":"span","comment":"looks right"}}"#
+        ),
+    );
+
+    let exported = export_scores(&src)?;
+    assert_eq!(exported.len(), 4, "{exported:?}");
+    for (id, _, value) in scopes {
+        assert_eq!(exported[id].tenant_scope(), value, "{id}: exported scope");
+    }
+
+    // The coordinator rebuilds each exported score and sends its replication form to the target.
+    let transfer: Vec<JsonValue> = exported.values().map(EvalScore::to_replication_json).collect();
+    post_scores(&dst, &JsonValue::Array(transfer).to_canonical_string());
+
+    let imported = export_scores(&dst)?;
+    assert_eq!(
+        imported.keys().collect::<Vec<_>>(),
+        exported.keys().collect::<Vec<_>>()
+    );
+    for (id, orig) in &exported {
+        let got = &imported[id];
+        assert_eq!(got.lsm_key(), orig.lsm_key(), "{id}: key on the target shard");
+        assert_eq!(got.tenant_scope(), orig.tenant_scope(), "{id}: scope");
+        assert_eq!(got.display_rationale(), orig.display_rationale(), "{id}: comment");
+        assert_eq!(got.display_span_id(), orig.display_span_id(), "{id}: span id");
+        assert_eq!(
+            got.parse_rationale_metadata(),
+            orig.parse_rationale_metadata(),
+            "{id}: metadata"
+        );
+        assert_eq!(got.value_num, orig.value_num, "{id}: value");
+    }
+    // One row per score on the target, under its scope.
+    for (id, key, value) in scopes {
+        let rows = dst
+            .query(&format!("SELECT score_id FROM scores WHERE score_id = '{id}'"))?
+            .rows;
+        assert_eq!(rows.len(), 1, "{id} ({key}={value}): {rows:?}");
+    }
+
+    // Control: the SQL column list loses a scope that has no column, so the score would land
+    // under an unscoped key.
+    let sql = src.query(
+        "SELECT score_id, trace_id, span_id, name, value_num, value_bool, value_cat, source, evaluator_version, rationale, experiment_id, dataset_item_id, created_ns, version_ns, project_id, session_id, target_type, custom_eval_config_id, annotator_id FROM scores WHERE score_id = 't1'",
+    )?;
+    assert_eq!(sql.rows.len(), 1);
+    let row: BTreeMap<String, JsonValue> = sql
+        .columns
+        .iter()
+        .cloned()
+        .zip(sql.rows[0].iter().cloned())
+        .collect();
+    let via_sql = EvalScore::from_json(&JsonValue::Object(row))?;
+    assert_ne!(via_sql.lsm_key(), exported["t1"].lsm_key());
+    Ok(())
+}
+
+/// The internal score export is not filtered by row-level security, so it refuses with 403 an
+/// admin role whose SQL reads a policy filters, instead of handing it every tenant's scores. A
+/// superuser and an admin role that no policy binds are served.
+#[test]
+fn score_export_refuses_an_admin_role_bound_by_row_level_security() -> Result<()> {
+    use trajectdb::security::{RlsPolicy, RoleDef};
+
+    let dir = TempDir::new("export_rls");
+    let db = TrajectDb::open(DbConfig::new(&dir.0))?;
+    let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+    for (id, tenant) in [("a1", "tenant-a"), ("b1", "tenant-b")] {
+        post_scores(
+            &db,
+            &format!(
+                r#"{{"score_id":"{id}","trace_id":"{trace}","name":"correctness","value":0.9,"version_ns":5,"tenant_id":"{tenant}"}}"#
+            ),
+        );
+    }
+    let role = |name: &str, superuser: bool, key: &str| RoleDef {
+        role_name: name.into(),
+        is_superuser: superuser,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: std::collections::HashSet::from(["*".to_string()]),
+        api_key: Some(key.into()),
+        created_ns: 1,
+    };
+    db.create_role(role("tenant_a_admin", false, "k-tenant-a-admin"))?;
+    db.create_policy(RlsPolicy {
+        role_name: "tenant_a_admin".into(),
+        policy_name: "tenant_a_only".into(),
+        table_name: "*".into(),
+        filter_column: "tenant_id".into(),
+        filter_value: "tenant-a".into(),
+        created_ns: 1,
+    })?;
+    db.create_role(role("unbound_admin", false, "k-unbound-admin"))?;
+    db.create_role(role("root_admin", true, "k-root-admin"))?;
+
+    let export_status = |key: &str| {
+        handle_request(
+            &db,
+            &HttpRequest {
+                method: "GET".into(),
+                path: "/api/v1/internal/shard/export_scores".into(),
+                query: String::new(),
+                headers: HashMap::from([("x-api-key".to_string(), key.to_string())]),
+                body: Vec::new(),
+            },
+        )
+        .status
+    };
+    assert_eq!(export_status("k-tenant-a-admin"), 403, "an admin bound by a policy");
+    assert_eq!(export_status("k-unbound-admin"), 200, "an admin without a policy");
+    assert_eq!(export_status("k-root-admin"), 200, "a superuser");
+    Ok(())
+}

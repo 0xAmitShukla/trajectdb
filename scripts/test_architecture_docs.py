@@ -104,10 +104,12 @@ def check_paging(url):
 
 def check_search(url):
     results = examples(url, SEARCH)
-    assert len(results) == 6, results
+    assert len(results) == 7, results
     for _, rows in results[:3]:
         assert [row["span_id"] for row in rows] == ["1122334455667788"], rows
-    assert results[-1][1] == [{"service": "worker", "error_hits": 1}]
+    # results[-2] is the custom-table SELECT, results[-1] the substring query with the ts filter.
+    assert results[-2][1] == [{"service": "worker", "error_hits": 1}], results[-2]
+    assert results[-1][1] == [{"service": "worker", "error_hits": 1}], results[-1]
     assert "spans" in request(url, "/api/v1/autocomplete?prefix=spa")["tables"]
     response = request(url, "/mcp", {
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",

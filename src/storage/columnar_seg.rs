@@ -273,25 +273,6 @@ impl Drop for SegmentDropGuard {
     }
 }
 
-/// Compaction partition key under active plain `FROM spans` Iceberg refresh watermarks.
-///
-/// Segments straddling any barrier `w` (`min_lsn <= w && max_lsn > w`) or missing segment LSN
-/// bounds while barriers are active return `None` so compaction never merges already-exported rows
-/// (`max_lsn <= w`) into a segment with `max_lsn > w` (which would bypass `min_lsn_exclusive`).
-pub(crate) fn segment_watermark_bucket(
-    min_lsn: u64,
-    max_lsn: u64,
-    barriers: &[u64],
-) -> Option<usize> {
-    if barriers.is_empty() {
-        return Some(0);
-    }
-    if max_lsn == 0 || barriers.iter().any(|&w| min_lsn <= w && max_lsn > w) {
-        return None;
-    }
-    Some(barriers.partition_point(|&w| max_lsn > w))
-}
-
 /// Segment-level statistics & min/max zonemap for predicate pushdown and segment pruning.
 #[derive(Debug, Clone)]
 pub struct SegmentZoneMap {
@@ -355,6 +336,11 @@ pub struct SegmentZoneMap {
     /// `true` on segments whose trigram/attr Bloom filters were built with Unicode case folding.
     /// Defaults to `false` on legacy segments without TLV tag 10.
     pub unicode_folded_blooms: bool,
+    /// `true` on segments whose `payload_trigram_bloom` indexes the text `input_text` reads for
+    /// each input message (`ChatMessage::effective_text`), not only its stored `content`.
+    /// Defaults to `false` on segments without TLV tag 11. Text filters that can match input
+    /// text are not pruned through the payload Bloom of such segments.
+    pub payload_bloom_effective_text: bool,
 }
 
 /// Returns `true` if `s` contains any non-ASCII character whose Unicode uppercase mapping expands
@@ -407,7 +393,11 @@ fn span_has_upper_case_expansion(sp: &Span) -> bool {
         || sp
             .input_messages
             .iter()
-            .any(|m| str_has_upper_case_expansion(&m.role) || str_has_upper_case_expansion(&m.content))
+            // The text `input_text` reads, as the payload Bloom indexes it.
+            .any(|m| {
+                str_has_upper_case_expansion(&m.role)
+                    || str_has_upper_case_expansion(&m.effective_text())
+            })
         || sp
             .attributes
             .iter()
@@ -437,6 +427,10 @@ fn span_has_offloaded_text(sp: &Span) -> bool {
 /// there are no retained integer users outside `col_user`. Rewrites of old data can still
 /// contain such rows, so index their original integers independently of attr skip limits.
 const LEGACY_USER_INDEX_TAG: u8 = 8;
+
+/// Zonemap TLV tag of [`SegmentZoneMap::payload_bloom_effective_text`] (one byte). Readers that
+/// predate it skip it, like any unknown tag.
+const PAYLOAD_EFFECTIVE_TEXT_TAG: u8 = 11;
 
 #[derive(Clone)]
 enum LegacyUserIndex {
@@ -610,6 +604,13 @@ impl SegmentZoneMap {
         }
     }
 
+    /// [`Self::may_match_payload_trigrams`] for a needle that can match input message text.
+    /// Always `true` on segments whose payload Bloom indexed only the stored `content` of input
+    /// messages (`!payload_bloom_effective_text`): `input_text` can read text from `parts` there.
+    pub fn may_match_input_text_payload_trigrams(&self, needle: &str) -> bool {
+        !self.payload_bloom_effective_text || self.may_match_payload_trigrams(needle)
+    }
+
     pub fn may_match_time_range(&self, min_ns: Option<u64>, max_ns: Option<u64>) -> bool {
         if let Some(lo) = min_ns
             && self.max_start_ns < lo {
@@ -702,6 +703,9 @@ impl SegmentZoneMap {
             &[u8::from(self.has_upper_case_expansion), UPPER_FLAG_COVERS_OFFLOADED],
             &mut out,
         );
+        // Written before tag 10, which stays the last TLV.
+        out.push(PAYLOAD_EFFECTIVE_TEXT_TAG);
+        write_bytes(&[u8::from(self.payload_bloom_effective_text)], &mut out);
         out.push(10);
         write_bytes(&[u8::from(self.unicode_folded_blooms)], &mut out);
         out
@@ -755,6 +759,7 @@ impl SegmentZoneMap {
         let mut legacy_users = LegacyUserIndex::Unknown(OnceLock::new());
         let mut has_upper_case_expansion = true;
         let mut unicode_folded_blooms = false;
+        let mut payload_bloom_effective_text = false;
         while pos < data.len() {
             let tag = data[pos];
             pos += 1;
@@ -795,6 +800,10 @@ impl SegmentZoneMap {
                 10 => {
                     let bytes = read_bytes(data, &mut pos)?;
                     unicode_folded_blooms = bytes.first().copied().unwrap_or(0) != 0;
+                }
+                PAYLOAD_EFFECTIVE_TEXT_TAG => {
+                    let bytes = read_bytes(data, &mut pos)?;
+                    payload_bloom_effective_text = bytes.first().copied().unwrap_or(0) != 0;
                 }
                 0 => break,
                 _ => {
@@ -841,6 +850,7 @@ impl SegmentZoneMap {
             shredded_attr_keys,
             has_upper_case_expansion,
             unicode_folded_blooms,
+            payload_bloom_effective_text,
         };
         Ok((zonemap, legacy_users))
     }
@@ -1801,7 +1811,9 @@ impl ColumnarSegment {
                 if payload_trigram_ok {
                     if !s.input_messages.is_empty() {
                         for msg in &s.input_messages {
-                            if !add_payload_str(&msg.content) {
+                            // Index the text `input_text` reads: for an explicit empty
+                            // `content` next to `parts`, the parts' text.
+                            if !add_payload_str(&msg.effective_text()) {
                                 payload_trigram_ok = false;
                                 break;
                             }
@@ -2159,6 +2171,7 @@ impl ColumnarSegment {
             shredded_attr_keys: shredded_attrs.shredded_key_count,
             has_upper_case_expansion,
             unicode_folded_blooms: true,
+            payload_bloom_effective_text: true,
         };
 
         // Encode trace index section + pre-computed O(1) `trace_id_hll` sketch (~6 KiB LZ4) so
@@ -3615,6 +3628,18 @@ impl ColumnarSegment {
             return Ok(());
         }
         self.check_legacy_crc()
+    }
+
+    /// `true` while this legacy segment's deferred whole-file CRC is unverified. Reads no file,
+    /// and reports a poisoned check as still pending.
+    pub(crate) fn legacy_crc_pending(&self) -> bool {
+        let Some(pending) = &self.footer.pending_legacy_crc else {
+            return false;
+        };
+        match pending.lock() {
+            Ok(expected) => expected.is_some(),
+            Err(_) => true,
+        }
     }
 
     fn check_legacy_crc(&self) -> Result<()> {
@@ -6086,6 +6111,17 @@ pub struct ColumnarStore {
     /// only once the caller's whole upgrade has succeeded, so a backup taken before the upgrade
     /// can still read them if a later step fails.
     tde_retired_cold_objects: Vec<(Arc<dyn ObjectStore>, String)>,
+    /// Keys of plaintext remote `.tseg` objects that a TDE re-encrypt replaced with sealed copies
+    /// under new keys. `MANIFEST` records them as `held_remote_tseg=` lines, which earlier
+    /// releases ignore, from the commit that names the sealed copies until the objects are
+    /// deleted. A key loaded at open means an upgrade stopped after that commit, or failed and
+    /// kept the objects. Such objects are reported at every writable open and never deleted
+    /// automatically, because a backup taken before the upgrade may still name them.
+    held_remote_deletes: Vec<String>,
+    /// Replaced plaintext remote `.tseg` object keys whose deletion started after a successful
+    /// upgrade but is not confirmed. `MANIFEST` records them as `retired_remote_tseg=` lines, so
+    /// [`Self::delete_pending_remote_segment_objects`] can finish the deletes after a crash.
+    pending_remote_deletes: Vec<String>,
 }
 
 impl ColumnarStore {
@@ -6148,6 +6184,8 @@ impl ColumnarStore {
         let mut pending_cold_purge_traces: Vec<(TraceId, u64)> = Vec::new();
         let mut legacy_manifest_deferred = false;
         let mut local_seg_fnames: Vec<String> = Vec::new();
+        let mut held_remote_deletes: Vec<String> = Vec::new();
+        let mut pending_remote_deletes: Vec<String> = Vec::new();
 
         if manifest_path.exists() {
             let content = fs::read_to_string(&manifest_path)?;
@@ -6166,6 +6204,18 @@ impl ColumnarStore {
                     {
                         pending_cold.push((parts[0].to_string(), parts[1].to_string(), sz));
                     }
+                } else if let Some(key) = line.strip_prefix("retired_remote_tseg=")
+                    && !key.is_empty()
+                {
+                    if !pending_remote_deletes.iter().any(|k| k == key) {
+                        pending_remote_deletes.push(key.to_string());
+                    }
+                } else if let Some(key) = line.strip_prefix("held_remote_tseg=")
+                    && !key.is_empty()
+                {
+                    if !held_remote_deletes.iter().any(|k| k == key) {
+                        held_remote_deletes.push(key.to_string());
+                    }
                 } else if let Some(uid) = line.strip_prefix("deferred_purge_user=") {
                     legacy_manifest_deferred = true;
                     if !uid.is_empty() {
@@ -6179,6 +6229,8 @@ impl ColumnarStore {
                 }
             }
         }
+        // A key whose delete has started is no longer held.
+        held_remote_deletes.retain(|k| !pending_remote_deletes.contains(k));
         let ((ledger_users, ledger_traces), ledger_was_encrypted) =
             load_deferred_gdpr_ledger(&dir, key_ring.as_ref())?;
         let tape_purges = TapePurges::load(&dir, key_ring.as_ref(), !read_only)?;
@@ -6252,6 +6304,8 @@ impl ColumnarStore {
             merkle_handle: None,
             compression_profile: CompressionProfile::Balanced,
             tde_retired_cold_objects: Vec::new(),
+            held_remote_deletes,
+            pending_remote_deletes,
         };
         if legacy_manifest_deferred {
             // Migrate any legacy plaintext `deferred_purge_*` entries out of `MANIFEST` into the
@@ -6506,24 +6560,30 @@ impl ColumnarStore {
     /// object is never overwritten: after `MANIFEST` names the new key it is only queued for
     /// `delete_tde_retired_cold_objects`, and on any failure before that commit the new objects
     /// are deleted and the plaintext one is left as it was. A local segment that also has a
-    /// remote copy is still overwritten under its existing object key before the commit.
+    /// remote copy is handled the same way: its sealed copy is written under a new segment id,
+    /// uploaded under a new object key with a create-only put, and its plaintext object is never
+    /// overwritten in place but retired like a cold segment's. The `MANIFEST` commit that names
+    /// the new keys also records every replaced plaintext key as held (see
+    /// [`Self::held_remote_deletes`]), so a crash before those objects are deleted leaves them
+    /// recorded and reported, never silently in the object store.
     ///
     /// Refused before anything is written while this store follows a remote `ObjectStoreManifest`
-    /// and a plaintext cold-remote segment is mounted: that shared manifest still lists the old
-    /// object, and this path does not update it.
+    /// and a plaintext segment with a remote copy (cold, or local with a remote copy) is mounted:
+    /// that shared manifest still lists the old object, and this path does not update it.
     fn reencrypt_plaintext_segments(&mut self, ring: &KeyRing) -> Result<bool> {
         type RemoteReencryptUpload = (usize, String, Arc<dyn ObjectStore>, PathBuf);
-        if self.follows_remote_manifest() && self.has_plaintext_cold_remote_segments() {
+        if self.follows_remote_manifest() && self.has_plaintext_remote_backed_segments() {
             return Err(DbError::InvalidArgument(
-                "cannot re-encrypt plaintext cold segments listed in a shared object-store manifest"
+                "cannot re-encrypt plaintext segments with a remote copy listed in a shared object-store manifest"
                     .into(),
             ));
         }
         let mut replacements: HashMap<usize, Arc<ColumnarSegment>> = HashMap::new();
         let mut remote_uploads: Vec<RemoteReencryptUpload> = Vec::new();
         let mut created_paths: Vec<PathBuf> = Vec::new();
-        // New cold-segment objects this call uploaded (deleted again if it fails before the
-        // MANIFEST commit), and the plaintext objects they replace (deleted after the commit).
+        // New remote segment objects this call uploaded, for cold segments and for local segments
+        // with a remote copy (deleted again if it fails before the MANIFEST commit), and the
+        // plaintext objects they replace (deleted after the commit).
         let mut uploaded_keys: Vec<(Arc<dyn ObjectStore>, String)> = Vec::new();
         let mut retired_keys: Vec<(Arc<dyn ObjectStore>, String)> = Vec::new();
         let mut next_id = self.next_segment_id;
@@ -6580,18 +6640,50 @@ impl ColumnarStore {
                     self.merkle_handle.as_ref(),
                     allow_mmap,
                 )?;
-                if let (Some(rkey), Some(rstore)) = (&seg.remote_key, &seg.remote_store) {
-                    let enc_bytes = fs::read(&ns.path)?;
-                    rstore.put(rkey, &enc_bytes)?;
-                    let tidx_path = tidx_path_for_segment(&ns.path);
-                    if tidx_path.exists() {
-                        let tidx_bytes = fs::read(&tidx_path)?;
-                        rstore.put(&rkey.replace(".tseg", ".tidx"), &tidx_bytes)?;
-                    }
-                    ns.remote_key = Some(rkey.clone());
-                    ns.remote_store = Some(Arc::clone(rstore));
-                }
                 created_paths.push(ns.path.clone());
+                // A local segment that also has a remote copy in an attached store. Never
+                // overwrite that copy in place: upload the sealed copy under a new key next to it
+                // with a create-only put, name the new key in `MANIFEST`, and retire the plaintext
+                // object like a cold segment's. Without an attached store the sealed local copy
+                // is kept and the stale remote pointer is dropped, as before.
+                if let (Some(rkey), Some(rstore)) = (&seg.remote_key, &seg.remote_store) {
+                    let new_name = ns.path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+                        DbError::Storage(format!(
+                            "invalid re-encrypted segment path '{}'",
+                            ns.path.display()
+                        ))
+                    })?;
+                    let new_rkey = reencrypted_remote_segment_key(rkey, new_name);
+                    let tidx_path = tidx_path_for_segment(&ns.path);
+                    let mut uploads = vec![(new_rkey.clone(), fs::read(&ns.path)?)];
+                    if tidx_path.exists() {
+                        uploads.push((tidx_key_for_segment_key(&new_rkey), fs::read(&tidx_path)?));
+                    }
+                    for (key, bytes) in uploads {
+                        match rstore.put_if_none_match(&key, &bytes) {
+                            Ok(true) => uploaded_keys.push((Arc::clone(rstore), key)),
+                            Ok(false) => {
+                                return Err(DbError::Storage(format!(
+                                    "cannot upload re-encrypted segment '{rkey}': object '{key}' already exists"
+                                )));
+                            }
+                            Err(e) => {
+                                // The put may have created the object before it failed, but the
+                                // error does not show whether the object existed before this
+                                // call. Queue it for cleanup only when it holds exactly the bytes
+                                // just uploaded: an orphaned sealed object is safer than deleting
+                                // one this call did not create.
+                                if matches!(rstore.get(&key), Ok(existing) if existing == bytes) {
+                                    uploaded_keys.push((Arc::clone(rstore), key));
+                                }
+                                return Err(e);
+                            }
+                        }
+                    }
+                    ns.remote_key = Some(new_rkey);
+                    ns.remote_store = Some(Arc::clone(rstore));
+                    retired_keys.push((Arc::clone(rstore), rkey.clone()));
+                }
                 replacements.insert(idx, Arc::new(ns));
             }
             for (idx, rkey, rstore, stage_path) in &remote_uploads {
@@ -6652,6 +6744,15 @@ impl ColumnarStore {
             return Ok(false);
         }
 
+        // Record the replaced plaintext objects as held in the same commit that names their
+        // sealed copies, so they stay recorded if the process stops before the caller's upgrade
+        // deletes them.
+        let prev_held = self.held_remote_deletes.clone();
+        for (_, key) in &retired_keys {
+            if !self.held_remote_deletes.contains(key) {
+                self.held_remote_deletes.push(key.clone());
+            }
+        }
         let mut staged_refs: Vec<&ColumnarSegment> = Vec::with_capacity(self.segments.len());
         for (idx, seg) in self.segments.iter().enumerate() {
             if let Some(new_seg) = replacements.get(&idx) {
@@ -6661,6 +6762,8 @@ impl ColumnarStore {
             }
         }
         if let Err(e) = self.commit_manifest_refs(&staged_refs, next_id) {
+            drop(staged_refs);
+            self.held_remote_deletes = prev_held;
             for (store, key) in &uploaded_keys {
                 let _ = store.delete(key);
             }
@@ -6688,25 +6791,130 @@ impl ColumnarStore {
         }
         self.segments = final_segs;
         self.next_segment_id = next_id;
-        // MANIFEST now names the new cold-segment keys. The plaintext objects they replace are
-        // deleted by `delete_tde_retired_cold_objects` once the caller's whole upgrade succeeded.
+        // MANIFEST now names the new remote segment keys and holds the plaintext objects they
+        // replace. Those are deleted by `delete_tde_retired_cold_objects` once the caller's whole
+        // upgrade succeeded.
         self.tde_retired_cold_objects.extend(retired_keys);
         Ok(true)
     }
 
-    /// Delete, best effort, the plaintext cold-segment objects (and their `.tidx` sidecars) that
-    /// TDE re-encrypts replaced (`TRA-414`). Call only after the whole upgrade has succeeded.
+    /// Delete the plaintext remote segment objects (and their `.tidx` sidecars) that TDE
+    /// re-encrypts replaced. Call only after the whole upgrade has succeeded. One `MANIFEST`
+    /// commit first turns their held keys into pending deletes, so if the process stops before
+    /// every delete is confirmed, [`Self::delete_pending_remote_segment_objects`] finishes them
+    /// at a later open. If that commit fails, nothing is deleted and the keys stay held. A key
+    /// whose delete fails stays recorded as pending.
     pub fn delete_tde_retired_cold_objects(&mut self) {
-        for (store, key) in std::mem::take(&mut self.tde_retired_cold_objects) {
-            let _ = store.delete(&key);
-            let _ = store.delete(&tidx_key_for_segment_key(&key));
+        let retired = std::mem::take(&mut self.tde_retired_cold_objects);
+        if retired.is_empty() {
+            return;
         }
+        let prev_held = self.held_remote_deletes.clone();
+        let prev_pending = self.pending_remote_deletes.clone();
+        for (_, key) in &retired {
+            self.held_remote_deletes.retain(|k| k != key);
+            if !self.pending_remote_deletes.contains(key) {
+                self.pending_remote_deletes.push(key.clone());
+            }
+        }
+        if self.commit_manifest().is_err() {
+            // A delete that failed now would be recorded nowhere. Keep the objects held.
+            self.held_remote_deletes = prev_held;
+            self.pending_remote_deletes = prev_pending;
+            self.tde_retired_cold_objects = retired;
+            return;
+        }
+        for (store, key) in &retired {
+            if delete_remote_segment_object(&**store, key) {
+                self.pending_remote_deletes.retain(|k| k != key);
+            }
+        }
+        let _ = self.commit_manifest();
     }
 
-    /// Forget the replaced plaintext cold-segment objects without deleting them, after a failed
-    /// upgrade, so a backup taken before the upgrade still finds them (`TRA-414`).
+    /// Keep the plaintext remote segment objects that TDE re-encrypts replaced, after a later
+    /// step of the caller's upgrade failed, so a backup taken before the upgrade still finds
+    /// them. They are never deleted by this store. Their keys stay recorded as held in
+    /// `MANIFEST` on purpose: plaintext objects must not stay in the object store unrecorded,
+    /// so every later writable open reports them until they are removed (see
+    /// [`Self::forget_missing_held_remote_segments`]).
     pub fn keep_tde_retired_cold_objects(&mut self) {
         self.tde_retired_cold_objects.clear();
+    }
+
+    /// Replaced plaintext remote `.tseg` object keys that `MANIFEST` records as held: a TDE
+    /// upgrade committed their sealed copies and then stopped or failed before deleting them (or
+    /// is still running). Such objects are kept, because a backup taken before the upgrade may
+    /// still name them, and this store never deletes them on its own.
+    pub fn held_remote_deletes(&self) -> &[String] {
+        &self.held_remote_deletes
+    }
+
+    /// Replaced plaintext remote `.tseg` object keys that `MANIFEST` records as pending deletion
+    /// after a successful upgrade.
+    pub fn pending_remote_deletes(&self) -> &[String] {
+        &self.pending_remote_deletes
+    }
+
+    /// Remote object keys that a segment of this store reads, mounted or still pending attach.
+    fn live_remote_segment_keys(&self) -> std::collections::HashSet<String> {
+        self.segments
+            .iter()
+            .filter_map(|s| s.remote_key.clone())
+            .chain(self.pending_cold.iter().map(|(_, key, _)| key.clone()))
+            .collect()
+    }
+
+    /// Forget held keys (see [`Self::held_remote_deletes`]) whose objects and `.tidx` sidecars
+    /// no longer exist in `store`, for example after an operator deleted them, and commit
+    /// `MANIFEST` if any was forgotten. A key that a segment of this store still reads, or whose
+    /// existence check fails, is kept. Returns how many keys stay held.
+    pub fn forget_missing_held_remote_segments(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+    ) -> Result<usize> {
+        if self.held_remote_deletes.is_empty() {
+            return Ok(0);
+        }
+        let live = self.live_remote_segment_keys();
+        let before = self.held_remote_deletes.len();
+        self.held_remote_deletes.retain(|key| {
+            live.contains(key)
+                || !matches!(store.exists(key), Ok(false))
+                || !matches!(store.exists(&tidx_key_for_segment_key(key)), Ok(false))
+        });
+        if self.held_remote_deletes.len() != before {
+            self.commit_manifest()?;
+        }
+        Ok(self.held_remote_deletes.len())
+    }
+
+    /// Finish the deletes of replaced plaintext remote `.tseg` objects (and their `.tidx`
+    /// sidecars) that `MANIFEST` still records as pending, for example after a crash inside
+    /// `delete_tde_retired_cold_objects`. A key that a segment of this store still reads is never
+    /// deleted, and its record is dropped. Returns how many keys remain pending because a delete
+    /// failed.
+    pub fn delete_pending_remote_segment_objects(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+    ) -> Result<usize> {
+        if self.pending_remote_deletes.is_empty() {
+            return Ok(0);
+        }
+        let live = self.live_remote_segment_keys();
+        let mut remaining = Vec::new();
+        for key in std::mem::take(&mut self.pending_remote_deletes) {
+            if live.contains(&key) {
+                continue;
+            }
+            if !delete_remote_segment_object(&**store, &key) {
+                remaining.push(key);
+            }
+        }
+        let left = remaining.len();
+        self.pending_remote_deletes = remaining;
+        self.commit_manifest()?;
+        Ok(left)
     }
 
     pub fn requires_encryption(&self) -> bool {
@@ -8112,82 +8320,16 @@ impl ColumnarStore {
         &mut self,
         target_rows: usize,
     ) -> Result<HotCompactionReport> {
-        self.compact_tenant_partitioned_with_report_and_barriers(target_rows, &[])
-    }
+        let target_rows = target_rows.clamp(16_384, 524_288);
+        let dedicated_thresh = (target_rows / 8).clamp(8_192, 32_768);
 
-    pub fn compact_tenant_partitioned_with_report_and_barriers(
-        &mut self,
-        target_rows: usize,
-        watermark_barriers: &[u64],
-    ) -> Result<HotCompactionReport> {
-        if !watermark_barriers.is_empty() {
-            return self
-                .compact_tenant_partitioned_by_watermark_buckets(target_rows, watermark_barriers);
-        }
-        let hot_indices: Vec<usize> = self
+        let mut hot_indices: Vec<usize> = self
             .segments
             .iter()
             .enumerate()
             .filter(|(_, s)| !s.is_cold_remote())
             .map(|(idx, _)| idx)
             .collect();
-        self.compact_tenant_partitioned_hot_indices(target_rows, hot_indices, false)
-    }
-
-    fn compact_tenant_partitioned_by_watermark_buckets(
-        &mut self,
-        target_rows: usize,
-        watermark_barriers: &[u64],
-    ) -> Result<HotCompactionReport> {
-        let mut by_bucket: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
-        for s in &self.segments {
-            if s.is_cold_remote() {
-                continue;
-            }
-            if let Some(bucket) =
-                segment_watermark_bucket(s.zonemap.min_lsn, s.zonemap.max_lsn, watermark_barriers)
-            {
-                by_bucket
-                    .entry(bucket)
-                    .or_default()
-                    .push(s.zonemap.segment_id);
-            }
-        }
-        let multi_bucket = by_bucket.len() > 1;
-        let mut total_compacted = 0usize;
-        for (_, seg_ids) in by_bucket {
-            let id_set: std::collections::HashSet<u64> = seg_ids.into_iter().collect();
-            let subset: Vec<usize> = self
-                .segments
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| id_set.contains(&s.zonemap.segment_id))
-                .map(|(idx, _)| idx)
-                .collect();
-            if subset.is_empty() {
-                continue;
-            }
-            let r = self.compact_tenant_partitioned_hot_indices(
-                target_rows,
-                subset,
-                multi_bucket || watermark_barriers.iter().any(|&w| w > 0),
-            )?;
-            total_compacted = total_compacted.saturating_add(r.compacted);
-        }
-        Ok(HotCompactionReport {
-            compacted: total_compacted,
-            fully_reconciled: false,
-        })
-    }
-
-    fn compact_tenant_partitioned_hot_indices(
-        &mut self,
-        target_rows: usize,
-        mut hot_indices: Vec<usize>,
-        force_retain_tombstones: bool,
-    ) -> Result<HotCompactionReport> {
-        let target_rows = target_rows.clamp(16_384, 524_288);
-        let dedicated_thresh = (target_rows / 8).clamp(8_192, 32_768);
         if hot_indices.is_empty() {
             return Ok(HotCompactionReport::default());
         }
@@ -8195,8 +8337,7 @@ impl ColumnarStore {
         // Keep winning tombstones when a cold remote segment is left out of this pass, or a
         // detached cold segment (contents unknown) is pending: either may hold older versions.
         let has_pending_cold = !self.pending_cold.is_empty();
-        let retain_tombstones =
-            force_retain_tombstones || hot_indices.len() < self.segments.len() || has_pending_cold;
+        let retain_tombstones = hot_indices.len() < self.segments.len() || has_pending_cold;
 
         // Pass 1: Discover exact canonical `Span::lww_tenant_scope()`
         // (`__trajectdb_rls_scope` > `project_id` > `tenant_id` > `org_id` > `workspace_id`)
@@ -8280,8 +8421,8 @@ impl ColumnarStore {
                             for (pos, &r) in row_ids.iter().enumerate() {
                                 let ri = r as usize;
                                 if ri < n && row_scope[ri].is_none() && !seg.is_row_deleted(ri) {
-                                    let s =
-                                        fcol.decompress_slice_to_string(fcol.compressed_slice(pos));
+                                    let s = fcol
+                                        .decompress_slice_to_string(fcol.compressed_slice(pos));
                                     let trimmed = s.trim();
                                     if !trimmed.is_empty() {
                                         row_scope[ri] = Some(trimmed.to_string());
@@ -8678,11 +8819,62 @@ impl ColumnarStore {
         !self.pending_cold.is_empty()
     }
 
+    /// TRA-80: open-time WAL replay of a delete must not skip a legacy segment on an unverified
+    /// zonemap or Bloom. Verifies every mounted segment whose deferred whole-file CRC32C is still
+    /// pending; the error names the file or object key. A verified segment clears its pending CRC
+    /// (check_legacy_crc), so later calls are cheap. No-op under a replicated apply.
+    pub(crate) fn verify_pending_legacy_segments_before_replay(&self) -> Result<()> {
+        for seg in &self.segments {
+            if seg.legacy_crc_pending() {
+                seg.verify_legacy_crc_before_prune()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a mounted cold-remote segment is still plaintext (written without a master key).
     pub fn has_plaintext_cold_remote_segments(&self) -> bool {
         self.segments.iter().any(|s| {
             s.is_cold_remote() && !s.key_ring.as_ref().is_some_and(KeyRing::has_master_key)
         })
+    }
+
+    /// Whether a mounted segment with a remote object copy is still plaintext: a cold-remote
+    /// segment, or a local segment that also has a remote copy (for example one whose local file
+    /// was left in place after it was tiered or published).
+    pub fn has_plaintext_remote_backed_segments(&self) -> bool {
+        self.segments.iter().any(|s| {
+            s.remote_key.is_some() && !s.key_ring.as_ref().is_some_and(KeyRing::has_master_key)
+        })
+    }
+
+    /// Bytes that a plaintext-to-TDE upgrade writes into this store's directory before it
+    /// removes the plaintext copies, and how many of those segments are cold-remote. Every
+    /// segment not sealed under a master key is rewritten as a new local file with its `.tidx`
+    /// sidecar, and a cold-remote segment's sealed copy stays on local disk until every upload
+    /// has finished. A cold-remote segment's sidecar is counted at the size of its remote
+    /// `.tidx` object, read with one size request per segment; a sidecar whose size the object
+    /// store cannot report is not counted.
+    pub(crate) fn tde_upgrade_staging_bytes(&self) -> (u64, usize) {
+        let mut bytes = 0u64;
+        let mut cold_remote = 0usize;
+        for seg in &self.segments {
+            if seg.key_ring.as_ref().is_some_and(KeyRing::has_master_key) {
+                continue;
+            }
+            bytes = bytes.saturating_add(seg.file_size_bytes);
+            if seg.is_cold_remote() {
+                cold_remote += 1;
+                if let (Some(key), Some(store)) = (&seg.remote_key, &seg.remote_store)
+                    && let Ok(Some(len)) = store.head_size(&tidx_key_for_segment_key(key))
+                {
+                    bytes = bytes.saturating_add(len);
+                }
+            } else if let Ok(meta) = fs::metadata(tidx_path_for_segment(&seg.path)) {
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+        (bytes, cold_remote)
     }
 
     /// Whether this store follows a remote `ObjectStoreManifest`, mounted or published under a
@@ -9402,6 +9594,14 @@ impl ColumnarStore {
         for (fname, rkey, sz) in &self.pending_cold {
             content.push_str(&format!("cold_seg={fname}|{rkey}|{sz}\n"));
         }
+        // Replaced plaintext remote objects a TDE upgrade has not deleted yet. Earlier releases
+        // skip these lines when they read `MANIFEST`.
+        for key in &self.pending_remote_deletes {
+            content.push_str(&format!("retired_remote_tseg={key}\n"));
+        }
+        for key in &self.held_remote_deletes {
+            content.push_str(&format!("held_remote_tseg={key}\n"));
+        }
         let tmp = self.dir.join("MANIFEST.tmp");
         let final_path = self.dir.join("MANIFEST");
         {
@@ -9657,6 +9857,14 @@ fn reencrypted_remote_segment_key(old_key: &str, stage_name: &str) -> String {
         Some((prefix, _)) => format!("{prefix}/{stage_name}"),
         None => stage_name.to_string(),
     }
+}
+
+/// Delete a replaced remote segment object and its `.tidx` sidecar. Returns `true` only when
+/// both deletes succeeded; deleting an object that is already gone succeeds.
+fn delete_remote_segment_object(store: &dyn ObjectStore, key: &str) -> bool {
+    let seg_deleted = store.delete(key).is_ok();
+    let tidx_deleted = store.delete(&tidx_key_for_segment_key(key)).is_ok();
+    seg_deleted && tidx_deleted
 }
 
 fn infer_seg_id_from_path(path: &Path) -> Option<u64> {
@@ -10083,6 +10291,106 @@ mod tests {
         assert_eq!(store.purge_user_during_replay_at_lsn("42", 3)?.1, 1);
         assert_eq!(store.segments[0].read_all_spans()?[0].user_id, "u_2");
         drop(store);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// TRA-80: open-time replay of a delete verifies every legacy segment whose whole-file
+    /// CRC32C is still pending. A damaged zonemap that still decodes (empty user and trace
+    /// Blooms) must fail the check with an error that names the file, instead of letting the
+    /// replayed delete skip the segment. The intact legacy file is the control.
+    #[test]
+    fn pending_legacy_segments_are_verified_before_replay() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tra80_pending_legacy_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let spans: Vec<Span> = (0..512u64)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let mut store = ColumnarStore::open(&dir)?;
+        let seg = store.flush_spans(&spans, 1, spans.len() as u64)?;
+        let path = seg.path.clone();
+        let offsets = seg.footer.section_offsets.clone();
+        drop(store);
+        assert!(offsets.contains_key("section_crcs"));
+        let original = fs::read(&path)?;
+
+        // Rebuild the file without its `section_crcs` directory, as written before it existed.
+        // `zonemap` replaces the zonemap section when given. The caller appends the CRC32C.
+        let legacy_body = |zonemap: Option<&[u8]>| -> Vec<u8> {
+            let mut file = original[..8].to_vec();
+            let mut footer = Vec::new();
+            let kept: Vec<(&String, &(u64, u32))> = offsets
+                .iter()
+                .filter(|(name, _)| name.as_str() != "section_crcs")
+                .collect();
+            varint::encode_u64(kept.len() as u64, &mut footer);
+            for (name, &(offset, len)) in kept {
+                let start = offset as usize;
+                let section = match zonemap {
+                    Some(zm) if name.as_str() == "zonemap" => zm,
+                    _ => &original[start..start + len as usize],
+                };
+                write_bytes(name.as_bytes(), &mut footer);
+                footer.extend_from_slice(&(file.len() as u64).to_le_bytes());
+                footer.extend_from_slice(&(section.len() as u32).to_le_bytes());
+                file.extend_from_slice(section);
+            }
+            let footer_offset = file.len() as u64;
+            file.extend_from_slice(&footer);
+            file.extend_from_slice(&footer_offset.to_le_bytes());
+            file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+            file
+        };
+
+        let (zm_offset, zm_len) = offsets["zonemap"];
+        let zm_start = zm_offset as usize;
+        let raw_zonemap = lz4::decompress(&original[zm_start..zm_start + zm_len as usize])?;
+        let mut damaged_zonemap = SegmentZoneMap::decode(&raw_zonemap)?;
+        damaged_zonemap.user_bloom = BloomFilter::with_capacity(512, 10);
+        damaged_zonemap.trace_bloom = BloomFilter::with_capacity(512, 10);
+        let damaged_section = lz4::compress(&damaged_zonemap.encode());
+
+        let mut legacy = legacy_body(None);
+        let crc = crc32c(&legacy);
+        legacy.extend_from_slice(&crc.to_le_bytes());
+        legacy.extend_from_slice(SEG_MAGIC);
+        // The damaged copy keeps the intact file's CRC32C, so only that checksum shows the edit.
+        let mut damaged = legacy_body(Some(damaged_section.as_slice()));
+        damaged.extend_from_slice(&crc.to_le_bytes());
+        damaged.extend_from_slice(SEG_MAGIC);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("segment file name")
+            .to_string();
+
+        fs::write(&path, &damaged)?;
+        {
+            let store = ColumnarStore::open(&dir)?;
+            assert_eq!(store.segments.len(), 1);
+            assert!(store.segments[0].legacy_crc_pending());
+            let msg = store
+                .verify_pending_legacy_segments_before_replay()
+                .expect_err("a damaged legacy segment must fail the check")
+                .to_string();
+            assert!(msg.contains("CRC32C mismatch"), "{msg}");
+            assert!(msg.contains(&file_name), "{msg}");
+            // A failed check stays pending, so a retry fails again.
+            assert!(store.segments[0].legacy_crc_pending());
+            assert!(store.verify_pending_legacy_segments_before_replay().is_err());
+        }
+
+        // Control: the intact legacy file passes and its pending CRC is cleared.
+        fs::write(&path, &legacy)?;
+        {
+            let store = ColumnarStore::open(&dir)?;
+            assert_eq!(store.segments.len(), 1);
+            assert!(store.segments[0].legacy_crc_pending());
+            store.verify_pending_legacy_segments_before_replay()?;
+            assert!(!store.segments[0].legacy_crc_pending());
+        }
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }
@@ -10581,6 +10889,494 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    /// A plaintext store with one segment that has both a local file and a copy at `cold/...`
+    /// in `obj_store`: the segment is tiered cold and its local file is then put back, as when an
+    /// unlink after tiering did not happen. Returns the store, the segment id, the plaintext
+    /// object key and the plaintext bytes.
+    fn local_segment_with_remote_copy(
+        dir: &Path,
+        obj_store: &Arc<dyn ObjectStore>,
+        spans: &[Span],
+    ) -> Result<(ColumnarStore, u64, String, Vec<u8>)> {
+        let mut store = ColumnarStore::open(dir)?;
+        let (seg_id, local_path) = {
+            let seg = store.flush_spans(spans, 1, spans.len() as u64)?;
+            (seg.zonemap.segment_id, seg.path.clone())
+        };
+        let plain_bytes = fs::read(&local_path)?;
+        let old_key = format!("cold/seg_{seg_id:08}.tseg");
+        obj_store.put(&old_key, &plain_bytes)?;
+        assert!(store.mark_segment_cold(seg_id, old_key.clone(), Arc::clone(obj_store))?);
+        fs::write(&local_path, &plain_bytes)?;
+        assert_eq!(store.segments.len(), 1);
+        assert!(
+            !store.segments[0].is_cold_remote(),
+            "precondition: the segment has a local file again"
+        );
+        assert!(store.has_plaintext_remote_backed_segments());
+        assert!(!store.has_plaintext_cold_remote_segments());
+        Ok((store, seg_id, old_key, plain_bytes))
+    }
+
+    /// A TDE upgrade seals a local segment that also has a remote copy under a new segment id
+    /// and uploads it under a new object key. The plaintext object keeps its key and bytes
+    /// until the retired objects are deleted, `MANIFEST` names only the new key, and every span
+    /// reads back, also after a reopen with the key ring.
+    #[test]
+    fn tde_upgrade_seals_local_segment_with_remote_copy_under_new_key() -> Result<()> {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let ring = KeyRing::new(1, [0x41; 32]);
+        let spans: Vec<Span> = (1..=3)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let (mut store, seg_id, old_key, plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+
+        store.set_key_ring(Some(ring.clone()))?;
+
+        assert_eq!(store.segments.len(), 1);
+        let new_key = store.segments[0]
+            .remote_key
+            .clone()
+            .expect("the sealed segment keeps a remote copy");
+        assert_ne!(
+            new_key, old_key,
+            "the sealed copy must not overwrite the plaintext object in place"
+        );
+        assert_ne!(store.segments[0].zonemap.segment_id, seg_id);
+        assert_eq!(
+            obj_store.get(&old_key)?,
+            plain_bytes,
+            "the plaintext object keeps its bytes until it is retired"
+        );
+        assert_eq!(obj_store.get(&new_key)?, fs::read(&store.segments[0].path)?);
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(manifest.contains(&format!("|{new_key}|")), "{manifest}");
+        assert!(!manifest.contains(&format!("|{old_key}|")), "{manifest}");
+        // The same commit records the plaintext object as held until it is deleted.
+        assert!(
+            manifest.contains(&format!("held_remote_tseg={old_key}\n")),
+            "{manifest}"
+        );
+
+        store.delete_tde_retired_cold_objects();
+        assert!(
+            !obj_store.exists(&old_key)?,
+            "the retired plaintext object is deleted after the upgrade"
+        );
+        assert!(store.held_remote_deletes().is_empty());
+        assert!(store.pending_remote_deletes().is_empty());
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(!manifest.contains("held_remote_tseg="), "{manifest}");
+        assert!(!manifest.contains("retired_remote_tseg="), "{manifest}");
+        assert_eq!(store.segments[0].read_all_spans()?.len(), spans.len());
+        drop(store);
+
+        let mut reopened = ColumnarStore::open_with_keyring(&dir, Some(ring))?;
+        reopened.attach_cold_store(Arc::clone(&obj_store))?;
+        assert_eq!(reopened.segments.len(), 1);
+        assert_eq!(reopened.segments[0].remote_key.as_deref(), Some(new_key.as_str()));
+        assert_eq!(reopened.segments[0].read_all_spans()?.len(), spans.len());
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The sealed copy of a local segment with a remote copy is uploaded with a create-only put.
+    /// When an object already holds the new key, the upgrade fails before the `MANIFEST` commit:
+    /// that object, the plaintext object and `MANIFEST` keep their bytes, the staged local file
+    /// is removed, and the store keeps its plaintext key state.
+    #[test]
+    fn tde_upgrade_never_overwrites_an_existing_object_for_a_local_segment_with_remote_copy(
+    ) -> Result<()> {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_taken_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let spans: Vec<Span> = (1..=3)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let (mut store, _seg_id, old_key, plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+        let next_id = store.next_segment_id;
+        let taken_key = format!("cold/seg_{next_id:08}.tseg");
+        obj_store.put(&taken_key, b"another object")?;
+        let manifest_before = fs::read(dir.join("MANIFEST"))?;
+
+        let err = store
+            .set_key_ring(Some(KeyRing::new(1, [0x41; 32])))
+            .expect_err("an existing object at the new key must fail the upgrade");
+        assert!(err.to_string().contains("already exists"), "unexpected error: {err}");
+
+        assert_eq!(obj_store.get(&taken_key)?, b"another object".to_vec());
+        assert_eq!(obj_store.get(&old_key)?, plain_bytes);
+        assert_eq!(fs::read(dir.join("MANIFEST"))?, manifest_before, "MANIFEST changed");
+        assert!(
+            !dir.join(format!("seg_{next_id:08}.tseg")).exists(),
+            "the staged sealed segment must be removed"
+        );
+        assert!(store.key_ring.is_none(), "the failed upgrade must keep the plaintext key ring");
+        assert!(!store.requires_encryption());
+        assert_eq!(store.segments[0].remote_key.as_deref(), Some(old_key.as_str()));
+        assert_eq!(store.segments[0].read_all_spans()?.len(), spans.len());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// In-memory object store for the TDE upgrade tests below. Create-only puts fail before
+    /// writing, create-only puts fail after writing, or deletes fail, while the matching flag is
+    /// set.
+    #[derive(Default)]
+    struct TsegTdeFaultStore {
+        inner: crate::storage::object_store::InMemoryObjectStore,
+        fail_conditional_puts: std::sync::atomic::AtomicBool,
+        fail_after_conditional_put: std::sync::atomic::AtomicBool,
+        fail_deletes: std::sync::atomic::AtomicBool,
+    }
+
+    impl ObjectStore for TsegTdeFaultStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            if self.fail_conditional_puts.load(Ordering::Acquire) {
+                return Err(DbError::Storage(format!("injected put failure for '{key}'")));
+            }
+            if self.fail_after_conditional_put.load(Ordering::Acquire) {
+                self.inner.put_if_none_match(key, data)?;
+                return Err(DbError::Storage(format!(
+                    "injected put failure after the write for '{key}'"
+                )));
+            }
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            if self.fail_deletes.load(Ordering::Acquire) {
+                return Err(DbError::Storage(format!("injected delete failure for '{key}'")));
+            }
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    /// When the upgrade stops after the `MANIFEST` commit that names the sealed copy and before
+    /// the replaced plaintext object is deleted or kept (a crash), `MANIFEST` still records that
+    /// object as held. A reopen loads the record, later commits keep it, and nothing deletes the
+    /// object. Once the object is removed by hand, the record is dropped.
+    #[test]
+    fn tde_upgrade_interrupted_after_commit_keeps_replaced_segment_object_recorded() -> Result<()>
+    {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_held_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let ring = KeyRing::new(1, [0x41; 32]);
+        let spans: Vec<Span> = (1..=3)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let (mut store, _seg_id, old_key, plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+        store.set_key_ring(Some(ring.clone()))?;
+        assert_eq!(store.held_remote_deletes().to_vec(), vec![old_key.clone()]);
+        // Neither `delete_tde_retired_cold_objects` nor `keep_tde_retired_cold_objects` runs.
+        drop(store);
+
+        let mut reopened = ColumnarStore::open_with_keyring(&dir, Some(ring.clone()))?;
+        assert_eq!(reopened.held_remote_deletes().to_vec(), vec![old_key.clone()]);
+        assert!(reopened.pending_remote_deletes().is_empty());
+        reopened.attach_cold_store(Arc::clone(&obj_store))?;
+        assert_eq!(reopened.segments[0].read_all_spans()?.len(), spans.len());
+        assert_eq!(reopened.delete_pending_remote_segment_objects(&obj_store)?, 0);
+        assert_eq!(reopened.forget_missing_held_remote_segments(&obj_store)?, 1);
+        assert_eq!(
+            obj_store.get(&old_key)?,
+            plain_bytes,
+            "a held object must not be deleted"
+        );
+        // A later commit keeps the record.
+        reopened.flush_spans(&[mk_span(TraceId::new_random(), 10, None)], 10, 10)?;
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(
+            manifest.contains(&format!("held_remote_tseg={old_key}\n")),
+            "{manifest}"
+        );
+        drop(reopened);
+
+        let mut reopened = ColumnarStore::open_with_keyring(&dir, Some(ring))?;
+        assert_eq!(reopened.held_remote_deletes().to_vec(), vec![old_key.clone()]);
+        // After the object is removed by hand, the record is dropped.
+        obj_store.delete(&old_key)?;
+        assert_eq!(reopened.forget_missing_held_remote_segments(&obj_store)?, 0);
+        assert!(reopened.held_remote_deletes().is_empty());
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(!manifest.contains("held_remote_tseg="), "{manifest}");
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// After a later step of the caller's upgrade fails, `keep_tde_retired_cold_objects` keeps
+    /// the replaced plaintext object and its held record, so it is never deleted and a reopen
+    /// still reports it.
+    #[test]
+    fn tde_upgrade_kept_segment_object_stays_recorded_as_held() -> Result<()> {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_kept_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let ring = KeyRing::new(1, [0x41; 32]);
+        let spans: Vec<Span> = (1..=3)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let (mut store, _seg_id, old_key, plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+        store.set_key_ring(Some(ring.clone()))?;
+        store.keep_tde_retired_cold_objects();
+        store.delete_tde_retired_cold_objects();
+        assert_eq!(
+            obj_store.get(&old_key)?,
+            plain_bytes,
+            "a kept plaintext object must not be deleted"
+        );
+        assert_eq!(store.held_remote_deletes().to_vec(), vec![old_key.clone()]);
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(
+            manifest.contains(&format!("held_remote_tseg={old_key}\n")),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("retired_remote_tseg="), "{manifest}");
+        drop(store);
+
+        let reopened = ColumnarStore::open_with_keyring(&dir, Some(ring))?;
+        assert_eq!(reopened.held_remote_deletes().to_vec(), vec![old_key.clone()]);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// After a successful upgrade, `delete_tde_retired_cold_objects` records the replaced object
+    /// as a pending delete before deleting it. When the delete fails, `MANIFEST` keeps that
+    /// record, and a reopen with the object store attached finishes the delete while the sealed
+    /// copy stays readable.
+    #[test]
+    fn tde_retired_segment_object_delete_survives_failure_and_reopen() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_pending_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let faulty = Arc::new(TsegTdeFaultStore::default());
+        let obj_store: Arc<dyn ObjectStore> = faulty.clone();
+        let ring = KeyRing::new(1, [0x41; 32]);
+        let spans: Vec<Span> = (1..=3)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let (mut store, _seg_id, old_key, _plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+        store.set_key_ring(Some(ring.clone()))?;
+        faulty.fail_deletes.store(true, Ordering::Release);
+        store.delete_tde_retired_cold_objects();
+        faulty.fail_deletes.store(false, Ordering::Release);
+        assert!(obj_store.exists(&old_key)?);
+        assert_eq!(store.pending_remote_deletes().to_vec(), vec![old_key.clone()]);
+        assert!(store.held_remote_deletes().is_empty());
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(
+            manifest.contains(&format!("retired_remote_tseg={old_key}\n")),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("held_remote_tseg="), "{manifest}");
+        drop(store);
+
+        let mut reopened = ColumnarStore::open_with_keyring(&dir, Some(ring))?;
+        assert_eq!(reopened.pending_remote_deletes().to_vec(), vec![old_key.clone()]);
+        assert!(reopened.held_remote_deletes().is_empty());
+        reopened.attach_cold_store(Arc::clone(&obj_store))?;
+        assert_eq!(reopened.delete_pending_remote_segment_objects(&obj_store)?, 0);
+        assert!(!obj_store.exists(&old_key)?);
+        assert!(reopened.pending_remote_deletes().is_empty());
+        let new_key = reopened.segments[0]
+            .remote_key
+            .clone()
+            .expect("the sealed segment keeps a remote copy");
+        assert!(obj_store.exists(&new_key)?, "the sealed copy must stay");
+        let manifest = fs::read_to_string(dir.join("MANIFEST"))?;
+        assert!(!manifest.contains("retired_remote_tseg="), "{manifest}");
+        assert_eq!(reopened.segments[0].read_all_spans()?.len(), spans.len());
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A create-only put that fails with an error does not show whether the object at that key
+    /// existed before. The upgrade deletes the object again only when it holds exactly the bytes
+    /// it uploaded: an object it did not create survives, and an object it did create is removed.
+    #[test]
+    fn tde_upgrade_failed_create_only_put_deletes_only_an_object_it_created() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_put_err_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let faulty = Arc::new(TsegTdeFaultStore::default());
+        let obj_store: Arc<dyn ObjectStore> = faulty.clone();
+        let spans: Vec<Span> = (1..=3)
+            .map(|i| mk_span(TraceId::new_random(), i, None))
+            .collect();
+        let (mut store, _seg_id, old_key, plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+        let next_id = store.next_segment_id;
+        let taken_key = format!("cold/seg_{next_id:08}.tseg");
+        obj_store.put(&taken_key, b"another object")?;
+        let manifest_before = fs::read(dir.join("MANIFEST"))?;
+
+        faulty.fail_conditional_puts.store(true, Ordering::Release);
+        let upgraded = store.set_key_ring(Some(KeyRing::new(1, [0x41; 32])));
+        faulty.fail_conditional_puts.store(false, Ordering::Release);
+        let err = upgraded.expect_err("the failed upload must fail the upgrade");
+        assert!(err.to_string().contains("injected put failure"), "{err}");
+        assert_eq!(
+            obj_store.get(&taken_key)?,
+            b"another object".to_vec(),
+            "an object this upgrade did not create must not be deleted"
+        );
+        assert_eq!(obj_store.get(&old_key)?, plain_bytes);
+        assert_eq!(fs::read(dir.join("MANIFEST"))?, manifest_before, "MANIFEST changed");
+        assert!(store.key_ring.is_none(), "the failed upgrade must keep the plaintext key ring");
+        assert_eq!(store.segments[0].read_all_spans()?.len(), spans.len());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+
+        // The put writes the sealed copy and then fails: that object is removed again.
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_tde_local_remote_put_err_after_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let faulty = Arc::new(TsegTdeFaultStore::default());
+        let obj_store: Arc<dyn ObjectStore> = faulty.clone();
+        let (mut store, _seg_id, old_key, plain_bytes) =
+            local_segment_with_remote_copy(&dir, &obj_store, &spans)?;
+        let manifest_before = fs::read(dir.join("MANIFEST"))?;
+        faulty.fail_after_conditional_put.store(true, Ordering::Release);
+        let upgraded = store.set_key_ring(Some(KeyRing::new(1, [0x41; 32])));
+        faulty.fail_after_conditional_put.store(false, Ordering::Release);
+        let err = upgraded.expect_err("the failed upload must fail the upgrade");
+        assert!(err.to_string().contains("after the write"), "{err}");
+        assert_eq!(
+            obj_store.list("cold/")?,
+            vec![old_key.clone()],
+            "the sealed object this upgrade wrote must be removed"
+        );
+        assert_eq!(obj_store.get(&old_key)?, plain_bytes);
+        assert_eq!(fs::read(dir.join("MANIFEST"))?, manifest_before, "MANIFEST changed");
+        assert!(store.held_remote_deletes().is_empty());
+        assert_eq!(store.segments[0].read_all_spans()?.len(), spans.len());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A store that follows a shared `ObjectStoreManifest` also refuses the TDE upgrade while a
+    /// published segment still has its local file next to the remote copy, before writing
+    /// anything: the shared manifest keeps listing the plaintext object.
+    #[test]
+    fn tde_upgrade_refuses_local_segment_with_remote_copy_listed_in_shared_manifest() {
+        use crate::storage::object_store::InMemoryObjectStore;
+
+        let base = std::env::temp_dir().join(format!(
+            "tdb_tde_shared_local_remote_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let writer_dir = base.join("writer_segs");
+        let obj_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let prefix = "tde_shared_local_remote/s0";
+
+        let mut writer_segs = ColumnarStore::open(&writer_dir).unwrap();
+        writer_segs
+            .flush_spans(&[mk_span(TraceId::new_random(), 1, None)], 1, 1)
+            .unwrap();
+        writer_segs
+            .publish_local_segments_to_object_store(obj_store.clone(), prefix, "writer-1")
+            .unwrap();
+        assert!(writer_segs.follows_remote_manifest());
+        assert_eq!(writer_segs.segments.len(), 1);
+        let remote_key = writer_segs.segments[0]
+            .remote_key
+            .clone()
+            .expect("precondition: the published segment has a remote key");
+        let local_path = writer_segs.segments[0].path.clone();
+        fs::write(&local_path, obj_store.get(&remote_key).unwrap()).unwrap();
+        assert!(
+            !writer_segs.segments[0].is_cold_remote(),
+            "precondition: the published segment has a local file again"
+        );
+        let snapshot = || -> Vec<(String, Vec<u8>)> {
+            obj_store
+                .list("")
+                .unwrap()
+                .into_iter()
+                .map(|k| {
+                    let bytes = obj_store.get(&k).unwrap();
+                    (k, bytes)
+                })
+                .collect()
+        };
+        let objects_before = snapshot();
+
+        let err = writer_segs
+            .set_key_ring(Some(KeyRing::new(1, [0x41; 32])))
+            .expect_err("re-encrypting a segment a shared manifest lists must be refused");
+        assert!(
+            err.to_string().contains("shared object-store manifest"),
+            "unexpected error: {err}"
+        );
+        assert!(writer_segs.key_ring.is_none(), "the refusal must keep the plaintext key ring");
+        assert_eq!(
+            snapshot(),
+            objects_before,
+            "no object the shared manifest lists may be replaced or deleted"
+        );
+
+        drop(writer_segs);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn test_remote_manifest_refresh_transient_error_preserves_mounted_segments() {
         use crate::storage::object_store::InMemoryObjectStore;
@@ -10740,5 +11536,103 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn payload_trigram_bloom_indexes_parts_text_behind_an_empty_content() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_parts_bloom_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let source = crate::codec::json::parse(
+            r#"{"role":"user","content":"","parts":[{"type":"text","content":"Explain photosynthesis"}]}"#,
+        )
+        .unwrap();
+        let mut span = mk_span(TraceId::new_random(), 1, None);
+        span.input_messages = vec![crate::model::span::ChatMessage::from_json(&source).unwrap()];
+        assert_eq!(span.input_messages[0].content, "");
+        let seg = ColumnarSegment::write(&dir, 8201, 1, 1, std::slice::from_ref(&span)).unwrap();
+        // `input_text` reads the parts' text for this message, so a filter on that text must
+        // not skip the segment on its payload Bloom.
+        assert!(seg.zonemap.payload_trigram_bloom.is_some());
+        assert!(seg.zonemap.may_match_payload_trigrams("photosynthesis"));
+        assert!(!seg.zonemap.may_match_payload_trigrams("gravitation"));
+        drop(seg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Segments written before the payload Bloom indexed the parts' text carry no tag 11, and a
+    /// text filter that can match input text is not pruned on their payload Bloom.
+    #[test]
+    fn input_text_needles_prune_only_on_payload_blooms_that_index_effective_text() {
+        use crate::query::planner::{PushdownHints, segment_may_match};
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_col_effective_text_tag_{}",
+            SpanId::new_random().to_hex()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut span = mk_span(TraceId::new_random(), 1, None);
+        span.input_messages = vec![crate::model::span::ChatMessage::new(
+            "user",
+            "Explain photosynthesis",
+        )];
+        let seg = ColumnarSegment::write(&dir, 8202, 1, 1, std::slice::from_ref(&span)).unwrap();
+        assert!(seg.zonemap.payload_bloom_effective_text);
+        assert!(seg.zonemap.payload_trigram_bloom.is_some());
+
+        // The flag survives a round trip; the same encoding without tag 11, as earlier builds
+        // wrote it, decodes to `false`.
+        let enc = seg.zonemap.encode();
+        assert!(SegmentZoneMap::decode(&enc).unwrap().payload_bloom_effective_text);
+        // Tag 11 sits right before tag 10, the last TLV.
+        let tail = enc.len() - 6;
+        assert_eq!(&enc[tail..], &[PAYLOAD_EFFECTIVE_TEXT_TAG, 1, 1, 10, 1, 1]);
+        let mut without_tag = enc[..tail].to_vec();
+        without_tag.extend_from_slice(&enc[tail + 3..]);
+        let legacy = SegmentZoneMap::decode(&without_tag).unwrap();
+        assert!(!legacy.payload_bloom_effective_text);
+        assert!(legacy.unicode_folded_blooms);
+        assert!(!legacy.may_match_payload_trigrams("gravitation"));
+        assert!(legacy.may_match_input_text_payload_trigrams("gravitation"));
+
+        // Empty core and attribute Blooms, so only the payload Bloom can rule a needle out.
+        let only_payload = |mut zm: SegmentZoneMap| {
+            zm.trigram_bloom = Some(BloomFilter::with_capacity(64, 12));
+            zm.attr_trigram_bloom = Some(BloomFilter::with_capacity(64, 12));
+            zm
+        };
+        let current = only_payload(seg.zonemap.clone());
+        let legacy = only_payload(legacy);
+        let mut miss = PushdownHints::default();
+        miss.any_text_trigram_needles.push("gravitation".into());
+        assert!(!segment_may_match(&current, &miss, true));
+        assert!(segment_may_match(&legacy, &miss, true));
+        let mut upper_miss = PushdownHints::default();
+        upper_miss.upper_any_text_trigram_needles.push("gravitation".into());
+        assert!(!segment_may_match(&current, &upper_miss, true));
+        assert!(segment_may_match(&legacy, &upper_miss, true));
+        let mut hit = PushdownHints::default();
+        hit.any_text_trigram_needles.push("photosynthesis".into());
+        assert!(segment_may_match(&current, &hit, true));
+        assert!(segment_may_match(&legacy, &hit, true));
+        drop(seg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The upper-fold flag covers the text `input_text` reads, including the parts' text
+    /// behind an explicit empty `content`.
+    #[test]
+    fn upper_case_expansion_flag_covers_parts_text_behind_an_empty_content() {
+        let source = crate::codec::json::parse(
+            r#"{"role":"user","content":"","parts":[{"type":"text","content":"Straße"}]}"#,
+        )
+        .unwrap();
+        let mut span = mk_span(TraceId::new_random(), 1, None);
+        span.input_messages = vec![crate::model::span::ChatMessage::from_json(&source).unwrap()];
+        assert_eq!(span.input_messages[0].content, "");
+        assert!(span_has_upper_case_expansion(&span));
+        span.input_messages = vec![crate::model::span::ChatMessage::new("user", "Strasse")];
+        assert!(!span_has_upper_case_expansion(&span));
     }
 }

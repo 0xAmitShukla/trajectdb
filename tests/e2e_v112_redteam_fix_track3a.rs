@@ -660,15 +660,22 @@ fn test_rt3_p0_2_clickhouse_native_zero_col_bomb_and_64x_rowmap_amplification() 
             Err(_) => break,
         };
         if sp == 14 {
-            // ProfileEvents empty block
+            // ProfileEvents 0-row block with the sample column header
             let _ = read_ch_string(&mut cs, 256).unwrap();
             let _ = read_varint(&mut cs).unwrap();
             cs.read_exact(&mut b1).unwrap();
             let _ = read_varint(&mut cs).unwrap();
             cs.read_exact(&mut b4).unwrap();
             let _ = read_varint(&mut cs).unwrap();
+            let pe_cols = read_varint(&mut cs).unwrap();
             let _ = read_varint(&mut cs).unwrap();
-            let _ = read_varint(&mut cs).unwrap();
+            for _ in 0..pe_cols {
+                let _ = read_ch_string(&mut cs, 256).unwrap();
+                let _ = read_ch_string(&mut cs, 256).unwrap();
+                if rev >= 54454 {
+                    cs.read_exact(&mut b1).unwrap();
+                }
+            }
         } else if sp == 2 {
             let (code, _msg) = ch_read_exception(&mut cs);
             assert_eq!(code, CH_ERR_MEMORY_LIMIT_EXCEEDED);

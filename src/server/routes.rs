@@ -232,16 +232,66 @@ pub(crate) fn authenticate_http_request_with_policy(
     if is_protected {
         match db.authenticate_http_bearer(supplied_key.as_deref()) {
             Ok(p) => {
-                // Record API-key auth success in SIEM ledger (skip audit-read endpoints so `/audit/verify` stays read-only!)
-                if p.auth_method == "api_key" && !req.path.starts_with("/api/v1/audit/") {
-                    let _ = db.audit_logger().log_event(
+                // Record each API-key or OIDC JWT request in the SIEM ledger before it runs (skip
+                // audit-read endpoints so `/audit/verify` stays read-only). This runs on the node
+                // that receives the request, before any Raft proposal; replicated apply never
+                // calls this function, so a follower's audit state cannot change an apply result.
+                if (p.auth_method == "api_key" || p.auth_method == "oidc_jwt")
+                    && !req.path.starts_with("/api/v1/audit/")
+                    && let Err(err) = db.audit_logger().log_event(
                         &p.actor,
                         p.resolved_role.as_deref().unwrap_or("admin"),
                         p.tenant_label(),
                         "auth.success",
                         format!("{} {}", req.method, req.path),
                         "allow",
-                    );
+                    )
+                {
+                    match db.audit_logger().failure_policy() {
+                        crate::security::enterprise::AuditFailurePolicy::Continue => {
+                            if db.audit_logger().append_failures().is_power_of_two() {
+                                eprintln!(
+                                    "WARN: serving requests without their auth.success audit record (--audit-on-failure continue): {err}"
+                                );
+                            }
+                        }
+                        crate::security::enterprise::AuditFailurePolicy::Shutdown => {
+                            eprintln!(
+                                "FATAL: auth.success audit record could not be written; stopping (--audit-on-failure shutdown): {err}"
+                            );
+                            std::process::exit(1);
+                        }
+                        crate::security::enterprise::AuditFailurePolicy::FailOperation => {
+                            let msg = format!(
+                                "audit record could not be written; request refused (SQLSTATE 58030): {err}"
+                            );
+                            // An I/O error is the one append failure the ledger treats as
+                            // transient: `/readyz` reports it with 503 and the ledger recovers
+                            // once storage does, so the same request can be sent again (503,
+                            // with `Retry-After` on the JSON reply). Any other failure leaves the
+                            // ledger refused until an operator recovers it, so the request cannot
+                            // succeed by itself later (500).
+                            let transient = matches!(err, crate::error::DbError::Io(_));
+                            let status = if transient { 503 } else { 500 };
+                            if is_clickhouse_sql {
+                                let qid = resolve_clickhouse_query_id(req);
+                                let fmt = resolve_clickhouse_default_format(req);
+                                return Err(clickhouse_http_error(
+                                    status,
+                                    CH_HTTP_ERR_UNKNOWN_EXCEPTION,
+                                    &msg,
+                                    &qid,
+                                    canonical_clickhouse_format_name(&fmt).unwrap_or("TabSeparated"),
+                                ));
+                            }
+                            let refused = HttpResponse::error_json(status, &msg);
+                            return Err(if transient {
+                                refused.with_header("Retry-After", "5")
+                            } else {
+                                refused
+                            });
+                        }
+                    }
                 }
                 Ok(p)
             }
@@ -438,12 +488,98 @@ pub(crate) fn handle_authenticated_request_with_replica_guard(
     req: &HttpRequest,
     principal: AuthenticatedPrincipal,
 ) -> HttpResponse {
+    // Node-local routing fence. Handled here, never in `handle_request_with_principal`, so
+    // Multi-Raft log apply neither raises nor checks it. It comes before the Multi-Raft replica
+    // guard so that a replica answers it with its own 501, which a coordinator reads as a
+    // definite "not supported", instead of the guard's 503.
+    if req.method == "POST"
+        && req.path.trim_end_matches('/') == crate::server::route_fence::ROUTE_FENCE_PATH
+    {
+        if !principal.is_admin {
+            return HttpResponse::error_json(403, "forbidden: admin role required");
+        }
+        if request_is_read_only(req) {
+            return HttpResponse::error_json(
+                403,
+                "read-only request: mutating HTTP endpoints are not permitted",
+            );
+        }
+        if db.is_multi_raft_replica_guard() || db.is_stateless_s3() || db.is_read_only() {
+            return HttpResponse::error_json(
+                501,
+                "route fences are not supported on Multi-Raft replicas or on stateless or read-only stores",
+            );
+        }
+        return crate::server::route_fence::handle_route_fence(db.route_fence(), &req.body);
+    }
     if db.is_multi_raft_replica_guard()
         && let Some(resp) = check_multi_raft_replica_http_write_guard(req)
     {
         return resp;
     }
+    let _route_admission = match crate::server::route_fence::admit_request(
+        db.route_fence(),
+        req,
+        &|| is_route_fenced_write(req),
+    ) {
+        Ok(admitted) => admitted,
+        Err(resp) => return resp,
+    };
     handle_request_with_principal(db, req, principal)
+}
+
+/// Whether a request stamped below this shard's routing fence must be refused as a write. The
+/// SQL routes (`/`, `/api/v1/query`) and MCP are classified by the statement or tool they run.
+/// Every other `GET`, `HEAD` or `OPTIONS` is a read, and so is a `POST` to a known read route.
+/// Any other request counts as a write, so a write route that no list names is refused rather
+/// than admitted; refusing a stale read only costs the coordinator one topology sync and retry.
+fn is_route_fenced_write(req: &HttpRequest) -> bool {
+    let p = req.path.trim_end_matches('/');
+    if req.path == "/" || p == "/api/v1/query" || p == "/mcp" {
+        return check_multi_raft_replica_http_write_guard(req).is_some();
+    }
+    match req.method.as_str() {
+        "GET" | "HEAD" | "OPTIONS" => false,
+        "POST" => !is_route_fence_read_post(p),
+        _ => true,
+    }
+}
+
+/// `POST` routes that only read: the RLS-scoped read routes of `handle_request_with_principal`,
+/// plus the Arrow query and hybrid search routes. Keep this list to routes that never write.
+fn is_route_fence_read_post(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/export/parquet"
+            | "/api/v1/flight/query"
+            | "/api/v1/arrow/query"
+            | "/api/v1/rl/rollout-forest"
+            | "/api/v1/merkle/scan-pii"
+            | "/api/v1/merkle/scan-patterns"
+            | "/api/v1/merkle/bm25"
+            | "/api/v1/merkle/causal-forks"
+            | "/api/v1/merkle/simulate-kv"
+            | "/api/v1/analytics/cohort-retention"
+            | "/api/v1/analytics/drift"
+            | "/api/v1/analytics/changepoints"
+            | "/api/v1/analytics/correlation"
+            | "/api/v1/compaction/rehydrate"
+            | "/api/v1/compaction/analyze"
+            | "/api/v1/security/prove/trace"
+            | "/api/v1/security/verify-proof"
+            | "/api/v1/security/compliance-report/verify"
+            | "/api/v1/branches/diff"
+            | "/api/v1/robotics/scenarios/mine"
+            | "/api/v1/robotics/video/slice"
+            | "/api/v1/robotics/spatial/query"
+            | "/api/v1/training/per/sample"
+            | "/api/v1/training/grpo/stream"
+            | "/api/v1/lake/query"
+            | "/api/v1/vectors/search"
+            | "/api/v1/search/hybrid"
+            | "/api/v1/cluster"
+            | "/api/v1/failures/cluster"
+    )
 }
 
 /// Dispatch an HTTP request using an already-verified [`AuthenticatedPrincipal`].
@@ -635,9 +771,7 @@ pub fn handle_request_with_principal(
                         | "/api/v1/streaming/rollups"
                         | "/api/v1/lake/external-tables"
                 ) || (req.path.starts_with("/api/v1/streaming/rollups/")
-                    && req.path.ends_with("/query"))
-                  || (req.path.starts_with("/api/v1/branches/")
-                    && (req.path.ends_with("/spans") || req.path.contains("/traces/")))))
+                    && req.path.ends_with("/query"))))
             || req.path == "/v1/config"
             || req.path == "/v1/namespaces"
             || req.path.starts_with("/v1/namespaces/")
@@ -681,7 +815,6 @@ pub fn handle_request_with_principal(
                 || req.path == "/api/v1/compaction/record"
                 || req.path == "/api/v1/branches"
                 || req.path == "/api/v1/branches/merge"
-                || (req.path.starts_with("/api/v1/branches/") && req.path.ends_with("/spans"))
                 || req.path == "/api/v1/streaming/rollups"
                 || req.path.starts_with("/api/v1/iceberg/v1/namespaces/")))
             || (req.method == "DELETE"
@@ -757,8 +890,6 @@ pub fn handle_request_with_principal(
                 | "/api/v1/compaction/record"
                 | "/api/v1/branches"
                 | "/api/v1/branches/merge"
-                | "/api/v1/iceberg/schedules"
-                | "/api/v1/admin/retention/policy"
                 | "/api/v1/alerts"
                 | "/api/v1/streaming/rollups"
                 | "/api/v1/streaming/sources"
@@ -770,7 +901,6 @@ pub fn handle_request_with_principal(
                 let np = req.path.trim_end_matches('/');
                 np.starts_with("/api/v1/dictionaries/") && np.ends_with("/rows")
             }
-            || (req.path.starts_with("/api/v1/branches/") && req.path.ends_with("/spans"))
             || (req.path.starts_with("/api/v1/iceberg/v1/namespaces/")
                 && req.path.ends_with("/refs")));
     let idemp_composite = if is_mutating_post
@@ -866,8 +996,6 @@ fn is_read_only_rejected_rest_route(req: &HttpRequest) -> bool {
             | "/api/v1/branches"
             | "/api/v1/branches/merge"
             | "/api/v1/branches/drop"
-            | "/api/v1/iceberg/schedules"
-            | "/api/v1/admin/retention/policy"
             | "/api/v1/alerts"
             | "/api/v1/alerts/drop"
             | "/api/v1/streaming/rollups"
@@ -878,6 +1006,7 @@ fn is_read_only_rejected_rest_route(req: &HttpRequest) -> bool {
             | "/api/v1/iceberg/export"
             | "/api/v1/internal/shard/import"
             | "/api/v1/internal/shard/prune_traces"
+            | "/api/v1/internal/shard/route_fence"
             | "/api/v1/admin/flush"
             | "/api/v1/admin/compact"
             | "/api/v1/admin/retention"
@@ -891,7 +1020,6 @@ fn is_read_only_rejected_rest_route(req: &HttpRequest) -> bool {
             | "/v1/namespaces"
     ) || p.starts_with("/api/v1/media/tracks")
         || (p.starts_with("/api/v1/dictionaries/") && p.ends_with("/rows"))
-        || (p.starts_with("/api/v1/branches/") && p.ends_with("/spans"))
         || p.starts_with("/v1/namespaces/")
         || p.starts_with("/api/v1/iceberg/v1/namespaces/")
 }
@@ -948,11 +1076,28 @@ fn dispatch_http_route(
         }
         ("GET", "/readyz") => {
             if db.is_multi_raft_apply_halted() {
-                HttpResponse::error_json(503, "not ready: Multi-Raft state-machine apply halted")
+                HttpResponse::error_json(
+                    503,
+                    &crate::cluster::multi_raft::apply_halted_readiness_message(db),
+                )
             } else if let Some(problem) = db.audit_logger().checkpoint_problem() {
                 HttpResponse::error_json(503, &format!("not ready: audit ledger degraded: {problem}"))
+            } else if db.oidc_settings_reload_degraded() {
+                HttpResponse::error_json(
+                    503,
+                    "not ready: saved OIDC settings could not be reloaded; the settings in force are kept",
+                )
+            } else if let Some(reason) = db.write_fault_reason() {
+                HttpResponse::error_json(503, &format!("not ready: writes refused: {reason}"))
+                    .with_header("Retry-After", "10")
             } else {
-                HttpResponse::json(200, r#"{"status":"ready","engine":"trajectdb"}"#.into())
+                HttpResponse::json(
+                    200,
+                    format!(
+                        r#"{{"status":"ready","engine":"trajectdb"{}}}"#,
+                        crate::server::http::db_ready_extra_fields(db)
+                    ),
+                )
             }
         }
         ("GET", "/metrics") => match db.prometheus_metrics() {
@@ -995,8 +1140,6 @@ fn dispatch_http_route(
             m.insert("iceberg_v2_export".into(), JsonValue::Bool(true));
             HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
         }
-        ("GET", "/api/v1/iceberg/schedules") => handle_list_iceberg_schedules(db, principal),
-        ("POST", "/api/v1/iceberg/schedules") => handle_upsert_iceberg_schedule(db, req, principal),
         ("POST", "/api/v1/iceberg/export") => {
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required for Iceberg export");
@@ -1080,6 +1223,42 @@ fn dispatch_http_route(
                     let mut out = BTreeMap::new();
                     out.insert("count".into(), JsonValue::Int(arr.len() as i64));
                     out.insert("spans".into(), JsonValue::Array(arr));
+                    HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
+                }
+                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
+            }
+        }
+        // Every live score in its lossless replication form, so a rebalance keeps the scope and
+        // metadata that `SELECT ... FROM scores` cannot show. A source shard from an earlier
+        // release answers 404 `route not found` and the coordinator falls back to the SQL export;
+        // the coordinator reports any other 404, such as a failed score read. The export is not
+        // filtered by row-level security, so it is open only to superusers and to admin roles
+        // that no row-level security policy binds; an admin role whose SQL reads are filtered
+        // by a policy gets 403 instead of every tenant's scores.
+        ("GET", "/api/v1/internal/shard/export_scores") => {
+            if !is_admin {
+                return HttpResponse::error_json(403, "forbidden: admin role required");
+            }
+            if !principal.is_superuser {
+                let rls_bound = match principal.resolved_role.as_deref() {
+                    Some(role) => match db.role_is_rls_bound(role) {
+                        Ok(bound) => bound,
+                        Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+                    },
+                    None => true,
+                };
+                if rls_bound {
+                    return HttpResponse::error_json(
+                        403,
+                        "forbidden: the score export is not filtered by row-level security; it requires a superuser or an admin role without row-level security policies",
+                    );
+                }
+            }
+            match db.export_scores_replication_json() {
+                Ok(arr) => {
+                    let mut out = BTreeMap::new();
+                    out.insert("count".into(), JsonValue::Int(arr.len() as i64));
+                    out.insert("scores".into(), JsonValue::Array(arr));
                     HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
                 }
                 Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
@@ -1184,7 +1363,7 @@ fn dispatch_http_route(
             if !is_admin {
                 return HttpResponse::error_json(403, "forbidden: admin role required");
             }
-            handle_ingest_spans_impl(db, req, principal, true, true, None)
+            handle_ingest_spans_impl(db, req, principal, true, true)
         }
         // Internal Distributed Arrow IPC Shuffle Streaming endpoint (`table_scan`, `entity_accumulators`, `trace_entity_lookup`)
         ("POST", "/api/v1/internal/shuffle") => {
@@ -1214,6 +1393,9 @@ fn dispatch_http_route(
         ("GET", "/api/v1/security/compliance-report") => {
             handle_security_compliance_report(db, principal)
         }
+        ("POST", "/api/v1/security/compliance-report/verify") => {
+            handle_security_compliance_verify(db, principal, req)
+        }
         ("POST", "/api/v1/security/prove/trace") => {
             handle_security_prove_trace(db, req, principal)
         }
@@ -1223,7 +1405,7 @@ fn dispatch_http_route(
         ("POST", "/api/v1/security/verify-proof") => {
             handle_security_verify_proof(db, req, principal)
         }
-        // Incremental O(1) Rollup MVs, Stream Sources & Outbound CDC Sinks (v1.11.0)
+        // Incremental Rollup MVs, Stream Sources & Outbound CDC Sinks (v1.11.0)
         ("GET", "/api/v1/streaming/rollups") => handle_list_rollup_views(db, req, principal),
         ("POST", "/api/v1/streaming/rollups") => handle_create_rollup_view(db, req, principal),
         ("GET", "/api/v1/streaming/sources") => handle_list_stream_sources(db, req, principal),
@@ -1307,8 +1489,6 @@ fn dispatch_http_route(
             ),
             Err(e) => HttpResponse::error_json(500, &e.to_string()),
         },
-        ("GET", "/api/v1/admin/retention/policy") => handle_get_retention_policy(db, principal),
-        ("POST", "/api/v1/admin/retention/policy") => handle_set_retention_policy(db, req, principal),
         ("POST", "/api/v1/admin/retention") => match db.apply_retention(None, None, None) {
             Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
             Err(e) => HttpResponse::error_json(500, &e.to_string()),
@@ -1448,13 +1628,17 @@ fn dispatch_http_route(
             }
         }
         ("POST", "/api/v1/media/tracks") => handle_create_media_track(db, req, principal),
-        ("GET", "/api/v1/media/tracks") => match db.list_media_tracks() {
-            Ok(tracks) => HttpResponse::json(
-                200,
-                JsonValue::Array(tracks.iter().map(|t| t.to_json()).collect())
-                    .to_canonical_string(),
-            ),
-            Err(e) => HttpResponse::error_json(500, &e.to_string()),
+        ("GET", "/api/v1/media/tracks") => match refuse_media_track_read_if_rls_scoped(db, principal)
+        {
+            Some(denied) => denied,
+            None => match db.list_media_tracks() {
+                Ok(tracks) => HttpResponse::json(
+                    200,
+                    JsonValue::Array(tracks.iter().map(|t| t.to_json()).collect())
+                        .to_canonical_string(),
+                ),
+                Err(e) => HttpResponse::error_json(500, &e.to_string()),
+            },
         },
 
         // Hybrid BM25 + HNSW Search, Disk/S3-Paged IVF-RaBitQ Vector API (RLS-enforced),
@@ -1514,28 +1698,6 @@ fn handle_dynamic_routes(
     } else {
         trimmed.split('/').collect()
     };
-
-    // POST /api/v1/branches/{id}/spans
-    if req.method == "POST" && segs.len() == 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "branches" && segs[4] == "spans" {
-        let name = url_decode_path_segment(segs[3]);
-        return handle_ingest_spans_to_branch(db, req, principal, &name);
-    }
-    // GET /api/v1/branches/{id}/spans
-    if req.method == "GET" && segs.len() == 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "branches" && segs[4] == "spans" {
-        let name = url_decode_path_segment(segs[3]);
-        return handle_list_branch_spans(db, req, &name, None, principal);
-    }
-    // GET /api/v1/branches/{id}/traces/{id}
-    if req.method == "GET" && segs.len() == 6 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "branches" && segs[4] == "traces" {
-        let name = url_decode_path_segment(segs[3]);
-        let trace_id = url_decode_path_segment(segs[5]);
-        return handle_list_branch_spans(db, req, &name, Some(&trace_id), principal);
-    }
-    // DELETE /api/v1/iceberg/schedules/{id}
-    if req.method == "DELETE" && segs.len() == 5 && segs[0] == "api" && segs[1] == "v1" && segs[2] == "iceberg" && segs[3] == "schedules" {
-        let id = url_decode_path_segment(segs[4]);
-        return handle_delete_iceberg_schedule(db, &id, principal);
-    }
 
     // DELETE /api/v1/branches/<name> (supports slash branch names like `exp/grpo-v4` and percent-encoded names)
     if req.method == "DELETE" && req.path.starts_with("/api/v1/branches/") {
@@ -1717,34 +1879,7 @@ fn handle_dynamic_routes(
         if tid.is_zero() {
             return HttpResponse::error_json(400, "invalid trace_id");
         }
-        let branch_opt = resolve_request_branch_opt(req, None);
-        let spans_res = if let Some(ref br) = branch_opt
-            && br != crate::storage::branching::MAIN_BRANCH
-        {
-            let req_tenant = parse_query_param(&req.query, "tenant")
-                .or_else(|| parse_query_param(&req.query, "tenant_id"));
-            let (role_opt, extra_rls) = principal_read_rls_args(principal);
-            match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
-                Ok(t) => db.get_trace_spans_hydrated_on_branch_for_role(
-                    &tid, br, &t, role_opt, &extra_rls,
-                ),
-                Err(e) => Err(e),
-            }
-        } else {
-            let (role_opt, extra_rls) = principal_read_rls_args(principal);
-            if role_opt.is_some() || !extra_rls.is_empty() {
-                db.get_trace_spans_hydrated_on_branch_for_role(
-                    &tid,
-                    crate::storage::branching::MAIN_BRANCH,
-                    crate::storage::branching::DEFAULT_TENANT_ID,
-                    role_opt,
-                    &extra_rls,
-                )
-            } else {
-                db.get_trace_spans_hydrated(&tid)
-            }
-        };
-        return match spans_res {
+        return match db.get_trace_spans_hydrated(&tid) {
             Ok(spans) if spans.is_empty() => {
                 HttpResponse::error_json(404, &format!("trace '{}' not found", raw_id))
             }
@@ -1758,7 +1893,7 @@ fn handle_dynamic_routes(
                 m.insert("span_count".into(), JsonValue::Int(spans.len() as i64));
                 m.insert(
                     "spans".into(),
-                    JsonValue::Array(spans.iter().map(|s| s.to_json()).collect()),
+                    JsonValue::Array(spans.iter().map(|s| s.to_read_json()).collect()),
                 );
                 HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
             }
@@ -1773,63 +1908,17 @@ fn handle_dynamic_routes(
         if tid.is_zero() {
             return HttpResponse::error_json(400, "invalid trace_id");
         }
-        let branch_opt = resolve_request_branch_opt(req, None);
-        let non_main_branch = branch_opt
-            .as_deref()
-            .filter(|&b| b != crate::storage::branching::MAIN_BRANCH);
-        let branch_tenant = if non_main_branch.is_some() {
-            let req_tenant = parse_query_param(&req.query, "tenant")
-                .or_else(|| parse_query_param(&req.query, "tenant_id"));
-            match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
-                Ok(t) => Some(t),
-                Err(e) => return db_err_to_http_resp(e),
-            }
-        } else {
-            None
-        };
-        let (role_opt, extra_rls) = principal_read_rls_args(principal);
         return match segs[4] {
-            "tree" => {
-                let tree_res = match (non_main_branch, branch_tenant.as_deref()) {
-                    (Some(br), Some(t)) => db.get_trace_tree_on_branch_for_role(
-                        &tid, br, t, role_opt, &extra_rls,
-                    ),
-                    _ if role_opt.is_some() || !extra_rls.is_empty() => {
-                        db.get_trace_tree_on_branch_for_role(
-                            &tid,
-                            crate::storage::branching::MAIN_BRANCH,
-                            crate::storage::branching::DEFAULT_TENANT_ID,
-                            role_opt,
-                            &extra_rls,
-                        )
-                    }
-                    _ => db.get_trace_tree(&tid),
-                };
-                match tree_res {
-                    Ok(t) => {
-                        // TRA-384: written without a nested `JsonValue`, whose serializer and drop
-                        // recurse per level and would overflow this worker's stack on a deep chain.
-                        let display_tid = t.roots.first().map(|root| root.span.display_trace_id());
-                        HttpResponse::json(200, t.to_canonical_json(display_tid.as_deref()))
-                    }
-                    Err(e) => db_err_json_resp(&e),
+            "tree" => match db.get_trace_tree(&tid) {
+                Ok(t) => {
+                    // TRA-384: written without a nested `JsonValue`, whose serializer and drop
+                    // recurse per level and would overflow this worker's stack on a deep chain.
+                    let display_tid = t.roots.first().map(|root| root.span.display_trace_id());
+                    HttpResponse::json(200, t.to_canonical_json(display_tid.as_deref()))
                 }
-            }
-            "spans" => match match (non_main_branch, branch_tenant.as_deref()) {
-                (Some(br), Some(t)) => db.get_trace_spans_hydrated_on_branch_for_role(
-                    &tid, br, t, role_opt, &extra_rls,
-                ),
-                _ if role_opt.is_some() || !extra_rls.is_empty() => {
-                    db.get_trace_spans_hydrated_on_branch_for_role(
-                        &tid,
-                        crate::storage::branching::MAIN_BRANCH,
-                        crate::storage::branching::DEFAULT_TENANT_ID,
-                        role_opt,
-                        &extra_rls,
-                    )
-                }
-                _ => db.get_trace_spans_hydrated(&tid),
-            } {
+                Err(e) => db_err_json_resp(&e),
+            },
+            "spans" => match db.get_trace_spans_hydrated(&tid) {
                 Ok(spans) if spans.is_empty() => {
                     HttpResponse::error_json(404, &format!("trace '{}' not found", raw_id))
                 }
@@ -1922,6 +2011,9 @@ fn handle_dynamic_routes(
         && segs[3] == "tracks"
         && segs[5] == "slice"
     {
+        if let Some(denied) = refuse_media_track_read_if_rls_scoped(db, principal) {
+            return denied;
+        }
         return handle_slice_media_track(db, &path_segment_decode(segs[4]), req);
     }
 
@@ -1952,7 +2044,10 @@ fn handle_dynamic_routes(
         };
         let start_ms = parse_query_param(&req.query, "start_ms").and_then(|s| s.parse::<u64>().ok());
         let end_ms = parse_query_param(&req.query, "end_ms").and_then(|s| s.parse::<u64>().ok());
-        return match db.sync_multimodal_window(&tid, start_ms, end_ms) {
+        // Media chunk summaries carry the shared store's `stored=` and `dedup=` only for callers
+        // that may read physical storage statistics.
+        let show_physical_stats = media_reply_shows_physical_stats(db, principal, &[]);
+        return match db.sync_multimodal_window_with_stats(&tid, start_ms, end_ms, show_physical_stats) {
             Ok(v) => HttpResponse::json(200, v.to_canonical_string()),
             Err(e) => HttpResponse::error_json(500, &e.to_string()),
         };
@@ -2020,46 +2115,6 @@ fn handle_dynamic_routes(
         let Ok(step) = segs[4].parse::<u32>() else {
             return HttpResponse::error_json(400, "invalid step");
         };
-        let branch_opt = resolve_request_branch_opt(req, None);
-        if let Some(ref br) = branch_opt
-            && br != crate::storage::branching::MAIN_BRANCH
-        {
-            let req_tenant = parse_query_param(&req.query, "tenant")
-                .or_else(|| parse_query_param(&req.query, "tenant_id"));
-            let eff_tenant = match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
-                Ok(t) => t,
-                Err(e) => return db_err_to_http_resp(e),
-            };
-            let (role_opt, extra_rls) = principal_read_rls_args(principal);
-            return match db.create_replay_plan_on_branch_for_role(
-                &tid,
-                step,
-                br,
-                &eff_tenant,
-                role_opt,
-                &extra_rls,
-            ) {
-                Ok(plan) => {
-                    let mut jv = plan.to_json();
-                    if let JsonValue::Object(ref mut m) = jv {
-                        m.insert("branch".into(), JsonValue::String(br.clone()));
-                        if let Ok(meta) = db.branches.get_branch(br, &eff_tenant) {
-                            let bid = meta
-                                .to_json()
-                                .get("branch_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            if !bid.is_empty() {
-                                m.insert("branch_id".into(), JsonValue::String(bid));
-                            }
-                        }
-                    }
-                    HttpResponse::json(200, jv.to_canonical_string())
-                }
-                Err(e) => HttpResponse::error_json(e.http_status(), &e.to_string()),
-            };
-        }
         return match db.create_replay_plan(&tid, step) {
             Ok(plan) => HttpResponse::json(200, plan.to_json().to_canonical_string()),
             Err(e) => HttpResponse::error_json(404, &e.to_string()),
@@ -2239,6 +2294,146 @@ fn handle_get_blob_fastcdc(
     }
 }
 
+/// Reserved `POST /api/v1/media/image` body field. A client or a shard leader on an earlier
+/// release can put any value in the body, so apply never reads it: a replicated upload is stored
+/// with an owner only when the shard leader marked the entry in the Raft log envelope
+/// ([`crate::cluster::multi_raft::current_raft_apply_owner_resolved`]). The coordinator and the
+/// shard leader remove this field from the body before the entry is logged.
+pub(crate) const REPLICATED_IMAGE_OWNER_MARKER: &str = "_tdb_image_owner";
+
+fn applying_replicated_write() -> bool {
+    crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+}
+
+/// Whether a raw image upload body names its user or trace.
+fn image_body_names_owner(val: &JsonValue) -> bool {
+    ["user_id", "trace_id"].iter().any(|k| {
+        val.get(k)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+/// Leader side of a replicated `POST /api/v1/media/image`. Resolves the owner as a single node
+/// does (the body's fields, else the caller's `user_id` scope), with the same `400` and `403`
+/// checks, and writes the resolved `user_id` into the body. A [`REPLICATED_IMAGE_OWNER_MARKER`]
+/// sent by the client is removed. Returns the new body when it changed, and whether the image has
+/// an owner; the caller marks an owned entry in the Raft log envelope, which the body cannot do.
+/// A body that is not a JSON object is left unchanged; apply rejects it on every replica.
+#[allow(clippy::type_complexity)]
+pub(crate) fn stamp_replicated_image_owner(
+    db: &TrajectDb,
+    body: &[u8],
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<(Option<Vec<u8>>, bool), (u16, String)> {
+    let Some(JsonValue::Object(mut fields)) =
+        std::str::from_utf8(body).ok().and_then(|s| json::parse(s).ok())
+    else {
+        return Ok((None, false));
+    };
+    let client_marker = fields.remove(REPLICATED_IMAGE_OWNER_MARKER).is_some();
+    let mut val = JsonValue::Object(fields);
+    let owner = raw_image_owner(&val, principal)?;
+    if image_body_names_owner(&val) && !principal_can_upload(db, principal, "media_assets") {
+        return Err((403, "forbidden: role lacks write access to media_assets".into()));
+    }
+    let owned = owner.is_some();
+    match (owner, &mut val) {
+        (Some(owner), JsonValue::Object(fields)) if !owner.user_id.is_empty() => {
+            fields.insert("user_id".into(), JsonValue::String(owner.user_id));
+        }
+        _ if !client_marker => return Ok((None, owned)),
+        _ => {}
+    }
+    Ok((Some(val.to_canonical_string().into_bytes()), owned))
+}
+
+/// Owner of a raw image upload from its optional `user_id`, `trace_id`, `span_id` and
+/// `timestamp_ns` fields. A caller scoped to one `user_id` gets that user as the owner and cannot
+/// name another. `None` when neither a user nor a trace is known: the image is then pinned
+/// standalone and no erasure removes it.
+///
+/// In replicated apply the owner is resolved only for an entry that the shard leader marked in the
+/// Raft log envelope ([`crate::cluster::multi_raft::current_raft_apply_owner_resolved`]), never
+/// from a field in the body. The leader ran the same checks before it logged the entry, against
+/// the same body and the logged caller. A check that fails here, such as a `user_id` outside the
+/// logged caller's `user_id` scope, therefore means an entry the leader did not produce: the image
+/// is stored as a standalone upload instead of failing, as on every other replica.
+fn raw_image_owner(
+    val: &JsonValue,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<Option<crate::engine::RawImageOwner>, (u16, String)> {
+    if !applying_replicated_write() {
+        return resolve_raw_image_owner(val, principal);
+    }
+    if !crate::cluster::multi_raft::current_raft_apply_owner_resolved() {
+        return Ok(None);
+    }
+    Ok(resolve_raw_image_owner(val, principal).ok().flatten())
+}
+
+/// The checks and owner resolution of [`raw_image_owner`], from the body and the caller alone.
+fn resolve_raw_image_owner(
+    val: &JsonValue,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<Option<crate::engine::RawImageOwner>, (u16, String)> {
+    let text = |key: &str| -> std::result::Result<Option<String>, (u16, String)> {
+        match val.get(key) {
+            None | Some(JsonValue::Null) => Ok(None),
+            Some(JsonValue::String(s)) => {
+                Ok(Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_string))
+            }
+            Some(_) => Err((400, format!("'{key}' must be a string"))),
+        }
+    };
+    let scoped_user = if principal.is_superuser {
+        None
+    } else {
+        extract_principal_rls_predicates(principal)
+            .into_iter()
+            .find(|(col, _)| col == "user_id")
+            .map(|(_, v)| v)
+    };
+    let user_id = match (text("user_id")?, scoped_user) {
+        (Some(user), Some(scoped)) if user != scoped => {
+            return Err((
+                403,
+                "forbidden: image user_id is outside the caller's user_id scope".into(),
+            ));
+        }
+        (Some(user), _) => Some(user),
+        (None, scoped) => scoped,
+    };
+    let trace_id = match text("trace_id")? {
+        Some(s) => Some(
+            TraceId::parse_flexible(&s).map_err(|e| (400, format!("invalid 'trace_id': {e}")))?,
+        ),
+        None => None,
+    };
+    if user_id.is_none() && trace_id.is_none() {
+        return Ok(None);
+    }
+    let span_id = match text("span_id")? {
+        Some(s) => Some(
+            SpanId::parse_flexible(&s).map_err(|e| (400, format!("invalid 'span_id': {e}")))?,
+        ),
+        None => None,
+    };
+    let timestamp_ns = match val.get("timestamp_ns") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            (400, "'timestamp_ns' must be a non-negative integer".to_string())
+        })?),
+    };
+    Ok(Some(crate::engine::RawImageOwner {
+        user_id: user_id.unwrap_or_default(),
+        trace_id,
+        span_id,
+        timestamp_ns,
+    }))
+}
+
 fn handle_put_raw_image_lossless(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -2333,11 +2528,41 @@ fn handle_put_raw_image_lossless(
             );
         }
     }
+    let owner = match raw_image_owner(&val, principal) {
+        Ok(owner) => owner,
+        Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+    };
+    // An owned image is recorded as a media asset row. Naming its user or trace in the body needs
+    // the media_assets upload privilege; a caller scoped to one user always owns its own upload.
+    // In replicated apply the shard leader checked this before proposing
+    // (`stamp_replicated_image_owner`), and an entry it did not mark is a standalone upload. The
+    // check is not repeated here: it reads this node's role cache and read-only state, and the
+    // logged body names the user the leader resolved from the caller's scope.
+    if image_body_names_owner(&val)
+        && !applying_replicated_write()
+        && !principal_can_upload(db, principal, "media_assets")
+    {
+        return HttpResponse::error_json(403, "forbidden: role lacks write access to media_assets");
+    }
 
-    match db.put_raw_image_lossless(width, height, fmt, &pixels, prev_frame_hash.as_ref()) {
+    let stored = match &owner {
+        Some(owner) => db.put_raw_image_lossless_owned(
+            (width, height, fmt),
+            &pixels,
+            prev_frame_hash.as_ref(),
+            owner,
+            &principal.tenant_scopes,
+        ),
+        None => db.put_raw_image_lossless(width, height, fmt, &pixels, prev_frame_hash.as_ref()),
+    };
+    match stored {
         Ok(info) => {
             let hash_hex = info.media_hash.to_hex();
-            if let Err(e) = db.record_media_owner_for_principal(&hash_hex, principal) {
+            // An owned image's read grant belongs to its media asset, so erasing the asset
+            // revokes it. An unowned upload keeps a direct grant.
+            if owner.is_none()
+                && let Err(e) = db.record_media_owner_for_principal(&hash_hex, principal)
+            {
                 return HttpResponse::error_json(500, &format!("failed persisting image ACL: {e}"));
             }
             let _ = db.audit_logger().log_event(
@@ -2510,13 +2735,146 @@ fn principal_can_write_globally(db: &TrajectDb, principal: &AuthenticatedPrincip
     principal.can_write && db.role_can_write(principal.resolved_role.as_deref(), &[])
 }
 
-fn resolve_ingest_rls_predicates(
+/// Write grant that a REST write route checks before it writes anything.
+///
+/// The route handlers check each grant with the functions that [`check_rest_write_grant`]
+/// calls, and the Multi-Raft leader calls [`check_rest_write_grant`] before it proposes the
+/// request. A caller without the grant is then refused before anything enters the Raft log,
+/// and a request the leader proposes passes the same check on every replica whose roles match
+/// the leader's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestWriteGrant {
+    /// WRITE on `spans` or its alias `observations` (`TrajectDb::check_span_write_rbac`).
+    Spans,
+    /// WRITE on `scores` or one of its aliases (`TrajectDb::check_score_write_rbac`).
+    Scores,
+    /// Read scope and WRITE on one ingest table (`check_ingest_table_write_grant`).
+    Table(&'static str),
+    /// `can_write` and WRITE on every listed table.
+    AllTables(&'static [&'static str]),
+    /// The upload grant for a content-addressed target (`blobs` or `media_assets`).
+    Upload(&'static str),
+    /// Role-wide WRITE.
+    Global,
+    /// The handler decides from the request body or from the stored object it writes (the sync
+    /// mode, the dictionary's owner). Before proposing, the leader checks only `can_write`.
+    Handler,
+}
+
+/// Tables that a trace purge (`DELETE /api/v1/traces/<id>`) deletes from.
+const TRACE_PURGE_TABLES: &[&str] = &[
+    "spans",
+    "scores",
+    "memories",
+    "media_assets",
+    "computer_actions",
+    "voice_sessions",
+    "voice_turns",
+    "media_tracks",
+];
+
+/// The write grant that `method` `path` requires, for each REST write route a role-scoped caller
+/// may send. `None` for SQL routes, read routes, and routes reserved to administrators.
+pub(crate) fn rest_write_route_grant(method: &str, path: &str) -> Option<RestWriteGrant> {
+    use RestWriteGrant::{AllTables, Global, Handler, Scores, Spans, Table, Upload};
+    let path = path.trim_end_matches('/');
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let iceberg_rest = segs.len() >= 3 && segs[0] == "v1" && segs[1] == "namespaces";
+    let iceberg_refs = segs.len() >= 9
+        && segs[..5] == ["api", "v1", "iceberg", "v1", "namespaces"]
+        && segs[6] == "tables"
+        && segs[8] == "refs";
+    let media_chunks =
+        segs.len() == 6 && segs[..4] == ["api", "v1", "media", "tracks"] && segs[5] == "chunks";
+    let dictionary_rows =
+        segs.len() == 5 && segs[..3] == ["api", "v1", "dictionaries"] && segs[4] == "rows";
+    let trace_purge = segs.len() == 4 && segs[..3] == ["api", "v1", "traces"];
+    let rollup_drop = segs.len() == 5 && segs[..4] == ["api", "v1", "streaming", "rollups"];
+    match method {
+        "POST" => match path {
+            "/v1/traces" | "/api/v1/spans" | "/api/v1/spans/batch" => Some(Spans),
+            "/api/v1/scores" | "/api/v1/annotations" => Some(Scores),
+            "/api/v1/memories" => Some(Table("memories")),
+            "/api/v1/computer-use" => Some(Table("computer_actions")),
+            "/api/v1/rl/signals" => Some(Table("rl_signals")),
+            "/api/v1/robotics/frames" => Some(Table("sensor_frames")),
+            "/api/v1/robotics/plans" => Some(Table("plan_graphs")),
+            "/api/v1/voice/sessions" => Some(Table("voice_sessions")),
+            "/api/v1/voice/turns" => Some(Table("voice_turns")),
+            "/api/v1/media/tracks" => Some(Table("media_tracks")),
+            "/api/v1/robotics/mcap" => Some(AllTables(&["sensor_frames", "spans"])),
+            "/api/v1/blobs" | "/api/v1/media/image" => Some(Upload("blobs")),
+            "/api/v1/media" => Some(Upload("media_assets")),
+            "/api/v1/robotics/video/ingest"
+            | "/api/v1/robotics/spatial/ingest"
+            | "/api/v1/training/per/priorities"
+            | "/api/v1/compaction/record"
+            | "/api/v1/branches"
+            | "/api/v1/branches/merge"
+            | "/api/v1/streaming/rollups"
+            | "/v1/namespaces" => Some(Global),
+            "/api/v1/edge/sync" => Some(Handler),
+            _ if media_chunks => Some(Table("media_tracks")),
+            _ if dictionary_rows => Some(Handler),
+            _ if iceberg_rest || iceberg_refs => Some(Global),
+            _ => None,
+        },
+        "DELETE" if trace_purge => Some(AllTables(TRACE_PURGE_TABLES)),
+        "DELETE" if rollup_drop || iceberg_rest || iceberg_refs => Some(Global),
+        _ => None,
+    }
+}
+
+/// Check `grant` for `principal` with the same functions the route handlers use. On a missing
+/// grant, returns the HTTP status and message of the refusal.
+pub(crate) fn check_rest_write_grant(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    grant: RestWriteGrant,
+) -> std::result::Result<(), (u16, String)> {
+    let role = principal.resolved_role.as_deref();
+    let refusal = |e: crate::error::DbError| (e.http_status(), e.to_string());
+    match grant {
+        RestWriteGrant::Spans => db.check_span_write_rbac(role).map_err(refusal),
+        RestWriteGrant::Scores => db.check_score_write_rbac(role).map_err(refusal),
+        RestWriteGrant::Table(table) => check_ingest_table_write_grant(db, principal, table),
+        RestWriteGrant::AllTables(tables) => {
+            if principal.can_write && db.role_can_write(role, tables) {
+                Ok(())
+            } else {
+                Err((
+                    403,
+                    format!("forbidden: role lacks write privileges on {}", tables.join(", ")),
+                ))
+            }
+        }
+        RestWriteGrant::Upload(target) => {
+            if principal_can_upload(db, principal, target) {
+                Ok(())
+            } else {
+                Err((403, format!("forbidden: role lacks write access to {target}")))
+            }
+        }
+        RestWriteGrant::Global => {
+            if principal_can_write_globally(db, principal) {
+                Ok(())
+            } else {
+                Err((403, "forbidden: role lacks write privileges".into()))
+            }
+        }
+        RestWriteGrant::Handler => Ok(()),
+    }
+}
+
+/// Read scope and WRITE on `table_name` for an ingest write: the grant part of
+/// `resolve_ingest_rls_predicates`. Superusers pass.
+fn check_ingest_table_write_grant(
     db: &TrajectDb,
     principal: &AuthenticatedPrincipal,
     table_name: &str,
-) -> std::result::Result<Vec<(String, String)>, (u16, String)> {
+) -> std::result::Result<(), (u16, String)> {
     if principal.is_superuser {
-        return Ok(Vec::new());
+        return Ok(());
     }
     if !principal.can_write {
         return Err((403, "forbidden: role lacks write privileges".into()));
@@ -2533,6 +2891,18 @@ fn resolve_ingest_rls_predicates(
             format!("forbidden: role '{role_label}' is not granted write access to table '{table_name}'"),
         ));
     }
+    Ok(())
+}
+
+fn resolve_ingest_rls_predicates(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    table_name: &str,
+) -> std::result::Result<Vec<(String, String)>, (u16, String)> {
+    if principal.is_superuser {
+        return Ok(Vec::new());
+    }
+    check_ingest_table_write_grant(db, principal, table_name)?;
     let Some(role_name) = principal.resolved_role.as_deref() else {
         if principal.is_admin || principal.unscoped_single_tenant {
             return Ok(Vec::new());
@@ -3404,6 +3774,68 @@ fn check_span_write_rls_scope(
         .map_err(|e| e.to_string())
 }
 
+/// Multi-Raft apply semantics level at which a replica applying a span write from a log entry
+/// honours the write's superuser `lww_scope`. Below it, and for every entry from an earlier build,
+/// every replica ignores the scope, as builds without it do, so all replicas store the same rows.
+/// This build stamps no level, so the Multi-Raft leader refuses such writes before proposing them
+/// (see [`request_sets_lww_scope`]).
+const LWW_SCOPE_SEMANTICS_LEVEL: u32 = 1;
+
+/// The `lww_scope` (`col=val[;col2=val2]`) that a span write asks for, or `None`. Only a
+/// superuser may set one; any other caller gets `Err` with a 403 message. While a replica applies
+/// the write from a replicated log below [`LWW_SCOPE_SEMANTICS_LEVEL`], the scope is ignored.
+/// The value itself is checked when the spans are stamped (`engine::parse_lww_scope`).
+fn requested_lww_scope(
+    raw: Option<String>,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let replicated = crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+    if replicated
+        && !crate::cluster::multi_raft::raft_apply_semantics_at_least(LWW_SCOPE_SEMANTICS_LEVEL)
+    {
+        return Ok(None);
+    }
+    if !principal.is_superuser {
+        return Err("forbidden: lww_scope requires a superuser".into());
+    }
+    Ok(Some(raw))
+}
+
+/// `true` when an HTTP span write sets a superuser `lww_scope`: the `lww_scope` query parameter,
+/// or an `lww_scope` setting in the `SETTINGS` clause of a ClickHouse HTTP `INSERT`. A Multi-Raft
+/// leader refuses such a request before proposing it, because replicas ignore the scope when
+/// they apply it (see [`LWW_SCOPE_SEMANTICS_LEVEL`]). The `INSERT` is read after undoing any
+/// `Content-Encoding`, as the ClickHouse HTTP handler reads it. A body that does not decompress
+/// is refused by that handler on every replica, so it stores nothing.
+pub(crate) fn request_sets_lww_scope(req: &HttpRequest) -> bool {
+    if parse_query_param(&req.query, "lww_scope").is_some() {
+        return true;
+    }
+    if req.method != "POST" || req.path != "/" {
+        return false;
+    }
+    let body: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
+        Some(ce) => match crate::server::http::decompress_http_request_body(
+            &req.body,
+            ce,
+            crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+        ) {
+            Ok(decompressed) => std::borrow::Cow::Owned(decompressed),
+            Err(_) => return false,
+        },
+        None => std::borrow::Cow::Borrowed(&req.body),
+    };
+    parse_clickhouse_http_insert(
+        &parse_query_param(&req.query, "query").unwrap_or_default(),
+        &body,
+    )
+    .is_some_and(|insert| insert.lww_scope.is_some())
+}
+
 fn strip_spoofed_internal_raw_id_attrs(v: &mut JsonValue) {
     if let JsonValue::Object(map) = v {
         map.retain(|k, _| !crate::model::ids::is_internal_raw_id_attr(k));
@@ -3459,6 +3891,11 @@ fn handle_otlp_traces(
     if let Err(e) = db.check_span_write_rbac(principal.resolved_role.as_deref()) {
         return otlp_ingest_err_to_http_resp(e);
     }
+    let lww_scope = match requested_lww_scope(parse_query_param(&req.query, "lww_scope"), principal)
+    {
+        Ok(scope) => scope,
+        Err(msg) => return HttpResponse::error_json(403, &msg),
+    };
     // Live `HttpServer` transparently decompresses `Content-Encoding: gzip|deflate|zstd` and
     // strips the header before dispatch; also support direct in-process `handle_request` calls
     // with compressed OTLP/HTTP bodies under the exact same 64 MiB streaming zip-bomb cap.
@@ -3499,37 +3936,18 @@ fn handle_otlp_traces(
     };
     let mut spans = match parsed_spans {
         Ok(s) => s,
-        Err(e) => return HttpResponse::error_json(400, &e.to_string()),
+        Err(e) => return otlp_ingest_err_to_http_resp(e),
     };
     // Keep decoder-generated raw IDs. The decoder already ignores client markers.
     if let Err(msg) = check_span_write_rls_scope(db, principal, &mut spans) {
         return HttpResponse::error_json(403, &msg);
     }
     let count = spans.len();
-    let branch_opt = resolve_request_branch_opt(req, None);
-    let write_res = if let Some(ref br) = branch_opt
-        && br != crate::storage::branching::MAIN_BRANCH
-    {
-        if !principal.can_write {
-            return HttpResponse::error_json(403, "forbidden: role lacks write privileges");
-        }
-        let req_tenant = parse_query_param(&req.query, "tenant")
-            .or_else(|| parse_query_param(&req.query, "tenant_id"));
-        match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
-            Ok(eff_tenant) => {
-                let role_opt = if principal.is_superuser {
-                    None
-                } else {
-                    principal.resolved_role.as_deref()
-                };
-                db.write_spans_to_branch_as_role(br, &eff_tenant, spans, role_opt)
-            }
-            Err(e) => Err(e),
-        }
-    } else {
-        db.ingest_spans(spans)
+    let ingest_res = match lww_scope.as_deref() {
+        Some(scope) => db.ingest_spans_in_lww_scope(spans, scope),
+        None => db.ingest_spans(spans),
     };
-    match write_res {
+    match ingest_res {
         Ok(_) if is_protobuf => HttpResponse::otlp_protobuf_success(0, ""),
         Ok(_) => HttpResponse::json(
             200,
@@ -3571,8 +3989,106 @@ pub fn otlp_ingest_err_to_http_resp(e: crate::error::DbError) -> HttpResponse {
         DbError::Storage(_) | DbError::Io(_) | DbError::LockPoisoned(_) => {
             HttpResponse::error_json(503, &e.to_string()).with_header("Retry-After", "1")
         }
+        // Node fault: 503 with the server's delay, and a body that also carries `reason`,
+        // `retry_after_ms` and `ambiguous`.
+        DbError::Unavailable { .. } => HttpResponse::json(503, e.to_json().to_canonical_string())
+            .with_header("Retry-After", retry_after_header_secs(&e).to_string()),
         other => HttpResponse::error_json(other.http_status(), &e.to_string()),
     }
+}
+
+#[cfg(test)]
+mod otlp_decoder_error_mapping_tests {
+    use super::*;
+    use crate::engine::DbConfig;
+    use std::collections::HashMap;
+
+    fn request(body: String) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            path: "/v1/traces".into(),
+            query: String::new(),
+            headers: HashMap::from([("content-type".into(), "application/json".into())]),
+            body: body.into_bytes(),
+        }
+    }
+
+    fn body_with_field(field: &str, value: &str) -> String {
+        format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"00000000000000000000000000000001","spanId":"0000000000000001","name":"decoder-limit","{field}":{value}}}]}}]}}]}}"#
+        )
+    }
+
+    fn principal() -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            actor: "otlp-test".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "test",
+            forwarding_credential: None,
+        }
+    }
+
+    #[test]
+    fn decoder_capacity_errors_are_payload_too_large_but_bad_json_is_not() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_otlp_decoder_status_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let principal = principal();
+
+        let control = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000001","spanId":"0000000000000001","name":"control","startTimeUnixNano":1,"endTimeUnixNano":2}]}]}]}"#
+                .into(),
+        );
+        assert_eq!(handle_otlp_traces(&db, &control, &principal).status, 200);
+
+        let malformed = request("{".into());
+        assert_eq!(handle_otlp_traces(&db, &malformed, &principal).status, 400);
+
+        let attrs = (0..=4096)
+            .map(|i| format!(r#"{{"key":"attribute-{i}","value":{{"stringValue":"value"}}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let attr_response = handle_otlp_traces(
+            &db,
+            &request(body_with_field("attributes", &format!("[{attrs}]"))),
+            &principal,
+        );
+        assert_eq!(attr_response.status, 413);
+        assert!(
+            String::from_utf8_lossy(&attr_response.body)
+                .contains("OTLP JSON attribute count exceeds limit 4096")
+        );
+
+        let events = (0..=4096)
+            .map(|i| format!(r#"{{"name":"event-{i}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let event_response = handle_otlp_traces(
+            &db,
+            &request(body_with_field("events", &format!("[{events}]"))),
+            &principal,
+        );
+        assert_eq!(event_response.status, 413);
+        assert!(
+            String::from_utf8_lossy(&event_response.body)
+                .contains("OTLP span event count 4097 exceeds limit 4096")
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Whole seconds for an HTTP `Retry-After` header: the error's delay rounded up, at least 1.
+pub(crate) fn retry_after_header_secs(e: &crate::error::DbError) -> u64 {
+    e.retry_after_ms().unwrap_or(1_000).div_ceil(1_000).max(1)
 }
 
 fn handle_ingest_spans(
@@ -3582,16 +4098,7 @@ fn handle_ingest_spans(
 ) -> HttpResponse {
     let dedup = parse_query_param(&req.query, "dedup_span_id")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    handle_ingest_spans_impl(db, req, principal, dedup, false, None)
-}
-
-fn handle_ingest_spans_to_branch(
-    db: &TrajectDb,
-    req: &HttpRequest,
-    principal: &AuthenticatedPrincipal,
-    branch_name: &str,
-) -> HttpResponse {
-    handle_ingest_spans_impl(db, req, principal, true, false, Some(branch_name))
+    handle_ingest_spans_impl(db, req, principal, dedup, false)
 }
 
 fn is_native_span_field_or_alias(name_low: &str) -> bool {
@@ -3983,7 +4490,6 @@ fn handle_ingest_spans_impl(
     principal: &AuthenticatedPrincipal,
     dedup_span_id: bool,
     preserve_internal_rls_scope: bool,
-    branch_override: Option<&str>,
 ) -> HttpResponse {
     if let Err(e) = db.check_span_write_rbac(principal.resolved_role.as_deref()) {
         return match e {
@@ -3991,6 +4497,15 @@ fn handle_ingest_spans_impl(
             other => HttpResponse::error_json(other.http_status(), &other.to_string()),
         };
     }
+    // The internal shard import keeps the stamps of the source shard's rows and takes no scope.
+    let lww_scope = if preserve_internal_rls_scope {
+        None
+    } else {
+        match requested_lww_scope(parse_query_param(&req.query, "lww_scope"), principal) {
+            Ok(scope) => scope,
+            Err(msg) => return HttpResponse::error_json(403, &msg),
+        }
+    };
     let Ok(body_str) = std::str::from_utf8(&req.body) else {
         return HttpResponse::error_json(400, "invalid utf8 body");
     };
@@ -4090,39 +4605,50 @@ fn handle_ingest_spans_impl(
     } else {
         principal.resolved_role.as_deref()
     };
-    let resolved_branch = if preserve_internal_rls_scope {
-        None
-    } else {
-        branch_override
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| resolve_request_branch_opt(req, Some(&val)))
-            .filter(|b| b != crate::storage::branching::MAIN_BRANCH)
-    };
-    let mut branch_tenant_out: Option<String> = None;
-    let ingest_res = if let Some(ref br) = resolved_branch {
-        let body_tenant = json_opt_tenant(&val).ok().flatten();
-        let q_tenant = parse_query_param(&req.query, "tenant")
-            .or_else(|| parse_query_param(&req.query, "tenant_id"));
-        match resolve_v190_tenant_required(db, principal, body_tenant.as_deref().or(q_tenant.as_deref())) {
-            Ok(t) => {
-                branch_tenant_out = Some(t.clone());
-                db.write_spans_to_branch_as_role(br, &t, spans, effective_role)
-            }
-            Err(e) => Err(e),
-        }
-    } else if dedup_span_id {
+    let ingest_res = if dedup_span_id {
         if preserve_internal_rls_scope {
             // Authenticated admin `/api/v1/internal/shard/import` carries server-stamped
             // `__trajectdb_rls_scope` from the source shard (`TRA-13`); preserve it intact!
-            if parse_query_param(&req.query, "new_span_batch").as_deref() == Some("1") {
-                db.ingest_spans_dedup(spans)
-            } else {
-                db.import_stored_spans(spans)
+            let span_count = spans.len();
+            // The import trusts the stamps in the batch, so it starts only after its audit intent
+            // is recorded: a batch whose intent cannot be written is refused and imports nothing.
+            // A replica applying a replicated copy of this request skips the intent, as every
+            // replicated apply does, so the outcome never depends on a replica's audit sink.
+            let replicated = crate::engine::in_replicated_apply()
+                || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+            if !replicated
+                && let Err(e) = db.require_audit_intent(
+                    Some(&principal.actor),
+                    &format!("shard.import:spans={span_count}"),
+                )
+            {
+                return HttpResponse::error_json(e.http_status(), &e.to_string());
             }
+            let imported =
+                if parse_query_param(&req.query, "new_span_batch").as_deref() == Some("1") {
+                    db.ingest_spans_dedup(spans)
+                } else {
+                    db.import_stored_spans(spans)
+                };
+            // One outcome event per batch as well. The resource names only the span count, never
+            // row values. The intent above is the record that the batch was attempted, so a failed
+            // append of this outcome event does not change the import's outcome.
+            let _ = db.audit_logger().log_event(
+                &principal.actor,
+                principal.resolved_role.as_deref().unwrap_or("admin"),
+                principal.tenant_label(),
+                "shard.import",
+                format!("spans={span_count}"),
+                crate::engine::audit::outcome(&imported),
+            );
+            imported
+        } else if let Some(scope) = lww_scope.as_deref() {
+            db.ingest_spans_dedup_in_lww_scope(spans, scope)
         } else {
             db.ingest_spans_dedup_as_role(spans, effective_role)
         }
+    } else if let Some(scope) = lww_scope.as_deref() {
+        db.ingest_spans_in_lww_scope(spans, scope)
     } else {
         db.ingest_spans(spans)
     };
@@ -4130,12 +4656,6 @@ fn handle_ingest_spans_impl(
         Ok(ids) => {
             let mut m = BTreeMap::new();
             m.insert("ingested".into(), JsonValue::Int(ids.len() as i64));
-            if let Some(ref br) = resolved_branch {
-                m.insert("branch".into(), JsonValue::String(br.clone()));
-            }
-            if let Some(ref t) = branch_tenant_out {
-                m.insert("tenant_id".into(), JsonValue::String(t.clone()));
-            }
             m.insert(
                 "ids".into(),
                 JsonValue::Array(
@@ -4388,10 +4908,10 @@ fn handle_create_media_track(
         Ok(mut saved) => {
             let acl_key = format!("media_track:{}", saved.track_id);
             let _ = db.record_media_owner_for_principal(&acl_key, principal);
-            // TRA-120: the stored counters include chunks that deduplicated against blobs of
-            // other tracks or tenants. Like append replies, non-admin replies only report
-            // metadata. Stored state is unchanged.
-            if !principal.is_admin {
+            // The stored counters include chunks that deduplicated against blobs of other
+            // tracks or tenants. Like append replies, replies to callers that may not read
+            // physical storage statistics only report metadata. Stored state is unchanged.
+            if !media_reply_shows_physical_stats(db, principal, &preds) {
                 saved.last_keyframe_hash = None;
                 saved.last_keyframe_dhash = None;
                 saved.total_duration_ms = 0;
@@ -4464,18 +4984,86 @@ fn handle_append_media_chunk(
         embedding.as_deref(),
     ) {
         Ok((mut chunk, scope)) => {
-            // TRA-120: `deduplicated` / `stored_bytes` come from the global content-addressed
-            // store, so a tenant appending a guessed frame to a clean track would learn whether
-            // any other tenant already stored it. Non-admin replies report only facts derived
-            // from this request and this track's own earlier appends (same rule as the
-            // non-owner branch of `POST /api/v1/blobs`). Stored state is unchanged.
-            if !principal.is_admin {
+            // `deduplicated` / `stored_bytes` come from the global content-addressed store, so a
+            // tenant appending a guessed frame to a clean track would learn whether any other
+            // tenant already stored it. Replies to callers that may not read physical storage
+            // statistics report only facts derived from this request and this track's own
+            // earlier appends (same rule as the non-owner branch of `POST /api/v1/blobs`).
+            // Stored state is unchanged.
+            if !media_reply_shows_physical_stats(db, principal, &preds) {
                 chunk.deduplicated = scope.track_local_dedup;
                 chunk.stored_bytes = scope.encoded_bytes;
             }
             HttpResponse::json(201, chunk.to_json().to_canonical_string())
         }
         Err(e) => db_err_json_resp(&e),
+    }
+}
+
+/// Whether a media write reply may report physical statistics of the shared content-addressed
+/// store (`deduplicated`, `stored_bytes` and the track counters). Chunk blobs are deduplicated
+/// across every tenant, so these values reveal whether another tenant stored the same bytes.
+/// Only an admin whose media writes no row-level security predicate scopes may see them, the
+/// rule SQL over `media_tracks` follows. `preds` are the caller's write predicates for
+/// `media_tracks` from [`resolve_ingest_rls_predicates`] (empty for a superuser); the caller must
+/// also not be scoped by [`principal_media_rls_scoped`], and a failed check hides the values.
+fn media_reply_shows_physical_stats(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    preds: &[(String, String)],
+) -> bool {
+    principal.is_admin
+        && preds.is_empty()
+        && matches!(principal_media_rls_scoped(db, principal), Ok(false))
+}
+
+/// `true` when row-level security scopes `principal`'s media tracks: a policy of its role on a
+/// table in [`crate::query::executor::MEDIA_TRACK_STATS_SCOPE_TABLES`] (`media_tracks`,
+/// `spans`, `observations`, `traces` or `*`), or a tenant scope carried by its credential. SQL
+/// over `media_tracks` masks the storage statistics for an admin role by the same policy rule.
+/// Unlike [`resolve_ingest_rls_predicates`] this check needs no write privilege. Superusers are
+/// never scoped.
+fn principal_media_rls_scoped(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<bool, (u16, String)> {
+    if principal.is_superuser {
+        return Ok(false);
+    }
+    if !extract_principal_rls_predicates(principal).is_empty() {
+        return Ok(true);
+    }
+    let Some(role_name) = principal.resolved_role.as_deref() else {
+        return Ok(false);
+    };
+    let Ok(guard) = db.inner.read() else {
+        return Err((500, "database lock poisoned".into()));
+    };
+    // The same policy set the SQL scan reads: stored policies and session-only ones.
+    let policies = guard
+        .all_policies_effective()
+        .map_err(|e| (e.http_status(), e.to_string()))?;
+    Ok(policies
+        .iter()
+        .any(|p| crate::query::executor::policy_scopes_media_track_stats(p, role_name)))
+}
+
+/// The track listing and slice replies carry every tenant's tracks and the per-chunk
+/// `deduplicated` and `stored_bytes` of the shared content-addressed store. Callers scoped by
+/// row-level security read media tracks through SQL instead, where these statistics are masked.
+/// Non-admin roles are refused before routing; this refuses admin roles that row-level
+/// security scopes. Returns the refusal, or `None` when the caller may read.
+fn refuse_media_track_read_if_rls_scoped(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+) -> Option<HttpResponse> {
+    match principal_media_rls_scoped(db, principal) {
+        Ok(false) => None,
+        Ok(true) => Some(HttpResponse::error_json(
+            403,
+            "forbidden: tenant-scoped roles must query via RLS-enforced SQL/Parquet endpoints",
+        )),
+        Err((status, msg)) => Some(HttpResponse::error_json(status, &msg)),
     }
 }
 
@@ -4903,17 +5491,15 @@ fn handle_query(
     let Ok(s) = std::str::from_utf8(&req.body) else {
         return HttpResponse::error_json(400, "invalid utf8");
     };
-    let parsed_json_opt = json::parse(s).ok();
-    let mut sql = match parsed_json_opt {
-        Some(ref v) => v
+    let mut sql = match json::parse(s) {
+        Ok(v) => v
             .get("query")
             .or_else(|| v.get("sql"))
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string(),
-        None => s.trim().to_string(),
+        Err(_) => s.trim().to_string(),
     };
-    let branch_opt = resolve_request_branch_opt(req, parsed_json_opt.as_ref());
     if sql.is_empty() {
         return HttpResponse::error_json(400, "missing 'query' field");
     }
@@ -4960,17 +5546,47 @@ fn handle_query(
         Ok(receipt) => receipt,
         Err(response) => return response,
     };
-    receipt.finish(execute_audited_http_query_with_filter(
-        db,
-        &sql,
-        scoped_db,
-        principal,
-        want_tdbr,
-        exclude_migrated,
-        clickhouse_dialect,
-        read_only,
-        branch_opt.as_deref(),
-    ))
+    receipt.finish(with_similar_to_partial_results(req, || {
+        execute_audited_http_query_with_filter(
+            db,
+            &sql,
+            scoped_db,
+            principal,
+            want_tdbr,
+            exclude_migrated,
+            clickhouse_dialect,
+            read_only,
+        )
+    }))
+}
+
+/// URL setting that lets a query return partial `SIMILAR_TO` results.
+const SIMILAR_TO_ALLOW_PARTIAL_PARAM: &str = "similar_to_allow_partial";
+
+/// Response header that reports how many `SIMILAR_TO` candidates a partial result skipped.
+const PARTIAL_RESULT_HEADER: &str = "X-TrajectDB-Partial-Result";
+
+/// Run a query handler. When the request sets `similar_to_allow_partial=1`, a `SIMILAR_TO`
+/// candidate whose sketch input cannot be read is skipped instead of failing the query, and the
+/// response reports the skipped candidates as `X-TrajectDB-Partial-Result: skipped=<n>`.
+fn with_similar_to_partial_results(
+    req: &HttpRequest,
+    run: impl FnOnce() -> HttpResponse,
+) -> HttpResponse {
+    let allow = parse_query_param(&req.query, SIMILAR_TO_ALLOW_PARTIAL_PARAM)
+        .is_some_and(|v| matches!(v.trim(), "1" | "true"));
+    if !allow {
+        return run();
+    }
+    let scope = crate::query::executor::SimilarToPartialScope::enter();
+    let resp = run();
+    let skipped = scope.skipped();
+    drop(scope);
+    if skipped > 0 {
+        resp.with_header(PARTIAL_RESULT_HEADER, format!("skipped={skipped}"))
+    } else {
+        resp
+    }
 }
 
 fn handle_query_get(
@@ -5027,18 +5643,18 @@ fn handle_query_get(
     // HTTP `GET /api/v1/query` is always strictly read-only (`TRA-52`): browsers omit `Origin`
     // on no-cors GETs, so mutating SQL must use `POST`.
     let read_only = true;
-    let branch_opt = resolve_request_branch_opt(req, None);
-    execute_audited_http_query_with_filter(
-        db,
-        &sql,
-        scoped_db,
-        principal,
-        want_tdbr,
-        exclude_migrated,
-        clickhouse_dialect,
-        read_only,
-        branch_opt.as_deref(),
-    )
+    with_similar_to_partial_results(req, || {
+        execute_audited_http_query_with_filter(
+            db,
+            &sql,
+            scoped_db,
+            principal,
+            want_tdbr,
+            exclude_migrated,
+            clickhouse_dialect,
+            read_only,
+        )
+    })
 }
 
 /// Reconstruct a credential-safe SQL string for SIEM HTTP audit logs from the parsed AST
@@ -5342,7 +5958,6 @@ fn execute_audited_http_query_with_filter(
     exclude_migrated: Option<std::sync::Arc<crate::query::executor::RebalanceExcludeFilter>>,
     clickhouse_dialect: bool,
     read_only_request: bool,
-    branch: Option<&str>,
 ) -> HttpResponse {
     let Some(_permit) =
         global_query_governor().acquire_for_sql_timeout(sql, DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT)
@@ -5354,18 +5969,14 @@ fn execute_audited_http_query_with_filter(
     } else {
         crate::query::lexer::SqlDialect::Standard
     };
-    let eff_branch = branch
-        .map(str::trim)
-        .filter(|b| !b.is_empty() && *b != crate::storage::branching::MAIN_BRANCH);
-    let query_res = if read_only_request || eff_branch.is_some() {
-        db.execute_sql_with_database_role_dialect_filter_ro_and_branch(
+    let query_res = if read_only_request {
+        db.execute_sql_with_database_role_dialect_filter_and_read_only(
             sql,
             active_db,
             principal,
             dialect,
             exclude_migrated,
-            read_only_request,
-            eff_branch,
+            true,
         )
     } else if clickhouse_dialect {
         db.execute_sql_with_database_role_clickhouse_and_rebalance_filter(
@@ -5416,8 +6027,13 @@ fn execute_audited_http_query_with_filter(
 /// divergence (`not_found`) from deterministic client SQL/schema errors (`400`).
 pub(crate) fn query_error_response(e: &crate::error::DbError) -> HttpResponse {
     let (status, err_class) = db_error_http_class(e);
-    HttpResponse::error_json(status, &e.to_string())
-        .with_header("X-TrajectDB-Error-Class", err_class)
+    let resp = HttpResponse::error_json(status, &e.to_string())
+        .with_header("X-TrajectDB-Error-Class", err_class);
+    if e.retry_after_ms().is_some() {
+        resp.with_header("Retry-After", retry_after_header_secs(e).to_string())
+    } else {
+        resp
+    }
 }
 
 /// HTTP status and `X-TrajectDB-Error-Class` value for a `DbError`, decided by the error
@@ -5427,6 +6043,9 @@ pub(crate) fn db_error_http_class(e: &crate::error::DbError) -> (u16, &'static s
     match e {
         DbError::Io(_) => (500, "io"),
         DbError::Storage(_) => (500, "storage"),
+        // A node fault; reuse the node-local "storage" class so Multi-Raft apply halts on it.
+        DbError::Unavailable { .. } => (503, "storage"),
+        DbError::StorageFull(_) => (507, "storage_full"),
         DbError::Corruption(_) => (500, "corruption"),
         DbError::LockPoisoned(_) => (500, "lock_poisoned"),
         DbError::Http(_) => (502, "upstream_http"),
@@ -5434,6 +6053,16 @@ pub(crate) fn db_error_http_class(e: &crate::error::DbError) -> (u16, &'static s
         DbError::PayloadTooLarge(_) => (413, "payload_too_large"),
         DbError::ResourceExhausted(_) => (429, "resource_exhausted"),
         DbError::PermissionDenied(_) => (403, "permission_denied"),
+        // During Raft apply, a `QueryExec` that reports this replica's own state (a pending view
+        // rebuild, a panicked worker) halts apply instead of being recorded as the outcome of a
+        // write the other replicas applied. Outside apply the reply keeps its 400.
+        DbError::QueryExec(msg)
+            if is_node_local_query_exec_message(msg)
+                && (crate::engine::in_replicated_apply()
+                    || crate::cluster::multi_raft::current_raft_apply_entry().is_some()) =>
+        {
+            (500, "node_local")
+        }
         DbError::InvalidArgument(msg) | DbError::QueryExec(msg)
             if msg.to_ascii_lowercase().contains("permission denied") =>
         {
@@ -6392,7 +7021,9 @@ fn is_valid_ch_http_settings_tail(toks: &[ChHttpTopLevelTok<'_>]) -> bool {
 /// Strip optional trailing ClickHouse `FORMAT <fmt>`, `SETTINGS k=v, ...`, and trailing
 /// `/* comments */` / `-- comments` / `;` cleanly (in either `FORMAT ... SETTINGS ...` or
 /// `SETTINGS ... FORMAT ...` order) without disturbing DDL `CREATE/ALTER TABLE ... SETTINGS ...`.
-fn strip_trailing_clickhouse_format(sql: &str) -> (String, Option<String>) {
+/// The Multi-Raft leader also uses it to read a replayed ClickHouse `POST /` statement the way
+/// this handler runs it.
+pub(crate) fn strip_trailing_clickhouse_format(sql: &str) -> (String, Option<String>) {
     let mut toks = scan_ch_http_top_level_sql_tokens(sql);
     while toks.last().is_some_and(|t| !t.is_quoted && t.text == ";") {
         toks.pop();
@@ -6583,7 +7214,8 @@ fn clickhouse_write_db_error(
     }
     if is_node_local_error_class(cls) {
         let (status, code) = map_db_error_to_clickhouse_http(e);
-        return clickhouse_http_error(status, code, &msg, query_id, format_name)
+        let resp = clickhouse_http_error(status, code, &msg, query_id, format_name);
+        return with_unavailable_retry_after(resp, e)
             .with_header("X-TrajectDB-Error-Class", cls);
     }
     clickhouse_http_error(client_status, client_code, &msg, query_id, format_name)
@@ -6603,6 +7235,7 @@ fn clickhouse_mapped_db_error(
 ) -> HttpResponse {
     let (status, code) = map_db_error_to_clickhouse_http(e);
     let resp = clickhouse_http_error(status, code, &e.to_string(), query_id, format_name);
+    let resp = with_unavailable_retry_after(resp, e);
     let cls = db_error_http_class(e).1;
     let classed = if status >= 500 {
         is_node_local_error_class(cls)
@@ -6622,6 +7255,7 @@ fn is_node_local_error_class(cls: &str) -> bool {
     matches!(
         cls,
         "io" | "storage"
+            | "storage_full"
             | "corruption"
             | "lock_poisoned"
             | "upstream_http"
@@ -6630,15 +7264,29 @@ fn is_node_local_error_class(cls: &str) -> bool {
     )
 }
 
+/// `resp` with a `Retry-After` header carrying the server's delay when `e` is `Unavailable`, as
+/// the REST routes answer it.
+fn with_unavailable_retry_after(resp: HttpResponse, e: &crate::error::DbError) -> HttpResponse {
+    if !matches!(e, crate::error::DbError::Unavailable { .. }) {
+        return resp;
+    }
+    let secs = retry_after_header_secs(e).to_string();
+    resp.with_header("Retry-After", secs)
+}
+
 fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
     use crate::error::DbError;
     use crate::server::clickhouse_tcp::{
         CH_ERR_ACCESS_DENIED, CH_ERR_BAD_ARGUMENTS, CH_ERR_CORRUPTED_DATA,
-        CH_ERR_MEMORY_LIMIT_EXCEEDED, CH_ERR_SYNTAX_ERROR, CH_ERR_TIMEOUT_EXCEEDED,
-        CH_ERR_TOO_MANY_SIMULTANEOUS_QUERIES, CH_ERR_UNKNOWN_TABLE,
+        CH_ERR_MEMORY_LIMIT_EXCEEDED, CH_ERR_NOT_ENOUGH_SPACE, CH_ERR_SYNTAX_ERROR,
+        CH_ERR_TIMEOUT_EXCEEDED, CH_ERR_TOO_MANY_SIMULTANEOUS_QUERIES, CH_ERR_UNKNOWN_TABLE,
     };
 
     match err {
+        // A node fault the client should retry, with the server's delay in `Retry-After`.
+        DbError::Unavailable { .. } => (503, CH_HTTP_ERR_UNKNOWN_EXCEPTION),
+        DbError::StorageFull(_) => (507, CH_ERR_NOT_ENOUGH_SPACE),
+        DbError::Io(e) if crate::error::is_storage_full_io(e) => (507, CH_ERR_NOT_ENOUGH_SPACE),
         DbError::PermissionDenied(_) => (403, CH_ERR_ACCESS_DENIED),
         DbError::NotFound(msg) => {
             let low = msg.to_ascii_lowercase();
@@ -6649,6 +7297,13 @@ fn map_db_error_to_clickhouse_http(err: &crate::error::DbError) -> (u16, i32) {
             }
         }
         DbError::QueryParse(_) => (400, CH_ERR_SYNTAX_ERROR),
+        // A Multi-Raft write whose outcome is unknown, also when its text quotes a leader's
+        // "does not exist": not a missing table, and not a request to fix.
+        DbError::InvalidArgument(msg) | DbError::QueryExec(msg)
+            if crate::server::clickhouse_tcp::is_outcome_unknown_message(msg) =>
+        {
+            (500, CH_HTTP_ERR_UNKNOWN_EXCEPTION)
+        }
         DbError::InvalidArgument(msg) | DbError::QueryExec(msg) => {
             let low = msg.to_ascii_lowercase();
             if low.contains("unknown database")
@@ -6709,7 +7364,8 @@ pub(crate) fn resolve_clickhouse_http_database(req: &HttpRequest) -> std::result
     Ok((trimmed.to_string(), true))
 }
 
-fn strip_leading_sql_comments_str(mut s: &str) -> &str {
+/// `s` without leading whitespace and leading `/* ... */` / `-- ...` comments.
+pub(crate) fn strip_leading_sql_comments_str(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if let Some(rest) = s.strip_prefix("/*") {
@@ -7180,12 +7836,21 @@ struct ParsedClickHouseHttpInsert<'a> {
     format: ClickHouseHttpInsertFormat,
     inline_ndjson: Option<String>,
     payload_bytes: &'a [u8],
+    /// Value of an `lww_scope` setting in the `SETTINGS` clause, if any (a superuser span
+    /// write's last-write-wins scope).
+    lww_scope: Option<String>,
 }
 
-fn skip_ch_http_settings_clause_bytes(b: &[u8], mut i: usize) -> Option<usize> {
+/// Skip a `SETTINGS k = v[, k2 = v2]` clause starting at `i` and return the position after it.
+/// The value of an `lww_scope` setting, unquoted, is stored in `lww_scope`.
+fn skip_ch_http_settings_clause_bytes(
+    b: &[u8],
+    mut i: usize,
+    lww_scope: &mut Option<String>,
+) -> Option<usize> {
     loop {
         i = skip_ws_and_sql_comments_bytes(b, i);
-        let (_, after_key) = parse_ident_or_quoted_bytes(b, i)?;
+        let (key, after_key) = parse_ident_or_quoted_bytes(b, i)?;
         let eq_pos = skip_ws_and_sql_comments_bytes(b, after_key);
         if b.get(eq_pos) != Some(&b'=') {
             return None;
@@ -7195,13 +7860,16 @@ fn skip_ch_http_settings_clause_bytes(b: &[u8], mut i: usize) -> Option<usize> {
             let q = b[val_pos];
             let mut j = val_pos + 1;
             let mut closed = false;
+            let mut unquoted: Vec<u8> = Vec::new();
             while j < b.len() {
                 if q == b'\'' && b[j] == b'\\' && j + 1 < b.len() {
+                    unquoted.push(b[j + 1]);
                     j += 2;
                     continue;
                 }
                 if b[j] == q {
                     if b.get(j + 1) == Some(&q) {
+                        unquoted.push(q);
                         j += 2;
                         continue;
                     }
@@ -7209,10 +7877,14 @@ fn skip_ch_http_settings_clause_bytes(b: &[u8], mut i: usize) -> Option<usize> {
                     closed = true;
                     break;
                 }
+                unquoted.push(b[j]);
                 j += 1;
             }
             if !closed {
                 return None;
+            }
+            if key.eq_ignore_ascii_case("lww_scope") {
+                *lww_scope = Some(String::from_utf8_lossy(&unquoted).into_owned());
             }
             j
         } else {
@@ -7224,6 +7896,9 @@ fn skip_ch_http_settings_clause_bytes(b: &[u8], mut i: usize) -> Option<usize> {
             }
             if j == val_pos {
                 return None;
+            }
+            if key.eq_ignore_ascii_case("lww_scope") {
+                *lww_scope = Some(String::from_utf8_lossy(&b[val_pos..j]).into_owned());
             }
             j
         };
@@ -7297,8 +7972,9 @@ fn parse_ch_http_insert_header_bytes<'a>(
     }
 
     // Optional `SETTINGS ...` before `FORMAT`
+    let mut lww_scope: Option<String> = None;
     if let Some(after_settings) = match_ascii_kw_ci(header_bytes, i, b"SETTINGS") {
-        i = skip_ch_http_settings_clause_bytes(header_bytes, after_settings)?;
+        i = skip_ch_http_settings_clause_bytes(header_bytes, after_settings, &mut lww_scope)?;
         i = skip_ws_and_sql_comments_bytes(header_bytes, i);
     }
 
@@ -7317,10 +7993,15 @@ fn parse_ch_http_insert_header_bytes<'a>(
     while probe < header_bytes.len() && matches!(header_bytes[probe], b' ' | b'\t') {
         probe += 1;
     }
+    let mut trailing_lww_scope: Option<String> = None;
     if let Some(after_settings) = match_ascii_kw_ci(header_bytes, probe, b"SETTINGS")
-        && let Some(end_settings) = skip_ch_http_settings_clause_bytes(header_bytes, after_settings)
+        && let Some(end_settings) =
+            skip_ch_http_settings_clause_bytes(header_bytes, after_settings, &mut trailing_lww_scope)
     {
         after_fmt = end_settings;
+        if trailing_lww_scope.is_some() {
+            lww_scope = trailing_lww_scope;
+        }
     }
 
     match fmt {
@@ -7343,6 +8024,7 @@ fn parse_ch_http_insert_header_bytes<'a>(
                     format: fmt,
                     inline_ndjson: None,
                     payload_bytes: body_bytes,
+                    lww_scope,
                 })
             } else {
                 // Combined POST body: consume horizontal spaces/tabs, optional `;`, optional
@@ -7391,6 +8073,7 @@ fn parse_ch_http_insert_header_bytes<'a>(
                     format: fmt,
                     inline_ndjson: None,
                     payload_bytes: &header_bytes[p..],
+                    lww_scope,
                 })
             }
         }
@@ -7416,6 +8099,7 @@ fn parse_ch_http_insert_header_bytes<'a>(
                     format: fmt,
                     inline_ndjson,
                     payload_bytes: body_bytes,
+                    lww_scope,
                 })
             } else {
                 Some(ParsedClickHouseHttpInsert {
@@ -7426,6 +8110,7 @@ fn parse_ch_http_insert_header_bytes<'a>(
                     format: fmt,
                     inline_ndjson: None,
                     payload_bytes: &header_bytes[p..],
+                    lww_scope,
                 })
             }
         }
@@ -7443,6 +8128,50 @@ fn parse_clickhouse_http_insert<'a>(
     } else {
         None
     }
+}
+
+/// The SQL text of a ClickHouse `POST /` request: the `query` parameter, then a space and the
+/// trimmed body when the body is not blank (the body alone when there is no parameter).
+fn join_clickhouse_http_sql(q_param: String, body_str: &str) -> String {
+    let mut sql = q_param;
+    let trimmed = body_str.trim();
+    if !trimmed.is_empty() {
+        if sql.is_empty() {
+            sql = trimmed.to_string();
+        } else {
+            sql.push(' ');
+            sql.push_str(trimmed);
+        }
+    }
+    sql
+}
+
+/// The SQL text `handle_clickhouse_http` runs for `req`, read the way the handler reads it:
+/// the body decompressed per `Content-Encoding`, the `query` parameter joined with the body, and
+/// a trailing `FORMAT` / `SETTINGS` clause stripped. Database qualification and `?param_*`
+/// substitution are not applied. `None` when the handler takes the request as a `FORMAT Native`
+/// / `JSONEachRow` insert (its rows are not SQL), or when it refuses the body (it does not
+/// decompress or is not UTF-8). The Multi-Raft leader's checks read this text so they judge the
+/// statement replicas run (`TRA-21`, `TRA-181`).
+pub(crate) fn clickhouse_http_handler_sql(req: &HttpRequest) -> Option<String> {
+    let body: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
+        Some(ce) => std::borrow::Cow::Owned(
+            crate::server::http::decompress_http_request_body(
+                &req.body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            )
+            .ok()?,
+        ),
+        None => std::borrow::Cow::Borrowed(req.body.as_slice()),
+    };
+    let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
+    if req.method == "POST" && parse_clickhouse_http_insert(&q_param, &body).is_some() {
+        return None;
+    }
+    let body_str = std::str::from_utf8(&body).ok()?;
+    let sql = join_clickhouse_http_sql(q_param, body_str);
+    Some(strip_trailing_clickhouse_format(&sql).0)
 }
 
 fn strip_spoofed_internal_raw_id_attrs_map(map: &mut BTreeMap<String, JsonValue>) {
@@ -7855,6 +8584,11 @@ pub(crate) fn precheck_clickhouse_http_insert_target(
 }
 
 fn format_ch_http_json_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue {
+    if let Some(date) =
+        col_type.and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(v, t))
+    {
+        return JsonValue::String(date);
+    }
     if let JsonValue::Bool(b) = v
         && col_type.is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
     {
@@ -7871,7 +8605,13 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
             .map(|(idx, v)| match v {
                 JsonValue::Null => "\\N".into(),
                 JsonValue::String(s) => escape_clickhouse_tsv(s),
-                JsonValue::Int(i) => i.to_string(),
+                JsonValue::Int(i) => match col_types
+                    .get(idx)
+                    .and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(v, t))
+                {
+                    Some(date) => escape_clickhouse_tsv(&date),
+                    None => i.to_string(),
+                },
                 JsonValue::Float(f) => format!("{f}"),
                 JsonValue::Bool(b) => {
                     if col_types
@@ -7891,6 +8631,42 @@ fn format_clickhouse_tsv_rows(rows: &[Vec<JsonValue>], col_types: &[String], out
         out.push_str(&line.join("\t"));
         out.push('\n');
     }
+}
+
+/// SQL text that [`handle_clickhouse_http`] reads from a `POST /` request, for checks made before
+/// the request is replicated. Returns the decoded `query` parameter and the trimmed body joined
+/// by a space, as the handler builds it, and that text prepared as the handler runs it: without a
+/// trailing `FORMAT` / `SETTINGS` clause and with the request's `param_*` values substituted. The
+/// prepared text is `None` when the handler would refuse the parameters. Returns `None` for an
+/// `INSERT ... FORMAT` row write and for a body that cannot be decompressed or is not UTF-8; the
+/// handler runs no SQL text for those.
+pub(crate) fn clickhouse_http_request_sql(req: &HttpRequest) -> Option<(String, Option<String>)> {
+    let body: std::borrow::Cow<'_, [u8]> = match req.headers.get("content-encoding") {
+        Some(ce) => std::borrow::Cow::Owned(
+            crate::server::http::decompress_http_request_body(
+                &req.body,
+                ce,
+                crate::server::http::MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+            )
+            .ok()?,
+        ),
+        None => std::borrow::Cow::Borrowed(&req.body),
+    };
+    let mut sql = parse_query_param(&req.query, "query").unwrap_or_default();
+    if parse_clickhouse_http_insert(&sql, &body).is_some() {
+        return None;
+    }
+    let trimmed = std::str::from_utf8(&body).ok()?.trim();
+    if !trimmed.is_empty() {
+        if !sql.is_empty() {
+            sql.push(' ');
+        }
+        sql.push_str(trimmed);
+    }
+    let (stripped, _) = strip_trailing_clickhouse_format(&sql);
+    let prepared =
+        substitute_clickhouse_params(&stripped, &extract_clickhouse_query_params(&req.query)).ok();
+    Some((sql, prepared))
 }
 
 fn handle_clickhouse_http(
@@ -8030,13 +8806,24 @@ fn handle_clickhouse_http(
         let Some(insert_target) = resolved_target.filter(|_| {
             db.custom_tables().check_table_database(&target, database).is_ok()
         }) else {
-            return clickhouse_http_error(
+            let resp = clickhouse_http_error(
                 400,
                 CH_ERR_UNKNOWN_TABLE,
                 &format!("Table {raw_target} does not exist in database {database} for {ins_fmt_name} insert"),
                 &query_id,
                 ins_fmt_name,
             );
+            // Tag the miss `not_found`, as the SQL route does, so a Multi-Raft follower that lacks
+            // the table halts before the entry instead of skipping the committed rows. Entries
+            // stamped below the level that introduces the tag, and other replicated apply, keep
+            // the untagged response, so they apply the same way on every build.
+            return if crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS,
+            ) {
+                resp
+            } else {
+                resp.with_header("X-TrajectDB-Error-Class", "not_found")
+            };
         };
 
         // Enforce WRITE on spans and the replica guard before decoding
@@ -8046,10 +8833,37 @@ fn handle_clickhouse_http(
         {
             let (status, code) = map_db_error_to_clickhouse_http(&e);
             record_insert_outcome(status);
+            let resp =
+                clickhouse_http_error(status, code, &e.to_string(), &query_id, ins_fmt_name);
+            return with_unavailable_retry_after(resp, &e);
+        }
+
+        // A superuser can give span rows a last-write-wins scope with an `lww_scope` setting in
+        // the `SETTINGS` clause or an `lww_scope` URL parameter. It applies to span inserts only.
+        let ch_lww_scope = match requested_lww_scope(
+            parsed_insert
+                .lww_scope
+                .clone()
+                .or_else(|| parse_query_param(&req.query, "lww_scope")),
+            principal,
+        ) {
+            Ok(scope) => scope,
+            Err(msg) => {
+                record_insert_outcome(403);
+                return clickhouse_http_error(
+                    403,
+                    CH_ERR_ACCESS_DENIED,
+                    &msg,
+                    &query_id,
+                    ins_fmt_name,
+                );
+            }
+        };
+        if ch_lww_scope.is_some() && !matches!(insert_target, ClickHouseHttpInsertTarget::Spans) {
             return clickhouse_http_error(
-                status,
-                code,
-                &e.to_string(),
+                400,
+                CH_ERR_BAD_ARGUMENTS,
+                "lww_scope applies only to inserts into spans",
                 &query_id,
                 ins_fmt_name,
             );
@@ -8230,10 +9044,17 @@ fn handle_clickhouse_http(
                         } else {
                             principal.resolved_role.as_deref()
                         };
-                        let ingest_res = if has_lww {
-                            db.ingest_spans_lww_as_role(spans, ch_lww_role).map(|_| ())
-                        } else {
-                            db.ingest_spans(spans).map(|_| ())
+                        let ingest_res = match (has_lww, ch_lww_scope.as_deref()) {
+                            (true, Some(scope)) => {
+                                db.ingest_spans_lww_in_scope(spans, scope).map(|_| ())
+                            }
+                            (false, Some(scope)) => {
+                                db.ingest_spans_in_lww_scope(spans, scope).map(|_| ())
+                            }
+                            (true, None) => {
+                                db.ingest_spans_lww_as_role(spans, ch_lww_role).map(|_| ())
+                            }
+                            (false, None) => db.ingest_spans(spans).map(|_| ()),
                         };
                         match ingest_res {
                             Ok(()) => finish_ok_insert(count, payload_len),
@@ -8263,8 +9084,16 @@ fn handle_clickhouse_http(
                                 ins_fmt_name,
                             );
                         }
-                        match db.insert_custom_rows_as_role_in(
-                            &target, Some(database), decoded_rows, role,
+                        // The scoped key also names the write in stateless S3 mode, so a retry
+                        // after a failed catalog publish does not store the rows twice.
+                        let op_id =
+                            db.stateless_custom_insert_op_id(idemp_ck.as_deref(), &decoded_rows);
+                        match db.insert_custom_rows_as_role_idempotent_in(
+                            &target,
+                            Some(database),
+                            decoded_rows,
+                            role,
+                            op_id.as_deref(),
                         ) {
                             Ok(_) => finish_ok_insert(count, payload_len),
                             Err(crate::error::DbError::PermissionDenied(msg)) => {
@@ -8567,10 +9396,17 @@ fn handle_clickhouse_http(
                         } else {
                             principal.resolved_role.as_deref()
                         };
-                        let ingest_res = if has_lww {
-                            db.ingest_spans_lww_as_role(spans, ch_lww_role).map(|_| ())
-                        } else {
-                            db.ingest_spans(spans).map(|_| ())
+                        let ingest_res = match (has_lww, ch_lww_scope.as_deref()) {
+                            (true, Some(scope)) => {
+                                db.ingest_spans_lww_in_scope(spans, scope).map(|_| ())
+                            }
+                            (false, Some(scope)) => {
+                                db.ingest_spans_in_lww_scope(spans, scope).map(|_| ())
+                            }
+                            (true, None) => {
+                                db.ingest_spans_lww_as_role(spans, ch_lww_role).map(|_| ())
+                            }
+                            (false, None) => db.ingest_spans(spans).map(|_| ()),
                         };
                         match ingest_res {
                             Ok(()) => finish_ok_insert(count, written_bytes),
@@ -8724,8 +9560,16 @@ fn handle_clickhouse_http(
                                 ins_fmt_name,
                             );
                         }
-                        match db.insert_custom_rows_as_role_in(
-                            &target, Some(database), custom_rows, role,
+                        // The scoped key also names the write in stateless S3 mode, so a retry
+                        // after a failed catalog publish does not store the rows twice.
+                        let op_id =
+                            db.stateless_custom_insert_op_id(idemp_ck.as_deref(), &custom_rows);
+                        match db.insert_custom_rows_as_role_idempotent_in(
+                            &target,
+                            Some(database),
+                            custom_rows,
+                            role,
+                            op_id.as_deref(),
                         ) {
                             Ok(_) => finish_ok_insert(count, written_bytes),
                             Err(crate::error::DbError::PermissionDenied(msg)) => {
@@ -8906,18 +9750,8 @@ fn handle_clickhouse_http(
         }
     };
 
-    let mut sql = q_param;
-    if !body_bytes.is_empty() {
-        let trimmed = body_str.trim();
-        if !trimmed.is_empty() {
-            if sql.is_empty() {
-                sql = trimmed.to_string();
-            } else {
-                sql.push(' ');
-                sql.push_str(trimmed);
-            }
-        }
-    }
+    // `clickhouse_http_handler_sql` builds the same text for the Multi-Raft leader's checks.
+    let mut sql = join_clickhouse_http_sql(q_param, body_str);
     let mut format = default_format;
 
     // Strip optional trailing `FORMAT <fmt>` / `SETTINGS ...` / comments BEFORE substituting params!
@@ -9917,6 +10751,10 @@ fn handle_vectors_search(
         Some(JsonValue::String(s)) => Some(s.as_str()),
         Some(_) => return HttpResponse::error_json(400, "tenant_id must be a string"),
     };
+    let require_ivf = match parse_vector_require_index(val.get("require_index")) {
+        Ok(v) => v,
+        Err(msg) => return HttpResponse::error_json(400, msg),
+    };
 
     // Fail-closed RBAC + RLS tenant enforcement (`TRA-149` / `TRA-46`).
     // Only superuser (including open-mode anonymous and static/OIDC admin) bypasses table ACL & RLS.
@@ -10007,8 +10845,33 @@ fn handle_vectors_search(
     } else {
         k
     };
-    match db.search_vector_ivf(&query_vec, fetch_k, nprobe, eff_tenant.as_deref()) {
-        Ok((mut hits, stats)) => {
+    // `search_vector_index` answers as `search_vector_ivf_reporting_index` does (delta-merged IVF
+    // hits, counted HNSW fallbacks) and also refuses the HNSW fallback under `require_index`.
+    match db.search_vector_index(&query_vec, fetch_k, nprobe, eff_tenant.as_deref(), require_ivf) {
+        Ok(None) => {
+            let reason = db
+                .ivf_unavailable_reason()
+                .ok()
+                .flatten()
+                .unwrap_or("ivf_not_attached");
+            HttpResponse::error_json(
+                503,
+                &format!(
+                    "IVF vector index unavailable ({reason}): require_index is \"ivf\", so the \
+                     search was not answered from HNSW. Build an IVF index, or attach one built \
+                     after the latest deletes, or omit require_index to accept the HNSW answer. \
+                     Do not attach a remote index again after it was detached for deletes: it \
+                     still holds the deleted vectors and can serve them"
+                ),
+            )
+        }
+        Ok(Some(outcome)) => {
+            let crate::engine::VectorSearchOutcome {
+                mut hits,
+                stats,
+                index,
+                degraded_reason,
+            } = outcome;
             if let Some(ref ex) = exclude_migrated {
                 hits.retain(|h| !ex.should_exclude_trace_key(&h.trace_id.to_hex()));
                 hits.truncate(k);
@@ -10037,10 +10900,27 @@ fn handle_vectors_search(
             let mut out = BTreeMap::new();
             out.insert("hits".into(), hits_arr);
             out.insert("stats".into(), JsonValue::Object(sm));
+            // "ivf", or "hnsw" when no `.tivf` index is attached and HNSW answered instead.
+            out.insert("index_used".into(), JsonValue::String(index.as_str().into()));
+            out.insert("index".into(), JsonValue::String(index.as_str().into()));
+            out.insert(
+                "degraded_reason".into(),
+                degraded_reason.map_or(JsonValue::Null, |r| JsonValue::String(r.into())),
+            );
             HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
         }
         Err(crate::DbError::InvalidArgument(msg)) => HttpResponse::error_json(400, &msg),
         Err(e) => HttpResponse::error_json(500, &e.to_string()),
+    }
+}
+
+/// Parse the optional `require_index` field of a vector search request. `"ivf"` refuses an
+/// answer from the HNSW fallback; a missing or null field accepts it.
+fn parse_vector_require_index(v: Option<&JsonValue>) -> std::result::Result<bool, &'static str> {
+    match v {
+        None | Some(JsonValue::Null) => Ok(false),
+        Some(JsonValue::String(s)) if s.trim().eq_ignore_ascii_case("ivf") => Ok(true),
+        Some(_) => Err("require_index must be \"ivf\" when present"),
     }
 }
 
@@ -10063,6 +10943,9 @@ fn handle_vectors_summary(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
             );
             m.insert("file_bytes".into(), JsonValue::Int(sum.file_bytes as i64));
             m.insert("has_exact_tv01".into(), JsonValue::Bool(sum.has_exact_tv01));
+            m.insert("is_remote".into(), JsonValue::Bool(sum.is_remote));
+            m.insert("masked_vectors".into(), JsonValue::Int(sum.masked_vectors as i64));
+            m.insert("needs_rebuild".into(), JsonValue::Bool(sum.needs_rebuild));
             HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
         }
         Ok(None) => HttpResponse::json(200, "null".into()),
@@ -10353,6 +11236,42 @@ pub(crate) fn parse_query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+/// ClickHouse query-string credentials as the handler reads them, plus the query string to keep.
+pub(crate) struct QueryStringCredentials {
+    /// `password` as [`extract_supplied_api_key`] reads it: the first parameter whose decoded
+    /// name is exactly `password`, decoded once. `None` when that value is empty.
+    pub(crate) password: Option<String>,
+    /// `user`, read the same way.
+    pub(crate) user: Option<String>,
+    /// The raw query string without any pair whose decoded name is `password` or `user` in any
+    /// letter case, so no spelling of a credential reaches a Raft log entry.
+    pub(crate) clean_query: String,
+}
+
+/// Split the `?password=` and `?user=` credentials out of a raw query string (`TRA-364`): decoded
+/// name, exact case, first pair, as [`extract_supplied_api_key`] reads them for ClickHouse SQL
+/// requests. The Multi-Raft leader and the coordinator use this before proposing, without the
+/// handler's ClickHouse-SQL-only check, and they drop every credential-named pair from the query
+/// they forward or log.
+pub(crate) fn split_query_string_credentials(query: &str) -> QueryStringCredentials {
+    let non_empty = |name: &str| parse_query_param(query, name).filter(|v| !v.is_empty());
+    let clean_query = query
+        .split('&')
+        .filter(|pair| {
+            pair.split_once('=').is_none_or(|(k, _)| {
+                let name = url_decode(k);
+                !name.eq_ignore_ascii_case("password") && !name.eq_ignore_ascii_case("user")
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    QueryStringCredentials {
+        password: non_empty("password"),
+        user: non_empty("user"),
+        clean_query,
+    }
+}
+
 // ── Native Model Context Protocol (MCP) JSON-RPC 2.0 Server (`POST /mcp`) ───────────────────────
 
 fn mcp_jsonrpc_ok(id: JsonValue, result: JsonValue) -> HttpResponse {
@@ -10599,18 +11518,16 @@ pub(crate) fn mcp_tools_manifest_json() -> JsonValue {
         ),
         make_tool(
             "manage_branch",
-            "Manage zero-copy copy-on-write data branches (action: create | list | diff | merge | drop | write_spans | spans) with strict RBAC and tenant isolation.",
+            "Manage zero-copy copy-on-write data branches (action: create | list | diff | merge | drop) with strict RBAC and tenant isolation.",
             &[
-                ("action", "string", "Action to execute: create | list | diff | merge | drop | write_spans | spans"),
-                ("name", "string", "Branch name (required for create/drop/write_spans/spans)"),
+                ("action", "string", "Action to execute: create | list | diff | merge | drop"),
+                ("name", "string", "Branch name (required for create/drop)"),
                 ("parent", "string", "Optional parent branch name for create"),
                 ("description", "string", "Optional description for create"),
                 ("base", "string", "Base branch name for diff"),
                 ("target", "string", "Target branch name for diff/merge"),
                 ("source", "string", "Source branch name for merge"),
                 ("policy", "string", "Conflict policy for merge: fail | source_wins | target_wins"),
-                ("spans", "array", "Array of span objects for action='write_spans'"),
-                ("trace_id", "string", "Optional trace_id filter for action='spans'"),
                 ("if_exists", "boolean", "Optional ignore-missing flag for drop"),
                 ("tenant_id", "string", "Optional tenant scope (enforced fail-closed against caller RLS)"),
             ],
@@ -10627,6 +11544,7 @@ pub(crate) fn mcp_tools_manifest_json() -> JsonValue {
                 ("threshold", "number", "Numeric threshold for create"),
                 ("severity", "string", "Severity level: INFO | WARNING | CRITICAL"),
                 ("cooldown_ms", "integer", "Cooldown milliseconds between firings (default 0)"),
+                ("dedup_window_secs", "integer", "Seconds of span time (end time) for which a newer span version with an unchanged metric is not evaluated again (default 0: no limit)"),
                 ("webhook_url", "string", "Optional SSRF-validated webhook URL"),
                 ("limit", "integer", "Max history events for action='history' (1..=10000, default 100)"),
                 ("since_seq", "integer", "Optional minimum seq_id cursor for action='history'"),
@@ -10697,7 +11615,7 @@ pub(crate) fn mcp_tools_manifest_json() -> JsonValue {
         ),
         make_tool(
             "manage_rollup_view",
-            "Manage true O(1) incremental rollup materialized views (action: list | create | query | drop) maintaining COUNT, SUM, MIN, MAX, AVG, DDSketch quantiles, and HLL distinct counts with strict RBAC and tenant isolation.",
+            "Manage incremental rollup materialized views (action: list | create | query | drop) maintaining COUNT, SUM, MIN, MAX, AVG, DDSketch quantiles, and HLL distinct counts with strict RBAC and tenant isolation.",
             &[
                 ("action", "string", "Action to execute: list | create | query | drop"),
                 ("name", "string", "Rollup view name (required for create, query, drop)"),
@@ -10793,10 +11711,7 @@ fn is_mcp_tool_call_mutating(tool: &str, args: &JsonValue) -> bool {
         }
         "manage_geo_residency" => matches!(action.as_deref(), Some("set" | "delete" | "drop")),
         "manage_branch" => {
-            matches!(
-                action.as_deref(),
-                Some("create" | "merge" | "drop" | "delete" | "write_spans")
-            )
+            matches!(action.as_deref(), Some("create" | "merge" | "drop" | "delete"))
         }
         "manage_continuous_alert" => matches!(action.as_deref(), Some("create" | "drop" | "delete")),
         "manage_rollup_view" => matches!(action.as_deref(), Some("create" | "drop" | "delete")),
@@ -11732,11 +12647,22 @@ fn handle_admin_compact(db: &TrajectDb, req: &HttpRequest) -> HttpResponse {
     if let Some(table) = table_opt
         && !table.eq_ignore_ascii_case("spans")
     {
-        return match db.custom_tables().compact_table(&table) {
+        // On a Multi-Raft replica this request runs on one node only, so it must not remove rows
+        // the other replicas keep: it compacts the layout and leaves TTL to compactions applied
+        // through the Raft log (`OPTIMIZE TABLE`, `VACUUM`, `SYSTEM COMPACT`).
+        let opts = if db.is_multi_raft_replica_guard()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+        {
+            crate::storage::custom_tables::CompactionOptions::layout_only()
+        } else {
+            crate::storage::custom_tables::CompactionOptions::for_current_context(false)
+        };
+        return match db.custom_tables().compact_table_with(&table, opts) {
             Ok(report) => {
                 let mut m = BTreeMap::new();
                 m.insert("status".into(), JsonValue::String("compacted".into()));
                 m.insert("table".into(), JsonValue::String(table));
+                m.insert("ttl_skipped".into(), JsonValue::Bool(report.ttl_skipped));
                 m.insert("details".into(), JsonValue::String(format!("{report:?}")));
                 HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
             }
@@ -11875,6 +12801,12 @@ fn handle_admin_record_migration(
         return HttpResponse::error_json(e.http_status(), &e.to_string());
     }
 
+    // Resume progress: outside replicated apply, the statements of this version that already ran
+    // on this node and stayed applied are skipped. A Multi-Raft log entry (or any replicated copy
+    // of this request) runs every statement as before: the progress is local to each node, so it
+    // is neither read nor written while a replicated entry is applied.
+    let track_progress = !crate::engine::in_replicated_apply()
+        && crate::cluster::multi_raft::current_raft_apply_entry().is_none();
     let started = std::time::Instant::now();
     let mut created_inverses: Vec<String> = Vec::new();
     let mut has_irreversible = false;
@@ -11895,33 +12827,315 @@ fn handle_admin_record_migration(
                 }
             }
         }
+        // Optional `down` statements, one per statement. A replica applying this request from a
+        // Multi-Raft log entry ignores the field, as builds without it do, unless the entry is
+        // recorded at the level that enables it, so every replica runs the same statements.
+        let replicated = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let down_stmts = if !replicated
+            || crate::cluster::multi_raft::raft_apply_semantics_at_least(
+                MIGRATION_DOWN_SEMANTICS_LEVEL,
+            ) {
+            match parse_migration_down(parsed.get("down"), stmts.len()) {
+                Ok(down) => down,
+                Err(msg) => {
+                    return HttpResponse::error_json(
+                        400,
+                        &format!("migration '{version}': {msg}"),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        // The statements run as replicated apply, which skips the group key and aggregate
+        // argument check of an incremental view body. Check every statement here, before any of
+        // them runs, so a refused view leaves no earlier statement applied. The check reads only
+        // the statement, so a view over a table created earlier in this migration is checked too.
+        // A replicated copy of this request skips it: the leader checked before proposing, and a
+        // committed entry must keep applying as it did when it was committed.
+        if !replicated {
+            for (idx, parsed_stmt) in parsed_stmts.iter().enumerate() {
+                if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(parsed_stmt)
+                {
+                    // The intent above is already recorded, so record the outcome too, as the
+                    // statement-failure path below does.
+                    let err_msg = format!(
+                        "migration '{version}' statement {}/{} failed: {e}",
+                        idx + 1,
+                        stmts.len()
+                    );
+                    let _ = db.audit_logger().log_event(
+                        role.unwrap_or("admin"),
+                        role.unwrap_or("admin"),
+                        "*",
+                        "migration.failed",
+                        err_msg.clone(),
+                        "error",
+                    );
+                    return HttpResponse::error_json(e.http_status(), &err_msg);
+                }
+            }
+            // A `down` entry runs the same way when a later statement fails, so each non-empty
+            // entry gets the same check now, when the migration is recorded. Checking it during a
+            // rollback instead would strand the statements already applied.
+            if let Some(down) = down_stmts.as_ref() {
+                for (idx, down_sql) in down.iter().enumerate() {
+                    if down_sql.is_empty() {
+                        continue;
+                    }
+                    let Ok(parsed_down) = crate::query::parser::parse_query(down_sql) else {
+                        // `parse_migration_down` already refused an entry that does not parse.
+                        continue;
+                    };
+                    if let Err(e) =
+                        crate::query::executor::pre_check_incremental_mv_create(&parsed_down)
+                    {
+                        let err_msg = format!(
+                            "migration '{version}' 'down' entry {}/{} failed: {e}",
+                            idx + 1,
+                            down.len()
+                        );
+                        let _ = db.audit_logger().log_event(
+                            role.unwrap_or("admin"),
+                            role.unwrap_or("admin"),
+                            "*",
+                            "migration.failed",
+                            err_msg.clone(),
+                            "error",
+                        );
+                        return HttpResponse::error_json(e.http_status(), &err_msg);
+                    }
+                }
+            }
+        }
+        // Migration statements run on every node with the stored `media_tracks` storage
+        // statistics. Refuse, before any statement runs, one that would expose them to a caller
+        // who reads them as NULL. A `down` statement runs the same way, with the same role, when
+        // a later statement fails, so every non-empty `down` entry is checked too, including one
+        // that this run may not need. A replicated copy of this request applies as before.
+        if !replicated {
+            for parsed_stmt in &parsed_stmts {
+                match crate::query::executor::replicated_write_reads_masked_media_track_stats(
+                    db,
+                    parsed_stmt,
+                    role,
+                ) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return HttpResponse::error_json(
+                            403,
+                            crate::query::executor::REPLICATED_MEDIA_TRACK_STATS_MSG,
+                        );
+                    }
+                    Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+                }
+            }
+            for down_sql in down_stmts.iter().flatten().filter(|sql| !sql.is_empty()) {
+                // `parse_migration_down` already parsed every non-empty entry; a failure here
+                // refuses the request rather than skipping the check.
+                let parsed_down = match crate::query::parser::parse_query(down_sql) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return HttpResponse::error_json(
+                            400,
+                            &format!("migration '{version}': 'down' entry parse failed: {e}"),
+                        );
+                    }
+                };
+                match crate::query::executor::replicated_write_reads_masked_media_track_stats(
+                    db,
+                    &parsed_down,
+                    role,
+                ) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return HttpResponse::error_json(
+                            403,
+                            crate::query::executor::REPLICATED_MEDIA_TRACK_STATS_MSG,
+                        );
+                    }
+                    Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+                }
+            }
+        }
+        // Role for the DML correlation check, normalized as the statement's execution normalizes
+        // it (`TRA-181`).
+        let dml_role = role.map(str::to_ascii_lowercase);
+        // A `down` statement also runs in replicated-apply mode, with the newer DML correlation
+        // checks off, so it gets the full check (`TRA-181`). Each inverse is checked right before
+        // it runs, below. When it can be judged against the schema it will run on, it is also
+        // checked here, so a refused `down` entry rejects the request before any statement runs:
+        // the statements must all keep the schema, and the `down` entries are walked in the order
+        // a failure runs them (reverse) until the first one that may change the schema. A
+        // replicated copy of this request applies as before.
+        if !replicated
+            && let Some(down) = down_stmts.as_ref()
+            && parsed_stmts
+                .iter()
+                .all(crate::cluster::multi_raft::statement_keeps_schema)
+        {
+            for (idx, down_sql) in down.iter().enumerate().rev() {
+                if down_sql.is_empty() {
+                    continue;
+                }
+                let parsed_down = match crate::query::parser::parse_query(down_sql) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return HttpResponse::error_json(
+                            400,
+                            &format!("migration '{version}': 'down' entry parse failed: {e}"),
+                        );
+                    }
+                };
+                if let Err(e) = crate::query::executor::pre_check_dml_correlation(
+                    db,
+                    &parsed_down,
+                    dml_role.as_deref(),
+                ) {
+                    // The intent above is already recorded, so record the outcome too, as the
+                    // statement-failure path below does.
+                    let err_msg = format!(
+                        "migration '{version}' 'down' entry {}/{} refused: {e}",
+                        idx + 1,
+                        down.len()
+                    );
+                    let _ = db.audit_logger().log_event(
+                        role.unwrap_or("admin"),
+                        role.unwrap_or("admin"),
+                        "*",
+                        "migration.failed",
+                        err_msg.clone(),
+                        "error",
+                    );
+                    return HttpResponse::error_json(e.http_status(), &err_msg);
+                }
+                if !crate::cluster::multi_raft::statement_keeps_schema(&parsed_down) {
+                    break;
+                }
+            }
+        }
+        let prior_steps = if track_progress {
+            match db.migrations().progress(version) {
+                Ok(steps) => steps,
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+            }
+        } else {
+            Vec::new()
+        };
+        // Refused (409) before any statement runs when a statement that already ran here changed.
+        let resume_from =
+            match crate::storage::migrations::resume_point(version, &prior_steps, &stmts) {
+                Ok(n) => n,
+                Err(e) => return HttpResponse::error_json(e.http_status(), &e.to_string()),
+            };
+        if prior_steps.iter().any(|s| s.irreversible) {
+            has_irreversible = true;
+        }
+        // `steps[i]` is statement `i`: the skipped prefix, then each statement this run finished.
+        let mut steps = prior_steps.clone();
+        // Number of leading statements the progress file records for this version on this node.
+        let mut saved_len = prior_steps.len();
+        // Index of the statement that opened the explicit transaction still open, if any.
+        let mut open_tx_from: Option<usize> = None;
+        // Index of the first statement of this run that has an inverse, if any: a new object, an
+        // automatic inverse or a `down` statement. A failure runs that inverse, so no statement
+        // from there on is recorded as standing.
+        let mut first_created_at: Option<usize> = None;
         let mig_session = format!(
             "__admin_mig_{}_{}__",
             version,
             crate::engine::next_stateless_tx_session_id("mig")
                 .trim_start_matches(crate::engine::STATELESS_TX_SESSION_PREFIX)
         );
+        // Automatic inverses of `ADD COLUMN`, `RENAME COLUMN` and `RENAME TABLE` follow the same
+        // rule as `down`: a replica applying a Multi-Raft log entry derives them only when the
+        // entry is recorded at the level that enables them.
+        let auto_alter_inverses = !replicated
+            || crate::cluster::multi_raft::raft_apply_semantics_at_least(
+                MIGRATION_AUTO_INVERSE_SEMANTICS_LEVEL,
+            );
         for (idx, (stmt, parsed_stmt)) in stmts.iter().zip(parsed_stmts.iter()).enumerate() {
+            if idx < resume_from {
+                continue;
+            }
             let (inverse_if_created, stmt_irreversible) =
                 classify_migration_stmt_before_exec(db, parsed_stmt);
+            let auto_inverse = if stmt_irreversible && auto_alter_inverses {
+                automatic_migration_inverse(db, parsed_stmt)
+            } else {
+                None
+            };
+            let (inverse_if_created, stmt_irreversible) = match auto_inverse {
+                Some(inverse) => (Some(inverse), false),
+                None => (inverse_if_created, stmt_irreversible),
+            };
+            // A user-supplied `down` statement replaces the automatic inverse and makes the
+            // statement reversible. It is listed and run like an automatic inverse: in reverse
+            // statement order when a later statement fails, and through the coordinator's
+            // rollback when another shard fails. A statement that changes nothing on this node,
+            // such as `CREATE ... IF NOT EXISTS` over an existing object or a read, keeps no
+            // inverse, so its `down` statement is not run here.
+            let changes_nothing = inverse_if_created.is_none() && !stmt_irreversible;
+            let (inverse_if_created, stmt_irreversible) = match down_stmts
+                .as_ref()
+                .and_then(|down| down.get(idx))
+                .filter(|sql| !sql.is_empty() && !changes_nothing)
+            {
+                Some(down_sql) => (Some(down_sql.clone()), false),
+                None => (inverse_if_created, stmt_irreversible),
+            };
             // Migration statements are applied on every node in an isolated session (never sharing
             // `__default__`). They run in autocommit: on error only an open explicit transaction is
             // rolled back, and statements that completed before the failing one STAY applied. On
             // failure this node drops the objects it newly created and the reply reports them
             // (`created_inverses`, `rolled_back_inverses`, `TRA-418`), so the coordinator can also
             // compensate this shard through `/api/v1/admin/migrations/rollback` instead of leaving
-            // unrecorded objects behind.
-            if let Err(e) = db.query_in_session_replicated_apply(stmt, role, &mig_session) {
+            // unrecorded objects behind. Replicated apply runs with the newer DML correlation
+            // checks off, so the full check runs first unless this request is itself being
+            // applied from a replicated log (`TRA-181`). It checks the caller's subquery table
+            // grants first, with the role normalized as the statement's execution normalizes it.
+            let run = crate::query::executor::pre_check_dml_correlation(
+                db,
+                parsed_stmt,
+                dml_role.as_deref(),
+            )
+            .and_then(|()| db.query_in_session_replicated_apply(stmt, role, &mig_session));
+            if let Err(e) = run {
+                // Read before the rollback below: whether a transaction is still open after the
+                // failing statement (or after a refused pre-check, which ran nothing).
+                let tx_open = db.in_transaction_in(&mig_session);
                 let _ = db.rollback_tx_in(&mig_session);
+                if track_progress {
+                    // A transaction open before this statement is cut at its start even when
+                    // the failing statement closed it: a failed COMMIT ends the transaction
+                    // without applying what it staged.
+                    save_migration_progress(
+                        db,
+                        version,
+                        saved_len,
+                        &steps,
+                        first_created_at,
+                        crate::storage::migrations::failed_statement_tx_cut(
+                            open_tx_from,
+                            tx_open,
+                            resume_from,
+                        ),
+                    );
+                }
                 let mut inverses_rev = created_inverses;
                 inverses_rev.reverse();
                 let mut rolled_back_inverses = Vec::new();
+                let mut inverse_local_class: Option<&'static str> = None;
                 for inv in &inverses_rev {
-                    if db
-                        .query_in_session_replicated_apply(inv, role, &mig_session)
-                        .is_ok()
-                    {
-                        rolled_back_inverses.push(inv.clone());
+                    match run_migration_inverse(db, inv, role, dml_role.as_deref(), &mig_session) {
+                        Ok(_) => rolled_back_inverses.push(inv.clone()),
+                        Err(inv_err) => {
+                            let cls = migration_error_class(&inv_err);
+                            if cls != "deterministic_client" && inverse_local_class.is_none() {
+                                inverse_local_class = Some(cls);
+                            }
+                        }
                     }
                 }
                 let err_msg = format!(
@@ -11956,10 +13170,41 @@ fn handle_admin_record_migration(
                     e.http_status(),
                     JsonValue::Object(resp).to_canonical_string(),
                 )
-                .with_header("X-TrajectDB-Error-Class", migration_error_class(&e));
+                .with_header(
+                    "X-TrajectDB-Error-Class",
+                    migration_failure_reply_class(&e, inverse_local_class),
+                );
             }
             if stmt_irreversible {
                 has_irreversible = true;
+            }
+            if inverse_if_created.is_some() && first_created_at.is_none() {
+                first_created_at = Some(idx);
+            }
+            if track_progress {
+                steps.push(crate::storage::migrations::MigrationProgressStep {
+                    hash: crate::storage::migrations::statement_hash(stmt),
+                    irreversible: stmt_irreversible,
+                });
+                match (open_tx_from, db.in_transaction_in(&mig_session)) {
+                    (None, true) => open_tx_from = Some(idx),
+                    (Some(_), false) => open_tx_from = None,
+                    _ => {}
+                }
+                // Record each finished statement at once while it stands whatever happens next:
+                // no explicit transaction is open and this run has run no statement with an
+                // inverse (a new object, an automatic inverse or a `down` statement) that a
+                // failure would run. A process that stops between statements then resumes after
+                // the last one recorded.
+                if open_tx_from.is_none() && first_created_at.is_none() {
+                    match db.migrations().set_progress(version, steps.clone()) {
+                        Ok(()) => saved_len = steps.len(),
+                        Err(e) => eprintln!(
+                            "[trajectdb] WARN: migration '{version}' resume progress after statement {} was not saved: {e}",
+                            idx + 1
+                        ),
+                    }
+                }
             }
             if let Some(inv) = inverse_if_created {
                 created_inverses.push(inv);
@@ -11967,15 +13212,32 @@ fn handle_admin_record_migration(
         }
         if db.in_transaction_in(&mig_session) {
             let _ = db.rollback_tx_in(&mig_session);
+            if track_progress {
+                save_migration_progress(
+                    db,
+                    version,
+                    saved_len,
+                    &steps,
+                    first_created_at,
+                    Some(open_tx_from.unwrap_or(resume_from)),
+                );
+            }
             let mut inverses_rev = created_inverses;
             inverses_rev.reverse();
             let mut rolled_back_inverses = Vec::new();
+            // As on the statement-failure path above: an inverse that failed for a local reason
+            // decides the reply class, so Multi-Raft apply halts on this replica instead of
+            // recording the failure while it keeps an object the other replicas removed.
+            let mut inverse_local_class: Option<&'static str> = None;
             for inv in &inverses_rev {
-                if db
-                    .query_in_session_replicated_apply(inv, role, &mig_session)
-                    .is_ok()
-                {
-                    rolled_back_inverses.push(inv.clone());
+                match run_migration_inverse(db, inv, role, dml_role.as_deref(), &mig_session) {
+                    Ok(_) => rolled_back_inverses.push(inv.clone()),
+                    Err(inv_err) => {
+                        let cls = migration_error_class(&inv_err);
+                        if cls != "deterministic_client" && inverse_local_class.is_none() {
+                            inverse_local_class = Some(cls);
+                        }
+                    }
                 }
             }
             let err_msg = format!(
@@ -12005,7 +13267,10 @@ fn handle_admin_record_migration(
                 ),
             );
             return HttpResponse::json(400, JsonValue::Object(resp).to_canonical_string())
-                .with_header("X-TrajectDB-Error-Class", "deterministic_client");
+                .with_header(
+                    "X-TrajectDB-Error-Class",
+                    migration_inverse_failure_class(inverse_local_class),
+                );
         }
         stmts.len()
     } else {
@@ -12043,6 +13308,11 @@ fn handle_admin_record_migration(
     if let Err(e) = db.migrations().record_applied(rec.clone()) {
         return HttpResponse::error_json(e.http_status(), &e.to_string());
     }
+    if track_progress && let Err(e) = db.migrations().clear_progress(version) {
+        eprintln!(
+            "[trajectdb] WARN: migration '{version}' is recorded, but its resume progress was not removed: {e}"
+        );
+    }
     let _ = db.sync_catalog_to_stateless_s3();
     let mut resp = BTreeMap::new();
     resp.insert("status".into(), JsonValue::String("applied".into()));
@@ -12053,6 +13323,238 @@ fn handle_admin_record_migration(
     );
     resp.insert("has_irreversible".into(), JsonValue::Bool(has_irreversible));
     HttpResponse::json(200, JsonValue::Object(resp).to_canonical_string())
+}
+
+/// Run one inverse of a failed migration run (an automatic inverse or a user `down` statement) in
+/// the run's session. It runs in replicated-apply mode, where the newer DML correlation checks are
+/// off, so the full check runs first, against the schema it runs on, with the caller's role
+/// normalized as `dml_role` (`TRA-181`); the check does nothing while a replicated entry is
+/// applied. Text that does not parse is left to execution, which reports the parse error.
+fn run_migration_inverse(
+    db: &TrajectDb,
+    inverse: &str,
+    role: Option<&str>,
+    dml_role: Option<&str>,
+    session: &str,
+) -> crate::error::Result<crate::query::executor::QueryResult> {
+    if let Ok(parsed) = crate::query::parser::parse_query(inverse) {
+        crate::query::executor::pre_check_dml_correlation(db, &parsed, dml_role)?;
+    }
+    db.query_in_session_replicated_apply(inverse, role, session)
+}
+
+/// Record, after a failed migration run, which statements of `version` stand on this node so a
+/// retry resumes after them. `steps[i]` is statement `i`: the statements an earlier run left
+/// applied, then each statement this run finished. `saved_len` is the number of leading
+/// statements the progress file already records (the run records each finished statement while
+/// nothing can undo it).
+///
+/// The recorded prefix ends at the first statement the failure undoes:
+/// - `first_created_at`, the first statement of this run that has an inverse (a new object, an
+///   automatic inverse or a `down` statement). The failure runs that inverse, so later
+///   statements may have lost their effect with it. Statements before it cannot depend on it
+///   and stand.
+/// - `open_tx_from`, the statement that opened an explicit transaction the failure rolled back
+///   (or that a failed COMMIT ended without applying).
+///
+/// A statement after the first statement with an inverse that changed only existing objects (for
+/// example an INSERT into an existing table) still stands but is not recorded, so a retry runs it
+/// again. Any error is logged: a retry then runs the unrecorded statements again.
+fn save_migration_progress(
+    db: &TrajectDb,
+    version: &str,
+    saved_len: usize,
+    steps: &[crate::storage::migrations::MigrationProgressStep],
+    first_created_at: Option<usize>,
+    open_tx_from: Option<usize>,
+) {
+    // The statements already recorded finished outside any transaction and before the first
+    // statement of this run with an inverse, so nothing the failure undoes can reach them.
+    let standing = first_created_at
+        .unwrap_or(steps.len())
+        .min(open_tx_from.unwrap_or(steps.len()))
+        .min(steps.len())
+        .max(saved_len);
+    if standing == saved_len {
+        return;
+    }
+    if let Err(e) = db
+        .migrations()
+        .set_progress(version, steps[..standing].to_vec())
+    {
+        eprintln!(
+            "[trajectdb] WARN: migration '{version}' resume progress was not saved ({e}); a retry on this node runs its statements from {} again",
+            saved_len + 1
+        );
+    }
+}
+
+/// Multi-Raft apply semantics level at which a replica runs a migration's `down` statements while
+/// applying the migration from a log entry (see
+/// `crate::cluster::multi_raft::MULTI_RAFT_SEMANTICS_LEVEL`). Below it, a replica ignores `down`
+/// as builds without the field do, so every replica runs the same statements.
+const MIGRATION_DOWN_SEMANTICS_LEVEL: u32 = 1;
+
+/// Multi-Raft apply semantics level at which a replica derives the automatic inverse of a
+/// migration's `ALTER TABLE ... ADD COLUMN`, `ALTER TABLE ... RENAME COLUMN` or `RENAME TABLE`
+/// statement while applying the migration from a log entry (see
+/// `crate::cluster::multi_raft::MULTI_RAFT_SEMANTICS_LEVEL`). Below it, a replica keeps those
+/// statements irreversible, as builds without automatic inverses do, so every replica undoes the
+/// same statements.
+const MIGRATION_AUTO_INVERSE_SEMANTICS_LEVEL: u32 = 1;
+
+/// Automatic inverse of a migration statement that [`classify_migration_stmt_before_exec`] marks
+/// irreversible but whose schema change can be undone exactly, read before the statement runs:
+/// - a single-action `ALTER TABLE ... ADD COLUMN` of a column the custom table does not have:
+///   `ALTER TABLE ... DROP COLUMN IF EXISTS`;
+/// - a single-action `ALTER TABLE ... RENAME COLUMN a TO b` without `IF EXISTS`, where the custom
+///   table has `a` and no `b`: `ALTER TABLE ... RENAME COLUMN b TO a`;
+/// - an unqualified `RENAME TABLE a TO b` of a custom table to a name no table uses:
+///   `RENAME TABLE b TO a`.
+///
+/// Column names are compared without regard to ASCII case, so a statement that may change
+/// nothing, such as `ADD COLUMN IF NOT EXISTS` over an existing column, gets no inverse. `None`
+/// keeps the statement irreversible: any other `ALTER` action, an `ALTER` with several actions,
+/// and a table that is not a custom table. Dropping an added column also drops the values written
+/// to it, which is what undoing the migration means.
+fn automatic_migration_inverse(
+    db: &TrajectDb,
+    stmt: &crate::query::ast::Statement,
+) -> Option<String> {
+    use crate::query::ast::{AlterTableAction, Statement};
+    let has_column = |columns: &[String], name: &str| {
+        columns.iter().any(|c| c.eq_ignore_ascii_case(name))
+    };
+    let table_exists = |name: &str| {
+        db.custom_tables().sql_table_name(name).is_some()
+            || db
+                .list_user_table_schemas()
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(name))
+    };
+    match stmt {
+        Statement::AlterTable {
+            database,
+            table,
+            actions,
+        } if actions.len() == 1 => {
+            let actual = db.custom_tables().sql_table_name(table)?;
+            let columns: Vec<String> = db
+                .custom_tables()
+                .describe_table(&actual)
+                .ok()?
+                .columns
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+            let target = match database {
+                Some(db_name) if !db_name.is_empty() => format!(
+                    "{}.{}",
+                    quote_migration_ident(db_name),
+                    quote_migration_ident(table)
+                ),
+                _ => quote_migration_ident(table),
+            };
+            match &actions[0] {
+                AlterTableAction::AddColumn { column, .. } if !has_column(&columns, &column.name) => {
+                    Some(format!(
+                        "ALTER TABLE {target} DROP COLUMN IF EXISTS {}",
+                        quote_migration_ident(&column.name)
+                    ))
+                }
+                // `RENAME COLUMN IF EXISTS` may change nothing, so it gets no inverse.
+                AlterTableAction::RenameColumn {
+                    if_exists: false,
+                    old_name,
+                    new_name,
+                } if has_column(&columns, old_name) && !has_column(&columns, new_name) => {
+                    Some(format!(
+                        "ALTER TABLE {target} RENAME COLUMN {} TO {}",
+                        quote_migration_ident(new_name),
+                        quote_migration_ident(old_name)
+                    ))
+                }
+                _ => None,
+            }
+        }
+        Statement::RenameTable {
+            old_database: None,
+            old_name,
+            new_database: None,
+            new_name,
+        } => {
+            let actual_old = db.custom_tables().sql_table_name(old_name)?;
+            if table_exists(new_name) {
+                return None;
+            }
+            Some(format!(
+                "RENAME TABLE {} TO {}",
+                quote_migration_ident(new_name),
+                quote_migration_ident(&actual_old)
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// `true` when a migration record request body carries a `down` field other than `null` or an
+/// array of empty strings. A malformed `down` counts as present, so callers refuse it rather than
+/// ignore it.
+pub(crate) fn migration_body_has_down(body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let Ok(v) = json::parse(text) else {
+        return false;
+    };
+    match v.get("down") {
+        None | Some(JsonValue::Null) => false,
+        Some(JsonValue::Array(arr)) => arr
+            .iter()
+            .any(|item| item.as_str().is_none_or(|s| !s.trim().is_empty())),
+        Some(_) => true,
+    }
+}
+
+/// Parse a migration's optional `down` field: one inverse statement per executed statement, in
+/// statement order, where an empty string means that statement has none. Every non-empty entry
+/// must parse. `Ok(None)` when the field is absent or `null`.
+pub(crate) fn parse_migration_down(
+    down: Option<&JsonValue>,
+    statement_count: usize,
+) -> std::result::Result<Option<Vec<String>>, String> {
+    let arr = match down {
+        None | Some(JsonValue::Null) => return Ok(None),
+        Some(JsonValue::Array(arr)) => arr,
+        Some(_) => {
+            return Err("'down' must be an array of SQL strings, one per statement".into());
+        }
+    };
+    if arr.len() != statement_count {
+        return Err(format!(
+            "'down' has {} entries but the migration has {statement_count} statements; give one \
+             entry per statement, with an empty string for a statement that has no inverse",
+            arr.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(sql) = item.as_str() else {
+            return Err(format!("'down' entry {} must be a SQL string", idx + 1));
+        };
+        let sql = sql.trim();
+        if !sql.is_empty()
+            && let Err(e) = crate::query::parser::parse_query(sql)
+        {
+            return Err(format!(
+                "'down' entry {}/{} parse failed: {e}",
+                idx + 1,
+                arr.len()
+            ));
+        }
+        out.push(sql.to_string());
+    }
+    Ok(Some(out))
 }
 
 fn quote_migration_ident(ident: &str) -> String {
@@ -12089,18 +13591,54 @@ fn quote_migration_object_name(name: &str) -> String {
     }
 }
 
+/// The complete `QueryExec` messages that report this replica's own state (a client cancel, a
+/// pending local view rebuild, a panicked worker) rather than the statement, as raised by the
+/// query context, the span view catalog and the parallel full-text rebuild. A reply for one of
+/// them is tagged `node_local`, so Multi-Raft apply halts instead of recording it as the outcome.
+const NODE_LOCAL_QUERY_EXEC_EXACT_MESSAGES: &[&str] = &[
+    "query cancelled by client request",
+    "span views awaiting erasure rebuild",
+    "parallel rebuild-fst worker panicked",
+];
+
+/// `true` when `msg` is exactly one of [`NODE_LOCAL_QUERY_EXEC_EXACT_MESSAGES`]. Used for
+/// replicated SQL writes from any writer, so the match is exact, not a substring search: a
+/// `QueryExec` message can quote user SQL text, and a committed statement whose text contained
+/// one of these phrases would otherwise halt apply on every replica at the same entry.
+fn is_node_local_query_exec_message(msg: &str) -> bool {
+    NODE_LOCAL_QUERY_EXEC_EXACT_MESSAGES.contains(&msg)
+}
+
+/// `X-TrajectDB-Error-Class` for a migration statement or inverse error.
+///
+/// `deterministic_client` marks an error that follows from the statements and the replicated
+/// catalog. Multi-Raft apply records a migration reply tagged `deterministic_client` as the
+/// entry's outcome, also at HTTP 500 (`QueryExec`), at every apply level (`TRA-15`), so only
+/// errors that fail the same way on every replica of one build may carry it. Local resources
+/// (I/O, storage, a full volume, an unavailable node, budgets, deadlines, locks) never do. `Codec` errors come from decoding data stored or encoded
+/// on this replica (for example a Bloom filter, a Merkle DAG node or the catalog file), so they
+/// are tagged `corruption` and the replica halts on them at every apply level. `NotFound` stays
+/// `deterministic_client`: a migration has no leader-side check for missing objects, so a
+/// statement such as `ALTER TABLE missing ...` fails on every replica, and tagging it `not_found`
+/// would halt every follower on a user error. A `QueryExec` is tagged `node_local` only when its
+/// message is exactly a node-local one ([`is_node_local_query_exec_message`]): a message that
+/// merely contains such a phrase, for example by quoting a user identifier, fails the same way on
+/// every replica.
 fn migration_error_class(e: &crate::error::DbError) -> &'static str {
     use crate::error::DbError;
     match e {
+        DbError::QueryExec(msg) if is_node_local_query_exec_message(msg) => "node_local",
         DbError::QueryExec(_)
         | DbError::QueryParse(_)
         | DbError::InvalidArgument(_)
         | DbError::NotFound(_)
         | DbError::Json(_)
-        | DbError::Protobuf(_)
-        | DbError::Codec(_) => "deterministic_client",
-        DbError::Storage(_) | DbError::Io(_) => "storage_io",
-        DbError::Corruption(_) => "corruption",
+        | DbError::Protobuf(_) => "deterministic_client",
+        DbError::Storage(_)
+        | DbError::Io(_)
+        | DbError::Unavailable { .. }
+        | DbError::StorageFull(_) => "storage_io",
+        DbError::Corruption(_) | DbError::Codec(_) => "corruption",
         DbError::LockPoisoned(_) => "lock_poisoned",
         DbError::Http(_) => "upstream_http",
         DbError::Timeout(_) => "timeout",
@@ -12108,6 +13646,65 @@ fn migration_error_class(e: &crate::error::DbError) -> &'static str {
         DbError::ResourceExhausted(_) => "resource_exhausted",
         DbError::PermissionDenied(_) => "permission_denied",
         DbError::Conflict(_) => "conflict",
+    }
+}
+
+/// Whether the inverse `DROP` of a new view or legacy materialized view named `name` would drop a
+/// ClickHouse materialized view (`CREATE MATERIALIZED VIEW ... ENGINE`) of the same name instead:
+/// `DROP VIEW` and `DROP MATERIALIZED VIEW` drop such a view first, and a plain CREATE VIEW does
+/// not refuse its name.
+///
+/// Inside replicated apply only a qualified name is checked. Its inverse quoted the joined name
+/// as one identifier there, which no replica could parse, so reporting none changes no replica's
+/// state. An unqualified inverse does run on replicas of earlier releases, so its classification
+/// is unchanged there until a cluster-version gate can switch every replica at once.
+fn migration_inverse_would_drop_clickhouse_mv(db: &TrajectDb, name: &str) -> bool {
+    let in_apply = crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+    let object = match name.split_once('.') {
+        Some((_, object)) => object,
+        None if in_apply => return false,
+        None => name,
+    };
+    let mvs = db.mv_catalog();
+    mvs.get_mv(object).ok().flatten().is_some()
+        || mvs
+            .get_mv(&object.to_ascii_lowercase())
+            .ok()
+            .flatten()
+            .is_some()
+}
+
+/// `X-TrajectDB-Error-Class` for the reply to a migration whose statement failed with
+/// `stmt_err`. `inverse_local_class` is the class of the first inverse (an automatic `DROP` or a
+/// `down` statement) that failed on this replica for a reason other than `deterministic_client`,
+/// if any. A statement error tagged `deterministic_client`, at any HTTP status, lets Multi-Raft
+/// apply advance, which is only correct when this replica also ran every inverse it owed. When an
+/// inverse failed for a local reason the reply carries that class instead
+/// ([`migration_inverse_failure_class`]), so apply halts rather than recording a different state.
+fn migration_failure_reply_class(
+    stmt_err: &crate::error::DbError,
+    inverse_local_class: Option<&'static str>,
+) -> &'static str {
+    let class = migration_error_class(stmt_err);
+    if class == "deterministic_client" {
+        migration_inverse_failure_class(inverse_local_class)
+    } else {
+        class
+    }
+}
+
+/// `X-TrajectDB-Error-Class` for a migration that failed deterministically (a statement error
+/// tagged `deterministic_client`, or a transaction left open) once this replica ran its inverses.
+/// `deterministic_client` when every inverse succeeded or failed deterministically; otherwise the
+/// class of the first inverse that failed for a local reason, so Multi-Raft apply halts. Classes
+/// that the apply classifier does not halt on below HTTP 500 (`permission_denied`, `conflict`,
+/// `payload_too_large`) are reported as `node_local`.
+fn migration_inverse_failure_class(inverse_local_class: Option<&'static str>) -> &'static str {
+    match inverse_local_class {
+        None => "deterministic_client",
+        Some("permission_denied" | "conflict" | "payload_too_large") => "node_local",
+        Some(other) => other,
     }
 }
 
@@ -12177,6 +13774,10 @@ fn classify_migration_stmt_before_exec(
                 .is_some_and(|vs| vs.iter().any(|mv| mv.name.eq_ignore_ascii_case(object)));
             if preexisted {
                 (None, *or_replace)
+            } else if migration_inverse_would_drop_clickhouse_mv(db, name) {
+                // The inverse would drop the ClickHouse materialized view of this name, not the
+                // new view, so none is reported; the view is left in place by a rollback.
+                (None, true)
             } else {
                 (
                     Some(format!(
@@ -12196,6 +13797,9 @@ fn classify_migration_stmt_before_exec(
             if preexisted {
                 // Legacy CREATE MATERIALIZED VIEW replaces an existing view, so the applied record
                 // must be kept.
+                (None, true)
+            } else if migration_inverse_would_drop_clickhouse_mv(db, name) {
+                // As for CREATE VIEW: the inverse would drop the ClickHouse materialized view.
                 (None, true)
             } else {
                 (
@@ -12306,6 +13910,55 @@ fn handle_admin_rollback_migration(
             return HttpResponse::json(400, JsonValue::Object(resp).to_canonical_string());
         }
     }
+    // `"clear_progress": true` only clears this node's resume progress for `version`, so the next
+    // run of it on this node starts at statement 1. It runs no inverse statement and removes no
+    // applied record, so it changes nothing on a node that applied the version. Without it, a
+    // rollback leaves the progress alone: the statements it records still stand on this node,
+    // and the coordinator's compensation (which never sets the flag) must not make a retry run
+    // them again.
+    let clear_progress_only = parsed
+        .get("clear_progress")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if clear_progress_only {
+        if !inverse_sqls.is_empty() {
+            return HttpResponse::error_json(
+                400,
+                "'clear_progress' only clears this node's resume progress; send inverse statements in a separate rollback request",
+            );
+        }
+        let Ok(_mig_lock) = db.migration_exec_lock().lock() else {
+            return HttpResponse::error_json(500, "migration execution lock poisoned");
+        };
+        if let Err(e) =
+            db.require_audit_intent(role, &format!("migration.clear_progress:{version}"))
+        {
+            return HttpResponse::error_json(e.http_status(), &e.to_string());
+        }
+        // The progress is local to each node and is never read or written while a replicated
+        // entry is applied, so a replicated copy of this request changes nothing.
+        let cleared = if !crate::engine::in_replicated_apply()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+        {
+            match db.migrations().clear_progress(version) {
+                Ok(had) => had,
+                Err(e) => {
+                    return HttpResponse::error_json(
+                        e.http_status(),
+                        &format!("migration progress clear failed: {e}"),
+                    );
+                }
+            }
+        } else {
+            false
+        };
+        let mut resp = BTreeMap::new();
+        resp.insert("version".into(), JsonValue::String(version.to_string()));
+        resp.insert("removed".into(), JsonValue::Bool(false));
+        resp.insert("inverse_executed".into(), JsonValue::Int(0));
+        resp.insert("progress_cleared".into(), JsonValue::Bool(cleared));
+        return HttpResponse::json(200, JsonValue::Object(resp).to_canonical_string());
+    }
     let Ok(_mig_lock) = db.migration_exec_lock().lock() else {
         return HttpResponse::error_json(500, "migration execution lock poisoned");
     };
@@ -12320,8 +13973,19 @@ fn handle_admin_rollback_migration(
         crate::engine::next_stateless_tx_session_id("migrb")
             .trim_start_matches(crate::engine::STATELESS_TX_SESSION_PREFIX)
     );
+    let dml_role = role.map(str::to_ascii_lowercase);
     for (idx, sql) in inverse_sqls.iter().enumerate() {
-        match db.query_in_session_replicated_apply(sql, role, &rb_session) {
+        // Replicated apply runs with the newer DML correlation checks off, so the full check runs
+        // first unless this request is itself being applied from a replicated log (`TRA-181`).
+        // It checks the caller's subquery table grants first, with the role normalized as the
+        // statement's execution normalizes it.
+        let run = crate::query::parser::parse_query(sql)
+            .and_then(|parsed| {
+                let caller = dml_role.as_deref();
+                crate::query::executor::pre_check_dml_correlation(db, &parsed, caller)
+            })
+            .and_then(|()| db.query_in_session_replicated_apply(sql, role, &rb_session));
+        match run {
             Ok(_) => rolled_back_stmts += 1,
             Err(e) => {
                 let _ = db.rollback_tx_in(&rb_session);
@@ -12379,6 +14043,8 @@ fn handle_admin_rollback_migration(
         Ok(b) => b,
         Err(e) => return HttpResponse::error_json(500, &format!("rollback record remove failed: {e}")),
     };
+    // This node's resume progress for the version is left as it is: the statements it records
+    // were not undone here. A separate request with `"clear_progress": true` clears it.
     let _ = db.sync_catalog_to_stateless_s3();
     let mut resp = BTreeMap::new();
     resp.insert("version".into(), JsonValue::String(version.to_string()));
@@ -13681,36 +15347,14 @@ fn handle_iceberg_rest_dynamic(
 
 // ── Bidirectional Edge <-> Cloud Merkle-Hash Delta Sync (`POST /api/v1/edge/sync`) ───────────────
 
-const MAX_EDGE_SYNC_BODY_BYTES: usize = 32 * 1024 * 1024;
+// The coordinator applies the body and item limits to a whole push before it splits it by shard.
+pub(crate) const MAX_EDGE_SYNC_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EDGE_SYNC_MANIFEST_HASHES: usize = 50_000;
-const MAX_EDGE_SYNC_CHUNKS: usize = 4_096;
+pub(crate) const MAX_EDGE_SYNC_CHUNKS: usize = 4_096;
 const MAX_EDGE_SYNC_SINGLE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EDGE_SYNC_TOTAL_CHUNK_BYTES: usize = 32 * 1024 * 1024;
-const MAX_EDGE_SYNC_SPANS: usize = 10_000;
-const MAX_EDGE_SYNC_MEMORIES: usize = 4_096;
-
-fn principal_read_rls_args(
-    principal: &AuthenticatedPrincipal,
-) -> (Option<&str>, Vec<crate::RlsPolicy>) {
-    if principal.is_superuser {
-        return (None, Vec::new());
-    }
-    let role_name = principal.resolved_role.as_deref();
-    let role_label = role_name.unwrap_or(principal.actor.as_str()).to_string();
-    let extra = extract_principal_rls_predicates(principal)
-        .into_iter()
-        .enumerate()
-        .map(|(i, (col, val))| crate::RlsPolicy {
-            policy_name: format!("__principal_rls_{i}"),
-            table_name: "spans".to_string(),
-            role_name: role_label.clone(),
-            filter_column: col,
-            filter_value: val,
-            created_ns: 0,
-        })
-        .collect();
-    (role_name, extra)
-}
+pub(crate) const MAX_EDGE_SYNC_SPANS: usize = 10_000;
+pub(crate) const MAX_EDGE_SYNC_MEMORIES: usize = 4_096;
 
 fn extract_principal_rls_predicates(principal: &AuthenticatedPrincipal) -> Vec<(String, String)> {
     let mut preds = Vec::new();
@@ -14075,6 +15719,186 @@ fn handle_edge_sync_manifest(
     HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
 }
 
+/// The checks of [`handle_edge_sync_push`] that depend only on the request body, with the same
+/// statuses and messages: item counts, chunk hashes, chunk encodings, size caps and BLAKE3
+/// digests, and span and memory parsing. A coordinator runs them on the whole push before it
+/// splits the push by shard, so a request that a single node refuses with `400` or `413` is
+/// refused before any shard stores part of it. Each shard still checks the caller's permissions.
+pub(crate) fn validate_edge_sync_push_body(
+    val: &JsonValue,
+) -> std::result::Result<(), (u16, String)> {
+    let mut total_decoded_bytes: usize = 0;
+    if let Some(arr) = val.get("chunks").and_then(|v| v.as_array()) {
+        if arr.len() > MAX_EDGE_SYNC_CHUNKS {
+            return Err((
+                413,
+                format!("push exceeds maximum {MAX_EDGE_SYNC_CHUNKS} chunks per request"),
+            ));
+        }
+        for item in arr {
+            let Some(hash_str) = item.get("hash").and_then(|v| v.as_str()) else {
+                return Err((400, "chunk entry missing required 'hash' string".into()));
+            };
+            let Ok(expected_hash) = Hash256::from_hex(hash_str) else {
+                return Err((400, format!("invalid 64-hex BLAKE3 chunk hash '{hash_str}'")));
+            };
+            let is_lz4 = item.get("lz4_b64").is_some()
+                || item
+                    .get("encoding")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lz4"));
+            let raw = if is_lz4 {
+                let Some(b64) = item
+                    .get("lz4_b64")
+                    .or_else(|| item.get("data_b64"))
+                    .and_then(|v| v.as_str())
+                else {
+                    return Err((400, "lz4 chunk missing 'lz4_b64' or 'data_b64'".into()));
+                };
+                let Some(raw_len) = item.get("raw_len").and_then(|v| v.as_u64()) else {
+                    return Err((400, "lz4 chunk missing 'raw_len'".into()));
+                };
+                if raw_len > MAX_EDGE_SYNC_SINGLE_CHUNK_BYTES as u64 {
+                    return Err((413, "chunk raw_len exceeds 4 MiB safety cap".into()));
+                }
+                let comp = match base64::base64_decode(b64) {
+                    Ok(b) => b,
+                    Err(e) => return Err((400, format!("invalid chunk base64: {e}"))),
+                };
+                match crate::codec::lz4::decompress_bounded(&comp, raw_len as usize) {
+                    Ok(dec) if dec.len() == raw_len as usize => dec,
+                    Ok(_) => return Err((400, "lz4 chunk decompressed length mismatch".into())),
+                    Err(e) => return Err((400, format!("invalid lz4 chunk: {e}"))),
+                }
+            } else {
+                let Some(b64) = item.get("data_b64").and_then(|v| v.as_str()) else {
+                    return Err((400, "chunk entry missing 'data_b64'".into()));
+                };
+                if b64.len() > (MAX_EDGE_SYNC_SINGLE_CHUNK_BYTES * 4) / 3 + 16 {
+                    return Err((413, "chunk exceeds 4 MiB safety cap".into()));
+                }
+                let dec = match base64::base64_decode(b64) {
+                    Ok(b) => b,
+                    Err(e) => return Err((400, format!("invalid chunk base64: {e}"))),
+                };
+                if dec.len() > MAX_EDGE_SYNC_SINGLE_CHUNK_BYTES {
+                    return Err((413, "chunk exceeds 4 MiB safety cap".into()));
+                }
+                dec
+            };
+            let Some(next_total) = total_decoded_bytes.checked_add(raw.len()) else {
+                return Err((413, "chunk batch byte total overflow".into()));
+            };
+            if next_total > MAX_EDGE_SYNC_TOTAL_CHUNK_BYTES {
+                return Err((413, "chunk batch exceeds 32 MiB safety cap".into()));
+            }
+            total_decoded_bytes = next_total;
+            if crate::crypto::blake3::hash(&raw) != expected_hash.0 {
+                return Err((400, format!("BLAKE3 hash mismatch for chunk '{hash_str}'")));
+            }
+        }
+    }
+    if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
+        if arr.len() > MAX_EDGE_SYNC_SPANS {
+            return Err((
+                413,
+                format!("push exceeds maximum {MAX_EDGE_SYNC_SPANS} spans per request"),
+            ));
+        }
+        for item in arr {
+            if let Err(e) = Span::from_json(&normalize_edge_sync_span_json(item)) {
+                return Err((400, format!("invalid span: {e}")));
+            }
+        }
+    }
+    if let Some(arr) = val.get("memories").and_then(|v| v.as_array()) {
+        if arr.len() > MAX_EDGE_SYNC_MEMORIES {
+            return Err((
+                413,
+                format!("push exceeds maximum {MAX_EDGE_SYNC_MEMORIES} memories per request"),
+            ));
+        }
+        for item in arr {
+            if let Err(e) = MemoryRecord::from_json(&normalize_edge_sync_memory_json(item)) {
+                return Err((400, format!("invalid memory: {e}")));
+            }
+        }
+    }
+    // The body check of `edge_sync_chunk_owner`, which a node makes after the items above for a
+    // push that carries chunks. Every part of a split push keeps the top-level `user_id`, so only
+    // the part with the chunks would refuse it, after the other shards stored their parts.
+    let has_chunks = val
+        .get("chunks")
+        .and_then(|v| v.as_array())
+        .is_some_and(|chunks| !chunks.is_empty());
+    let owner_is_text = matches!(
+        val.get("user_id"),
+        None | Some(JsonValue::Null | JsonValue::String(_))
+    );
+    if has_chunks && !owner_is_text {
+        return Err((400, "'user_id' must be a string".into()));
+    }
+    Ok(())
+}
+
+/// The user whose erasure removes the chunks of an edge-sync push: the request's top-level
+/// `user_id`, else the caller's `user_id` scope. A caller scoped to one user cannot attribute
+/// chunks to another. The owner is never inferred from the pushed spans or memories: edge spans
+/// carry no user, a memory's user defaults to `default`, and the chunks of one push can hold the
+/// text of several users. `None` when no user is attributed; those chunks keep the standalone pin.
+fn edge_sync_chunk_owner(
+    val: &JsonValue,
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<Option<String>, (u16, String)> {
+    let scoped_user = if principal.is_superuser {
+        None
+    } else {
+        extract_principal_rls_predicates(principal)
+            .into_iter()
+            .find(|(col, _)| col == "user_id")
+            .map(|(_, v)| v)
+    };
+    let requested = match val.get("user_id") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_string),
+        Some(_) => return Err((400, "'user_id' must be a string".into())),
+    };
+    match (requested, scoped_user) {
+        (Some(owner), Some(scoped)) if owner != scoped => Err((
+            403,
+            "forbidden: edge-sync chunks cannot be attributed to a user outside the caller's user_id scope"
+                .into(),
+        )),
+        (Some(owner), _) => Ok(Some(owner)),
+        (None, scoped) => Ok(scoped),
+    }
+}
+
+/// Leader side of a replicated `POST /api/v1/edge/sync`: the `400` and `403` checks of
+/// `edge_sync_chunk_owner` for a push that carries chunks, run before the entry enters the Raft
+/// log. Apply never refuses an entry over its chunk owner, because a replica on an earlier release
+/// has no such check and stores the push; a refusal only some replicas make would leave them with
+/// different rows. A body that is not JSON is left to apply, which rejects it on every replica.
+/// Returns whether the push's chunks have an owner; the caller then marks the entry in the Raft
+/// log envelope, and apply records the chunks under that user only for a marked entry.
+pub(crate) fn check_replicated_edge_sync_owner(
+    body: &[u8],
+    principal: &AuthenticatedPrincipal,
+) -> std::result::Result<bool, (u16, String)> {
+    let Some(val) = std::str::from_utf8(body).ok().and_then(|s| json::parse(s).ok()) else {
+        return Ok(false);
+    };
+    let pushes_chunks = val.get("mode").and_then(|v| v.as_str()) == Some("push")
+        && val
+            .get("chunks")
+            .and_then(|v| v.as_array())
+            .is_some_and(|chunks| !chunks.is_empty());
+    if !pushes_chunks {
+        return Ok(false);
+    }
+    Ok(edge_sync_chunk_owner(&val, principal)?.is_some())
+}
+
 fn handle_edge_sync_push(
     db: &TrajectDb,
     val: &JsonValue,
@@ -14260,6 +16084,26 @@ fn handle_edge_sync_push(
         }
     }
 
+    let chunk_owner = if verified_chunks.is_empty() {
+        None
+    } else if applying_replicated_write() {
+        // The shard leader ran this check before the log (`check_replicated_edge_sync_owner`).
+        // Apply never refuses over the owner: an earlier release stores the push without the
+        // check. The chunks are recorded under a user only for an entry the leader marked in the
+        // Raft log envelope, which an earlier leader never does; otherwise, and when the check
+        // fails here, they keep the standalone pin, as on a replica of an earlier release.
+        if crate::cluster::multi_raft::current_raft_apply_owner_resolved() {
+            edge_sync_chunk_owner(val, principal).ok().flatten()
+        } else {
+            None
+        }
+    } else {
+        match edge_sync_chunk_owner(val, principal) {
+            Ok(owner) => owner,
+            Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+        }
+    };
+
     // Phase 4: Commit verified chunks (deduped against MerkleDagStore), spans, and memories!
     let mut deduped_chunks: usize = 0;
     let mut ingested_chunks: usize = 0;
@@ -14309,10 +16153,21 @@ fn handle_edge_sync_push(
             if let Err(e) = guard.merkle.commit_passthrough_chunks(to_commit) {
                 return HttpResponse::error_json(500, &e.to_string());
             }
-            for hash in seen_in_batch {
-                if let Err(e) = guard.merkle.pin_standalone(hash) {
-                    return HttpResponse::error_json(500, &e.to_string());
+            // Chunks from an attributed user are recorded under that user, so `DELETE USER`
+            // erases them unless something else still references them. Chunks with no
+            // attributable user keep the standalone pin, which no erasure removes.
+            let pinned = match chunk_owner.as_deref() {
+                Some(user_id) => {
+                    let owner = crate::storage::merkle_dag::MerkleDagStore::edge_owner_digest(user_id);
+                    let push_lsn = guard.wal.last_lsn();
+                    guard.merkle.pin_edge_owned(seen_in_batch, &owner, push_lsn)
                 }
+                None => seen_in_batch
+                    .into_iter()
+                    .try_for_each(|hash| guard.merkle.pin_standalone(hash)),
+            };
+            if let Err(e) = pinned {
+                return HttpResponse::error_json(500, &e.to_string());
             }
             if guard.config.wal_sync_mode == crate::storage::wal::SyncMode::Always
                 && let Err(e) = guard.merkle.sync()
@@ -14743,23 +16598,7 @@ fn exec_compaction_rehydrate_json(
     let req_tenant = json_opt_tenant(val)?;
     let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
     let mode = parse_rehydrate_mode_json(val)?;
-    let branch = val
-        .get("branch")
-        .or_else(|| val.get("branch_name"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let rep = match branch {
-        Some(br) if br != crate::storage::branching::MAIN_BRANCH => {
-            {
-            let (role_opt, extra_rls) = principal_read_rls_args(principal);
-            db.rehydrate_trajectory_on_branch_for_role(
-                trace_id, br, &eff_tenant, mode, role_opt, &extra_rls,
-            )?
-        }
-        }
-        _ => db.rehydrate_trajectory(trace_id, &eff_tenant, mode)?,
-    };
+    let rep = db.rehydrate_trajectory(trace_id, &eff_tenant, mode)?;
     Ok(rep.to_json())
 }
 
@@ -15308,75 +17147,6 @@ fn exec_manage_branch_json(
         }
         "diff" => exec_diff_branches_json(db, args, principal),
         "merge" => exec_merge_branch_json(db, args, principal),
-        "write_spans" => {
-            if !principal_can_write_globally(db, principal) {
-                return Err(crate::error::DbError::PermissionDenied(
-                    "forbidden: role lacks write privileges to write branch spans".into(),
-                ));
-            }
-            let branch = json_req_str(args, &["branch", "name", "branch_name"], "branch")?;
-            let req_tenant = json_opt_tenant(args)?;
-            let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
-            let mut spans = Vec::new();
-            if let Some(arr) = args.get("spans").and_then(|v| v.as_array()) {
-                for item in arr {
-                    let mut item_clean = item.clone();
-                    strip_spoofed_internal_raw_id_attrs(&mut item_clean);
-                    let mut s = Span::from_json(&item_clean)?;
-                    apply_span_builtin_extensions(db, &item_clean, &mut s);
-                    spans.push(s);
-                }
-            } else if let Some(single) = args.get("span") {
-                let mut item_clean = single.clone();
-                strip_spoofed_internal_raw_id_attrs(&mut item_clean);
-                let mut s = Span::from_json(&item_clean)?;
-                apply_span_builtin_extensions(db, &item_clean, &mut s);
-                spans.push(s);
-            } else {
-                return Err(crate::error::DbError::InvalidArgument(
-                    "write_spans requires 'spans' array or 'span' object".into(),
-                ));
-            }
-            check_span_write_rls_scope(db, principal, &mut spans)
-                .map_err(crate::error::DbError::PermissionDenied)?;
-            let role_opt = if principal.is_superuser {
-                None
-            } else {
-                principal.resolved_role.as_deref()
-            };
-            let ids = db.write_spans_to_branch_as_role(branch, &eff_tenant, spans, role_opt)?;
-            let mut m = BTreeMap::new();
-            m.insert("ingested".into(), JsonValue::Int(ids.len() as i64));
-            m.insert("branch".into(), JsonValue::String(branch.to_string()));
-            m.insert("tenant_id".into(), JsonValue::String(eff_tenant));
-            Ok(JsonValue::Object(m))
-        }
-        "spans" => {
-            let branch = json_req_str(args, &["branch", "name", "branch_name"], "branch")?;
-            let req_tenant = json_opt_tenant(args)?;
-            let eff_tenant = resolve_v190_tenant_required(db, principal, req_tenant.as_deref())?;
-            let trace_opt = match args.get("trace_id").and_then(|v| v.as_str()) {
-                Some(raw) if !raw.trim().is_empty() => Some(TraceId::parse_flexible(raw)?),
-                _ => None,
-            };
-            let (role_opt, extra_rls) = principal_read_rls_args(principal);
-            let spans = db.list_branch_spans_for_role(
-                branch,
-                &eff_tenant,
-                trace_opt.as_ref(),
-                role_opt,
-                &extra_rls,
-            )?;
-            let mut m = BTreeMap::new();
-            m.insert("branch".into(), JsonValue::String(branch.to_string()));
-            m.insert("tenant_id".into(), JsonValue::String(eff_tenant));
-            m.insert("count".into(), JsonValue::Int(spans.len() as i64));
-            m.insert(
-                "spans".into(),
-                JsonValue::Array(spans.iter().map(|s| s.to_json()).collect()),
-            );
-            Ok(JsonValue::Object(m))
-        }
         "drop" | "delete" => {
             let name = json_req_str(args, &["name", "branch", "branch_name"], "name")?;
             let req_tenant = json_opt_tenant(args)?;
@@ -15384,258 +17154,9 @@ fn exec_manage_branch_json(
             exec_drop_branch_json(db, name, req_tenant.as_deref(), if_exists, principal)
         }
         other => Err(crate::error::DbError::InvalidArgument(format!(
-            "unsupported manage_branch action '{other}' (expected create, list, diff, merge, write_spans, spans, or drop)"
+            "unsupported manage_branch action '{other}' (expected create, list, diff, merge, or drop)"
         ))),
     }
-}
-
-fn resolve_request_branch_opt(req: &HttpRequest, body_val: Option<&JsonValue>) -> Option<String> {
-    parse_query_param(&req.query, "branch")
-        .or_else(|| req.headers.get("x-trajectdb-branch").cloned())
-        .or_else(|| {
-            body_val
-                .and_then(|v| v.get("branch").or_else(|| v.get("branch_name")))
-                .and_then(|b| b.as_str())
-                .map(ToString::to_string)
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn handle_list_branch_spans(
-    db: &TrajectDb,
-    req: &HttpRequest,
-    branch: &str,
-    trace_param: Option<&str>,
-    principal: &AuthenticatedPrincipal,
-) -> HttpResponse {
-    let req_tenant = parse_query_param(&req.query, "tenant")
-        .or_else(|| parse_query_param(&req.query, "tenant_id"));
-    let eff_tenant = match resolve_v190_tenant_required(db, principal, req_tenant.as_deref()) {
-        Ok(t) => t,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    let trace_raw = trace_param
-        .map(ToString::to_string)
-        .or_else(|| parse_query_param(&req.query, "trace_id"));
-    let trace_id = match trace_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let (tid, _) = TraceId::parse_lossless(raw);
-            if tid.is_zero() {
-                return HttpResponse::error_json(400, "invalid trace_id");
-            }
-            Some(tid)
-        }
-        None => None,
-    };
-    let (role_opt, extra_rls) = principal_read_rls_args(principal);
-    match db.list_branch_spans_for_role(branch, &eff_tenant, trace_id.as_ref(), role_opt, &extra_rls) {
-        Ok(spans) => {
-            let mut m = BTreeMap::new();
-            m.insert("branch".into(), JsonValue::String(branch.to_string()));
-            m.insert("tenant_id".into(), JsonValue::String(eff_tenant));
-            if let Some(tid) = trace_id {
-                m.insert("trace_id".into(), JsonValue::String(tid.to_hex()));
-            }
-            m.insert("span_count".into(), JsonValue::Int(spans.len() as i64));
-            m.insert(
-                "spans".into(),
-                JsonValue::Array(spans.iter().map(|s| s.to_json()).collect()),
-            );
-            HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
-        }
-        Err(e) => db_err_to_http_resp(e),
-    }
-}
-
-fn handle_list_iceberg_schedules(
-    db: &TrajectDb,
-    principal: &AuthenticatedPrincipal,
-) -> HttpResponse {
-    if !principal.is_admin {
-        return HttpResponse::error_json(403, "forbidden: admin role required for Iceberg schedules");
-    }
-    let list = db.list_iceberg_refresh_schedules();
-    let mut m = BTreeMap::new();
-    m.insert("count".into(), JsonValue::Int(list.len() as i64));
-    m.insert(
-        "schedules".into(),
-        JsonValue::Array(list.iter().map(|s| s.to_json()).collect()),
-    );
-    HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
-}
-
-fn handle_upsert_iceberg_schedule(
-    db: &TrajectDb,
-    req: &HttpRequest,
-    principal: &AuthenticatedPrincipal,
-) -> HttpResponse {
-    if !principal.is_admin {
-        return HttpResponse::error_json(403, "forbidden: admin role required for Iceberg schedules");
-    }
-    let val = match parse_http_json_object_or_empty(req) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let schedule_id = val
-        .get("schedule_id")
-        .or_else(|| val.get("id"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default")
-        .to_string();
-    let action = val
-        .get("action")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_lowercase());
-    let has_target = val
-        .get("target")
-        .or_else(|| val.get("path"))
-        .or_else(|| val.get("prefix"))
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty());
-    if matches!(action.as_deref(), Some("run" | "trigger"))
-        || (!has_target && val.get("run_now").and_then(|v| v.as_bool()) == Some(true))
-    {
-        return match db.run_iceberg_refresh_schedule_now(&schedule_id) {
-            Ok(rep) => HttpResponse::json(200, rep.to_json().to_canonical_string()),
-            Err(e) => db_err_to_http_resp(e),
-        };
-    }
-
-    let table_name = val
-        .get("table_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("spans");
-    let use_s3 = val
-        .get("use_object_store")
-        .or_else(|| val.get("object_store"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let raw_target = val
-        .get("target")
-        .or_else(|| val.get("path"))
-        .or_else(|| val.get("prefix"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if raw_target.trim().is_empty() {
-        return HttpResponse::error_json(400, "missing 'target' or 'path' for Iceberg schedule");
-    }
-    let validated_target = if use_s3 {
-        if raw_target.contains('\0')
-            || raw_target.contains("..")
-            || raw_target.bytes().any(|b| b < 0x20 || b == 0x7f)
-        {
-            return HttpResponse::error_json(
-                400,
-                "invalid Iceberg export prefix: '..' traversal and control characters are forbidden",
-            );
-        }
-        raw_target.trim().to_string()
-    } else {
-        match validate_local_export_path(db, raw_target, "exports") {
-            Ok(p) => p,
-            Err(msg) => return HttpResponse::error_json(400, &msg),
-        }
-    };
-    let sql = val
-        .get("query")
-        .or_else(|| val.get("sql"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("SELECT * FROM spans");
-    let interval_secs = val
-        .get("interval_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(3600);
-    let mut sched = match crate::storage::iceberg::IcebergRefreshSchedule::new(
-        &schedule_id,
-        table_name,
-        validated_target,
-        use_s3,
-        sql,
-        interval_secs,
-    ) {
-        Ok(s) => s,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    if let Some(inc) = val.get("incremental").and_then(|v| v.as_bool()) {
-        sched.incremental = inc;
-    }
-    if let Some(en) = val.get("enabled").and_then(|v| v.as_bool()) {
-        sched.enabled = en;
-    }
-    if let Some(ref role) = principal.resolved_role
-        && !principal.is_superuser
-    {
-        sched.role = Some(role.clone());
-    }
-    let saved = match db.add_iceberg_refresh_schedule(sched) {
-        Ok(s) => s,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    if val.get("run_now").and_then(|v| v.as_bool()) == Some(true) {
-        return match db.run_iceberg_refresh_schedule_now(&saved.schedule_id) {
-            Ok(ran) => HttpResponse::json(201, ran.to_json().to_canonical_string()),
-            Err(e) => db_err_to_http_resp(e),
-        };
-    }
-    HttpResponse::json(201, saved.to_json().to_canonical_string())
-}
-
-fn handle_delete_iceberg_schedule(
-    db: &TrajectDb,
-    schedule_id: &str,
-    principal: &AuthenticatedPrincipal,
-) -> HttpResponse {
-    if !principal.is_admin {
-        return HttpResponse::error_json(403, "forbidden: admin role required for Iceberg schedules");
-    }
-    match db.remove_iceberg_refresh_schedule(schedule_id) {
-        Ok(true) => {
-            let mut m = BTreeMap::new();
-            m.insert("schedule_id".into(), JsonValue::String(schedule_id.to_string()));
-            m.insert("deleted".into(), JsonValue::Bool(true));
-            HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
-        }
-        Ok(false) => HttpResponse::error_json(404, &format!("schedule '{schedule_id}' not found")),
-        Err(e) => db_err_to_http_resp(e),
-    }
-}
-
-fn handle_get_retention_policy(
-    db: &TrajectDb,
-    principal: &AuthenticatedPrincipal,
-) -> HttpResponse {
-    if !principal.is_admin {
-        return HttpResponse::error_json(403, "forbidden: admin role required for retention policy");
-    }
-    match db.get_retention_policy() {
-        Ok(pol) => HttpResponse::json(200, pol.to_json().to_canonical_string()),
-        Err(e) => db_err_to_http_resp(e),
-    }
-}
-
-fn handle_set_retention_policy(
-    db: &TrajectDb,
-    req: &HttpRequest,
-    principal: &AuthenticatedPrincipal,
-) -> HttpResponse {
-    if !principal.is_admin {
-        return HttpResponse::error_json(403, "forbidden: admin role required for retention policy");
-    }
-    let val = match parse_http_json_object_or_empty(req) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let policy = match crate::storage::tiering::RetentionPolicy::from_json(&val) {
-        Ok(pol) => pol,
-        Err(e) => return db_err_to_http_resp(e),
-    };
-    if let Err(e) = db.set_retention_policy(policy.clone()) {
-        return db_err_to_http_resp(e);
-    }
-    HttpResponse::json(200, policy.to_json().to_canonical_string())
 }
 
 // ── 4. Streaming Continuous Alerts & SSE Stream REST + MCP Core ──────────────────────────────────
@@ -15813,6 +17334,15 @@ fn exec_create_continuous_alert_json(
             ));
         }
     };
+    let dedup_window_secs = match val.get("dedup_window_secs") {
+        None | Some(JsonValue::Null) => 0u64,
+        Some(JsonValue::Int(i)) if *i >= 0 => *i as u64,
+        Some(_) => {
+            return Err(crate::error::DbError::InvalidArgument(
+                "'dedup_window_secs' must be a non-negative integer".into(),
+            ));
+        }
+    };
     let sink = if let Some(url) = val
         .get("webhook_url")
         .and_then(|v| v.as_str())
@@ -15855,6 +17385,7 @@ fn exec_create_continuous_alert_json(
         sink,
     );
     rule.enabled = enabled;
+    rule.dedup_window_secs = dedup_window_secs;
     if rule.tenant_id == GLOBAL_TENANT_SCOPE {
         rule.is_global_superuser = true;
     }
@@ -16250,7 +17781,49 @@ fn handle_robotics_ingest_mcap(
         Err(e) => return db_err_to_http_resp(e),
     };
 
-    match db.ingest_mcap_bytes(&mcap_bytes, &eff_tenant, master_channel.as_deref(), max_skew_ns) {
+    // A coordinator creates the episode's trace ID, sends the upload to the shard that owns that
+    // ID and passes it in `trace_id`, so the episode's spans live where trace reads look for them.
+    // Without the parameter the trace ID is random.
+    let requested_trace_id = match parse_query_param(&req.query, "trace_id") {
+        None => None,
+        Some(raw) => match TraceId::from_hex(&raw) {
+            Ok(tid) if !tid.is_zero() => Some(tid),
+            _ => {
+                return HttpResponse::error_json(
+                    400,
+                    "'trace_id' must be a non-zero trace ID of 32 hex characters",
+                );
+            }
+        },
+    };
+    // An upload starts a new trace and never adds spans to an existing one. Replicated apply
+    // skips this check, so every replica applies the entry the same way whatever it holds.
+    if let Some(tid) = requested_trace_id
+        && !crate::engine::in_replicated_apply()
+        && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+    {
+        match db.get_trace_spans(&tid) {
+            Ok(existing) if !existing.is_empty() => {
+                return HttpResponse::error_json(
+                    409,
+                    &format!(
+                        "trace '{}' already exists; an MCAP upload starts a new trace",
+                        tid.to_hex()
+                    ),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => return db_err_to_http_resp(e),
+        }
+    }
+
+    match db.ingest_mcap_bytes_with_trace_id(
+        &mcap_bytes,
+        &eff_tenant,
+        master_channel.as_deref(),
+        max_skew_ns,
+        requested_trace_id,
+    ) {
         Ok(rep) => HttpResponse::json(201, rep.to_canonical_string()),
         Err(e) => db_err_to_http_resp(e),
     }
@@ -18544,7 +20117,7 @@ fn handle_iceberg_v2_refs_route(
     }
 }
 
-// ── v1.11.0 HTTP REST & MCP Handlers (Compliance POST, O(1) Rollup MVs, Streaming Sources & CDC Sinks, Geo-Residency, External Lakehouse) ──
+// ── v1.11.0 HTTP REST & MCP Handlers (Compliance POST, Rollup MVs, Streaming Sources & CDC Sinks, Geo-Residency, External Lakehouse) ──
 
 fn parse_query_bool_flag(query: &str, key: &str, default: bool) -> bool {
     match parse_query_param(query, key) {
@@ -18668,7 +20241,41 @@ fn handle_security_compliance_report(
     }
 }
 
-// ── 2. Incremental O(1) Rollup Materialized Views ────────────────────────────────────────────────
+/// `POST /api/v1/security/compliance-report/verify` (`TRA-72`): re-check a stored compliance
+/// bundle, or a saved `GET /api/v1/security/compliance-report` envelope, against this node's
+/// verified audit ledger. Read-only; superuser only.
+fn handle_security_compliance_verify(
+    db: &TrajectDb,
+    principal: &AuthenticatedPrincipal,
+    req: &HttpRequest,
+) -> HttpResponse {
+    // Defence in depth: the `/api/v1/security/` superuser gate answers first.
+    if !principal.is_superuser {
+        let _ = db.audit_logger().log_event(
+            &principal.actor,
+            principal.resolved_role.as_deref().unwrap_or("none"),
+            principal.tenant_label(),
+            "security.compliance_verify.denied",
+            "POST /api/v1/security/compliance-report/verify",
+            "deny",
+        );
+        return HttpResponse::error_json(403, "forbidden: superuser privilege required");
+    }
+    let Some(_permit) =
+        global_query_governor().acquire_for_sql_timeout("", DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT)
+    else {
+        return query_governor_busy_json();
+    };
+    let Ok(body) = std::str::from_utf8(&req.body) else {
+        return HttpResponse::error_json(400, "invalid utf8");
+    };
+    match db.verify_compliance_bundle_in_ledger(body) {
+        Ok(out) => HttpResponse::json(200, out.to_canonical_string()),
+        Err(e) => db_err_to_http_resp(e),
+    }
+}
+
+// ── 2. Incremental Rollup Materialized Views ────────────────────────────────────────────────────
 
 fn parse_rollup_metric_json(
     v: &JsonValue,
@@ -20840,6 +22447,180 @@ fn handle_lake_query(
 }
 
 #[cfg(test)]
+mod similar_to_partial_result_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn query_req(query: &str) -> HttpRequest {
+        HttpRequest {
+            method: "GET".into(),
+            path: "/api/v1/query".into(),
+            query: query.into(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn partial_header(resp: &HttpResponse) -> Option<&str> {
+        resp.extra_headers
+            .iter()
+            .find(|(name, _)| name == PARTIAL_RESULT_HEADER)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Partial `SIMILAR_TO` results apply only when the request sets
+    /// `similar_to_allow_partial=1`, and the response reports skipped candidates only when
+    /// there were some.
+    #[test]
+    fn partial_results_are_opt_in_and_reported() {
+        let run = |query: &str, skips: u64| {
+            with_similar_to_partial_results(&query_req(query), || {
+                let active = crate::query::executor::similar_to_partial_scope_active();
+                for _ in 0..skips {
+                    crate::query::executor::note_similar_to_partial_skip_for_test();
+                }
+                HttpResponse::json(200, if active { "on" } else { "off" }.to_string())
+            })
+        };
+        for query in ["query=SELECT+1", "query=SELECT+1&similar_to_allow_partial=0"] {
+            let resp = run(query, 2);
+            assert_eq!(resp.body, b"off", "{query}");
+            assert_eq!(partial_header(&resp), None, "{query}");
+        }
+        for value in ["1", "true"] {
+            let query = format!("query=SELECT+1&similar_to_allow_partial={value}");
+            let none = run(&query, 0);
+            assert_eq!(none.body, b"on", "{query}");
+            assert_eq!(partial_header(&none), None, "{query}: nothing was skipped");
+            let some = run(&query, 3);
+            assert_eq!(partial_header(&some), Some("skipped=3"), "{query}");
+        }
+        assert!(
+            !crate::query::executor::similar_to_partial_scope_active(),
+            "the scope ends with the request"
+        );
+    }
+
+    /// A `SIMILAR_TO` candidate whose sketch payload exists but cannot be read fails the query
+    /// by default: a failed read with a retryable `503` and `Retry-After`, stored data that
+    /// cannot be decoded with `500`. With `similar_to_allow_partial=1` the other match comes back
+    /// and the response reports the skipped candidate. The failure is injected into the payload
+    /// read inside the executor, so this also checks that the ranking honours the request's
+    /// partial-results scope.
+    #[test]
+    fn unreadable_sketch_payload_fails_the_query_unless_partial_results_are_allowed() {
+        use crate::engine::sketch_read_faults::{Fault, inject};
+        use crate::error::DbError;
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::{Span, SpanKind};
+
+        let dir = std::env::temp_dir().join(format!(
+            "similar_read_fault_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let db = crate::engine::TrajectDb::open_path(&dir).expect("open");
+        let text = "database connection pool exhausted";
+        let span = |output: String| Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            kind: SpanKind::Llm,
+            start_ns: 1000,
+            end_ns: 2000,
+            output_text: output,
+            ..Span::default()
+        };
+        // Outputs no other test stores: payloads are content-addressed, and the fault applies to
+        // every read of the payload's hash.
+        let best = span(format!("{text} {}", SpanId::new_random().to_hex()));
+        let victim = span(format!("{text} on replica {}", SpanId::new_random().to_hex()));
+        let (best_id, victim_id) = (best.span_id, victim.span_id);
+        db.ingest_spans(vec![best, victim]).expect("ingest");
+        db.sync_secondary_indexes();
+        db.flush().expect("flush");
+        let victim_payload = {
+            let inner = db.inner.read().expect("engine lock");
+            let stored = inner
+                .columnar
+                .segments
+                .iter()
+                .flat_map(|seg| seg.read_all_spans().expect("read segment"))
+                .find(|sp| sp.span_id == victim_id)
+                .expect("the span is in a segment");
+            // The sketch must read the payload: the stored span keeps no inline copy.
+            assert!(stored.output_text.is_empty(), "the output is stored inline");
+            stored.output_blob_ref.expect("the output is stored as a payload")
+        };
+
+        let sql = format!("SELECT span_id FROM spans WHERE SIMILAR_TO '{text}' TOP 2");
+        let run = |query: &str| {
+            with_similar_to_partial_results(&query_req(query), || match db.query(&sql) {
+                Ok(res) => HttpResponse::json(200, res.to_json().to_canonical_string()),
+                Err(e) => query_error_response(&e),
+            })
+        };
+        let retry_after = |resp: &HttpResponse| {
+            resp.extra_headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+                .map(|(_, value)| value.clone())
+        };
+
+        for (fault, status) in [(Fault::Io, 503), (Fault::Corruption, 500)] {
+            let _injected = inject(victim_payload, fault);
+
+            // By default the query fails rather than return one match for `TOP 2`.
+            let err = db
+                .query(&sql)
+                .expect_err("an unreadable candidate fails the query");
+            match fault {
+                Fault::Io => assert!(
+                    matches!(
+                        err,
+                        DbError::Unavailable {
+                            reason: "sketch_input_unavailable",
+                            ..
+                        }
+                    ),
+                    "{err:?}"
+                ),
+                Fault::Corruption => {
+                    assert!(matches!(err, DbError::Corruption(_)), "{err:?}")
+                }
+            }
+            let resp = run("query=q");
+            assert_eq!(resp.status, status, "{fault:?}");
+            assert_eq!(
+                retry_after(&resp).as_deref(),
+                (fault == Fault::Io).then_some("1"),
+                "{fault:?}"
+            );
+            assert_eq!(partial_header(&resp), None, "{fault:?}");
+
+            // With partial results allowed, the other match comes back and the skip is counted.
+            let scope = crate::query::executor::SimilarToPartialScope::enter();
+            let partial = db.query(&sql).expect("partial results allowed");
+            assert_eq!(scope.skipped(), 1, "{fault:?}");
+            drop(scope);
+            assert_eq!(partial.rows.len(), 1, "{fault:?}");
+            assert_eq!(
+                partial.rows[0][0].as_str(),
+                Some(best_id.to_hex().as_str()),
+                "{fault:?}"
+            );
+            let resp = run("query=q&similar_to_allow_partial=1");
+            assert_eq!(resp.status, 200, "{fault:?}");
+            assert_eq!(partial_header(&resp), Some("skipped=1"), "{fault:?}");
+        }
+
+        // Once the payload reads again, both spans rank.
+        let full = db.query(&sql).expect("rank without a fault");
+        assert_eq!(full.rows.len(), 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
 mod edge_sync_tests {
     use super::*;
     use std::collections::{HashMap, HashSet};
@@ -21311,6 +23092,163 @@ mod edge_sync_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The body checks that a coordinator runs before it splits a push give the same status and
+    /// message as the node's own handler, and a body that passes them is accepted by the node.
+    #[test]
+    fn edge_sync_push_body_validation_matches_the_node_handler() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_edge_sync_validate_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec!["admin-secret-key".into()];
+        let db = TrajectDb::open(cfg).unwrap();
+        db.create_role(RoleDef {
+            role_name: "edge_root".into(),
+            is_superuser: true,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: None,
+            created_ns: 1,
+        })
+        .unwrap();
+        db.set_role_api_key("edge_root", Some("edge-root-key")).unwrap();
+
+        let raw = b"edge chunk checked before any shard stores it";
+        let hash = crate::codec::base64::hex_encode(&crate::crypto::blake3::hash(raw));
+        let b64 = base64::base64_encode(raw);
+        let other_b64 = base64::base64_encode(b"bytes that do not match the hash");
+        let invalid = [
+            r#"{"mode":"push","chunks":[{"data_b64":"AA=="}]}"#.to_string(),
+            r#"{"mode":"push","chunks":[{"hash":"not-hex","data_b64":"AA=="}]}"#.to_string(),
+            format!(r#"{{"mode":"push","chunks":[{{"hash":"{hash}","data_b64":"{other_b64}"}}]}}"#),
+            format!(r#"{{"mode":"push","chunks":[{{"hash":"{hash}","data_b64":"%%%"}}]}}"#),
+            format!(
+                r#"{{"mode":"push","chunks":[{{"hash":"{hash}","encoding":"lz4","data_b64":"{b64}"}}]}}"#
+            ),
+            r#"{"mode":"push","spans":[{"trace_id":"t1","span_id":"s1","start_time":"not a timestamp"}]}"#
+                .to_string(),
+            r#"{"mode":"push","memories":[{"id":"m1","user_id":"u1"}]}"#.to_string(),
+            // A valid span next to a chunk whose bytes do not match its hash: nothing is stored.
+            format!(
+                r#"{{"mode":"push","spans":[{{"trace_id":"t2","span_id":"s2","name":"kept_out"}}],"chunks":[{{"hash":"{hash}","data_b64":"{other_b64}"}}]}}"#
+            ),
+            // A chunk owner that is not a string, next to a valid span: nothing is stored.
+            format!(
+                r#"{{"mode":"push","user_id":7,"spans":[{{"trace_id":"t4","span_id":"s4","name":"kept_out"}}],"chunks":[{{"hash":"{hash}","data_b64":"{b64}"}}]}}"#
+            ),
+        ];
+        for body in &invalid {
+            let val = json::parse(body).unwrap();
+            let Err((code, msg)) = validate_edge_sync_push_body(&val) else {
+                panic!("the body check must refuse {body}");
+            };
+            let resp = handle_request(
+                &db,
+                &make_req("/api/v1/edge/sync", Some("edge-root-key"), body),
+            );
+            assert_eq!(resp.status, code, "{body}");
+            let doc = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+            assert_eq!(
+                doc.get("error").and_then(|v| v.as_str()),
+                Some(msg.as_str()),
+                "{body}"
+            );
+        }
+        let qr = db.query("SELECT count() FROM spans").unwrap();
+        assert_eq!(qr.rows[0][0].as_i64(), Some(0), "a refused push stores no span");
+
+        let valid = format!(
+            r#"{{"mode":"push","chunks":[{{"hash":"{hash}","data_b64":"{b64}"}}],"spans":[{{"trace_id":"t3","span_id":"s3","name":"kept"}}],"memories":[{{"id":"m3","user_id":"u3","content":"kept"}}]}}"#
+        );
+        assert_eq!(validate_edge_sync_push_body(&json::parse(&valid).unwrap()), Ok(()));
+        let resp = handle_request(
+            &db,
+            &make_req("/api/v1/edge/sync", Some("edge-root-key"), &valid),
+        );
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An edge-sync push that attributes its chunks to a user outside the caller's `user_id`
+    /// scope is refused on a single node and by the shard leader before the Raft log. Applying a
+    /// logged push never refuses it over the owner: the push is stored and its chunks keep the
+    /// standalone pin, as on a replica that runs an earlier release.
+    #[test]
+    fn edge_sync_chunk_owner_is_refused_before_the_log_and_never_at_apply() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_edge_owner_apply_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let alice = AuthenticatedPrincipal {
+            actor: "alice".into(),
+            resolved_role: None,
+            is_admin: false,
+            is_superuser: false,
+            can_write: true,
+            tenant_scopes: vec!["rls:user_id=alice".into()],
+            unscoped_single_tenant: false,
+            auth_method: "test",
+            forwarding_credential: None,
+        };
+        let chunk = b"edge-owner-apply-chunk";
+        let hash = Hash256(crate::crypto::blake3::hash(chunk));
+        let push = |user: &str| {
+            format!(
+                r#"{{"mode":"push","user_id":"{user}","chunks":[{{"hash":"{hash}","data_b64":"{}"}}]}}"#,
+                base64::base64_encode(chunk)
+            )
+        };
+
+        // Leader side: a foreign user is refused with 403 and a non-string `user_id` with 400.
+        // The caller's own user, and a push without chunks, pass; only the first has an owner.
+        let foreign = push("bob");
+        let refused = check_replicated_edge_sync_owner(foreign.as_bytes(), &alice).unwrap_err();
+        assert_eq!(refused.0, 403, "{}", refused.1);
+        let not_string = br#"{"mode":"push","user_id":7,"chunks":[{"hash":"00","data_b64":""}]}"#;
+        assert_eq!(
+            check_replicated_edge_sync_owner(not_string, &alice).unwrap_err().0,
+            400
+        );
+        assert!(check_replicated_edge_sync_owner(push("alice").as_bytes(), &alice).unwrap());
+        assert!(
+            !check_replicated_edge_sync_owner(br#"{"mode":"push","user_id":"bob"}"#, &alice)
+                .unwrap()
+        );
+
+        // Single node: the push is refused before anything is stored.
+        let foreign_val = json::parse(&foreign).unwrap();
+        assert_eq!(handle_edge_sync_push(&db, &foreign_val, &alice).status, 403);
+        let stored = |db: &TrajectDb| {
+            let guard = db.inner.read().unwrap();
+            guard.merkle.read_handle().contains_chunk_fast(&hash).unwrap()
+        };
+        assert!(!stored(&db));
+
+        // Replicated apply: the same logged push is stored, and its chunk is recorded under no
+        // user, so erasing either user leaves it in place.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(1);
+            let resp = handle_edge_sync_push(&db, &foreign_val, &alice);
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        }
+        assert!(stored(&db));
+        {
+            let guard = db.inner.read().unwrap();
+            for user in ["alice", "bob"] {
+                let owner = crate::storage::merkle_dag::MerkleDagStore::edge_owner_digest(user);
+                assert!(guard.merkle.edge_owner_hashes(&owner, None).is_empty(), "{user}");
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn web_ui_uses_delegated_data_attributes_without_inline_interpolated_onclick() {
         // Guard against DOM-based XSS: never interpolate dynamic values into inline onclick="..."
@@ -21331,6 +23269,43 @@ mod edge_sync_tests {
         assert!(WEB_UI_HTML.contains("data-ac-token="));
         assert!(WEB_UI_HTML.contains("data-ac-query="));
         assert!(WEB_UI_HTML.contains("&#39;"));
+    }
+
+    fn unavailable_header<'a>(resp: &'a HttpResponse, name: &str) -> Option<&'a str> {
+        resp.extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// OTLP/HTTP exporters retry 503 and honour `Retry-After`; the body tells callers whether
+    /// the write may already have been applied.
+    #[test]
+    fn otlp_http_unavailable_is_503_with_retry_after_and_ambiguity() {
+        use crate::error::DbError;
+        let err = DbError::unavailable("wal_sync_failed", 10_000, true, "WAL fsync failed");
+        let resp = otlp_ingest_err_to_http_resp(err);
+        assert_eq!(resp.status, 503);
+        assert_eq!(unavailable_header(&resp, "Retry-After"), Some("10"));
+        let body = crate::codec::json::parse(&String::from_utf8_lossy(&resp.body)).unwrap();
+        assert_eq!(body.get("code").and_then(|v| v.as_str()), Some("ERR_UNAVAILABLE"));
+        assert_eq!(body.get("ambiguous"), Some(&JsonValue::Bool(true)));
+        assert_eq!(body.get("retry_after_ms"), Some(&JsonValue::Int(10_000)));
+
+        let short = DbError::unavailable("manifest_corrupt", 1_500, false, "bad manifest");
+        assert_eq!(retry_after_header_secs(&short), 2);
+    }
+
+    #[test]
+    fn sql_unavailable_is_503_node_local_with_retry_after() {
+        use crate::error::DbError;
+        let err = DbError::unavailable("read_only_latched", 10_000, false, "latched");
+        let resp = query_error_response(&err);
+        assert_eq!(resp.status, 503);
+        assert_eq!(unavailable_header(&resp, "X-TrajectDB-Error-Class"), Some("storage"));
+        assert_eq!(unavailable_header(&resp, "Retry-After"), Some("10"));
+        let plain = query_error_response(&DbError::Storage("PUT failed".into()));
+        assert_eq!(unavailable_header(&plain, "Retry-After"), None);
     }
 
     #[test]
@@ -21416,6 +23391,56 @@ mod edge_sync_tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A writer with a vault-only database key ring stays ready, and its ready answer says that
+    /// span ingest is disabled and why. Without that ring the ready answer is unchanged.
+    #[test]
+    fn readyz_reports_span_ingest_disabled_for_a_vault_only_key_ring() {
+        let get_readyz = |db: &TrajectDb| {
+            handle_request(
+                db,
+                &HttpRequest {
+                    method: "GET".into(),
+                    path: "/readyz".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: Vec::new(),
+                },
+            )
+        };
+        let plain_dir = std::env::temp_dir().join(format!(
+            "trajectdb_readyz_plain_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let plain = TrajectDb::open(DbConfig::new(&plain_dir)).unwrap();
+        let resp = get_readyz(&plain);
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            String::from_utf8_lossy(&resp.body),
+            r#"{"status":"ready","engine":"trajectdb"}"#
+        );
+        drop(plain);
+        let _ = std::fs::remove_dir_all(&plain_dir);
+
+        let vault_dir = std::env::temp_dir().join(format!(
+            "trajectdb_readyz_vault_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let mut cfg = DbConfig::new(&vault_dir);
+        cfg.key_ring = Some(crate::crypto::aead::KeyRing::new_named_vault_only());
+        let vault = TrajectDb::open(cfg).unwrap();
+        let resp = get_readyz(&vault);
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let body = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        assert_eq!(body.get("status").and_then(|v| v.as_str()), Some("ready"));
+        assert_eq!(body.get("span_ingest").and_then(|v| v.as_str()), Some("disabled"));
+        assert_eq!(
+            body.get("span_ingest_reason").and_then(|v| v.as_str()),
+            Some(crate::storage::wal::VAULT_ONLY_WAL_REFUSAL)
+        );
+        drop(vault);
+        let _ = std::fs::remove_dir_all(&vault_dir);
     }
 
     #[test]
@@ -21522,6 +23547,549 @@ mod edge_sync_tests {
             irrev_json.get("has_irreversible").and_then(|v| v.as_bool()),
             Some(true)
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A migration's `down` statements undo the statements that completed, in reverse order,
+    /// when a later statement fails, and make an otherwise irreversible migration reversible.
+    /// Malformed `down` fields are refused before anything runs, and a replica applying the
+    /// request from a Multi-Raft entry below the enabling level ignores the field.
+    #[test]
+    fn test_migration_down_statements_undo_completed_statements_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_down_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let post_json = |path: &str, body: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+        };
+        let body_json = |resp: &HttpResponse| {
+            json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap()
+        };
+        let str_list = |v: &JsonValue, key: &str| -> Vec<String> {
+            v.get(key)
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let base_count = |db: &TrajectDb| {
+            db.query("SELECT count() FROM base_down").unwrap().rows[0][0].as_i64()
+        };
+        db.query("CREATE TABLE base_down (k Int64) ENGINE=MergeTree ORDER BY k")
+            .unwrap();
+        db.query("INSERT INTO base_down VALUES (1)").unwrap();
+
+        // 1. Malformed `down` fields are refused before any statement runs.
+        for (what, down) in [
+            ("wrong length", r#"["ALTER TABLE base_down DELETE WHERE k = 7"]"#),
+            ("not an array", r#""ALTER TABLE base_down DELETE WHERE k = 7""#),
+            ("unparseable entry", r#"["THIS IS NOT SQL !!!",""]"#),
+            ("non-string entry", r#"[1,""]"#),
+        ] {
+            let resp = post_json(
+                "/api/v1/admin/migrations/record",
+                &format!(
+                    r#"{{"version":"20261215_down_bad","statements":["INSERT INTO base_down VALUES (7)","CREATE TABLE new_down_bad (k Int64) ENGINE=MergeTree ORDER BY k"],"down":{down}}}"#
+                ),
+            );
+            assert_eq!(resp.status, 400, "{what}: {}", String::from_utf8_lossy(&resp.body));
+            assert_eq!(base_count(&db), Some(1), "{what}: no statement may run");
+            assert!(db.query("SELECT count() FROM new_down_bad").is_err(), "{what}");
+            assert!(
+                db.migrations().get_applied("20261215_down_bad").unwrap().is_none(),
+                "{what}"
+            );
+        }
+
+        // 2. A failing migration runs the inverses of the completed statements in reverse order:
+        //    the automatic DROP for the new table, then the user's `down` for the INSERT.
+        let fail_resp = post_json(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"20261215_down_fail","statements":["INSERT INTO base_down VALUES (7)","CREATE TABLE new_down (k Int64) ENGINE=MergeTree ORDER BY k","SELECT tdb_no_such_fn_down(1)"],"down":["ALTER TABLE base_down DELETE WHERE k = 7","",""]}"#,
+        );
+        assert!(
+            !(200..300).contains(&fail_resp.status),
+            "{}",
+            String::from_utf8_lossy(&fail_resp.body)
+        );
+        let fail_json = body_json(&fail_resp);
+        let expected = vec![
+            "DROP TABLE IF EXISTS `new_down`".to_string(),
+            "ALTER TABLE base_down DELETE WHERE k = 7".to_string(),
+        ];
+        assert_eq!(str_list(&fail_json, "created_inverses"), expected);
+        assert_eq!(str_list(&fail_json, "rolled_back_inverses"), expected);
+        assert_eq!(base_count(&db), Some(1), "the down statement must remove the inserted row");
+        assert!(db.query("SELECT count() FROM new_down").is_err());
+        assert!(db.migrations().get_applied("20261215_down_fail").unwrap().is_none());
+
+        // 3. A successful migration whose irreversible statements all have `down` statements is
+        //    reversible, and its inverses roll it back through the rollback endpoint.
+        let ok_resp = post_json(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"20261215_down_ok","statements":["INSERT INTO base_down VALUES (8)"],"down":["ALTER TABLE base_down DELETE WHERE k = 8"]}"#,
+        );
+        assert_eq!(ok_resp.status, 200, "{}", String::from_utf8_lossy(&ok_resp.body));
+        let ok_json = body_json(&ok_resp);
+        assert_eq!(ok_json.get("has_irreversible").and_then(|v| v.as_bool()), Some(false));
+        let inverses = str_list(&ok_json, "created_inverses");
+        assert_eq!(inverses, vec!["ALTER TABLE base_down DELETE WHERE k = 8".to_string()]);
+        assert_eq!(base_count(&db), Some(2));
+        let rb_resp = post_json(
+            "/api/v1/admin/migrations/rollback",
+            &format!(
+                r#"{{"version":"20261215_down_ok","inverse_sqls":{}}}"#,
+                JsonValue::Array(inverses.into_iter().map(JsonValue::String).collect())
+                    .to_canonical_string()
+            ),
+        );
+        assert_eq!(rb_resp.status, 200, "{}", String::from_utf8_lossy(&rb_resp.body));
+        assert_eq!(base_count(&db), Some(1));
+        assert!(db.migrations().get_applied("20261215_down_ok").unwrap().is_none());
+
+        // 4. Applied from a replicated log below the enabling level, the request behaves as on a
+        //    build without `down`: the field is not read, so even a malformed one is ignored.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let resp = post_json(
+                "/api/v1/admin/migrations/record",
+                r#"{"version":"20261215_down_replicated","statements":["INSERT INTO base_down VALUES (9)"],"down":["x","y"]}"#,
+            );
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            assert_eq!(
+                body_json(&resp).get("has_irreversible").and_then(|v| v.as_bool()),
+                Some(true)
+            );
+        }
+        assert_eq!(base_count(&db), Some(2));
+        // At the enabling level the field is read again.
+        let gated = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 5, || {
+            crate::cluster::multi_raft::with_raft_apply_semantics_level_for_test(
+                MIGRATION_DOWN_SEMANTICS_LEVEL,
+                || {
+                    let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+                    post_json(
+                        "/api/v1/admin/migrations/record",
+                        r#"{"version":"20261215_down_gated","statements":["INSERT INTO base_down VALUES (10)"],"down":["x","y"]}"#,
+                    )
+                },
+            )
+        });
+        assert_eq!(gated.status, 400, "{}", String::from_utf8_lossy(&gated.body));
+        assert_eq!(base_count(&db), Some(2));
+
+        // 5. Control: without `down` the same failure leaves the inserted row behind.
+        let control = post_json(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"20261215_down_control","statements":["INSERT INTO base_down VALUES (11)","SELECT tdb_no_such_fn_down(1)"]}"#,
+        );
+        assert!(!(200..300).contains(&control.status));
+        assert_eq!(base_count(&db), Some(3));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TRA-181: a `down` statement runs in replicated-apply mode, with the newer DML correlation
+    /// checks off, so it gets the full check. When every statement keeps the schema, a correlated
+    /// `down` entry rejects the request before any statement runs. Otherwise it is checked right
+    /// before it would run, and refused there: it is listed but not rolled back. An uncorrelated
+    /// `down` entry passes.
+    #[test]
+    fn test_migration_down_statements_get_the_dml_correlation_check() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_down_tra181_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let post_json = |body: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+        };
+        let str_list = |resp: &HttpResponse, key: &str| -> Vec<String> {
+            json::parse(std::str::from_utf8(&resp.body).unwrap())
+                .unwrap()
+                .get(key)
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let ev_count = |db: &TrajectDb| {
+            db.query("SELECT count() FROM ev").unwrap().rows[0][0].as_i64()
+        };
+        db.query("CREATE TABLE ev (k Int64, meta String) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+        db.query("CREATE TABLE a (k2 Int64) ENGINE = MergeTree ORDER BY k2")
+            .unwrap();
+        // With `a` empty, this deletes every row of `ev` if it runs.
+        let correlated = "DELETE FROM ev WHERE k NOT IN \
+                          (SELECT kk FROM (SELECT k2 AS kk FROM a WHERE a.k2 = ev.meta->'x') d)";
+        let uncorrelated = "DELETE FROM ev WHERE k NOT IN \
+                            (SELECT kk FROM (SELECT k2 AS kk FROM a WHERE a.k2 = 1) d)";
+
+        // 1. Every statement keeps the schema: refused before any statement runs.
+        let resp = post_json(&format!(
+            r#"{{"version":"20261217_tra181_down","statements":["INSERT INTO ev VALUES (7, 'x')"],"down":["{correlated}"]}}"#
+        ));
+        let body = String::from_utf8_lossy(&resp.body).into_owned();
+        assert!(!(200..300).contains(&resp.status), "{body}");
+        assert!(body.contains("correlated subqueries are not supported"), "{body}");
+        assert_eq!(ev_count(&db), Some(0), "no statement may run");
+        assert!(db.migrations().get_applied("20261217_tra181_down").unwrap().is_none());
+
+        // 2. A statement changes the schema, so the entry is checked when a later failure would
+        //    run it: the automatic DROP runs, the correlated `down` entry does not.
+        let resp = post_json(&format!(
+            r#"{{"version":"20261217_tra181_down_fail","statements":["INSERT INTO ev VALUES (7, 'x')","CREATE TABLE tra181_new (k Int64) ENGINE=MergeTree ORDER BY k","SELECT tdb_no_such_fn_tra181(1)"],"down":["{correlated}","",""]}}"#
+        ));
+        assert!(
+            !(200..300).contains(&resp.status),
+            "{}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let drop_new = "DROP TABLE IF EXISTS `tra181_new`".to_string();
+        assert_eq!(
+            str_list(&resp, "created_inverses"),
+            vec![drop_new.clone(), correlated.to_string()]
+        );
+        assert_eq!(str_list(&resp, "rolled_back_inverses"), vec![drop_new]);
+        assert!(db.query("SELECT count() FROM tra181_new").is_err());
+        assert_eq!(ev_count(&db), Some(1), "the refused `down` entry must not run");
+        assert!(
+            db.migrations()
+                .get_applied("20261217_tra181_down_fail")
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Control: an uncorrelated `down` entry passes.
+        let resp = post_json(&format!(
+            r#"{{"version":"20261217_tra181_down_ok","statements":["INSERT INTO ev VALUES (8, 'y')"],"down":["{uncorrelated}"]}}"#
+        ));
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(str_list(&resp, "created_inverses"), vec![uncorrelated.to_string()]);
+        assert_eq!(ev_count(&db), Some(2));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without `down` statements, a failing migration undoes the `ADD COLUMN`, `RENAME COLUMN`
+    /// and `RENAME TABLE` statements that completed before it, in reverse order, and an
+    /// `ADD COLUMN IF NOT EXISTS` over an existing column gets no inverse. A successful migration
+    /// of such statements is reversible through the rollback endpoint. A replica applying the
+    /// request from a Multi-Raft entry below the enabling level keeps them irreversible.
+    #[test]
+    fn test_migration_automatic_inverses_undo_add_and_rename_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_auto_inv_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let post_json = |path: &str, body: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+        };
+        let body_json = |resp: &HttpResponse| {
+            json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap()
+        };
+        let str_list = |v: &JsonValue, key: &str| -> Vec<String> {
+            v.get(key)
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let columns = |db: &TrajectDb| -> Vec<String> {
+            let actual = db.custom_tables().sql_table_name("auto_inv").expect("auto_inv exists");
+            db.custom_tables()
+                .describe_table(&actual)
+                .unwrap()
+                .columns
+                .into_iter()
+                .map(|c| c.name)
+                .collect()
+        };
+        db.query("CREATE TABLE auto_inv (k Int64, keep Int64) ENGINE=MergeTree ORDER BY k")
+            .unwrap();
+        db.query("INSERT INTO auto_inv VALUES (1, 2)").unwrap();
+        let before = columns(&db);
+
+        // 1. A failing migration runs the automatic inverses in reverse statement order.
+        let fail_resp = post_json(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"20261216_auto_fail","statements":["ALTER TABLE auto_inv ADD COLUMN IF NOT EXISTS keep Int64","ALTER TABLE auto_inv ADD COLUMN extra Int64","ALTER TABLE auto_inv RENAME COLUMN keep TO kept","RENAME TABLE auto_inv TO auto_inv_moved","SELECT tdb_no_such_fn_auto_inv(1)"]}"#,
+        );
+        assert!(
+            !(200..300).contains(&fail_resp.status),
+            "{}",
+            String::from_utf8_lossy(&fail_resp.body)
+        );
+        let fail_json = body_json(&fail_resp);
+        let expected = vec![
+            "RENAME TABLE `auto_inv_moved` TO `auto_inv`".to_string(),
+            "ALTER TABLE `auto_inv` RENAME COLUMN `kept` TO `keep`".to_string(),
+            "ALTER TABLE `auto_inv` DROP COLUMN IF EXISTS `extra`".to_string(),
+        ];
+        assert_eq!(str_list(&fail_json, "created_inverses"), expected);
+        assert_eq!(str_list(&fail_json, "rolled_back_inverses"), expected);
+        assert_eq!(columns(&db), before, "the schema must be back to its state before the migration");
+        assert!(db.query("SELECT count() FROM auto_inv_moved").is_err());
+        let kept = db.query("SELECT keep FROM auto_inv").unwrap();
+        assert_eq!(kept.rows[0][0].as_i64(), Some(2), "the renamed column keeps its values");
+        assert!(db.migrations().get_applied("20261216_auto_fail").unwrap().is_none());
+
+        // 2. A successful `ADD COLUMN` migration is reversible, and its inverse rolls it back
+        //    through the rollback endpoint.
+        let ok_resp = post_json(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"20261216_auto_ok","statements":["ALTER TABLE auto_inv ADD COLUMN extra Int64"]}"#,
+        );
+        assert_eq!(ok_resp.status, 200, "{}", String::from_utf8_lossy(&ok_resp.body));
+        let ok_json = body_json(&ok_resp);
+        assert_eq!(ok_json.get("has_irreversible").and_then(|v| v.as_bool()), Some(false));
+        let inverses = str_list(&ok_json, "created_inverses");
+        assert_eq!(
+            inverses,
+            vec!["ALTER TABLE `auto_inv` DROP COLUMN IF EXISTS `extra`".to_string()]
+        );
+        assert_ne!(columns(&db), before);
+        let rb_resp = post_json(
+            "/api/v1/admin/migrations/rollback",
+            &format!(
+                r#"{{"version":"20261216_auto_ok","inverse_sqls":{}}}"#,
+                JsonValue::Array(inverses.into_iter().map(JsonValue::String).collect())
+                    .to_canonical_string()
+            ),
+        );
+        assert_eq!(rb_resp.status, 200, "{}", String::from_utf8_lossy(&rb_resp.body));
+        assert_eq!(columns(&db), before);
+        assert!(db.migrations().get_applied("20261216_auto_ok").unwrap().is_none());
+
+        // 3. Applied from a replicated log below the enabling level, the statement stays
+        //    irreversible, as on a build without automatic inverses.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let resp = post_json(
+                "/api/v1/admin/migrations/record",
+                r#"{"version":"20261216_auto_replicated","statements":["ALTER TABLE auto_inv ADD COLUMN extra_r Int64"]}"#,
+            );
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+            let resp_json = body_json(&resp);
+            assert_eq!(resp_json.get("has_irreversible").and_then(|v| v.as_bool()), Some(true));
+            assert!(str_list(&resp_json, "created_inverses").is_empty());
+        }
+        // At the enabling level the inverse is derived again.
+        let gated = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 6, || {
+            crate::cluster::multi_raft::with_raft_apply_semantics_level_for_test(
+                MIGRATION_AUTO_INVERSE_SEMANTICS_LEVEL,
+                || {
+                    let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+                    post_json(
+                        "/api/v1/admin/migrations/record",
+                        r#"{"version":"20261216_auto_gated","statements":["ALTER TABLE auto_inv ADD COLUMN extra_g Int64"]}"#,
+                    )
+                },
+            )
+        });
+        assert_eq!(gated.status, 200, "{}", String::from_utf8_lossy(&gated.body));
+        let gated_json = body_json(&gated);
+        assert_eq!(gated_json.get("has_irreversible").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            str_list(&gated_json, "created_inverses"),
+            vec!["ALTER TABLE `auto_inv` DROP COLUMN IF EXISTS `extra_g`".to_string()]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_migration_body_has_down_and_parse_migration_down() {
+        assert!(!migration_body_has_down(br#"{"version":"v","statements":["SELECT 1"]}"#));
+        assert!(!migration_body_has_down(br#"{"version":"v","down":null}"#));
+        assert!(!migration_body_has_down(br#"{"version":"v","down":["",""]}"#));
+        assert!(migration_body_has_down(br#"{"version":"v","down":["","SELECT 1"]}"#));
+        assert!(migration_body_has_down(br#"{"version":"v","down":"SELECT 1"}"#));
+        assert!(migration_body_has_down(br#"{"version":"v","down":[7]}"#));
+        assert!(!migration_body_has_down(b"not json"));
+
+        assert_eq!(parse_migration_down(None, 2), Ok(None));
+        assert_eq!(parse_migration_down(Some(&JsonValue::Null), 2), Ok(None));
+        let two = json::parse(r#"[" SELECT 1 ",""]"#).unwrap();
+        assert_eq!(
+            parse_migration_down(Some(&two), 2),
+            Ok(Some(vec!["SELECT 1".to_string(), String::new()]))
+        );
+        assert!(parse_migration_down(Some(&two), 3).is_err());
+        let bad = json::parse(r#"["NOT SQL !!!"]"#).unwrap();
+        assert!(parse_migration_down(Some(&bad), 1).is_err());
+    }
+
+    /// A recorded migration checks every incremental view body before any statement runs, so a
+    /// view the per-row evaluator cannot compute is refused with nothing applied or recorded,
+    /// also when an earlier statement of the same migration creates its source table.
+    #[test]
+    fn test_migration_record_refuses_uncomputable_view_before_any_statement() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_mv_body_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let post_json = |path: &str, body: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+        };
+        let table_exists = |name: &str| {
+            db.custom_tables()
+                .list_tables()
+                .unwrap()
+                .iter()
+                .any(|t| t.name.eq_ignore_ascii_case(name))
+        };
+
+        for body in [
+            r#"{"version":"20261215_mv1","name":"mv_isnull","statements":["CREATE TABLE mig_src (model String, cost Float64) ENGINE = MergeTree ORDER BY model","CREATE MATERIALIZED VIEW mig_mv TO mig_mv_t AS SELECT countState() AS c FROM mig_src GROUP BY isNull(model)"]}"#,
+            r#"{"version":"20261215_mv1","name":"mv_isnull","sql":"CREATE TABLE mig_src (model String, cost Float64) ENGINE = MergeTree ORDER BY model; CREATE MATERIALIZED VIEW mig_mv TO mig_mv_t AS SELECT model, sumState(isNotNull(model)) AS c FROM mig_src GROUP BY model"}"#,
+        ] {
+            let resp = post_json("/api/v1/admin/migrations/record", body);
+            let text = String::from_utf8_lossy(&resp.body).into_owned();
+            assert_eq!(resp.status, 400, "{text}");
+            assert!(text.contains("statement 2/2"), "{text}");
+            assert!(
+                text.to_ascii_lowercase().contains("isnull")
+                    || text.to_ascii_lowercase().contains("isnotnull"),
+                "the error must name the function: {text}"
+            );
+            assert!(!table_exists("mig_src"), "an earlier statement must not run: {text}");
+            assert!(db.mv_catalog().get_mv("mig_mv").unwrap().is_none(), "{text}");
+            assert!(
+                db.migrations().get_applied("20261215_mv1").unwrap().is_none(),
+                "a refused migration must not be recorded: {text}"
+            );
+        }
+
+        // Positive control: a view the evaluator can compute applies with its source table.
+        let ok = post_json(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"20261215_mv2","name":"mv_ok","statements":["CREATE TABLE mig_src (model String, cost Float64) ENGINE = MergeTree ORDER BY model","CREATE MATERIALIZED VIEW mig_mv TO mig_mv_t AS SELECT model, countState() AS c FROM mig_src GROUP BY model"]}"#,
+        );
+        assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+        assert!(table_exists("mig_src"));
+        assert!(db.mv_catalog().get_mv("mig_mv").unwrap().is_some());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `down` entry runs like a statement when a later statement fails, so an incremental view
+    /// body in it gets the same check when the migration is recorded: a view the per-row
+    /// evaluator cannot compute is refused with nothing applied or recorded.
+    #[test]
+    fn test_migration_record_refuses_uncomputable_view_in_down_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_mv_down_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let post_json = |body: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+        };
+        let table_exists = |name: &str| {
+            db.custom_tables()
+                .list_tables()
+                .unwrap()
+                .iter()
+                .any(|t| t.name.eq_ignore_ascii_case(name))
+        };
+
+        let resp = post_json(
+            r#"{"version":"20261217_down1","name":"down_isnull","statements":["CREATE TABLE mig_src (model String, cost Float64) ENGINE = MergeTree ORDER BY model"],"down":["CREATE MATERIALIZED VIEW mig_mv TO mig_mv_t AS SELECT countState() AS c FROM mig_src GROUP BY isNull(model)"]}"#,
+        );
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 400, "{text}");
+        assert!(text.contains("'down' entry 1/1"), "{text}");
+        assert!(
+            text.to_ascii_lowercase().contains("isnull"),
+            "the error must name the function: {text}"
+        );
+        assert!(!table_exists("mig_src"), "no statement may run: {text}");
+        assert!(db.mv_catalog().get_mv("mig_mv").unwrap().is_none(), "{text}");
+        assert!(
+            db.migrations().get_applied("20261217_down1").unwrap().is_none(),
+            "a refused migration must not be recorded: {text}"
+        );
+
+        // Positive control: a `down` view the evaluator can compute is accepted. It runs only on
+        // a rollback, so the view is not created now.
+        let ok = post_json(
+            r#"{"version":"20261217_down2","name":"down_ok","statements":["CREATE TABLE mig_src (model String, cost Float64) ENGINE = MergeTree ORDER BY model"],"down":["CREATE MATERIALIZED VIEW mig_mv TO mig_mv_t AS SELECT model, countState() AS c FROM mig_src GROUP BY model"]}"#,
+        );
+        assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+        assert!(table_exists("mig_src"));
+        assert!(db.mv_catalog().get_mv("mig_mv").unwrap().is_none());
+        assert!(db.migrations().get_applied("20261217_down2").unwrap().is_some());
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -21794,6 +24362,270 @@ mod edge_sync_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The inverse of a new view or legacy materialized view (`DROP VIEW` / `DROP MATERIALIZED
+    /// VIEW`) drops a ClickHouse materialized view of the same name first, so a CREATE over such a
+    /// name gets no inverse: outside replicated apply, and inside it for a qualified name.
+    #[test]
+    fn test_migration_view_over_a_clickhouse_mv_name_gets_no_inverse() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_cross_kind_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW shadow_ch ENGINE = AggregatingMergeTree() ORDER BY model AS SELECT model, countState() AS c FROM spans GROUP BY model",
+        )
+        .unwrap();
+        assert!(db.mv_catalog().get_mv("shadow_ch").unwrap().is_some());
+        let classify = |sql: &str| {
+            classify_migration_stmt_before_exec(&db, &crate::query::parser::parse_query(sql).unwrap())
+        };
+        for sql in [
+            "CREATE VIEW shadow_ch AS SELECT count() AS n FROM spans",
+            "CREATE VIEW default.shadow_ch AS SELECT count() AS n FROM spans",
+            "CREATE MATERIALIZED VIEW shadow_ch AS SELECT count(*) AS n FROM spans",
+            "CREATE MATERIALIZED VIEW default.shadow_ch AS SELECT count(*) AS n FROM spans",
+        ] {
+            assert_eq!(classify(sql), (None, true), "{sql}");
+        }
+        // Control: a name that no ClickHouse materialized view holds keeps its inverse.
+        assert_eq!(
+            classify("CREATE VIEW default.fresh_v AS SELECT count() AS n FROM spans")
+                .0
+                .as_deref(),
+            Some("DROP VIEW IF EXISTS `default`.`fresh_v`")
+        );
+        // Inside replicated apply only a qualified name is checked: an unqualified one keeps the
+        // inverse that replicas of earlier releases also run.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                classify("CREATE VIEW default.shadow_ch AS SELECT count() AS n FROM spans"),
+                (None, true)
+            );
+            assert_eq!(
+                classify("CREATE VIEW shadow_ch AS SELECT count() AS n FROM spans")
+                    .0
+                    .as_deref(),
+                Some("DROP VIEW IF EXISTS `shadow_ch`")
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A retry of a migration that failed partway resumes at the failed statement on this node:
+    /// statements that ran and stayed applied are not run again, an edited one is refused with
+    /// 409, only a rollback with `clear_progress` clears the progress, and a run with a statement
+    /// that has an inverse (a new object or an automatic inverse, undone by the failure) starts
+    /// over at that statement.
+    #[test]
+    fn test_migration_retry_resumes_after_statements_that_stayed_applied() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_resume_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let post = |path: &str, body: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+        };
+        let record = |version: &str, stmts: &[&str]| {
+            let body = format!(
+                r#"{{"version":"{version}","name":"{version}","statements":{}}}"#,
+                JsonValue::Array(
+                    stmts
+                        .iter()
+                        .map(|s| JsonValue::String((*s).to_string()))
+                        .collect()
+                )
+                .to_canonical_string()
+            );
+            post("/api/v1/admin/migrations/record", &body)
+        };
+        let count = |table: &str| {
+            db.query(&format!("SELECT count() FROM {table}")).unwrap().rows[0][0]
+                .as_i64()
+                .unwrap()
+        };
+        let body_of = |resp: &HttpResponse| String::from_utf8_lossy(&resp.body).into_owned();
+        let missing = "INSERT INTO missing_resume_tbl VALUES (1)";
+        db.query("CREATE TABLE u_res (k Int64) ENGINE = MergeTree ORDER BY k")
+            .unwrap();
+
+        // 1. A backfill into an existing table stays applied when the next statement fails; the
+        //    fixed retry skips it, so its row is inserted once.
+        let failed = record("20261216_a", &["INSERT INTO u_res VALUES (1)", missing]);
+        assert_ne!(failed.status, 200, "{}", body_of(&failed));
+        assert_eq!(count("u_res"), 1);
+        assert_eq!(db.migrations().progress("20261216_a").unwrap().len(), 1);
+        let ok = record(
+            "20261216_a",
+            &["INSERT INTO u_res VALUES (1)", "INSERT INTO u_res VALUES (2)"],
+        );
+        assert_eq!(ok.status, 200, "{}", body_of(&ok));
+        assert_eq!(count("u_res"), 2, "the backfill must not run a second time");
+        let ok_json = json::parse(&body_of(&ok)).unwrap();
+        assert_eq!(
+            ok_json.get("has_irreversible").and_then(|v| v.as_bool()),
+            Some(true),
+            "the skipped INSERT still makes the migration irreversible"
+        );
+        assert!(db.migrations().progress("20261216_a").unwrap().is_empty());
+        assert!(db.migrations().get_applied("20261216_a").unwrap().is_some());
+
+        // 2. An ADD COLUMN gets an automatic inverse: the failure drops the column, records no
+        //    progress, and the retry adds it again.
+        let failed = record("20261216_b", &["ALTER TABLE u_res ADD COLUMN c String", missing]);
+        assert_ne!(failed.status, 200, "{}", body_of(&failed));
+        assert!(
+            db.migrations().progress("20261216_b").unwrap().is_empty(),
+            "an undone ADD COLUMN must not be recorded as standing"
+        );
+        let ok = record(
+            "20261216_b",
+            &[
+                "ALTER TABLE u_res ADD COLUMN c String",
+                "INSERT INTO u_res (k, c) VALUES (3, 'x')",
+            ],
+        );
+        assert_eq!(ok.status, 200, "{}", body_of(&ok));
+        assert_eq!(count("u_res"), 3);
+
+        // 2b. A schema change without an inverse that stayed applied is not run again (it would
+        //     fail the retry: the column is gone).
+        let failed = record("20261216_f", &["ALTER TABLE u_res DROP COLUMN c", missing]);
+        assert_ne!(failed.status, 200, "{}", body_of(&failed));
+        assert_eq!(db.migrations().progress("20261216_f").unwrap().len(), 1);
+        let ok = record(
+            "20261216_f",
+            &["ALTER TABLE u_res DROP COLUMN c", "ALTER TABLE u_res ADD COLUMN d String"],
+        );
+        assert_eq!(ok.status, 200, "{}", body_of(&ok));
+        assert_eq!(count("u_res"), 3);
+
+        // 3. Editing a statement that already ran is refused before anything runs; a rollback
+        //    with `clear_progress` clears the progress and the next run starts at statement 1.
+        //    A rollback without it (as the coordinator's compensation sends) keeps the progress.
+        let failed = record("20261216_c", &["INSERT INTO u_res (k) VALUES (10)", missing]);
+        assert_ne!(failed.status, 200, "{}", body_of(&failed));
+        assert_eq!(count("u_res"), 4);
+        let edited = record(
+            "20261216_c",
+            &["INSERT INTO u_res (k) VALUES (11)", "INSERT INTO u_res (k) VALUES (12)"],
+        );
+        assert_eq!(edited.status, 409, "{}", body_of(&edited));
+        assert!(body_of(&edited).contains("statement 1/2"), "{}", body_of(&edited));
+        assert!(body_of(&edited).contains("clear_progress"), "{}", body_of(&edited));
+        assert_eq!(count("u_res"), 4, "a refused retry must run nothing");
+        let plain_rb = post(
+            "/api/v1/admin/migrations/rollback",
+            r#"{"version":"20261216_c","inverse_sqls":[]}"#,
+        );
+        assert_eq!(plain_rb.status, 200, "{}", body_of(&plain_rb));
+        assert_eq!(
+            db.migrations().progress("20261216_c").unwrap().len(),
+            1,
+            "a rollback without clear_progress must keep the progress"
+        );
+        let mixed_rb = post(
+            "/api/v1/admin/migrations/rollback",
+            r#"{"version":"20261216_c","clear_progress":true,"inverse_sqls":["DROP TABLE IF EXISTS u_res"]}"#,
+        );
+        assert_eq!(mixed_rb.status, 400, "{}", body_of(&mixed_rb));
+        assert_eq!(count("u_res"), 4, "a refused clear must run no inverse statement");
+        let rb = post(
+            "/api/v1/admin/migrations/rollback",
+            r#"{"version":"20261216_c","inverse_sqls":[],"clear_progress":true}"#,
+        );
+        assert_eq!(rb.status, 200, "{}", body_of(&rb));
+        assert_eq!(
+            json::parse(&body_of(&rb))
+                .unwrap()
+                .get("progress_cleared")
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "{}",
+            body_of(&rb)
+        );
+        assert!(db.migrations().progress("20261216_c").unwrap().is_empty());
+        let ok = record(
+            "20261216_c",
+            &["INSERT INTO u_res (k) VALUES (11)", "INSERT INTO u_res (k) VALUES (12)"],
+        );
+        assert_eq!(ok.status, 200, "{}", body_of(&ok));
+        assert_eq!(count("u_res"), 6);
+
+        // 4. A run that created a new table drops it on failure, so nothing is recorded and the
+        //    retry starts over: the table holds each row once.
+        let failed = record(
+            "20261216_d",
+            &[
+                "CREATE TABLE t_res (k Int64) ENGINE = MergeTree ORDER BY k",
+                "INSERT INTO t_res VALUES (1)",
+                missing,
+            ],
+        );
+        assert_ne!(failed.status, 200, "{}", body_of(&failed));
+        assert!(db.query("SELECT count() FROM t_res").is_err());
+        assert!(db.migrations().progress("20261216_d").unwrap().is_empty());
+        let ok = record(
+            "20261216_d",
+            &[
+                "CREATE TABLE t_res (k Int64) ENGINE = MergeTree ORDER BY k",
+                "INSERT INTO t_res VALUES (1)",
+                "INSERT INTO t_res VALUES (2)",
+            ],
+        );
+        assert_eq!(ok.status, 200, "{}", body_of(&ok));
+        assert_eq!(count("t_res"), 2);
+
+        // 4b. A statement that finished before the run's first CREATE stands although the
+        //     failure drops the new table: it is recorded, so the retry skips it and runs the
+        //     CREATE and the statements after it again.
+        let rows_before = count("u_res");
+        let mixed = |last: &'static str| {
+            vec![
+                "INSERT INTO u_res (k) VALUES (30)",
+                "CREATE TABLE t_mixed (k Int64) ENGINE = MergeTree ORDER BY k",
+                "INSERT INTO t_mixed VALUES (1)",
+                last,
+            ]
+        };
+        let failed = record("20261216_g", &mixed(missing));
+        assert_ne!(failed.status, 200, "{}", body_of(&failed));
+        assert!(db.query("SELECT count() FROM t_mixed").is_err());
+        assert_eq!(count("u_res"), rows_before + 1);
+        assert_eq!(db.migrations().progress("20261216_g").unwrap().len(), 1);
+        let ok = record("20261216_g", &mixed("INSERT INTO t_mixed VALUES (2)"));
+        assert_eq!(ok.status, 200, "{}", body_of(&ok));
+        assert_eq!(
+            count("u_res"),
+            rows_before + 1,
+            "the INSERT before the CREATE must not run a second time"
+        );
+        assert_eq!(count("t_mixed"), 2);
+
+        // 5. The progress survives a restart.
+        let failed = record("20261216_e", &["INSERT INTO u_res (k) VALUES (20)", missing]);
+        assert_ne!(failed.status, 200, "{}", body_of(&failed));
+        drop(db);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_eq!(db.migrations().progress("20261216_e").unwrap().len(), 1);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_migration_record_marks_legacy_mv_replacement_irreversible() {
         let dir = std::env::temp_dir().join(format!(
@@ -21907,6 +24739,55 @@ mod edge_sync_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// During Raft apply, a `QueryExec` that reports this replica's own state answers 500
+    /// `node_local`, so apply halts instead of recording a write the other replicas applied.
+    /// Outside apply, and for messages that only quote such a phrase, the reply is unchanged.
+    #[test]
+    fn test_db_error_http_class_node_local_query_exec_only_during_apply() {
+        use crate::error::DbError;
+        let local = [
+            "query cancelled by client request",
+            "span views awaiting erasure rebuild",
+            "parallel rebuild-fst worker panicked",
+        ];
+        for msg in local {
+            assert_eq!(
+                db_error_http_class(&DbError::QueryExec(msg.into())),
+                (400, "deterministic_client"),
+                "outside apply '{msg}' keeps its 400"
+            );
+        }
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert!(crate::engine::in_replicated_apply());
+            for msg in local {
+                assert_eq!(
+                    db_error_http_class(&DbError::QueryExec(msg.into())),
+                    (500, "node_local"),
+                    "during apply '{msg}' must halt"
+                );
+                // The apply classifier halts on any 5xx not tagged `deterministic_client`.
+                let resp = query_error_response(&DbError::QueryExec(msg.into()));
+                assert_eq!(resp.status, 500);
+                assert!(resp.extra_headers.iter().any(|(k, v)| {
+                    k.eq_ignore_ascii_case("X-TrajectDB-Error-Class") && v == "node_local"
+                }));
+            }
+            for msg in [
+                "cannot parse 'worker panicked' as Int64",
+                "unknown table `span views awaiting erasure rebuild`",
+                "unknown SQL function f",
+            ] {
+                assert_eq!(
+                    db_error_http_class(&DbError::QueryExec(msg.into())),
+                    (400, "deterministic_client"),
+                    "'{msg}' is the statement's own error"
+                );
+            }
+        }
+        assert!(!crate::engine::in_replicated_apply());
+    }
+
     #[test]
     fn test_query_error_response_maps_node_local_errors_to_500_and_sets_error_class() {
         use crate::error::DbError;
@@ -21917,9 +24798,10 @@ mod edge_sync_tests {
                 .map(|(_, v)| v.clone())
         };
 
-        let cases: [(DbError, u16, &str); 11] = [
+        let cases: [(DbError, u16, &str); 12] = [
             (DbError::Io(std::io::Error::other("ENOSPC")), 500, "io"),
             (DbError::Storage("disk write failed".into()), 500, "storage"),
+            (DbError::StorageFull("spill volume full".into()), 507, "storage_full"),
             (DbError::Corruption("crc mismatch".into()), 500, "corruption"),
             (DbError::LockPoisoned("poison".into()), 500, "lock_poisoned"),
             (DbError::Http("upstream failed".into()), 502, "upstream_http"),
@@ -21974,6 +24856,378 @@ mod edge_sync_tests {
             header_val(&r_nf, "X-TrajectDB-Error-Class").as_deref(),
             Some("not_found")
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ClickHouse HTTP answers a node fault with 503 and the server's `Retry-After`, and a full
+    /// volume with 507 (`NOT_ENOUGH_SPACE`), not with a generic 500.
+    #[test]
+    fn clickhouse_http_maps_unavailable_and_storage_full() {
+        use crate::error::DbError;
+        use crate::server::clickhouse_tcp::{
+            CH_ERR_BAD_ARGUMENTS, CH_ERR_NOT_ENOUGH_SPACE, CH_ERR_UNKNOWN_TABLE,
+        };
+        let latched = DbError::unavailable("read_only_latched", 10_000, false, "latched");
+        let (status, code) = map_db_error_to_clickhouse_http(&latched);
+        assert_eq!((status, code), (503, CH_HTTP_ERR_UNKNOWN_EXCEPTION));
+        let resp = clickhouse_mapped_db_error(&latched, "q1", "TabSeparated");
+        assert_eq!(resp.status, 503);
+        assert_eq!(unavailable_header(&resp, "Retry-After"), Some("10"));
+        // The node-local class makes Multi-Raft apply halt on this 503 instead of skipping the
+        // entry.
+        assert_eq!(unavailable_header(&resp, "X-TrajectDB-Error-Class"), Some("storage"));
+        // A failed write leg answers the same way, not with the leg's client status.
+        let w =
+            clickhouse_write_db_error(&latched, 400, CH_ERR_BAD_ARGUMENTS, "q1", "TabSeparated");
+        assert_eq!(w.status, 503);
+        assert_eq!(unavailable_header(&w, "Retry-After"), Some("10"));
+        assert_eq!(unavailable_header(&w, "X-TrajectDB-Error-Class"), Some("storage"));
+
+        let full = DbError::StorageFull("ENOSPC".into());
+        assert_eq!(map_db_error_to_clickhouse_http(&full), (507, CH_ERR_NOT_ENOUGH_SPACE));
+        let w = clickhouse_write_db_error(&full, 400, CH_ERR_BAD_ARGUMENTS, "q1", "TabSeparated");
+        assert_eq!(w.status, 507);
+        assert_eq!(unavailable_header(&w, "X-TrajectDB-Error-Class"), Some("storage_full"));
+        // A full volume reported as an I/O error answers as `StorageFull` does.
+        let full_io = DbError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull));
+        assert_eq!(map_db_error_to_clickhouse_http(&full_io), (507, CH_ERR_NOT_ENOUGH_SPACE));
+
+        // A Multi-Raft write whose outcome is unknown is not reported as a missing table, also
+        // when it quotes the leader's "does not exist".
+        let unknown = DbError::QueryExec(format!(
+            "{}the leader now reports: table 'x' does not exist",
+            crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX
+        ));
+        assert_eq!(
+            map_db_error_to_clickhouse_http(&unknown),
+            (500, CH_HTTP_ERR_UNKNOWN_EXCEPTION)
+        );
+
+        // Positive control: a plain missing table keeps UNKNOWN_TABLE.
+        let missing = DbError::QueryExec("table 'x' does not exist".into());
+        assert_eq!(map_db_error_to_clickhouse_http(&missing), (404, CH_ERR_UNKNOWN_TABLE));
+    }
+
+    /// A migration statement error is tagged `deterministic_client`, which Multi-Raft apply may
+    /// record instead of halting on, only when it follows from the statements and the replicated
+    /// catalog. Errors from decoding or reading data stored on the node (`Codec`, `Corruption`,
+    /// `Storage`, `Io`) keep a node-local class, so the replica halts on them.
+    #[test]
+    fn migration_error_class_keeps_node_local_decode_errors_out_of_deterministic_client() {
+        use crate::error::DbError;
+        let cases: [(DbError, &str); 8] = [
+            (DbError::QueryExec("column x does not exist".into()), "deterministic_client"),
+            (DbError::QueryParse("syntax error".into()), "deterministic_client"),
+            (DbError::InvalidArgument("bad arg".into()), "deterministic_client"),
+            (DbError::Codec("bloom filter truncated".into()), "corruption"),
+            (DbError::Corruption("crc mismatch".into()), "corruption"),
+            (DbError::Storage("disk write failed".into()), "storage_io"),
+            (DbError::Io(std::io::Error::other("ENOSPC")), "storage_io"),
+            (DbError::LockPoisoned("poison".into()), "lock_poisoned"),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(migration_error_class(&err), expected, "{err:?}");
+        }
+        // A `Codec` error answers HTTP 500 like a failed statement, so only its class keeps the
+        // replica from recording it.
+        assert_eq!(DbError::Codec("x".into()).http_status(), 500);
+    }
+
+    /// Multi-Raft apply records a migration reply tagged `deterministic_client` as the entry's
+    /// outcome even at HTTP 500, so the class of every `DbError` variant is pinned here. Local
+    /// resources (I/O, storage, an unavailable node, budgets, deadlines, locks) and decode
+    /// failures never carry it.
+    #[test]
+    fn test_migration_error_class_pins_every_variant() {
+        use crate::error::DbError;
+        let cases: [(DbError, &str); 19] = [
+            (DbError::Io(std::io::Error::other("ENOSPC")), "storage_io"),
+            (DbError::Storage("disk".into()), "storage_io"),
+            (DbError::StorageFull("spill volume full".into()), "storage_io"),
+            (DbError::unavailable("wal_sync_failed", 10_000, false, "node latched"), "storage_io"),
+            (DbError::Corruption("crc".into()), "corruption"),
+            (DbError::Codec("decode".into()), "corruption"),
+            (DbError::LockPoisoned("poison".into()), "lock_poisoned"),
+            (DbError::Http("upstream".into()), "upstream_http"),
+            (DbError::Timeout("deadline".into()), "timeout"),
+            (DbError::PayloadTooLarge("big".into()), "payload_too_large"),
+            (DbError::ResourceExhausted("memory".into()), "resource_exhausted"),
+            (DbError::PermissionDenied("denied".into()), "permission_denied"),
+            (DbError::Conflict("conflict".into()), "conflict"),
+            (DbError::QueryExec("unknown SQL function f".into()), "deterministic_client"),
+            (DbError::QueryParse("syntax".into()), "deterministic_client"),
+            (DbError::InvalidArgument("bad".into()), "deterministic_client"),
+            (DbError::NotFound("missing".into()), "deterministic_client"),
+            (DbError::Json("bad json".into()), "deterministic_client"),
+            (DbError::Protobuf("bad pb".into()), "deterministic_client"),
+        ];
+        for (err, expected) in &cases {
+            assert_eq!(migration_error_class(err), *expected, "class for {err:?}");
+            if *expected == "deterministic_client" {
+                assert!(
+                    !matches!(
+                        err,
+                        DbError::Io(_)
+                            | DbError::Storage(_)
+                            | DbError::StorageFull(_)
+                            | DbError::Unavailable { .. }
+                            | DbError::Corruption(_)
+                            | DbError::Codec(_)
+                            | DbError::LockPoisoned(_)
+                            | DbError::Timeout(_)
+                            | DbError::ResourceExhausted(_)
+                    ),
+                    "a node-local error must never be deterministic_client: {err:?}"
+                );
+            }
+        }
+
+        // `QueryExec` errors raised by this replica's own state halt apply.
+        for msg in [
+            "query cancelled by client request",
+            "span views awaiting erasure rebuild",
+            "parallel rebuild-fst worker panicked",
+        ] {
+            assert_eq!(
+                migration_error_class(&DbError::QueryExec(msg.into())),
+                "node_local",
+                "{msg}"
+            );
+        }
+        // A message that only contains such a phrase, for example by quoting a user identifier,
+        // is the statement's own error and fails the same way on every replica.
+        for msg in [
+            "unknown table alias `query cancelled by client request`",
+            "unknown table `span views awaiting erasure rebuild`",
+            "unknown function 'worker panicked'",
+            "cannot parse 'parallel rebuild-fst worker panicked' as Int64",
+        ] {
+            assert_eq!(
+                migration_error_class(&DbError::QueryExec(msg.into())),
+                "deterministic_client",
+                "{msg}"
+            );
+        }
+        // A migration that failed deterministically (including one that left a transaction
+        // open) keeps `deterministic_client` only when every inverse it ran succeeded or failed
+        // deterministically; an inverse that failed locally makes apply halt.
+        assert_eq!(migration_inverse_failure_class(None), "deterministic_client");
+        for (local, expected) in [
+            ("storage_io", "storage_io"),
+            ("corruption", "corruption"),
+            ("lock_poisoned", "lock_poisoned"),
+            ("timeout", "timeout"),
+            ("resource_exhausted", "resource_exhausted"),
+            ("node_local", "node_local"),
+            ("permission_denied", "node_local"),
+            ("conflict", "node_local"),
+            ("payload_too_large", "node_local"),
+        ] {
+            assert_eq!(
+                migration_inverse_failure_class(Some(local)),
+                expected,
+                "inverse class '{local}'"
+            );
+        }
+        // An inverse that failed for a local reason overrides a deterministic statement class at
+        // any HTTP status, so the replica halts instead of keeping an object the others dropped.
+        let exec = DbError::QueryExec("unknown SQL function f".into());
+        assert_eq!(migration_failure_reply_class(&exec, None), "deterministic_client");
+        assert_eq!(
+            migration_failure_reply_class(&exec, Some("storage_io")),
+            "storage_io"
+        );
+        let parse = DbError::QueryParse("syntax".into());
+        assert_eq!(parse.http_status(), 400, "precondition: a 4xx statement error");
+        assert_eq!(
+            migration_failure_reply_class(&parse, Some("storage_io")),
+            "storage_io",
+            "a 4xx statement error with a locally failed inverse carries the local class"
+        );
+        assert_eq!(migration_failure_reply_class(&parse, None), "deterministic_client");
+        let missing = DbError::NotFound("missing".into());
+        assert_eq!(
+            migration_failure_reply_class(&missing, Some("lock_poisoned")),
+            "lock_poisoned"
+        );
+        for cls in ["permission_denied", "conflict", "payload_too_large"] {
+            assert_eq!(
+                migration_failure_reply_class(&parse, Some(cls)),
+                "node_local",
+                "inverse class '{cls}' must map to a class that halts below HTTP 500"
+            );
+        }
+        let io = DbError::Storage("disk".into());
+        assert_eq!(migration_failure_reply_class(&io, Some("timeout")), "storage_io");
+    }
+
+    /// A migration whose statement raises a query execution error answers 500 tagged
+    /// `deterministic_client`, drops the objects it created, and records nothing.
+    #[test]
+    fn test_failed_migration_statement_reply_is_500_deterministic_client() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_det_fail_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let resp = handle_request(
+            &db,
+            &HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/admin/migrations/record".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: br#"{"version":"mig_det_fail","statements":["CREATE TABLE mig_det_created (id Int64) ENGINE=MergeTree ORDER BY id","SELECT tdb_mig_no_such_fn(1)"]}"#.to_vec(),
+            },
+        );
+        assert_eq!(resp.status, 500, "{}", String::from_utf8_lossy(&resp.body));
+        let class = resp
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("X-TrajectDB-Error-Class"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(class, Some("deterministic_client"));
+        let body = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        assert_eq!(
+            body.get("rolled_back_inverses")
+                .and_then(|v| v.as_array())
+                .map(<[JsonValue]>::len),
+            Some(1),
+            "{body:?}"
+        );
+        assert!(db.query("SELECT count() FROM mig_det_created").is_err());
+        assert!(db.migrations().get_applied("mig_det_fail").unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A migration that leaves a transaction open answers 400 tagged `deterministic_client` only
+    /// when every inverse it then runs succeeds. An inverse that fails for a reason local to this
+    /// replica (here `PermissionDenied`: an `ENCRYPTED` column without a master key ring) tags the
+    /// reply `node_local`, so Multi-Raft apply halts instead of recording the failure while this
+    /// replica keeps state the other replicas removed.
+    #[test]
+    fn test_open_transaction_migration_reply_class_follows_failed_inverse() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_open_tx_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert!(!db.has_key_ring(), "precondition: no master key ring");
+        let post = |body: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+        };
+        let class = |resp: &HttpResponse| {
+            resp.extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("X-TrajectDB-Error-Class"))
+                .map(|(_, v)| v.clone())
+        };
+        let str_list = |resp: &HttpResponse, key: &str| -> Vec<String> {
+            json::parse(std::str::from_utf8(&resp.body).unwrap())
+                .unwrap()
+                .get(key)
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Control: the automatic DROP succeeds, so the failure is deterministic.
+        let control = post(
+            r#"{"version":"mig_open_tx_ctl","statements":["CREATE TABLE mig_open_tx_ctl (id Int64) ENGINE=MergeTree ORDER BY id","BEGIN"]}"#,
+        );
+        let control_body = String::from_utf8_lossy(&control.body).into_owned();
+        assert_eq!(control.status, 400, "{control_body}");
+        assert!(control_body.contains("left an uncommitted transaction open"), "{control_body}");
+        assert_eq!(class(&control).as_deref(), Some("deterministic_client"));
+        let drop_ctl = vec!["DROP TABLE IF EXISTS `mig_open_tx_ctl`".to_string()];
+        assert_eq!(str_list(&control, "created_inverses"), drop_ctl);
+        assert_eq!(str_list(&control, "rolled_back_inverses"), drop_ctl);
+        assert!(db.query("SELECT count() FROM mig_open_tx_ctl").is_err());
+        assert!(db.migrations().get_applied("mig_open_tx_ctl").unwrap().is_none());
+
+        // The `down` statement of the CREATE replaces its DROP and fails on this replica only
+        // because of its own configuration, so the reply must make apply halt.
+        let failing_inverse =
+            "ALTER TABLE mig_open_tx_t ADD COLUMN s String ENCRYPTED WITH KEY 'pii'";
+        let resp = post(&format!(
+            r#"{{"version":"mig_open_tx_inv","statements":["CREATE TABLE mig_open_tx_t (id Int64) ENGINE=MergeTree ORDER BY id","BEGIN"],"down":["{failing_inverse}",""]}}"#
+        ));
+        let resp_body = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 400, "{resp_body}");
+        assert!(resp_body.contains("left an uncommitted transaction open"), "{resp_body}");
+        assert_eq!(class(&resp).as_deref(), Some("node_local"), "{resp_body}");
+        assert_eq!(
+            str_list(&resp, "created_inverses"),
+            vec![failing_inverse.to_string()]
+        );
+        assert!(str_list(&resp, "rolled_back_inverses").is_empty());
+        assert!(db.migrations().get_applied("mig_open_tx_inv").unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rollback whose inverse statement raises a query execution error answers 500 tagged
+    /// `deterministic_client`, keeps the migration record and reports how many inverses ran.
+    #[test]
+    fn test_failed_migration_rollback_inverse_reply_is_500_deterministic_client() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_mig_rb_det_fail_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let post_json = |path: &str, body: &str| {
+            handle_request(
+                &db,
+                &HttpRequest {
+                    method: "POST".into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers: HashMap::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            )
+        };
+        let rec = post_json(
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"mig_rb_det","statements":["CREATE TABLE mig_rb_det_t (id Int64) ENGINE=MergeTree ORDER BY id"]}"#,
+        );
+        assert_eq!(rec.status, 200, "{}", String::from_utf8_lossy(&rec.body));
+        let rb = post_json(
+            "/api/v1/admin/migrations/rollback",
+            r#"{"version":"mig_rb_det","inverse_sqls":["DROP TABLE IF EXISTS mig_rb_det_t","SELECT tdb_mig_rb_no_such_fn(1)"]}"#,
+        );
+        assert_eq!(rb.status, 500, "{}", String::from_utf8_lossy(&rb.body));
+        let class = rb
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("X-TrajectDB-Error-Class"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(class, Some("deterministic_client"));
+        let body = json::parse(std::str::from_utf8(&rb.body).unwrap()).unwrap();
+        assert_eq!(body.get("removed").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(body.get("inverse_executed").and_then(|v| v.as_i64()), Some(1));
+        assert!(db.migrations().get_applied("mig_rb_det").unwrap().is_some());
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
@@ -22040,6 +25294,476 @@ mod edge_sync_tests {
 }
 
 #[cfg(test)]
+mod audit_failure_policy_tests {
+    use super::*;
+    use crate::engine::DbConfig;
+    use crate::security::enterprise::{AuditFailurePolicy, audit_anchor_paths};
+    use std::collections::HashMap;
+
+    const KEY: &str = "audit-policy-admin-key";
+
+    fn req(method: &str, path: &str, query: &str, body: &str, key: bool) -> HttpRequest {
+        let mut headers = HashMap::new();
+        headers.insert("content-type".into(), "application/json".into());
+        if key {
+            headers.insert("x-api-key".into(), KEY.into());
+        }
+        HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: query.into(),
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn open(tag: &str) -> (std::path::PathBuf, TrajectDb) {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_audit_policy_{tag}_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.api_keys = vec![KEY.into()];
+        (dir, TrajectDb::open(cfg).unwrap())
+    }
+
+    fn span_batch() -> HttpRequest {
+        let body = format!(
+            r#"[{{"trace_id":"{}","name":"audit_policy"}}]"#,
+            crate::model::ids::TraceId::new_random().to_hex()
+        );
+        req("POST", "/api/v1/spans/batch", "", &body, true)
+    }
+
+    /// A directory at the checkpoint's temporary path makes every synced append fail with an I/O
+    /// error, the same fault the ledger's own tests inject.
+    fn fault_path(db: &TrajectDb) -> std::path::PathBuf {
+        let (_, anchor) = audit_anchor_paths(&db.audit_logger().path());
+        anchor.with_extension("json.tmp")
+    }
+
+    fn span_auth_success_lines(db: &TrajectDb) -> usize {
+        std::fs::read_to_string(db.audit_logger().path())
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("auth.success") && l.contains("POST /api/v1/spans/batch"))
+            .count()
+    }
+
+    fn span_count(db: &TrajectDb) -> i64 {
+        db.query("SELECT count() FROM spans").unwrap().rows[0][0]
+            .as_i64()
+            .unwrap()
+    }
+
+    #[test]
+    fn fail_operation_refuses_reads_and_writes_until_the_ledger_recovers() {
+        let (dir, db) = open("fail_op");
+        assert_eq!(
+            db.audit_logger().failure_policy(),
+            AuditFailurePolicy::FailOperation,
+            "fail-operation is the default"
+        );
+        assert_eq!(handle_request(&db, &span_batch()).status, 201);
+        let spans_before = span_count(&db);
+        let lsn_before = db.wal_last_lsn();
+        let lines_before = span_auth_success_lines(&db);
+
+        let fault = fault_path(&db);
+        std::fs::create_dir_all(&fault).unwrap();
+        let refused = handle_request(&db, &span_batch());
+        assert_eq!(refused.status, 503, "{}", String::from_utf8_lossy(&refused.body));
+        assert!(String::from_utf8_lossy(&refused.body).contains("58030"));
+        assert!(
+            refused
+                .extra_headers
+                .iter()
+                .any(|(name, value)| name == "Retry-After" && value == "5"),
+            "an I/O fault the ledger recovers from invites a retry: {:?}",
+            refused.extra_headers
+        );
+        assert_eq!(span_count(&db), spans_before, "nothing is ingested");
+        assert_eq!(db.wal_last_lsn(), lsn_before, "the WAL is unchanged");
+        // Reads are refused too: every authenticated request needs its access record.
+        let read = handle_request(
+            &db,
+            &req("GET", "/api/v1/query", "q=SELECT%201", "", true),
+        );
+        assert_eq!(read.status, 503, "{}", String::from_utf8_lossy(&read.body));
+        assert!(db.audit_logger().append_failures() >= 2);
+        let ready = handle_request(&db, &req("GET", "/readyz", "", "", false));
+        assert_eq!(ready.status, 503, "readiness reports the degraded ledger");
+
+        // The background probe recovers the ledger with no client traffic.
+        std::fs::remove_dir(&fault).unwrap();
+        assert!(db.audit_logger().try_recover_transient().unwrap());
+        let ready = handle_request(&db, &req("GET", "/readyz", "", "", false));
+        assert_eq!(ready.status, 200, "{}", String::from_utf8_lossy(&ready.body));
+        assert_eq!(handle_request(&db, &span_batch()).status, 201);
+        assert_eq!(span_auth_success_lines(&db), lines_before + 1);
+        assert!(db.audit_logger().verify_chain().unwrap().valid);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A ledger that stays refused until an operator recovers it (here bytes were appended
+    /// behind its back, which latches it as "audit ledger length changed") makes fail-operation
+    /// refuse each authenticated request with 500 and no `Retry-After`: the same request cannot
+    /// succeed later by itself. `/readyz` reports the ledger as well.
+    #[test]
+    fn fail_operation_answers_500_while_the_ledger_needs_an_operator() {
+        use std::io::Write as _;
+
+        let (dir, db) = open("fail_op_latched");
+        assert_eq!(handle_request(&db, &span_batch()).status, 201);
+        let spans_before = span_count(&db);
+        let mut ledger = std::fs::OpenOptions::new()
+            .append(true)
+            .open(db.audit_logger().path())
+            .unwrap();
+        ledger.write_all(b"{\"stray\":true}\n").unwrap();
+        drop(ledger);
+
+        // The first refusal latches the ledger; the second finds it latched.
+        for _ in 0..2 {
+            let refused = handle_request(&db, &span_batch());
+            let body = String::from_utf8_lossy(&refused.body).into_owned();
+            assert_eq!(refused.status, 500, "{body}");
+            assert!(body.contains("58030"), "{body}");
+            assert!(
+                !refused
+                    .extra_headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("retry-after")),
+                "a ledger that needs an operator must not invite a retry: {:?}",
+                refused.extra_headers
+            );
+        }
+        assert!(!db.audit_logger().is_transient_degraded());
+        assert_eq!(span_count(&db), spans_before, "nothing is ingested");
+        let ready = handle_request(&db, &req("GET", "/readyz", "", "", false));
+        assert_eq!(ready.status, 503, "readiness reports the latched ledger");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn continue_serves_the_request_and_counts_the_failure() {
+        let (dir, db) = open("continue");
+        db.audit_logger()
+            .set_failure_policy(AuditFailurePolicy::Continue);
+        assert_eq!(handle_request(&db, &span_batch()).status, 201);
+        let spans_before = span_count(&db);
+        let failures_before = db.audit_logger().append_failures();
+        let fault = fault_path(&db);
+        std::fs::create_dir_all(&fault).unwrap();
+        let resp = handle_request(&db, &span_batch());
+        assert_eq!(resp.status, 201, "{}", String::from_utf8_lossy(&resp.body));
+        assert!(span_count(&db) > spans_before);
+        assert!(db.audit_logger().append_failures() > failures_before);
+        let metrics = handle_request(&db, &req("GET", "/metrics", "", "", false));
+        assert!(
+            String::from_utf8_lossy(&metrics.body).contains("trajectdb_audit_append_failures_total"),
+            "the failure counter is exported"
+        );
+        std::fs::remove_dir(&fault).unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oidc_jwt_request_writes_auth_success() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_audit_policy_jwt_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let secret = "audit-policy-hs256-fixture-secret-0";
+        let mut oidc = crate::security::OidcConfig::new("https://sso.example", "trajectdb-test");
+        oidc.allowed_algs = vec!["HS256".into()];
+        oidc.hs256_secret = Some(secret.into());
+        oidc.admin_roles = vec!["platform_admin".into()];
+        let mut cfg = DbConfig::new(&dir);
+        cfg.oidc_config = Some(oidc);
+        let db = TrajectDb::open(cfg).unwrap();
+        let claims = std::collections::BTreeMap::from([
+            ("iss".to_string(), JsonValue::String("https://sso.example".into())),
+            ("aud".to_string(), JsonValue::String("trajectdb-test".into())),
+            ("exp".to_string(), JsonValue::Int(4_102_444_800)),
+            ("sub".to_string(), JsonValue::String("jwt-writer".into())),
+            ("role".to_string(), JsonValue::String("platform_admin".into())),
+        ]);
+        let token = crate::security::sign_jwt_hs256(None, &claims, secret.as_bytes());
+        let mut write = span_batch();
+        write.headers.remove("x-api-key");
+        write
+            .headers
+            .insert("authorization".into(), format!("Bearer {token}"));
+        let before = span_auth_success_lines(&db);
+        let resp = handle_request(&db, &write);
+        assert_eq!(resp.status, 201, "{}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(
+            span_auth_success_lines(&db),
+            before + 1,
+            "a JWT-authenticated write records who made it"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_failure_policy_parses_documented_values() {
+        assert_eq!(
+            AuditFailurePolicy::parse("fail-operation").unwrap(),
+            AuditFailurePolicy::FailOperation
+        );
+        assert_eq!(
+            AuditFailurePolicy::parse("CONTINUE").unwrap(),
+            AuditFailurePolicy::Continue
+        );
+        assert_eq!(
+            AuditFailurePolicy::parse("shutdown").unwrap(),
+            AuditFailurePolicy::Shutdown
+        );
+        assert!(AuditFailurePolicy::parse("ignore").is_err());
+    }
+}
+
+#[cfg(test)]
+mod lww_scope_route_tests {
+    use super::*;
+
+    fn principal(is_superuser: bool) -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            actor: "test".into(),
+            resolved_role: if is_superuser {
+                None
+            } else {
+                Some("writer".to_string())
+            },
+            is_admin: is_superuser,
+            is_superuser,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: false,
+            auth_method: "test",
+            forwarding_credential: None,
+        }
+    }
+
+    fn post(path: &str, query: &str, body: &str) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            headers: std::collections::HashMap::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn clickhouse_insert_settings_carry_lww_scope_before_or_after_format() {
+        let row = r#"{"trace_id":"0123456789abcdef0123456789abcdef"}"#;
+        let before = format!(
+            "INSERT INTO spans SETTINGS async_insert = 1, lww_scope = 'user_id=A;org_id=O' \
+             FORMAT JSONEachRow\n{row}\n"
+        );
+        let parsed = parse_clickhouse_http_insert("", before.as_bytes()).unwrap();
+        assert_eq!(parsed.lww_scope.as_deref(), Some("user_id=A;org_id=O"));
+        assert_eq!(parsed.target, "spans");
+
+        let after = format!("INSERT INTO spans FORMAT JSONEachRow SETTINGS lww_scope='user_id=O''B'\n{row}\n");
+        let parsed = parse_clickhouse_http_insert("", after.as_bytes()).unwrap();
+        assert_eq!(parsed.lww_scope.as_deref(), Some("user_id=O'B"));
+
+        let plain = format!("INSERT INTO spans SETTINGS async_insert = 1 FORMAT JSONEachRow\n{row}\n");
+        let parsed = parse_clickhouse_http_insert("", plain.as_bytes()).unwrap();
+        assert_eq!(parsed.lww_scope, None);
+    }
+
+    #[test]
+    fn request_sets_lww_scope_detects_the_parameter_and_the_clickhouse_setting() {
+        assert!(request_sets_lww_scope(&post(
+            "/api/v1/spans/batch",
+            "dedup_span_id=1&lww_scope=user_id%3DA",
+            "[]"
+        )));
+        assert!(request_sets_lww_scope(&post(
+            "/",
+            "",
+            "INSERT INTO spans SETTINGS lww_scope = 'user_id=A' FORMAT JSONEachRow\n{}\n"
+        )));
+        assert!(!request_sets_lww_scope(&post("/api/v1/spans/batch", "dedup_span_id=1", "[]")));
+        assert!(!request_sets_lww_scope(&post(
+            "/",
+            "",
+            "INSERT INTO spans FORMAT JSONEachRow\n{}\n"
+        )));
+
+        // A compressed ClickHouse body is read after undoing its `Content-Encoding`, as the
+        // ClickHouse handler reads it.
+        let sql = b"INSERT INTO spans SETTINGS lww_scope = 'user_id=A' FORMAT JSONEachRow\n{}\n";
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, sql).unwrap();
+        let mut compressed = post("/", "", "");
+        compressed.body = gz.finish().unwrap();
+        assert!(
+            !request_sets_lww_scope(&compressed),
+            "without the header the compressed bytes are not an INSERT"
+        );
+        compressed
+            .headers
+            .insert("content-encoding".to_string(), "gzip".to_string());
+        assert!(request_sets_lww_scope(&compressed));
+    }
+
+    #[test]
+    fn lww_scope_needs_a_superuser_and_is_ignored_in_replicated_apply_below_its_level() {
+        let scope = || Some("user_id=A".to_string());
+        assert_eq!(
+            requested_lww_scope(scope(), &principal(true)),
+            Ok(Some("user_id=A".to_string()))
+        );
+        assert!(requested_lww_scope(scope(), &principal(false)).is_err());
+        assert_eq!(requested_lww_scope(None, &principal(false)), Ok(None));
+        // A replica applying an entry recorded below the level ignores the scope, as earlier
+        // builds do, whoever wrote it.
+        let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+        assert_eq!(requested_lww_scope(scope(), &principal(true)), Ok(None));
+        assert_eq!(requested_lww_scope(scope(), &principal(false)), Ok(None));
+        // A Multi-Raft entry without a level is level 0, so the scope is ignored. From an entry
+        // recorded at the enabling level, a replica honours the scope for a superuser and refuses
+        // it for any other caller, as the leader does outside apply.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 5, || {
+            assert_eq!(requested_lww_scope(scope(), &principal(true)), Ok(None));
+            crate::cluster::multi_raft::with_raft_apply_semantics_level_for_test(
+                LWW_SCOPE_SEMANTICS_LEVEL,
+                || {
+                    assert_eq!(
+                        requested_lww_scope(scope(), &principal(true)),
+                        Ok(Some("user_id=A".to_string()))
+                    );
+                    assert!(requested_lww_scope(scope(), &principal(false)).is_err());
+                    assert_eq!(requested_lww_scope(None, &principal(false)), Ok(None));
+                },
+            )
+        });
+    }
+}
+
+#[cfg(test)]
+mod vector_search_index_tests {
+    use super::*;
+    use crate::engine::DbConfig;
+    use crate::model::ids::{SpanId, TraceId};
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use std::collections::HashMap;
+
+    fn call(db: &TrajectDb, method: &str, path: &str, body: &str) -> (u16, String) {
+        let mut headers = HashMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        let resp = handle_request(
+            db,
+            &HttpRequest {
+                method: method.into(),
+                path: path.into(),
+                query: String::new(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            },
+        );
+        (resp.status, String::from_utf8_lossy(&resp.body).into_owned())
+    }
+
+    fn search(db: &TrajectDb, body: &str) -> (u16, String, JsonValue) {
+        let (status, text) = call(db, "POST", "/api/v1/vectors/search", body);
+        let parsed = json::parse(&text).unwrap_or(JsonValue::Null);
+        (status, text, parsed)
+    }
+
+    #[test]
+    fn vector_search_names_its_index_and_require_index_refuses_the_hnsw_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_vector_index_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let plain = r#"{"vector":[1.0,0.0,0.0,0.0],"k":3}"#;
+        let required = r#"{"vector":[1.0,0.0,0.0,0.0],"k":3,"require_index":"ivf"}"#;
+
+        // No IVF index: the answer comes from HNSW and says so.
+        let (status, text, out) = search(&db, plain);
+        assert_eq!(status, 200, "{text}");
+        assert_eq!(out.get("index").and_then(|v| v.as_str()), Some("hnsw"), "{text}");
+        assert_eq!(
+            out.get("degraded_reason").and_then(|v| v.as_str()),
+            Some("ivf_not_attached"),
+            "{text}"
+        );
+        // `require_index` refuses that answer instead.
+        let (status, text, _) = search(&db, required);
+        assert_eq!(status, 503, "{text}");
+        assert!(text.contains("ivf_not_attached"), "{text}");
+        for bad in [
+            r#"{"vector":[1.0,0.0,0.0,0.0],"require_index":"hnsw"}"#,
+            r#"{"vector":[1.0,0.0,0.0,0.0],"require_index":true}"#,
+        ] {
+            let (status, text, _) = search(&db, bad);
+            assert_eq!(status, 400, "{bad}: {text}");
+        }
+
+        let items: Vec<IvfVectorItem> = (0..16u8)
+            .map(|i| {
+                let mut vector = vec![0.1f32; 4];
+                vector[usize::from(i % 4)] = 1.0 + f32::from(i) / 16.0;
+                IvfVectorItem {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    tenant_id: String::new(),
+                    vector,
+                }
+            })
+            .collect();
+        db.build_ivf_vector_index(
+            &items,
+            &IvfBuildConfig {
+                dim: 4,
+                nlist: 2,
+                ..IvfBuildConfig::default()
+            },
+        )
+        .unwrap();
+
+        // With an IVF index both requests are answered from it.
+        for body in [plain, required] {
+            let (status, text, out) = search(&db, body);
+            assert_eq!(status, 200, "{text}");
+            assert_eq!(out.get("index").and_then(|v| v.as_str()), Some("ivf"), "{text}");
+            assert_eq!(out.get("degraded_reason"), Some(&JsonValue::Null), "{text}");
+            assert_eq!(
+                out.get("hits").and_then(|v| v.as_array()).map(|a| a.len()),
+                Some(3),
+                "{text}"
+            );
+        }
+
+        let (status, text) = call(&db, "GET", "/api/v1/vectors/summary", "");
+        assert_eq!(status, 200, "{text}");
+        let summary = json::parse(&text).unwrap();
+        assert_eq!(summary.get("is_remote"), Some(&JsonValue::Bool(false)), "{text}");
+        assert_eq!(summary.get("masked_vectors"), Some(&JsonValue::Int(0)), "{text}");
+        assert_eq!(summary.get("needs_rebuild"), Some(&JsonValue::Bool(false)), "{text}");
+
+        let (status, text) = call(&db, "GET", "/metrics", "");
+        assert_eq!(status, 200);
+        assert!(text.contains("trajectdb_ivf_index_attached 1\n"), "{text}");
+        assert!(text.contains("trajectdb_ivf_needs_rebuild 0\n"), "{text}");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod web_ui_tests {
     use super::WEB_UI_HTML;
 
@@ -22085,5 +25809,205 @@ mod web_ui_tests {
             );
             assert!(WEB_UI_HTML.contains("function jsArg(s)"));
         }
+    }
+
+    #[test]
+    fn embedded_ui_authenticates_api_fetches_and_reports_auth_failures() {
+        assert!(WEB_UI_HTML.contains(r#"<input id="apiKeyInput" type="password""#));
+        assert!(WEB_UI_HTML.contains("sessionStorage"));
+        assert!(!WEB_UI_HTML.contains("localStorage"));
+        assert!(WEB_UI_HTML.contains("headers.set('X-API-Key', key)"));
+        assert!(WEB_UI_HTML.contains("API key required/invalid"));
+
+        // The wrapper is the only raw fetch call; every endpoint call goes through it so the
+        // configured credential is attached consistently.
+        assert_eq!(
+            WEB_UI_HTML.matches("fetch(").count(),
+            1,
+            "all endpoint fetches must use apiFetch"
+        );
+    }
+}
+
+#[cfg(test)]
+mod admin_compact_tests {
+    use super::{handle_admin_compact, HttpRequest, TrajectDb};
+    use crate::codec::json::{self, JsonValue};
+
+    fn compact_request(table: &str) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/admin/compact".into(),
+            query: String::new(),
+            headers: std::collections::HashMap::new(),
+            body: format!(r#"{{"table":"{table}"}}"#).into_bytes(),
+        }
+    }
+
+    /// `POST /api/v1/admin/compact` runs on one node. On a Multi-Raft replica it must not
+    /// remove rows the other replicas keep, so it compacts the layout and skips TTL; on a
+    /// standalone node it applies TTL as before.
+    #[test]
+    fn admin_compact_skips_ttl_on_a_multi_raft_replica() {
+        let dir = std::env::temp_dir().join(format!(
+            "admin_compact_ttl_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE ev (id Int64, ts Int64) ENGINE = MergeTree ORDER BY id \
+             TTL ts + INTERVAL 1 DAY DELETE",
+        )
+        .unwrap();
+        let now = crate::model::ids::now_unix_nanos() as i64 / 1_000_000_000;
+        db.query(&format!("INSERT INTO ev VALUES (1, {}), (2, {now})", now - 5 * 86_400))
+            .unwrap();
+        let count = |db: &TrajectDb| db.custom_tables().scan_rows("ev", false).unwrap().len();
+
+        db.set_multi_raft_replica_guard(true);
+        let resp = handle_admin_compact(&db, &compact_request("ev"));
+        assert_eq!(resp.status, 200);
+        let body = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        assert_eq!(body.get("ttl_skipped"), Some(&JsonValue::Bool(true)));
+        assert_eq!(count(&db), 2, "a node-local compaction on a replica must not apply TTL");
+
+        db.set_multi_raft_replica_guard(false);
+        let resp = handle_admin_compact(&db, &compact_request("ev"));
+        assert_eq!(resp.status, 200);
+        let body = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        assert_eq!(body.get("ttl_skipped"), Some(&JsonValue::Bool(false)));
+        assert_eq!(count(&db), 1, "a standalone node applies TTL");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod route_fence_http_tests {
+    use super::*;
+    use crate::engine::DbConfig;
+    use crate::server::route_fence::{ROUTE_EPOCH_HEADER, ROUTE_FENCE_PATH, is_stale_route_body};
+    use std::collections::HashMap;
+
+    const ADMIN_KEY: &str = "route-fence-admin-key";
+
+    fn request(method: &str, path: &str, stamp: Option<u64>, body: &str) -> HttpRequest {
+        let mut headers = HashMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        headers.insert("x-api-key".to_string(), ADMIN_KEY.to_string());
+        if let Some(epoch) = stamp {
+            headers.insert(ROUTE_EPOCH_HEADER.to_string(), epoch.to_string());
+        }
+        HttpRequest {
+            method: method.into(),
+            path: path.into(),
+            query: String::new(),
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn open(dir: &std::path::Path) -> TrajectDb {
+        let mut cfg = DbConfig::new(dir);
+        cfg.api_keys = vec![ADMIN_KEY.into()];
+        TrajectDb::open(cfg).unwrap()
+    }
+
+    fn is_stale(resp: &HttpResponse) -> bool {
+        resp.status == 409 && is_stale_route_body(&resp.body)
+    }
+
+    #[test]
+    fn raised_route_fence_refuses_only_stale_stamped_writes_and_survives_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_route_fence_http_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let db = open(&dir);
+
+        // Only an admin may raise the fence.
+        let mut anonymous = request("POST", ROUTE_FENCE_PATH, None, r#"{"min_route_epoch":5}"#);
+        anonymous.headers.remove("x-api-key");
+        let denied = handle_request(&db, &anonymous);
+        assert!(matches!(denied.status, 401 | 403), "status {}", denied.status);
+
+        let raised = handle_request(
+            &db,
+            &request("POST", ROUTE_FENCE_PATH, None, r#"{"min_route_epoch":5,"wait_ms":0}"#),
+        );
+        assert_eq!(raised.status, 200, "{}", String::from_utf8_lossy(&raised.body));
+
+        let batch = "[]";
+        // A write routed before the cutover epoch is refused; one routed at or after it is not.
+        let stale = handle_request(&db, &request("POST", "/api/v1/spans/batch", Some(4), batch));
+        assert!(is_stale(&stale), "status {}", stale.status);
+        let fresh = request("POST", "/api/v1/spans/batch", Some(5), batch);
+        assert!(!is_stale(&handle_request(&db, &fresh)));
+        // Unstamped writes, stale reads and rebalance internals are never refused.
+        let unstamped = request("POST", "/api/v1/spans/batch", None, batch);
+        assert!(!is_stale(&handle_request(&db, &unstamped)));
+        let read = request("POST", "/api/v1/query", Some(4), r#"{"query":"SELECT 1"}"#);
+        assert!(!is_stale(&handle_request(&db, &read)));
+        let internal = request(
+            "POST",
+            "/api/v1/internal/shard/prune_traces",
+            Some(4),
+            r#"{"trace_ids":[]}"#,
+        );
+        assert!(!is_stale(&handle_request(&db, &internal)));
+        drop(db);
+
+        // The raised minimum is durable.
+        let db = open(&dir);
+        let stale = handle_request(&db, &request("POST", "/api/v1/spans/batch", Some(4), batch));
+        assert!(is_stale(&stale), "status {}", stale.status);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stale stamp counts as a write unless the request is a known read: a write route that no
+    /// list names is refused, not admitted. A coordinator that has not synced yet stamps 0,
+    /// which a fenced shard refuses as well.
+    #[test]
+    fn route_fence_refuses_stale_requests_that_are_not_known_reads() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_route_fence_classes_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let db = open(&dir);
+        let raised = handle_request(
+            &db,
+            &request("POST", ROUTE_FENCE_PATH, None, r#"{"min_route_epoch":5,"wait_ms":0}"#),
+        );
+        assert_eq!(raised.status, 200, "{}", String::from_utf8_lossy(&raised.body));
+
+        // A route missing from every write list, and an unknown one, are refused.
+        for path in ["/api/v1/experiments/diff", "/api/v1/not-yet-a-route"] {
+            let resp = handle_request(&db, &request("POST", path, Some(4), "{}"));
+            assert!(is_stale(&resp), "POST {path}: status {}", resp.status);
+        }
+        let put = handle_request(&db, &request("PUT", "/api/v1/not-yet-a-route", Some(4), "{}"));
+        assert!(is_stale(&put), "status {}", put.status);
+        // Stamp 0, sent before a coordinator's first catalog sync.
+        let unsynced = handle_request(&db, &request("POST", "/api/v1/spans/batch", Some(0), "[]"));
+        assert!(is_stale(&unsynced), "status {}", unsynced.status);
+        // Writing SQL is refused; known reads are admitted.
+        let insert = request(
+            "POST",
+            "/api/v1/query",
+            Some(4),
+            r#"{"query":"INSERT INTO t VALUES (1)"}"#,
+        );
+        assert!(is_stale(&handle_request(&db, &insert)));
+        for (method, path, body) in [
+            ("POST", "/api/v1/vectors/search", "{}"),
+            ("POST", "/api/v1/analytics/drift", "{}"),
+            ("GET", "/api/v1/spans", ""),
+        ] {
+            let resp = handle_request(&db, &request(method, path, Some(4), body));
+            assert!(!is_stale(&resp), "{method} {path}: status {}", resp.status);
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

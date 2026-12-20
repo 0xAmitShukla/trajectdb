@@ -250,6 +250,16 @@ struct SstScoreZoneMap {
     has_any_experiment: bool,
     trace_id_bloom: BloomFilter,
     has_trace_bloom: bool,
+    /// Bit `1 << code` is set when a live score has that `ScoreSource` code; `None` when unknown.
+    sources: Option<u8>,
+    /// `evaluator_version` (annotator) values of the live scores; `None` when unknown.
+    annotators: Option<ValueMembership>,
+}
+
+/// Bit of `src` in a zone map or rollup `sources` mask.
+#[inline]
+fn score_source_bit(src: ScoreSource) -> u8 {
+    1u8 << (src as u8)
 }
 
 impl SstScoreZoneMap {
@@ -267,6 +277,8 @@ impl SstScoreZoneMap {
             has_any_experiment: false,
             trace_id_bloom: BloomFilter::with_capacity(1, 10),
             has_trace_bloom: true,
+            sources: Some(0),
+            annotators: Some(ValueMembership::new()),
         }
     }
 
@@ -325,6 +337,18 @@ impl SstScoreZoneMap {
                 return false;
             }
         }
+        if let (Some(src), Some(mask)) = (filter.source, self.sources)
+            && mask & score_source_bit(src) == 0
+        {
+            return false;
+        }
+        // Empty values are never inserted into a membership, so only a non-empty annotator prunes.
+        if let (Some(ann), Some(members)) = (filter.annotator.as_deref(), self.annotators.as_ref())
+            && !ann.is_empty()
+            && !members.may_contain(ann)
+        {
+            return false;
+        }
         true
     }
 }
@@ -342,6 +366,17 @@ struct SstScoreRollup {
     by_project_name: Option<Vec<(Option<String>, String, AggSlot)>>,
     by_config: Option<Vec<(Option<String>, AggSlot)>>,
     by_hour: Option<Vec<(u64, AggSlot)>>,
+    // The fields below come from the optional rollup tail. Files written before the tail
+    // existed decode them as `None` and stay unprunable on these dimensions until compaction
+    // rewrites them. Each is `None` when a live score payload could not be decoded.
+    /// Non-empty `experiment_id`s of the live scores.
+    experiment_ids: Option<ValueMembership>,
+    /// `true` when a live score has a non-empty `experiment_id` (meaningful with `experiment_ids`).
+    has_any_experiment: bool,
+    /// `ScoreSource` bits of the live scores (see [`score_source_bit`]).
+    sources: Option<u8>,
+    /// `evaluator_version` (annotator) values of the live scores.
+    annotators: Option<ValueMembership>,
 }
 
 impl SstScoreRollup {
@@ -362,6 +397,12 @@ impl SstScoreRollup {
                 custom_eval_config_ids.insert(cfg);
             }
         }
+        // Without the tail's experiment membership the SST cannot be skipped by experiment.
+        let (experiment_ids, has_experiment_zm, has_any_experiment) = match &self.experiment_ids
+        {
+            Some(m) => (m.clone(), true, self.has_any_experiment),
+            None => (ValueMembership::new(), false, true),
+        };
         Some(SstScoreZoneMap {
             score_count: self.score_count,
             has_tombstones: self.has_tombstones,
@@ -370,13 +411,97 @@ impl SstScoreRollup {
             project_ids,
             names,
             custom_eval_config_ids,
-            experiment_ids: ValueMembership::new(),
-            has_experiment_zm: false,
-            has_any_experiment: true,
+            experiment_ids,
+            has_experiment_zm,
+            has_any_experiment,
             trace_id_bloom: BloomFilter::with_capacity(1, 10),
             has_trace_bloom: false,
+            sources: self.sources,
+            annotators: self.annotators.clone(),
         })
     }
+}
+
+/// Heap entry of [`TopByCreatedDesc`]:
+/// `Reverse((created_ns, Reverse(score_id), Reverse(score key)))`.
+type TopByCreatedEntry =
+    std::cmp::Reverse<(u64, std::cmp::Reverse<String>, std::cmp::Reverse<String>)>;
+
+/// Bounded result set of [`EvalLsmStore::query_scores_top_by_created_desc`]: the best `limit`
+/// winners by `created_ns DESC, score_id ASC`, then score key ascending so that ties resolve
+/// the same way whatever order the sources are read in, plus the score keys already resolved.
+struct TopByCreatedDesc {
+    limit: usize,
+    /// Min-heap on the rank: its top ranks last among the kept results.
+    heap: std::collections::BinaryHeap<TopByCreatedEntry>,
+    /// Kept winners by score key.
+    kept: HashMap<String, EvalScore>,
+    /// Score keys whose winner was already looked up.
+    resolved: HashSet<String>,
+}
+
+impl TopByCreatedDesc {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            heap: std::collections::BinaryHeap::new(),
+            kept: HashMap::new(),
+            resolved: HashSet::new(),
+        }
+    }
+
+    /// `true` when `limit` results are held and every one was created after `created_ns`, so
+    /// nothing created at `created_ns` can enter the result.
+    fn below_floor(&self, created_ns: u64) -> bool {
+        self.heap.len() >= self.limit
+            && self
+                .heap
+                .peek()
+                .is_some_and(|std::cmp::Reverse((c, _, _))| created_ns < *c)
+    }
+
+    /// Offer the winner `sc` of score key `key`.
+    fn offer(&mut self, key: String, sc: EvalScore) {
+        if self.limit == 0 {
+            return;
+        }
+        let entry = std::cmp::Reverse((
+            sc.created_ns,
+            std::cmp::Reverse(sc.score_id.clone()),
+            std::cmp::Reverse(key.clone()),
+        ));
+        if self.heap.len() >= self.limit {
+            // A smaller entry ranks lower; keep the new one only if it ranks above the last.
+            if self.heap.peek().is_none_or(|last| entry >= *last) {
+                return;
+            }
+            if let Some(std::cmp::Reverse((_, _, std::cmp::Reverse(old_key)))) = self.heap.pop()
+            {
+                self.kept.remove(&old_key);
+            }
+        }
+        self.heap.push(entry);
+        self.kept.insert(key, sc);
+    }
+
+    /// The kept winners by `created_ns DESC, score_id ASC`, then score key.
+    fn into_sorted(self) -> Vec<EvalScore> {
+        let mut out: Vec<(String, EvalScore)> = self.kept.into_iter().collect();
+        out.sort_unstable_by(|(ka, a), (kb, b)| {
+            b.created_ns
+                .cmp(&a.created_ns)
+                .then_with(|| a.score_id.cmp(&b.score_id))
+                .then_with(|| ka.cmp(kb))
+        });
+        out.into_iter().map(|(_, sc)| sc).collect()
+    }
+}
+
+/// One source read by [`EvalLsmStore::query_scores_top_by_created_desc`].
+#[derive(Clone, Copy)]
+enum TopCandidateSource<'a> {
+    Memtable,
+    Sst(&'a SstMeta),
 }
 
 /// Bounded in-memory LWW-resolved indexed view over live `EvalScore` entries for
@@ -509,6 +634,15 @@ impl LsmEntry {
 /// Trailing field of a keyed snapshot chunk that lists the stored version of each row
 /// (`TRA-15`). Versions are decimal strings so that every `u64` survives the JSON codec.
 const KEYED_VERSIONS_FIELD: &str = "keyed_versions_ns";
+
+/// Keys per page when a snapshot export reads a keyed namespace.
+pub(crate) const KEYED_SNAPSHOT_PAGE_KEYS: usize = 8_192;
+/// Key and payload bytes one page reads at most from each SST and from the memtable (one more
+/// entry can go past it), so a page holds at most this much per source.
+pub(crate) const KEYED_SNAPSHOT_PAGE_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+
+/// One page of a keyed snapshot namespace and the cursor of the next page, if any.
+pub(crate) type KeyedSnapshotPage = (Vec<KeyedSnapshotRow>, Option<String>);
 
 /// The winning revision of one key in a keyed snapshot chunk. `payload` is `None` for a delete.
 pub(crate) struct KeyedSnapshotRow {
@@ -1420,6 +1554,21 @@ pub struct EvalLsmStore {
     key_ring: Option<KeyRing>,
     /// Pending remote SSTs recorded in LSM_MANIFEST before an ObjectStore is attached.
     pending_remote: Vec<ManifestEvalSstEntry>,
+    /// Plaintext remote `.tsst` objects that `upgrade_to_tde_key_ring` replaced with sealed
+    /// copies under new keys. Deleted by `delete_tde_retired_remote_ssts` once the caller's whole
+    /// upgrade succeeded, or forgotten by `keep_tde_retired_remote_ssts` after a failure.
+    tde_retired_remote: Vec<(Arc<dyn ObjectStore>, String)>,
+    /// Keys of replaced plaintext remote `.tsst` objects that are kept until the caller's whole
+    /// TDE upgrade has finished. `LSM_MANIFEST` records them as `held_remote_sst=` lines, which
+    /// earlier releases ignore, in the same commit that names the sealed copies. A key loaded at
+    /// open means an upgrade stopped after that commit and before it finished; such keys are
+    /// reported and kept, never deleted automatically, because a backup taken before the upgrade
+    /// may still name the objects.
+    held_remote_deletes: Vec<String>,
+    /// Replaced plaintext remote `.tsst` object keys whose deletion started but is not confirmed.
+    /// `LSM_MANIFEST` records them as `retired_remote_sst=` lines, which earlier releases ignore,
+    /// so `delete_pending_remote_objects` can finish the deletes after a crash.
+    pending_remote_deletes: Vec<String>,
     /// Lazily-populated bounded hot score index shared across concurrent readers via `Arc`.
     hot_score_cache: RwLock<Option<Arc<ScoreHotIndex>>>,
     /// Generation-guarded exact entity inventory counts across all namespaces (`TRA-377`).
@@ -1450,6 +1599,8 @@ impl EvalLsmStore {
 
         let mut ssts = Vec::new();
         let mut pending_remote = Vec::new();
+        let mut pending_remote_deletes: Vec<String> = Vec::new();
+        let mut held_remote_deletes: Vec<String> = Vec::new();
         let mut next_sst_id = 1u64;
         let manifest = dir.join("LSM_MANIFEST");
         if manifest.exists() {
@@ -1501,9 +1652,20 @@ impl EvalLsmStore {
                             file_size_bytes: sz,
                         });
                     }
+                } else if let Some(rest) = line.strip_prefix("retired_remote_sst=")
+                    && !rest.is_empty()
+                {
+                    pending_remote_deletes.push(rest.to_string());
+                } else if let Some(rest) = line.strip_prefix("held_remote_sst=")
+                    && !rest.is_empty()
+                    && !held_remote_deletes.iter().any(|k| k == rest)
+                {
+                    held_remote_deletes.push(rest.to_string());
                 }
             }
         }
+        // A key whose delete has started is no longer held.
+        held_remote_deletes.retain(|k| !pending_remote_deletes.contains(k));
 
         let initial_inventory = if ssts.is_empty() && pending_remote.is_empty() {
             Some((0u64, EvalInventoryCounts::default()))
@@ -1521,6 +1683,9 @@ impl EvalLsmStore {
             media_chunk_counts: HashMap::new(),
             key_ring,
             pending_remote,
+            tde_retired_remote: Vec::new(),
+            held_remote_deletes,
+            pending_remote_deletes,
             hot_score_cache: RwLock::new(None),
             inventory_cache: Arc::new(RwLock::new(initial_inventory)),
             inventory_gen: Arc::new(AtomicU64::new(0)),
@@ -1626,9 +1791,34 @@ impl EvalLsmStore {
         self.invalidate_inventory_cache();
     }
 
+    /// Bytes that [`Self::upgrade_to_tde_key_ring`] writes into this store's directory before
+    /// it removes the plaintext copies: every `.tsst`, including a remote one with no local copy,
+    /// is rewritten as a new local file. Zero once a master key is in use.
+    pub(crate) fn tde_upgrade_staging_bytes(&self) -> u64 {
+        if self.key_ring.as_ref().is_some_and(KeyRing::has_master_key) {
+            return 0;
+        }
+        self.ssts
+            .iter()
+            .fold(0u64, |total, sst| total.saturating_add(sst.file_size_bytes))
+    }
+
     /// Upgrade a plaintext `EvalLsmStore` to whole-DB TDE by re-encrypting all existing local
     /// and remote-keyed `.tsst` files under `ring` and committing `LSM_MANIFEST` before unlinking
     /// old plaintext SSTs.
+    ///
+    /// A remote `.tsst` object is never overwritten. Its sealed copy is uploaded under a new
+    /// object key with a create-only put, and `LSM_MANIFEST` names that key. The plaintext object
+    /// it replaces stays in the store, and the same `LSM_MANIFEST` commit records its key as held
+    /// (see [`Self::held_remote_deletes`]). The caller runs
+    /// [`Self::delete_tde_retired_remote_ssts`] only after every other step of its upgrade
+    /// succeeded; after a later failure it runs [`Self::keep_tde_retired_remote_ssts`] instead,
+    /// so a backup taken before the upgrade still finds the object. If a sealed copy cannot be
+    /// written or uploaded, or the `LSM_MANIFEST` commit fails before its rename, every object
+    /// this call uploaded is deleted again and the store keeps its previous key ring, manifest and
+    /// objects. If only the directory sync after the rename fails, the new manifest is in place:
+    /// the store keeps the new SSTs, the uploaded objects and every old file and object, and
+    /// returns the error.
     pub fn upgrade_to_tde_key_ring(&mut self, ring: KeyRing) -> Result<()> {
         let prev_has_master = self.key_ring.as_ref().is_some_and(KeyRing::has_master_key);
         if prev_has_master {
@@ -1639,6 +1829,10 @@ impl EvalLsmStore {
         let mut created_paths = Vec::new();
         let mut remote_temp_paths = Vec::new();
         let mut old_paths = Vec::new();
+        // Sealed objects this call uploaded (deleted again if it fails before the commit), and
+        // the plaintext objects they replace (deleted only after the caller's whole upgrade).
+        let mut uploaded_keys: Vec<(Arc<dyn ObjectStore>, String)> = Vec::new();
+        let mut retired_keys: Vec<(Arc<dyn ObjectStore>, String)> = Vec::new();
         let mut changed = false;
         let mut next_id = self.next_sst_id;
         let stage_res: Result<()> = (|| {
@@ -1663,8 +1857,29 @@ impl EvalLsmStore {
                 if let Some(ref rkey) = sst.remote_key {
                     if let Some(ref rstore) = sst.remote_store {
                         let enc_bytes = fs::read(&meta.path)?;
-                        rstore.put(rkey, &enc_bytes)?;
-                        meta.remote_key = Some(rkey.clone());
+                        let new_rkey = reencrypted_remote_sst_key(rkey, sst.level, id);
+                        match rstore.put_if_none_match(&new_rkey, &enc_bytes) {
+                            Ok(true) => uploaded_keys.push((Arc::clone(rstore), new_rkey.clone())),
+                            Ok(false) => {
+                                return Err(DbError::Storage(format!(
+                                    "cannot upload re-encrypted eval SST '{rkey}': object '{new_rkey}' already exists"
+                                )));
+                            }
+                            Err(e) => {
+                                // The put may have created the object before it failed, but the
+                                // error does not show whether the object existed before this
+                                // call. Queue it for cleanup only when it holds exactly the bytes
+                                // just uploaded: an orphaned sealed object is safer than deleting
+                                // one this call did not create.
+                                if matches!(rstore.get(&new_rkey), Ok(existing) if existing == enc_bytes)
+                                {
+                                    uploaded_keys.push((Arc::clone(rstore), new_rkey));
+                                }
+                                return Err(e);
+                            }
+                        }
+                        retired_keys.push((Arc::clone(rstore), rkey.clone()));
+                        meta.remote_key = Some(new_rkey);
                         meta.remote_store = Some(Arc::clone(rstore));
                         if !had_local {
                             remote_temp_paths.push(meta.path.clone());
@@ -1685,6 +1900,9 @@ impl EvalLsmStore {
             Ok(())
         })();
         if let Err(e) = stage_res {
+            for (store, key) in &uploaded_keys {
+                let _ = store.delete(key);
+            }
             for p in created_paths {
                 let _ = fs::remove_file(p);
             }
@@ -1692,13 +1910,39 @@ impl EvalLsmStore {
         }
         if changed {
             let prev_kr = self.key_ring.clone();
+            let prev_held = self.held_remote_deletes.clone();
             self.key_ring = Some(ring.clone());
-            if let Err(e) = self.commit_manifest_with(&new_ssts, next_id) {
+            // Record the plaintext objects as held in the same commit that names their sealed
+            // copies, so they stay recorded if the process stops before the caller's upgrade
+            // finishes.
+            for (_, key) in &retired_keys {
+                if !self.held_remote_deletes.contains(key) {
+                    self.held_remote_deletes.push(key.clone());
+                }
+            }
+            if let Err(fail) = self.try_commit_manifest_with(&new_ssts, next_id) {
+                if fail.renamed {
+                    // Only syncing the directory failed after the rename: `LSM_MANIFEST` already
+                    // names the sealed copies and the held keys, and it may survive a crash. Treat
+                    // the commit as done so memory, disk and the object store agree, and delete
+                    // nothing: if the rename is lost, the previous manifest still names the old
+                    // local files and plaintext objects. The error stops the caller's upgrade.
+                    self.ssts = new_ssts;
+                    self.next_sst_id = next_id;
+                    self.tde_retired_remote.extend(retired_keys);
+                    self.invalidate_score_cache();
+                    self.invalidate_inventory_cache();
+                    return Err(fail.error);
+                }
                 self.key_ring = prev_kr;
+                self.held_remote_deletes = prev_held;
+                for (store, key) in &uploaded_keys {
+                    let _ = store.delete(key);
+                }
                 for p in created_paths {
                     let _ = fs::remove_file(p);
                 }
-                return Err(e);
+                return Err(fail.error);
             }
             self.ssts = new_ssts;
             self.next_sst_id = next_id;
@@ -1708,12 +1952,131 @@ impl EvalLsmStore {
             for p in remote_temp_paths {
                 let _ = fs::remove_file(p);
             }
+            // `LSM_MANIFEST` now names the sealed copies and holds the plaintext objects they
+            // replace. Those are deleted by `delete_tde_retired_remote_ssts` once the caller's
+            // whole upgrade succeeded.
+            self.tde_retired_remote.extend(retired_keys);
         } else {
             self.key_ring = Some(ring);
         }
         self.invalidate_score_cache();
         self.invalidate_inventory_cache();
         Ok(())
+    }
+
+    /// Delete, best effort, the plaintext remote `.tsst` objects that `upgrade_to_tde_key_ring`
+    /// replaced with sealed copies. Call only after the caller's whole upgrade has succeeded.
+    /// One `LSM_MANIFEST` commit first turns their held keys into pending deletes, so if the
+    /// process stops before every delete is confirmed, [`Self::delete_pending_remote_objects`]
+    /// finishes them later. If that commit fails, nothing is deleted and the keys stay held.
+    pub fn delete_tde_retired_remote_ssts(&mut self) {
+        let retired = std::mem::take(&mut self.tde_retired_remote);
+        if retired.is_empty() {
+            return;
+        }
+        let prev_held = self.held_remote_deletes.clone();
+        let prev_pending = self.pending_remote_deletes.clone();
+        for (_, key) in &retired {
+            self.held_remote_deletes.retain(|k| k != key);
+            if !self.pending_remote_deletes.contains(key) {
+                self.pending_remote_deletes.push(key.clone());
+            }
+        }
+        if self.commit_manifest().is_err() {
+            // A delete that failed now would be recorded nowhere. Keep the objects held.
+            self.held_remote_deletes = prev_held;
+            self.pending_remote_deletes = prev_pending;
+            self.tde_retired_remote = retired;
+            return;
+        }
+        for (store, key) in &retired {
+            if store.delete(key).is_ok() {
+                self.pending_remote_deletes.retain(|k| k != key);
+            }
+        }
+        let _ = self.commit_manifest();
+    }
+
+    /// Keep the plaintext remote `.tsst` objects that `upgrade_to_tde_key_ring` replaced, after a
+    /// later step of the caller's upgrade failed, so a backup taken before the upgrade still
+    /// finds them. Their held keys are dropped from `LSM_MANIFEST` (best effort), and the
+    /// objects are never deleted by this store.
+    pub fn keep_tde_retired_remote_ssts(&mut self) {
+        let kept = std::mem::take(&mut self.tde_retired_remote);
+        if kept.is_empty() {
+            return;
+        }
+        self.held_remote_deletes.retain(|k| !kept.iter().any(|(_, key)| key == k));
+        let _ = self.commit_manifest();
+    }
+
+    /// Replaced plaintext remote `.tsst` object keys that `LSM_MANIFEST` records as pending
+    /// deletion.
+    pub fn pending_remote_deletes(&self) -> &[String] {
+        &self.pending_remote_deletes
+    }
+
+    /// Replaced plaintext remote `.tsst` object keys that `LSM_MANIFEST` records as held: a TDE
+    /// upgrade committed the sealed copies and then stopped before it finished (or is still
+    /// running). Such objects are kept, because a backup taken before the upgrade may still name
+    /// them, and this store never deletes them on its own.
+    pub fn held_remote_deletes(&self) -> &[String] {
+        &self.held_remote_deletes
+    }
+
+    /// Forget held keys (see [`Self::held_remote_deletes`]) whose objects no longer exist in
+    /// `store`, for example after an operator deleted them, and commit `LSM_MANIFEST` if any was
+    /// forgotten. A key that a live SST of this store reads, or whose existence check fails, is
+    /// kept. Returns how many keys stay held.
+    pub fn forget_missing_held_remote_ssts(
+        &mut self,
+        store: &Arc<dyn ObjectStore>,
+    ) -> Result<usize> {
+        if self.held_remote_deletes.is_empty() {
+            return Ok(0);
+        }
+        let live: HashSet<String> = self
+            .ssts
+            .iter()
+            .filter_map(|s| s.remote_key.clone())
+            .chain(self.pending_remote.iter().map(|r| r.object_key.clone()))
+            .collect();
+        let before = self.held_remote_deletes.len();
+        self.held_remote_deletes
+            .retain(|key| live.contains(key) || !matches!(store.exists(key), Ok(false)));
+        if self.held_remote_deletes.len() != before {
+            self.commit_manifest()?;
+        }
+        Ok(self.held_remote_deletes.len())
+    }
+
+    /// Finish the deletes of replaced plaintext remote `.tsst` objects that `LSM_MANIFEST` still
+    /// records as pending, for example after a crash inside `delete_tde_retired_remote_ssts`.
+    /// A key that a live SST of this store still reads is never deleted. Returns how many keys
+    /// remain pending because their delete failed.
+    pub fn delete_pending_remote_objects(&mut self, store: &Arc<dyn ObjectStore>) -> Result<usize> {
+        if self.pending_remote_deletes.is_empty() {
+            return Ok(0);
+        }
+        let live: HashSet<String> = self
+            .ssts
+            .iter()
+            .filter_map(|s| s.remote_key.clone())
+            .chain(self.pending_remote.iter().map(|r| r.object_key.clone()))
+            .collect();
+        let mut remaining = Vec::new();
+        for key in std::mem::take(&mut self.pending_remote_deletes) {
+            if live.contains(&key) {
+                continue;
+            }
+            if store.delete(&key).is_err() {
+                remaining.push(key);
+            }
+        }
+        let left = remaining.len();
+        self.pending_remote_deletes = remaining;
+        self.commit_manifest()?;
+        Ok(left)
     }
 
     /// Mount remote `.tsst` files from the versioned `ObjectStoreManifest` (plus any `pending_remote`
@@ -2270,6 +2633,127 @@ impl EvalLsmStore {
         Ok(merged)
     }
 
+    /// One page of [`Self::merged_prefix`] (without a score filter): the winning revision of
+    /// at most `max_keys` keys under `full_prefix` that sort after `start_after`, in key order,
+    /// and whether more keys may follow.
+    ///
+    /// Each SST and the memtable contribute at most `max_keys` keys, or fewer once
+    /// `max_source_bytes` of key and payload has been read from that source. A source cut short
+    /// ends the page at the last key read from it, so every key in the page was merged from
+    /// every revision any source holds. Sources merge in the order and with the tie rule of
+    /// [`Self::merged_prefix`], so the pages of one unchanged store list exactly its entries.
+    fn merged_prefix_page(
+        &self,
+        full_prefix: &str,
+        start_after: Option<&str>,
+        max_keys: usize,
+        max_source_bytes: usize,
+    ) -> Result<(Vec<(String, LsmEntry)>, bool)> {
+        let max_keys = max_keys.max(1);
+        let max_source_bytes = max_source_bytes.max(1);
+        let mut merged: BTreeMap<String, LsmEntry> = BTreeMap::new();
+        // Smallest last key over the sources that were cut short.
+        let mut bound: Option<String> = None;
+        let merge = |merged: &mut BTreeMap<String, LsmEntry>, k: String, entry: LsmEntry| {
+            match merged.get(&k) {
+                Some(curr) if curr.version_ns > entry.version_ns => {}
+                _ => {
+                    merged.insert(k, entry);
+                }
+            }
+        };
+        let after = |k: &str| start_after.is_none_or(|a| k > a);
+
+        for sst in &self.ssts {
+            if !sst.max_key.is_empty() && sst.max_key.as_str() < full_prefix {
+                continue;
+            }
+            if !sst.min_key.is_empty()
+                && !sst.min_key.starts_with(full_prefix)
+                && sst.min_key.as_str() > full_prefix
+            {
+                continue;
+            }
+            if !sst.max_key.is_empty() && !after(sst.max_key.as_str()) {
+                continue;
+            }
+            let mut taken = 0usize;
+            let mut bytes = 0usize;
+            let mut last: Option<String> = None;
+            let mut cut = false;
+            visit_sst_prefix_streaming_after(
+                sst,
+                full_prefix,
+                start_after,
+                self.key_ring.as_ref(),
+                |k, entry| {
+                    if !k.starts_with(full_prefix) {
+                        // Past the prefix: nothing later in this SST matches.
+                        return Ok(k.as_str() < full_prefix);
+                    }
+                    if !after(k.as_str()) {
+                        return Ok(true);
+                    }
+                    if taken >= max_keys || bytes >= max_source_bytes {
+                        cut = true;
+                        return Ok(false);
+                    }
+                    taken += 1;
+                    bytes = bytes.saturating_add(k.len() + entry.payload.len());
+                    last = Some(k.clone());
+                    merge(&mut merged, k, entry);
+                    Ok(true)
+                },
+            )?;
+            if cut
+                && let Some(last) = last
+                && bound.as_ref().is_none_or(|b| last < *b)
+            {
+                bound = Some(last);
+            }
+        }
+
+        let lower: (std::ops::Bound<&str>, std::ops::Bound<&str>) = match start_after {
+            Some(a) if a >= full_prefix => (std::ops::Bound::Excluded(a), std::ops::Bound::Unbounded),
+            _ => (std::ops::Bound::Included(full_prefix), std::ops::Bound::Unbounded),
+        };
+        let mut bytes = 0usize;
+        let mut last: Option<String> = None;
+        let mut cut = false;
+        for (taken, (k, entry)) in self.memtable.range::<str, _>(lower).enumerate() {
+            if !k.starts_with(full_prefix) {
+                break;
+            }
+            if taken >= max_keys || bytes >= max_source_bytes {
+                cut = true;
+                break;
+            }
+            bytes = bytes.saturating_add(k.len() + entry.payload.len());
+            last = Some(k.clone());
+            merge(&mut merged, k.clone(), entry.clone());
+        }
+        if cut
+            && let Some(last) = last
+            && bound.as_ref().is_none_or(|b| last < *b)
+        {
+            bound = Some(last);
+        }
+
+        let mut more = bound.is_some();
+        let mut page: Vec<(String, LsmEntry)> = match &bound {
+            Some(b) => merged
+                .into_iter()
+                .take_while(|(k, _)| k.as_str() <= b.as_str())
+                .collect(),
+            None => merged.into_iter().collect(),
+        };
+        if page.len() > max_keys {
+            page.truncate(max_keys);
+            more = true;
+        }
+        Ok((page, more))
+    }
+
     /// Scan all live (non-tombstoned, latest-version) entries in a namespace with optional prefix,
     /// using per-SST block indexes to skip non-overlapping blocks without decompressing the entire SST!
     fn scan_prefix(&self, ns: LsmNamespace, key_prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
@@ -2327,6 +2811,25 @@ impl EvalLsmStore {
         Ok(self
             .get_exact_entry(LsmNamespace::Score, key)?
             .map_or(floor, |e| e.erasure_version(floor)))
+    }
+
+    /// Refuse, as an erasure does, while remote Eval SSTs recorded in the manifest are not
+    /// attached: a point lookup would then skip their rows. Replicated apply calls this before
+    /// a decision that depends on whether a score row exists, so a replica that cannot see
+    /// every row halts instead of deciding differently from the others.
+    pub(crate) fn ensure_remote_ssts_attached(&self) -> Result<()> {
+        self.ensure_purge_ready()
+    }
+
+    /// Version for a tombstone that retires the live row under `key`, or `None` when no live
+    /// row exists: at least `floor`, and newer than the live row so the tombstone wins. Refuses
+    /// while remote Eval SSTs are detached ([`Self::ensure_remote_ssts_attached`]). The result
+    /// depends only on the stored rows, so replicas holding the same rows agree on it.
+    pub(crate) fn live_score_retire_version(&self, key: &str, floor: u64) -> Result<Option<u64>> {
+        self.ensure_purge_ready()?;
+        Ok(self
+            .get_exact_entry(LsmNamespace::Score, key)?
+            .map(|e| e.erasure_version(floor)))
     }
 
     /// Compute tombstones under the engine write lock from live LWW winners, not decoded event times.
@@ -2576,6 +3079,18 @@ impl EvalLsmStore {
     /// both cold and warm, zero unnecessary `.tsst` reads, optional `ORDER BY created_ns DESC`
     /// + `LIMIT` early-stop).
     pub fn query_scores_filtered(&self, filter: &EvalScoreFilter) -> Result<Vec<EvalScore>> {
+        self.query_scores_filtered_until(filter, None)
+    }
+
+    /// [`Self::query_scores_filtered`] with a query deadline. The bounded-memory disk fallback
+    /// stops with `DbError::Timeout` once `deadline` passes: between SSTs, on every winner point
+    /// lookup and every 1,024 streamed entries. The fast paths and the warm hot-cache paths do
+    /// not read SSTs and are unchanged.
+    pub fn query_scores_filtered_until(
+        &self,
+        filter: &EvalScoreFilter,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<EvalScore>> {
         if filter.limit == Some(0) || filter.is_statically_empty() {
             return Ok(Vec::new());
         }
@@ -2600,9 +3115,27 @@ impl EvalLsmStore {
             return Ok(Vec::new());
         }
 
-        // For sparse experiment-scoped lookups, use the hot cache ONLY if already warm;
-        // do not trigger a full-store hot-index rebuild just to find a handful of experiment scores.
-        if filter.experiment_id.is_some() || filter.require_experiment_id {
+        // Fast Path C: `ORDER BY created_ns DESC LIMIT n` without `trace_id`. Use the hot cache
+        // only if it is already warm; otherwise read the top n through the zone maps instead of
+        // building the cache or reading and sorting every score.
+        if filter.desc_created_at
+            && let Some(limit) = filter.limit
+        {
+            let cached = self
+                .hot_score_cache
+                .read()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(hot) = cached {
+                return Ok(hot.query(filter));
+            }
+            return self.query_scores_top_by_created_desc(filter, limit);
+        }
+
+        // For sparse lookups (experiment-scoped scores or human annotations), use the hot cache
+        // ONLY if already warm; do not trigger a full-store hot-index rebuild just to find a
+        // handful of scores.
+        if is_sparse_score_filter(filter) {
             let cached = self
                 .hot_score_cache
                 .read()
@@ -2624,7 +3157,7 @@ impl EvalLsmStore {
         };
         let mut inner_filter = filter.clone();
         inner_filter.limit = cap_before_sort;
-        self.for_each_score_filtered_disk(&inner_filter, |sc| {
+        self.for_each_score_filtered_disk_until(&inner_filter, deadline, |sc| {
             out.push(sc.clone());
         })?;
         if filter.desc_created_at {
@@ -2638,6 +3171,212 @@ impl EvalLsmStore {
             }
         }
         Ok(out)
+    }
+
+    /// Top `limit` live scores matching `filter` by `created_ns DESC, score_id ASC`, without a
+    /// `trace_id`, read through the zone maps instead of reading and sorting every score.
+    ///
+    /// The memtable is read first, then each SST in descending order of the highest `created_ns`
+    /// of its live scores (unknown first). SSTs whose zone map rules out a match are skipped: a
+    /// result is the LWW winner of its key, and the winner is a live entry of its own source.
+    /// Candidate keys are resolved to their winners by point lookup (see
+    /// [`Self::read_top_candidates`]); deleted winners never count, and winners are ranked by
+    /// their own `created_ns`. The read stops before the first SST whose highest `created_ns` is
+    /// below the `limit`-th result held so far.
+    fn query_scores_top_by_created_desc(
+        &self,
+        filter: &EvalScoreFilter,
+        limit: usize,
+    ) -> Result<Vec<EvalScore>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut top = TopByCreatedDesc::new(limit);
+
+        self.read_top_candidates(&mut top, filter, TopCandidateSource::Memtable)?;
+
+        let mut order: Vec<(u64, usize)> = Vec::new();
+        for (idx, sst) in self.ssts.iter().enumerate() {
+            if !sst_key_range_overlaps_prefix(sst, SCORE_NS_PREFIX) {
+                continue;
+            }
+            let newest = match &sst.score_zm {
+                Some(zm) if !zm.may_match(filter, true) => continue,
+                Some(zm) => zm.max_created_ns,
+                None => u64::MAX,
+            };
+            order.push((newest, idx));
+        }
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+
+        for (newest, idx) in order {
+            // Ties at the boundary break on `score_id`, so stop only when strictly below it.
+            if top.below_floor(newest) {
+                break;
+            }
+            self.read_top_candidates(&mut top, filter, TopCandidateSource::Sst(&self.ssts[idx]))?;
+        }
+
+        note_score_entries_buffered(top.resolved.len() as u64);
+        Ok(top.into_sorted())
+    }
+
+    /// Visit the score entries of one source of [`Self::query_scores_top_by_created_desc`] in
+    /// key order.
+    fn visit_top_candidate_source(
+        &self,
+        source: TopCandidateSource<'_>,
+        mut on_entry: impl FnMut(&str, &LsmEntry) -> Result<()>,
+    ) -> Result<()> {
+        match source {
+            TopCandidateSource::Memtable => {
+                for (k, entry) in self.memtable.range(SCORE_NS_PREFIX.to_string()..) {
+                    if !k.starts_with(SCORE_NS_PREFIX) {
+                        break;
+                    }
+                    on_entry(k.as_str(), entry)?;
+                }
+                Ok(())
+            }
+            TopCandidateSource::Sst(sst) => visit_sst_prefix_streaming(
+                sst,
+                SCORE_NS_PREFIX,
+                self.key_ring.as_ref(),
+                |k, entry| {
+                    if !k.starts_with(SCORE_NS_PREFIX) {
+                        // Keys before the prefix are skipped; the first key after it ends the read.
+                        return Ok(k.as_str() < SCORE_NS_PREFIX);
+                    }
+                    on_entry(k.as_str(), &entry)?;
+                    Ok(true)
+                },
+            ),
+        }
+    }
+
+    /// Read one source for [`Self::query_scores_top_by_created_desc`] and resolve the keys of
+    /// its entries that can still enter the result.
+    ///
+    /// The first pass keeps the `limit` best live entries of the source, ranked by their own
+    /// `(created_ns, key)`, in a bounded heap, and resolves only those. A source whose keys follow
+    /// creation order therefore costs about `limit` point lookups instead of one per entry. Every
+    /// entry dropped from the heap ranks below every kept one. When the dropped entries are all
+    /// below the result floor once the kept ones are resolved, none of them can enter the result.
+    /// Otherwise, for example when the kept keys were overwritten with older scores or deleted, a
+    /// second pass resolves each remaining entry that ranks below the weakest kept one and is not
+    /// below the floor.
+    ///
+    /// An entry below the floor is left unresolved: if its key's winner ranks higher, the winner
+    /// is a live entry of its own source and is considered there. An entry whose metadata cannot
+    /// be read cannot be ranked, so it is resolved at once.
+    fn read_top_candidates(
+        &self,
+        top: &mut TopByCreatedDesc,
+        filter: &EvalScoreFilter,
+        source: TopCandidateSource<'_>,
+    ) -> Result<()> {
+        let limit = top.limit;
+        // Min-heap on `(created_ns, key)`: its top is the weakest kept entry.
+        let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, String)>> =
+            std::collections::BinaryHeap::with_capacity(limit.min(1024) + 1);
+        // Highest `created_ns` among the entries dropped from the heap.
+        let mut best_dropped: Option<u64> = None;
+        self.visit_top_candidate_source(source, |key, entry| {
+            if entry.deleted
+                || top.resolved.contains(key)
+                || !raw_score_payload_may_match_filter(&entry.payload, filter)
+            {
+                return Ok(());
+            }
+            let Some(created_ns) = extract_score_meta_from_bin(&entry.payload).map(|m| m.created_ns)
+            else {
+                return self.resolve_top_candidate(top, filter, key);
+            };
+            if top.below_floor(created_ns) {
+                return Ok(());
+            }
+            if heap.len() >= limit {
+                let Some(std::cmp::Reverse((weakest_ns, weakest_key))) = heap.peek() else {
+                    return Ok(());
+                };
+                if (created_ns, key) <= (*weakest_ns, weakest_key.as_str()) {
+                    best_dropped = best_dropped.max(Some(created_ns));
+                    return Ok(());
+                }
+                if let Some(std::cmp::Reverse((dropped_ns, _))) = heap.pop() {
+                    best_dropped = best_dropped.max(Some(dropped_ns));
+                }
+            }
+            heap.push(std::cmp::Reverse((created_ns, key.to_string())));
+            Ok(())
+        })?;
+
+        // `into_sorted_vec` is ascending in `Reverse`, so the best entry comes first.
+        let kept = heap.into_sorted_vec();
+        let cutoff = kept
+            .last()
+            .map(|std::cmp::Reverse((ns, key))| (*ns, key.clone()));
+        for std::cmp::Reverse((created_ns, key)) in kept {
+            if top.below_floor(created_ns) {
+                break;
+            }
+            self.resolve_top_candidate(top, filter, &key)?;
+        }
+        let (Some(dropped_ns), Some((cutoff_ns, cutoff_key))) = (best_dropped, cutoff) else {
+            return Ok(());
+        };
+        if top.below_floor(dropped_ns) {
+            return Ok(());
+        }
+        self.visit_top_candidate_source(source, |key, entry| {
+            if entry.deleted
+                || top.resolved.contains(key)
+                || !raw_score_payload_may_match_filter(&entry.payload, filter)
+            {
+                return Ok(());
+            }
+            if let Some(meta) = extract_score_meta_from_bin(&entry.payload)
+                && ((meta.created_ns, key) >= (cutoff_ns, cutoff_key.as_str())
+                    || top.below_floor(meta.created_ns))
+            {
+                return Ok(());
+            }
+            self.resolve_top_candidate(top, filter, key)
+        })
+    }
+
+    /// Resolve `key` for [`Self::query_scores_top_by_created_desc`] once: look up its LWW winner
+    /// and offer the winner if it is live and matches `filter`.
+    fn resolve_top_candidate(
+        &self,
+        top: &mut TopByCreatedDesc,
+        filter: &EvalScoreFilter,
+        key: &str,
+    ) -> Result<()> {
+        if !top.resolved.insert(key.to_string()) {
+            return Ok(());
+        }
+        let Some(raw_key) = key.strip_prefix(SCORE_NS_PREFIX) else {
+            return Ok(());
+        };
+        // `get_exact_entry` returns `None` when the winner is a delete.
+        let Some(winner) = self.get_exact_entry(LsmNamespace::Score, raw_key)? else {
+            return Ok(());
+        };
+        if !raw_score_payload_may_match_filter(&winner.payload, filter) {
+            return Ok(());
+        }
+        if let Some(meta) = extract_score_meta_from_bin(&winner.payload)
+            && top.below_floor(meta.created_ns)
+        {
+            return Ok(());
+        }
+        note_score_rows_decoded_or_cloned(1);
+        let sc = EvalScore::decode_bin(&winner.payload)?;
+        if score_matches_filter(&sc, filter) {
+            top.offer(key.to_string(), sc);
+        }
+        Ok(())
     }
 
     /// Zero-clone streaming visitor over all live `EvalScore` entries matching `filter`.
@@ -3155,22 +3894,46 @@ impl EvalLsmStore {
 
     /// Disk-streaming filtered score visitor with zone-map pruning, single-file-handle
     /// sequential block I/O, and zero-`BTreeMap` streaming on disjoint compacted L1 runs.
-    fn for_each_score_filtered_disk<F>(&self, filter: &EvalScoreFilter, mut f: F) -> Result<()>
+    fn for_each_score_filtered_disk<F>(&self, filter: &EvalScoreFilter, f: F) -> Result<()>
     where
         F: FnMut(&EvalScore),
     {
+        self.for_each_score_filtered_disk_until(filter, None, f)
+    }
+
+    /// [`Self::for_each_score_filtered_disk`] with a query deadline: once `deadline` passes it
+    /// returns `DbError::Timeout`, checked before each SST, on every candidate winner point
+    /// lookup and every 1,024 streamed SST entries, memtable entries or merged entries.
+    fn for_each_score_filtered_disk_until<F>(
+        &self,
+        filter: &EvalScoreFilter,
+        deadline: Option<std::time::Instant>,
+        mut f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&EvalScore),
+    {
+        let expired = || deadline.is_some_and(|dl| std::time::Instant::now() >= dl);
+        let timed_out = || {
+            DbError::Timeout("query exceeded max_query_ms deadline during execution".into())
+        };
         let full_prefix = match filter.trace_id {
             Some(tid) => format!("{SCORE_NS_PREFIX}{}:", tid.to_hex()),
             None => SCORE_NS_PREFIX.to_string(),
         };
         let disjoint = self.is_disjoint_compacted_scores();
         let mut emitted = 0usize;
+        // Entries visited so far, for the deadline check every 1,024 entries.
+        let mut visited = 0usize;
 
         if disjoint {
             // 100% zero-`BTreeMap` streaming directly over disjoint compacted L1 SST blocks!
             let mut sst_order: Vec<usize> = (0..self.ssts.len()).collect();
             sst_order.sort_by(|&a, &b| self.ssts[a].min_key.cmp(&self.ssts[b].min_key));
             for idx in sst_order {
+                if expired() {
+                    return Err(timed_out());
+                }
                 let sst = &self.ssts[idx];
                 if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
                     continue;
@@ -3188,6 +3951,10 @@ impl EvalLsmStore {
                     |k, entry| {
                         if stop {
                             return Ok(false);
+                        }
+                        visited += 1;
+                        if visited.is_multiple_of(1024) && expired() {
+                            return Err(timed_out());
                         }
                         if entry.deleted || !k.starts_with(&full_prefix) {
                             return Ok(true);
@@ -3219,17 +3986,19 @@ impl EvalLsmStore {
             return Ok(());
         }
 
-        // When filtering specifically by experiment_id (with no trace_id), avoid copying
-        // every unrelated score across L0 SSTs + memtable into a full-store BTreeMap under
-        // the read lock: first collect only candidate matching keys from zone-map-eligible
+        // When filtering by experiment or for human annotations (with no trace_id), avoid
+        // copying every unrelated score across L0 SSTs + memtable into a full-store BTreeMap
+        // under the read lock: first collect only candidate matching keys from zone-map-eligible
         // SSTs and the memtable, then verify each candidate's exact LWW winner via O(log B)
-        // point lookup (`get_exact_entry`) across all SSTs + memtable.
-        if filter.trace_id.is_none()
-            && (filter.experiment_id.is_some() || filter.require_experiment_id)
-        {
+        // point lookup (`get_exact_entry`) across all SSTs + memtable. A key's winner that
+        // matches is a live matching entry of its own source, so that source is never pruned.
+        if filter.trace_id.is_none() && is_sparse_score_filter(filter) {
             let mut candidate_keys: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
             for sst in &self.ssts {
+                if expired() {
+                    return Err(timed_out());
+                }
                 if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
                     continue;
                 }
@@ -3243,6 +4012,10 @@ impl EvalLsmStore {
                     &full_prefix,
                     self.key_ring.as_ref(),
                     |k, entry| {
+                        visited += 1;
+                        if visited.is_multiple_of(1024) && expired() {
+                            return Err(timed_out());
+                        }
                         if !entry.deleted
                             && k.starts_with(&full_prefix)
                             && raw_score_payload_may_match_filter(&entry.payload, filter)
@@ -3257,12 +4030,19 @@ impl EvalLsmStore {
                 if !k.starts_with(&full_prefix) {
                     break;
                 }
+                visited += 1;
+                if visited.is_multiple_of(1024) && expired() {
+                    return Err(timed_out());
+                }
                 if !entry.deleted && raw_score_payload_may_match_filter(&entry.payload, filter) {
                     candidate_keys.insert(k.clone());
                 }
             }
             note_score_entries_buffered(candidate_keys.len() as u64);
             for ck in candidate_keys {
+                if expired() {
+                    return Err(timed_out());
+                }
                 let Some(raw_key) = ck.strip_prefix(SCORE_NS_PREFIX) else {
                     continue;
                 };
@@ -3292,6 +4072,9 @@ impl EvalLsmStore {
         // empty-score SSTs and `trace_id`-pruned SSTs!
         let mut merged: BTreeMap<String, LsmEntry> = BTreeMap::new();
         for sst in &self.ssts {
+            if expired() {
+                return Err(timed_out());
+            }
             if !sst_key_range_overlaps_prefix(sst, &full_prefix) {
                 continue;
             }
@@ -3305,6 +4088,10 @@ impl EvalLsmStore {
                 &full_prefix,
                 self.key_ring.as_ref(),
                 |k, entry| {
+                    visited += 1;
+                    if visited.is_multiple_of(1024) && expired() {
+                        return Err(timed_out());
+                    }
                     if k.starts_with(&full_prefix) {
                         match merged.get(&k) {
                             Some(curr) if curr.version_ns > entry.version_ns => {}
@@ -3322,6 +4109,10 @@ impl EvalLsmStore {
             if !k.starts_with(&full_prefix) {
                 break;
             }
+            visited += 1;
+            if visited.is_multiple_of(1024) && expired() {
+                return Err(timed_out());
+            }
             match merged.get(k) {
                 Some(curr) if curr.version_ns > entry.version_ns => {}
                 _ => {
@@ -3332,6 +4123,10 @@ impl EvalLsmStore {
         note_score_entries_buffered(merged.len() as u64);
 
         for (_, entry) in merged {
+            visited += 1;
+            if visited.is_multiple_of(1024) && expired() {
+                return Err(timed_out());
+            }
             if entry.deleted {
                 continue;
             }
@@ -3529,6 +4324,14 @@ impl EvalLsmStore {
 
     pub(crate) fn has_pending_remote_ssts(&self) -> bool {
         !self.pending_remote.is_empty()
+    }
+
+    /// Whether any live SST is backed by an object in an attached remote store. A whole-DB TDE
+    /// upgrade uploads a sealed copy of such an object under a new key and retires the old one.
+    pub(crate) fn has_attached_remote_ssts(&self) -> bool {
+        self.ssts
+            .iter()
+            .any(|s| s.remote_key.is_some() && s.remote_store.is_some())
     }
 
     pub fn all_media_assets(&self) -> Result<Vec<MediaAsset>> {
@@ -3887,7 +4690,27 @@ impl EvalLsmStore {
     /// Store MediaTrack metadata (O(1) size, keyed directly by `track_id`);
     /// any chunks present on `track.chunks` are stored individually in `LsmNamespace::MediaChunk`.
     pub fn put_media_track(&mut self, track: &MediaTrack) -> Result<()> {
-        let ver = crate::model::ids::now_unix_nanos().max(track.start_ns);
+        self.put_media_track_at_version(track, None)
+    }
+
+    /// [`Self::put_media_track`] with an explicit LSM version for the track row and for every
+    /// chunk on `track.chunks`. `Some(version)` is stored as given when it is above the stored
+    /// revision of that key (row or delete marker); otherwise the stored revision's version plus
+    /// one is used, so the write applied last always wins, as a clock-stamped write does.
+    /// Replicas that apply the same writes in the same order from the same explicit versions
+    /// store identical rows and versions. `None` stamps from the local clock, or from the track's
+    /// start time when that is later, as `put_media_track` does.
+    pub fn put_media_track_at_version(
+        &mut self,
+        track: &MediaTrack,
+        version: Option<u64>,
+    ) -> Result<()> {
+        let ver = match version {
+            Some(explicit) => {
+                self.explicit_version_after_stored(LsmNamespace::MediaTrack, &track.track_id, explicit)?
+            }
+            None => crate::model::ids::now_unix_nanos().max(track.start_ns),
+        };
         let mut meta = track.clone();
         let inline_chunks = std::mem::take(&mut meta.chunks);
         self.put_raw(
@@ -3897,15 +4720,32 @@ impl EvalLsmStore {
             meta.encode_bin(),
         )?;
         for c in &inline_chunks {
-            self.put_media_chunk(&meta.track_id, c)?;
+            self.put_media_chunk_at_version(&meta.track_id, c, version)?;
         }
         Ok(())
     }
 
     /// O(1) append of a single time-indexed `MediaChunkRef` without rewriting the entire track!
     pub fn put_media_chunk(&mut self, track_id: &str, chunk: &MediaChunkRef) -> Result<()> {
+        self.put_media_chunk_at_version(track_id, chunk, None)
+    }
+
+    /// [`Self::put_media_chunk`] with an explicit LSM version, chosen as in
+    /// [`Self::put_media_track_at_version`]. `None` stamps from the local clock, or from the
+    /// chunk's timestamp when that is later.
+    pub fn put_media_chunk_at_version(
+        &mut self,
+        track_id: &str,
+        chunk: &MediaChunkRef,
+        version: Option<u64>,
+    ) -> Result<()> {
         let key = format!("{track_id}:{:010}", chunk.chunk_index);
-        let ver = crate::model::ids::now_unix_nanos().max(chunk.timestamp_ns);
+        let ver = match version {
+            Some(explicit) => {
+                self.explicit_version_after_stored(LsmNamespace::MediaChunk, &key, explicit)?
+            }
+            None => crate::model::ids::now_unix_nanos().max(chunk.timestamp_ns),
+        };
         self.put_raw(LsmNamespace::MediaChunk, &key, ver, chunk.encode_bin())?;
         let entry = self
             .media_chunk_counts
@@ -3913,6 +4753,42 @@ impl EvalLsmStore {
             .or_insert(0);
         *entry = (*entry).max(chunk.chunk_index + 1);
         Ok(())
+    }
+
+    /// Version for an explicit-version write of `key`: `explicit` when it is above the version of
+    /// the stored revision (a live row or a delete marker, in the memtable or any SST), otherwise
+    /// that version plus one. A row stamped earlier from a clock that ran ahead, or restamped by a
+    /// write-ahead log replay, therefore never hides a later write.
+    fn explicit_version_after_stored(
+        &self,
+        ns: LsmNamespace,
+        key: &str,
+        explicit: u64,
+    ) -> Result<u64> {
+        Ok(match self.get_exact_revision(ns, key)? {
+            Some(stored) if stored.version_ns >= explicit => stored.version_ns.saturating_add(1),
+            _ => explicit,
+        })
+    }
+
+    /// LSM versions of the stored row of media track `track_id` and of its chunk `chunk_index`.
+    #[cfg(test)]
+    pub(crate) fn media_row_versions(
+        &self,
+        track_id: &str,
+        chunk_index: u32,
+    ) -> (Option<u64>, Option<u64>) {
+        let track = self
+            .get_exact_entry(LsmNamespace::MediaTrack, track_id)
+            .ok()
+            .flatten()
+            .map(|e| e.version_ns);
+        let chunk = self
+            .get_exact_entry(LsmNamespace::MediaChunk, &format!("{track_id}:{chunk_index:010}"))
+            .ok()
+            .flatten()
+            .map(|e| e.version_ns);
+        (track, chunk)
     }
 
     /// O(1) point lookup of `MediaTrack` metadata without loading all tracks or all chunks.
@@ -4035,15 +4911,59 @@ impl EvalLsmStore {
     {
         Self::stream_keyed_snapshot_namespaces(
             target_chunk_bytes,
-            |ns| self.scan_keyed_snapshot_namespace(ns),
+            |ns, start_after| {
+                self.scan_keyed_snapshot_namespace_page(
+                    ns,
+                    start_after,
+                    KEYED_SNAPSHOT_PAGE_KEYS,
+                    KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+                )
+            },
             emit,
         )
     }
 
+    /// One page of [`Self::scan_keyed_snapshot_namespace`]: the rows whose stored key sorts
+    /// after `start_after` (a cursor this function returned, or `None` to start), in key
+    /// order, and the cursor for the next page when more may follow.
+    ///
+    /// A page holds at most `max_keys` keys and reads at most about `max_source_bytes` of key
+    /// and payload from each SST and from the memtable, so memory stays bounded however large
+    /// the namespace is. Each page reads the store as it is when the page is read; pages read
+    /// under separate lock holds still list each key at most once.
+    pub(crate) fn scan_keyed_snapshot_namespace_page(
+        &self,
+        ns: LsmNamespace,
+        start_after: Option<&str>,
+        max_keys: usize,
+        max_source_bytes: usize,
+    ) -> Result<KeyedSnapshotPage> {
+        let prefix = Self::composite_key(ns, "");
+        let (page, more) =
+            self.merged_prefix_page(&prefix, start_after, max_keys, max_source_bytes)?;
+        let next = if more {
+            page.last().map(|(k, _)| k.clone())
+        } else {
+            None
+        };
+        let rows = page
+            .into_iter()
+            .filter(|(_, e)| !(e.deleted && ns == LsmNamespace::Score))
+            .map(|(k, e)| KeyedSnapshotRow {
+                key: k.strip_prefix(&prefix).unwrap_or(&k).to_string(),
+                version_ns: e.version_ns,
+                payload: (!e.deleted).then_some(e.payload),
+            })
+            .collect();
+        Ok((rows, next))
+    }
+
     /// Read the winning revision of every key in one keyed snapshot namespace (`TRA-64`). The
-    /// whole namespace is materialized, as in [`Self::stream_keyed_tables_chunks`]. Deletes are
+    /// whole namespace is materialized; the snapshot export reads it in pages instead
+    /// ([`Self::scan_keyed_snapshot_namespace_page`]). Deletes are
     /// included so that a follower that missed one removes the key on install (`TRA-15`). Score
     /// deletes stay out, as before: an imported score takes its version from its payload.
+    #[cfg(test)]
     pub(crate) fn scan_keyed_snapshot_namespace(
         &self,
         ns: LsmNamespace,
@@ -4061,9 +4981,11 @@ impl EvalLsmStore {
             .collect())
     }
 
-    /// Chunking core of [`Self::stream_keyed_tables_chunks`]. `scan_ns` is called once per keyed
-    /// snapshot namespace, in order, and `emit` is never called from inside `scan_ns`, so a
-    /// caller can hold a store lock only while one namespace is scanned (`TRA-64`).
+    /// Chunking core of [`Self::stream_keyed_tables_chunks`]. `scan_page(ns, cursor)` returns
+    /// one page of a keyed snapshot namespace and the cursor of the next page, as
+    /// [`Self::scan_keyed_snapshot_namespace_page`] does. Namespaces are read in order, each
+    /// page by page, and `emit` is never called from inside `scan_page`, so a caller can hold a
+    /// store lock only while one page is read and the export never holds a whole namespace.
     ///
     /// Rows keep the three-field `[ns, key, payload]` shape. A delete has a `null` payload, and
     /// every chunk ends with one `{"keyed_versions_ns": [...]}` object that lists the stored
@@ -4071,11 +4993,11 @@ impl EvalLsmStore {
     /// and the deletes, and import the live rows as they did.
     pub(crate) fn stream_keyed_snapshot_namespaces<S, F>(
         target_chunk_bytes: usize,
-        mut scan_ns: S,
+        mut scan_page: S,
         mut emit: F,
     ) -> Result<usize>
     where
-        S: FnMut(LsmNamespace) -> Result<Vec<KeyedSnapshotRow>>,
+        S: FnMut(LsmNamespace, Option<&str>) -> Result<KeyedSnapshotPage>,
         F: FnMut(String) -> Result<()>,
     {
         // `,{"keyed_versions_ns":[]}` around the version list that closes each chunk.
@@ -4089,35 +5011,46 @@ impl EvalLsmStore {
         let mut emitted = 0usize;
 
         for &ns in Self::KEYED_SNAPSHOT_NAMESPACES {
-            let rows = scan_ns(ns)?;
-            for row in rows {
-                let entry_str = JsonValue::Array(vec![
-                    JsonValue::Int(ns as u8 as i64),
-                    JsonValue::String(row.key),
-                    row.payload.map_or(JsonValue::Null, |payload| {
-                        JsonValue::String(crate::codec::base64::base64_encode(&payload))
-                    }),
-                ])
-                .to_canonical_string();
-                let version = row.version_ns.to_string();
-                // Two quotes and a separator around each listed version.
-                let version_len = version.len() + 3;
-                if !cur_versions.is_empty()
-                    && cur_buf.len() + 1 + entry_str.len() + versions_len + version_len + 1 > budget
-                {
-                    close_keyed_snapshot_chunk(&mut cur_buf, std::mem::take(&mut cur_versions));
-                    let out = std::mem::replace(&mut cur_buf, String::with_capacity(init_cap));
-                    cur_buf.push('[');
-                    versions_len = trailer_len;
-                    emit(out)?;
-                    emitted += 1;
+            let mut cursor: Option<String> = None;
+            loop {
+                let (rows, next) = scan_page(ns, cursor.as_deref())?;
+                for row in rows {
+                    let entry_str = JsonValue::Array(vec![
+                        JsonValue::Int(ns as u8 as i64),
+                        JsonValue::String(row.key),
+                        row.payload.map_or(JsonValue::Null, |payload| {
+                            JsonValue::String(crate::codec::base64::base64_encode(&payload))
+                        }),
+                    ])
+                    .to_canonical_string();
+                    let version = row.version_ns.to_string();
+                    // Two quotes and a separator around each listed version.
+                    let version_len = version.len() + 3;
+                    if !cur_versions.is_empty()
+                        && cur_buf.len() + 1 + entry_str.len() + versions_len + version_len + 1
+                            > budget
+                    {
+                        close_keyed_snapshot_chunk(
+                            &mut cur_buf,
+                            std::mem::take(&mut cur_versions),
+                        );
+                        let out = std::mem::replace(&mut cur_buf, String::with_capacity(init_cap));
+                        cur_buf.push('[');
+                        versions_len = trailer_len;
+                        emit(out)?;
+                        emitted += 1;
+                    }
+                    if !cur_versions.is_empty() {
+                        cur_buf.push(',');
+                    }
+                    cur_buf.push_str(&entry_str);
+                    cur_versions.push(JsonValue::String(version));
+                    versions_len += version_len;
                 }
-                if !cur_versions.is_empty() {
-                    cur_buf.push(',');
+                match next {
+                    Some(next) => cursor = Some(next),
+                    None => break,
                 }
-                cur_buf.push_str(&entry_str);
-                cur_versions.push(JsonValue::String(version));
-                versions_len += version_len;
             }
         }
 
@@ -4322,6 +5255,16 @@ impl EvalLsmStore {
     }
 
     fn commit_manifest_with(&self, ssts: &[SstMeta], next_id: u64) -> Result<()> {
+        self.try_commit_manifest_with(ssts, next_id).map_err(|fail| fail.error)
+    }
+
+    /// [`Self::commit_manifest_with`] that, on failure, also tells whether the rename had already
+    /// put the new `LSM_MANIFEST` in place, so that only syncing the directory failed.
+    fn try_commit_manifest_with(
+        &self,
+        ssts: &[SstMeta],
+        next_id: u64,
+    ) -> std::result::Result<(), ManifestCommitError> {
         let mut s = format!("next_id={next_id}\n");
         for sst in ssts {
             if let Some(fname) = sst.path.file_name().and_then(|n| n.to_str()) {
@@ -4341,16 +5284,99 @@ impl EvalLsmStore {
                 r.sst_id, r.level, r.filename, r.object_key, r.file_size_bytes
             ));
         }
+        // Earlier releases skip lines with an unknown prefix, so these records are safe for them.
+        // An earlier release that commits this manifest drops them.
+        for key in &self.pending_remote_deletes {
+            s.push_str(&format!("retired_remote_sst={key}\n"));
+        }
+        for key in &self.held_remote_deletes {
+            s.push_str(&format!("held_remote_sst={key}\n"));
+        }
         let tmp = self.dir.join("LSM_MANIFEST.tmp");
         let dst = self.dir.join("LSM_MANIFEST");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(s.as_bytes())?;
-            f.sync_data()?;
-        }
-        fs::rename(&tmp, &dst)?;
-        crate::storage::kernel_io::sync_dir(&self.dir)?;
-        Ok(())
+        write_manifest_file(&tmp, &dst, &s).map_err(|error| ManifestCommitError {
+            renamed: false,
+            error,
+        })?;
+        sync_manifest_dir(&self.dir).map_err(|error| ManifestCommitError {
+            renamed: true,
+            error,
+        })
+    }
+}
+
+/// Write `contents` to `tmp`, sync it and rename it over `dst`.
+fn write_manifest_file(tmp: &Path, dst: &Path, contents: &str) -> Result<()> {
+    #[cfg(test)]
+    manifest_commit_fault(ManifestCommitFault::BeforeRename)?;
+    {
+        let mut f = File::create(tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_data()?;
+    }
+    fs::rename(tmp, dst)?;
+    Ok(())
+}
+
+/// Sync the directory that holds a renamed manifest.
+fn sync_manifest_dir(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    manifest_commit_fault(ManifestCommitFault::AfterRename)?;
+    crate::storage::kernel_io::sync_dir(dir)?;
+    Ok(())
+}
+
+/// A failed `LSM_MANIFEST` commit.
+struct ManifestCommitError {
+    /// The rename had already put the new `LSM_MANIFEST` in place; only the directory sync
+    /// failed, so the new manifest may or may not survive a crash.
+    renamed: bool,
+    error: DbError,
+}
+
+/// Test-only fault points of an `LSM_MANIFEST` commit.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManifestCommitFault {
+    /// Fail before the rename; the previous `LSM_MANIFEST` stays in place.
+    BeforeRename,
+    /// Fail the directory sync after the rename put the new `LSM_MANIFEST` in place.
+    AfterRename,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static MANIFEST_COMMIT_FAULT: std::cell::Cell<Option<ManifestCommitFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Fail every `LSM_MANIFEST` commit on the calling thread at `fault` until it is set to `None`.
+#[cfg(test)]
+fn set_manifest_commit_fault(fault: Option<ManifestCommitFault>) {
+    MANIFEST_COMMIT_FAULT.with(|f| f.set(fault));
+}
+
+#[cfg(test)]
+fn manifest_commit_fault(at: ManifestCommitFault) -> Result<()> {
+    if MANIFEST_COMMIT_FAULT.with(|f| f.get()) == Some(at) {
+        return Err(DbError::Storage(format!(
+            "injected LSM_MANIFEST commit failure ({at:?})"
+        )));
+    }
+    Ok(())
+}
+
+/// Object key for the sealed copy of the remote `.tsst` at `old_key`, re-encrypted as SST
+/// `new_id`: the old key's prefix, the new SST id and a random suffix, so a TDE upgrade never
+/// overwrites the plaintext object.
+fn reencrypted_remote_sst_key(old_key: &str, level: u8, new_id: u64) -> String {
+    let name = format!(
+        "L{level}_{new_id:08}_{}.tsst",
+        SpanId::new_random().to_hex()
+    );
+    match old_key.rsplit_once('/') {
+        Some((prefix, _)) => format!("{prefix}/{name}"),
+        None => name,
     }
 }
 
@@ -5357,6 +6383,22 @@ fn visit_sst_prefix_streaming<F>(
     sst: &SstMeta,
     prefix: &str,
     key_ring: Option<&KeyRing>,
+    on_entry: F,
+) -> Result<()>
+where
+    F: FnMut(String, LsmEntry) -> Result<bool>,
+{
+    visit_sst_prefix_streaming_after(sst, prefix, None, key_ring, on_entry)
+}
+
+/// [`visit_sst_prefix_streaming`] that also skips every block whose keys all sort at or before
+/// `start_after`, so a paged scan reads each block about once. Entries of the first block read
+/// can still sort at or before `start_after`; the caller filters them.
+fn visit_sst_prefix_streaming_after<F>(
+    sst: &SstMeta,
+    prefix: &str,
+    start_after: Option<&str>,
+    key_ring: Option<&KeyRing>,
     mut on_entry: F,
 ) -> Result<()>
 where
@@ -5370,7 +6412,9 @@ where
         }
         return Ok(());
     }
-    let start_idx = sst.blocks.partition_point(|b| b.max_key.as_str() < prefix);
+    let start_idx = sst.blocks.partition_point(|b| {
+        b.max_key.as_str() < prefix || start_after.is_some_and(|after| b.max_key.as_str() <= after)
+    });
     if start_idx >= sst.blocks.len() {
         return Ok(());
     }
@@ -7324,6 +8368,9 @@ fn build_score_zonemap_from_entries(entries: &[(&String, &LsmEntry)]) -> SstScor
     let mut experiment_ids = ValueMembership::new();
     let mut has_any_experiment = false;
     let mut trace_ids_seen: Vec<[u8; 16]> = Vec::new();
+    let mut sources = 0u8;
+    let mut annotators = ValueMembership::new();
+    let mut all_meta_read = true;
 
     for (k, e) in entries {
         if !k.starts_with(SCORE_NS_PREFIX) {
@@ -7345,6 +8392,8 @@ fn build_score_zonemap_from_entries(entries: &[(&String, &LsmEntry)]) -> SstScor
                 experiment_ids.insert(meta.experiment_id);
                 has_any_experiment = true;
             }
+            sources |= score_source_bit(meta.source);
+            annotators.insert(meta.evaluator_version);
             trace_ids_seen.push(meta.trace_id.0);
             let rmeta = extract_rationale_meta_fast(meta.rationale);
             if let Some(ref pid) = rmeta.project_id {
@@ -7353,6 +8402,8 @@ fn build_score_zonemap_from_entries(entries: &[(&String, &LsmEntry)]) -> SstScor
             if let Some(ref cfg) = rmeta.custom_eval_config_id {
                 custom_eval_config_ids.insert(cfg.as_ref());
             }
+        } else {
+            all_meta_read = false;
         }
     }
 
@@ -7373,6 +8424,8 @@ fn build_score_zonemap_from_entries(entries: &[(&String, &LsmEntry)]) -> SstScor
         has_any_experiment,
         trace_id_bloom,
         has_trace_bloom: true,
+        sources: all_meta_read.then_some(sources),
+        annotators: all_meta_read.then_some(annotators),
     }
 }
 
@@ -7391,6 +8444,9 @@ fn build_score_zonemap_from_file_bytes(
     let mut experiment_ids = ValueMembership::new();
     let mut has_any_experiment = false;
     let mut trace_ids_seen: Vec<[u8; 16]> = Vec::new();
+    let mut sources = 0u8;
+    let mut annotators = ValueMembership::new();
+    let mut all_meta_read = true;
 
     let start_idx = meta
         .blocks
@@ -7433,6 +8489,8 @@ fn build_score_zonemap_from_file_bytes(
                     experiment_ids.insert(smeta.experiment_id);
                     has_any_experiment = true;
                 }
+                sources |= score_source_bit(smeta.source);
+                annotators.insert(smeta.evaluator_version);
                 trace_ids_seen.push(smeta.trace_id.0);
                 let rmeta = extract_rationale_meta_fast(smeta.rationale);
                 if let Some(ref pid) = rmeta.project_id {
@@ -7441,6 +8499,8 @@ fn build_score_zonemap_from_file_bytes(
                 if let Some(ref cfg) = rmeta.custom_eval_config_id {
                     custom_eval_config_ids.insert(cfg.as_ref());
                 }
+            } else {
+                all_meta_read = false;
             }
         }
     }
@@ -7462,6 +8522,8 @@ fn build_score_zonemap_from_file_bytes(
         has_any_experiment,
         trace_id_bloom,
         has_trace_bloom: true,
+        sources: all_meta_read.then_some(sources),
+        annotators: all_meta_read.then_some(annotators),
     })
 }
 
@@ -7477,6 +8539,11 @@ fn build_score_rollup_from_entries(entries: &[(&String, &LsmEntry)]) -> SstScore
     let mut by_pn: Option<BTreeMap<(Option<String>, String), AggSlot>> = Some(BTreeMap::new());
     let mut by_cfg: Option<BTreeMap<Option<String>, AggSlot>> = Some(BTreeMap::new());
     let mut by_hr: Option<BTreeMap<u64, AggSlot>> = Some(BTreeMap::new());
+    let mut experiment_ids = ValueMembership::new();
+    let mut has_any_experiment = false;
+    let mut sources = 0u8;
+    let mut annotators = ValueMembership::new();
+    let mut all_decoded = true;
 
     for (k, e) in entries {
         if !k.starts_with(SCORE_NS_PREFIX) {
@@ -7487,13 +8554,21 @@ fn build_score_rollup_from_entries(entries: &[(&String, &LsmEntry)]) -> SstScore
             continue;
         }
         let Ok(sc) = EvalScore::decode_bin(&e.payload) else {
-            // Unparseable payload -> force exact fallback via tombstone flag.
+            // Unparseable payload -> force exact fallback via tombstone flag, and advertise no
+            // membership that this score might be missing from.
             has_tombstones = true;
+            all_decoded = false;
             continue;
         };
         score_count = score_count.saturating_add(1);
         min_created_ns = min_created_ns.min(sc.created_ns);
         max_created_ns = max_created_ns.max(sc.created_ns);
+        if !sc.experiment_id.is_empty() {
+            experiment_ids.insert(&sc.experiment_id);
+            has_any_experiment = true;
+        }
+        sources |= score_source_bit(sc.source);
+        annotators.insert(&sc.evaluator_version);
         let vnum = sc.value_num.filter(|f| f.is_finite()).unwrap_or(f64::NAN);
         let pass_tag = match sc.effective_pass() {
             Some(true) => 2u8,
@@ -7550,7 +8625,175 @@ fn build_score_rollup_from_entries(entries: &[(&String, &LsmEntry)]) -> SstScore
         by_project_name: by_pn.map(|m| m.into_iter().map(|((p, n), s)| (p, n, s)).collect()),
         by_config: by_cfg.map(|m| m.into_iter().collect()),
         by_hour: by_hr.map(|m| m.into_iter().collect()),
+        experiment_ids: all_decoded.then(|| bounded_rollup_membership(experiment_ids)),
+        has_any_experiment,
+        sources: all_decoded.then_some(sources),
+        annotators: all_decoded.then(|| bounded_rollup_membership(annotators)),
     }
+}
+
+/// Largest decoded score rollup that a reader accepts. The previous release enforces the same
+/// limit, so the encoder never writes a larger rollup.
+const MAX_SCORE_ROLLUP_RAW_BYTES: usize = 32 * 1024 * 1024;
+/// Largest exact membership in a rollup tail, by the total length of its values. A larger one is
+/// kept as a Bloom filter, so long values cannot make a rollup, or its copy in memory, large.
+const MAX_ROLLUP_EXACT_MEMBERSHIP_BYTES: usize = 64 * 1024;
+
+/// `m` as a rollup tail keeps it: an exact set whose values total more than
+/// [`MAX_ROLLUP_EXACT_MEMBERSHIP_BYTES`] becomes a Bloom filter holding the same values.
+fn bounded_rollup_membership(m: ValueMembership) -> ValueMembership {
+    match m {
+        ValueMembership::Exact(set)
+            if set.iter().map(String::len).sum::<usize>() > MAX_ROLLUP_EXACT_MEMBERSHIP_BYTES =>
+        {
+            let mut bf = BloomFilter::with_capacity(MAX_EXACT_ZM_CARDINALITY * 8, 10);
+            for v in &set {
+                bf.insert(v.as_bytes());
+            }
+            ValueMembership::Bloom(bf)
+        }
+        other => other,
+    }
+}
+
+/// Tags of the optional sections after `by_hour` in an encoded score rollup.
+const ROLLUP_TAIL_EXPERIMENTS: u8 = 1;
+const ROLLUP_TAIL_SOURCES: u8 = 2;
+const ROLLUP_TAIL_ANNOTATORS: u8 = 3;
+/// Kinds of an encoded [`ValueMembership`].
+const MEMBERSHIP_EXACT: u8 = 0;
+const MEMBERSHIP_BLOOM: u8 = 1;
+
+/// Encode `m`: an exact set as its values in sorted order, or a Bloom filter as its bytes.
+fn encode_value_membership(m: &ValueMembership, out: &mut Vec<u8>) {
+    match m {
+        ValueMembership::Exact(set) => {
+            out.push(MEMBERSHIP_EXACT);
+            let mut vals: Vec<&String> = set.iter().collect();
+            vals.sort_unstable();
+            varint::encode_u64(vals.len() as u64, out);
+            for v in vals {
+                varint::encode_u64(v.len() as u64, out);
+                out.extend_from_slice(v.as_bytes());
+            }
+        }
+        ValueMembership::Bloom(bf) => {
+            out.push(MEMBERSHIP_BLOOM);
+            let bytes = bf.encode();
+            varint::encode_u64(bytes.len() as u64, out);
+            out.extend_from_slice(&bytes);
+        }
+    }
+}
+
+fn decode_value_membership(buf: &[u8], pos: &mut usize) -> Result<ValueMembership> {
+    let truncated = || DbError::Corruption("truncated membership in .tsst rollup".into());
+    let kind = *buf.get(*pos).ok_or_else(truncated)?;
+    *pos += 1;
+    match kind {
+        MEMBERSHIP_EXACT => {
+            let n = varint::decode_u64(buf, pos)? as usize;
+            if n > MAX_EXACT_ZM_CARDINALITY {
+                return Err(DbError::Corruption(
+                    "excessive exact membership in .tsst rollup".into(),
+                ));
+            }
+            let mut set = HashSet::with_capacity(n);
+            for _ in 0..n {
+                let len = varint::decode_u64(buf, pos)? as usize;
+                let end = pos
+                    .checked_add(len)
+                    .filter(|&e| e <= buf.len())
+                    .ok_or_else(truncated)?;
+                let s = std::str::from_utf8(&buf[*pos..end])
+                    .map_err(|e| DbError::Corruption(e.to_string()))?;
+                set.insert(s.to_string());
+                *pos = end;
+            }
+            Ok(ValueMembership::Exact(set))
+        }
+        MEMBERSHIP_BLOOM => {
+            let len = varint::decode_u64(buf, pos)? as usize;
+            let end = pos
+                .checked_add(len)
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(truncated)?;
+            let bf = BloomFilter::decode(&buf[*pos..end])?;
+            *pos = end;
+            Ok(ValueMembership::Bloom(bf))
+        }
+        _ => Err(DbError::Corruption(
+            "unknown membership kind in .tsst rollup".into(),
+        )),
+    }
+}
+
+/// Append one optional rollup tail section: tag, varint length, bytes.
+fn push_rollup_tail_section(tag: u8, body: &[u8], out: &mut Vec<u8>) {
+    out.push(tag);
+    varint::encode_u64(body.len() as u64, out);
+    out.extend_from_slice(body);
+}
+
+/// Optional fields read from the tail of an encoded score rollup.
+#[derive(Default)]
+struct RollupTail {
+    experiment_ids: Option<ValueMembership>,
+    has_any_experiment: bool,
+    sources: Option<u8>,
+    annotators: Option<ValueMembership>,
+}
+
+/// Read the optional tail sections that follow `by_hour`. Unknown tags are skipped, so a later
+/// release can add sections. A malformed tail yields no tail fields, which only disables
+/// pruning on those dimensions; the rest of the rollup is unaffected.
+fn decode_rollup_tail(buf: &[u8]) -> RollupTail {
+    let mut tail = RollupTail::default();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let tag = buf[pos];
+        pos += 1;
+        let Ok(len) = varint::decode_u64(buf, &mut pos) else {
+            return RollupTail::default();
+        };
+        let Some(end) = usize::try_from(len)
+            .ok()
+            .and_then(|l| pos.checked_add(l))
+            .filter(|&e| e <= buf.len())
+        else {
+            return RollupTail::default();
+        };
+        let body = &buf[pos..end];
+        pos = end;
+        match tag {
+            ROLLUP_TAIL_EXPERIMENTS => {
+                let Some((&flag, rest)) = body.split_first() else {
+                    return RollupTail::default();
+                };
+                let mut p = 0usize;
+                let Ok(m) = decode_value_membership(rest, &mut p) else {
+                    return RollupTail::default();
+                };
+                tail.has_any_experiment = flag != 0;
+                tail.experiment_ids = Some(m);
+            }
+            ROLLUP_TAIL_SOURCES => {
+                let [mask] = body else {
+                    return RollupTail::default();
+                };
+                tail.sources = Some(*mask);
+            }
+            ROLLUP_TAIL_ANNOTATORS => {
+                let mut p = 0usize;
+                let Ok(m) = decode_value_membership(body, &mut p) else {
+                    return RollupTail::default();
+                };
+                tail.annotators = Some(m);
+            }
+            _ => {}
+        }
+    }
+    tail
 }
 
 fn encode_agg_slot(slot: &AggSlot, out: &mut Vec<u8>) {
@@ -7623,6 +8866,14 @@ fn decode_opt_str(buf: &[u8], pos: &mut usize) -> Result<Option<String>> {
 }
 
 fn encode_score_rollup(r: &SstScoreRollup) -> Result<Vec<u8>> {
+    encode_score_rollup_within(r, MAX_SCORE_ROLLUP_RAW_BYTES)
+}
+
+/// [`encode_score_rollup`] with the decoded size limited to `max_raw_bytes`. A tail section that
+/// would take the rollup past the limit is left out, so the fields every release reads are always
+/// written; a file without a tail section is only unprunable on that dimension. A rollup whose
+/// fields before the tail already exceed the limit is an error, and the caller writes no rollup.
+fn encode_score_rollup_within(r: &SstScoreRollup, max_raw_bytes: usize) -> Result<Vec<u8>> {
     let mut raw = Vec::with_capacity(256);
     raw.push(1u8); // rollup schema v1
     raw.extend_from_slice(&r.score_count.to_le_bytes());
@@ -7666,6 +8917,35 @@ fn encode_score_rollup(r: &SstScoreRollup) -> Result<Vec<u8>> {
         }
         None => raw.push(0),
     }
+    if raw.len() > max_raw_bytes {
+        return Err(DbError::PayloadTooLarge(format!(
+            "tsst rollup of {} bytes exceeds the {max_raw_bytes}-byte limit",
+            raw.len()
+        )));
+    }
+    // Optional tail sections after `by_hour`, schema byte unchanged. Readers from before the tail
+    // stop after `by_hour` and ignore the trailing bytes.
+    let mut sections: Vec<(u8, Vec<u8>)> = Vec::with_capacity(3);
+    if let Some(ref exp) = r.experiment_ids {
+        let mut body = vec![u8::from(r.has_any_experiment)];
+        encode_value_membership(exp, &mut body);
+        sections.push((ROLLUP_TAIL_EXPERIMENTS, body));
+    }
+    if let Some(mask) = r.sources {
+        sections.push((ROLLUP_TAIL_SOURCES, vec![mask]));
+    }
+    if let Some(ref ann) = r.annotators {
+        let mut body = Vec::new();
+        encode_value_membership(ann, &mut body);
+        sections.push((ROLLUP_TAIL_ANNOTATORS, body));
+    }
+    for (tag, body) in sections {
+        let mut section = Vec::with_capacity(body.len() + 11);
+        push_rollup_tail_section(tag, &body, &mut section);
+        if raw.len().saturating_add(section.len()) <= max_raw_bytes {
+            raw.extend_from_slice(&section);
+        }
+    }
     let comp = zstd::bulk::compress(&raw, 3)
         .map_err(|e| DbError::Codec(format!("tsst rollup zstd compress: {e}")))?;
     let mut out = Vec::with_capacity(4 + comp.len());
@@ -7679,7 +8959,7 @@ fn decode_score_rollup(bytes: &[u8]) -> Result<SstScoreRollup> {
         return Err(DbError::Corruption("truncated .tsst rollup header".into()));
     }
     let raw_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-    if raw_len > 32 * 1024 * 1024 {
+    if raw_len > MAX_SCORE_ROLLUP_RAW_BYTES {
         return Err(DbError::Corruption("oversized .tsst rollup".into()));
     }
     let raw = crate::codec::compress::zstd_decompress_bounded(&bytes[4..], raw_len)
@@ -7768,8 +9048,13 @@ fn decode_score_rollup(bytes: &[u8]) -> Result<SstScoreRollup> {
         }
         Some(items)
     } else {
+        // Step over the `by_hour` absence tag so the optional tail can be read.
+        if pos < raw.len() {
+            pos += 1;
+        }
         None
     };
+    let tail = decode_rollup_tail(raw.get(pos..).unwrap_or(&[]));
 
     Ok(SstScoreRollup {
         score_count,
@@ -7780,7 +9065,22 @@ fn decode_score_rollup(bytes: &[u8]) -> Result<SstScoreRollup> {
         by_project_name,
         by_config,
         by_hour,
+        experiment_ids: tail.experiment_ids,
+        has_any_experiment: tail.has_any_experiment,
+        sources: tail.sources,
+        annotators: tail.annotators,
     })
+}
+
+/// Filters that match few of the stored scores: experiment-scoped reads and human annotations
+/// (`ScoreSource::Human`). Without a `trace_id`, their reads use the hot score cache only when
+/// it is warm, and otherwise collect candidate keys instead of building a full-store hot index
+/// or merging every score key. A broad source such as `LLM_JUDGE` is not included: nearly every
+/// key would be a candidate, each with its own point lookup.
+fn is_sparse_score_filter(filter: &EvalScoreFilter) -> bool {
+    filter.experiment_id.is_some()
+        || filter.require_experiment_id
+        || filter.source == Some(ScoreSource::Human)
 }
 
 /// Zero-alloc fast pre-filter on raw `EvalScore::encode_bin()` bytes BEFORE full `EvalScore::decode_bin`!
@@ -8778,6 +10078,130 @@ mod tests {
         assert_eq!(rows, 2);
     }
 
+    /// An explicit media version is stored as given for the track row and for every chunk on the
+    /// track when the key has no newer revision, and a write without one still stamps from the
+    /// clock or the later start time.
+    #[test]
+    fn explicit_media_versions_are_stored_verbatim() {
+        fn version(lsm: &EvalLsmStore, ns: LsmNamespace, key: &str) -> Option<u64> {
+            lsm.get_exact_entry(ns, key).unwrap().map(|e| e.version_ns)
+        }
+        let dir =
+            std::env::temp_dir().join(format!("media-version-{}", SpanId::new_random().to_hex()));
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        let track = MediaTrack::from_json(
+            &crate::codec::json::parse(
+                r#"{"track_id":"trk_ver","start_ns":5,"chunks":[{"chunk_index":0,"timestamp_ns":7},{"chunk_index":1,"timestamp_ns":9}]}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(track.chunks.len(), 2);
+        lsm.put_media_track_at_version(&track, Some(42)).unwrap();
+        assert_eq!(version(&lsm, LsmNamespace::MediaTrack, "trk_ver"), Some(42));
+        for idx in 0..2u32 {
+            assert_eq!(
+                version(&lsm, LsmNamespace::MediaChunk, &format!("trk_ver:{idx:010}")),
+                Some(42),
+                "inline chunk {idx} must take the track's explicit version"
+            );
+        }
+        let mut chunk = track.chunks[0].clone();
+        chunk.chunk_index = 2;
+        lsm.put_media_chunk_at_version("trk_ver", &chunk, Some(43)).unwrap();
+        assert_eq!(
+            version(&lsm, LsmNamespace::MediaChunk, &format!("trk_ver:{:010}", 2)),
+            Some(43)
+        );
+        // A later write with the same explicit version replaces the row one version above it.
+        let mut renamed = track.clone();
+        renamed.chunks.clear();
+        renamed.track_name = "renamed".into();
+        lsm.put_media_track_at_version(&renamed, Some(42)).unwrap();
+        assert_eq!(
+            lsm.get_media_track_meta("trk_ver").unwrap().map(|t| t.track_name),
+            Some("renamed".to_string())
+        );
+        assert_eq!(version(&lsm, LsmNamespace::MediaTrack, "trk_ver"), Some(43));
+
+        // Without an explicit version the store stamps from the clock, never below the start.
+        let start = crate::model::ids::now_unix_nanos() + 3_600_000_000_000;
+        let mut future = track.clone();
+        future.track_id = "trk_future".into();
+        future.chunks.clear();
+        future.start_ns = start;
+        lsm.put_media_track(&future).unwrap();
+        assert_eq!(version(&lsm, LsmNamespace::MediaTrack, "trk_future"), Some(start));
+        drop(lsm);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A row stamped from a clock that runs ahead (a level 0 write, a write-ahead log replay, or a
+    /// future start time) must never hide a later explicit-version write with a smaller version,
+    /// before or after a flush, and the same holds for a delete marker.
+    #[test]
+    fn explicit_media_version_never_loses_to_a_newer_stored_revision() {
+        let dir = std::env::temp_dir()
+            .join(format!("media-version-floor-{}", SpanId::new_random().to_hex()));
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        let ahead = crate::model::ids::now_unix_nanos() + 3_600_000_000_000;
+        let named = |name: &str| {
+            MediaTrack::from_json(
+                &crate::codec::json::parse(&format!(
+                    r#"{{"track_id":"trk_floor","start_ns":{ahead},"track_name":"{name}","chunks":[{{"chunk_index":0,"timestamp_ns":{ahead},"transcript":"{name}"}}]}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let read_back = |lsm: &EvalLsmStore| {
+            let track = lsm.get_media_track_meta("trk_floor").unwrap().map(|t| t.track_name);
+            let chunk = lsm
+                .get_exact(LsmNamespace::MediaChunk, &format!("trk_floor:{:010}", 0))
+                .unwrap()
+                .map(|b| MediaChunkRef::decode_bin(&b).unwrap().transcript);
+            (track, chunk)
+        };
+        // Clock-stamped row and chunk, both at the future start time.
+        lsm.put_media_track(&named("clock")).unwrap();
+        let (clock_track, clock_chunk) = lsm.media_row_versions("trk_floor", 0);
+        assert_eq!(clock_track, Some(ahead));
+        assert_eq!(clock_chunk, Some(ahead));
+        // A later explicit write with a much smaller version still wins, in the memtable.
+        lsm.put_media_track_at_version(&named("explicit_1"), Some(42)).unwrap();
+        assert_eq!(
+            read_back(&lsm),
+            (Some("explicit_1".to_string()), Some("explicit_1".to_string()))
+        );
+        assert_eq!(lsm.media_row_versions("trk_floor", 0), (Some(ahead + 1), Some(ahead + 1)));
+        // And against a flushed SST row.
+        lsm.flush().unwrap();
+        lsm.put_media_track_at_version(&named("explicit_2"), Some(43)).unwrap();
+        assert_eq!(
+            read_back(&lsm),
+            (Some("explicit_2".to_string()), Some("explicit_2".to_string()))
+        );
+        lsm.flush().unwrap();
+        drop(lsm);
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        assert_eq!(
+            read_back(&lsm),
+            (Some("explicit_2".to_string()), Some("explicit_2".to_string())),
+            "the explicit write must survive a reopen"
+        );
+        // A delete marker stamped ahead does not hide a later explicit write either.
+        lsm.delete_raw(LsmNamespace::MediaTrack, "trk_floor", ahead + 100).unwrap();
+        assert_eq!(lsm.get_media_track_meta("trk_floor").unwrap(), None);
+        lsm.put_media_track_at_version(&named("after_delete"), Some(44)).unwrap();
+        assert_eq!(
+            read_back(&lsm).0,
+            Some("after_delete".to_string()),
+            "a write applied after a delete must be visible"
+        );
+        drop(lsm);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn tra285_pending_value_cannot_outlive_newer_delete_during_eval_merge() {
         let dir =
@@ -9303,6 +10727,70 @@ mod tests {
         }
     }
 
+    /// Paged keyed snapshot reads list exactly what one whole-namespace read lists, across
+    /// overlapping SSTs, the memtable and deletes, however small the pages are.
+    #[test]
+    fn keyed_snapshot_pages_match_the_whole_namespace() {
+        let dir = tra15_dir("pages");
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        lsm.retain_raft_tombstones = true;
+        let ids: Vec<String> = (0..12).map(|i| format!("m{i:02}")).collect();
+        for id in &ids {
+            lsm.put_memory(&tra15_memory(id, 100, "first")).unwrap();
+        }
+        lsm.flush().unwrap();
+        for id in &ids[2..5] {
+            lsm.put_memory(&tra15_memory(id, 200, "second")).unwrap();
+        }
+        lsm.delete_memory("m05", 300).unwrap();
+        lsm.flush().unwrap();
+        lsm.put_memory(&tra15_memory("m00", 400, "third")).unwrap();
+        lsm.put_memory(&tra15_memory("m12", 400, "new")).unwrap();
+        lsm.delete_memory("m01", 500).unwrap();
+        // An older revision written last must still lose to the newer one in an SST.
+        lsm.put_memory(&tra15_memory("m03", 150, "stale")).unwrap();
+
+        let whole: Vec<(String, u64, Option<Vec<u8>>)> = lsm
+            .scan_keyed_snapshot_namespace(LsmNamespace::Memory)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.key, r.version_ns, r.payload))
+            .collect();
+        assert_eq!(whole.len(), 13);
+        for (max_keys, max_bytes) in [(1, 1), (3, 1), (3, usize::MAX), (5, 64), (100, usize::MAX)] {
+            let mut paged = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0usize;
+            loop {
+                let (rows, next) = lsm
+                    .scan_keyed_snapshot_namespace_page(
+                        LsmNamespace::Memory,
+                        cursor.as_deref(),
+                        max_keys,
+                        max_bytes,
+                    )
+                    .unwrap();
+                assert!(rows.len() <= max_keys, "page of {} rows above {max_keys}", rows.len());
+                pages += 1;
+                assert!(pages <= 100, "paging does not advance");
+                paged.extend(rows.into_iter().map(|r| (r.key, r.version_ns, r.payload)));
+                match next {
+                    Some(next) => {
+                        assert!(cursor.as_deref().is_none_or(|c| next.as_str() > c));
+                        cursor = Some(next);
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(paged, whole, "pages of {max_keys} keys / {max_bytes} bytes");
+            if max_keys < whole.len() {
+                assert!(pages > 1, "{max_keys}-key pages must split 13 keys");
+            }
+        }
+        drop(lsm);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn tra15_keyed_snapshot_replays_deletes_and_versions() {
         let leader_dir = tra15_dir("leader");
@@ -9382,5 +10870,1334 @@ mod tests {
         for dir in [leader_dir, follower_dir] {
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    fn zm_score(
+        id: &str,
+        tid: TraceId,
+        source: ScoreSource,
+        annotator: &str,
+        created_ns: u64,
+        version_ns: u64,
+    ) -> EvalScore {
+        EvalScore {
+            score_id: id.into(),
+            trace_id: tid,
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.5),
+            value_bool: None,
+            value_cat: None,
+            source,
+            evaluator_version: annotator.into(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns,
+            version_ns,
+        }
+    }
+
+    fn zm_entry(sc: &EvalScore) -> (String, LsmEntry) {
+        (
+            EvalLsmStore::composite_key(LsmNamespace::Score, &sc.lsm_key()),
+            LsmEntry {
+                version_ns: sc.version_ns,
+                deleted: false,
+                payload: sc.encode_bin(),
+            },
+        )
+    }
+
+    fn zm_filter(
+        experiment: Option<&str>,
+        source: Option<ScoreSource>,
+        annotator: Option<&str>,
+    ) -> EvalScoreFilter {
+        EvalScoreFilter {
+            experiment_id: experiment.map(String::from),
+            source,
+            annotator: annotator.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    fn rollup_raw(encoded: &[u8]) -> Vec<u8> {
+        let raw_len = u32::from_le_bytes(encoded[0..4].try_into().unwrap()) as usize;
+        crate::codec::compress::zstd_decompress_bounded(&encoded[4..], raw_len).unwrap()
+    }
+
+    fn rollup_from_raw(raw: &[u8]) -> Vec<u8> {
+        let mut out = (raw.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&zstd::bulk::compress(raw, 3).unwrap());
+        out
+    }
+
+    /// The rollup tail carries experiment, source and annotator memberships, so a remote SST
+    /// (whose zone map comes from the rollup alone) can be skipped on them. The tailed encoding
+    /// starts with the exact legacy bytes, which a reader from before the tail decodes as before.
+    #[test]
+    fn score_rollup_tail_prunes_remote_ssts_and_keeps_the_legacy_prefix() {
+        let tid = TraceId([3u8; 16]);
+        let mut with_exp = zm_score("r1", tid, ScoreSource::Human, "alice", 10, 10);
+        with_exp.experiment_id = "exp_a".into();
+        let auto = zm_score("r2", tid, ScoreSource::LlmJudge, "judge", 20, 20);
+        let owned: Vec<(String, LsmEntry)> = [&with_exp, &auto].into_iter().map(zm_entry).collect();
+        let entries: Vec<(&String, &LsmEntry)> = owned.iter().map(|(k, e)| (k, e)).collect();
+        let rollup = build_score_rollup_from_entries(&entries);
+        let encoded = encode_score_rollup(&rollup).unwrap();
+        let zm = decode_score_rollup(&encoded)
+            .unwrap()
+            .to_remote_zonemap()
+            .expect("remote zone map");
+        assert!(zm.has_experiment_zm && zm.has_any_experiment);
+        assert!(zm.may_match(&zm_filter(Some("exp_a"), None, None), true));
+        assert!(!zm.may_match(&zm_filter(Some("exp_other"), None, None), true));
+        assert!(zm.may_match(&zm_filter(None, Some(ScoreSource::Human), None), true));
+        assert!(!zm.may_match(&zm_filter(None, Some(ScoreSource::Guardrail), None), true));
+        assert!(zm.may_match(&zm_filter(None, None, Some("alice")), true));
+        assert!(!zm.may_match(&zm_filter(None, None, Some("carol")), true));
+        // Overlapping SSTs never prune on secondary dimensions.
+        let none_match = zm_filter(Some("exp_other"), Some(ScoreSource::Guardrail), Some("carol"));
+        assert!(zm.may_match(&none_match, false));
+
+        // No experiment at all: `require_experiment_id` prunes the SST.
+        let plain_owned = [zm_entry(&auto)];
+        let plain_entries: Vec<(&String, &LsmEntry)> =
+            plain_owned.iter().map(|(k, e)| (k, e)).collect();
+        let plain = decode_score_rollup(&encode_score_rollup(&build_score_rollup_from_entries(
+            &plain_entries,
+        ))
+        .unwrap())
+        .unwrap()
+        .to_remote_zonemap()
+        .unwrap();
+        let require_exp = EvalScoreFilter {
+            require_experiment_id: true,
+            ..Default::default()
+        };
+        assert!(!plain.may_match(&require_exp, true));
+
+        // Without tail fields the encoder writes the legacy bytes, and the tailed bytes start
+        // with them.
+        let legacy = SstScoreRollup {
+            experiment_ids: None,
+            has_any_experiment: false,
+            sources: None,
+            annotators: None,
+            ..rollup.clone()
+        };
+        let legacy_raw = rollup_raw(&encode_score_rollup(&legacy).unwrap());
+        let tailed_raw = rollup_raw(&encoded);
+        assert!(tailed_raw.len() > legacy_raw.len());
+        assert_eq!(&tailed_raw[..legacy_raw.len()], &legacy_raw[..]);
+
+        // A file written before the tail stays unprunable on the tail dimensions.
+        let old = decode_score_rollup(&rollup_from_raw(&legacy_raw)).unwrap();
+        assert_eq!(old.score_count, rollup.score_count);
+        assert!(old.experiment_ids.is_none() && old.sources.is_none() && old.annotators.is_none());
+        let old_zm = old.to_remote_zonemap().unwrap();
+        assert!(!old_zm.has_experiment_zm);
+        assert!(old_zm.may_match(&none_match, true));
+
+        // A malformed tail drops only the tail fields; unknown tail sections are skipped.
+        let mut bad = legacy_raw.clone();
+        bad.extend_from_slice(&[ROLLUP_TAIL_SOURCES, 5, 1]);
+        let bad_rollup = decode_score_rollup(&rollup_from_raw(&bad)).unwrap();
+        assert_eq!(bad_rollup.score_count, rollup.score_count);
+        assert!(bad_rollup.sources.is_none());
+        let mut future = legacy_raw.clone();
+        future.extend_from_slice(&[0x7F, 2, 0xAA, 0xBB, ROLLUP_TAIL_SOURCES, 1, 0b1]);
+        let future_rollup = decode_score_rollup(&rollup_from_raw(&future)).unwrap();
+        assert_eq!(future_rollup.sources, Some(0b1));
+
+        // A live score whose payload cannot be decoded leaves no membership to advertise.
+        let mut corrupt = owned.clone();
+        corrupt[0].1.payload = vec![0xFF; 3];
+        let corrupt_entries: Vec<(&String, &LsmEntry)> =
+            corrupt.iter().map(|(k, e)| (k, e)).collect();
+        let partial = build_score_rollup_from_entries(&corrupt_entries);
+        assert!(partial.experiment_ids.is_none());
+        assert!(partial.sources.is_none() && partial.annotators.is_none());
+    }
+
+    /// Score rollup as the previous release's decoder returns it.
+    struct PreviousReleaseRollup {
+        score_count: u32,
+        has_tombstones: bool,
+        min_created_ns: u64,
+        max_created_ns: u64,
+        total: AggSlot,
+        by_project_name: Option<Vec<(Option<String>, String, AggSlot)>>,
+        by_config: Option<Vec<(Option<String>, AggSlot)>>,
+        by_hour: Option<Vec<(u64, AggSlot)>>,
+    }
+
+    // Frozen copy of the previous release's score rollup decoder and its helpers, with that
+    // release's group limits. It stands for binaries already deployed: do not change it when the
+    // current decoder changes.
+    const PREVIOUS_RELEASE_MAX_ROLLUP_PROJECT_NAME_GROUPS: usize = 8_192;
+    const PREVIOUS_RELEASE_MAX_ROLLUP_DIM_GROUPS: usize = 2_048;
+
+    fn previous_release_decode_agg_slot(buf: &[u8], pos: &mut usize) -> Result<AggSlot> {
+        let count = varint::decode_u64(buf, pos)?;
+        let value_num_count = varint::decode_u64(buf, pos)?;
+        if *pos + 32 > buf.len() {
+            return Err(DbError::Corruption("truncated AggSlot floats in .tsst rollup".into()));
+        }
+        let value_num_sum = f64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+        let value_num_sum_sq = f64::from_le_bytes(buf[*pos + 8..*pos + 16].try_into().unwrap());
+        let value_num_min = f64::from_le_bytes(buf[*pos + 16..*pos + 24].try_into().unwrap());
+        let value_num_max = f64::from_le_bytes(buf[*pos + 24..*pos + 32].try_into().unwrap());
+        *pos += 32;
+        let pass_count = varint::decode_u64(buf, pos)?;
+        let fail_count = varint::decode_u64(buf, pos)?;
+        Ok(AggSlot {
+            count,
+            value_num_count,
+            value_num_sum,
+            value_num_sum_sq,
+            value_num_min,
+            value_num_max,
+            pass_count,
+            fail_count,
+        })
+    }
+
+    fn previous_release_decode_opt_str(buf: &[u8], pos: &mut usize) -> Result<Option<String>> {
+        if *pos >= buf.len() {
+            return Err(DbError::Corruption("truncated opt str flag in .tsst rollup".into()));
+        }
+        let tag = buf[*pos];
+        *pos += 1;
+        if tag == 0 {
+            return Ok(None);
+        }
+        let len = varint::decode_u64(buf, pos)? as usize;
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| DbError::Corruption("opt str len overflow in .tsst rollup".into()))?;
+        if end > buf.len() {
+            return Err(DbError::Corruption("truncated opt str in .tsst rollup".into()));
+        }
+        let s = String::from_utf8(buf[*pos..end].to_vec())
+            .map_err(|e| DbError::Corruption(e.to_string()))?;
+        *pos = end;
+        Ok(Some(s))
+    }
+
+    fn previous_release_decode_score_rollup(bytes: &[u8]) -> Result<PreviousReleaseRollup> {
+        if bytes.len() < 4 {
+            return Err(DbError::Corruption("truncated .tsst rollup header".into()));
+        }
+        let raw_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        if raw_len > 32 * 1024 * 1024 {
+            return Err(DbError::Corruption("oversized .tsst rollup".into()));
+        }
+        let raw = crate::codec::compress::zstd_decompress_bounded(&bytes[4..], raw_len)
+            .map_err(|e| DbError::Corruption(format!("tsst rollup zstd decode: {e}")))?;
+        if raw.len() != raw_len {
+            return Err(DbError::Corruption(format!(
+                "tsst rollup zstd decoded len {} != declared {raw_len}",
+                raw.len()
+            )));
+        }
+        if raw.len() < 22 || raw[0] != 1 {
+            return Err(DbError::Corruption("invalid .tsst rollup version".into()));
+        }
+        let score_count = u32::from_le_bytes(raw[1..5].try_into().unwrap());
+        let has_tombstones = raw[5] != 0;
+        let min_created_ns = u64::from_le_bytes(raw[6..14].try_into().unwrap());
+        let max_created_ns = u64::from_le_bytes(raw[14..22].try_into().unwrap());
+        let mut pos = 22usize;
+        let total = previous_release_decode_agg_slot(&raw, &mut pos)?;
+
+        let by_project_name = if pos < raw.len() && raw[pos] == 1 {
+            pos += 1;
+            let n = varint::decode_u64(&raw, &mut pos)? as usize;
+            if n > PREVIOUS_RELEASE_MAX_ROLLUP_PROJECT_NAME_GROUPS {
+                return Err(DbError::Corruption("excessive rollup project_name groups".into()));
+            }
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                let pid = previous_release_decode_opt_str(&raw, &mut pos)?;
+                let nlen = varint::decode_u64(&raw, &mut pos)? as usize;
+                let nend = pos
+                    .checked_add(nlen)
+                    .ok_or_else(|| DbError::Corruption("rollup name len overflow".into()))?;
+                if nend > raw.len() {
+                    return Err(DbError::Corruption("truncated rollup name".into()));
+                }
+                let name = String::from_utf8(raw[pos..nend].to_vec())
+                    .map_err(|e| DbError::Corruption(e.to_string()))?;
+                pos = nend;
+                let slot = previous_release_decode_agg_slot(&raw, &mut pos)?;
+                items.push((pid, name, slot));
+            }
+            Some(items)
+        } else {
+            if pos < raw.len() {
+                pos += 1;
+            }
+            None
+        };
+
+        let by_config = if pos < raw.len() && raw[pos] == 1 {
+            pos += 1;
+            let n = varint::decode_u64(&raw, &mut pos)? as usize;
+            if n > PREVIOUS_RELEASE_MAX_ROLLUP_DIM_GROUPS {
+                return Err(DbError::Corruption("excessive rollup config groups".into()));
+            }
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                let cfg = previous_release_decode_opt_str(&raw, &mut pos)?;
+                let slot = previous_release_decode_agg_slot(&raw, &mut pos)?;
+                items.push((cfg, slot));
+            }
+            Some(items)
+        } else {
+            if pos < raw.len() {
+                pos += 1;
+            }
+            None
+        };
+
+        let by_hour = if pos < raw.len() && raw[pos] == 1 {
+            pos += 1;
+            let n = varint::decode_u64(&raw, &mut pos)? as usize;
+            if n > PREVIOUS_RELEASE_MAX_ROLLUP_DIM_GROUPS {
+                return Err(DbError::Corruption("excessive rollup hour groups".into()));
+            }
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                if pos + 8 > raw.len() {
+                    return Err(DbError::Corruption("truncated rollup hour".into()));
+                }
+                let h = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+                pos += 8;
+                let slot = previous_release_decode_agg_slot(&raw, &mut pos)?;
+                items.push((h, slot));
+            }
+            Some(items)
+        } else {
+            None
+        };
+
+        Ok(PreviousReleaseRollup {
+            score_count,
+            has_tombstones,
+            min_created_ns,
+            max_created_ns,
+            total,
+            by_project_name,
+            by_config,
+            by_hour,
+        })
+    }
+
+    /// The previous release's decoder reads a rollup with a full tail (exact and Bloom
+    /// memberships and a source mask) without error, and gets the same fields as from the same
+    /// rollup written without the tail.
+    #[test]
+    fn previous_release_decoder_reads_rollups_with_a_full_tail() {
+        let tid = TraceId([5u8; 16]);
+        let mut few = vec![zm_score("j1", tid, ScoreSource::LlmJudge, "judge", 20, 20)];
+        let mut human = zm_score("h1", tid, ScoreSource::Human, "alice", 10, 10);
+        human.experiment_id = "exp_a".into();
+        few.push(human);
+        // More experiments than an exact membership holds, so it is written as a Bloom filter.
+        let mut many = few.clone();
+        for i in 0..(MAX_EXACT_ZM_CARDINALITY as u64 + 10) {
+            let mut sc = zm_score(&format!("m{i}"), tid, ScoreSource::Human, "bob", 30 + i, 30);
+            sc.experiment_id = format!("exp_{i}");
+            many.push(sc);
+        }
+        for (case, scores) in [("exact", few), ("bloom", many)] {
+            let owned: Vec<(String, LsmEntry)> = scores.iter().map(zm_entry).collect();
+            let entries: Vec<(&String, &LsmEntry)> = owned.iter().map(|(k, e)| (k, e)).collect();
+            let rollup = build_score_rollup_from_entries(&entries);
+            assert!(
+                rollup.experiment_ids.is_some()
+                    && rollup.sources.is_some()
+                    && rollup.annotators.is_some(),
+                "{case}: the rollup must carry every tail section"
+            );
+            if case == "bloom" {
+                assert!(matches!(rollup.experiment_ids, Some(ValueMembership::Bloom(_))));
+            }
+            let tailed = encode_score_rollup(&rollup).unwrap();
+            let legacy = SstScoreRollup {
+                experiment_ids: None,
+                has_any_experiment: false,
+                sources: None,
+                annotators: None,
+                ..rollup.clone()
+            };
+            let legacy_raw = rollup_raw(&encode_score_rollup(&legacy).unwrap());
+            assert!(rollup_raw(&tailed).len() > legacy_raw.len(), "{case}: no tail written");
+
+            let old = previous_release_decode_score_rollup(&tailed)
+                .unwrap_or_else(|e| panic!("{case}: the previous release must decode it: {e}"));
+            let as_read = SstScoreRollup {
+                score_count: old.score_count,
+                has_tombstones: old.has_tombstones,
+                min_created_ns: old.min_created_ns,
+                max_created_ns: old.max_created_ns,
+                total: old.total,
+                by_project_name: old.by_project_name,
+                by_config: old.by_config,
+                by_hour: old.by_hour,
+                experiment_ids: None,
+                has_any_experiment: false,
+                sources: None,
+                annotators: None,
+            };
+            assert_eq!(
+                rollup_raw(&encode_score_rollup(&as_read).unwrap()),
+                legacy_raw,
+                "{case}: the previous release must read the same fields"
+            );
+        }
+    }
+
+    /// Long values cannot make a rollup large. An exact membership whose values pass
+    /// `MAX_ROLLUP_EXACT_MEMBERSHIP_BYTES` is kept as a Bloom filter, and a tail section that
+    /// would take the rollup past its size limit is left out while the fields every release reads
+    /// are kept.
+    #[test]
+    fn score_rollup_tail_is_bounded() {
+        let tid = TraceId([6u8; 16]);
+        let long = "x".repeat(1024);
+        let owned: Vec<(String, LsmEntry)> = (0..100u64)
+            .map(|i| {
+                let value = format!("{long}{i}");
+                let mut sc = zm_score(&format!("l{i}"), tid, ScoreSource::Human, &value, 10 + i, 10);
+                sc.experiment_id = value;
+                zm_entry(&sc)
+            })
+            .collect();
+        let entries: Vec<(&String, &LsmEntry)> = owned.iter().map(|(k, e)| (k, e)).collect();
+        let rollup = build_score_rollup_from_entries(&entries);
+        assert!(matches!(rollup.experiment_ids, Some(ValueMembership::Bloom(_))));
+        assert!(matches!(rollup.annotators, Some(ValueMembership::Bloom(_))));
+        let encoded = encode_score_rollup(&rollup).unwrap();
+        // The exact experiment values alone would take more than 100 KiB.
+        assert!(rollup_raw(&encoded).len() < 100 * 1024);
+        let zm = decode_score_rollup(&encoded)
+            .unwrap()
+            .to_remote_zonemap()
+            .unwrap();
+        let seventh = format!("{long}7");
+        assert!(zm.may_match(&zm_filter(Some(seventh.as_str()), None, None), true));
+        assert!(zm.may_match(&zm_filter(None, None, Some(seventh.as_str())), true));
+
+        // Room for only the source mask: the legacy fields and that section are written.
+        let small = build_score_rollup_from_entries(&entries[..2]);
+        assert!(matches!(small.experiment_ids, Some(ValueMembership::Exact(_))));
+        let legacy = SstScoreRollup {
+            experiment_ids: None,
+            has_any_experiment: false,
+            sources: None,
+            annotators: None,
+            ..small.clone()
+        };
+        let legacy_raw = rollup_raw(&encode_score_rollup(&legacy).unwrap());
+        let sources_only = encode_score_rollup_within(&small, legacy_raw.len() + 3).unwrap();
+        let raw = rollup_raw(&sources_only);
+        assert_eq!(raw.len(), legacy_raw.len() + 3);
+        assert_eq!(&raw[..legacy_raw.len()], &legacy_raw[..]);
+        let decoded = decode_score_rollup(&sources_only).unwrap();
+        assert_eq!(decoded.sources, small.sources);
+        assert!(decoded.experiment_ids.is_none() && decoded.annotators.is_none());
+        assert!(previous_release_decode_score_rollup(&sources_only).is_ok());
+        // No room for any tail section: the legacy bytes alone.
+        assert_eq!(
+            rollup_raw(&encode_score_rollup_within(&small, legacy_raw.len()).unwrap()),
+            legacy_raw
+        );
+        // Legacy fields past the limit: no rollup is written.
+        assert!(encode_score_rollup_within(&small, legacy_raw.len() - 1).is_err());
+    }
+
+    /// Brute-force reference for the top-by-created read: every live LWW winner matching
+    /// `filter`, by `created_ns DESC, score_id ASC`, cut to `limit`.
+    fn top_reference(lsm: &EvalLsmStore, filter: &EvalScoreFilter, limit: usize) -> Vec<(String, u64)> {
+        let mut scan = filter.clone();
+        scan.limit = None;
+        scan.desc_created_at = false;
+        let mut all: Vec<EvalScore> = Vec::new();
+        lsm.for_each_score_filtered_disk(&scan, |sc| all.push(sc.clone()))
+            .unwrap();
+        all.sort_by(|a, b| {
+            b.created_ns
+                .cmp(&a.created_ns)
+                .then_with(|| a.score_id.cmp(&b.score_id))
+        });
+        all.truncate(limit);
+        all.into_iter().map(|s| (s.score_id, s.created_ns)).collect()
+    }
+
+    fn top_ids(scores: &[EvalScore]) -> Vec<(String, u64)> {
+        scores
+            .iter()
+            .map(|s| (s.score_id.clone(), s.created_ns))
+            .collect()
+    }
+
+    #[test]
+    fn top_by_created_desc_ranks_lww_winners_and_skips_unrelated_ssts() {
+        let dir = std::env::temp_dir().join(format!("tdb-top-created-{}", SpanId::new_random().to_hex()));
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+        let tid = TraceId([7u8; 16]);
+        // Older versions.
+        lsm.put_score(&zm_score("a", tid, ScoreSource::Human, "alice", 900, 10)).unwrap();
+        lsm.put_score(&zm_score("b", tid, ScoreSource::Human, "alice", 800, 10)).unwrap();
+        lsm.put_score(&zm_score("c", tid, ScoreSource::Human, "alice", 100, 10)).unwrap();
+        lsm.put_score(&zm_score("d", tid, ScoreSource::Human, "alice", 500, 10)).unwrap();
+        lsm.flush().unwrap();
+        // Newer versions: `a` is now automated, `b` is deleted, `c` was re-created later.
+        lsm.put_score(&zm_score("a", tid, ScoreSource::LlmJudge, "judge", 900, 20)).unwrap();
+        let b_key = zm_score("b", tid, ScoreSource::Human, "alice", 800, 10).lsm_key();
+        lsm.delete_score(&b_key, 20).unwrap();
+        lsm.put_score(&zm_score("c", tid, ScoreSource::Human, "alice", 950, 20)).unwrap();
+        lsm.flush().unwrap();
+        // An SST of newer automated scores only.
+        for i in 0..200u64 {
+            let auto_tid = TraceId([9u8; 16]);
+            let sc = zm_score(&format!("auto{i}"), auto_tid, ScoreSource::LlmJudge, "judge", 5_000 + i, 30);
+            lsm.put_score(&sc).unwrap();
+        }
+        lsm.flush().unwrap();
+        // The newest annotation stays in the memtable.
+        lsm.put_score(&zm_score("e", tid, ScoreSource::Human, "bob", 700, 40)).unwrap();
+
+        let human = |limit: usize| EvalScoreFilter {
+            source: Some(ScoreSource::Human),
+            desc_created_at: true,
+            limit: Some(limit),
+            ..Default::default()
+        };
+        reset_score_rows_decoded_or_cloned_on_this_thread();
+        let got = lsm.query_scores_filtered(&human(10)).unwrap();
+        let decoded = score_rows_decoded_or_cloned_on_this_thread();
+        let want = vec![
+            ("c".to_string(), 950),
+            ("e".to_string(), 700),
+            ("d".to_string(), 500),
+        ];
+        assert_eq!(top_ids(&got), want);
+        // Only the three winners are decoded; the automated SST is skipped by its zone map.
+        assert_eq!(decoded, 3, "decoded {decoded} score rows");
+        assert!(
+            lsm.hot_score_cache.read().unwrap().is_none(),
+            "the top-by-created read must not build the hot score cache"
+        );
+
+        assert_eq!(top_ids(&lsm.query_scores_filtered(&human(2)).unwrap()), want[..2].to_vec());
+        let bob = EvalScoreFilter {
+            annotator: Some("bob".into()),
+            ..human(10)
+        };
+        assert_eq!(top_ids(&lsm.query_scores_filtered(&bob).unwrap()), vec![("e".to_string(), 700)]);
+        // Without a source filter the newest automated scores lead.
+        let any = EvalScoreFilter {
+            desc_created_at: true,
+            limit: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(
+            top_ids(&lsm.query_scores_filtered(&any).unwrap()),
+            top_reference(&lsm, &any, 3)
+        );
+
+        drop(lsm);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn top_by_created_desc_matches_full_read_on_random_stores() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..12u64 {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb-top-created-rand-{round}-{}",
+                SpanId::new_random().to_hex()
+            ));
+            let mut lsm = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+            let mut version = 1u64;
+            for step in 0..150u64 {
+                version += 1;
+                let id = format!("s{}", next() % 40);
+                let tid = TraceId([(next() % 3) as u8; 16]);
+                let roll = next() % 10;
+                if roll == 0 {
+                    let key = zm_score(&id, tid, ScoreSource::Human, "", 0, 0).lsm_key();
+                    lsm.delete_score(&key, version).unwrap();
+                } else {
+                    let source = if roll < 5 {
+                        ScoreSource::Human
+                    } else {
+                        ScoreSource::LlmJudge
+                    };
+                    let annotator = if next() % 2 == 0 { "alice" } else { "bob" };
+                    let created = next() % 500;
+                    lsm.put_score(&zm_score(&id, tid, source, annotator, created, version))
+                        .unwrap();
+                }
+                if step % 40 == 39 {
+                    lsm.flush().unwrap();
+                }
+            }
+            let filters = [
+                zm_filter(None, Some(ScoreSource::Human), None),
+                zm_filter(None, Some(ScoreSource::Human), Some("alice")),
+                zm_filter(None, Some(ScoreSource::LlmJudge), None),
+                EvalScoreFilter::default(),
+            ];
+            for base in &filters {
+                for limit in [1usize, 3, 10, 100] {
+                    let mut f = base.clone();
+                    f.desc_created_at = true;
+                    f.limit = Some(limit);
+                    let got = lsm.query_scores_top_by_created_desc(&f, limit).unwrap();
+                    assert_eq!(
+                        top_ids(&got),
+                        top_reference(&lsm, &f, limit),
+                        "round {round}, filter {f:?}"
+                    );
+                }
+            }
+            drop(lsm);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Human-annotation reads without a trace collect candidate keys and resolve each by point
+    /// lookup, instead of building the hot score cache or merging every score key. On random
+    /// stores with updates that change the source, deletes and several overlapping SSTs, they
+    /// return exactly the matching live winners that the full merge returns.
+    #[test]
+    fn human_score_reads_match_the_full_merge_on_random_stores() {
+        let mut state = 0x6A09_E667_F3BC_C909u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..8u64 {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb-human-candidates-{round}-{}",
+                SpanId::new_random().to_hex()
+            ));
+            let mut lsm = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+            let mut version = 1u64;
+            for step in 0..150u64 {
+                version += 1;
+                let id = format!("s{}", next() % 40);
+                let tid = TraceId([(next() % 3) as u8; 16]);
+                let roll = next() % 10;
+                if roll == 0 {
+                    let key = zm_score(&id, tid, ScoreSource::Human, "", 0, 0).lsm_key();
+                    lsm.delete_score(&key, version).unwrap();
+                } else {
+                    let source = if roll < 5 {
+                        ScoreSource::Human
+                    } else {
+                        ScoreSource::LlmJudge
+                    };
+                    let annotator = if next() % 2 == 0 { "alice" } else { "bob" };
+                    let created = next() % 500;
+                    lsm.put_score(&zm_score(&id, tid, source, annotator, created, version))
+                        .unwrap();
+                }
+                if step % 40 == 39 {
+                    lsm.flush().unwrap();
+                }
+            }
+            // The full merge: no filter, so neither the candidate path nor the hot cache.
+            let mut all: Vec<EvalScore> = Vec::new();
+            lsm.for_each_score_filtered_disk(&EvalScoreFilter::default(), |sc| all.push(sc.clone()))
+                .unwrap();
+            for filter in [
+                zm_filter(None, Some(ScoreSource::Human), None),
+                zm_filter(None, Some(ScoreSource::Human), Some("alice")),
+            ] {
+                let mut want: Vec<(String, u64)> = all
+                    .iter()
+                    .filter(|sc| score_matches_filter(sc, &filter))
+                    .map(|sc| (sc.score_id.clone(), sc.created_ns))
+                    .collect();
+                want.sort();
+                let mut got = top_ids(&lsm.query_scores_filtered(&filter).unwrap());
+                got.sort();
+                assert_eq!(got, want, "round {round}, filter {filter:?}");
+                assert!(
+                    lsm.hot_score_cache.read().unwrap().is_none(),
+                    "a human-annotation read must not build the hot score cache"
+                );
+            }
+            drop(lsm);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// TRA-311: experiment-scoped score reads that fall back to the SSTs stop with the
+    /// `max_query_ms` deadline error once the deadline passes, and return the same scores as
+    /// the read without a deadline while it has not passed.
+    #[test]
+    fn experiment_score_disk_read_stops_at_the_query_deadline() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb-score-deadline-{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+        // Two flushed local SSTs of scores tagged with experiment `a`, plus untagged scores.
+        for batch in 0..2u64 {
+            for i in 0..50u64 {
+                let n = batch * 50 + i;
+                let tid = TraceId([(n % 7) as u8 + 1; 16]);
+                let mut sc = zm_score(&format!("exp{n}"), tid, ScoreSource::LlmJudge, "judge", n, n + 1);
+                sc.experiment_id = "a".into();
+                lsm.put_score(&sc).unwrap();
+                let plain = zm_score(&format!("plain{n}"), tid, ScoreSource::LlmJudge, "judge", n, n + 1);
+                lsm.put_score(&plain).unwrap();
+            }
+            lsm.flush().unwrap();
+        }
+        assert!(
+            lsm.hot_score_cache.read().unwrap().is_none(),
+            "the hot score cache must be cold so the read falls back to the SSTs"
+        );
+
+        let tagged = EvalScoreFilter {
+            require_experiment_id: true,
+            ..Default::default()
+        };
+        let exp_a = EvalScoreFilter {
+            experiment_id: Some("a".into()),
+            ..Default::default()
+        };
+        let sorted = |mut v: Vec<EvalScore>| {
+            v.sort_by(|x, y| x.score_id.cmp(&y.score_id));
+            v
+        };
+        for filter in [&tagged, &exp_a] {
+            // (a), (c): a deadline that has already passed stops the read.
+            let err = lsm
+                .query_scores_filtered_until(filter, Some(std::time::Instant::now()))
+                .expect_err("a read past its deadline must stop");
+            assert!(matches!(err, DbError::Timeout(_)), "{filter:?}: {err:?}");
+            assert!(
+                err.to_string().contains("max_query_ms"),
+                "{filter:?}: unexpected error: {err}"
+            );
+
+            // (b), (c): no deadline returns exactly what `query_scores_filtered` returns.
+            let plain = lsm.query_scores_filtered(filter).unwrap();
+            let none = lsm.query_scores_filtered_until(filter, None).unwrap();
+            assert!(!plain.is_empty(), "{filter:?}: the experiment scores must be found");
+            assert_eq!(plain.len(), 100, "{filter:?}");
+            assert!(plain.iter().all(|sc| sc.experiment_id == "a"), "{filter:?}");
+            assert_eq!(none, plain, "{filter:?}");
+
+            // (d): a deadline one hour ahead returns the same scores as no deadline.
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+            let ahead = lsm.query_scores_filtered_until(filter, Some(later)).unwrap();
+            assert_eq!(sorted(ahead), sorted(none), "{filter:?}");
+            assert!(
+                lsm.hot_score_cache.read().unwrap().is_none(),
+                "{filter:?}: an experiment-scoped read must not build the hot score cache"
+            );
+        }
+
+        drop(lsm);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Trace id whose hex form sorts like `i`, so score keys follow `i` (as with time-ordered
+    /// trace ids).
+    fn ordered_trace_id(i: u64) -> TraceId {
+        let mut b = [0u8; 16];
+        b[8..].copy_from_slice(&i.to_be_bytes());
+        TraceId(b)
+    }
+
+    /// When score keys follow creation order, an unfiltered top-`limit` read resolves about
+    /// `limit` keys instead of every key of the newest SST.
+    #[test]
+    fn top_by_created_desc_resolves_about_limit_keys_when_keys_follow_creation_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb-top-created-ordered-{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+        for i in 0..2_000u64 {
+            let sc = zm_score(
+                &format!("s{i}"),
+                ordered_trace_id(i),
+                ScoreSource::LlmJudge,
+                "judge",
+                1_000 + i,
+                1,
+            );
+            lsm.put_score(&sc).unwrap();
+        }
+        lsm.flush().unwrap();
+        let filter = EvalScoreFilter {
+            desc_created_at: true,
+            limit: Some(10),
+            ..Default::default()
+        };
+        reset_score_entries_buffered_on_this_thread();
+        reset_score_rows_decoded_or_cloned_on_this_thread();
+        let got = lsm.query_scores_top_by_created_desc(&filter, 10).unwrap();
+        let resolved = score_entries_buffered_on_this_thread();
+        let decoded = score_rows_decoded_or_cloned_on_this_thread();
+        assert_eq!(top_ids(&got), top_reference(&lsm, &filter, 10));
+        assert_eq!(got.first().map(|s| s.created_ns), Some(2_999));
+        assert!(resolved <= 10, "resolved {resolved} keys for limit 10");
+        assert!(decoded <= 10, "decoded {decoded} score rows for limit 10");
+        drop(lsm);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Keys in creation order whose newest versions were later overwritten with older scores or
+    /// deleted, so the first pass over an SST resolves keys that do not enter the result: the
+    /// read still matches the full read.
+    #[test]
+    fn top_by_created_desc_matches_full_read_after_the_newest_keys_are_overwritten() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..8u64 {
+            let dir = std::env::temp_dir().join(format!(
+                "tdb-top-created-overwrite-{round}-{}",
+                SpanId::new_random().to_hex()
+            ));
+            let mut lsm = EvalLsmStore::open(&dir, 64 * 1024 * 1024).unwrap();
+            let n = 200u64;
+            let source_of = |roll: u64| {
+                if roll.is_multiple_of(2) {
+                    ScoreSource::Human
+                } else {
+                    ScoreSource::LlmJudge
+                }
+            };
+            for i in 0..n {
+                let sc = zm_score(
+                    &format!("s{i}"),
+                    ordered_trace_id(i),
+                    source_of(next()),
+                    "alice",
+                    1_000 + i,
+                    1,
+                );
+                lsm.put_score(&sc).unwrap();
+            }
+            lsm.flush().unwrap();
+            for i in (n / 4)..n {
+                match next() % 4 {
+                    0 => {}
+                    1 => {
+                        let key =
+                            zm_score(&format!("s{i}"), ordered_trace_id(i), ScoreSource::Human, "", 0, 0)
+                                .lsm_key();
+                        lsm.delete_score(&key, 2).unwrap();
+                    }
+                    _ => {
+                        let sc = zm_score(
+                            &format!("s{i}"),
+                            ordered_trace_id(i),
+                            source_of(next()),
+                            "bob",
+                            next() % 1_000,
+                            2,
+                        );
+                        lsm.put_score(&sc).unwrap();
+                    }
+                }
+                if round % 2 == 1 && i % 50 == 49 {
+                    lsm.flush().unwrap();
+                }
+            }
+            if round % 3 == 0 {
+                lsm.flush().unwrap();
+            }
+            let filters = [
+                EvalScoreFilter::default(),
+                zm_filter(None, Some(ScoreSource::Human), None),
+                zm_filter(None, None, Some("bob")),
+            ];
+            for base in &filters {
+                for limit in [1usize, 5, 20, 300] {
+                    let mut f = base.clone();
+                    f.desc_created_at = true;
+                    f.limit = Some(limit);
+                    let got = lsm.query_scores_top_by_created_desc(&f, limit).unwrap();
+                    assert_eq!(
+                        top_ids(&got),
+                        top_reference(&lsm, &f, limit),
+                        "round {round}, filter {f:?}"
+                    );
+                }
+            }
+            drop(lsm);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// In-memory object store for the TDE upgrade tests below. Create-only puts or deletes fail
+    /// while the matching flag is set.
+    #[derive(Default)]
+    struct TdeUpgradeFaultStore {
+        inner: crate::storage::object_store::InMemoryObjectStore,
+        fail_conditional_puts: std::sync::atomic::AtomicBool,
+        fail_deletes: std::sync::atomic::AtomicBool,
+    }
+
+    impl ObjectStore for TdeUpgradeFaultStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            self.inner.put(key, data)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            if self.fail_conditional_puts.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(DbError::Storage(format!("injected put failure for '{key}'")));
+            }
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.inner.get(key)
+        }
+        fn head_size(&self, key: &str) -> Result<Option<u64>> {
+            self.inner.head_size(key)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            if self.fail_deletes.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(DbError::Storage(format!("injected delete failure for '{key}'")));
+            }
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+    }
+
+    fn tde_upgrade_score(n: u64) -> EvalScore {
+        EvalScore {
+            score_id: format!("tde-upgrade-{n}"),
+            trace_id: TraceId::new_random(),
+            span_id: None,
+            name: "quality".into(),
+            value_num: Some(0.5),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::Heuristic,
+            evaluator_version: String::new(),
+            rationale: String::new(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: 1_700_000_000_000_000_000 + n,
+            version_ns: 1_700_000_000_000_000_000 + n,
+        }
+    }
+
+    /// A plaintext store holding three scores in one SST that lives only in `store`. Returns the
+    /// store directory, the store and the SST's object key.
+    fn tde_upgrade_remote_only_store(
+        tag: &str,
+        store: &Arc<dyn ObjectStore>,
+    ) -> (PathBuf, EvalLsmStore, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "eval-tde-upgrade-{tag}-{}",
+            SpanId::new_random().to_hex()
+        ));
+        let mut lsm = EvalLsmStore::open(&dir, 64 * 1024).unwrap();
+        for n in 1..=3 {
+            lsm.put_score(&tde_upgrade_score(n)).unwrap();
+        }
+        lsm.flush().unwrap();
+        let uploaded = lsm
+            .upload_local_ssts_to_object_store(store, "tde-upgrade")
+            .unwrap();
+        assert_eq!(uploaded.len(), 1, "precondition: one flushed SST");
+        lsm.mark_ssts_published(&uploaded, Arc::clone(store)).unwrap();
+        assert!(lsm.has_attached_remote_ssts(), "precondition: the SST is remote");
+        let key = uploaded[0].0.object_key.clone();
+        (dir, lsm, key)
+    }
+
+    /// A TDE upgrade never overwrites a remote `.tsst`. The sealed copy goes to a new object key
+    /// that `LSM_MANIFEST` names, and the plaintext object keeps its bytes until the caller's
+    /// whole upgrade succeeded; then it is deleted. Scores stay readable, also after reopening
+    /// with the key.
+    #[test]
+    fn tde_upgrade_writes_remote_sst_under_new_key_and_retires_old_object() {
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let (dir, mut lsm, plain_key) = tde_upgrade_remote_only_store("new-key", &store);
+        let plain_bytes = store.get(&plain_key).unwrap();
+        let ring = KeyRing::new(1, [0x5a; 32]);
+
+        lsm.upgrade_to_tde_key_ring(ring.clone()).unwrap();
+        let keys = store.list("tde-upgrade/").unwrap();
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        let sealed_key = keys
+            .iter()
+            .find(|k| **k != plain_key)
+            .expect("a sealed copy under a new key")
+            .clone();
+        assert_eq!(
+            store.get(&plain_key).unwrap(),
+            plain_bytes,
+            "the plaintext object must keep its bytes until the whole upgrade succeeded"
+        );
+        assert_ne!(store.get(&sealed_key).unwrap(), plain_bytes);
+        let manifest = fs::read_to_string(dir.join("LSM_MANIFEST")).unwrap();
+        assert!(manifest.contains(&format!("|{sealed_key}|")), "{manifest}");
+        // No SST line names the plaintext object; the same commit records it only as held.
+        assert!(
+            manifest
+                .lines()
+                .filter(|l| l.starts_with("remote_sst=") || l.starts_with("sst="))
+                .all(|l| !l.contains(&plain_key)),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(&format!("held_remote_sst={plain_key}\n")),
+            "{manifest}"
+        );
+        assert_eq!(lsm.held_remote_deletes().to_vec(), vec![plain_key.clone()]);
+        assert_eq!(lsm.all_scores().unwrap().len(), 3);
+
+        lsm.delete_tde_retired_remote_ssts();
+        assert!(
+            !store.exists(&plain_key).unwrap(),
+            "the replaced plaintext object must be deleted after the upgrade"
+        );
+        assert!(store.exists(&sealed_key).unwrap());
+        assert!(lsm.pending_remote_deletes().is_empty());
+        assert!(lsm.held_remote_deletes().is_empty());
+        let manifest = fs::read_to_string(dir.join("LSM_MANIFEST")).unwrap();
+        assert!(!manifest.contains("retired_remote_sst="), "{manifest}");
+        assert!(!manifest.contains("held_remote_sst="), "{manifest}");
+        drop(lsm);
+
+        let mut reopened = EvalLsmStore::open_with_keyring(&dir, 64 * 1024, Some(ring)).unwrap();
+        reopened.mount_remote_ssts(&[], Arc::clone(&store)).unwrap();
+        assert_eq!(reopened.all_scores().unwrap().len(), 3);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// When the sealed copy cannot be uploaded, the upgrade fails before `LSM_MANIFEST` changes:
+    /// the plaintext object keeps its key and bytes, no sealed object is left behind, the store
+    /// keeps no key ring and its scores stay readable.
+    #[test]
+    fn tde_upgrade_failed_remote_upload_keeps_plaintext_sst_and_manifest() {
+        let faulty = Arc::new(TdeUpgradeFaultStore::default());
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        let (dir, mut lsm, plain_key) = tde_upgrade_remote_only_store("failed-put", &store);
+        let plain_bytes = store.get(&plain_key).unwrap();
+        let manifest_before = fs::read(dir.join("LSM_MANIFEST")).unwrap();
+
+        faulty
+            .fail_conditional_puts
+            .store(true, std::sync::atomic::Ordering::Release);
+        let upgraded = lsm.upgrade_to_tde_key_ring(KeyRing::new(1, [0x5a; 32]));
+        faulty
+            .fail_conditional_puts
+            .store(false, std::sync::atomic::Ordering::Release);
+        let err = upgraded.expect_err("the failed upload must fail the upgrade");
+        assert!(err.to_string().contains("injected put failure"), "{err}");
+
+        assert_eq!(
+            store.list("tde-upgrade/").unwrap(),
+            vec![plain_key.clone()],
+            "a failed upload must leave no sealed object behind"
+        );
+        assert_eq!(store.get(&plain_key).unwrap(), plain_bytes);
+        assert_eq!(fs::read(dir.join("LSM_MANIFEST")).unwrap(), manifest_before);
+        assert!(lsm.writer_key_ring().is_none(), "the failed upgrade must keep no key ring");
+        assert_eq!(lsm.all_scores().unwrap().len(), 3);
+        drop(lsm);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A create-only put that fails with an error does not show whether the object at that key
+    /// existed before. The upgrade deletes the object at the new key again only when it holds
+    /// exactly the bytes the upgrade uploaded, so an object it did not create survives.
+    #[test]
+    fn tde_upgrade_failed_create_only_put_keeps_an_object_it_did_not_create() {
+        /// Answers an armed create-only put as if another writer's object were already at the
+        /// key and the request then failed in transport, instead of a clean refusal.
+        #[derive(Default)]
+        struct ForeignObjectOnPutStore {
+            inner: crate::storage::object_store::InMemoryObjectStore,
+            armed: std::sync::atomic::AtomicBool,
+        }
+        impl ObjectStore for ForeignObjectOnPutStore {
+            fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+                self.inner.put(key, data)
+            }
+            fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+                if self.armed.load(std::sync::atomic::Ordering::Acquire) {
+                    self.inner.put(key, b"another object")?;
+                    return Err(DbError::Storage(format!("injected put failure for '{key}'")));
+                }
+                self.inner.put_if_none_match(key, data)
+            }
+            fn get(&self, key: &str) -> Result<Vec<u8>> {
+                self.inner.get(key)
+            }
+            fn head_size(&self, key: &str) -> Result<Option<u64>> {
+                self.inner.head_size(key)
+            }
+            fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+                self.inner.get_range(key, start, end_inclusive)
+            }
+            fn exists(&self, key: &str) -> Result<bool> {
+                self.inner.exists(key)
+            }
+            fn delete(&self, key: &str) -> Result<()> {
+                self.inner.delete(key)
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>> {
+                self.inner.list(prefix)
+            }
+        }
+
+        let faulty = Arc::new(ForeignObjectOnPutStore::default());
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        let (dir, mut lsm, plain_key) = tde_upgrade_remote_only_store("foreign-put", &store);
+        let plain_bytes = store.get(&plain_key).unwrap();
+
+        faulty
+            .armed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let upgraded = lsm.upgrade_to_tde_key_ring(KeyRing::new(1, [0x5a; 32]));
+        faulty
+            .armed
+            .store(false, std::sync::atomic::Ordering::Release);
+        let err = upgraded.expect_err("the failed upload must fail the upgrade");
+        assert!(err.to_string().contains("injected put failure"), "{err}");
+
+        let keys = store.list("tde-upgrade/").unwrap();
+        assert_eq!(
+            keys.len(),
+            2,
+            "an object this upgrade did not create must not be deleted: {keys:?}"
+        );
+        let other = keys
+            .iter()
+            .find(|k| **k != plain_key)
+            .expect("the other writer's object");
+        assert_eq!(store.get(other).unwrap(), b"another object".to_vec());
+        assert_eq!(store.get(&plain_key).unwrap(), plain_bytes);
+        assert!(lsm.writer_key_ring().is_none(), "the failed upgrade must keep no key ring");
+        assert_eq!(lsm.all_scores().unwrap().len(), 3);
+        drop(lsm);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// After a later step of the caller's upgrade fails, `keep_tde_retired_remote_ssts` keeps the
+    /// plaintext object. When the deletes fail after a successful upgrade, `LSM_MANIFEST` records
+    /// the keys, a reopen still knows them, and `delete_pending_remote_objects` finishes them.
+    #[test]
+    fn tde_upgrade_retired_remote_objects_kept_on_failure_and_pending_deletes_survive_reopen() {
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let (dir, mut lsm, plain_key) = tde_upgrade_remote_only_store("keep", &store);
+        lsm.upgrade_to_tde_key_ring(KeyRing::new(1, [0x5a; 32])).unwrap();
+        lsm.keep_tde_retired_remote_ssts();
+        lsm.delete_tde_retired_remote_ssts();
+        assert!(
+            store.exists(&plain_key).unwrap(),
+            "a kept plaintext object must not be deleted"
+        );
+        assert!(lsm.held_remote_deletes().is_empty());
+        let manifest = fs::read_to_string(dir.join("LSM_MANIFEST")).unwrap();
+        assert!(!manifest.contains("retired_remote_sst="), "{manifest}");
+        assert!(!manifest.contains("held_remote_sst="), "{manifest}");
+        drop(lsm);
+        let _ = fs::remove_dir_all(&dir);
+
+        let faulty = Arc::new(TdeUpgradeFaultStore::default());
+        let store: Arc<dyn ObjectStore> = faulty.clone();
+        let (dir, mut lsm, plain_key) = tde_upgrade_remote_only_store("pending", &store);
+        let ring = KeyRing::new(1, [0x5a; 32]);
+        lsm.upgrade_to_tde_key_ring(ring.clone()).unwrap();
+        faulty
+            .fail_deletes
+            .store(true, std::sync::atomic::Ordering::Release);
+        lsm.delete_tde_retired_remote_ssts();
+        faulty
+            .fail_deletes
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert!(store.exists(&plain_key).unwrap());
+        assert_eq!(lsm.pending_remote_deletes().to_vec(), vec![plain_key.clone()]);
+        let manifest = fs::read_to_string(dir.join("LSM_MANIFEST")).unwrap();
+        assert!(
+            manifest.contains(&format!("retired_remote_sst={plain_key}\n")),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("held_remote_sst="), "{manifest}");
+        drop(lsm);
+
+        let mut reopened = EvalLsmStore::open_with_keyring(&dir, 64 * 1024, Some(ring)).unwrap();
+        assert_eq!(reopened.pending_remote_deletes().to_vec(), vec![plain_key.clone()]);
+        assert!(reopened.held_remote_deletes().is_empty());
+        reopened.mount_remote_ssts(&[], Arc::clone(&store)).unwrap();
+        assert_eq!(reopened.delete_pending_remote_objects(&store).unwrap(), 0);
+        assert!(!store.exists(&plain_key).unwrap());
+        assert!(reopened.pending_remote_deletes().is_empty());
+        let manifest = fs::read_to_string(dir.join("LSM_MANIFEST")).unwrap();
+        assert!(!manifest.contains("retired_remote_sst="), "{manifest}");
+        assert_eq!(reopened.all_scores().unwrap().len(), 3);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// When the caller's upgrade stops after this store's commit and before it deletes or keeps
+    /// the replaced objects (a crash), `LSM_MANIFEST` still records the plaintext key as held. A
+    /// reopen loads it, later commits keep it, and nothing deletes the object. Once the object
+    /// is gone, `forget_missing_held_remote_ssts` drops the record.
+    #[test]
+    fn tde_upgrade_interrupted_after_commit_keeps_plaintext_keys_held_across_reopen() {
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let (dir, mut lsm, plain_key) = tde_upgrade_remote_only_store("held", &store);
+        let ring = KeyRing::new(1, [0x5a; 32]);
+        lsm.upgrade_to_tde_key_ring(ring.clone()).unwrap();
+        // Neither `delete_tde_retired_remote_ssts` nor `keep_tde_retired_remote_ssts` runs.
+        drop(lsm);
+
+        let mut reopened =
+            EvalLsmStore::open_with_keyring(&dir, 64 * 1024, Some(ring.clone())).unwrap();
+        assert_eq!(reopened.held_remote_deletes().to_vec(), vec![plain_key.clone()]);
+        assert!(reopened.pending_remote_deletes().is_empty());
+        reopened.mount_remote_ssts(&[], Arc::clone(&store)).unwrap();
+        assert_eq!(reopened.all_scores().unwrap().len(), 3);
+        // A later commit keeps the record, and nothing deletes the object.
+        reopened.put_score(&tde_upgrade_score(4)).unwrap();
+        reopened.flush().unwrap();
+        assert_eq!(reopened.delete_pending_remote_objects(&store).unwrap(), 0);
+        assert_eq!(reopened.forget_missing_held_remote_ssts(&store).unwrap(), 1);
+        assert!(store.exists(&plain_key).unwrap(), "a held object must not be deleted");
+        let manifest = fs::read_to_string(dir.join("LSM_MANIFEST")).unwrap();
+        assert!(
+            manifest.contains(&format!("held_remote_sst={plain_key}\n")),
+            "{manifest}"
+        );
+        drop(reopened);
+
+        let mut reopened = EvalLsmStore::open_with_keyring(&dir, 64 * 1024, Some(ring)).unwrap();
+        assert_eq!(reopened.held_remote_deletes().to_vec(), vec![plain_key.clone()]);
+        // After the object is removed by hand, the record is dropped.
+        store.delete(&plain_key).unwrap();
+        assert_eq!(reopened.forget_missing_held_remote_ssts(&store).unwrap(), 0);
+        assert!(reopened.held_remote_deletes().is_empty());
+        let manifest = fs::read_to_string(dir.join("LSM_MANIFEST")).unwrap();
+        assert!(!manifest.contains("held_remote_sst="), "{manifest}");
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// If only the directory sync after the `LSM_MANIFEST` rename fails, the new manifest is in
+    /// place. The upgrade returns the error but keeps the new SSTs and the sealed objects that
+    /// manifest names, and the plaintext object stays in the store, so a reopen still reads
+    /// every score.
+    #[test]
+    fn tde_upgrade_manifest_sync_failure_after_rename_keeps_sealed_objects() {
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let (dir, mut lsm, plain_key) = tde_upgrade_remote_only_store("sync-fail", &store);
+        let ring = KeyRing::new(1, [0x5a; 32]);
+
+        set_manifest_commit_fault(Some(ManifestCommitFault::AfterRename));
+        let upgraded = lsm.upgrade_to_tde_key_ring(ring.clone());
+        set_manifest_commit_fault(None);
+        let err = upgraded.expect_err("the failed directory sync must fail the upgrade");
+        assert!(
+            err.to_string().contains("injected LSM_MANIFEST commit failure"),
+            "{err}"
+        );
+
+        let keys = store.list("tde-upgrade/").unwrap();
+        assert_eq!(keys.len(), 2, "the sealed copy must be kept: {keys:?}");
+        let sealed_key = keys
+            .iter()
+            .find(|k| **k != plain_key)
+            .expect("a sealed copy under a new key")
+            .clone();
+        let manifest = fs::read_to_string(dir.join("LSM_MANIFEST")).unwrap();
+        assert!(manifest.contains(&format!("|{sealed_key}|")), "{manifest}");
+        assert!(
+            manifest.contains(&format!("held_remote_sst={plain_key}\n")),
+            "{manifest}"
+        );
+        assert!(lsm.writer_key_ring().is_some_and(KeyRing::has_master_key));
+        assert_eq!(lsm.all_scores().unwrap().len(), 3);
+
+        // The caller's upgrade failed, so it keeps the replaced object.
+        lsm.keep_tde_retired_remote_ssts();
+        assert!(store.exists(&plain_key).unwrap());
+        assert!(store.exists(&sealed_key).unwrap());
+        drop(lsm);
+
+        let mut reopened = EvalLsmStore::open_with_keyring(&dir, 64 * 1024, Some(ring)).unwrap();
+        reopened.mount_remote_ssts(&[], Arc::clone(&store)).unwrap();
+        assert_eq!(reopened.all_scores().unwrap().len(), 3);
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `delete_tde_retired_remote_ssts` deletes nothing when it cannot first record the pending
+    /// deletes in `LSM_MANIFEST`: the plaintext key stays held and the object stays in the store.
+    /// A later call, once commits work again, deletes it.
+    #[test]
+    fn tde_retired_remote_delete_keeps_keys_held_when_manifest_commit_fails() {
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let (dir, mut lsm, plain_key) = tde_upgrade_remote_only_store("delete-commit", &store);
+        lsm.upgrade_to_tde_key_ring(KeyRing::new(1, [0x5a; 32])).unwrap();
+
+        set_manifest_commit_fault(Some(ManifestCommitFault::BeforeRename));
+        lsm.delete_tde_retired_remote_ssts();
+        set_manifest_commit_fault(None);
+        assert!(
+            store.exists(&plain_key).unwrap(),
+            "nothing may be deleted before the pending deletes are recorded"
+        );
+        assert_eq!(lsm.held_remote_deletes().to_vec(), vec![plain_key.clone()]);
+        assert!(lsm.pending_remote_deletes().is_empty());
+        let manifest = fs::read_to_string(dir.join("LSM_MANIFEST")).unwrap();
+        assert!(
+            manifest.contains(&format!("held_remote_sst={plain_key}\n")),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("retired_remote_sst="), "{manifest}");
+
+        lsm.delete_tde_retired_remote_ssts();
+        assert!(!store.exists(&plain_key).unwrap());
+        assert!(lsm.held_remote_deletes().is_empty());
+        assert!(lsm.pending_remote_deletes().is_empty());
+        drop(lsm);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

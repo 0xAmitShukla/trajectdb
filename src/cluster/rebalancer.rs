@@ -121,6 +121,15 @@ pub struct ActiveMigration {
     pub cutover_epoch: u64,
     /// Last transient post-cutover roll-forward error while remaining in `RebalancePhase::Pruning`.
     pub last_error: Option<String>,
+    /// A `RegisterShard` for this migration's target was proposed and its outcome is unknown:
+    /// it may still commit, after which siblings route writes to the target. While set, neither
+    /// the operator abort nor a restart wipes the target; the migration only rolls forward.
+    pub register_outcome_unknown: bool,
+    /// Raft catalog epoch of the committed cutover, at which every roll-forward attempt raises
+    /// the shards' routing fence before the final delta and the prune. 0 when not recorded (a
+    /// migration rebuilt from the catalog, or saved by an earlier release); the roll-forward
+    /// then fences at the current catalog epoch and records it.
+    pub route_fence_epoch: u64,
 }
 
 impl ActiveMigration {
@@ -147,6 +156,8 @@ impl ActiveMigration {
             prune_source: true,
             cutover_epoch: 0,
             last_error: None,
+            register_outcome_unknown: false,
+            route_fence_epoch: 0,
         }
     }
 
@@ -156,6 +167,9 @@ impl ActiveMigration {
             "migration_id".into(),
             JsonValue::String(self.migration_id.clone()),
         );
+        if self.register_outcome_unknown {
+            m.insert("register_outcome_unknown".into(), JsonValue::Bool(true));
+        }
         m.insert("new_shard_id".into(), JsonValue::Int(self.new_shard_id as i64));
         m.insert(
             "new_endpoints".into(),
@@ -1115,6 +1129,8 @@ impl MigrationRecord {
             prune_source: true,
             cutover_epoch: 0,
             last_error: None,
+            register_outcome_unknown: false,
+            route_fence_epoch: 0,
         }
     }
 

@@ -142,7 +142,7 @@ class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
         config = self._rendered_doc(rendered, "ConfigMap", "trajectdb-config")
         key = re.search(r'(?m)^  TRAJECTDB_READER_PREFIXES: "([^"]*)"$', config)
         self.assertIsNotNone(key, "readers.enabled=true must render TRAJECTDB_READER_PREFIXES")
-        readers = self._rendered_doc(rendered, "Deployment", "trajectdb-readers")
+        readers = self._rendered_doc(rendered, "StatefulSet", "trajectdb-readers")
         self.assertRegex(
             readers,
             r"- name: TRAJECTDB_OBJECT_STORE_PREFIXES\n\s+valueFrom:\n\s+configMapKeyRef:\n"
@@ -240,6 +240,31 @@ class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
                 res = self._helm_template(*args)
                 self.assertNotEqual(res.returncode, 0, f"Expected failure for {args}")
                 self.assertIn(expected, res.stderr)
+
+    def test_multiraft_peer_auth_is_never_rendered_off_by_default(self):
+        """With TLS on, the Multi-Raft shards get mutual TLS and no workload gets the insecure
+        bind opt-out. With TLS off, Multi-Raft refuses to render unless the operator explicitly
+        sets allowInsecureBind=true, and then the shard pods carry the opt-out (and the server
+        reports peer_auth=none with a startup warning)."""
+        res = self._helm_template("--set", "tls.enabled=true", "--set", "multiRaft.enabled=true")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertNotIn("--allow-insecure-bind", res.stdout)
+        self.assertNotIn("TRAJECTDB_ALLOW_INSECURE_BIND", res.stdout)
+        shard = self._shard_statefulset(res.stdout)
+        self.assertIn("- --tls-client-ca", shard)
+        self.assertIn("TRAJECTDB_MULTI_RAFT_BIND", shard)
+
+        res = self._helm_template("--set", "tls.enabled=false", "--set", "multiRaft.enabled=true")
+        self.assertNotEqual(res.returncode, 0, "Multi-Raft without TLS or allowInsecureBind must not render")
+        self.assertIn("allowInsecureBind", res.stderr)
+
+        res = self._helm_template(
+            "--set", "tls.enabled=false",
+            "--set", "multiRaft.enabled=true",
+            "--set", "allowInsecureBind=true",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("- --allow-insecure-bind", self._shard_statefulset(res.stdout))
 
     def test_csi_opt_in_renders_cert_manager_csi_volume(self):
         res = self._helm_template(
@@ -371,6 +396,121 @@ class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
         self.assertNotIn("TRAJECTDB_S3_ENDPOINT", res.stdout)
         config = self._rendered_doc(res.stdout, "ConfigMap", "trajectdb-config")
         self.assertIn('  TRAJECTDB_S3_REGION: "us-east-1"\n', config)
+
+    def test_readers_keep_audit_ledger_on_per_pod_volumes(self):
+        """Each reader pod passes --data /data on its own claim, so its audit ledger survives a
+        restart, and claims of deleted or scaled-in pods are retained."""
+        res = self._helm_template("--set", "readers.enabled=true", "--set", "readers.hpa.enabled=true")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        readers = self._rendered_doc(res.stdout, "StatefulSet", "trajectdb-readers")
+        self.assertRegex(readers, r"(?m)^  serviceName: trajectdb-readers$")
+        self.assertRegex(readers, r"- --data\n\s+- /data\n")
+        self.assertNotIn("--audit-ephemeral", readers)
+        self.assertRegex(readers, r"- name: data\n\s+mountPath: /data\n")
+        self.assertRegex(readers, r"(?m)^  volumeClaimTemplates:\n    - metadata:\n        name: data$")
+        self.assertRegex(readers, r"whenDeleted: Retain\n\s+whenScaled: Retain\n")
+        self.assertIn('storage: "10Gi"', readers)
+        # The headless Service still selects the reader pods.
+        service = self._rendered_doc(res.stdout, "Service", "trajectdb-readers")
+        self.assertRegex(service, r"(?m)^  clusterIP: None$")
+        self.assertRegex(service, r"(?m)^    app: trajectdb-readers$")
+        # The HPA scales the StatefulSet.
+        hpa = self._rendered_doc(res.stdout, "HorizontalPodAutoscaler", "trajectdb-readers-hpa")
+        self.assertRegex(hpa, r"kind: StatefulSet\n\s+name: trajectdb-readers\n")
+        self.assertEqual(
+            [d for d in re.split(r"(?m)^---$", res.stdout)
+             if re.search(r"(?m)^kind: Deployment$", d) and re.search(r"(?m)^  name: trajectdb-readers$", d)],
+            [],
+            "readers must no longer render as a Deployment",
+        )
+
+    def test_reader_without_persistence_requires_explicit_ephemeral_audit(self):
+        res = self._helm_template("--set", "readers.enabled=true", "--set", "readers.persistence.enabled=false")
+        self.assertNotEqual(res.returncode, 0, res.stdout)
+        self.assertIn("readers.auditEphemeral=true", res.stderr)
+
+        res = self._helm_template(
+            "--set", "readers.enabled=true",
+            "--set", "readers.persistence.enabled=false",
+            "--set", "readers.auditEphemeral=true",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        readers = self._rendered_doc(res.stdout, "StatefulSet", "trajectdb-readers")
+        self.assertIn("- --audit-ephemeral", readers)
+        self.assertNotIn("volumeClaimTemplates", readers)
+        self.assertNotRegex(readers, r"- --data\n")
+
+    def test_reader_hpa_target_name_and_deprecated_alias(self):
+        """readers.hpa.targetName names the StatefulSet; the earlier targetDeploymentName is read
+        only when targetName is empty."""
+        base = ("--set", "readers.enabled=true", "--set", "readers.hpa.enabled=true")
+        for extra, expected in (
+            (("--set", "readers.hpa.targetName=custom-readers"), "custom-readers"),
+            (("--set", "readers.hpa.targetDeploymentName=legacy-readers"), "legacy-readers"),
+            (("--set", "readers.hpa.targetName=custom-readers",
+              "--set", "readers.hpa.targetDeploymentName=legacy-readers"), "custom-readers"),
+        ):
+            with self.subTest(extra=extra):
+                res = self._helm_template(*base, *extra)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                hpa = self._rendered_doc(res.stdout, "HorizontalPodAutoscaler", "trajectdb-readers-hpa")
+                self.assertRegex(hpa, rf"kind: StatefulSet\n\s+name: {expected}\n")
+
+    def test_reader_upgrade_from_deployment_keeps_service_and_selectors(self):
+        """Earlier charts rendered readers as a Deployment with the selector `app: <release>-readers`
+        behind the same headless Service. `helm upgrade` creates the StatefulSet and then deletes
+        the Deployment, so the Service, PDB and NetworkPolicy must keep selecting both sets of
+        pods by that one label, and the coordinator must keep the same reader address."""
+        res = self._helm_template("--set", "readers.enabled=true", "--set", "readers.hpa.enabled=true")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = res.stdout
+
+        # The Service keeps the name, the headless shape, the selector and the ports it had.
+        service = self._rendered_doc(out, "Service", "trajectdb-readers")
+        self.assertRegex(service, r"(?m)^  clusterIP: None$")
+        self.assertRegex(service, r"(?m)^  selector:\n    app: trajectdb-readers$")
+        self.assertRegex(service, r"- name: https\n\s+port: 4318\n\s+targetPort: 4318\n")
+        self.assertRegex(service, r"- name: health\n\s+port: 8081\n\s+targetPort: 8081\n")
+
+        # The StatefulSet selects by exactly the label the Deployment used, and its pods carry it.
+        readers = self._rendered_doc(out, "StatefulSet", "trajectdb-readers")
+        self.assertRegex(
+            readers,
+            r"(?m)^  selector:\n    matchLabels:\n      app: trajectdb-readers\n  template:$",
+        )
+        self.assertRegex(
+            readers,
+            r"(?m)^  template:\n    metadata:\n      labels:\n(?:        .*\n)*?        app: trajectdb-readers$",
+        )
+
+        # The PDB and the NetworkPolicy select the same pods.
+        pdb = self._rendered_doc(out, "PodDisruptionBudget", "trajectdb-readers-pdb")
+        self.assertRegex(pdb, r"(?m)^  selector:\n    matchLabels:\n      app: trajectdb-readers$")
+        netpol = self._rendered_doc(out, "NetworkPolicy", "trajectdb-readers-netpol")
+        self.assertRegex(netpol, r"(?m)^  podSelector:\n    matchLabels:\n      app: trajectdb-readers$")
+
+        # The coordinator still reaches readers through the Service name.
+        self.assertIn("trajectdb-readers.default.svc.cluster.local:4318", out)
+
+        # No reader Deployment is rendered, so the upgrade removes the old one.
+        self.assertEqual(
+            [d for d in re.split(r"(?m)^---$", out)
+             if re.search(r"(?m)^kind: Deployment$", d) and re.search(r"(?m)^  name: trajectdb-readers$", d)],
+            [],
+        )
+
+
+class TestReaderUpgradeNote(unittest.TestCase):
+    """The operator docs explain the move from a reader Deployment to a StatefulSet."""
+
+    def test_upgrade_note_names_the_deployment_removal(self):
+        doc = (REPO_ROOT / "docs" / "operations" / "enterprise-security.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "Upgrading from a chart that rendered readers as a Deployment removes that Deployment "
+            "and creates the StatefulSet",
+            doc,
+        )
+        self.assertIn("the reader Service keeps its name", doc)
 
 
 if __name__ == "__main__":

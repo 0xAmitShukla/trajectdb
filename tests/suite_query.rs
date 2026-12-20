@@ -3,6 +3,8 @@
 #[allow(dead_code)]
 #[path = "support/clickhouse_native.rs"]
 mod clickhouse_native;
+#[path = "support/require.rs"]
+mod require;
 
 #[path = "e2e_tra07_clickhouse_native_utf8.rs"]
 mod e2e_tra07_clickhouse_native_utf8;
@@ -78,6 +80,8 @@ mod e2e_tra364_query_url_decode;
 mod e2e_tra366_trace_media_error_codes;
 #[path = "e2e_tra367_unicode_cjk_bm25_matches.rs"]
 mod e2e_tra367_unicode_cjk_bm25_matches;
+#[path = "e2e_tra369_oidc_onboarding_timing.rs"]
+mod e2e_tra369_oidc_onboarding_timing;
 #[path = "e2e_tra377_stats_cardinality_and_eval_counts.rs"]
 mod e2e_tra377_stats_cardinality_and_eval_counts;
 #[path = "e2e_tra378_score_identity_docs.rs"]
@@ -153,6 +157,8 @@ mod eval_purge_versions;
 mod exact_rank_selection;
 #[path = "flat_boolean_filters.rs"]
 mod flat_boolean_filters;
+#[path = "function_inventory.rs"]
+mod function_inventory;
 #[path = "postgres_clickhouse_sql.rs"]
 mod postgres_clickhouse_sql;
 #[path = "query_atql.rs"]

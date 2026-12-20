@@ -1,11 +1,14 @@
 //! Measure metadata bytes per DDL, excluding initial provisioning and data files.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 use trajectdb::{
     DbConfig, TrajectDb,
+    cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup},
     codec::json::JsonValue,
     crypto::aead::{KeyRing, is_aead_envelope},
     model::ids::SpanId,
@@ -561,5 +564,406 @@ fn dropped_table_stays_dropped_when_a_crash_leaves_its_files() -> Result {
         db.query("SELECT count() FROM gone")?.rows[0][0].as_i64(),
         Some(0)
     );
+    Ok(())
+}
+
+const RENAME_CHILD_DIR_ENV: &str = "TDB_RENAME_CRASH_CHILD_DIR";
+const RENAME_CHILD_TDE_ENV: &str = "TDB_RENAME_CRASH_CHILD_TDE";
+
+fn open_rename_store(dir: &Path, tde: bool) -> Result<TrajectDb> {
+    let mut cfg = DbConfig::new(dir);
+    if tde {
+        cfg.key_ring = Some(KeyRing::new(1, [61; 32]));
+    }
+    Ok(TrajectDb::open(cfg)?)
+}
+
+/// Every file under `dir` with its bytes.
+fn file_bytes(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    if !dir.exists() {
+        return Ok(out);
+    }
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.is_dir() {
+            out.extend(file_bytes(&p)?);
+        } else {
+            out.insert(p.clone(), fs::read(&p)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Rows of `src` written by [`seed_rename_source`]: two flushed into a segment, one in the WAL.
+fn renamed_rows() -> Vec<Vec<JsonValue>> {
+    ["a", "b", "w"]
+        .iter()
+        .map(|v| vec![JsonValue::String((*v).into())])
+        .collect()
+}
+
+fn seed_rename_source(dir: &Path, tde: bool) -> Result {
+    let db = open_rename_store(dir, tde)?;
+    db.query("CREATE TABLE src (id UInt64, v String) ENGINE = MergeTree ORDER BY id")?;
+    db.query("INSERT INTO src VALUES (1, 'a'), (2, 'b')")?;
+    db.query("FLUSH")?;
+    db.query("INSERT INTO src VALUES (3, 'w')")?;
+    Ok(())
+}
+
+/// Child process of [`run_rename_until_crash`]: renames `src` to `dst` with one crash point
+/// armed. Run directly by the test harness, it does nothing.
+#[test]
+fn rename_crash_child() -> Result {
+    let Some(dir) = std::env::var_os(RENAME_CHILD_DIR_ENV) else {
+        return Ok(());
+    };
+    let tde = std::env::var(RENAME_CHILD_TDE_ENV).as_deref() == Ok("1");
+    let db = open_rename_store(Path::new(&dir), tde)?;
+    db.query("RENAME TABLE src TO dst")?;
+    Err("the armed crash point was not reached".into())
+}
+
+/// Run `RENAME TABLE src TO dst` in a child process that aborts at crash point `point`.
+fn run_rename_until_crash(dir: &Path, point: &str, tde: bool) -> Result {
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::rename_crash_child"),
+        None => "rename_crash_child".to_string(),
+    };
+    let out = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env(RENAME_CHILD_DIR_ENV, dir)
+        .env(RENAME_CHILD_TDE_ENV, if tde { "1" } else { "0" })
+        .env(trajectdb::fault_hooks::ABORT_AT_ENV, point)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains(&format!("crash point '{point}' reached")),
+        "the child must abort at '{point}' (tde={tde}); status {:?}, stderr: {stderr}",
+        out.status
+    );
+    Ok(())
+}
+
+/// A crash at `point` inside RENAME TABLE: every reopen shows all rows under the new name and
+/// none under the old one, and a retried RENAME fails without touching any file.
+fn rename_survives_crash_at(point: &str, tde: bool) -> Result {
+    let path = temp_path();
+    seed_rename_source(&path.0, tde)?;
+    run_rename_until_crash(&path.0, point, tde)?;
+    for reopen in 0..3 {
+        let db = open_rename_store(&path.0, tde)?;
+        assert_eq!(
+            db.query("SELECT v FROM dst ORDER BY id")?.rows,
+            renamed_rows(),
+            "rows under the new name after a crash at '{point}' (tde={tde}, reopen {reopen})"
+        );
+        assert!(
+            db.query("SELECT count() FROM src").is_err(),
+            "the old name must be gone after a crash at '{point}' (tde={tde})"
+        );
+    }
+    let ct_dir = path.0.join("custom_tables");
+    for leftover in ["src", "src.wal", "src.snap", ".rename-dst"] {
+        assert!(
+            !ct_dir.join(leftover).exists(),
+            "'{leftover}' must not remain after a crash at '{point}' (tde={tde})"
+        );
+    }
+    let db = open_rename_store(&path.0, tde)?;
+    let before = file_bytes(&ct_dir)?;
+    assert!(db.query("RENAME TABLE src TO dst").is_err());
+    assert_eq!(
+        file_bytes(&ct_dir)?,
+        before,
+        "a retried RENAME after a crash at '{point}' must not touch any file (tde={tde})"
+    );
+    assert_eq!(db.query("SELECT v FROM dst ORDER BY id")?.rows, renamed_rows());
+    Ok(())
+}
+
+#[test]
+fn plaintext_rename_is_finished_after_a_crash_at_every_point() -> Result {
+    for point in [
+        "rename_after_commit",
+        "rename_after_dir_move",
+        "rename_after_wal_move",
+        "rename_after_moves",
+    ] {
+        rename_survives_crash_at(point, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn encrypted_rename_is_finished_after_a_crash_at_every_point() -> Result {
+    for point in [
+        "rename_after_commit",
+        "rename_after_old_files_removed",
+        "rename_after_moves",
+    ] {
+        rename_survives_crash_at(point, true)?;
+    }
+    Ok(())
+}
+
+/// Files at the new name's paths with no catalog entry can be the moved files of an
+/// interrupted rename: RENAME fails closed, names the path and leaves the files untouched.
+#[test]
+fn rename_onto_unreferenced_files_fails_closed_and_keeps_them() -> Result {
+    let path = temp_path();
+    let db = TrajectDb::open(DbConfig::new(&path.0))?;
+    db.query("CREATE TABLE a (id UInt64, v String) ENGINE = MergeTree ORDER BY id")?;
+    db.query("INSERT INTO a VALUES (1, 'x')")?;
+    let ct_dir = path.0.join("custom_tables");
+    let rows_a = vec![vec![JsonValue::String("x".into())]];
+
+    fs::create_dir_all(ct_dir.join("b"))?;
+    fs::write(ct_dir.join("b").join("rows.bin"), b"interrupted rename")?;
+    let err = db
+        .query("RENAME TABLE a TO b")
+        .expect_err("a RENAME onto an unreferenced directory must fail closed");
+    assert!(err.to_string().contains("left untouched"), "{err}");
+    assert_eq!(fs::read(ct_dir.join("b").join("rows.bin"))?, b"interrupted rename");
+    assert_eq!(db.query("SELECT v FROM a")?.rows, rows_a);
+
+    fs::remove_dir_all(ct_dir.join("b"))?;
+    fs::write(ct_dir.join("b.wal"), b"wal bytes")?;
+    let err = db
+        .query("RENAME TABLE a TO b")
+        .expect_err("a RENAME onto an unreferenced WAL must fail closed");
+    assert!(err.to_string().contains("b.wal"), "{err}");
+    assert_eq!(fs::read(ct_dir.join("b.wal"))?, b"wal bytes");
+    assert_eq!(db.query("SELECT v FROM a")?.rows, rows_a);
+
+    fs::remove_file(ct_dir.join("b.wal"))?;
+    db.query("RENAME TABLE a TO b")?;
+    assert_eq!(db.query("SELECT v FROM b")?.rows, rows_a);
+    Ok(())
+}
+
+/// A crash after the commit, then files under the new name too (as an older release that opened
+/// the directory would write them): the open holds the table unavailable and moves or deletes
+/// nothing. Once the extra directory is moved away, the next open finishes the rename.
+#[test]
+fn files_under_both_names_hold_the_table_until_resolved() -> Result {
+    let path = temp_path();
+    seed_rename_source(&path.0, false)?;
+    run_rename_until_crash(&path.0, "rename_after_commit", false)?;
+    let ct_dir = path.0.join("custom_tables");
+    fs::create_dir_all(ct_dir.join("dst"))?;
+    fs::write(ct_dir.join("dst").join("foreign.bin"), b"written under the new name")?;
+    let before = file_bytes(&ct_dir)?;
+    for _ in 0..2 {
+        let db = open_rename_store(&path.0, false)?;
+        let err = db
+            .query("SELECT count() FROM dst")
+            .expect_err("the table must be held unavailable");
+        let msg = err.to_string();
+        assert!(msg.contains("unavailable") && msg.contains("RENAME TABLE"), "{msg}");
+        // `src`'s paths still hold the rows, and no catalog entry names `src`: creating it
+        // (which clears its paths) or renaming onto it must be refused.
+        for sql in [
+            "CREATE TABLE src (id UInt64, v String) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE IF NOT EXISTS src (id UInt64, v String) ENGINE = MergeTree ORDER BY id",
+        ] {
+            let err = db.query(sql).expect_err("CREATE TABLE onto the held old name must fail");
+            assert!(err.to_string().contains("table 'dst'"), "{sql}: {err}");
+        }
+        db.query("CREATE TABLE other (id UInt64, v String) ENGINE = MergeTree ORDER BY id")?;
+        let err = db
+            .query("RENAME TABLE other TO src")
+            .expect_err("RENAME TABLE onto the held old name must fail");
+        assert!(err.to_string().contains("table 'dst'"), "{err}");
+        db.query("DROP TABLE other")?;
+        drop(db);
+        let after = file_bytes(&ct_dir)?;
+        for (p, bytes) in &before {
+            let rel = p.strip_prefix(&ct_dir)?.to_string_lossy().into_owned();
+            if rel.starts_with("src") || rel.starts_with("dst") {
+                assert_eq!(after.get(p), Some(bytes), "{} must be untouched", p.display());
+            }
+        }
+    }
+    fs::remove_dir_all(ct_dir.join("dst"))?;
+    let db = open_rename_store(&path.0, false)?;
+    assert_eq!(db.query("SELECT v FROM dst ORDER BY id")?.rows, renamed_rows());
+    assert!(db.query("SELECT count() FROM src").is_err());
+    Ok(())
+}
+
+/// Open `db_dir` as the only voter of Multi-Raft shard 0 (log under `raft_dir`) and elect it.
+fn open_raft_replica(
+    db_dir: &Path,
+    raft_dir: &Path,
+) -> Result<(Arc<TrajectDb>, Arc<ShardRaftGroup>)> {
+    let db = Arc::new(TrajectDb::open(DbConfig::new(db_dir))?);
+    let group = ShardRaftGroup::open(ShardRaftConfig::new(
+        0,
+        1,
+        "127.0.0.1:0",
+        HashMap::new(),
+        raft_dir,
+        db.clone(),
+    ))?;
+    let _ = group.trigger_election()?;
+    Ok((db, group))
+}
+
+/// Propose `sql` as an `ExecuteDdl` log entry and wait until it is applied; returns its index.
+fn propose_ddl(group: &ShardRaftGroup, sql: &str) -> Result<u64> {
+    let (idx, term, _) = group
+        .propose_cmd_local(MultiRaftCmd::execute_ddl(0, sql.into(), None), None)?
+        .map_err(|_| "the only voter must be the leader")?;
+    group.wait_for_commit(idx, term, 1, Duration::from_secs(10))?;
+    Ok(idx)
+}
+
+/// A Multi-Raft replica stops after the RENAME TABLE entry's catalog record and before its
+/// file moves, then restarts and replays the entry. Crash points never fire inside replicated
+/// apply, so the test builds that on-disk state directly: the table's files go back under the
+/// old name and the shard's applied index goes back below the entry.
+/// - The open finishes the moves, and the replayed entry is absorbed as already applied: the
+///   rows stay under the new name and apply moves past the entry.
+/// - With files under the new name too (`both_names`), the open holds the table, the replayed
+///   entry halts apply on this replica with the unavailable-table error, no file under either
+///   name changes, and the old name cannot be created. Once the extra path is removed, the next
+///   open finishes the rename and the replay completes.
+fn raft_replay_after_crash_between_commit_and_moves(both_names: bool) -> Result {
+    let path = temp_path();
+    let db_dir = path.0.join("db");
+    let raft_dir = path.0.join("raft");
+    let ct_dir = db_dir.join("custom_tables");
+    let rename_idx;
+    {
+        let (db, group) = open_raft_replica(&db_dir, &raft_dir)?;
+        propose_ddl(&group, "CREATE TABLE src (id UInt64, v String) ENGINE = MergeTree ORDER BY id")?;
+        propose_ddl(&group, "INSERT INTO src VALUES (1, 'a'), (2, 'b'), (3, 'w')")?;
+        rename_idx = propose_ddl(&group, "RENAME TABLE src TO dst")?;
+        assert_eq!(db.query("SELECT v FROM dst ORDER BY id")?.rows, renamed_rows());
+    }
+    for (moved, original) in [("dst", "src"), ("dst.wal", "src.wal"), ("dst.snap", "src.snap")] {
+        if ct_dir.join(moved).exists() {
+            fs::rename(ct_dir.join(moved), ct_dir.join(original))?;
+        }
+    }
+    assert!(ct_dir.join("src").is_dir(), "the table directory must be back under the old name");
+    let applied_state = raft_dir.join("multi_raft").join("shard_0").join("applied_index.state");
+    fs::write(&applied_state, format!("applied_index={}\n", rename_idx - 1))?;
+
+    if both_names {
+        fs::create_dir_all(ct_dir.join("dst"))?;
+        fs::write(ct_dir.join("dst").join("foreign.bin"), b"written under the new name")?;
+        let before = file_bytes(&ct_dir)?;
+        for _ in 0..2 {
+            let (db, group) = open_raft_replica(&db_dir, &raft_dir)?;
+            let err = group
+                .apply_committed()
+                .expect_err("replaying the RENAME of a held table must halt apply on this replica");
+            let msg = err.to_string();
+            assert!(msg.contains("unavailable") && msg.contains("RENAME TABLE"), "{msg}");
+            assert_eq!(group.last_applied_index(), rename_idx - 1);
+            assert!(db.query("SELECT count() FROM dst").is_err());
+            assert!(
+                db.query("CREATE TABLE src (id UInt64, v String) ENGINE = MergeTree ORDER BY id")
+                    .is_err(),
+                "the held table's old name must not be created"
+            );
+        }
+        let after = file_bytes(&ct_dir)?;
+        for (p, bytes) in &before {
+            let rel = p.strip_prefix(&ct_dir)?.to_string_lossy().into_owned();
+            if rel.starts_with("src") || rel.starts_with("dst") {
+                assert_eq!(after.get(p), Some(bytes), "{} must be untouched", p.display());
+            }
+        }
+        fs::remove_dir_all(ct_dir.join("dst"))?;
+    }
+
+    let (db, group) = open_raft_replica(&db_dir, &raft_dir)?;
+    group.apply_committed()?;
+    assert!(
+        group.last_applied_index() >= rename_idx,
+        "apply must move past the replayed RENAME entry (both_names={both_names})"
+    );
+    assert_eq!(db.query("SELECT v FROM dst ORDER BY id")?.rows, renamed_rows());
+    assert!(db.query("SELECT count() FROM src").is_err());
+    for leftover in ["src", "src.wal", "src.snap"] {
+        assert!(
+            !ct_dir.join(leftover).exists(),
+            "'{leftover}' must not remain (both_names={both_names})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn raft_replica_finishes_a_rename_interrupted_before_its_moves_and_absorbs_the_replay() -> Result {
+    raft_replay_after_crash_between_commit_and_moves(false)
+}
+
+#[test]
+fn raft_replay_of_a_held_rename_halts_apply_until_the_paths_are_resolved() -> Result {
+    raft_replay_after_crash_between_commit_and_moves(true)
+}
+
+/// Paths under `dir` whose file name starts with `prefix`.
+fn paths_starting_with(dir: &Path, prefix: &str) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(|n| n.starts_with(prefix)) {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
+/// A migration statement runs on the replicated apply path but is not a log entry: a RENAME
+/// onto unreferenced files fails closed as a direct statement does, and moves nothing aside.
+#[test]
+fn migration_rename_onto_unreferenced_files_fails_closed() -> Result {
+    let path = temp_path();
+    let db = TrajectDb::open(DbConfig::new(&path.0))?;
+    db.query("CREATE TABLE a (id UInt64, v String) ENGINE = MergeTree ORDER BY id")?;
+    db.query("INSERT INTO a VALUES (1, 'x')")?;
+    let ct_dir = path.0.join("custom_tables");
+    fs::create_dir_all(ct_dir.join("b"))?;
+    fs::write(ct_dir.join("b").join("rows.bin"), b"interrupted rename")?;
+    let err = db
+        .query_as_role_replicated_apply("RENAME TABLE a TO b", None)
+        .expect_err("a migration RENAME onto an unreferenced directory must fail closed");
+    assert!(err.to_string().contains("left untouched"), "{err}");
+    assert_eq!(fs::read(ct_dir.join("b").join("rows.bin"))?, b"interrupted rename");
+    assert!(paths_starting_with(&ct_dir, "b.orphan.")?.is_empty());
+    assert_eq!(
+        db.query("SELECT v FROM a")?.rows,
+        vec![vec![JsonValue::String("x".into())]]
+    );
+    Ok(())
+}
+
+/// The same RENAME applied from a committed Multi-Raft entry moves the unreferenced files aside
+/// to `<path>.orphan.<unix-ns>` (never deleting them), so every voter applies the entry alike.
+#[test]
+fn raft_applied_rename_moves_unreferenced_target_files_aside() -> Result {
+    let path = temp_path();
+    let db_dir = path.0.join("db");
+    let raft_dir = path.0.join("raft");
+    let ct_dir = db_dir.join("custom_tables");
+    let (db, group) = open_raft_replica(&db_dir, &raft_dir)?;
+    propose_ddl(&group, "CREATE TABLE a (id UInt64, v String) ENGINE = MergeTree ORDER BY id")?;
+    propose_ddl(&group, "INSERT INTO a VALUES (1, 'x')")?;
+    fs::create_dir_all(ct_dir.join("b"))?;
+    fs::write(ct_dir.join("b").join("rows.bin"), b"interrupted rename")?;
+    propose_ddl(&group, "RENAME TABLE a TO b")?;
+    assert_eq!(
+        db.query("SELECT v FROM b")?.rows,
+        vec![vec![JsonValue::String("x".into())]]
+    );
+    let aside = paths_starting_with(&ct_dir, "b.orphan.")?;
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(fs::read(aside[0].join("rows.bin"))?, b"interrupted rename");
     Ok(())
 }

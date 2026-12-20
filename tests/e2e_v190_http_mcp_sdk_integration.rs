@@ -1267,6 +1267,30 @@ fn test_v190_http_04_continuous_alerts_live_sse_ssrf_and_rbac() {
     assert_eq!(st, 200, "POST /alerts/drop failed: {d2:?}");
     assert_eq!(d2.get("dropped").and_then(|v| v.as_bool()), Some(true));
 
+    // `dedup_window_secs` must be a non-negative integer; it is stored and returned with the rule.
+    let (st, _, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/alerts",
+        Some("key_alpha_admin"),
+        Some(r#"{"name":"windowed_alpha","metric":"latency_ms","condition":"GT","threshold":500.0,"dedup_window_secs":-1}"#),
+    );
+    assert_eq!(st, 400);
+    let (st, _, w) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/alerts",
+        Some("key_alpha_admin"),
+        Some(r#"{"name":"windowed_alpha","metric":"latency_ms","condition":"GT","threshold":500.0,"dedup_window_secs":300}"#),
+    );
+    assert_eq!(st, 201, "create windowed alert failed: {w:?}");
+    assert_eq!(
+        w.get("rule")
+            .and_then(|r| r.get("dedup_window_secs"))
+            .and_then(|v| v.as_i64()),
+        Some(300)
+    );
+
     srv.stop();
     let _ = fs::remove_dir_all(&dir);
 }

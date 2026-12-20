@@ -49,10 +49,9 @@ fn wait_until(timeout: Duration, desc: &str, mut cond: impl FnMut() -> bool) {
     panic!("timed out after {timeout:?} waiting for: {desc}");
 }
 
+/// True when `TDB_STRICT_SKIPS` or `TDB_REQUIRE_LIVE_PG` is set (tests/support/require.rs).
 fn require_live_pg() -> bool {
-    std::env::var("TDB_REQUIRE_LIVE_PG")
-        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
-        .unwrap_or(false)
+    crate::require::strict_var(crate::require::Capability::LivePg).is_some()
 }
 
 fn find_pg_bin(name: &str) -> Option<PathBuf> {
@@ -240,7 +239,7 @@ fn query_i64(db: &TrajectDb, sql: &str) -> i64 {
 fn test_tra252_live_pg_retype_using_and_numeric_typmod() {
     let dir = temp_dir("retype_using");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if require_live_pg() {
             panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
         }
         eprintln!("SKIPPING test_tra252_live_pg_retype_using_and_numeric_typmod: local postgres unavailable");
@@ -378,7 +377,7 @@ fn test_tra252_live_pg_retype_using_and_numeric_typmod() {
 fn test_tra252_live_pg_drop_and_readd_online_restart_and_back_to_back() {
     let dir = temp_dir("drop_readd");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if require_live_pg() {
             panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
         }
         eprintln!("SKIPPING test_tra252_live_pg_drop_and_readd: local postgres unavailable");
@@ -727,15 +726,15 @@ fn test_tra252_live_pg_buffered_update_before_retype_not_reverted() {
 
 /// `TRA-252`: back-to-back `DROP COLUMN` + `ADD COLUMN` of the same name inside ONE transaction,
 /// with a change before the DROP and one after the ADD. The change before the DROP is decoded under
-/// the old Relation and buffered with the old value; the post-DDL Relation resets the column
-/// (attnum change), and that buffered value must not be applied over the empty column at commit.
+/// the old Relation and buffered with the old value; the first Relation that shows the changed
+/// attnum re-copies the table from a snapshot that already holds the transaction's final state,
+/// so that buffered value must not be applied over the empty column at commit.
 ///
-/// Ignored while TRA-252 stays open: when PostgreSQL sends a Relation before the first change of
-/// the transaction (after a reconnect or relcache invalidation), the reset happens before the
-/// change is buffered and the pre-DROP value survives. That limit is documented in the
-/// PostgreSQL CDC guide and needs the truncate-and-recopy design. CI hit this race on one run.
+/// PostgreSQL can also send a Relation before the first change of the transaction (after a
+/// reconnect or relcache invalidation). That Relation already shows the changed attnum in the live
+/// catalog, so the re-copy happens before the change is buffered, and the change is skipped as
+/// covered by the copy: the pre-DROP value does not survive either way.
 #[test]
-#[ignore = "TRA-252 open: an early Relation before a same-transaction DROP + re-ADD keeps the pre-DROP value (documented limit)"]
 fn test_tra252_live_pg_same_tx_change_before_back_to_back_drop_readd() {
     let dir = temp_dir("same_tx_b2b");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
@@ -807,6 +806,296 @@ fn test_tra252_live_pg_same_tx_change_before_back_to_back_drop_readd() {
 
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `TRA-252`, deterministic form of the early-Relation case: the mirror is stopped while one
+/// transaction changes a row, drops and re-adds the column and changes another row. After the
+/// restart, PostgreSQL sends a Relation before that transaction's first change (the old layout),
+/// while the live catalog already shows the re-added column's new attnum. The value written
+/// before the DROP must not reach the re-added column.
+#[test]
+fn test_tra252_live_pg_restart_before_same_tx_drop_readd_relation_sent_first() {
+    let dir = temp_dir("restart_same_tx_b2b");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        eprintln!(
+            "SKIPPING test_tra252_live_pg_restart_before_same_tx_drop_readd_relation_sent_first: local postgres unavailable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    pg.exec_sql(
+        r#"
+        CREATE TABLE s_early(id int PRIMARY KEY, status text, note text);
+        INSERT INTO s_early SELECT g, 'old', '' FROM generate_series(1, 20) g;
+        CREATE PUBLICATION p_tra252_g FOR TABLE s_early;
+        "#,
+    );
+    let (db, shutdown, handle) = start_retype_mirror(
+        &pg,
+        &dir,
+        "slot_tra252_g",
+        "p_tra252_g",
+        "s_early",
+        Duration::from_millis(50),
+    );
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    drop(db);
+
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE s_early SET status = 'x' WHERE id = 5; \
+         ALTER TABLE s_early DROP COLUMN status; \
+         ALTER TABLE s_early ADD COLUMN status text; \
+         UPDATE s_early SET note = 'post' WHERE id = 1; \
+         COMMIT;",
+    );
+    pg.exec_sql("INSERT INTO s_early (id, note) VALUES (21, 'after');");
+
+    let (db, shutdown, handle) = start_retype_mirror(
+        &pg,
+        &dir,
+        "slot_tra252_g",
+        "p_tra252_g",
+        "s_early",
+        Duration::from_millis(50),
+    );
+    wait_until(Duration::from_secs(30), "post-DDL commit applied", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `s_early` FINAL WHERE `id` = 21") == 1
+    });
+    assert!(
+        !handle.is_finished(),
+        "mirror stopped unexpectedly after restarting behind a same-transaction DROP + ADD"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_early` FINAL WHERE `status` = 'x'"),
+        0,
+        "a change made before the DROP must not bring 'x' back after the re-ADD"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_early` FINAL WHERE `status` = 'old'"),
+        0,
+        "the re-added column must not resurrect 'old'"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_early` FINAL WHERE `id` = 5"),
+        1,
+        "row 5 itself must still be present"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_early` FINAL WHERE `note` = 'post'"),
+        1,
+        "the change after the ADD must be present"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The mirror restarts behind a same-transaction DROP + re-ADD, and a later transaction adds one
+/// column and drops another before the mirror resumes. The re-copy reads the live column list,
+/// and the later transaction's relation message is skipped as covered by the copy, so the
+/// destination must already match the live catalog: the added column exists and holds its
+/// copied values, and the dropped column is gone.
+#[test]
+fn test_live_pg_drop_readd_recopy_reconciles_columns_changed_after_it() {
+    let dir = temp_dir("recopy_reconcile");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        eprintln!(
+            "SKIPPING test_live_pg_drop_readd_recopy_reconciles_columns_changed_after_it: local postgres unavailable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    pg.exec_sql(
+        r#"
+        CREATE TABLE s_rec(id int PRIMARY KEY, status text, note text, gone text);
+        INSERT INTO s_rec SELECT g, 'old', '', 'g' FROM generate_series(1, 20) g;
+        CREATE PUBLICATION p_recopy_reconcile FOR TABLE s_rec;
+        "#,
+    );
+    let (db, shutdown, handle) = start_retype_mirror(
+        &pg,
+        &dir,
+        "slot_recopy_reconcile",
+        "p_recopy_reconcile",
+        "s_rec",
+        Duration::from_millis(50),
+    );
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    drop(db);
+
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE s_rec SET status = 'x' WHERE id = 5; \
+         ALTER TABLE s_rec DROP COLUMN status; \
+         ALTER TABLE s_rec ADD COLUMN status text; \
+         UPDATE s_rec SET note = 'post' WHERE id = 1; \
+         COMMIT;",
+    );
+    pg.exec_sql(
+        "BEGIN; \
+         ALTER TABLE s_rec ADD COLUMN extra text; \
+         UPDATE s_rec SET extra = 'e' WHERE id = 2; \
+         ALTER TABLE s_rec DROP COLUMN gone; \
+         COMMIT;",
+    );
+    pg.exec_sql("INSERT INTO s_rec (id, note, extra) VALUES (21, 'after', 'e21');");
+
+    let (db, shutdown, handle) = start_retype_mirror(
+        &pg,
+        &dir,
+        "slot_recopy_reconcile",
+        "p_recopy_reconcile",
+        "s_rec",
+        Duration::from_millis(50),
+    );
+    wait_until(Duration::from_secs(30), "post-DDL commits applied", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `s_rec` FINAL WHERE `id` = 21") == 1
+    });
+    assert!(
+        !handle.is_finished(),
+        "mirror stopped unexpectedly while re-copying behind a DROP + ADD and later column changes"
+    );
+    let cols: Vec<String> = db
+        .custom_tables()
+        .describe_table("s_rec")
+        .unwrap()
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    assert!(
+        cols.iter().any(|c| c == "extra"),
+        "the column PostgreSQL added after the DROP + re-ADD must exist on the destination: {cols:?}"
+    );
+    assert!(
+        !cols.iter().any(|c| c == "gone"),
+        "the column PostgreSQL dropped after the DROP + re-ADD must be gone from the destination: {cols:?}"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_rec` FINAL WHERE `extra` = 'e'"),
+        1,
+        "the copied value of the added column must be present"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_rec` FINAL WHERE `extra` = 'e21'"),
+        1,
+        "the row inserted after the column changes must carry the added column"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_rec` FINAL WHERE `status` = 'x'"),
+        0,
+        "a change made before the DROP must not bring 'x' back after the re-ADD"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A same-transaction DROP + re-ADD on one source of a destination shared through
+/// `table_route_overrides` cannot be re-copied without wiping the sibling source's rows: the
+/// mirror stops with an error naming the column and the shared destination, applies nothing of
+/// that transaction, and leaves the sibling's rows in place.
+#[test]
+fn test_live_pg_drop_readd_on_shared_destination_fails_closed() {
+    let dir = temp_dir("shared_b2b");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        eprintln!(
+            "SKIPPING test_live_pg_drop_readd_on_shared_destination_fails_closed: local postgres unavailable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    pg.exec_sql(
+        r#"
+        CREATE TABLE ev_a(id int PRIMARY KEY, status text, note text);
+        CREATE TABLE ev_b(id int PRIMARY KEY, status text, note text);
+        INSERT INTO ev_a SELECT g, 'a', '' FROM generate_series(1, 10) g;
+        INSERT INTO ev_b SELECT g, 'b', '' FROM generate_series(11, 20) g;
+        CREATE PUBLICATION p_shared_b2b FOR TABLE ev_a, ev_b;
+        "#,
+    );
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb"))).unwrap());
+    let sink = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let mut cfg = PgMirrorConfig::new(
+        "127.0.0.1",
+        pg.port,
+        "postgres",
+        &pg.user,
+        &pg.password,
+        "slot_shared_b2b",
+        "p_shared_b2b",
+        dir.join("slot_shared_b2b.pgcd"),
+    );
+    cfg.pg_tls_mode = PgTlsMode::Disable;
+    cfg.network_policy = NetworkEndpointPolicy {
+        allow_private_endpoints_for_test: true,
+    };
+    cfg.tables = vec!["public.ev_a".into(), "public.ev_b".into()];
+    cfg.table_route_overrides
+        .insert("public.ev_a".into(), "ev_shared".into());
+    cfg.table_route_overrides
+        .insert("public.ev_b".into(), "ev_shared".into());
+    cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+    cfg.flush_interval = Duration::from_millis(50);
+    cfg.flush_max_rows = 1_000_000;
+    cfg.status_interval = Duration::from_millis(250);
+    let runner = Arc::new(PgMirrorRunner::new(cfg, sink).unwrap());
+    let metrics = runner.metrics();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let runner_bg = Arc::clone(&runner);
+    let shutdown_bg = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || runner_bg.run_until_shutdown(shutdown_bg));
+    wait_until(Duration::from_secs(20), "initial snapshot complete", || {
+        metrics.snapshot_complete.load(Ordering::Acquire)
+    });
+    pg.exec_sql("UPDATE ev_a SET note = 'prime' WHERE id = 1;");
+    wait_until(Duration::from_secs(30), "prime row replicated", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `ev_shared` FINAL WHERE `note` = 'prime'") == 1
+    });
+    assert!(!handle.is_finished(), "mirror stopped while priming ev_a");
+
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE ev_a SET status = 'x' WHERE id = 5; \
+         ALTER TABLE ev_a DROP COLUMN status; \
+         ALTER TABLE ev_a ADD COLUMN status text; \
+         UPDATE ev_a SET note = 'post' WHERE id = 2; \
+         COMMIT;",
+    );
+    wait_until(Duration::from_secs(30), "mirror stops on the shared destination", || {
+        handle.is_finished()
+    });
+    shutdown.store(true, Ordering::Release);
+    let err = handle
+        .join()
+        .unwrap()
+        .expect_err("a DROP + re-ADD on a shared destination must stop the mirror");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("public.ev_a.status")
+            && msg.contains("shared destination")
+            && msg.contains("ev_shared"),
+        "the error must name the column and the shared destination: {msg}"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `ev_shared` FINAL WHERE `status` = 'b'"),
+        10,
+        "the sibling source's rows must not be truncated"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `ev_shared` FINAL WHERE `status` = 'x'"),
+        0,
+        "nothing of the refused transaction may be applied"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -898,7 +1187,7 @@ fn test_tra252_live_pg_same_tx_change_before_drop_change_readd() {
 fn test_live_pg_retype_using_and_drop_readd_buffered_batch_race() {
     let dir = temp_dir("buffered_batch_race");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if require_live_pg() {
             panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
         }
         eprintln!("SKIPPING buffered_batch_race: local postgres unavailable");

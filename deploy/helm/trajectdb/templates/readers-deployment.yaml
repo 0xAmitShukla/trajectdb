@@ -1,6 +1,15 @@
 {{- if .Values.readers.enabled }}
 {{- include "trajectdb.validateMeshTls" . -}}
 {{- $full := include "trajectdb.fullname" . -}}
+{{- /* Each reader keeps its audit ledger under --data /data on its own volume. The ledger takes
+       an exclusive per-process lock, so readers cannot share one volume. Without persistence the
+       ledger lives in the pod's /tmp emptyDir and is lost with the pod, which the operator must
+       accept explicitly with readers.auditEphemeral. */}}
+{{- $persistence := .Values.readers.persistence | default dict -}}
+{{- $readerPersist := dig "enabled" true $persistence -}}
+{{- if and (not $readerPersist) (not .Values.readers.auditEphemeral) -}}
+{{- fail "readers.persistence.enabled=false keeps each reader's audit ledger in a pod emptyDir that is lost on restart; set readers.auditEphemeral=true to accept that, or keep readers.persistence.enabled=true" -}}
+{{- end -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -28,7 +37,7 @@ spec:
       targetPort: 8081
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: {{ $full }}-readers
   namespace: {{ .Release.Namespace }}
@@ -38,6 +47,14 @@ metadata:
     app.kubernetes.io/component: cold-readers
 spec:
   replicas: {{ .Values.readers.replicas }}
+  serviceName: {{ $full }}-readers
+  podManagementPolicy: Parallel
+  {{- if $readerPersist }}
+  # Keep the audit ledgers of deleted or scaled-in readers for the operator.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  {{- end }}
   selector:
     matchLabels:
       app: {{ $full }}-readers
@@ -99,6 +116,17 @@ spec:
                 configMapKeyRef:
                   name: {{ $full }}-config
                   key: TRAJECTDB_READER_PREFIXES
+            {{- if and .Values.allowInsecureBind (not .Values.tls.enabled) (not .Values.auth.enabled) }}
+            {{- /* The coordinator calls each reader by pod IP from the headless Service and sends that
+                   IP as Host, so an unauthenticated reader must also accept its own pod IP (IPv4 and
+                   bracketed IPv6 forms). This replaces the ConfigMap value for reader pods only. */}}
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: TRAJECTDB_ALLOWED_HOSTS
+              value: {{ printf "%s,$(POD_IP):4318,[$(POD_IP)]:4318" (include "trajectdb.inClusterHosts" .) | quote }}
+            {{- end }}
             {{- if .Values.clickhouseTcp.enabled }}
             - name: TRAJECTDB_CLICKHOUSE_TCP_PORT
               value: {{ .Values.clickhouseTcp.port | default 9000 | quote }}
@@ -109,6 +137,12 @@ spec:
             - 0.0.0.0:4318
             - --health-bind
             - 0.0.0.0:8081
+            {{- if $readerPersist }}
+            - --data
+            - /data
+            {{- else }}
+            - --audit-ephemeral
+            {{- end }}
             - --workers
             - {{ .Values.readers.workers | default 16 | quote }}
             {{- if and (not .Values.tls.enabled) .Values.allowInsecureBind }}
@@ -207,6 +241,10 @@ spec:
             {{- end }}
             - name: tmp
               mountPath: /tmp
+            {{- if $readerPersist }}
+            - name: data
+              mountPath: /data
+            {{- end }}
       volumes:
         {{- if .Values.objectStore.caSecret }}
         {{- include "trajectdb.objectStoreCaVolume" . | nindent 8 }}
@@ -231,4 +269,20 @@ spec:
         {{- end }}
         - name: tmp
           emptyDir: {}
+  {{- if $readerPersist }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          app: {{ $full }}-readers
+          app.kubernetes.io/component: cold-readers
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with (dig "storageClass" "" $persistence) }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ dig "size" "10Gi" $persistence | quote }}
+  {{- end }}
 {{- end }}

@@ -134,7 +134,7 @@ helm template trajectdb-sandbox deploy/helm/trajectdb \
   -f deploy/k8s-sandbox/trajectdb-values-sandbox.yaml > /dev/null
 kubectl kustomize deploy/k8s-sandbox > /dev/null
 
-# 2. Verify you are on a staging or local `kind` kube-context (NEVER production!)
+# 2. Verify you are on a staging or local `kind` kube-context (never production)
 kubectl config current-context
 
 # 3. Apply namespace, NetworkPolicy, ResourceQuota, ClickHouse sandbox, and Job definitions
@@ -149,7 +149,7 @@ kubectl -n trajectdb-sandbox create configmap trajectdb-sandbox-harness \
   --from-file=run_full_sandbox_validation.py=deploy/sandbox/run_full_sandbox_validation.py \
   --dry-run=client -o yaml | kubectl apply -f -
 
-# 5. Provision ephemeral sandbox-only credentials (never copy production secrets!)
+# 5. Provision ephemeral sandbox-only credentials (never copy production secrets)
 #    TLS, mesh and Raft Secrets and IAM bindings: follow the Helm Secret inventory below.
 SANDBOX_ADMIN_KEY="tdb_sandbox_$(openssl rand -hex 16)"
 SANDBOX_KMS_KEY="$(openssl rand -hex 32)"

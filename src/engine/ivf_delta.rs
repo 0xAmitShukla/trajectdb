@@ -1,0 +1,572 @@
+//! Live span vectors that the attached IVF (`.tivf`) index cannot return.
+//!
+//! An admin-built `.tivf` holds one vector per span ID. A last-write-wins update masks the
+//! indexed (old) vector, and compaction can later drop it from the file, so the span's new
+//! vector is missing from IVF results until the next build. The new vector is in the in-memory
+//! HNSW index, so the IVF search APIs score these IDs exactly from there and merge them in, the
+//! way a segment-based vector store searches its growing segment by brute force.
+//!
+//! An ID is kept while HNSW holds a full-precision vector for it, or while a dimension-mismatched
+//! explicit vector is held in the sidecar map. Deletes remove spans from HNSW and both delta stores,
+//! so a deleted span is never returned through them. That includes a span whose ID a linked voice
+//! turn, media asset or computer action still names: HNSW can keep that record's vector under the
+//! ID, so the delete paths drop the ID here themselves (`forget`, `forget_erased`). The set and
+//! sidecar are held in memory and filled as updates with an explicit embedding are indexed while
+//! an IVF index is attached; they are not rebuilt after a restart or a remote reattach (the next
+//! IVF build covers those spans again).
+//!
+//! Scoring is bounded per search: at most `MAX_IVF_DELTA_IDS` distances, with the query
+//! prepared once and no allocation per ID, keeping only the best `limit` hits.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+use super::pack_ivf_id;
+use crate::model::ids::{SpanId, TraceId};
+use crate::storage::ivf_vector::IvfVectorIndex;
+use crate::storage::vector::{HnswIndex, VectorHit};
+
+/// Most IDs kept. Updates past it stay out of IVF results until the next `.tivf` build.
+pub(super) const MAX_IVF_DELTA_IDS: usize = 50_000;
+
+fn unpack(id: &[u8; 24]) -> (TraceId, SpanId) {
+    let mut trace = [0u8; 16];
+    trace.copy_from_slice(&id[..16]);
+    let mut span = [0u8; 8];
+    span.copy_from_slice(&id[16..]);
+    (TraceId(trace), SpanId(span))
+}
+
+/// Record `(trace_id, span_id)` after its explicit embedding was indexed, when the attached IVF
+/// index masks that ID (the indexed vector is an older version).
+pub(super) fn note_indexed(
+    delta: &mut HashSet<[u8; 24]>,
+    delta_vectors: &mut HashMap<[u8; 24], Vec<f32>>,
+    ivf: Option<&IvfVectorIndex>,
+    hnsw_dim: usize,
+    trace_id: TraceId,
+    span_id: SpanId,
+    vector: &[f32],
+) {
+    if let Some(ivf) = ivf
+        && ivf.dim() == vector.len()
+        && ivf.is_deleted(trace_id, span_id)
+    {
+        let id = pack_ivf_id(trace_id, span_id);
+        // The cap limits new IDs, not updates to an ID already being tracked. In particular, a
+        // dimension-mismatched sidecar vector must continue to follow the span's latest update
+        // after the delta reaches its cap.
+        if delta.contains(&id) || delta.len() < MAX_IVF_DELTA_IDS {
+            delta.insert(id);
+            // HNSW cannot hold an explicit vector whose dimension differs from its configured
+            // dimension. Keep the current vector beside the delta in that case so IVF search still
+            // scores it without changing HNSW's dimension or its persisted format.
+            if ivf.dim() != hnsw_dim {
+                delta_vectors.insert(id, vector.to_vec());
+            }
+        }
+    }
+}
+
+/// Drop IDs whose vector left HNSW (a delete, or the first half of an update).
+pub(super) fn forget(delta: &mut HashSet<[u8; 24]>, ids: &[(TraceId, SpanId)]) {
+    if delta.is_empty() {
+        return;
+    }
+    for &(trace_id, span_id) in ids {
+        delta.remove(&pack_ivf_id(trace_id, span_id));
+    }
+}
+
+/// Drop the IDs a delete, purge or expiry erased: the packed `ids` and every ID of the erased
+/// `traces`. Called before `retain`, which sees only whether HNSW still holds a vector under an
+/// ID; a linked record of an erased span can keep one there.
+pub(super) fn forget_erased(
+    delta: &mut HashSet<[u8; 24]>,
+    ids: &HashSet<[u8; 24]>,
+    traces: &HashSet<TraceId>,
+) {
+    if delta.is_empty() || (ids.is_empty() && traces.is_empty()) {
+        return;
+    }
+    delta.retain(|id| !ids.contains(id) && !traces.contains(&unpack(id).0));
+}
+
+/// Drop excluded IDs and traces from both delta stores before retaining them against a new IVF
+/// index. The sidecar needs the same filtering as `delta`: HNSW can still hold a linked record's
+/// vector under an erased span ID, and `retain_with_vectors` cannot distinguish that vector from a
+/// live update on its own.
+pub(super) fn forget_excluded_with_vectors(
+    delta: &mut HashSet<[u8; 24]>,
+    delta_vectors: &mut HashMap<[u8; 24], Vec<f32>>,
+    ids: &HashSet<[u8; 24]>,
+    traces: &HashSet<TraceId>,
+) {
+    forget_erased(delta, ids, traces);
+    delta_vectors.retain(|id, _| delta.contains(id));
+}
+
+/// The IDs of `delta` to keep once `hnsw` and the attached IVF index (`ivf`) replace the
+/// previous ones: those HNSW still holds a full-precision vector for, when an IVF index of
+/// HNSW's dimension is attached. With `masked_only`, also only those `ivf` masks (a freshly
+/// built index holds current vectors for every ID it does not mask).
+pub(super) fn retain(
+    delta: HashSet<[u8; 24]>,
+    ivf: Option<&IvfVectorIndex>,
+    hnsw: &HnswIndex,
+    masked_only: bool,
+) -> HashSet<[u8; 24]> {
+    let Some(ivf) = ivf else {
+        return HashSet::new();
+    };
+    if ivf.dim() != hnsw.dim() {
+        return HashSet::new();
+    }
+    delta
+        .into_iter()
+        .filter(|id| {
+            let (trace_id, span_id) = unpack(id);
+            hnsw.get_exact_vector_for_span(trace_id, span_id).is_some()
+                && (!masked_only || ivf.is_deleted(trace_id, span_id))
+        })
+        .collect()
+}
+
+/// The IVF delta IDs and the explicit vectors kept for IDs whose width differs from HNSW.
+pub(super) type DeltaWithVectors = (HashSet<[u8; 24]>, HashMap<[u8; 24], Vec<f32>>);
+
+/// Retain both HNSW-backed and dimension-mismatched explicit-vector deltas after an IVF swap.
+pub(super) fn retain_with_vectors(
+    delta: HashSet<[u8; 24]>,
+    delta_vectors: HashMap<[u8; 24], Vec<f32>>,
+    ivf: Option<&IvfVectorIndex>,
+    hnsw: &HnswIndex,
+    masked_only: bool,
+) -> DeltaWithVectors {
+    let Some(ivf) = ivf else {
+        return (HashSet::new(), HashMap::new());
+    };
+    let mut kept = retain(delta, Some(ivf), hnsw, masked_only);
+    let mut kept_vectors = HashMap::new();
+    for (id, vector) in delta_vectors {
+        let (trace_id, span_id) = unpack(&id);
+        if vector.len() == ivf.dim()
+            && (!masked_only || ivf.is_deleted(trace_id, span_id))
+        {
+            kept.insert(id);
+            kept_vectors.insert(id, vector);
+        }
+    }
+    (kept, kept_vectors)
+}
+
+/// Remove erased IDs from both IVF delta stores before retaining entries across a secondary-index
+/// rebuild. A linked multimodal row can leave an erased span ID in HNSW, so filtering the delta
+/// alone is not enough to keep its sidecar vector from becoming searchable again.
+pub(super) fn retain_after_rebuild(
+    mut delta: HashSet<[u8; 24]>,
+    mut delta_vectors: HashMap<[u8; 24], Vec<f32>>,
+    explicit_excluded_ids: &HashSet<[u8; 24]>,
+    excluded_traces: &HashSet<TraceId>,
+    ivf: Option<&IvfVectorIndex>,
+    hnsw: &HnswIndex,
+    masked_only: bool,
+) -> DeltaWithVectors {
+    forget_excluded_with_vectors(
+        &mut delta,
+        &mut delta_vectors,
+        explicit_excluded_ids,
+        excluded_traces,
+    );
+    retain_with_vectors(delta, delta_vectors, ivf, hnsw, masked_only)
+}
+
+/// IVF result order: distance, then trace ID, then span ID.
+fn cmp_hits(a: &VectorHit, b: &VectorHit) -> Ordering {
+    a.distance
+        .total_cmp(&b.distance)
+        .then_with(|| a.trace_id.0.cmp(&b.trace_id.0))
+        .then_with(|| a.span_id.0.cmp(&b.span_id.0))
+}
+
+/// A hit ordered by `cmp_hits`, so a max-heap keeps the worst of the best hits on top.
+struct Ranked(VectorHit);
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        cmp_hits(&self.0, &other.0) == Ordering::Equal
+    }
+}
+
+impl Eq for Ranked {}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Ranked {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_hits(&self.0, &other.0)
+    }
+}
+
+/// The best `limit` exact hits for the IDs of `delta`, scored by `distance` (returning
+/// `(distance, similarity)`) on HNSW's full-precision vector, in IVF result order. IDs HNSW no
+/// longer holds are skipped. At most `limit` hits are held while scoring, and the result does
+/// not depend on the set's iteration order. Production scoring uses `hits_with_vectors`; this
+/// form stays for the unit tests that pin the ordering contract.
+#[cfg(test)]
+pub(super) fn hits(
+    delta: &HashSet<[u8; 24]>,
+    hnsw: &HnswIndex,
+    limit: usize,
+    distance: impl FnMut(&[f32]) -> Option<(f32, f32)>,
+) -> Vec<VectorHit> {
+    hits_with_vectors(delta, &HashMap::new(), hnsw, limit, distance)
+}
+
+/// Like [`hits`], also scoring explicit vectors whose dimension does not match HNSW's.
+pub(super) fn hits_with_vectors(
+    delta: &HashSet<[u8; 24]>,
+    delta_vectors: &HashMap<[u8; 24], Vec<f32>>,
+    hnsw: &HnswIndex,
+    limit: usize,
+    mut distance: impl FnMut(&[f32]) -> Option<(f32, f32)>,
+) -> Vec<VectorHit> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut best: BinaryHeap<Ranked> =
+        BinaryHeap::with_capacity(limit.min(delta.len()).saturating_add(1));
+    for id in delta {
+        let (trace_id, span_id) = unpack(id);
+        let vector = delta_vectors
+            .get(id)
+            .map(Vec::as_slice)
+            .or_else(|| hnsw.get_exact_vector_for_span(trace_id, span_id));
+        if let Some(vector) = vector
+            && let Some((dist, similarity)) = distance(vector)
+        {
+            let hit = VectorHit {
+                node_id: u32::MAX,
+                trace_id,
+                span_id,
+                distance: dist,
+                similarity,
+            };
+            if best.len() < limit {
+                best.push(Ranked(hit));
+            } else if best
+                .peek()
+                .is_some_and(|worst| cmp_hits(&hit, &worst.0) == Ordering::Less)
+            {
+                best.pop();
+                best.push(Ranked(hit));
+            }
+        }
+    }
+    let mut out: Vec<VectorHit> = best.into_iter().map(|r| r.0).collect();
+    out.sort_by(cmp_hits);
+    out
+}
+
+/// Merge IVF hits with delta hits into the best `k`. A delta hit replaces an IVF hit for the
+/// same ID, since the delta holds the span's current vector.
+pub(super) fn merge(ivf_hits: Vec<VectorHit>, delta_hits: Vec<VectorHit>, k: usize) -> Vec<VectorHit> {
+    if delta_hits.is_empty() {
+        return ivf_hits;
+    }
+    let ids: HashSet<[u8; 24]> = delta_hits
+        .iter()
+        .map(|h| pack_ivf_id(h.trace_id, h.span_id))
+        .collect();
+    let mut out: Vec<VectorHit> = ivf_hits
+        .into_iter()
+        .filter(|h| !ids.contains(&pack_ivf_id(h.trace_id, h.span_id)))
+        .chain(delta_hits)
+        .collect();
+    out.sort_by(cmp_hits);
+    out.truncate(k);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::ivf_vector::{IvfBuildConfig, IvfVectorItem};
+    use crate::storage::vector::DistanceMetric;
+
+    fn id(n: u8) -> (TraceId, SpanId) {
+        (TraceId([n; 16]), SpanId([n; 8]))
+    }
+
+    fn hit(n: u8, distance: f32) -> VectorHit {
+        let (trace_id, span_id) = id(n);
+        VectorHit {
+            node_id: n as u32,
+            trace_id,
+            span_id,
+            distance,
+            similarity: 1.0 - distance,
+        }
+    }
+
+    #[test]
+    fn forget_removes_only_named_ids() {
+        let mut delta: HashSet<[u8; 24]> = [1u8, 2, 3]
+            .iter()
+            .map(|&n| pack_ivf_id(id(n).0, id(n).1))
+            .collect();
+        forget(&mut delta, &[id(2), id(9)]);
+        let mut left: Vec<[u8; 24]> = delta.into_iter().collect();
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            vec![pack_ivf_id(id(1).0, id(1).1), pack_ivf_id(id(3).0, id(3).1)]
+        );
+    }
+
+    #[test]
+    fn hits_score_only_ids_hnsw_still_holds() {
+        let mut hnsw = HnswIndex::new(2, DistanceMetric::Cosine);
+        let (t1, s1) = id(1);
+        let (t2, s2) = id(2);
+        hnsw.insert(t1, s1, &[1.0, 0.0]);
+        hnsw.insert(t2, s2, &[0.0, 1.0]);
+        // A deleted span leaves HNSW; the delta must not return it.
+        assert!(hnsw.remove(t2, s2));
+        let delta: HashSet<[u8; 24]> =
+            [pack_ivf_id(t1, s1), pack_ivf_id(t2, s2)].into_iter().collect();
+        let got = hits(&delta, &hnsw, 10, |v| Some((1.0 - v[0], v[0])));
+        assert_eq!(got.len(), 1);
+        assert!(got[0].trace_id == t1 && got[0].span_id == s1);
+        assert!(got[0].distance.abs() < 1e-6);
+        assert_eq!(got[0].node_id, u32::MAX);
+    }
+
+    #[test]
+    fn hits_keep_only_the_best_limit_in_order() {
+        let mut hnsw = HnswIndex::new(2, DistanceMetric::Cosine);
+        let mut delta = HashSet::new();
+        for n in 1u8..=6 {
+            let (t, s) = id(n);
+            // The first component is the distance the closure reports: 0.6, 0.5, ..., 0.1.
+            hnsw.insert(t, s, &[0.1 * f32::from(7 - n), 1.0]);
+            delta.insert(pack_ivf_id(t, s));
+        }
+        let mut scored = 0usize;
+        let got = hits(&delta, &hnsw, 3, |v| {
+            scored += 1;
+            Some((v[0], 1.0 - v[0]))
+        });
+        assert_eq!(scored, 6, "every ID is scored once");
+        let order: Vec<u8> = got.iter().map(|h| h.trace_id.0[0]).collect();
+        assert_eq!(order, vec![6, 5, 4], "only the 3 nearest, nearest first");
+        assert!(hits(&delta, &hnsw, 0, |v| Some((v[0], 0.0))).is_empty());
+    }
+
+    #[test]
+    fn hits_score_dimension_mismatched_explicit_vector() {
+        let hnsw = HnswIndex::new(128, DistanceMetric::Cosine);
+        let (trace_id, span_id) = id(8);
+        let packed = pack_ivf_id(trace_id, span_id);
+        let delta = HashSet::from([packed]);
+        let vectors = HashMap::from([(packed, vec![0.0, 1.0, 0.0, 0.0])]);
+        let got = hits_with_vectors(&delta, &vectors, &hnsw, 1, |v| {
+            Some((1.0 - v[1], v[1]))
+        });
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].span_id, span_id);
+        assert!(got[0].distance.abs() < 1e-6);
+    }
+
+    #[test]
+    fn tracked_sidecar_vector_updates_after_delta_cap() {
+        let (trace_id, span_id) = id(8);
+        let path = std::env::temp_dir().join(format!(
+            "ivf_delta_cap_{}.tivf",
+            SpanId::new_random().to_hex()
+        ));
+        let ivf = IvfVectorIndex::build_and_save(
+            &[IvfVectorItem {
+                trace_id,
+                span_id,
+                tenant_id: String::new(),
+                vector: vec![1.0, 0.0],
+            }],
+            &IvfBuildConfig {
+                dim: 2,
+                metric: DistanceMetric::Cosine,
+                nlist: 1,
+                ..IvfBuildConfig::default()
+            },
+            &path,
+        )
+        .expect("build test IVF index");
+        ivf.mark_deleted(&[(trace_id, span_id)]);
+
+        let packed = pack_ivf_id(trace_id, span_id);
+        let mut delta = HashSet::with_capacity(MAX_IVF_DELTA_IDS);
+        for n in 0..(MAX_IVF_DELTA_IDS - 1) {
+            let mut filler = [0u8; 24];
+            filler[..8].copy_from_slice(&(n as u64).to_le_bytes());
+            delta.insert(filler);
+        }
+        delta.insert(packed);
+        assert_eq!(delta.len(), MAX_IVF_DELTA_IDS);
+        let mut vectors = HashMap::new();
+        note_indexed(
+            &mut delta,
+            &mut vectors,
+            Some(&ivf),
+            128,
+            trace_id,
+            span_id,
+            &[0.1, 0.2],
+        );
+        note_indexed(
+            &mut delta,
+            &mut vectors,
+            Some(&ivf),
+            128,
+            trace_id,
+            span_id,
+            &[0.3, 0.4],
+        );
+        assert_eq!(vectors.get(&packed), Some(&vec![0.3, 0.4]));
+
+        drop(ivf);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn rebuild_retains_mismatched_sidecar_and_drops_erased_id_and_trace_sidecars() {
+        let (trace_id, span_id) = id(9);
+        let erased_id = pack_ivf_id(id(10).0, id(10).1);
+        let erased_trace_id = pack_ivf_id(id(11).0, id(11).1);
+        let path = std::env::temp_dir().join(format!(
+            "ivf_delta_rebuild_{}.tivf",
+            SpanId::new_random().to_hex()
+        ));
+        let ivf = IvfVectorIndex::build_and_save(
+            &[IvfVectorItem {
+                trace_id,
+                span_id,
+                tenant_id: String::new(),
+                vector: vec![1.0, 0.0],
+            }],
+            &IvfBuildConfig {
+                dim: 2,
+                metric: DistanceMetric::Cosine,
+                nlist: 1,
+                ..IvfBuildConfig::default()
+            },
+            &path,
+        )
+        .expect("build test IVF index");
+        let kept_id = pack_ivf_id(trace_id, span_id);
+        let delta = HashSet::from([kept_id, erased_id, erased_trace_id]);
+        let vectors = HashMap::from([
+            (kept_id, vec![0.1, 0.2]),
+            (erased_id, vec![0.3, 0.4]),
+            (erased_trace_id, vec![0.5, 0.6]),
+        ]);
+        let hnsw = HnswIndex::new(128, DistanceMetric::Cosine);
+        let (kept_delta, kept_vectors) = retain_after_rebuild(
+            delta,
+            vectors,
+            &HashSet::from([erased_id]),
+            &HashSet::from([id(11).0]),
+            Some(&ivf),
+            &hnsw,
+            false,
+        );
+        assert_eq!(kept_delta, HashSet::from([kept_id]));
+        assert_eq!(kept_vectors.get(&kept_id), Some(&vec![0.1, 0.2]));
+        assert!(!kept_vectors.contains_key(&erased_id));
+        assert!(!kept_vectors.contains_key(&erased_trace_id));
+        assert_eq!(
+            hits_with_vectors(&kept_delta, &kept_vectors, &hnsw, 1, |v| {
+                Some((v[0], v[1]))
+            })
+            .len(),
+            1,
+            "the mismatched vector remains searchable after rebuild"
+        );
+
+        drop(ivf);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn forget_erased_drops_named_ids_and_erased_traces_only() {
+        let mut delta: HashSet<[u8; 24]> = [1u8, 2, 3, 4]
+            .iter()
+            .map(|&n| pack_ivf_id(id(n).0, id(n).1))
+            .collect();
+        let ids: HashSet<[u8; 24]> = [pack_ivf_id(id(1).0, id(1).1)].into_iter().collect();
+        let traces: HashSet<TraceId> = [id(3).0].into_iter().collect();
+        forget_erased(&mut delta, &ids, &traces);
+        let mut left: Vec<[u8; 24]> = delta.into_iter().collect();
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            vec![pack_ivf_id(id(2).0, id(2).1), pack_ivf_id(id(4).0, id(4).1)]
+        );
+    }
+
+    /// A deleted span whose ID a linked voice turn still names: the rebuilt HNSW holds the voice
+    /// turn's vector under that ID, so `retain` alone would keep it. Forgetting the erased IDs
+    /// first leaves it out.
+    #[test]
+    fn erased_id_with_linked_vector_is_not_retained() {
+        let mut hnsw = HnswIndex::new(2, DistanceMetric::Cosine);
+        let (t, s) = id(7);
+        hnsw.insert(t, s, &[0.0, 1.0]);
+        let mut delta: HashSet<[u8; 24]> = [pack_ivf_id(t, s)].into_iter().collect();
+        let erased: HashSet<[u8; 24]> = delta.clone();
+        forget_erased(&mut delta, &erased, &HashSet::new());
+        assert!(delta.is_empty());
+        assert!(hits(&delta, &hnsw, 10, |v| Some((v[0], 1.0 - v[0]))).is_empty());
+    }
+
+    #[test]
+    fn excluded_ids_and_traces_drop_sidecar_vectors() {
+        let kept = pack_ivf_id(id(1).0, id(1).1);
+        let excluded_id = pack_ivf_id(id(2).0, id(2).1);
+        let excluded_trace = pack_ivf_id(id(3).0, id(3).1);
+        let mut delta = HashSet::from([kept, excluded_id, excluded_trace]);
+        let mut vectors = HashMap::from([
+            (kept, vec![1.0, 0.0]),
+            (excluded_id, vec![0.0, 1.0]),
+            (excluded_trace, vec![0.5, 0.5]),
+        ]);
+        let ids = HashSet::from([excluded_id]);
+        let traces = HashSet::from([id(3).0]);
+
+        forget_excluded_with_vectors(&mut delta, &mut vectors, &ids, &traces);
+
+        assert_eq!(delta, HashSet::from([kept]));
+        assert_eq!(vectors, HashMap::from([(kept, vec![1.0, 0.0])]));
+    }
+
+    #[test]
+    fn merge_prefers_delta_hit_and_keeps_best_k() {
+        let ivf_hits = vec![hit(1, 0.1), hit(2, 0.3), hit(3, 0.5)];
+        // ID 2 also comes from the delta with its current vector.
+        let delta_hits = vec![hit(2, 0.05), hit(4, 0.2)];
+        let got = merge(ivf_hits, delta_hits, 3);
+        let order: Vec<u8> = got.iter().map(|h| h.trace_id.0[0]).collect();
+        assert_eq!(order, vec![2, 1, 4]);
+        assert!((got[0].distance - 0.05).abs() < 1e-6, "the delta distance replaces the IVF one");
+    }
+
+    #[test]
+    fn merge_without_delta_hits_returns_ivf_hits_unchanged() {
+        let ivf_hits = vec![hit(1, 0.1), hit(2, 0.3)];
+        let got = merge(ivf_hits, Vec::new(), 1);
+        assert_eq!(got.len(), 2, "IVF hits are already cut to k by the index");
+    }
+}

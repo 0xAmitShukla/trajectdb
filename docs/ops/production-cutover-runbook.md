@@ -1,5 +1,7 @@
 # Production Zero-Downtime GCS Cutoff & Cutover Runbook
 
+> **Internal, not published.** This runbook is specific to one deployment (the FutureAGI v2 schema) and is excluded from the documentation site. For the general cutover and rollback procedure, see [Cutover and rollback](../operations/production-cutover-runbook.md).
+
 Use this runbook to migrate a ClickHouse observability workload that uses the FutureAGI v2 schema to a distributed **TrajectDB** Multi-Raft cluster on Google Cloud Storage (GCS). Phase 3 checks parity using the application's shadow traffic. The rollback target of less than 30 seconds applies only while ClickHouse is still receiving and serving current data.
 
 > [!CAUTION]

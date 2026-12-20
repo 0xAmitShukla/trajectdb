@@ -603,7 +603,6 @@ fn tra275_tombstone_while_cold_segment_pending_retracts_mv_through_attach() {
             tape_after_secs: None,
             expire_after_secs: None,
             keep_eval_scores_forever: true,
-            rules: Vec::new(),
             created_ns: base_ns,
         })
         .expect("set retention policy");
@@ -662,5 +661,279 @@ fn tra275_tombstone_while_cold_segment_pending_retracts_mv_through_attach() {
         let db = TrajectDb::open(cfg_with_cold()).expect("open with cold store again");
         assert_eq!(query_mv_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
         assert_eq!(query_base_count_sum(&db), vec![("gpt-4o".into(), 1, 2.0)]);
+    }
+}
+
+/// Create the MV, ingest b7 and b8 at v1, flush them into one segment and tier that segment to
+/// `store`. A later open without `store` sees the segment as pending cold.
+fn seed_pending_cold_segment(dir: &std::path::Path, store: &Arc<dyn ObjectStore>) {
+    let base_ns: u64 = 1_760_000_000_000_000_000;
+    let mut cfg = DbConfig::new(dir);
+    cfg.cold_store = Some(Arc::clone(store));
+    let db = TrajectDb::open(cfg).expect("open with cold store");
+    db.query(MV_COST_DDL).expect("create mv");
+    db.ingest_spans_dedup(vec![
+        make_repro_span("00f067aa0ba902b7", 1.0, 1, false),
+        make_repro_span("00f067aa0ba902b8", 2.0, 1, false),
+    ])
+    .expect("ingest v1");
+    db.flush().expect("flush");
+    db.set_retention_policy(RetentionPolicy {
+        policy_id: "tra275_cold_crash".into(),
+        warm_after_secs: Some(60),
+        cold_after_secs: Some(3_600),
+        tape_after_secs: None,
+        expire_after_secs: None,
+        keep_eval_scores_forever: true,
+        created_ns: base_ns,
+    })
+    .expect("set retention policy");
+    let ret = db
+        .apply_retention(None, None, Some(base_ns + 7_200 * 1_000_000_000))
+        .expect("apply retention");
+    assert_eq!(
+        ret.get("moved_cold").and_then(|v| v.as_i64()),
+        Some(1),
+        "the segment must move to cold storage: {ret:?}"
+    );
+}
+
+/// With a cold segment pending, the LWW path logs each winning tombstone exactly once: the
+/// memtable copies that keep the tombstones through flushes reuse the logged LSNs.
+#[test]
+fn tra275_pending_cold_tombstones_are_logged_once() {
+    let dir = TempDirGuard::new("tdb_tra275_logged_once");
+    let cold = TempDirGuard::new("tdb_tra275_logged_once_store");
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(LocalFsObjectStore::new(&cold.0).expect("open cold store"));
+    seed_pending_cold_segment(&dir.0, &store);
+
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open detached");
+    let before = db.wal_last_lsn();
+    db.ingest_spans_dedup(vec![
+        make_repro_span("00f067aa0ba902b7", 0.0, 2, true),
+        make_repro_span("00f067aa0ba902b8", 0.0, 2, true),
+    ])
+    .expect("tombstone b7 and b8 while cold is pending");
+    assert_eq!(
+        db.wal_last_lsn() - before,
+        2,
+        "two winning tombstones must add exactly two WAL records"
+    );
+    assert!(query_mv_count_sum(&db).is_empty());
+}
+
+const LWW_CRASH_CHILD_DIR_ENV: &str = "TDB_LWW_CRASH_CHILD_DIR";
+
+/// Child process of [`tombstone_b7_until_crash`]: tombstones b7 at v2 through the LWW path with
+/// one crash point armed. Run directly by the test harness, it does nothing.
+#[test]
+fn tra275_lww_crash_child() {
+    let Some(dir) = std::env::var_os(LWW_CRASH_CHILD_DIR_ENV) else {
+        return;
+    };
+    let db = TrajectDb::open(DbConfig::new(PathBuf::from(dir))).expect("open child db");
+    db.ingest_spans_dedup(vec![make_repro_span("00f067aa0ba902b7", 0.0, 2, true)])
+        .expect("tombstone b7");
+    panic!("the armed crash point was not reached");
+}
+
+/// Tombstone b7 in a child process (opened without a cold store) that aborts at `point`.
+fn tombstone_b7_until_crash(dir: &std::path::Path, point: &str) {
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::tra275_lww_crash_child"),
+        None => "tra275_lww_crash_child".to_string(),
+    };
+    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env(LWW_CRASH_CHILD_DIR_ENV, dir)
+        .env(trajectdb::fault_hooks::ABORT_AT_ENV, point)
+        .output()
+        .expect("run the crash child");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains(&format!("crash point '{point}' reached")),
+        "the child must abort at '{point}'; status {:?}, stderr: {stderr}",
+        out.status
+    );
+}
+
+const LWW_CRASH_POINTS: [&str; 2] = ["lww_after_wal_before_delete", "lww_after_delete_before_feed"];
+
+/// A process killed at either LWW crash point, with b7's live copy in the memtable or in a flushed
+/// segment: every reopen shows the MV equal to the base table, with b7 retracted.
+#[test]
+fn tra275_crash_at_each_lww_point_keeps_mv_equal_to_base() {
+    for point in LWW_CRASH_POINTS {
+        for flushed in [false, true] {
+            let dir = TempDirGuard::new("tdb_tra275_crash");
+            {
+                let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+                db.query(MV_COST_DDL).expect("create mv");
+                db.ingest_spans_dedup(vec![
+                    make_repro_span("00f067aa0ba902b7", 1.0, 1, false),
+                    make_repro_span("00f067aa0ba902b8", 2.0, 1, false),
+                ])
+                .expect("ingest v1");
+                if flushed {
+                    db.flush().expect("flush");
+                }
+            }
+            tombstone_b7_until_crash(&dir.0, point);
+            for reopen in 0..3 {
+                let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen after crash");
+                let mv = query_mv_count_sum(&db);
+                assert_eq!(
+                    mv,
+                    query_base_count_sum(&db),
+                    "MV must equal base after a crash at '{point}' (flushed={flushed}, reopen {reopen})"
+                );
+                assert_eq!(
+                    mv,
+                    vec![("gpt-4o".into(), 1, 2.0)],
+                    "b7 must be retracted after a crash at '{point}' (flushed={flushed}, reopen {reopen})"
+                );
+            }
+        }
+    }
+}
+
+/// The same crashes while b7's only copy sits in a pending cold segment: the MV keeps the
+/// retraction across reopens, and once the cold segment attaches the base table matches it.
+#[test]
+fn tra275_crash_at_each_lww_point_with_pending_cold_segment() {
+    for point in LWW_CRASH_POINTS {
+        let dir = TempDirGuard::new("tdb_tra275_crash_cold");
+        let cold = TempDirGuard::new("tdb_tra275_crash_cold_store");
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFsObjectStore::new(&cold.0).expect("open cold store"));
+        seed_pending_cold_segment(&dir.0, &store);
+        tombstone_b7_until_crash(&dir.0, point);
+        for reopen in 0..3 {
+            let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen detached");
+            assert_eq!(
+                query_mv_count_sum(&db),
+                vec![("gpt-4o".into(), 1, 2.0)],
+                "b7 must stay retracted after a crash at '{point}' (reopen {reopen})"
+            );
+        }
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.cold_store = Some(Arc::clone(&store));
+        let db = TrajectDb::open(cfg).expect("open with the cold store attached");
+        let mv = query_mv_count_sum(&db);
+        assert_eq!(mv, query_base_count_sum(&db), "MV must equal base after '{point}'");
+        assert_eq!(mv, vec![("gpt-4o".into(), 1, 2.0)], "b7 must stay deleted after '{point}'");
+    }
+}
+
+const LWW_FAIL_CHILD_DIR_ENV: &str = "TDB_LWW_FAIL_CHILD_DIR";
+const LWW_FAIL_CHILD_COLD_ENV: &str = "TDB_LWW_FAIL_CHILD_COLD";
+
+/// Child process of [`tombstone_b7_with_one_failure`]: tombstones b7 at v2 through the LWW path
+/// while one fail point is armed, and checks the result in the same process. Run directly by
+/// the test harness, it does nothing.
+#[test]
+fn lww_fail_child() {
+    let Some(dir) = std::env::var_os(LWW_FAIL_CHILD_DIR_ENV) else {
+        return;
+    };
+    let mut cfg = DbConfig::new(PathBuf::from(dir));
+    if let Some(cold) = std::env::var_os(LWW_FAIL_CHILD_COLD_ENV) {
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFsObjectStore::new(PathBuf::from(cold)).expect("open cold store"));
+        cfg.cold_store = Some(store);
+    }
+    let db = TrajectDb::open(cfg).expect("open child db");
+    let before = db.wal_last_lsn();
+    // The failure is returned so the caller retries the physical delete (`[T0-3]`), but the
+    // tombstone is already logged, so storage and the MV honour it either way.
+    let res = db.ingest_spans_dedup(vec![make_repro_span("00f067aa0ba902b7", 0.0, 2, true)]);
+    assert!(
+        res.is_err(),
+        "a delete that fails after its tombstone is logged must return the failure: {res:?}"
+    );
+    assert_eq!(
+        db.wal_last_lsn() - before,
+        1,
+        "the one winning tombstone must add exactly one WAL record"
+    );
+    let base = query_base_count_sum(&db);
+    assert_eq!(base, vec![("gpt-4o".into(), 1, 2.0)], "the base table must hide b7");
+    assert_eq!(query_mv_count_sum(&db), base, "the MV must equal the base table");
+}
+
+/// Tombstone b7 in a child process with fail point `point` armed (and `cold` attached as the
+/// cold store when given). The child must reach the fail point and pass its own checks.
+fn tombstone_b7_with_one_failure(
+    dir: &std::path::Path,
+    cold: Option<&std::path::Path>,
+    point: &str,
+) {
+    let exact = match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::lww_fail_child"),
+        None => "lww_fail_child".to_string(),
+    };
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+    cmd.args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+        .env(LWW_FAIL_CHILD_DIR_ENV, dir)
+        .env(trajectdb::fault_hooks::FAIL_ONCE_AT_ENV, point);
+    if let Some(cold) = cold {
+        cmd.env(LWW_FAIL_CHILD_COLD_ENV, cold);
+    }
+    let out = cmd.output().expect("run the fail child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success()
+            && stderr.contains(&format!("fail point '{point}' reached"))
+            && stdout.contains("1 passed"),
+        "the child must reach '{point}' and pass; status {:?}, stdout: {stdout}, stderr: {stderr}",
+        out.status
+    );
+}
+
+/// The physical delete of b7's flushed segment row fails once after the tombstone is logged.
+/// The call returns the failure so the caller retries the delete, but the tombstone is
+/// committed: the WAL grows by exactly one record, the base table hides b7 and the MV equals
+/// it, and three reopens change nothing.
+#[test]
+fn failed_segment_delete_after_logging_still_commits_the_tombstone() {
+    let dir = TempDirGuard::new("tdb_lww_fail_seg");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query(MV_COST_DDL).expect("create mv");
+        db.ingest_spans_dedup(vec![
+            make_repro_span("00f067aa0ba902b7", 1.0, 1, false),
+            make_repro_span("00f067aa0ba902b8", 2.0, 1, false),
+        ])
+        .expect("ingest v1");
+        db.flush().expect("flush");
+    }
+    tombstone_b7_with_one_failure(&dir.0, None, "lww_segment_delete");
+    for reopen in 0..3 {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen");
+        let mv = query_mv_count_sum(&db);
+        assert_eq!(mv, query_base_count_sum(&db), "MV must equal base (reopen {reopen})");
+        assert_eq!(mv, vec![("gpt-4o".into(), 1, 2.0)], "b7 must stay deleted (reopen {reopen})");
+    }
+}
+
+/// The purge of b7's row from an attached cold segment fails once after the tombstone is
+/// logged: the same guarantees hold with the cold store attached on every open.
+#[test]
+fn failed_cold_purge_after_logging_still_commits_the_tombstone() {
+    let dir = TempDirGuard::new("tdb_lww_fail_cold");
+    let cold = TempDirGuard::new("tdb_lww_fail_cold_store");
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(LocalFsObjectStore::new(&cold.0).expect("open cold store"));
+    seed_pending_cold_segment(&dir.0, &store);
+    tombstone_b7_with_one_failure(&dir.0, Some(cold.0.as_path()), "lww_cold_purge");
+    for reopen in 0..3 {
+        let mut cfg = DbConfig::new(&dir.0);
+        cfg.cold_store = Some(Arc::clone(&store));
+        let db = TrajectDb::open(cfg).expect("reopen with the cold store attached");
+        let mv = query_mv_count_sum(&db);
+        assert_eq!(mv, query_base_count_sum(&db), "MV must equal base (reopen {reopen})");
+        assert_eq!(mv, vec![("gpt-4o".into(), 1, 2.0)], "b7 must stay deleted (reopen {reopen})");
     }
 }

@@ -358,7 +358,7 @@ fn push_target_trigram_needle(target: &Expr, needle: &str, hints: &mut PushdownH
                 false
             }
         }
-        Expr::JsonExtract { column, path }
+        Expr::JsonExtract { column, path, .. }
             if column
                 .rsplit('.')
                 .next()
@@ -580,7 +580,7 @@ fn extract_pushdown_hints_depth(expr: &Expr, hints: &mut PushdownHints, or_depth
             }
             if let (Expr::Column(col), Some(lit)) = (left.as_ref(), extract_hint_lit(right)) {
                 apply_col_hint(col, *op, lit, hints);
-            } else if let (Expr::JsonExtract { column, path }, Some(lit)) =
+            } else if let (Expr::JsonExtract { column, path, .. }, Some(lit)) =
                 (left.as_ref(), extract_hint_lit(right))
                 && matches!(
                     column.to_ascii_lowercase().as_str(),
@@ -1025,10 +1025,12 @@ pub fn segment_may_match(zm: &SegmentZoneMap, hints: &PushdownHints, is_span_tab
                     return false;
                 }
             }
+            // These needles can match input message text, which the payload Bloom of older
+            // segments indexed from the stored `content` only (`payload_bloom_effective_text`).
             for needle in &hints.any_text_trigram_needles {
                 if !zm.may_match_core_trigrams(needle)
                     && !zm.may_match_attr_trigrams(needle)
-                    && !zm.may_match_payload_trigrams(needle)
+                    && !zm.may_match_input_text_payload_trigrams(needle)
                 {
                     return false;
                 }
@@ -1054,7 +1056,7 @@ pub fn segment_may_match(zm: &SegmentZoneMap, hints: &PushdownHints, is_span_tab
                 for needle in &hints.upper_any_text_trigram_needles {
                     if !zm.may_match_core_trigrams(needle)
                         && !zm.may_match_attr_trigrams(needle)
-                        && !zm.may_match_payload_trigrams(needle)
+                        && !zm.may_match_input_text_payload_trigrams(needle)
                     {
                         return false;
                     }
@@ -1445,7 +1447,7 @@ fn expr_to_f32_vec(expr: &Expr) -> Option<Vec<f32>> {
 fn expr_to_col_name(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Column(c) => Some(c.clone()),
-        Expr::JsonExtract { column, path } => Some(format!("{column}->{path}")),
+        Expr::JsonExtract { column, path, .. } => Some(format!("{column}->{path}")),
         Expr::Cast { expr: inner, .. } => expr_to_col_name(inner),
         _ => None,
     }
@@ -2091,6 +2093,7 @@ mod tests {
                 left: Box::new(Expr::JsonExtract {
                     column: "attributes".into(),
                     path: "msg".into(),
+                    source_column: Default::default(),
                 }),
                 op: BinOp::Regex,
                 right: Box::new(Expr::Literal(Literal::Str("(foo)?bar".into()))),
@@ -2313,6 +2316,7 @@ mod tests {
             left: Box::new(Expr::JsonExtract {
                 column: "attributes".into(),
                 path: k.into(),
+                source_column: Default::default(),
             }),
             op: BinOp::Eq,
             right: Box::new(Expr::Literal(Literal::Str(v.into()))),

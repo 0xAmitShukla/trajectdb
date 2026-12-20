@@ -689,7 +689,7 @@ def benchmark_ghcp(cache_dir: Path, max_shards: int = 10) -> dict:
             1,
         ))
         q_results.append(run_sql_bench(
-            port, "T7", "Hourly Multi-Series Graph (HLL+P95+Err%)",
+            port, "T7", "Hourly Multi-Series Graph (exact distinct+P95+Err%)",
             (
                 "SELECT toStartOfHour(start_ns) AS hr, model, COUNT(*) AS calls, "
                 "COUNT(DISTINCT trace_id) AS turns, COUNT(DISTINCT session_id) AS sessions, "
@@ -1024,7 +1024,7 @@ def benchmark_swe_smith(cache_dir: Path) -> dict:
             1,
         ))
         q_results.append(run_sql_bench(
-            port, "S6", "Multi-Series Model x Kind Rollup (HLL+P95)",
+            port, "S6", "Multi-Series Model x Kind Rollup (exact distinct+P95)",
             (
                 "SELECT model, kind, COUNT(*) AS turns, COUNT(DISTINCT trace_id) AS trajs, "
                 "COUNT(DISTINCT user_id) AS orgs, P50(input_tokens) AS p50_in, P95(input_tokens) AS p95_in, "
@@ -1415,7 +1415,7 @@ def benchmark_droid(cache_dir: Path, native_sensor_frames: int = 2500) -> dict:
             1,
         ))
         q_results.append(run_sql_bench(
-            port, "R6", "Multi-Series Lab Fleet Rollup (HLL+P95+Succ%)",
+            port, "R6", "Multi-Series Lab Fleet Rollup (exact distinct+P95+Succ%)",
             (
                 "SELECT model AS lab, COUNT(*) AS frames, COUNT(DISTINCT trace_id) AS episodes, "
                 "COUNT(DISTINCT user_id) AS collectors, "

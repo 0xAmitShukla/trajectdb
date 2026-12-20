@@ -443,3 +443,143 @@ fn reader_default_audit_log_persists_across_restarts() {
         stop_gracefully(&mut child);
     }
 }
+
+/// A reader command with the audit-related environment cleared, so the CI environment cannot
+/// supply a ledger path, keys or the ephemeral opt-in.
+fn reader_cmd(store_dir: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_trajectdb"));
+    for var in [
+        "TRAJECTDB_API_KEYS",
+        "TRAJECTDB_API_KEYS_FILE",
+        "TRAJECTDB_AUDIT_LOG_PATH",
+        "TRAJECTDB_AUDIT_EPHEMERAL",
+        "TRAJECTDB_OIDC_ISSUER",
+        "TRAJECTDB_OIDC_AUDIENCE",
+        "TRAJECTDB_OIDC_HS256_SECRET",
+        "TRAJECTDB_OIDC_JWKS_FILE",
+        "TRAJECTDB_OIDC_JWKS_URI",
+        "TRAJECTDB_ALLOW_INSECURE_BIND",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.args([
+        "reader",
+        "--object-store-dir",
+        store_dir.to_str().unwrap(),
+        "--object-store-prefix",
+        "p0",
+    ]);
+    cmd
+}
+
+/// How long a reader that must refuse to start may run before the test fails instead of hanging.
+const REFUSAL_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Run `cmd` to completion with captured output, but kill it and fail if it is still running
+/// after `deadline`: a reader that wrongly starts would otherwise serve until the CI job times out.
+fn output_within(mut cmd: Command, case: &str, deadline: Duration) -> std::process::Output {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if start.elapsed() >= deadline {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "{case}: reader still running after {deadline:?} instead of refusing to start; stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Without `--data` or `--audit-log-path`, a reader with authentication configured, or one bound
+/// to a non-loopback address, refuses to start and names both options and the opt-in.
+#[test]
+fn reader_without_durable_audit_location_refuses_production_shape() {
+    let tmp = DirGuard::new("no_audit_refuse");
+    let store_dir = tmp.path().join("store");
+    seed_prefix(&store_dir, &tmp.path().join("s0"), "p0");
+    let keys = tmp.path().join("keys.txt");
+    fs::write(&keys, "READERKEY_1\n").unwrap();
+
+    let mut auth_loopback = reader_cmd(&store_dir);
+    auth_loopback
+        .args(["--api-keys-file", keys.to_str().unwrap()])
+        .args(["--bind", &format!("127.0.0.1:{}", free_port())]);
+    let auth_loopback = output_within(auth_loopback, "auth on loopback", REFUSAL_DEADLINE);
+    // A non-loopback bind is refused for the missing audit location whatever the TLS setting:
+    // --allow-insecure-bind passes the TLS guard, and the audit check still refuses.
+    let mut non_loopback = reader_cmd(&store_dir);
+    non_loopback.args(["--allow-insecure-bind", "--bind", &format!("0.0.0.0:{}", free_port())]);
+    let non_loopback = output_within(non_loopback, "non-loopback", REFUSAL_DEADLINE);
+    for (case, out) in [("auth on loopback", auth_loopback), ("non-loopback", non_loopback)] {
+        assert!(!out.status.success(), "{case}: reader must refuse to start");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("no durable audit location"), "{case}: {err}");
+        assert!(err.contains("--data DIR"), "{case}: {err}");
+        // One prefix keeps its ledger under DIR/audit, as the usage text says.
+        assert!(err.contains("ledger under DIR/audit"), "{case}: {err}");
+        assert!(err.contains("--audit-log-path FILE"), "{case}: {err}");
+        assert!(err.contains("--audit-ephemeral"), "{case}: {err}");
+    }
+}
+
+fn start_and_capture_stderr(mut cmd: Command, log: &Path) -> String {
+    let health = format!("127.0.0.1:{}", free_port());
+    let mut child = cmd
+        .args(["--health-bind", &health])
+        .args(["--bind", &format!("127.0.0.1:{}", free_port())])
+        .args(["--drain-secs", "0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(fs::File::create(log).unwrap()))
+        .spawn()
+        .unwrap();
+    wait_ready(&health);
+    stop_gracefully(&mut child);
+    fs::read_to_string(log).unwrap()
+}
+
+/// `--audit-ephemeral` accepts the temporary ledger on an authenticated reader, and a loopback
+/// reader without authentication starts; both warn that the ledger is lost on restart.
+#[test]
+fn reader_temporary_audit_ledger_starts_with_warning_when_accepted() {
+    let tmp = DirGuard::new("no_audit_warn");
+    let store_dir = tmp.path().join("store");
+    seed_prefix(&store_dir, &tmp.path().join("s0"), "p0");
+    let keys = tmp.path().join("keys.txt");
+    fs::write(&keys, "READERKEY_1\n").unwrap();
+    let suffix = format!(
+        "{}_{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+    );
+
+    let ephemeral_id = format!("audit-ephemeral-{suffix}");
+    let mut ephemeral = reader_cmd(&store_dir);
+    ephemeral.args([
+        "--api-keys-file",
+        keys.to_str().unwrap(),
+        "--audit-ephemeral",
+        "--node-id",
+        &ephemeral_id,
+    ]);
+    let err = start_and_capture_stderr(ephemeral, &tmp.path().join("ephemeral.log"));
+    assert!(err.contains("WARN: reader audit ledger is under the temporary directory"), "{err}");
+    let _ = fs::remove_dir_all(std::env::temp_dir().join(format!("trajectdb_reader_{ephemeral_id}")));
+
+    let dev_id = format!("audit-dev-{suffix}");
+    let mut dev = reader_cmd(&store_dir);
+    dev.args(["--node-id", &dev_id]);
+    let err = start_and_capture_stderr(dev, &tmp.path().join("dev.log"));
+    assert!(err.contains("WARN: reader audit ledger is under the temporary directory"), "{err}");
+    let _ = fs::remove_dir_all(std::env::temp_dir().join(format!("trajectdb_reader_{dev_id}")));
+}

@@ -1,6 +1,6 @@
 # Installation & System Tuning
 
-TrajectDB compiles to a **single binary** with no external database daemon or JVM runtime (no ZooKeeper, Keeper, Kafka, or ClickHouse Server). On Linux, the default `full` build compiles C dependencies (`zstd-sys` / `libzstd` and `ring`) and links `glibc` dynamically. On Windows, `trajectdb.exe` links the Microsoft Visual C++ runtime dynamically (`VCRUNTIME140.dll`), so the machine needs the Visual C++ Redistributable (x64). Deploy it on macOS (`arm64`), Linux (`x86_64` / `aarch64`), Windows (`x86_64`), Docker, or Kubernetes in under two minutes.
+TrajectDB compiles to a **single binary** with no external database daemon or JVM runtime (no ZooKeeper, Keeper, Kafka, or ClickHouse Server). On Linux, the default `full` build compiles C dependencies (`zstd-sys` / `libzstd` and `ring`) and links `glibc` dynamically. On Windows, `trajectdb.exe` links the Microsoft Visual C++ runtime dynamically (`VCRUNTIME140.dll`), so the machine needs the Visual C++ Redistributable (x64). Deploy it on macOS (`arm64`), Linux (`x86_64` / `aarch64`), Windows (`x86_64`), Docker, or Kubernetes.
 
 For the files each release publishes, the container image and SDK installs, see [Release artifacts and SDKs](access.md).
 
@@ -13,7 +13,7 @@ For the files each release publishes, the container image and SDK installs, see 
 | **OS** | macOS 13+ (Apple Silicon; Intel via source build), Linux (kernel `5.10+`), Windows `x86_64` (see [Windows](../operations/windows.md) for what the Windows CI job runs and where Windows behaves differently) | Linux `6.1+` (`x86_64` or `aarch64`) | Linux `6.1+` (Kubernetes `1.28+` or bare-metal) |
 | **CPU** | 2+ cores | 8–32 cores (AVX2 or NEON SIMD accelerated) | 4–16 cores per shard; 2–8 cores per coordinator |
 | **RAM** | 2 GiB | 16–64 GiB (bounded block cache + 4,096 mmap cap) | 16–32 GiB per shard; 2–4 GiB per coordinator |
-| **Storage** | Local SSD / NVMe (`10 GiB+`) | Local NVMe (`200 GiB+`) + S3/GCS/MinIO | NVMe per shard OR zero-disk `--stateless-s3` + S3/GCS |
+| **Storage** | Local SSD / NVMe (`10 GiB+`) | Local NVMe (`200 GiB+`) + S3/GCS/MinIO | NVMe per shard OR `--stateless-s3` (local scratch only) + S3/GCS |
 | **Toolchain (source build)** | Rust `1.88+` (Edition 2024) + C toolchain | Rust `1.88+` (`--locked --release`) + C toolchain | Multi-stage Docker / OCI image |
 
 ---
@@ -26,6 +26,7 @@ TrajectDB uses Rust Edition 2024 with a strictly locked dependency graph (`Cargo
 ```bash
 # 1. Install Rust 1.88+ if not already present
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+. "$HOME/.cargo/env"   # put cargo/rustup on PATH in this shell
 rustup update stable
 
 # 2. Clone the repository and build the optimized release binary
@@ -188,12 +189,16 @@ docker stop trajectdb-keyed
 
 ### Full Local Cluster (`docker-compose.yml`)
 
+!!! warning "The MinIO images must be pullable"
+    The Docker host must be able to pull the two MinIO images that `docker-compose.yml` names: `minio/minio:RELEASE.2025-02-07T23-21-09Z` (server) and `minio/mc:RELEASE.2025-02-04T04-57-56Z` (bucket setup). On a clean Ubuntu 24.04 host in December 2026, Docker Hub refused anonymous pulls of both (`pull access denied`), so the stack did not start; the full Compose stack has not been verified end to end since. The `pull` line in the block below checks this before anything starts. If it is refused, export `MINIO_IMAGE` and `MINIO_MC_IMAGE` with references that your registry serves, preferably pinned by digest, and run the block again. The server image must also contain `mc`, because the health check runs `mc ready local` inside it; the setup image needs `/bin/sh` and `mc`.
+
 Launch a complete multi-node topology locally — **MinIO S3 + 3 mTLS Shards + Stateless Compactor + mTLS Distributed Coordinator**. Stop any standalone server holding port `4318`. The [Compose file](https://github.com/future-agi/trajectdb/blob/main/docker-compose.yml) requires `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD`, from the environment or from the `compose.env` file that the secrets script writes:
 
 <!-- illustrative -->
 ```bash
 # Populate TLS certs & secrets under ./deploy/local-secrets/ (see docker-compose.yml header)
-./scripts/generate_compose_secrets.sh
+[ -f deploy/local-secrets/compose.env ] || ./scripts/generate_compose_secrets.sh   # skip if you already generated the secrets above
+docker compose --env-file deploy/local-secrets/compose.env pull minio minio-init   # fails fast if a MinIO image cannot be pulled
 docker compose --env-file deploy/local-secrets/compose.env up --build -d
 
 # Check coordinator health
@@ -206,7 +211,7 @@ until curl --cacert deploy/local-secrets/ca.crt -fsS https://127.0.0.1:4318/read
 
 The official Helm chart (`deploy/helm/trajectdb`) provisions:
 
-- **Storage Shards (`StatefulSet`)** with NVMe PVCs, `PodDisruptionBudget`, and optional **Multi-Raft** (`multiRaft.enabled=true`) or **zero-disk Stateless S3** (`statelessS3.enabled=true`)
+- **Storage Shards (`StatefulSet`)** with NVMe PVCs, `PodDisruptionBudget`, and optional **Multi-Raft** (`multiRaft.enabled=true`) or **Stateless S3** (`statelessS3.enabled=true`; spans in object storage, other records in local scratch)
 - **Stateless Coordinators (`Deployment` + `HPA`)** serving HTTPS (`:4318`), plus PGwire (`:5432`, `pgwire.enabled=true`) and ClickHouse Native TCP (`:9000`, `clickhouseTcp.enabled=true`) when enabled
 - **3-Node mTLS Raft Control Plane (`StatefulSet`)** with isolated per-pod leaf certificates
 - **Stateless Compactors (`Deployment`) + S3 Orphan GC (`CronJob`)**
@@ -273,9 +278,9 @@ helm upgrade --install trajectdb ./deploy/helm/trajectdb \
   --set serviceMonitor.enabled=true
 ```
 
-### Zero-Disk Stateless S3 Deployment
+### Stateless S3 Deployment
 
-For instant horizontal pod autoscaling with zero local `.wal` or `.tseg` files on container disks:
+For horizontal pod autoscaling without a persistent volume. Spans go to object storage and no span `.wal` or `.tseg` files are written to `--data`. The WAL and evaluation store use a per-process scratch directory, so memories, sensor frames, plans and voice turns are lost on restart (see [record durability](../architecture/durability.md#records)):
 
 <!-- illustrative -->
 ```bash
@@ -304,7 +309,7 @@ See [Production Deployment & Operations](../operations/production-deployment.md)
 | **`5432`** | `--pg-bind` | PostgreSQL Wire v3.0 (TLS 1.3) | `psql`, `psycopg`, `pgx`, Grafana, Apache Superset, DBeaver, DataGrip |
 | **`8081`** | `--health-bind` | HTTP (internal) | Unauthenticated liveness/readiness probes (`/healthz`, `/readyz`) & Prometheus `/metrics` |
 | **`7000` / `7001`** | `raft --bind` / `raft --topology-bind` (embedded: `coordinator --raft-bind`) | mTLS Binary / HTTP | Cluster control-plane Raft consensus & `/topology` discovery |
-| **`7200`** | `--multi-raft-bind` | mTLS Binary | Per-shard Multi-Raft replication & Streaming Snapshots v2 |
+| **`7200`** | `--multi-raft-bind` | HTTP over mTLS, or over TLS with the shared peer token (no per-node binding) | Per-shard Multi-Raft replication & Streaming Snapshots v2. See [Multi-Raft peer authentication](../operations/enterprise-security.md#multi-raft-peer-authentication). |
 
 ---
 
@@ -368,7 +373,7 @@ echo none | sudo tee /sys/block/nvme0n1/queue/scheduler
 
 ### 3. macOS Local Development Limits
 
-macOS defaults to a low per-process open-file limit (`256`). Raise it before running stress tests or multi-shard local clusters:
+macOS defaults to a low per-process open-file limit (`256`). The `serve`, `reader`, `coordinator` and `quickstart` commands raise their own soft limit to 65,536 or the hard limit at startup. Test programs and applications that embed the library keep the limit they start with, so raise it before running stress tests or multi-shard local clusters:
 
 <!-- illustrative -->
 ```bash

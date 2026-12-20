@@ -274,7 +274,7 @@ fn find_pg_bin(name: &str) -> Option<PathBuf> {
 fn test_01_live_postgres17_snapshot_wal_toast_pk_change_schema_evo_crash_resume_and_parity() {
     let dir = temp_dir("live_pg17");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
@@ -1097,7 +1097,7 @@ fn test_03_live_pg17_redteam_regressions_toast_pk_change_same_tx_numeric_generat
 {
     let dir = temp_dir("live_pg17_rt");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
@@ -1745,7 +1745,7 @@ fn test_04_mock_pg_redteam_scram_bypass_cleartext_keepalive_truncate_replay_copy
 fn test_05_live_pg17_replica_identity_full_mixed_case_http_utc_options_and_readonly_parity() {
     let dir = temp_dir("live_pg17_truth_audit");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
@@ -2448,7 +2448,7 @@ fn test_06_coordinator_tombstone_broadcast_x_ch_db_forwarding_and_remote_sink_40
 fn test_07_tra31_missing_checkpoint_fail_closed_and_rebootstrap() {
     let dir = temp_dir("tra31_missing_ck");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
@@ -2758,7 +2758,7 @@ fn test_08_tra93_mid_snapshot_reset_interrupted_at_every_step() {
 
     let dir = temp_dir("tra93_reset");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }
         eprintln!("SKIPPING test_08_tra93_mid_snapshot_reset_interrupted_at_every_step: local postgres/initdb not found");
@@ -3045,7 +3045,7 @@ fn test_08_tra93_mid_snapshot_reset_interrupted_at_every_step() {
 fn test_08_tra31_rebootstrap_over_http_sink_within_idempotency_ttl() {
     let dir = temp_dir("tra31_http_rebootstrap");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!(
                 "TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable for test_08_tra31_rebootstrap_over_http_sink_within_idempotency_ttl"
@@ -3156,7 +3156,7 @@ fn test_08_tra31_rebootstrap_over_http_sink_within_idempotency_ttl() {
 fn live_pg_missing_checkpoint_preserves_slots_and_rebootstrap_clears_all_targets() {
     let dir = temp_dir("missing_checkpoint");
     let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
-        if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+        if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
             let _ = fs::remove_dir_all(&dir);
             panic!("TDB_REQUIRE_LIVE_PG=1 set but local postgres/initdb binaries not found");
         }

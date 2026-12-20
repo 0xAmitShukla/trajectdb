@@ -56,9 +56,10 @@ use crate::server::http::non_unix_first_line_timeout;
 #[cfg(unix)]
 use crate::server::http::{run_keepalive_mux, KeepAliveMux, HEADER_DEADLINE_SECS};
 use crate::server::http::{
-    decompress_http_request_body_owned, read_http_request_from_reader_raw, update_socket_deadline,
-    wake_blocking_listener, write_http_response, HttpRequest, HttpResponse, KeepAliveConn,
-    WorkItem, WorkQueue, DEFAULT_ADMISSION_QUEUE_TIMEOUT, MAX_DECOMPRESSED_HTTP_BODY_BYTES,
+    admission_503_response, decompress_http_request_body_owned, read_http_request_from_reader_raw,
+    update_socket_deadline, wake_blocking_listener, write_http_response, write_ready_overload_503,
+    HttpRequest, HttpResponse, KeepAliveConn, RefusedNewConn, WorkItem, WorkQueue,
+    DEFAULT_ADMISSION_QUEUE_TIMEOUT, MAX_DECOMPRESSED_HTTP_BODY_BYTES, OVERLOADED_HEADER,
 };
 
 mod automatic;
@@ -477,6 +478,80 @@ impl ReadRoutingPolicy {
     }
 }
 
+/// Reader staleness bound, in milliseconds, that `trajectdb coordinator` applies to Multi-Raft
+/// reader replies when `--reader-max-staleness-ms` is not given. 0 on the command line turns the
+/// bound off.
+pub const DEFAULT_READER_MAX_STALENESS_MS: u64 = 10_000;
+
+/// Upper bounds, in milliseconds, of the `trajectdb_reader_checkpoint_age_seconds` histogram
+/// buckets. They are rendered in seconds.
+const READER_CHECKPOINT_AGE_BUCKETS_MS: [u64; 10] = [
+    100, 500, 1_000, 2_500, 5_000, 10_000, 30_000, 60_000, 300_000, 900_000,
+];
+
+/// Lock-free histogram of the checkpoint ages that Multi-Raft readers report in
+/// `X-TrajectDB-Checkpoint-Age-Ms`, for one outcome of the coordinator's staleness check.
+/// Observed on the coordinator's read path only, never during Raft apply.
+struct ReaderCheckpointAgeHistogram {
+    slots: [AtomicU64; 11],
+    sum_ms: AtomicU64,
+    count: AtomicU64,
+}
+
+impl ReaderCheckpointAgeHistogram {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicU64::new(0)),
+            sum_ms: AtomicU64::new(0),
+            count: AtomicU64::new(0),
+        }
+    }
+
+    fn observe_ms(&self, age_ms: u64) {
+        let idx = READER_CHECKPOINT_AGE_BUCKETS_MS
+            .iter()
+            .position(|&bound| age_ms <= bound)
+            .unwrap_or(READER_CHECKPOINT_AGE_BUCKETS_MS.len());
+        self.slots[idx].fetch_add(1, Ordering::Relaxed);
+        // A reader controls the value, so the sum saturates instead of wrapping.
+        let mut sum = self.sum_ms.load(Ordering::Relaxed);
+        loop {
+            match self.sum_ms.compare_exchange_weak(
+                sum,
+                sum.saturating_add(age_ms),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => sum = actual,
+            }
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn render_series(&self, outcome: &str, out: &mut String) {
+        use std::fmt::Write as _;
+        const NAME: &str = "trajectdb_reader_checkpoint_age_seconds";
+        let mut cumulative = 0u64;
+        for (i, &bound_ms) in READER_CHECKPOINT_AGE_BUCKETS_MS.iter().enumerate() {
+            cumulative = cumulative.saturating_add(self.slots[i].load(Ordering::Relaxed));
+            let bound_secs = bound_ms as f64 / 1000.0;
+            let _ = writeln!(
+                out,
+                "{NAME}_bucket{{outcome=\"{outcome}\",le=\"{bound_secs}\"}} {cumulative}"
+            );
+        }
+        let inf = cumulative.saturating_add(
+            self.slots[READER_CHECKPOINT_AGE_BUCKETS_MS.len()].load(Ordering::Relaxed),
+        );
+        let _ = writeln!(out, "{NAME}_bucket{{outcome=\"{outcome}\",le=\"+Inf\"}} {inf}");
+        let sum_secs = self.sum_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+        let _ = writeln!(out, "{NAME}_sum{{outcome=\"{outcome}\"}} {sum_secs:.3}");
+        let cnt = self.count.load(Ordering::Relaxed);
+        let _ = writeln!(out, "{NAME}_count{{outcome=\"{outcome}\"}} {cnt}");
+    }
+}
+
 /// Fixed Prometheus histogram upper bounds in seconds for `trajectdb_query_duration_seconds`.
 const QUERY_LATENCY_BUCKETS_SECS: [f64; 12] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
@@ -577,8 +652,22 @@ pub struct CoordinatorConfig {
     pub default_admin_api_key: Option<String>,
     /// True when OIDC authentication is configured (`--oidc-*` / `TRAJECTDB_OIDC_*`) so
     /// Multi-Raft writes ALWAYS authenticate via shard leader OIDC verifier (never bypassing
-    /// auth on missing tokens — `TRA-15`).
+    /// auth on missing tokens — `TRA-15`). It is read once, when the coordinator starts, and
+    /// keeps OIDC active for the life of the process even when `oidc_verifier` is set and a
+    /// later reset leaves that verifier without a configuration.
     pub oidc_enabled: bool,
+    /// The coordinator's own OIDC verifier, shared with its PGwire and ClickHouse Native TCP
+    /// listeners, so a settings change applied through `oidc_settings_apply` reaches all three.
+    /// When `oidc_enabled` is set and no API keys are configured, the HTTP listener uses it to
+    /// verify a JWT before it decodes the request body; with `oidc_enabled` set and no verifier,
+    /// every JWT is refused. When it is set, the coordinator also treats OIDC as active while the
+    /// verifier holds a configuration, and always when `oidc_enabled` was set at start. A
+    /// configuration that arrived after startup through `POST /api/v1/security/oidc` counts, so a
+    /// request without credentials is never treated as an anonymous superuser once OIDC is
+    /// configured. A reset to startup settings without OIDC turns it off again only on a
+    /// coordinator started with `oidc_enabled` unset; one started with it set keeps requiring a
+    /// credential until it restarts, as its ClickHouse Native TCP and PGwire listeners do.
+    pub oidc_verifier: Option<Arc<crate::security::OidcVerifier>>,
     /// Maximum aggregate response bytes buffered across shards in a single scatter-gather query (default 64 MiB -> HTTP 413).
     pub max_fanin_bytes: usize,
     /// Outbound TCP connect timeout per shard endpoint (default 1500 ms — prevents 75-130s OS SYN hangs!).
@@ -624,6 +713,27 @@ pub struct CoordinatorConfig {
     /// Applies `POST /api/v1/security/oidc` to the coordinator's own OIDC verifier (used by
     /// its ClickHouse Native TCP and PGwire listeners) after every shard accepted it (TRA-341).
     pub oidc_settings_apply: Option<CoordinatorOidcApply>,
+    /// Refuse `POST /api/v1/security/oidc` with 400 before any shard is changed, because
+    /// `oidc_settings_apply` could keep the change only in memory and a restart would bring
+    /// back the previous settings on this coordinator while the shards keep the new ones. The
+    /// caller is authorized first with a `GET` of the same route on the first shard, so a
+    /// caller that shard refuses gets its 401 or 403 instead. The refusal is the same one
+    /// `oidc_settings_memory_only` gives.
+    /// `trajectdb coordinator` sets it when it has no `--state-dir` or `--raft-dir`, unless
+    /// `--allow-ephemeral-oidc` is given. Defaults to `false`.
+    pub refuse_memory_only_oidc_settings: bool,
+    /// Bounded staleness for reader replies, in milliseconds (`--reader-max-staleness-ms`); 0 turns
+    /// the bound off. See [`CoordinatorConfig::with_reader_max_staleness_ms`].
+    pub reader_max_staleness_ms: u64,
+    /// True when the coordinator was started with OIDC settings and no `--state-dir` and no
+    /// `--raft-dir`, so `oidc_settings_apply` cannot save the settings. A coordinator restart
+    /// would then return its verifier to the startup flags, which can include a rotated-out
+    /// key, so `POST /api/v1/security/oidc` is refused with 400 before it reaches any shard,
+    /// with the same refusal as `refuse_memory_only_oidc_settings`. `trajectdb coordinator`
+    /// sets this one even with `--allow-ephemeral-oidc`. A coordinator started without OIDC
+    /// settings has no startup key to return to and leaves this `false`. Ignored when
+    /// `oidc_settings_apply` is `None`.
+    pub oidc_settings_memory_only: bool,
     /// Enable the process-local coordinator query cache (`CoordQueryCache`).
     /// Defaults to `false` (`TRA-39`) because in-process write-epoch invalidation cannot observe
     /// writes routed through sibling coordinators; opt in only for single-coordinator setups
@@ -660,6 +770,7 @@ impl CoordinatorConfig {
             api_key_policies: Vec::new(),
             default_admin_api_key: None,
             oidc_enabled: false,
+            oidc_verifier: None,
             max_fanin_bytes: 64 * 1024 * 1024,
             shard_connect_timeout_ms: 1500,
             health_probe_interval_ms: 2000,
@@ -677,6 +788,9 @@ impl CoordinatorConfig {
             broadcast_dimension_tables: HashSet::new(),
             rebalancer_metrics: None,
             oidc_settings_apply: None,
+            refuse_memory_only_oidc_settings: false,
+            reader_max_staleness_ms: 0,
+            oidc_settings_memory_only: false,
             enable_query_cache: false,
             coordinator_replicas: 1,
             allowed_origins: Vec::new(),
@@ -702,6 +816,20 @@ impl CoordinatorConfig {
 
     pub fn with_read_routing_policy(mut self, policy: ReadRoutingPolicy) -> Self {
         self.read_routing_policy = policy;
+        self
+    }
+
+    /// Bound how stale a reader reply may be (the CockroachDB `with_max_staleness` model), in
+    /// milliseconds; 0 turns the bound off. [`CoordinatorConfig::new`] leaves it 0, and
+    /// `trajectdb coordinator` sets [`DEFAULT_READER_MAX_STALENESS_MS`] unless
+    /// `--reader-max-staleness-ms` is given. A reader reports how long ago its
+    /// writer captured the Raft checkpoint it serves in `X-TrajectDB-Checkpoint-Age-Ms`. Under
+    /// Multi-Raft the coordinator serves a reply whose age exceeds the bound, or that carries no
+    /// age, only when its `X-TrajectDB-Raft-Index` has reached the shard leader's commit index.
+    /// Otherwise it tries the next reader, then the writer under `prefer_readers`, and answers
+    /// 503 under `readers_only`. A request can tighten the bound with `X-TrajectDB-Max-Staleness`.
+    pub fn with_reader_max_staleness_ms(mut self, bound_ms: u64) -> Self {
+        self.reader_max_staleness_ms = bound_ms;
         self
     }
 
@@ -1095,6 +1223,11 @@ pub struct CoordinatorState {
     admin_api_key_hashes: Vec<[u8; 32]>,
     api_key_policies: Vec<CoordinatorApiKeyPolicy>,
     oidc_enabled: bool,
+    /// See [`CoordinatorConfig::oidc_verifier`].
+    oidc_verifier: Option<Arc<crate::security::OidcVerifier>>,
+    /// Request bodies this coordinator's HTTP listener decoded (`Content-Encoding`), counted per
+    /// listener so tests can check that refused requests cost no decode.
+    body_decompressions: AtomicU64,
     max_fanin_bytes: usize,
     pool: ShardConnPool,
     health: ShardHealthTracker,
@@ -1150,10 +1283,38 @@ pub struct CoordinatorState {
     consecutive_empty_dns_refreshes: AtomicU32,
     pub reader_routed_queries: AtomicU64,
     pub reader_fallback_queries: AtomicU64,
+    /// Reader replies discarded because they exceeded the staleness bound.
+    pub reader_stale_replies: AtomicU64,
+    /// Checkpoint ages reported by Multi-Raft reader replies the coordinator served.
+    reader_checkpoint_age_served: ReaderCheckpointAgeHistogram,
+    /// Checkpoint ages reported by Multi-Raft reader replies discarded under the staleness bound.
+    reader_checkpoint_age_discarded: ReaderCheckpointAgeHistogram,
+    /// Bounded staleness for reader replies in milliseconds; 0 turns it off.
+    reader_max_staleness_ms: u64,
+    /// Shard leader commit index per shard and when it was read, used to accept a reader reply
+    /// that has caught up with the leader whatever its checkpoint age. `None` records a lookup
+    /// that found no leader, so a failed lookup is not repeated on every query.
+    reader_commit_index_cache: Mutex<HashMap<u32, (Option<u64>, Instant)>>,
+    /// One lock per shard, held while that shard's leader commit index is looked up, so
+    /// concurrent queries wait for one lookup instead of each probing the replicas.
+    reader_commit_index_probes: Mutex<HashMap<u32, Arc<Mutex<()>>>>,
     broadcast_dimension_tables: HashSet<String>,
     rebalancer_metrics: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     automatic_split: Option<Arc<AutomaticSplit>>,
     oidc_settings_apply: Option<CoordinatorOidcApply>,
+    /// [`CoordinatorConfig::oidc_enabled`] as it was when the coordinator started: OIDC
+    /// settings were in force then. While set, [`Self::oidc_active`] is `true` whatever the
+    /// verifier holds, so a reset never makes HTTP admission credential-free before a restart.
+    started_with_oidc: bool,
+    /// See [`CoordinatorConfig::refuse_memory_only_oidc_settings`].
+    refuse_memory_only_oidc_settings: bool,
+    /// Set when every shard accepted `POST /api/v1/security/oidc` but this coordinator could
+    /// not parse, save or apply its own copy; cleared by the next successful apply. While set,
+    /// [`Self::oidc_active`] is `true`, so the coordinator refuses requests without credentials
+    /// instead of staying open while the shards require OIDC.
+    oidc_apply_failed: AtomicBool,
+    /// See [`CoordinatorConfig::oidc_settings_memory_only`].
+    oidc_settings_memory_only: bool,
     splits_committed: AtomicU64,
     splits_aborted: AtomicU64,
     dual_writes_total: AtomicU64,
@@ -1274,6 +1435,26 @@ impl Drop for CacheInvalidateGuard<'_> {
 }
 
 impl CoordinatorState {
+    /// `true` while this coordinator authenticates with OIDC. On a coordinator that started
+    /// with OIDC settings (`started_with_oidc`, whether they came from the startup flags or a
+    /// saved record), it stays `true` until the process restarts, even after a reset leaves
+    /// the verifier without a configuration: HTTP admission fails closed, as the ClickHouse
+    /// Native TCP and PGwire wrappers built with `started_with_oidc = true` do. On one that
+    /// started without OIDC, with its own verifier, it is `true` while the verifier holds a
+    /// configuration from a later `POST /api/v1/security/oidc`, so a reset to settings without
+    /// OIDC turns it off again; without a verifier it is `oidc_enabled`. It is also `true`
+    /// after the shards accepted an OIDC change that this coordinator failed to apply, until an
+    /// apply succeeds. Read on every request, so a change takes effect without a restart.
+    pub fn oidc_active(&self) -> bool {
+        if self.oidc_apply_failed.load(Ordering::Acquire) {
+            return true;
+        }
+        match self.oidc_verifier.as_ref() {
+            Some(verifier) => self.started_with_oidc || verifier.is_configured(),
+            None => self.oidc_enabled,
+        }
+    }
+
     /// Bump mutation epoch and clear the coordinator distributed query cache immediately.
     pub fn invalidate_query_cache(&self) {
         self.cache_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1876,8 +2057,20 @@ impl CoordinatorState {
     }
 
     fn check_coord_admin_auth(&self, req: &HttpRequest) -> bool {
+        self.check_coord_admin_auth_with(req, self.oidc_active())
+    }
+
+    /// [`Self::check_coord_admin_auth`] with `oidc_active` read by the caller. A caller that
+    /// also acts on the OIDC state (`multiraft_admin_assertion` names the actor from it) reads
+    /// [`Self::oidc_active`] once and passes it here, so an OIDC settings apply that lands
+    /// between the two reads cannot make them disagree.
+    fn check_coord_admin_auth_with(&self, req: &HttpRequest, oidc_active: bool) -> bool {
         if self.api_key_hashes.is_empty() && self.admin_api_key_hashes.is_empty() {
-            return true;
+            // No keys is open dev mode only without OIDC. With OIDC, only a JWT that this
+            // coordinator's verifier accepts with an admin role and no tenant scope is an admin.
+            // OIDC counts as on whenever `oidc_active` says so, including settings posted after
+            // startup, so a late OIDC configuration never leaves an open admin path.
+            return !oidc_active || self.request_has_verified_oidc_admin(req);
         }
         let target_set = if !self.admin_api_key_hashes.is_empty() {
             &self.admin_api_key_hashes
@@ -1885,18 +2078,7 @@ impl CoordinatorState {
             // If api_keys were configured with ZERO admin keys, fail closed for admin ops!
             return false;
         };
-        let supplied = req
-            .headers
-            .get("x-api-key")
-            .map(|s| s.trim().to_string())
-            .or_else(|| {
-                req.headers.get("authorization").and_then(|v| {
-                    v.strip_prefix("Bearer ")
-                        .or_else(|| v.strip_prefix("bearer "))
-                        .map(|t| t.trim().to_string())
-                })
-            });
-        let Some(token) = supplied else {
+        let Some(token) = Self::coord_admin_supplied_token(req) else {
             return false;
         };
         let h = blake3::hash(token.as_bytes());
@@ -1907,6 +2089,38 @@ impl CoordinatorState {
             }
             diff == 0
         })
+    }
+
+    /// The admin credential exactly as [`Self::check_coord_admin_auth`] reads it on a coordinator
+    /// with API keys: `X-API-Key` when that header is present (even when it is empty or wrong),
+    /// otherwise an `Authorization: Bearer` token. It never reads `X-ClickHouse-Key`, Basic
+    /// credentials or `?password`.
+    fn coord_admin_supplied_token(req: &HttpRequest) -> Option<String> {
+        req.headers
+            .get("x-api-key")
+            .map(|s| s.trim().to_string())
+            .or_else(|| {
+                req.headers.get("authorization").and_then(|v| {
+                    v.strip_prefix("Bearer ")
+                        .or_else(|| v.strip_prefix("bearer "))
+                        .map(|t| t.trim().to_string())
+                })
+            })
+    }
+
+    /// Audit actor for a caller that passed [`Self::check_coord_admin_auth`] with an admin API
+    /// key: `api_key_role:<role>` when the token that check matched belongs to one of `policies`,
+    /// otherwise `admin_api_key`. It is built from that same token, so a second credential in
+    /// another header (for example `X-ClickHouse-Key`) cannot change the recorded actor.
+    fn coord_admin_key_actor(policies: &[CoordinatorApiKeyPolicy], req: &HttpRequest) -> String {
+        let policy = Self::coord_admin_supplied_token(req).and_then(|token| {
+            let h = blake3::hash(token.as_bytes());
+            policies.iter().find(|p| p.matches_hash(&h))
+        });
+        match policy {
+            Some(p) => format!("api_key_role:{}", p.role),
+            None => "admin_api_key".to_string(),
+        }
     }
 
     fn extract_coord_auth_token(req: &HttpRequest) -> Option<String> {
@@ -1973,6 +2187,100 @@ impl CoordinatorState {
         })
     }
 
+    /// `true` when the request's credential is a JWT that this coordinator's OIDC verifier
+    /// accepts, whose role is in `admin_roles` and which carries no tenant scope.
+    fn request_has_verified_oidc_admin(&self, req: &HttpRequest) -> bool {
+        let Some(verifier) = self.oidc_verifier.as_ref() else {
+            return false;
+        };
+        let is_clickhouse_sql = req.path == "/"
+            && (req.method == "POST"
+                || (req.method == "GET" && parse_query_param(&req.query, "query").is_some()));
+        crate::server::routes::extract_supplied_api_key(req, is_clickhouse_sql)
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| crate::security::OidcVerifier::looks_like_jwt(t))
+            .and_then(|t| verifier.verify_jwt_for_auth(t).ok())
+            .is_some_and(|claims| claims.is_admin && claims.tenant_id.is_none())
+    }
+
+    /// `true` when this coordinator started with OIDC enabled and has no API keys, so its HTTP
+    /// listener checks credentials with [`Self::check_coord_oidc_credential`]. It reads the
+    /// start-time `oidc_enabled`, not [`Self::oidc_active`]: OIDC posted after startup, or an
+    /// apply that failed on this coordinator only, still refuses requests without a credential
+    /// in `serve_single_coord_request`, but leaves JWT checks to the shards, so a corrective
+    /// settings POST is not refused by a verifier that does not hold the shards' settings.
+    fn oidc_only_http_auth(&self) -> bool {
+        self.oidc_enabled && self.api_key_hashes.is_empty() && self.api_key_policies.is_empty()
+    }
+
+    /// Check the credential of a request to a coordinator with OIDC and no API keys, before its
+    /// body is decoded. The credential is read from the same places a shard reads it
+    /// (`extract_supplied_api_key`).
+    /// - No credential: 401.
+    /// - A credential shaped like a JWT must pass this coordinator's OIDC verifier (signature,
+    ///   `exp`, `iss`, `aud`), the one its PGwire and ClickHouse TCP listeners use: 401 otherwise.
+    ///   A token with an invalid tenant claim, or with no tenant scope and no admin role, gets 403,
+    ///   as on a shard.
+    /// - Any other credential (an API key, a Basic password, a bare user name): 401, because this
+    ///   coordinator has no API keys to check it against, unless it matches one of the
+    ///   coordinator's admin API keys.
+    ///
+    /// A request that passes still carries its credential to the shards, which verify it again.
+    fn check_coord_oidc_credential(
+        &self,
+        req: &HttpRequest,
+    ) -> std::result::Result<(), (u16, String)> {
+        let is_clickhouse_sql = req.path == "/"
+            && (req.method == "POST"
+                || (req.method == "GET" && parse_query_param(&req.query, "query").is_some()));
+        let supplied = crate::server::routes::extract_supplied_api_key(req, is_clickhouse_sql);
+        let Some(token) = supplied.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
+            return Err((401, "unauthorized: credentials required".into()));
+        };
+        if !crate::security::OidcVerifier::looks_like_jwt(token) {
+            // A coordinator configured with admin API keys only still accepts those keys.
+            let h = blake3::hash(token.as_bytes());
+            let admin_key = self.admin_api_key_hashes.iter().any(|allowed| {
+                let mut diff = 0u8;
+                for (a, b) in allowed.iter().zip(h.iter()) {
+                    diff |= a ^ b;
+                }
+                diff == 0
+            });
+            if admin_key {
+                return Ok(());
+            }
+            return Err((
+                401,
+                "unauthorized: this coordinator accepts only OIDC JWTs (it has no API keys configured)"
+                    .into(),
+            ));
+        }
+        let Some(verifier) = self.oidc_verifier.as_ref() else {
+            return Err((
+                401,
+                "unauthorized: this coordinator has no OIDC verifier to check the JWT".into(),
+            ));
+        };
+        match verifier.verify_jwt_for_auth(token) {
+            Ok(claims) if !claims.is_admin && claims.tenant_id.is_none() => Err((
+                403,
+                format!(
+                    "forbidden: OIDC role '{}' is not allowlisted in admin_roles and token carries no tenant scope",
+                    claims.role
+                ),
+            )),
+            Ok(_) => Ok(()),
+            Err(crate::security::enterprise::JwtVerificationError::InvalidTenant(msg)) => {
+                Err((403, format!("forbidden: {msg}")))
+            }
+            Err(crate::security::enterprise::JwtVerificationError::InvalidToken(e)) => {
+                Err((401, format!("unauthorized: OIDC JWT rejected: {e}")))
+            }
+        }
+    }
+
     /// Resolve the authenticated caller's `CoordinatorApiKeyPolicy` (when configured),
     /// returning HTTP 401 if auth is required and token is missing/invalid.
     fn resolve_caller_policy(
@@ -2023,10 +2331,76 @@ impl CoordinatorState {
         if !self.admin_api_key_hashes.is_empty() && self.check_coord_admin_auth(req) {
             return true;
         }
-        !self.oidc_enabled
+        !self.oidc_active()
             && self.api_key_policies.is_empty()
             && self.api_key_hashes.is_empty()
             && Self::extract_coord_auth_token(req).is_none()
+    }
+
+    /// The `admin_assertion` this coordinator sends with a role-less Multi-Raft proposal it makes
+    /// for `req`, or `None` unless the caller passed [`Self::check_coord_admin_auth`]. `actor`
+    /// names how the caller was verified, never the credential: `api_key_role:<role>` or
+    /// `admin_api_key` for an admin API key, `oidc_admin` for an admin JWT on a coordinator
+    /// without API keys, and `open_dev` when no authentication is configured at all.
+    fn multiraft_admin_assertion(
+        &self,
+        req: &HttpRequest,
+        reason: &str,
+    ) -> Option<crate::cluster::multi_raft::AdminAssertion> {
+        // `oidc_active` can change while this request runs (an OIDC settings apply). Read it once
+        // so the actor names the check that admitted the caller: `open_dev` only when OIDC was
+        // off for that check, `oidc_admin` only when a verified admin JWT passed it.
+        let oidc = self.oidc_active();
+        if !self.check_coord_admin_auth_with(req, oidc) {
+            return None;
+        }
+        let no_keys = self.api_key_hashes.is_empty() && self.admin_api_key_hashes.is_empty();
+        let actor = if !no_keys {
+            // From the token `check_coord_admin_auth` matched, not from `resolve_caller_policy`,
+            // which reads more headers and could name a different key's role.
+            Self::coord_admin_key_actor(&self.api_key_policies, req)
+        } else if oidc {
+            "oidc_admin".to_string()
+        } else if self.api_key_policies.is_empty() {
+            "open_dev".to_string()
+        } else {
+            return None;
+        };
+        Some(crate::cluster::multi_raft::AdminAssertion::new(actor, reason))
+    }
+
+    /// Parse the `lww_scope` query parameter of a coordinator span write (`Ok(None)` when it is
+    /// absent) into the span write policies it stands for (`engine::parse_lww_scope`). Only a
+    /// coordinator admin may set it: a caller whose API key policy is an admin policy, a caller
+    /// with an admin API key, or any caller when the coordinator has no authentication
+    /// configured. Others get 403, and a malformed scope gets 400.
+    fn requested_span_lww_scope(
+        &self,
+        req: &HttpRequest,
+    ) -> std::result::Result<Option<Vec<crate::security::RlsPolicy>>, (u16, String)> {
+        let Some(raw) = parse_query_param(&req.query, "lww_scope") else {
+            return Ok(None);
+        };
+        let is_admin = match self.resolve_caller_policy(req)? {
+            Some(pol) => pol.is_admin,
+            None => {
+                (!self.admin_api_key_hashes.is_empty() && self.check_coord_admin_auth(req))
+                    || (!self.oidc_active()
+                        && self.api_key_policies.is_empty()
+                        && self.api_key_hashes.is_empty()
+                        && self.admin_api_key_hashes.is_empty()
+                        && Self::extract_coord_auth_token(req).is_none())
+            }
+        };
+        if !is_admin {
+            return Err((
+                403,
+                "forbidden: lww_scope requires a coordinator admin key".into(),
+            ));
+        }
+        crate::engine::parse_lww_scope(&raw)
+            .map(Some)
+            .map_err(|e| (400, e.to_string()))
     }
 
     /// Enforce `can_write` + tenant write-scope isolation on a batch of `Span`s BEFORE
@@ -2431,6 +2805,13 @@ impl CoordinatorHandle {
         &self.state
     }
 
+    /// Number of request bodies this coordinator's HTTP listener has decoded according to their
+    /// `Content-Encoding`. Counted per listener, so it is not affected by other servers in the
+    /// same process.
+    pub fn body_decompression_count(&self) -> u64 {
+        self.state.body_decompressions.load(Ordering::Relaxed)
+    }
+
     /// Configured Coordinator working-memory budget before NVMe spill engages (default `256 MiB`).
     pub fn coordinator_memory_limit_bytes(&self) -> usize {
         self.state.coordinator_memory_limit_bytes()
@@ -2795,8 +3176,19 @@ pub fn spawn_coordinator_with_config(
                             );
                             mig.completed_ns = Some(now_unix_nanos());
                             persist_active_migration_atomic(dir, Some(&mig))?;
-                            aborted_pre_cutover_target =
-                                Some((mig.new_shard_id, mig.new_endpoints.clone()));
+                            if mig.register_outcome_unknown {
+                                // Its `RegisterShard` may still commit, after which siblings
+                                // route writes to the target: keep the target, never wipe it.
+                                // If the entry commits, the catalog sync rolls the cutover
+                                // forward.
+                                eprintln!(
+                                    "[trajectdb-coord] warning: restart found a pre-cutover rebalance to shard {} whose RegisterShard outcome is unknown; the target shard is kept and not wiped",
+                                    mig.new_shard_id
+                                );
+                            } else {
+                                aborted_pre_cutover_target =
+                                    Some((mig.new_shard_id, mig.new_endpoints.clone()));
+                            }
                             Some(mig)
                         } else if matches!(
                             mig.phase,
@@ -2902,6 +3294,8 @@ pub fn spawn_coordinator_with_config(
         admin_api_key_hashes: cfg.admin_api_key_hashes,
         api_key_policies: cfg.api_key_policies,
         oidc_enabled: cfg.oidc_enabled,
+        oidc_verifier: cfg.oidc_verifier,
+        body_decompressions: AtomicU64::new(0),
         max_fanin_bytes: cfg.max_fanin_bytes.max(1024 * 1024),
         pool: ShardConnPool::new(connect_timeout),
         health: ShardHealthTracker::new(),
@@ -2941,10 +3335,20 @@ pub fn spawn_coordinator_with_config(
         consecutive_empty_dns_refreshes: AtomicU32::new(0),
         reader_routed_queries: AtomicU64::new(0),
         reader_fallback_queries: AtomicU64::new(0),
+        reader_stale_replies: AtomicU64::new(0),
+        reader_checkpoint_age_served: ReaderCheckpointAgeHistogram::new(),
+        reader_checkpoint_age_discarded: ReaderCheckpointAgeHistogram::new(),
+        reader_max_staleness_ms: cfg.reader_max_staleness_ms,
+        reader_commit_index_cache: Mutex::new(HashMap::new()),
+        reader_commit_index_probes: Mutex::new(HashMap::new()),
         broadcast_dimension_tables: cfg.broadcast_dimension_tables,
         rebalancer_metrics: cfg.rebalancer_metrics,
         automatic_split: cfg.automatic_split,
         oidc_settings_apply: cfg.oidc_settings_apply,
+        started_with_oidc: cfg.oidc_enabled,
+        refuse_memory_only_oidc_settings: cfg.refuse_memory_only_oidc_settings,
+        oidc_apply_failed: AtomicBool::new(false),
+        oidc_settings_memory_only: cfg.oidc_settings_memory_only,
         splits_committed: AtomicU64::new(0),
         splits_aborted: AtomicU64::new(0),
         dual_writes_total: AtomicU64::new(0),
@@ -2978,16 +3382,29 @@ pub fn spawn_coordinator_with_config(
                 if has_raft_control_plane(&st_clean) {
                     let deadline = Instant::now() + RESTART_CATALOG_RETRY;
                     let catalog = loop {
-                        match fetch_raft_catalog_shard_ids(&st_clean) {
-                            Some(sids) => break Some(sids),
+                        match fetch_raft_catalog_shards_and_dual_write(&st_clean) {
+                            Some(cat) => break Some(cat),
                             None if Instant::now() >= deadline => break None,
                             None => thread::sleep(Duration::from_millis(500)),
                         }
                     };
                     match catalog {
-                        Some(sids) if sids.contains(&abort_sid) => {
+                        Some((sids, _)) if sids.contains(&abort_sid) => {
                             eprintln!(
                                 "[trajectdb-coord] warning: restart found a pre-cutover rebalance to shard {abort_sid} on disk, but the Raft catalog lists that shard; the cutover is committed, so the target shard is kept and not wiped"
+                            );
+                            return;
+                        }
+                        Some((_, dual_write))
+                            if dual_write_records_unknown_register(
+                                dual_write.as_deref(),
+                                abort_sid,
+                            ) =>
+                        {
+                            // The coordinator running this cutover published an unknown
+                            // RegisterShard outcome: the entry may still commit.
+                            eprintln!(
+                                "[trajectdb-coord] warning: restart found a pre-cutover rebalance to shard {abort_sid} on disk, and the Raft catalog records an unknown RegisterShard outcome for it; the target shard is kept and not wiped"
                             );
                             return;
                         }
@@ -3057,7 +3474,11 @@ pub fn spawn_coordinator_with_config(
                 let mux_c = mux_w.clone();
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let conn = match item {
-                        WorkItem::New { stream: s, peer_ip } => {
+                        WorkItem::New {
+                            stream: s,
+                            peer_ip,
+                            fd_permit,
+                        } => {
                             crate::storage::kernel_io::tune_tcp_stream(&s);
                             let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
                             let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
@@ -3076,6 +3497,8 @@ pub fn spawn_coordinator_with_config(
                                 peer_ip,
                                 requests_served: 0,
                                 idle_since: Instant::now(),
+                                overload_aware: false,
+                                fd_permit,
                             }
                         }
                         WorkItem::Ready(c) => c,
@@ -3092,7 +3515,8 @@ pub fn spawn_coordinator_with_config(
     // TLS-aware 503 overflow pool (sends real HTTP 503 + Retry-After instead of raw TCP RST!),
     // both when the admission queue is full AND when a newly accepted connection has waited
     // longer than the admission deadline while every worker is busy (same rule as `http.rs`).
-    let (ov_tx, ov_rx) = mpsc::sync_channel::<TcpStream>(64);
+    // Each refused connection keeps its descriptor budget share until its socket closes.
+    let (ov_tx, ov_rx) = mpsc::sync_channel::<RefusedNewConn>(64);
     let ov_rx = Arc::new(Mutex::new(ov_rx));
     let mut overflow_joins = Vec::with_capacity(4);
     for i in 0..4 {
@@ -3102,9 +3526,11 @@ pub fn spawn_coordinator_with_config(
         let j = thread::Builder::new()
             .name(format!("trajectdb-coord-503-{i}"))
             .spawn(move || {
-                let send_503 = |s: TcpStream, message: &str| {
+                let send_503 = |(s, fd_permit): RefusedNewConn, message: &str| {
                     let tls_c = tls_o.clone();
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        // Bound before `transport`, so it is dropped after the socket closes.
+                        let _fd_permit = fd_permit;
                         let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
                         let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
                         let mut transport = match tls_c {
@@ -3116,8 +3542,7 @@ pub fn spawn_coordinator_with_config(
                             },
                             None => MaybeTlsStream::Plain(s),
                         };
-                        let resp = HttpResponse::error_json(503, message)
-                            .with_header("Retry-After", "1");
+                        let resp = admission_503_response(message);
                         let _ = write_http_response(&mut transport, resp, false, None);
                     }));
                 };
@@ -3135,6 +3560,14 @@ pub fn spawn_coordinator_with_config(
                     }
                     for expired in wq_o.drain_expired_new(DEFAULT_ADMISSION_QUEUE_TIMEOUT) {
                         send_503(expired, "coordinator overloaded: admission queue timeout");
+                    }
+                    for expired in wq_o.drain_expired_ready() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            write_ready_overload_503(
+                                expired,
+                                "coordinator overloaded: admission queue timeout",
+                            );
+                        }));
                     }
                 }
             })?;
@@ -3196,6 +3629,7 @@ pub fn spawn_coordinator_with_config(
                 .name("trajectdb-coord-rollfwd".into())
                 .spawn(move || {
                     let mut consec_err: u32 = 0;
+                    let mut register_retry_at = Instant::now();
                     while !sd_rf.load(Ordering::Acquire) {
                         let needs_rf = st_rf
                             .active_migration
@@ -3231,6 +3665,7 @@ pub fn spawn_coordinator_with_config(
                             }
                         } else if !needs_rf {
                             consec_err = 0;
+                            retry_unknown_register_shard(&st_rf, &mut register_retry_at);
                         }
                         let ticks = (wait_ms / 50).max(1);
                         for _ in 0..ticks {
@@ -3328,7 +3763,15 @@ pub fn spawn_coordinator_with_config(
     let join = thread::Builder::new()
         .name("trajectdb-coord-accept".into())
         .spawn(move || {
+            let mut fd_paused = false;
             while !sd_a.load(Ordering::Acquire) {
+                // Take the next connection's share of the process descriptor budget before
+                // accepting it. With the budget used up, new clients wait in the kernel backlog.
+                let Some(fd_admission) =
+                    crate::server::fd_admission_before_accept(&mut fd_paused)
+                else {
+                    continue;
+                };
                 match listener.accept() {
                     Ok((stream, peer_addr)) => {
                         if sd_a.load(Ordering::Acquire) {
@@ -3336,8 +3779,20 @@ pub fn spawn_coordinator_with_config(
                             break;
                         }
                         crate::storage::kernel_io::tune_tcp_stream(&stream);
-                        if let Err(s) = wq_a.try_push_new(stream, peer_addr.ip().to_string()) {
-                            let _ = ov_tx.try_send(s);
+                        // `accept()` may have blocked for a long time: decide again now.
+                        let fd_permit = match crate::server::fd_admission_after_accept(fd_admission)
+                        {
+                            crate::server::FdAdmission::Serve(permit) => permit,
+                            crate::server::FdAdmission::Refuse(permit) => {
+                                // Over the serving share: answer `503` and close.
+                                let _ = ov_tx.try_send((stream, Some(permit)));
+                                continue;
+                            }
+                        };
+                        if let Err(refused) =
+                            wq_a.try_push_new(stream, peer_addr.ip().to_string(), Some(fd_permit))
+                        {
+                            let _ = ov_tx.try_send(refused);
                         }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -3461,6 +3916,9 @@ fn render_coordinator_metrics(state: &CoordinatorState) -> HttpResponse {
          # HELP trajectdb_reader_fallback_total Total read queries that fell back from stateless readers to write shards\n\
          # TYPE trajectdb_reader_fallback_total counter\n\
          trajectdb_reader_fallback_total {}\n\
+         # HELP trajectdb_reader_stale_replies_total Reader replies discarded because they exceeded the reader staleness bound\n\
+         # TYPE trajectdb_reader_stale_replies_total counter\n\
+         trajectdb_reader_stale_replies_total {}\n\
          # HELP trajectdb_query_duration_seconds End-to-end distributed query latency histogram in seconds\n\
          # TYPE trajectdb_query_duration_seconds histogram\n",
         state.health.ejected_count(),
@@ -3471,6 +3929,7 @@ fn render_coordinator_metrics(state: &CoordinatorState) -> HttpResponse {
         state.pooled_reuses.load(Ordering::Relaxed),
         state.reader_routed_queries.load(Ordering::Relaxed),
         state.reader_fallback_queries.load(Ordering::Relaxed),
+        state.reader_stale_replies.load(Ordering::Relaxed),
     );
     state
         .warm_query_latency
@@ -3478,6 +3937,16 @@ fn render_coordinator_metrics(state: &CoordinatorState) -> HttpResponse {
     state
         .cold_query_latency
         .render_series("trajectdb_query_duration_seconds", "cold", &mut body);
+    body.push_str(
+        "# HELP trajectdb_reader_checkpoint_age_seconds Checkpoint age reported by Multi-Raft reader replies, by staleness-check outcome\n\
+         # TYPE trajectdb_reader_checkpoint_age_seconds histogram\n",
+    );
+    state
+        .reader_checkpoint_age_served
+        .render_series("served", &mut body);
+    state
+        .reader_checkpoint_age_discarded
+        .render_series("discarded", &mut body);
 
     if let Some(ref rebal_fn) = state.rebalancer_metrics {
         body.push_str(&rebal_fn());
@@ -3520,6 +3989,20 @@ fn render_coordinator_metrics(state: &CoordinatorState) -> HttpResponse {
                 state.dual_writes_total.load(Ordering::Relaxed),
             ),
         );
+    }
+    body.push_str(&crate::engine::build_info_prometheus());
+    let _ = std::fmt::Write::write_fmt(
+        &mut body,
+        format_args!(
+            "# HELP trajectdb_coordinator_query_cache_enabled 1 when the coordinator query result cache is configured on, 0 when it is off\n\
+             # TYPE trajectdb_coordinator_query_cache_enabled gauge\n\
+             trajectdb_coordinator_query_cache_enabled {}\n",
+            u8::from(state.enable_query_cache)
+        ),
+    );
+    // The process descriptor budget the coordinator listener takes its connections from.
+    if let Some(budget) = crate::server::fd_budget_if_started() {
+        body.push_str(&budget.prometheus_metrics());
     }
     HttpResponse::bytes(200, "text/plain; version=0.0.4", body.into_bytes())
 }
@@ -3854,19 +4337,6 @@ fn handle_coord_conn_non_unix(
     }
 }
 
-/// `true` when the request carries a credential in any place a shard reads one
-/// (`crate::server::routes::extract_supplied_api_key`): `X-Api-Key`, `X-ClickHouse-Key`,
-/// `Authorization: Bearer|Basic`, `X-ClickHouse-User`, or the `password` / `user` query
-/// parameters (`TRA-100`).
-fn coord_request_carries_credential(req: &HttpRequest) -> bool {
-    CoordinatorState::extract_coord_auth_token(req).is_some()
-        || req
-            .headers
-            .get("x-clickhouse-user")
-            .is_some_and(|u| !u.trim().is_empty())
-        || parse_query_param(&req.query, "user").is_some_and(|u| !u.is_empty())
-}
-
 fn serve_single_coord_request(
     conn: &mut KeepAliveConn,
     state: &CoordinatorState,
@@ -3898,6 +4368,7 @@ fn serve_single_coord_request(
         && conn.requests_served < MAX_KEEPALIVE_REQUESTS;
 
     let mut req = parsed.req;
+    conn.note_request(&req);
     let cors_origin = match state.origin_policy.validate_request(&req) {
         Err(mut reject_resp) => {
             reject_resp.encode_otlp_error(&req);
@@ -3919,6 +4390,23 @@ fn serve_single_coord_request(
             allowed_origin
         }
     };
+    // The same browser-write rule as a standalone node: a state-changing request that carries
+    // `Origin` needs a non-simple `Content-Type` or a custom header, and `Sec-Fetch-Mode: no-cors`
+    // is refused. It runs before authentication and before the body is decoded. A standalone node
+    // also checks before it decodes the body, so on both the read-only `POST /` exception sees the
+    // body as sent: a compressed body never qualifies.
+    if let Err(msg) = crate::server::http::check_browser_write_proof(&req, cors_origin.is_some()) {
+        let mut resp = HttpResponse::error_json(403, &msg);
+        resp.encode_otlp_error(&req);
+        return write_http_response(
+            conn.reader.get_mut(),
+            resp,
+            keep_alive,
+            cors_origin.as_deref(),
+        )
+        .is_ok()
+            && keep_alive;
+    }
     let is_probe = matches!(
         (req.method.as_str(), req.path.as_str()),
         ("GET", "/ping") | ("GET", "/health") | ("GET", "/healthz") | ("GET", "/readyz") | ("GET", "/metrics")
@@ -3938,17 +4426,29 @@ fn serve_single_coord_request(
         .is_ok()
             && keep_alive;
     }
-    // `TRA-100`: a coordinator configured with OIDC cannot verify a JWT itself (the shards do),
-    // and the API-key gate above runs only when API keys are configured. A request that carries
-    // no credential at all can never pass a shard's check, so refuse it here, before its body is
-    // decoded. Anonymous public UI GETs are still forwarded, but they never read a body, so their
-    // body is dropped undecoded like a probe's.
+    // With API keys configured, the gate above accepts only those keys (a JWT gets 401 there).
+    // With OIDC at startup and no API keys, the coordinator verifies the credential itself,
+    // before it decodes the body (`check_coord_oidc_credential`). OIDC that is active only
+    // because settings were posted after startup, or because the shards accepted settings this
+    // coordinator failed to apply (`oidc_active`), still refuses a request that carries no
+    // credential at all before its body is decoded (`TRA-100`): it can never pass a shard's
+    // check. The shards verify any other credential, so a corrective settings POST still
+    // reaches them. Public probe and static UI GETs are served without a credential in either
+    // mode; they never read a body, so it is dropped undecoded.
+    let oidc_only = !is_probe && state.oidc_only_http_auth();
     let anonymous_oidc =
-        !is_probe && state.oidc_enabled && !coord_request_carries_credential(&req);
-    let anonymous_public_ui =
-        anonymous_oidc && crate::server::routes::is_public_probe_or_ui_request(&req);
-    if anonymous_oidc && !anonymous_public_ui {
-        let mut resp = HttpResponse::error_json(401, "unauthorized: credentials required");
+        !is_probe && !oidc_only && state.oidc_active() && !coord_request_carries_credential(&req);
+    let oidc_public_ui =
+        (oidc_only || anonymous_oidc) && crate::server::routes::is_public_probe_or_ui_request(&req);
+    let oidc_refusal = if oidc_public_ui {
+        None
+    } else if oidc_only {
+        state.check_coord_oidc_credential(&req).err()
+    } else {
+        anonymous_oidc.then(|| (401, "unauthorized: credentials required".to_string()))
+    };
+    if let Some((status, msg)) = oidc_refusal {
+        let mut resp = HttpResponse::error_json(status, &msg);
         resp.encode_otlp_error(&req);
         return write_http_response(
             conn.reader.get_mut(),
@@ -3959,11 +4459,12 @@ fn serve_single_coord_request(
         .is_ok()
             && keep_alive;
     }
-    if is_probe || anonymous_public_ui {
+    if is_probe || oidc_public_ui {
         // Probes skip auth and never read the body: drop it undecoded so an anonymous
-        // caller cannot make the coordinator inflate it (`TRA-100`).
+        // caller cannot make the coordinator inflate it.
         crate::server::http::discard_unread_req_body(&mut req);
     } else if let Some(ce_raw) = req.headers.get("content-encoding").cloned() {
+        state.body_decompressions.fetch_add(1, Ordering::Relaxed);
         let raw_body = std::mem::take(&mut req.body);
         match decompress_http_request_body_owned(raw_body, &ce_raw, MAX_DECOMPRESSED_HTTP_BODY_BYTES)
         {
@@ -3990,6 +4491,7 @@ fn serve_single_coord_request(
     }
 
     let mut resp = dispatch_coordinator(state, &req);
+    add_retry_after_from_json_body(&mut resp);
     resp.encode_otlp_error(&req);
     write_http_response(
         conn.reader.get_mut(),
@@ -4506,6 +5008,23 @@ fn stamp_deterministic_keyed_write_body(path: &str, body_val: &mut JsonValue, fa
                 ensure_ts(obj, "timestamp_ns", &["start_ns"]);
                 ensure_ts(obj, "created_ns", &["timestamp_ns", "start_ns"]);
             }
+            "/api/v1/media/image" => {
+                // Only the shard leader decides, in the Raft log envelope, that an upload is
+                // recorded with an owner; drop the reserved body marker a client may send.
+                obj.remove(crate::server::routes::REPLICATED_IMAGE_OWNER_MARKER);
+                // An image that names its user or trace is recorded as a media asset on every
+                // replica; stamp the trace (the routing key) and the timestamp so all replicas
+                // write the same row. An image without either stays a standalone upload.
+                let owned = ["user_id", "trace_id"].iter().any(|k| {
+                    obj.get(*k)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty())
+                });
+                if owned {
+                    ensure_str(obj, "trace_id", &[], &|| fallback_trace_key.to_string());
+                    ensure_ts(obj, "timestamp_ns", &[]);
+                }
+            }
             "/api/v1/computer-use" => {
                 ensure_str(obj, "trace_id", &[], &|| fallback_trace_key.to_string());
                 ensure_str(obj, "action_id", &["id"], &|| {
@@ -4571,28 +5090,16 @@ fn propose_http_write_via_multiraft(
         None => (full_path.to_string(), String::new()),
     };
     let mut auth_token = extract_auth_token_from_fwd_hdrs(fwd_hdrs);
-    let mut transient_ch_user: Option<String> = None;
-    let mut clean_query_parts = Vec::new();
-    if !raw_query.is_empty() {
-        for pair in raw_query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k.eq_ignore_ascii_case("password") {
-                    if auth_token.is_none() && !v.is_empty() {
-                        auth_token = Some(url_decode(v));
-                    }
-                    continue;
-                }
-                if k.eq_ignore_ascii_case("user") {
-                    if !v.is_empty() {
-                        transient_ch_user = Some(url_decode(v));
-                    }
-                    continue;
-                }
-            }
-            clean_query_parts.push(pair);
-        }
+    // Read `?password=` / `?user=` the way the shard handler reads them for ClickHouse SQL
+    // (decoded name, exact case, first pair, value decoded once), here without the handler's
+    // ClickHouse-SQL-only check, and drop every credential-named pair, in any spelling, from
+    // the proposed query (`TRA-364`).
+    let query_creds = crate::server::routes::split_query_string_credentials(&raw_query);
+    if auth_token.is_none() {
+        auth_token = query_creds.password;
     }
-    let clean_query = clean_query_parts.join("&");
+    let transient_ch_user = query_creds.user;
+    let clean_query = query_creds.clean_query;
     let mut clean_headers = BTreeMap::new();
     for (k, v) in fwd_hdrs {
         let low = k.to_ascii_lowercase();
@@ -4659,6 +5166,11 @@ fn propose_http_write_via_multiraft(
                 Ok((403, b))
             }
         }
+        Err(DbError::QueryExec(msg))
+            if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX) =>
+        {
+            Ok(multiraft_outcome_unknown_reply(msg))
+        }
         Err(
             DbError::InvalidArgument(msg)
             | DbError::QueryParse(msg)
@@ -4672,25 +5184,137 @@ fn propose_http_write_via_multiraft(
             };
             Ok((400, b))
         }
-        Err(DbError::NotFound(msg)) => Ok((
-            404,
-            format!(r#"{{"error":{}}}"#, JsonValue::String(msg).to_canonical_string())
-                .into_bytes(),
-        )),
+        Err(DbError::NotFound(msg)) => Ok(multiraft_not_found_reply(msg)),
         Err(DbError::PayloadTooLarge(msg)) => Ok((
             413,
             format!(r#"{{"error":{}}}"#, JsonValue::String(msg).to_canonical_string())
                 .into_bytes(),
         )),
-        Err(e) => Ok((
-            503,
-            format!(
-                r#"{{"error":{}}}"#,
-                JsonValue::String(format!("Multi-Raft quorum write failed for shard {sid}: {e}"))
-                    .to_canonical_string()
-            )
-            .into_bytes(),
-        )),
+        Err(e) => Ok((503, multiraft_write_failure_body(sid, &e))),
+    }
+}
+
+/// JSON body of the HTTP 503 for a Multi-Raft write that did not commit. When the error carries
+/// a retry hint, as an overloaded leader or a mixed-version refusal does, the body also has its
+/// `reason`, `retry_after_ms` and `ambiguous` fields, and [`add_retry_after_from_json_body`]
+/// turns the hint into a `Retry-After` header.
+fn multiraft_write_failure_body(sid: u32, e: &DbError) -> Vec<u8> {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "error".to_string(),
+        JsonValue::String(format!("Multi-Raft quorum write failed for shard {sid}: {e}")),
+    );
+    if let DbError::Unavailable {
+        reason,
+        retry_after_ms,
+        ambiguous,
+        ..
+    } = e
+    {
+        m.insert("reason".to_string(), JsonValue::String((*reason).to_string()));
+        m.insert(
+            "retry_after_ms".to_string(),
+            JsonValue::Int(i64::try_from(*retry_after_ms).unwrap_or(i64::MAX)),
+        );
+        m.insert("ambiguous".to_string(), JsonValue::Bool(*ambiguous));
+        m.insert("retryable".to_string(), JsonValue::Bool(true));
+    }
+    JsonValue::Object(m).to_canonical_string().into_bytes()
+}
+
+/// `Retry-After` seconds for a retry hint in milliseconds: rounded up, at least 1.
+fn retry_after_secs(retry_after_ms: u64) -> u64 {
+    retry_after_ms.div_ceil(1_000).max(1)
+}
+
+/// Add a `Retry-After` header to an HTTP 503 whose JSON body has a top-level `retry_after_ms`
+/// and that has no `Retry-After` yet.
+fn add_retry_after_from_json_body(resp: &mut HttpResponse) {
+    if resp.status != 503
+        || resp.stream.is_some()
+        || resp.body.first() != Some(&b'{')
+        || resp
+            .extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+    {
+        return;
+    }
+    let Some(ms) = std::str::from_utf8(&resp.body)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+        .and_then(|v| v.get("retry_after_ms").and_then(|x| x.as_u64()))
+    else {
+        return;
+    };
+    resp.extra_headers
+        .push(("Retry-After".to_string(), retry_after_secs(ms).to_string()));
+}
+
+/// Retry hints from the failed shards of a write that the coordinator splits by shard. A failed
+/// shard's reply can carry a top-level `retry_after_ms` and `reason`, as
+/// [`multiraft_write_failure_body`] writes them for an overloaded leader or a mixed-version
+/// refusal. The aggregated reply keeps the largest hint, so [`add_retry_after_from_json_body`]
+/// can still turn it into a `Retry-After` header.
+#[derive(Debug, Default)]
+struct ShardRetryHints {
+    /// Largest `retry_after_ms` among the failed shards that gave one.
+    max_retry_after_ms: Option<u64>,
+    /// `None` before the first failed shard. Then the `reason` every failed shard gave, or
+    /// `Some(None)` once one gave none or two gave different ones.
+    common_reason: Option<Option<String>>,
+}
+
+impl ShardRetryHints {
+    /// Record a failed shard from its reply body. A body that is not a JSON object gives no hint.
+    fn observe_body(&mut self, body: &[u8]) {
+        let parsed = std::str::from_utf8(body)
+            .ok()
+            .filter(|s| s.trim_start().starts_with('{'))
+            .and_then(|s| json::parse(s).ok());
+        self.observe_json(parsed.as_ref());
+    }
+
+    /// Record a failed shard that ended in an error instead of a reply.
+    fn observe_error(&mut self, e: &DbError) {
+        self.observe_json(Some(&e.to_json()));
+    }
+
+    fn observe_json(&mut self, v: Option<&JsonValue>) {
+        let retry_after_ms = v
+            .and_then(|v| v.get("retry_after_ms"))
+            .and_then(|x| x.as_u64());
+        let reason = v
+            .and_then(|v| v.get("reason"))
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        if let Some(ms) = retry_after_ms {
+            self.max_retry_after_ms = Some(self.max_retry_after_ms.map_or(ms, |m| m.max(ms)));
+        }
+        self.common_reason = Some(match self.common_reason.take() {
+            None => reason,
+            Some(prev) => prev.filter(|p| reason.as_deref() == Some(p.as_str())),
+        });
+    }
+
+    /// Add the largest `retry_after_ms` to an aggregated JSON error body, and `reason` when every
+    /// failed shard gave the same one. Adds nothing when no failed shard gave a hint.
+    fn insert_into(&self, obj: &mut BTreeMap<String, JsonValue>) {
+        let Some(ms) = self.max_retry_after_ms else {
+            return;
+        };
+        obj.insert(
+            "retry_after_ms".to_string(),
+            JsonValue::Int(i64::try_from(ms).unwrap_or(i64::MAX)),
+        );
+        if let Some(Some(reason)) = &self.common_reason {
+            obj.insert("reason".to_string(), JsonValue::String(reason.clone()));
+        }
+    }
+
+    /// `Retry-After` seconds for the largest hint, when a failed shard gave one.
+    fn header_secs(&self) -> Option<u64> {
+        self.max_retry_after_ms.map(retry_after_secs)
     }
 }
 
@@ -4722,6 +5346,166 @@ fn send_shard_write(
     )
 }
 
+/// Whether a shard reply is a refusal by a shard fenced at a newer routing epoch. The shard
+/// refuses before it runs the request, so nothing of the request is stored on it.
+fn is_stale_route_reply(res: &Result<(u16, Vec<u8>)>) -> bool {
+    matches!(res, Ok((409, body)) if crate::server::route_fence::is_stale_route_body(body))
+}
+
+/// After a stale-route refusal: sync the topology from the Raft control plane once, and return
+/// `fwd_hdrs` stamped with the catalog epoch synced now, for sending the refused write by the
+/// new ring. `None` without a Raft control plane or when the catalog cannot be read; the caller
+/// then returns the refusal.
+fn resync_for_stale_route_retry(
+    state: &CoordinatorState,
+    fwd_hdrs: &[(String, String)],
+) -> Option<Vec<(String, String)>> {
+    if !has_raft_control_plane(state) {
+        return None;
+    }
+    if let Err(e) = sync_topology_from_raft(state) {
+        eprintln!(
+            "[trajectdb-coord] warning: topology sync after a stale-route refusal failed: {e}; returning the refusal"
+        );
+        return None;
+    }
+    state.quorum_lease_valid.store(true, Ordering::Release);
+    let header = crate::server::route_fence::ROUTE_EPOCH_HEADER;
+    let mut hdrs: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case(header))
+        .cloned()
+        .collect();
+    hdrs.push((
+        header.into(),
+        state.synced_catalog_epoch.load(Ordering::Acquire).to_string(),
+    ));
+    Some(hdrs)
+}
+
+/// Send a single-shard keyed write to its owner `sid`. If a shard fenced at a newer routing
+/// epoch refuses it, sync the topology once and send it, stamped with the new epoch, to the
+/// owner of `key` in the new ring. The refusal comes before the shard runs the write, so the
+/// resend cannot store it twice. `reroute` is false when a copy of the write already went to
+/// another shard (a rebalance dual-write); the refusal is then returned as it is, and so is a
+/// second refusal. Returns the shard that answered and its reply.
+#[allow(clippy::too_many_arguments)]
+fn send_keyed_write_rerouting_stale(
+    state: &CoordinatorState,
+    key: &str,
+    sid: u32,
+    eps: &[String],
+    method: &str,
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+    reroute: bool,
+) -> (u32, Result<(u16, Vec<u8>)>) {
+    let first = send_shard_write(state, sid, eps, method, path, body, fwd_hdrs);
+    if !reroute || !is_stale_route_reply(&first) {
+        return (sid, first);
+    }
+    let Some(hdrs) = resync_for_stale_route_retry(state, fwd_hdrs) else {
+        return (sid, first);
+    };
+    let Ok((_write_guard, ring, dual_write_target)) = state.enter_write_snapshot() else {
+        return (sid, first);
+    };
+    // A rebalance dual-write that is active in the new topology decides copies for new
+    // requests; this resend would bypass it, so the refusal goes back to the client instead.
+    if dual_write_target.is_some() {
+        return (sid, first);
+    }
+    let Some(owner) = ring.route(key) else {
+        return (sid, first);
+    };
+    let resent = send_shard_write(
+        state,
+        owner.shard_id,
+        &owner.endpoints,
+        method,
+        path,
+        body,
+        &hdrs,
+    );
+    (owner.shard_id, resent)
+}
+
+/// Per-shard outcome of a span batch write: shard, dual-write copy, span count, reply.
+type SpanBatchOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
+
+/// Resend the spans of every batch that a shard fenced at a newer routing epoch refused, after
+/// one topology sync, to their owners in the new ring. Only for a request without a rebalance
+/// dual-write, where each span went to exactly one shard; a refused batch stored nothing, so
+/// its spans are sent once more and only to one shard each. `jobs` and `outcomes` are in the
+/// same order. Without a Raft control plane, with Multi-Raft shards, or when the topology cannot
+/// be synced, `outcomes` are returned unchanged.
+fn resend_stale_refused_span_batches(
+    state: &CoordinatorState,
+    jobs: &[(u32, Vec<String>, bool, Vec<JsonValue>)],
+    outcomes: Vec<SpanBatchOutcome>,
+    fwd_hdrs: &[(String, String)],
+) -> Vec<SpanBatchOutcome> {
+    if state.multi_raft_router.is_some() {
+        return outcomes;
+    }
+    let Some(hdrs) = resync_for_stale_route_retry(state, fwd_hdrs) else {
+        return outcomes;
+    };
+    let Ok((_write_guard, ring, dual_write_target)) = state.enter_write_snapshot() else {
+        return outcomes;
+    };
+    if dual_write_target.is_some() {
+        return outcomes;
+    }
+    let mut out = Vec::with_capacity(outcomes.len());
+    let mut by_shard: BTreeMap<u32, (Vec<String>, Vec<JsonValue>)> = BTreeMap::new();
+    for ((_, _, is_dual, batch), outcome) in jobs.iter().zip(outcomes) {
+        let refused = !*is_dual && is_stale_route_reply(&outcome.3);
+        // `None` keeps the refusal: the batch was not refused, or a span has no owner.
+        let routed: Option<Vec<(u32, Vec<String>)>> = if refused {
+            batch
+                .iter()
+                .map(|sp| {
+                    ring.route(&extract_span_json_partition_key(sp))
+                        .map(|sg| (sg.shard_id, sg.endpoints.clone()))
+                })
+                .collect()
+        } else {
+            None
+        };
+        match routed {
+            Some(owners) => {
+                for ((sid, eps), sp) in owners.into_iter().zip(batch) {
+                    by_shard
+                        .entry(sid)
+                        .or_insert_with(|| (eps, Vec::new()))
+                        .1
+                        .push(sp.clone());
+                }
+            }
+            None => out.push(outcome),
+        }
+    }
+    for (sid, (eps, batch)) in by_shard {
+        let cnt = batch.len();
+        let payload = JsonValue::Array(batch).to_canonical_string().into_bytes();
+        let sh_hdrs = derive_shard_headers(&hdrs, sid);
+        let res = send_with_safe_failover(
+            state,
+            &eps,
+            "POST",
+            "/api/v1/spans/batch",
+            &payload,
+            &sh_hdrs,
+            false,
+            state.max_fanin_bytes,
+        );
+        out.push((sid, false, cnt, res));
+    }
+    out
+}
+
 fn map_multiraft_propose_err_to_http(sid: u32, err: DbError) -> (u16, Vec<u8>) {
     match err {
         DbError::PermissionDenied(msg) => {
@@ -4731,17 +5515,53 @@ fn map_multiraft_propose_err_to_http(sid: u32, err: DbError) -> (u16, Vec<u8>) {
                 (403, msg.into_bytes())
             }
         }
+        DbError::QueryExec(msg)
+            if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX) =>
+        {
+            multiraft_outcome_unknown_reply(msg)
+        }
         DbError::InvalidArgument(msg)
         | DbError::QueryParse(msg)
         | DbError::QueryExec(msg) => (400, msg.into_bytes()),
         DbError::PayloadTooLarge(msg) => (413, msg.into_bytes()),
-        DbError::NotFound(msg) => (404, msg.into_bytes()),
+        DbError::NotFound(msg) => multiraft_not_found_reply(msg),
         DbError::Conflict(msg) => (409, msg.into_bytes()),
+        // A refusal that carries a retry hint, such as an overloaded leader, keeps its reason and
+        // hint in a JSON body, so a reply that is this body alone gets a `Retry-After` header.
+        e @ DbError::Unavailable { .. } => (503, multiraft_write_failure_body(sid, &e)),
         other => (
             503,
             format!("Multi-Raft quorum write failed for shard {sid}: {other}").into_bytes(),
         ),
     }
+}
+
+/// Reply for a missing table or database that a Multi-Raft shard leader reported as a definite
+/// answer (the router returns `NotFound` for nothing else): 404 with the tagged
+/// `{"error":"Not found: ..."}` body a single-node shard sends, so the SQL front ends decode
+/// SQLSTATE 42P01 or 3D000.
+fn multiraft_not_found_reply(msg: String) -> (u16, Vec<u8>) {
+    let error = JsonValue::String(DbError::NotFound(msg).to_string()).to_canonical_string();
+    (404, format!(r#"{{"error":{error}}}"#).into_bytes())
+}
+
+/// Reply for a Multi-Raft proposal whose outcome is unknown: an earlier attempt of the same
+/// command may have committed. 500 with `retryable: false`, as for a committed write whose
+/// reply was lost; the message starts with `SQLSTATE 40003: `, which the SQL front ends decode.
+fn multiraft_outcome_unknown_reply(msg: String) -> (u16, Vec<u8>) {
+    let error = JsonValue::String(msg).to_canonical_string();
+    (500, format!(r#"{{"error":{error},"retryable":false}}"#).into_bytes())
+}
+
+/// `true` when a Multi-Raft propose error leaves the command's outcome unknown: it may already
+/// be in the log and may still commit. That is the error of a propose that is not resent after
+/// an ambiguous attempt ([`ShardLeaderRouter::is_propose_outcome_unknown`]), an `Unavailable`
+/// refusal marked `ambiguous`, or the `SQLSTATE 40003` answer for a retried command.
+fn multiraft_propose_outcome_unknown(err: &DbError) -> bool {
+    if let DbError::QueryExec(msg) = err {
+        return msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX);
+    }
+    ShardLeaderRouter::is_propose_outcome_unknown(err) || err.is_ambiguous()
 }
 
 /// Error mapping for the direct Multi-Raft DDL proposal (`propose_ddl_quorum`). The shard
@@ -4825,7 +5645,6 @@ fn try_route_sql_insert(
         table,
         columns,
         values,
-        ..
     }) = crate::query::parser::parse_query_with_dialect(sql_text, sql_dialect)
     else {
         return None;
@@ -5089,6 +5908,7 @@ fn fanout_broadcast_dim_sql_dml(
     let mut failed_shards = Vec::new();
     let mut first_err_code = 502u16;
     let mut first_ok_body: Option<Vec<u8>> = None;
+    let mut hints = ShardRetryHints::default();
     for (sid, res) in outcomes {
         match res {
             Ok((200..=299, b)) => {
@@ -5101,12 +5921,14 @@ fn fanout_broadcast_dim_sql_dml(
                 if failed_shards.is_empty() {
                     first_err_code = code;
                 }
+                hints.observe_body(&b);
                 failed_shards.push((
                     sid,
                     format!("HTTP {code}: {}", String::from_utf8_lossy(&b).trim()),
                 ));
             }
             Err(e) => {
+                hints.observe_error(&e);
                 failed_shards.push((sid, e.to_string()));
             }
         }
@@ -5143,6 +5965,7 @@ fn fanout_broadcast_dim_sql_dml(
                     .collect(),
             ),
         );
+        hints.insert_into(&mut obj);
         return HttpResponse::json(first_err_code, JsonValue::Object(obj).to_canonical_string());
     }
     state.routed_writes.fetch_add(1, Ordering::Relaxed);
@@ -5242,9 +6065,9 @@ fn extract_fwd_headers(req: &HttpRequest) -> Vec<(String, String)> {
         "x-trajectdb-trace-id",
         "x-trajectdb-project-id",
         "x-trajectdb-read-preference",
+        "x-trajectdb-max-staleness",
         "x-trajectdb-read-only",
         "x-trajectdb-sql-dialect",
-        "x-trajectdb-branch",
     ] {
         if let Some(v) = req.headers.get(k) {
             if k == "x-clickhouse-key" || k == "x-api-key" || k == "authorization" {
@@ -5409,6 +6232,12 @@ fn sql_request_is_mutating(req: &HttpRequest) -> bool {
 }
 
 fn is_write_request(req: &HttpRequest) -> bool {
+    // A route with a declared routing class states whether it writes, so a read sent as `POST`
+    // (an analysis or a scatter read) is not fenced like a write. Every route without a class
+    // keeps the rules below, where an unknown mutating method counts as a write.
+    if let Some(rule) = crate::cluster::route_classes::classify(&req.method, &req.path, &req.body) {
+        return rule.is_write();
+    }
     match (req.method.as_str(), req.path.as_str()) {
         // ClickHouse GET /?query=... can carry mutating SQL statements!
         ("GET", "/") if !req.query.is_empty() => sql_request_is_mutating(req),
@@ -5517,10 +6346,14 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                 }
             }
         }
+        // Always stamped, with 0 before the first catalog sync: a shard fenced at a later epoch
+        // refuses a write routed by a ring that predates every synced catalog (for example
+        // the `--shards` ring right after a restart) instead of admitting it as unstamped.
         let epoch = state.synced_catalog_epoch.load(Ordering::Acquire);
-        if epoch > 0 {
-            fwd_hdrs.push(("x-trajectdb-topology-epoch".into(), epoch.to_string()));
-        }
+        fwd_hdrs.push((
+            crate::server::route_fence::ROUTE_EPOCH_HEADER.into(),
+            epoch.to_string(),
+        ));
     }
 
     // Server-side `X-TrajectDB-Read-Only: 1` enforcement (`TRA-74`) on the distributed coordinator:
@@ -5709,7 +6542,6 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("POST", "/api/v1/admin/scrub")
         | ("POST", "/api/v1/admin/vacuum")
         | ("POST", "/api/v1/admin/retention")
-        | ("POST", "/api/v1/admin/retention/policy")
         | ("POST", "/api/v1/security/kms/rotate") => broadcast_write_all_shards(state, req, &fwd_hdrs),
         ("POST", "/api/v1/security/oidc") => broadcast_oidc_settings(state, req, &fwd_hdrs),
         ("POST", "/api/v1/datasets/promote") => {
@@ -5737,6 +6569,9 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("POST", "/api/v1/rl/mine/dpo")
         | ("POST", "/api/v1/rl/mine/grpo") => forward_write_to_first_shard(state, req, &fwd_hdrs),
         ("GET", "/api/v1/datasets") => fanout_merge_datasets_list(state, req, &fwd_hdrs),
+        // Each shard keeps its own audit ledger: read and verify all of them, not shard 0 only.
+        ("GET", "/api/v1/audit/logs") => scatter_gather_audit_logs(state, req, &fwd_hdrs),
+        ("GET", "/api/v1/audit/verify") => scatter_gather_audit_verify(state, &fwd_hdrs),
         ("POST", "/api/v1/contamination/check")
         | ("POST", "/api/v1/experiments/diff")
         | ("POST", "/api/v1/security/verify-proof")
@@ -5748,12 +6583,10 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         | ("GET", "/api/v1/system/capabilities")
         | ("GET", "/api/v1/admin/scrub")
         | ("GET", "/api/v1/admin/tiers")
-        | ("GET", "/api/v1/admin/retention/policy")
         | ("GET", "/api/v1/admin/queries")
-        | ("GET", "/api/v1/audit/logs")
-        | ("GET", "/api/v1/audit/verify")
         | ("GET", "/api/v1/security/attestation-key")
         | ("GET", "/api/v1/security/compliance-report")
+        | ("POST", "/api/v1/security/compliance-report/verify")
         | ("GET", "/api/v1/security/oidc")
         | ("GET", "/api/v1/stream")
         | ("GET", "/ui")
@@ -5881,12 +6714,14 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
             } else {
                 ring.all_shards().iter().map(|sg| sg.shard_id).collect()
             };
+            let assertion = state.multiraft_admin_assertion(req, "coordinator delete-by-filter");
             let mut receipts = Vec::with_capacity(target_shards.len());
             for sid in target_shards {
                 match router.propose_delete_by_filter_quorum(
                     sid,
                     trace_id.clone(),
                     user_id.clone(),
+                    assertion.as_ref(),
                     Duration::from_secs(10),
                 ) {
                     Ok(r) => receipts.push(r.to_json()),
@@ -5925,10 +6760,85 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                 Ok(v) => v,
                 Err(e) => return HttpResponse::error_json(400, &format!("invalid JSON: {e}")),
             };
-            let Some(new_term) = v.get("new_term").and_then(|x| x.as_u64()).filter(|&t| t > 0) else {
-                return HttpResponse::error_json(400, "epoch-fence requires positive integer new_term");
+            // A fence advances each shard's term by exactly one: the shard leader proposes one
+            // past its own base term (its Raft term or a higher term its fencing guards have
+            // observed). Body: `{"advance":1}`, optional `shard_id` (JSON integer in
+            // 0..=4294967295) and optional `expected_base_term` (the leader refuses with 409
+            // unless its base term equals it). The absolute form `{"new_term":N}` is the same
+            // one-step fence with `expected_base_term` N-1. Every targeted shard is fenced on its
+            // own and reported in `results`.
+            const MAX_TERM: u64 = crate::cluster::multi_raft::MAX_RAFT_TERM;
+            if !matches!(v, JsonValue::Object(_)) {
+                return HttpResponse::error_json(400, "epoch-fence body must be a JSON object");
+            }
+            let shard_filter = match v.get("shard_id") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::Int(i)) if (0..=i64::from(u32::MAX)).contains(i) => {
+                    Some(*i as u32)
+                }
+                Some(_) => {
+                    return HttpResponse::error_json(
+                        400,
+                        "epoch-fence shard_id must be a JSON integer in 0..=4294967295",
+                    );
+                }
             };
-            let shard_filter = v.get("shard_id").and_then(|x| x.as_u64()).map(|s| s as u32);
+            let new_term = match v.get("new_term") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::Int(i)) if *i >= 1 && (*i as u64) <= MAX_TERM => Some(*i as u64),
+                Some(_) => {
+                    return HttpResponse::error_json(
+                        400,
+                        &format!("epoch-fence new_term must be a JSON integer in 1..={MAX_TERM}"),
+                    );
+                }
+            };
+            let advance = match v.get("advance") {
+                None | Some(JsonValue::Null) => false,
+                Some(JsonValue::Int(1)) => true,
+                Some(_) => {
+                    return HttpResponse::error_json(
+                        400,
+                        "epoch-fence advance must be the JSON integer 1",
+                    );
+                }
+            };
+            let expected_base_term = match v.get("expected_base_term") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::Int(i)) if *i >= 0 && (*i as u64) <= MAX_TERM => Some(*i as u64),
+                Some(_) => {
+                    return HttpResponse::error_json(
+                        400,
+                        &format!(
+                            "epoch-fence expected_base_term must be a JSON integer in 0..={MAX_TERM}"
+                        ),
+                    );
+                }
+            };
+            let expected_base = match (advance, new_term) {
+                (true, None) => expected_base_term,
+                (false, Some(t)) => {
+                    if expected_base_term.is_some_and(|b| b.checked_add(1) != Some(t)) {
+                        return HttpResponse::error_json(
+                            400,
+                            "epoch-fence new_term must equal expected_base_term + 1",
+                        );
+                    }
+                    Some(t - 1)
+                }
+                (true, Some(_)) => {
+                    return HttpResponse::error_json(
+                        400,
+                        "epoch-fence takes either advance or new_term, not both",
+                    );
+                }
+                (false, None) => {
+                    return HttpResponse::error_json(
+                        400,
+                        "epoch-fence requires \"advance\":1, or new_term equal to the shard's base term + 1",
+                    );
+                }
+            };
             let (_wg, ring, _) = match state.enter_write_snapshot() {
                 Ok(s) => s,
                 Err(e) => return HttpResponse::error_json(500, &e),
@@ -5937,21 +6847,80 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                 Some(sid) => vec![sid],
                 None => ring.all_shards().iter().map(|sg| sg.shard_id).collect(),
             };
+            let assertion = state.multiraft_admin_assertion(req, "coordinator epoch-fence");
             let mut receipts = Vec::with_capacity(target_shards.len());
+            let mut results = Vec::with_capacity(target_shards.len());
+            let mut first_err_code: Option<u16> = None;
+            let mut any_unknown = false;
+            // Retry hints (`retry_after_ms`, `reason`) of the shards that did not commit.
+            let mut hints = ShardRetryHints::default();
             for sid in target_shards {
-                match router.propose_epoch_fence_quorum(sid, new_term, Duration::from_secs(10)) {
-                    Ok(r) => receipts.push(r.to_json()),
+                let mut result = BTreeMap::new();
+                result.insert("shard_id".into(), JsonValue::Int(i64::from(sid)));
+                // The router never resends an advancing fence after an attempt whose outcome is
+                // unknown, because a resend would fence the shard a second time. Such a shard is
+                // reported as `"outcome":"unknown"` with status 504; the operator reads
+                // `GET /raft/group/<id>/status` before fencing it again.
+                match router.propose_epoch_fence_quorum(
+                    sid,
+                    expected_base,
+                    assertion.as_ref(),
+                    Duration::from_secs(10),
+                ) {
+                    Ok(r) => {
+                        let receipt = r.to_json();
+                        result.insert("status".into(), JsonValue::Int(200));
+                        result.insert("outcome".into(), JsonValue::String("committed".into()));
+                        result.insert("receipt".into(), receipt.clone());
+                        receipts.push(receipt);
+                    }
+                    Err(e) if multiraft_propose_outcome_unknown(&e) => {
+                        any_unknown = true;
+                        first_err_code = first_err_code.or(Some(504));
+                        result.insert("status".into(), JsonValue::Int(504));
+                        result.insert("outcome".into(), JsonValue::String("unknown".into()));
+                        result.insert("error".into(), JsonValue::String(e.to_string()));
+                    }
                     Err(e) => {
                         let (code, body) = map_multiraft_propose_err_to_http(sid, e);
-                        return HttpResponse::bytes(code, "application/json; charset=utf-8", body);
+                        hints.observe_body(&body);
+                        first_err_code = first_err_code.or(Some(code));
+                        result.insert("status".into(), JsonValue::Int(i64::from(code)));
+                        result.insert(
+                            "outcome".into(),
+                            JsonValue::String("not_committed".into()),
+                        );
+                        result.insert(
+                            "error".into(),
+                            JsonValue::String(String::from_utf8_lossy(&body).into_owned()),
+                        );
                     }
                 }
+                results.push(JsonValue::Object(result));
             }
+            let status = match (first_err_code, receipts.is_empty()) {
+                (None, _) => "fenced",
+                _ if any_unknown => "unknown",
+                (Some(_), false) => "partial",
+                (Some(_), true) => "failed",
+            };
             let mut out = BTreeMap::new();
-            out.insert("status".into(), JsonValue::String("fenced".into()));
-            out.insert("new_term".into(), JsonValue::Int(new_term as i64));
+            out.insert("status".into(), JsonValue::String(status.into()));
+            if let Some(t) = new_term {
+                out.insert("new_term".into(), JsonValue::Int(t as i64));
+            }
             out.insert("receipts".into(), JsonValue::Array(receipts));
-            HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
+            out.insert("results".into(), JsonValue::Array(results));
+            // The shards' retry hint goes on the reply, and so becomes a `Retry-After` header on a
+            // 503, only when no shard committed and none has an unknown outcome. A resent
+            // `{"advance":1}` would fence a committed or unknown shard a second time.
+            if status == "failed" {
+                hints.insert_into(&mut out);
+            }
+            HttpResponse::json(
+                first_err_code.unwrap_or(200),
+                JsonValue::Object(out).to_canonical_string(),
+            )
         }
         _ => {
             // Dynamic trace route `/api/v1/traces/<tid>/...` -> canonicalize tid & preserve query string!
@@ -6067,67 +7036,12 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
                     &fwd_hdrs,
                 );
             }
-            if req.method == "POST"
-                && segs.len() == 5
-                && segs[0] == "api"
-                && segs[1] == "v1"
-                && segs[2] == "branches"
-                && segs[4] == "spans"
+            // Routes with a declared routing class (keyed, split, scatter, node-local, reference
+            // or refused); see `crate::cluster::route_classes`.
+            if let Some(rule) =
+                crate::cluster::route_classes::classify(&req.method, &req.path, &req.body)
             {
-                return route_span_write(state, req, &fwd_hdrs);
-            }
-            if req.method == "GET"
-                && segs.len() == 6
-                && segs[0] == "api"
-                && segs[1] == "v1"
-                && segs[2] == "branches"
-                && segs[4] == "traces"
-            {
-                let decoded_tid = crate::server::routes::url_decode_path_segment(segs[5]);
-                let key = canonical_shard_key(&decoded_tid);
-                return forward_to_key_shard(
-                    state,
-                    &key,
-                    "GET",
-                    &full_target_path(req),
-                    &req.body,
-                    &fwd_hdrs,
-                );
-            }
-            if segs.len() >= 3
-                && segs[0] == "api"
-                && segs[1] == "v1"
-                && (segs[2] == "streaming"
-                    || (segs.len() >= 4 && segs[2] == "cluster" && segs[3] == "geo")
-                    || segs[2] == "lake"
-                    || segs[2] == "alerts"
-                    || segs[2] == "analytics"
-                    || segs[2] == "branches"
-                    || segs[2] == "compaction"
-                    || segs[2] == "edge"
-                    || segs[2] == "iceberg"
-                    || segs[2] == "merkle"
-                    || segs[2] == "replication"
-                    || segs[2] == "robotics"
-                    || segs[2] == "training"
-                    || (segs.len() >= 4 && segs[2] == "rl" && segs[3] == "rollout-forest")
-                    || (segs.len() >= 4
-                        && segs[2] == "admin"
-                        && matches!(segs[3], "backup" | "migrations")))
-            {
-                if matches!(req.method.as_str(), "GET" | "HEAD") {
-                    return forward_read_to_first_shard(state, req, &fwd_hdrs);
-                }
-                return broadcast_write_all_shards(state, req, &fwd_hdrs);
-            }
-            if segs.len() >= 2
-                && segs[0] == "v1"
-                && (segs[1] == "config" || segs[1] == "namespaces")
-            {
-                if matches!(req.method.as_str(), "GET" | "HEAD") {
-                    return forward_read_to_first_shard(state, req, &fwd_hdrs);
-                }
-                return broadcast_write_all_shards(state, req, &fwd_hdrs);
+                return dispatch_route_class(state, req, &fwd_hdrs, rule);
             }
             // `/api/v1/internal/*` (shard export/import/prune_traces for live rebalancing, and the
             // distributed shuffle) is node-to-node plumbing that the coordinator itself calls on
@@ -6150,6 +7064,887 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
             )
         }
     }
+}
+
+/// Serve a route by its declared routing class ([`crate::cluster::route_classes`]).
+fn dispatch_route_class(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+    rule: crate::cluster::route_classes::RouteRule,
+) -> HttpResponse {
+    use crate::cluster::route_classes::{Access, KeySource, Merger, RouteClass, Splitter};
+    match rule.class {
+        RouteClass::Reference => match rule.access {
+            Access::Read => forward_read_to_first_shard_leader_first(state, req, fwd_hdrs),
+            Access::Write => broadcast_write_all_shards(state, req, fwd_hdrs),
+        },
+        RouteClass::NodeLocalAdmin => node_local_admin_fanout(state, req, fwd_hdrs, rule.access),
+        RouteClass::Keyed(KeySource::CoordinatorTraceId) => {
+            route_keyed_by_coordinator_trace_id(state, req, fwd_hdrs)
+        }
+        RouteClass::Keyed(KeySource::BodyField(paths)) => {
+            route_keyed_by_body_field(state, req, fwd_hdrs, paths, rule.access)
+        }
+        RouteClass::SplitByKey(Splitter::EdgeSyncPush) => {
+            route_edge_sync_push(state, req, fwd_hdrs)
+        }
+        RouteClass::ScatterMerge(Merger::EdgeSyncManifest) => {
+            scatter_edge_sync_manifest(state, req, fwd_hdrs)
+        }
+        RouteClass::ScatterMerge(Merger::FirstSuccess(key_paths)) => {
+            scatter_first_success_leader_first(state, req, fwd_hdrs, key_paths)
+        }
+        RouteClass::Refused {
+            reason,
+            single_shard_ok,
+        } => refuse_or_forward_to_single_shard(state, req, fwd_hdrs, reason, single_shard_ok),
+    }
+}
+
+/// HTTP answer for a shard request that failed before any shard reply.
+fn shard_send_error_response(e: DbError) -> HttpResponse {
+    let msg = e.to_string();
+    let code = if msg.contains("413") { 413 } else { 502 };
+    HttpResponse::error_json(code, &msg)
+}
+
+/// Every shard of the current ring as `(shard_id, configured endpoints)`, in shard order.
+fn sorted_ring_shards(
+    state: &CoordinatorState,
+) -> std::result::Result<Vec<(u32, Vec<String>)>, HttpResponse> {
+    let Ok(ring) = state.ring.read() else {
+        return Err(HttpResponse::error_json(500, "shard ring lock poisoned"));
+    };
+    let mut shards: Vec<(u32, Vec<String>)> = ring
+        .all_shards()
+        .into_iter()
+        .map(|s| (s.shard_id, s.endpoints.clone()))
+        .collect();
+    shards.sort_by_key(|(sid, _)| *sid);
+    if shards.is_empty() {
+        return Err(HttpResponse::error_json(503, "coordinator has no shards configured"));
+    }
+    Ok(shards)
+}
+
+/// Endpoints for a read of shard `sid` that should see the writes the shard acknowledged. With
+/// `--multi-raft-shards` a group acknowledges a write once its leader has applied it and the
+/// followers apply it later, so the group's known leader comes first, then its other replicas,
+/// then the configured endpoints. The read makes no read-index or lease check, so it can miss
+/// acknowledged writes: during a leader change, or while the leader cannot be reached, a
+/// follower may answer.
+fn leader_first_read_endpoints(
+    state: &CoordinatorState,
+    sid: u32,
+    configured: &[String],
+) -> Vec<String> {
+    let Some(router) = state.multi_raft_router.as_ref() else {
+        return configured.to_vec();
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for replica in router.tracker().candidate_replicas(sid) {
+        let ep = normalize_valid_endpoint(&replica.http_addr, false).unwrap_or(replica.http_addr);
+        if seen.insert(ep.clone()) {
+            out.push(ep);
+        }
+    }
+    for ep in configured {
+        let key = normalize_valid_endpoint(ep, false).unwrap_or_else(|| ep.clone());
+        if seen.insert(key) {
+            out.push(ep.clone());
+        }
+    }
+    out
+}
+
+/// Forward a read to one shard's endpoints, failing over between them. A read never enters a
+/// Multi-Raft log.
+fn forward_read_to_endpoints(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+    endpoints: &[String],
+) -> HttpResponse {
+    let path = full_target_path(req);
+    match send_with_safe_failover(
+        state,
+        endpoints,
+        &req.method,
+        &path,
+        &req.body,
+        fwd_hdrs,
+        true,
+        state.max_fanin_bytes,
+    ) {
+        Ok((status, body)) => {
+            let ct = infer_forwarded_content_type(req, &body);
+            HttpResponse::bytes(status, ct, body)
+        }
+        Err(e) => shard_send_error_response(e),
+    }
+}
+
+/// A read of reference data, which every shard holds in full: the first shard answers.
+fn forward_read_to_first_shard_leader_first(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    let shards = match sorted_ring_shards(state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let (sid, configured) = &shards[0];
+    let endpoints = leader_first_read_endpoints(state, *sid, configured);
+    forward_read_to_endpoints(state, req, fwd_hdrs, &endpoints)
+}
+
+/// A refused route answers `501` with its reason. A coordinator with exactly one shard forwards
+/// the read to it instead when `single_shard_ok`, since that shard's answer is the cluster answer.
+fn refuse_or_forward_to_single_shard(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+    reason: &str,
+    single_shard_ok: bool,
+) -> HttpResponse {
+    let shards = match sorted_ring_shards(state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if single_shard_ok && shards.len() == 1 {
+        let (sid, configured) = &shards[0];
+        let endpoints = leader_first_read_endpoints(state, *sid, configured);
+        return forward_read_to_endpoints(state, req, fwd_hdrs, &endpoints);
+    }
+    HttpResponse::bytes(
+        501,
+        "application/json; charset=utf-8",
+        crate::cluster::route_classes::refused_body(&req.method, &req.path, reason).into_bytes(),
+    )
+}
+
+/// A route keyed by a body field: the shard that owns the key answers a read, and a write goes
+/// to that shard alone (through its group's log with `--multi-raft-shards`).
+fn route_keyed_by_body_field(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+    paths: &[&str],
+    access: crate::cluster::route_classes::Access,
+) -> HttpResponse {
+    use crate::cluster::route_classes::{first_body_string, key_field_label, Access};
+    let key = std::str::from_utf8(&req.body)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+        .and_then(|v| first_body_string(&v, paths))
+        .map(|k| canonical_shard_key(&k));
+    let Some(key) = key else {
+        return HttpResponse::error_json(
+            400,
+            &format!("missing required field '{}'", key_field_label(paths)),
+        );
+    };
+    if access == Access::Read {
+        let routed = {
+            let Ok(ring) = state.ring.read() else {
+                return HttpResponse::error_json(500, "shard ring lock poisoned");
+            };
+            ring.route(&key).map(|sg| (sg.shard_id, sg.endpoints.clone()))
+        };
+        let Some((sid, configured)) = routed else {
+            return HttpResponse::error_json(503, "coordinator has no shards configured");
+        };
+        let endpoints = leader_first_read_endpoints(state, sid, &configured);
+        return forward_read_to_endpoints(state, req, fwd_hdrs, &endpoints);
+    }
+    let (_write_guard, ring, _dual_write_target) = match state.enter_write_snapshot() {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::error_json(500, &e),
+    };
+    let Some(sg) = ring.route(&key) else {
+        return HttpResponse::error_json(503, "coordinator has no shards configured");
+    };
+    state.routed_writes.fetch_add(1, Ordering::Relaxed);
+    match send_shard_write(
+        state,
+        sg.shard_id,
+        &sg.endpoints,
+        &req.method,
+        &full_target_path(req),
+        &req.body,
+        fwd_hdrs,
+    ) {
+        Ok((status, body)) => HttpResponse::bytes(status, "application/json; charset=utf-8", body),
+        Err(e) => shard_send_error_response(e),
+    }
+}
+
+/// The caller name that scopes an MCAP `Idempotency-Key`. It is built only from values that are
+/// not secret: `anonymous` for a request without any credential, the role and tenant scopes of
+/// the coordinator API key policy that matches the credential a shard authenticates, or else the
+/// `iss` and `sub` claims of `verified_bearer`, a JWT that the shards verify (see
+/// [`shard_verified_bearer_token`]). `None` when the coordinator cannot name the caller, for
+/// example for an API key that only the shards know. No part of a credential enters the name, so
+/// the trace ID derived from it reveals nothing about the credential, and a new token for the
+/// same role or subject keeps the name.
+fn mcap_upload_caller(
+    has_credential: bool,
+    policy: Option<&CoordinatorApiKeyPolicy>,
+    verified_bearer: Option<&str>,
+) -> Option<String> {
+    if !has_credential {
+        return Some("anonymous".to_string());
+    }
+    if let Some(pol) = policy {
+        let scopes = pol
+            .tenant_scopes
+            .iter()
+            .map(|(column, values)| format!("{column}={}", values.join("|")))
+            .collect::<Vec<_>>()
+            .join(",");
+        return Some(format!("role\0{}\0{scopes}", pol.role));
+    }
+    let token = verified_bearer?.trim();
+    let mut segments = token.split('.');
+    let (Some(_header), Some(payload), Some(_signature), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return None;
+    };
+    let claims_bytes = crate::codec::base64::base64_decode_bounded(payload, 64 * 1024).ok()?;
+    let claims = json::parse(std::str::from_utf8(&claims_bytes).ok()?).ok()?;
+    let subject = claims
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let issuer = claims.get("iss").and_then(|v| v.as_str()).unwrap_or("").trim();
+    Some(format!("oidc\0{issuer}\0{subject}"))
+}
+
+/// The trace ID of an MCAP upload with an `Idempotency-Key`, derived from the key and the caller
+/// name of [`mcap_upload_caller`], so a retry reaches the same shard and finds that shard's
+/// receipt.
+fn mcap_upload_trace_id_for(caller: &str, idempotency_key: &str) -> TraceId {
+    let digest = blake3::hash(format!("mcap-upload-trace\0{caller}\0{idempotency_key}").as_bytes());
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&digest[..16]);
+    if id == [0u8; 16] {
+        id[15] = 1;
+    }
+    TraceId(id)
+}
+
+/// The `Authorization: Bearer` token of `req` when it is the credential a shard authenticates: a
+/// shard reads `X-Api-Key` and `X-ClickHouse-Key` before `Authorization`, so a bearer token sent
+/// next to either of them is not the one the shard checks.
+fn shard_verified_bearer_token(req: &HttpRequest) -> Option<&str> {
+    let has_key_header = ["x-api-key", "x-clickhouse-key"]
+        .iter()
+        .any(|h| req.headers.get(*h).is_some_and(|v| !v.trim().is_empty()));
+    if has_key_header {
+        return None;
+    }
+    let value = req.headers.get("authorization")?;
+    let token = value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))?
+        .trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// `true` when the request carries a credential in any place a shard reads one
+/// (`crate::server::routes::extract_supplied_api_key`): `X-Api-Key`, `X-ClickHouse-Key`,
+/// `Authorization: Bearer|Basic`, `X-ClickHouse-User`, or the `password` / `user` query
+/// parameters. [`mcap_upload_caller`] names a request without any as `anonymous`.
+fn coord_request_carries_credential(req: &HttpRequest) -> bool {
+    CoordinatorState::extract_coord_auth_token(req).is_some()
+        || req
+            .headers
+            .get("x-clickhouse-user")
+            .is_some_and(|u| !u.trim().is_empty())
+        || parse_query_param(&req.query, "user").is_some_and(|u| !u.is_empty())
+}
+
+/// The derived trace ID of an MCAP upload, or `None` when the request has no `Idempotency-Key`
+/// or the coordinator cannot name the caller; the upload then gets a random trace ID. The policy
+/// is looked up with the credential a shard authenticates, in the shard's order. A JWT names the
+/// caller only on a coordinator where OIDC is active ([`CoordinatorState::oidc_active`]), whose
+/// shards verify the token. That includes OIDC settings posted after startup.
+fn mcap_upload_trace_id(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> Option<TraceId> {
+    let key = extract_idempotency_key_header(req, fwd_hdrs)?;
+    let policy = state.resolve_caller_policy(req).ok().flatten();
+    let bearer = if state.oidc_active() {
+        shard_verified_bearer_token(req)
+    } else {
+        None
+    };
+    let caller = mcap_upload_caller(coord_request_carries_credential(req), policy, bearer)?;
+    Some(mcap_upload_trace_id_for(&caller, &key))
+}
+
+/// How many random MCAP trace IDs the coordinator draws during a live rebalance, looking for
+/// one that stays on its shard.
+const MCAP_STABLE_TRACE_DRAWS: usize = 64;
+
+/// The trace ID for an MCAP upload. `moves` says whether a live rebalance places an ID on another
+/// shard. The upload is written to one shard only, so its trace must stay where it is written:
+/// a random ID is drawn again until it stays. `None` when the derived ID moves (or no drawn ID
+/// stays); the upload then waits for the rebalance to finish, so that a retry keeps the same ID.
+fn choose_mcap_trace_id(
+    derived: Option<TraceId>,
+    moves: impl Fn(&TraceId) -> bool,
+    mut draw: impl FnMut() -> TraceId,
+) -> Option<TraceId> {
+    if let Some(tid) = derived {
+        return (!moves(&tid)).then_some(tid);
+    }
+    (0..MCAP_STABLE_TRACE_DRAWS)
+        .map(|_| draw())
+        .find(|tid| !moves(tid))
+}
+
+/// Whether a live rebalance (`target`, the ring being moved to) places `key` on another shard than
+/// `ring` does.
+fn key_moves_in_rebalance(
+    ring: &ConsistentHashRing,
+    target: Option<&ConsistentHashRing>,
+    key: &str,
+) -> bool {
+    target.is_some_and(|t| t.route(key).map(|s| s.shard_id) != ring.route(key).map(|s| s.shard_id))
+}
+
+/// `POST /api/v1/robotics/mcap`: a shard creates one trace per upload. The coordinator chooses
+/// that trace ID ([`mcap_upload_trace_id`], [`choose_mcap_trace_id`]), sends the upload to the
+/// one shard that owns it, and passes the ID in the `trace_id` query parameter, so the upload is
+/// stored once and its trace lives where trace reads look for it. During a live rebalance the ID
+/// is one that stays on its shard, because the upload is not copied to the new shard; an upload
+/// whose derived ID would move answers `503` with `Retry-After`. A client-supplied `trace_id`
+/// parameter is removed. A shard from an earlier release ignores the parameter and stores the
+/// upload once under a trace ID of its own, on a shard that may not own that trace; the answer
+/// then carries `placement_warning`.
+fn route_keyed_by_coordinator_trace_id(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    let (_write_guard, ring, dual_write_target) = match state.enter_write_snapshot() {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::error_json(500, &e),
+    };
+    let target_ring = dual_write_target.as_ref().map(|(_, _, t_ring)| t_ring);
+    let Some(trace_id) = choose_mcap_trace_id(
+        mcap_upload_trace_id(state, req, fwd_hdrs),
+        |tid| key_moves_in_rebalance(&ring, target_ring, &tid.to_hex()),
+        TraceId::new_random,
+    ) else {
+        return HttpResponse::error_json(
+            503,
+            "a live rebalance is moving the trace this upload is keyed to; retry after the \
+             rebalance completes",
+        )
+        .with_header("Retry-After", "5");
+    };
+    let trace_hex = trace_id.to_hex();
+    let trace_param = format!("trace_id={trace_hex}");
+    // The shard reads the first `trace_id` (by decoded name), so the coordinator's comes first
+    // and every client copy is dropped.
+    let mut query: Vec<&str> = vec![trace_param.as_str()];
+    query.extend(req.query.split('&').filter(|pair| {
+        !pair.is_empty() && url_decode(pair.split('=').next().unwrap_or("")) != "trace_id"
+    }));
+    let path = format!("{}?{}", req.path, query.join("&"));
+    let Some(sg) = ring.route(&trace_hex) else {
+        return HttpResponse::error_json(503, "coordinator has no shards configured");
+    };
+    state.routed_writes.fetch_add(1, Ordering::Relaxed);
+    match send_shard_write(
+        state,
+        sg.shard_id,
+        &sg.endpoints,
+        &req.method,
+        &path,
+        &req.body,
+        fwd_hdrs,
+    ) {
+        Ok((status, body)) => {
+            // A shard that ignored the parameter reports a different trace ID.
+            if (200..300).contains(&status)
+                && let Ok(mut doc) = json::parse(&String::from_utf8_lossy(&body))
+                && let Some(stored) = doc.get("trace_id").and_then(|v| v.as_str()).map(str::to_string)
+                && !stored.eq_ignore_ascii_case(&trace_hex)
+                && let JsonValue::Object(fields) = &mut doc
+            {
+                fields.insert(
+                    "placement_warning".into(),
+                    JsonValue::String(format!(
+                        "shard {} stored the upload under trace {stored} instead of the routed \
+                         trace {trace_hex}; reads keyed by this trace may not find it until the \
+                         shard is upgraded",
+                        sg.shard_id
+                    )),
+                );
+                return HttpResponse::json(status, doc.to_canonical_string());
+            }
+            HttpResponse::bytes(status, "application/json; charset=utf-8", body)
+        }
+        Err(e) => shard_send_error_response(e),
+    }
+}
+
+/// The span ID a coordinator gives an `edge/sync` span that has none: a hash of `content` (the
+/// span's routing key and JSON) and of `occurrence`, the span's position among identical spans
+/// of the same request. A retry of the same request derives the same IDs.
+fn edge_sync_span_id(content: &[u8; 32], occurrence: u64) -> SpanId {
+    let mut input = Vec::with_capacity(15 + 32 + 8);
+    input.extend_from_slice(b"edge-sync-span\0");
+    input.extend_from_slice(content);
+    input.extend_from_slice(&occurrence.to_le_bytes());
+    let digest = blake3::hash(&input);
+    let mut id = [0u8; 8];
+    id.copy_from_slice(&digest[..8]);
+    if id == [0u8; 8] {
+        id[7] = 1;
+    }
+    SpanId(id)
+}
+
+/// Give each `edge/sync` span that has no `span_id` (or `id`) the ID of [`edge_sync_span_id`].
+/// With `pin_trace_ids`, a span without a `trace_id` also gets its routing key as trace ID, as span
+/// batches do with `--multi-raft-shards` and during a rebalance. Returns each span's routing key,
+/// computed before any field is added.
+fn pin_edge_sync_span_ids(spans: &mut [JsonValue], pin_trace_ids: bool) -> Vec<String> {
+    fn has_text(fields: &BTreeMap<String, JsonValue>, name: &str) -> bool {
+        fields
+            .get(name)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+    let mut occurrences: HashMap<[u8; 32], u64> = HashMap::new();
+    let mut keys = Vec::with_capacity(spans.len());
+    for sp in spans.iter_mut() {
+        let key = extract_span_json_partition_key(sp);
+        if let JsonValue::Object(fields) = &mut *sp {
+            if pin_trace_ids && !has_text(fields, "trace_id") {
+                fields.insert("trace_id".into(), JsonValue::String(key.clone()));
+            }
+            if !has_text(fields, "span_id") && !has_text(fields, "id") {
+                let json = JsonValue::Object(fields.clone()).to_canonical_string();
+                let content = blake3::hash(format!("{key}\0{json}").as_bytes());
+                let seen = occurrences.entry(content).or_insert(0);
+                let span_id = edge_sync_span_id(&content, *seen);
+                *seen += 1;
+                fields.insert("span_id".into(), JsonValue::String(span_id.to_hex()));
+            }
+        }
+        keys.push(key);
+    }
+    keys
+}
+
+/// `POST /api/v1/edge/sync` with `mode: push`: each span goes to the shard that owns its trace,
+/// each memory to the shard that owns its user and each chunk to the shard that owns its content
+/// hash, so every item is stored once. The whole push first passes the checks a single node makes
+/// on the body, so a request with a bad item is refused before any shard stores part of it. A
+/// span without an ID gets one derived from its content ([`pin_edge_sync_span_ids`]). During a
+/// live rebalance, spans that move to the new shard are also sent there, as span batches are. The
+/// answer sums the shard counts. When a shard refuses its part (for example because the caller
+/// may not write one kind of item), the answer carries that shard's status, `ok: false`, the
+/// shards that committed and the errors; a single node would have refused the whole request.
+fn route_edge_sync_push(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    use crate::cluster::route_classes::{merge_edge_sync_push, split_edge_sync_push};
+    use crate::server::routes::{
+        MAX_EDGE_SYNC_BODY_BYTES, MAX_EDGE_SYNC_CHUNKS, MAX_EDGE_SYNC_MEMORIES, MAX_EDGE_SYNC_SPANS,
+    };
+    if req.body.len() > MAX_EDGE_SYNC_BODY_BYTES {
+        return HttpResponse::error_json(413, "edge sync request body exceeds 32 MiB safety cap");
+    }
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return HttpResponse::error_json(400, "invalid utf8 body");
+    };
+    let mut val = match json::parse(body_str) {
+        Ok(v) => v,
+        Err(e) => return HttpResponse::error_json(400, &format!("invalid JSON: {e}")),
+    };
+    match val.get("mode").and_then(|v| v.as_str()) {
+        Some("push") => {}
+        // The classifier recognises the manifest mode by its literal spelling; a body that
+        // escapes it is still a manifest.
+        Some("manifest") => return scatter_edge_sync_manifest(state, req, fwd_hdrs),
+        Some(other) => {
+            return HttpResponse::error_json(
+                400,
+                &format!("unsupported edge sync mode '{other}' (expected 'manifest' or 'push')"),
+            );
+        }
+        None => {
+            return HttpResponse::error_json(
+                400,
+                "missing required string field 'mode' ('manifest' or 'push')",
+            );
+        }
+    }
+    // The per-request limits of a single node apply to the whole request, not to each part.
+    for (field, cap) in [
+        ("chunks", MAX_EDGE_SYNC_CHUNKS),
+        ("spans", MAX_EDGE_SYNC_SPANS),
+        ("memories", MAX_EDGE_SYNC_MEMORIES),
+    ] {
+        if val
+            .get(field)
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.len() > cap)
+        {
+            return HttpResponse::error_json(
+                413,
+                &format!("push exceeds maximum {cap} {field} per request"),
+            );
+        }
+    }
+    // A push that a single node refuses for its content (a bad chunk hash, encoding, size or
+    // digest, or a span or memory that does not parse) is refused before any shard stores part
+    // of it.
+    if let Err((code, msg)) = crate::server::routes::validate_edge_sync_push_body(&val) {
+        return HttpResponse::error_json(code, &msg);
+    }
+
+    let (_write_guard, ring, dual_write_target) = match state.enter_write_snapshot() {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::error_json(500, &e),
+    };
+    let endpoints_by_shard: BTreeMap<u32, Vec<String>> = ring
+        .all_shards()
+        .into_iter()
+        .map(|s| (s.shard_id, s.endpoints.clone()))
+        .collect();
+    if endpoints_by_shard.is_empty() {
+        return HttpResponse::error_json(503, "coordinator has no shards configured");
+    }
+
+    // Pin span IDs (and, as span batches do, trace IDs with Multi-Raft or during a rebalance), so
+    // every replica of a Multi-Raft group and a rebalance target store the same rows, and a retry
+    // after a partial commit stores a committed span again under the same ID.
+    let mut dual_spans: Vec<JsonValue> = Vec::new();
+    let pin_trace_ids = state.multi_raft_router.is_some() || dual_write_target.is_some();
+    if let JsonValue::Object(map) = &mut val
+        && let Some(JsonValue::Array(spans)) = map.get_mut("spans")
+    {
+        let keys = pin_edge_sync_span_ids(spans, pin_trace_ids);
+        for (sp, key) in spans.iter().zip(&keys) {
+            if let Some((new_sid, _, ref t_ring)) = dual_write_target
+                && t_ring.route(key).map(|s| s.shard_id) == Some(new_sid)
+                && ring.route(key).map(|s| s.shard_id) != Some(new_sid)
+            {
+                dual_spans.push(sp.clone());
+            }
+        }
+    }
+
+    let parts = match split_edge_sync_push(&val, extract_span_json_partition_key, |k| {
+        ring.route(k).map(|sg| sg.shard_id)
+    }) {
+        Ok(p) => p,
+        Err(msg) => return HttpResponse::error_json(400, &msg),
+    };
+    let path = full_target_path(req);
+    if parts.is_empty() {
+        // Nothing to place: the first shard checks the caller's permissions and answers with
+        // zero counts, as a single node does.
+        let Some((sid, eps)) = endpoints_by_shard.first_key_value() else {
+            return HttpResponse::error_json(503, "coordinator has no shards configured");
+        };
+        return match send_shard_write(state, *sid, eps, "POST", &path, &req.body, fwd_hdrs) {
+            Ok((status, body)) => {
+                HttpResponse::bytes(status, "application/json; charset=utf-8", body)
+            }
+            Err(e) => shard_send_error_response(e),
+        };
+    }
+
+    // (shard, endpoints, body, is the rebalance copy)
+    let mut jobs: Vec<(u32, Vec<String>, Vec<u8>, bool)> = Vec::with_capacity(parts.len() + 1);
+    for (sid, part) in &parts {
+        let Some(eps) = endpoints_by_shard.get(sid) else {
+            return HttpResponse::error_json(500, &format!("shard {sid} left the ring"));
+        };
+        jobs.push((
+            *sid,
+            eps.clone(),
+            part.to_canonical_string().into_bytes(),
+            false,
+        ));
+    }
+    if !dual_spans.is_empty()
+        && let Some((new_sid, ref new_eps, _)) = dual_write_target
+    {
+        let mut part = BTreeMap::new();
+        part.insert("mode".to_string(), JsonValue::String("push".into()));
+        part.insert("spans".to_string(), JsonValue::Array(dual_spans));
+        jobs.push((
+            new_sid,
+            new_eps.clone(),
+            JsonValue::Object(part).to_canonical_string().into_bytes(),
+            true,
+        ));
+    }
+
+    let mut results = Vec::with_capacity(jobs.len());
+    let mut committed: Vec<u32> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut first_err_code: Option<u16> = None;
+    for (sid, eps, body, is_rebalance_copy) in jobs {
+        let hdrs = derive_shard_headers(fwd_hdrs, sid);
+        match send_shard_write(state, sid, &eps, "POST", &path, &body, &hdrs) {
+            Ok((status, resp)) if (200..300).contains(&status) => {
+                if !is_rebalance_copy {
+                    committed.push(sid);
+                    results.push(
+                        std::str::from_utf8(&resp)
+                            .ok()
+                            .and_then(|s| json::parse(s).ok())
+                            .unwrap_or(JsonValue::Null),
+                    );
+                }
+            }
+            Ok((status, resp)) => {
+                first_err_code.get_or_insert(status);
+                failed.push(format!(
+                    "shard {sid} HTTP {status}: {}",
+                    String::from_utf8_lossy(&resp)
+                ));
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                first_err_code.get_or_insert(if msg.contains("413") { 413 } else { 502 });
+                failed.push(format!("shard {sid}: {msg}"));
+            }
+        }
+    }
+    let mut merged = merge_edge_sync_push(&results);
+    if failed.is_empty() {
+        state.routed_writes.fetch_add(1, Ordering::Relaxed);
+        return HttpResponse::json(200, merged.to_canonical_string());
+    }
+    if let JsonValue::Object(m) = &mut merged {
+        m.insert("ok".into(), JsonValue::Bool(false));
+        m.insert(
+            "partial_commit".into(),
+            JsonValue::Bool(!committed.is_empty()),
+        );
+        m.insert(
+            "committed_shards".into(),
+            JsonValue::Array(committed.iter().map(|s| JsonValue::Int(*s as i64)).collect()),
+        );
+        m.insert("error".into(), JsonValue::String(failed.join("; ")));
+    }
+    HttpResponse::json(first_err_code.unwrap_or(502), merged.to_canonical_string())
+}
+
+/// `POST /api/v1/edge/sync` with `mode: manifest`: every shard reports which requested chunks it
+/// holds, and a chunk is present when any shard holds it. Without `--multi-raft-shards` the shards
+/// are read directly. Multi-Raft replicas refuse a direct `edge/sync` request in either mode, so
+/// with `--multi-raft-shards` each group still answers through its log.
+fn scatter_edge_sync_manifest(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    use crate::cluster::route_classes::merge_edge_sync_manifest;
+    let Some(request) = std::str::from_utf8(&req.body)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+    else {
+        return HttpResponse::error_json(400, "invalid JSON body");
+    };
+    let shards = match sorted_ring_shards(state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let path = full_target_path(req);
+    let responses: Vec<JsonValue> = if state.multi_raft_router.is_some() {
+        let mut out = Vec::with_capacity(shards.len());
+        for (sid, eps) in &shards {
+            let hdrs = derive_shard_headers(fwd_hdrs, *sid);
+            match send_shard_write(state, *sid, eps, "POST", &path, &req.body, &hdrs) {
+                Ok((status, body)) if (200..300).contains(&status) => {
+                    let Some(v) = std::str::from_utf8(&body)
+                        .ok()
+                        .and_then(|s| json::parse(s).ok())
+                    else {
+                        return HttpResponse::error_json(
+                            502,
+                            &format!("shard {sid} returned an edge sync manifest that is not JSON"),
+                        );
+                    };
+                    out.push(v);
+                }
+                Ok((status, body)) => {
+                    return HttpResponse::bytes(status, "application/json; charset=utf-8", body);
+                }
+                Err(e) => return shard_send_error_response(e),
+            }
+        }
+        out
+    } else {
+        match fanout_json_get_or_post(
+            state,
+            &shards,
+            &HashMap::new(),
+            "POST",
+            &path,
+            &req.body,
+            fwd_hdrs,
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        }
+    };
+    HttpResponse::json(
+        200,
+        merge_edge_sync_manifest(&request, &responses).to_canonical_string(),
+    )
+}
+
+/// A read of an object that lives on one shard (keyed ingest places it there). The shard that
+/// owns the key at the first of `key_paths` in the body is asked first, then the other shards in
+/// shard order, and the first successful answer wins. Without a success, a `403` wins, then
+/// another error that is not `404`, then a transport failure (`502`), then `404`.
+fn scatter_first_success_leader_first(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+    key_paths: &[&str],
+) -> HttpResponse {
+    let mut shards = match sorted_ring_shards(state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let owner = std::str::from_utf8(&req.body)
+        .ok()
+        .and_then(|s| json::parse(s).ok())
+        .and_then(|v| crate::cluster::route_classes::first_body_string(&v, key_paths))
+        .and_then(|key| {
+            let ring = state.ring.read().ok()?;
+            ring.route(&canonical_shard_key(&key)).map(|sg| sg.shard_id)
+        });
+    if let Some(owner) = owner
+        && let Some(pos) = shards.iter().position(|(sid, _)| *sid == owner)
+    {
+        let first = shards.remove(pos);
+        shards.insert(0, first);
+    }
+    let path = full_target_path(req);
+    let mut forbidden: Option<Vec<u8>> = None;
+    let mut other_error: Option<(u16, Vec<u8>)> = None;
+    let mut not_found: Option<Vec<u8>> = None;
+    let mut transport_error: Option<String> = None;
+    for (sid, configured) in &shards {
+        let endpoints = leader_first_read_endpoints(state, *sid, configured);
+        match send_with_safe_failover(
+            state,
+            &endpoints,
+            &req.method,
+            &path,
+            &req.body,
+            fwd_hdrs,
+            true,
+            state.max_fanin_bytes,
+        ) {
+            Ok((status, body)) if (200..300).contains(&status) => {
+                let ct = infer_forwarded_content_type(req, &body);
+                return HttpResponse::bytes(status, ct, body);
+            }
+            Ok((403, body)) => {
+                forbidden.get_or_insert(body);
+            }
+            Ok((404, body)) => {
+                not_found.get_or_insert(body);
+            }
+            Ok((status, body)) => {
+                other_error.get_or_insert((status, body));
+            }
+            Err(e) => {
+                transport_error.get_or_insert(e.to_string());
+            }
+        }
+    }
+    let json_ct = "application/json; charset=utf-8";
+    if let Some(body) = forbidden {
+        return HttpResponse::bytes(403, json_ct, body);
+    }
+    if let Some((status, body)) = other_error {
+        return HttpResponse::bytes(status, json_ct, body);
+    }
+    if let Some(msg) = transport_error {
+        return HttpResponse::error_json(502, &msg);
+    }
+    match not_found {
+        Some(body) => HttpResponse::bytes(404, json_ct, body),
+        None => HttpResponse::error_json(502, "shard fan-out failed"),
+    }
+}
+
+/// Run a node-local request on every shard, one shard at a time in shard order, and return one
+/// result per shard. A read goes to the node that answers for each shard (the group's known
+/// leader first with `--multi-raft-shards`) and never enters a Raft log. A write goes to each
+/// shard as other writes do: Multi-Raft replicas refuse direct writes, so with
+/// `--multi-raft-shards` it runs on every replica of each group through the group's log.
+fn node_local_admin_fanout(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+    access: crate::cluster::route_classes::Access,
+) -> HttpResponse {
+    use crate::cluster::route_classes::{node_local_response, Access, NodeLocalResult};
+    let shards = match sorted_ring_shards(state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let path = full_target_path(req);
+    let mut results = Vec::with_capacity(shards.len());
+    for (sid, configured) in &shards {
+        let outcome = if access == Access::Read {
+            let endpoints = leader_first_read_endpoints(state, *sid, configured);
+            send_with_safe_failover(
+                state,
+                &endpoints,
+                &req.method,
+                &path,
+                &req.body,
+                fwd_hdrs,
+                true,
+                state.max_fanin_bytes,
+            )
+        } else {
+            let hdrs = derive_shard_headers(fwd_hdrs, *sid);
+            send_shard_write(state, *sid, configured, &req.method, &path, &req.body, &hdrs)
+        };
+        let (status, body) = match outcome {
+            Ok(v) => v,
+            Err(e) => (502, e.to_string().into_bytes()),
+        };
+        results.push(NodeLocalResult {
+            shard_id: *sid,
+            status,
+            body,
+        });
+    }
+    let (code, body) = node_local_response(&results);
+    HttpResponse::json(code, body.to_canonical_string())
 }
 
 /// Concatenate the JSON array that every shard returns for a list read whose rows are written
@@ -6199,52 +7994,6 @@ fn scatter_gather_json_array_list(
 
 /// Parallel multi-shard span batch router with per-shard deterministic `Idempotency-Key`
 /// and structured partial-failure reporting!
-fn extract_span_branch_target(req: &HttpRequest, body_val: Option<&JsonValue>) -> Option<String> {
-    let trimmed = req.path.trim_matches('/');
-    let segs: Vec<&str> = if trimmed.is_empty() {
-        Vec::new()
-    } else {
-        trimmed.split('/').collect()
-    };
-    let from_path = if segs.len() == 5
-        && segs[0] == "api"
-        && segs[1] == "v1"
-        && segs[2] == "branches"
-        && segs[4] == "spans"
-    {
-        Some(crate::server::routes::url_decode_path_segment(segs[3]))
-    } else {
-        None
-    };
-    from_path
-        .or_else(|| parse_query_param(&req.query, "branch"))
-        .or_else(|| req.headers.get("x-trajectdb-branch").cloned())
-        .or_else(|| {
-            body_val
-                .and_then(|v| v.get("branch").or_else(|| v.get("branch_name")))
-                .and_then(|b| b.as_str())
-                .map(ToString::to_string)
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s != crate::storage::branching::MAIN_BRANCH)
-}
-
-fn with_optional_branch_header(
-    fwd_hdrs: &[(String, String)],
-    branch: Option<&str>,
-) -> Vec<(String, String)> {
-    let Some(br) = branch else {
-        return fwd_hdrs.to_vec();
-    };
-    let mut out: Vec<(String, String)> = fwd_hdrs
-        .iter()
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("x-trajectdb-branch"))
-        .cloned()
-        .collect();
-    out.push(("x-trajectdb-branch".into(), br.to_string()));
-    out
-}
-
 fn route_span_write(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -6257,8 +8006,6 @@ fn route_span_write(
         return HttpResponse::error_json(400, "invalid JSON");
     };
 
-    let branch_target = extract_span_branch_target(req, Some(&val));
-    let span_fwd_hdrs = with_optional_branch_header(fwd_hdrs, branch_target.as_deref());
     let mut spans: Vec<JsonValue> = if let Some(arr) = val.as_array() {
         arr.to_vec()
     } else if let Some(arr) = val.get("spans").and_then(|v| v.as_array()) {
@@ -6275,9 +8022,13 @@ fn route_span_write(
         Ok(None) => None,
         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
     };
-    if !state.api_key_policies.is_empty()
-        || (state.multi_raft_router.is_some() && !state.api_key_hashes.is_empty())
-    {
+    let lww_scope = match state.requested_span_lww_scope(req) {
+        Ok(scope) => scope,
+        Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+    };
+    let enforce_policy = !state.api_key_policies.is_empty()
+        || (state.multi_raft_router.is_some() && !state.api_key_hashes.is_empty());
+    if enforce_policy || lww_scope.is_some() {
         let mut parsed_spans = Vec::with_capacity(spans.len());
         for item in &spans {
             match Span::from_json(item) {
@@ -6285,13 +8036,30 @@ fn route_span_write(
                 Err(e) => return HttpResponse::error_json(400, &format!("invalid span JSON: {e}")),
             }
         }
-        if let Err((code, msg)) = state.enforce_span_write_policy(req, &mut parsed_spans) {
+        if enforce_policy
+            && let Err((code, msg)) = state.enforce_span_write_policy(req, &mut parsed_spans)
+        {
             return HttpResponse::error_json(code, &msg);
+        }
+        if let Some(policies) = lww_scope.as_deref()
+            && let Err(e) = crate::engine::stamp_span_lww_scope(&mut parsed_spans, policies)
+        {
+            return HttpResponse::error_json(400, &e.to_string());
         }
         spans = parsed_spans.iter().map(|sp| sp.to_internal_json()).collect();
     }
-    let allow_direct_multiraft = branch_target.is_none()
-        && state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
+    let allow_direct_multiraft = state.can_use_direct_multiraft_write(req, span_caller_role.as_deref());
+    // A scope is stamped on the spans above and carried as data only when the coordinator
+    // proposes the batch itself. A shard handling a forwarded or whole-request write would see
+    // the batch without it, so refuse every other path before anything is written.
+    let proposes_directly = state.multi_raft_router.is_some() && allow_direct_multiraft;
+    if lww_scope.is_some() && !proposes_directly {
+        return HttpResponse::error_json(
+            400,
+            "lww_scope through the coordinator requires Multi-Raft shards and a coordinator \
+             admin key; on other clusters send the write to the shard",
+        );
+    }
 
     let (_write_guard, ring, dual_write_target) = match state.enter_write_snapshot() {
         Ok(s) => s,
@@ -6354,7 +8122,6 @@ fn route_span_write(
         .map(|(sid, (eps, is_dual, batch))| (sid, eps, is_dual, batch))
         .collect();
 
-    let span_fwd_hdrs_ref = span_fwd_hdrs.as_slice();
     type ShardWriteOutcome = (u32, bool, usize, Result<(u16, Vec<u8>)>);
     let outcomes: Vec<ShardWriteOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = shard_jobs
@@ -6418,7 +8185,7 @@ fn route_span_write(
                         let payload = JsonValue::Array(batch.clone())
                             .to_canonical_string()
                             .into_bytes();
-                        let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
+                        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
@@ -6433,7 +8200,7 @@ fn route_span_write(
                     let payload = JsonValue::Array(batch.clone())
                         .to_canonical_string()
                         .into_bytes();
-                    let sh_hdrs = derive_shard_headers(span_fwd_hdrs_ref, sid);
+                    let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
                     let path = if is_dual {
                         "/api/v1/spans/batch?dedup_span_id=1"
                     } else {
@@ -6467,12 +8234,23 @@ fn route_span_write(
             })
             .collect()
     });
+    // A shard fenced at a newer routing epoch refused a batch before running it. Without a
+    // rebalance dual-write each span went to one shard only, so sync the topology once and
+    // send the refused spans to their owners in the new ring.
+    let outcomes = if dual_write_target.is_none()
+        && outcomes.iter().any(|(_, _, _, res)| is_stale_route_reply(res))
+    {
+        resend_stale_refused_span_batches(state, &shard_jobs, outcomes, fwd_hdrs)
+    } else {
+        outcomes
+    };
 
     let mut total_ingested = 0usize;
     let mut total_rejected = 0usize;
     let mut shards_written = 0usize;
     let mut failed_shards = Vec::new();
     let mut first_err_code = 502u16;
+    let mut hints = ShardRetryHints::default();
 
     for (sid, is_dual, cnt, res) in outcomes {
         match res {
@@ -6492,6 +8270,7 @@ fn route_span_write(
                 if failed_shards.is_empty() {
                     first_err_code = code;
                 }
+                hints.observe_body(&body);
                 failed_shards.push(format!(
                     "shard {sid} HTTP {code}: {}",
                     String::from_utf8_lossy(&body)
@@ -6501,6 +8280,7 @@ fn route_span_write(
                 if !is_dual {
                     total_rejected += cnt;
                 }
+                hints.observe_error(&e);
                 failed_shards.push(format!("shard {sid}: {e}"));
             }
         }
@@ -6524,6 +8304,7 @@ fn route_span_write(
             "error".into(),
             JsonValue::String(failed_shards.join("; ")),
         );
+        hints.insert_into(&mut out);
         HttpResponse::json(first_err_code, JsonValue::Object(out).to_canonical_string())
     }
 }
@@ -6705,10 +8486,29 @@ fn inject_score_id_into_json(raw: &JsonValue, sc: &EvalScore) -> JsonValue {
     }
 }
 
+/// [`build_multi_shard_insert_error_response_with_hints`] without retry hints.
+#[cfg(test)]
 fn build_multi_shard_insert_error_response(
     status: u16,
     committed_shards: &[u32],
     failed_shards: &[(u32, String)],
+) -> HttpResponse {
+    build_multi_shard_insert_error_response_with_hints(
+        status,
+        committed_shards,
+        failed_shards,
+        &ShardRetryHints::default(),
+    )
+}
+
+/// JSON error body of a write split by shard that failed on at least one shard. `hints` adds the
+/// failed shards' largest `retry_after_ms` (and their common `reason`), so an HTTP 503 also gets
+/// a `Retry-After` header.
+fn build_multi_shard_insert_error_response_with_hints(
+    status: u16,
+    committed_shards: &[u32],
+    failed_shards: &[(u32, String)],
+    hints: &ShardRetryHints,
 ) -> HttpResponse {
     let mut committed_sorted = committed_shards.to_vec();
     committed_sorted.sort_unstable();
@@ -6764,6 +8564,7 @@ fn build_multi_shard_insert_error_response(
         ),
     );
     obj.insert("message".into(), JsonValue::String(ch_msg));
+    hints.insert_into(&mut obj);
     HttpResponse::bytes(
         status,
         "application/json; charset=utf-8",
@@ -6873,6 +8674,10 @@ fn route_keyed_write(
         let role_ref = caller_role.as_deref();
         let tenant_ref = caller_tenant_scope.as_deref();
         let allow_direct_multiraft = state.can_use_direct_multiraft_write(req, role_ref);
+        let score_assertion = (allow_direct_multiraft && role_ref.is_none())
+            .then(|| state.multiraft_admin_assertion(req, "coordinator score write"))
+            .flatten();
+        let score_assertion_ref = score_assertion.as_ref();
         let outcomes: Vec<ScoreShardOutcome> = thread::scope(|scope| {
             let handles: Vec<_> = jobs
                 .into_iter()
@@ -6900,11 +8705,12 @@ fn route_keyed_write(
                             }
                             if allow_direct_multiraft {
                                 let cnt = scores.len();
-                                let res = match router.propose_score_batch_lww_quorum_scoped(
+                                let res = match router.propose_score_batch_lww_quorum_asserted(
                                     sid,
                                     scores,
                                     role_ref.map(str::to_string),
                                     tenant_ref.map(str::to_string),
+                                    score_assertion_ref,
                                     Duration::from_secs(30),
                                 ) {
                                     Ok(receipt) => Ok((
@@ -6967,6 +8773,7 @@ fn route_keyed_write(
         let mut failed_shards = Vec::new();
         let mut first_err_code = 502u16;
         let mut single_ok_resp: Option<(u16, Vec<u8>)> = None;
+        let mut hints = ShardRetryHints::default();
         for (sid, res) in outcomes {
             match res {
                 Ok((status @ 200..=299, body)) => {
@@ -6979,12 +8786,14 @@ fn route_keyed_write(
                     if failed_shards.is_empty() {
                         first_err_code = code;
                     }
+                    hints.observe_body(&body);
                     failed_shards.push((
                         sid,
                         format!("HTTP {code}: {}", String::from_utf8_lossy(&body)),
                     ));
                 }
                 Err(e) => {
+                    hints.observe_error(&e);
                     let msg = e.to_string();
                     if failed_shards.is_empty() && msg.contains("413") {
                         first_err_code = 413;
@@ -6994,10 +8803,11 @@ fn route_keyed_write(
             }
         }
         if !failed_shards.is_empty() {
-            return build_multi_shard_insert_error_response(
+            return build_multi_shard_insert_error_response_with_hints(
                 first_err_code,
                 &committed_shards,
                 &failed_shards,
+                &hints,
             );
         }
         state
@@ -7071,12 +8881,14 @@ fn route_keyed_write(
     // during live rebalance; unmigrated auxiliary tables (`rl_signals`, `media_assets`,
     // `sensor_frames`, `computer_actions`, `voice_*`, `media_tracks`, `memories`) stay on their
     // single written shard without creating unpruned duplicates (`TRA-18`).
+    let mut dual_copy_sent = false;
     if key_field == "trace_id"
         && matches!(req.path.as_str(), "/api/v1/scores" | "/api/v1/annotations")
         && let Some((new_sid, ref new_eps, ref t_ring)) = dual_write_target
         && t_ring.route(&key).map(|sg| sg.shard_id) == Some(new_sid)
         && primary_sg.shard_id != new_sid
     {
+        dual_copy_sent = true;
         let dual_hdrs = derive_shard_headers(fwd_hdrs, new_sid);
         match send_shard_write(
             state,
@@ -7106,15 +8918,19 @@ fn route_keyed_write(
         }
     }
     state.routed_writes.fetch_add(1, Ordering::Relaxed);
-    match send_shard_write(
+    // A stale-route refusal is resent once by the new ring, unless a dual-write copy went out.
+    let (written_sid, sent) = send_keyed_write_rerouting_stale(
         state,
+        &key,
         primary_sg.shard_id,
         &primary_sg.endpoints,
         &req.method,
         &path,
         &forward_body,
         fwd_hdrs,
-    ) {
+        !dual_copy_sent,
+    );
+    match sent {
         Ok((status, resp_body)) => {
             if (200..300).contains(&status) && req.path.trim_end_matches('/') == "/api/v1/media/tracks" {
                 let tid_opt = std::str::from_utf8(&resp_body)
@@ -7132,7 +8948,7 @@ fn route_keyed_write(
                             })
                     });
                 if let Some(track_id) = tid_opt {
-                    remember_media_track_shard(&track_id, primary_sg.shard_id);
+                    remember_media_track_shard(&track_id, written_sid);
                 }
             }
             HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body)
@@ -7145,18 +8961,71 @@ fn route_keyed_write(
     }
 }
 
-static MEDIA_TRACK_SHARD_CACHE: std::sync::LazyLock<Mutex<HashMap<String, u32>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Entries kept by [`MEDIA_TRACK_SHARD_CACHE`].
+const MEDIA_TRACK_SHARD_CACHE_CAPACITY: usize = 65_536;
+
+/// Bounded least-recently-used map from a media track ID to the shard that stores the track.
+/// When full it evicts one entry, the least recently used, so a busy coordinator never forgets
+/// every live track at once. `order` holds `(track_id, stamp)` in use order; an element whose
+/// stamp no longer matches the map is stale and is skipped (and compacted away in bulk).
+struct MediaTrackShardCache {
+    capacity: usize,
+    map: HashMap<String, (u32, u64)>,
+    order: std::collections::VecDeque<(String, u64)>,
+    stamp: u64,
+}
+
+impl MediaTrackShardCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            map: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            stamp: 0,
+        }
+    }
+
+    fn touch(&mut self, track_id: &str, shard_id: u32) {
+        self.stamp += 1;
+        self.map.insert(track_id.to_string(), (shard_id, self.stamp));
+        self.order.push_back((track_id.to_string(), self.stamp));
+        if self.order.len() > self.capacity.saturating_mul(4) {
+            let map = &self.map;
+            self.order
+                .retain(|(id, stamp)| map.get(id).is_some_and(|&(_, s)| s == *stamp));
+        }
+    }
+
+    fn insert(&mut self, track_id: &str, shard_id: u32) {
+        self.touch(track_id, shard_id);
+        while self.map.len() > self.capacity {
+            let Some((id, stamp)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&id).is_some_and(|&(_, s)| s == stamp) {
+                self.map.remove(&id);
+            }
+        }
+    }
+
+    fn get(&mut self, track_id: &str) -> Option<u32> {
+        let shard_id = self.map.get(track_id).map(|&(sid, _)| sid)?;
+        self.touch(track_id, shard_id);
+        Some(shard_id)
+    }
+}
+
+static MEDIA_TRACK_SHARD_CACHE: std::sync::LazyLock<Mutex<MediaTrackShardCache>> =
+    std::sync::LazyLock::new(|| {
+        Mutex::new(MediaTrackShardCache::new(MEDIA_TRACK_SHARD_CACHE_CAPACITY))
+    });
 
 fn remember_media_track_shard(track_id: &str, shard_id: u32) {
     if track_id.is_empty() {
         return;
     }
-    if let Ok(mut map) = MEDIA_TRACK_SHARD_CACHE.lock() {
-        if map.len() >= 65_536 && !map.contains_key(track_id) {
-            map.clear();
-        }
-        map.insert(track_id.to_string(), shard_id);
+    if let Ok(mut cache) = MEDIA_TRACK_SHARD_CACHE.lock() {
+        cache.insert(track_id, shard_id);
     }
 }
 
@@ -7164,7 +9033,7 @@ fn lookup_cached_media_track_shard(track_id: &str) -> Option<u32> {
     MEDIA_TRACK_SHARD_CACHE
         .lock()
         .ok()
-        .and_then(|map| map.get(track_id).copied())
+        .and_then(|mut cache| cache.get(track_id))
 }
 
 fn fanout_merge_datasets_list(
@@ -7653,7 +9522,13 @@ fn parse_oidc_settings_body(
 /// Broadcast `POST /api/v1/security/oidc` to every shard, then apply the same settings to
 /// the coordinator's own verifier (TRA-341). A body the coordinator cannot parse is still
 /// forwarded, so shards authenticate the caller and return their own error. The
-/// coordinator's settings change only after every shard answered 2xx.
+/// coordinator's settings change only after every shard answered 2xx. A coordinator that
+/// could keep the change only in memory refuses the request with 400 before any shard is
+/// changed, whether it was set up to refuse memory-only settings
+/// ([`CoordinatorConfig::refuse_memory_only_oidc_settings`]) or started with OIDC settings
+/// that it cannot save ([`CoordinatorConfig::oidc_settings_memory_only`]). Both cases share
+/// one refusal, the function `refuse_memory_only_oidc_settings` below, which answers 400 only
+/// to a caller the first shard accepts for `GET /api/v1/security/oidc`.
 fn broadcast_oidc_settings(
     state: &CoordinatorState,
     req: &HttpRequest,
@@ -7662,28 +9537,92 @@ fn broadcast_oidc_settings(
     let Some(apply) = state.oidc_settings_apply.as_ref() else {
         return broadcast_write_all_shards(state, req, fwd_hdrs);
     };
+    if state.refuse_memory_only_oidc_settings || state.oidc_settings_memory_only {
+        return refuse_memory_only_oidc_settings(state, fwd_hdrs);
+    }
     let parsed = parse_oidc_settings_body(&req.body);
     let resp = broadcast_write_all_shards(state, req, fwd_hdrs);
     if !(200..300).contains(&resp.status) {
         return resp;
     }
+    // From here every shard runs the new settings. If this coordinator cannot take them on
+    // too, it fails closed: OIDC counts as active, so requests without credentials are refused,
+    // until an apply succeeds or the coordinator restarts.
     let Ok(cfg) = parsed else {
+        state.oidc_apply_failed.store(true, Ordering::Release);
         return HttpResponse::error_json(
             502,
-            "shards accepted OIDC settings that the coordinator could not parse; the coordinator kept its previous OIDC settings",
+            "shards accepted OIDC settings that the coordinator could not parse; the coordinator kept its previous OIDC settings and refuses requests without credentials until an OIDC change applies",
         );
     };
     match apply(cfg) {
-        Ok(()) => resp,
+        Ok(()) => {
+            state.oidc_apply_failed.store(false, Ordering::Release);
+            resp
+        }
         Err(e) => {
+            state.oidc_apply_failed.store(true, Ordering::Release);
             eprintln!(
                 "[trajectdb-coord] shards accepted OIDC settings but the coordinator could not apply them: {e}"
             );
             HttpResponse::error_json(
                 500,
-                "shards saved the OIDC settings but the coordinator could not save or apply its copy; the coordinator kept its previous OIDC settings",
+                "shards saved the OIDC settings but the coordinator could not save or apply its copy; the coordinator kept its previous OIDC settings and refuses requests without credentials until an OIDC change applies",
             )
         }
+    }
+}
+
+/// Answer `POST /api/v1/security/oidc` on a coordinator whose OIDC verifier cannot be saved
+/// (no `--state-dir` and no `--raft-dir`). Applying the change would leave the shards on the
+/// new settings while a restarted coordinator returns to its startup flags, so its ClickHouse
+/// Native TCP and PostgreSQL listeners could again accept a key the change removed, or accept
+/// no JWT at all. The request is refused and no shard is contacted with it. The caller is
+/// first checked with the superuser-only `GET /api/v1/security/oidc` on the first shard, so a
+/// caller without that privilege receives the shard's own `401` or `403` answer instead of
+/// this refusal, and is not told how this coordinator stores its settings.
+///
+/// The refusal is `400`: the request cannot succeed on this coordinator until it is restarted
+/// with a state directory, so a client must not retry it unchanged. `409` is not used, because
+/// this API answers `409` with `Retry-After` for a request it expects to succeed when sent
+/// again (an `Idempotency-Key` still in flight).
+fn refuse_memory_only_oidc_settings(
+    state: &CoordinatorState,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    let endpoints = {
+        let Ok(ring) = state.ring.read() else {
+            return HttpResponse::error_json(500, "shard ring lock poisoned");
+        };
+        let mut shards = ring.all_shards();
+        shards.sort_by_key(|s| s.shard_id);
+        match shards.into_iter().next() {
+            Some(sg) => sg.endpoints.clone(),
+            None => return HttpResponse::error_json(503, "coordinator has no shards configured"),
+        }
+    };
+    // The probe is a read; never let a shard file it under the caller's write Idempotency-Key.
+    let probe_hdrs: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("idempotency-key"))
+        .cloned()
+        .collect();
+    match send_with_safe_failover(
+        state,
+        &endpoints,
+        "GET",
+        "/api/v1/security/oidc",
+        &[],
+        &probe_hdrs,
+        true,
+        state.max_fanin_bytes,
+    ) {
+        Ok((status, _)) if (200..300).contains(&status) => HttpResponse::error_json(
+            400,
+            "OIDC settings change refused: this coordinator has no --state-dir / TRAJECTDB_STATE_DIR and no --raft-dir / TRAJECTDB_RAFT_DIR, so it could keep the change only in memory. After a restart its ClickHouse Native TCP and PostgreSQL listeners would return to the OIDC settings it was started with (none without --oidc-* flags), including any key this change removes, while the shards keep the new settings. No shard was changed. Restart the coordinator with a persistent --state-dir and repeat the POST, or POST the settings to each shard and restart every coordinator with matching --oidc-* flags",
+        ),
+        Ok((status, body)) => HttpResponse::bytes(status, "application/json; charset=utf-8", body),
+        Err(e) => HttpResponse::error_json(502, &e.to_string()),
     }
 }
 
@@ -7797,16 +9736,19 @@ fn route_media_track_chunk_or_slice(
             state.max_fanin_bytes,
         )
         .is_ok_and(|(st, _)| (200..300).contains(&st));
+        let mut located = primary_has_track;
+        let mut others = ring.all_shards();
+        others.sort_by_key(|s| s.shard_id);
+        let others: Vec<(u32, Vec<String>)> = others
+            .into_iter()
+            .filter(|sg| sg.shard_id != primary_sid)
+            .map(|sg| (sg.shard_id, sg.endpoints.clone()))
+            .collect();
         if !primary_has_track {
-            let mut all = ring.all_shards();
-            all.sort_by_key(|s| s.shard_id);
-            for sg in all {
-                if sg.shard_id == primary_sid {
-                    continue;
-                }
+            for (sid, eps) in &others {
                 if send_with_safe_failover(
                     state,
-                    &sg.endpoints,
+                    eps,
                     "GET",
                     &probe_path,
                     &[],
@@ -7816,14 +9758,50 @@ fn route_media_track_chunk_or_slice(
                 )
                 .is_ok_and(|(st, _)| (200..300).contains(&st))
                 {
-                    chosen_sid = sg.shard_id;
-                    chosen_eps = sg.endpoints.clone();
+                    chosen_sid = *sid;
+                    chosen_eps = eps.clone();
                     remember_media_track_shard(track_id, chosen_sid);
+                    located = true;
                     break;
                 }
             }
         } else {
             remember_media_track_shard(track_id, chosen_sid);
+        }
+        // No shard answered the read probe: callers without read access to media tracks
+        // (tenant-scoped roles) are refused it, and the coordinator has no credential of its
+        // own. With one shard the track can only be there, so the chunk goes to it below.
+        if !located && !others.is_empty() {
+            if state.multi_raft_router.is_some() {
+                // A shard group without the track would commit the append and answer 404 from
+                // apply, and its followers treat a missing object at apply as divergence and
+                // stop applying. So no append, not even an empty probe, goes to a group that is
+                // not known to store the track.
+                return HttpResponse::error_json(
+                    404,
+                    &format!(
+                        "media track '{track_id}' is not known to this coordinator and no shard \
+                         group shows it to the caller; with Multi-Raft shard groups a chunk is \
+                         sent only to a group known to store its track. Include the track's \
+                         trace_id in the chunk body, or append through the coordinator that \
+                         created the track"
+                    ),
+                );
+            }
+            // HTTP shards: find the shard with an empty-body append, the hashed guess first,
+            // then send the chunk to that shard only.
+            let mut candidates = Vec::with_capacity(others.len() + 1);
+            candidates.push((primary_sid, primary_eps));
+            candidates.extend(others);
+            state.routed_writes.fetch_add(1, Ordering::Relaxed);
+            return append_media_chunk_to_owning_shard(
+                state,
+                track_id,
+                &candidates,
+                &path,
+                &req.body,
+                fwd_hdrs,
+            );
         }
         (chosen_sid, chosen_eps)
     };
@@ -7846,6 +9824,752 @@ fn route_media_track_chunk_or_slice(
             let code = if msg.contains("413") { 413 } else { 502 };
             HttpResponse::error_json(code, &msg)
         }
+    }
+}
+
+/// Append a media chunk when no shard is known to store the track. HTTP shards only: with
+/// Multi-Raft shard groups an append to a group without the track would stop its followers'
+/// apply, so the caller refuses the request instead.
+///
+/// The chunk body goes to one shard only. To find it, `candidates` are tried in order (the
+/// hashed guess first) with the append sent with an empty body and without the caller's
+/// `Idempotency-Key`, until one stores the track. A shard checks that the track exists and that
+/// the caller may write it before it reads the body, and an empty body is not valid JSON, so
+/// this probe stores no chunk: a shard without the track answers 404, a refused caller gets 401
+/// or 403 (returned as is), and the shard that stores the track answers 400 for the body. The
+/// chunk is then sent to the shard that answered 400 (or 2xx), and its reply is returned as is;
+/// a successful shard is remembered for the next append. If that shard answers 404 after all
+/// (the track was removed in between), the search goes on.
+///
+/// A probe that fails, or that gets any other answer (such as 503 from a draining shard), does
+/// not stop the search either. The first such error is returned only when no shard is found to
+/// store the track, because the shard that gave it may store it: 502 naming the shard for a
+/// failed request, otherwise that shard's status.
+fn append_media_chunk_to_owning_shard(
+    state: &CoordinatorState,
+    track_id: &str,
+    candidates: &[(u32, Vec<String>)],
+    path: &str,
+    body: &[u8],
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    let probe_hdrs: Vec<(String, String)> = fwd_hdrs
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("idempotency-key"))
+        .cloned()
+        .collect();
+    let mut not_found: Option<Vec<u8>> = None;
+    // (status to answer with, description) of the first shard that could not be asked.
+    let mut first_error: Option<(u16, String)> = None;
+    for (sid, eps) in candidates {
+        match send_shard_write(state, *sid, eps, "POST", path, &[], &probe_hdrs) {
+            Ok((404, resp_body)) => {
+                if not_found.is_none() {
+                    not_found = Some(resp_body);
+                }
+                continue;
+            }
+            Ok((code @ (401 | 403), resp_body)) => {
+                return HttpResponse::bytes(code, "application/json; charset=utf-8", resp_body);
+            }
+            Ok((code, _)) if code == 400 || (200..300).contains(&code) => {}
+            Ok((code, resp_body)) => {
+                if first_error.is_none() {
+                    let reply: String =
+                        String::from_utf8_lossy(&resp_body).trim().chars().take(512).collect();
+                    let status = if code >= 400 { code } else { 502 };
+                    first_error =
+                        Some((status, format!("shard {sid} answered HTTP {code}: {reply}")));
+                }
+                continue;
+            }
+            Err(e) => {
+                if first_error.is_none() {
+                    let msg = e.to_string();
+                    let code = if msg.contains("413") { 413 } else { 502 };
+                    first_error = Some((code, format!("shard {sid}: {msg}")));
+                }
+                continue;
+            }
+        }
+        // This shard stores the track: send the chunk.
+        let sh_hdrs = derive_shard_headers(fwd_hdrs, *sid);
+        match send_shard_write(state, *sid, eps, "POST", path, body, &sh_hdrs) {
+            Ok((404, resp_body)) => {
+                if not_found.is_none() {
+                    not_found = Some(resp_body);
+                }
+            }
+            Ok((status, resp_body)) => {
+                if (200..300).contains(&status) {
+                    remember_media_track_shard(track_id, *sid);
+                }
+                return HttpResponse::bytes(status, "application/json; charset=utf-8", resp_body);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let code = if msg.contains("413") { 413 } else { 502 };
+                return HttpResponse::error_json(code, &msg);
+            }
+        }
+    }
+    if let Some((code, err)) = first_error {
+        return HttpResponse::error_json(
+            code,
+            &format!(
+                "media track '{track_id}' was not found on any shard that answered, and a shard \
+                 that may store it could not take the request ({err})"
+            ),
+        );
+    }
+    match not_found {
+        Some(resp_body) => HttpResponse::bytes(404, "application/json; charset=utf-8", resp_body),
+        None => HttpResponse::error_json(503, "coordinator has no shards configured"),
+    }
+}
+
+/// `GET /api/v1/audit/logs` through a coordinator.
+///
+/// Every shard keeps its own audit ledger, so the coordinator reads each one (always as JSON,
+/// with the caller's `limit` and `action`) and merges the entries newest first by `ts_ns`, then
+/// by shard ID and `seq`, up to `limit`. Each entry carries the `shard_id` it came from, because
+/// `seq` restarts in every ledger; in CEF output that is the `cs3` (`shard_id`) extension. A shard
+/// that refuses or cannot be read fails the whole request rather than returning a partial log.
+fn scatter_gather_audit_logs(
+    state: &CoordinatorState,
+    req: &HttpRequest,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    let limit = parse_query_param(&req.query, "limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100)
+        .clamp(1, 10_000);
+    let cef = parse_query_param(&req.query, "format").is_some_and(|f| f.eq_ignore_ascii_case("cef"));
+    let mut shard_query: Vec<&str> = req
+        .query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("");
+            !pair.is_empty() && !key.eq_ignore_ascii_case("format")
+        })
+        .collect();
+    shard_query.push("format=json");
+    let path = format!("/api/v1/audit/logs?{}", shard_query.join("&"));
+    let shards = match sorted_ring_shards(state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    // (ts_ns, shard_id, seq, entry tagged with its shard)
+    let mut merged: Vec<(u64, u32, u64, JsonValue)> = Vec::new();
+    for (sid, eps) in &shards {
+        match send_with_safe_failover(
+            state,
+            eps,
+            "GET",
+            &path,
+            &[],
+            fwd_hdrs,
+            true,
+            state.max_fanin_bytes,
+        ) {
+            Ok((200..=299, body)) => {
+                let parsed = std::str::from_utf8(&body).ok().and_then(|s| json::parse(s).ok());
+                let Some(entries) = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("entries"))
+                    .and_then(|e| e.as_array())
+                else {
+                    return HttpResponse::error_json(
+                        502,
+                        &format!("shard {sid} returned an audit log page without an 'entries' array"),
+                    );
+                };
+                for entry in entries {
+                    let ts_ns = entry.get("ts_ns").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let seq = entry.get("seq").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let mut tagged = entry.clone();
+                    if let JsonValue::Object(ref mut fields) = tagged {
+                        fields.insert("shard_id".into(), JsonValue::Int(*sid as i64));
+                    }
+                    merged.push((ts_ns, *sid, seq, tagged));
+                }
+            }
+            Ok((code, body)) => {
+                return HttpResponse::bytes(code, "application/json; charset=utf-8", body);
+            }
+            Err(e) => {
+                return HttpResponse::error_json(502, &format!("shard {sid} audit log unreachable: {e}"));
+            }
+        }
+    }
+    merged.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)));
+    merged.truncate(limit);
+    if cef {
+        let mut out = String::new();
+        for (_, sid, _, entry) in &merged {
+            match crate::security::enterprise::AuditEvent::from_json(entry) {
+                Ok(ev) => {
+                    out.push_str(&ev.to_cef());
+                    out.push_str(" cs3Label=shard_id cs3=");
+                    out.push_str(&sid.to_string());
+                    out.push('\n');
+                }
+                Err(e) => {
+                    return HttpResponse::error_json(
+                        502,
+                        &format!("shard {sid} returned an unreadable audit entry: {e}"),
+                    );
+                }
+            }
+        }
+        return HttpResponse::bytes(200, "text/plain; charset=utf-8", out.into_bytes());
+    }
+    let entries: Vec<JsonValue> = merged.into_iter().map(|(_, _, _, e)| e).collect();
+    let mut m = BTreeMap::new();
+    m.insert("count".into(), JsonValue::Int(entries.len() as i64));
+    m.insert("entries".into(), JsonValue::Array(entries));
+    m.insert("shards_queried".into(), JsonValue::Int(shards.len() as i64));
+    HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
+}
+
+/// `GET /api/v1/audit/verify` through a coordinator.
+///
+/// Each shard verifies its own hash chain. The reply lists every shard's report under `shards`
+/// (each with its `shard_id`); `valid` is true only when every shard answered and every chain
+/// verified, and `total_entries` and `append_failures_total` are sums over the shards. A refused
+/// request (401 or 403) is returned as the shard sent it. When a shard cannot be read, its entry
+/// carries the error, `valid` is false and the status is 502.
+fn scatter_gather_audit_verify(
+    state: &CoordinatorState,
+    fwd_hdrs: &[(String, String)],
+) -> HttpResponse {
+    let shards = match sorted_ring_shards(state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let mut all_valid = true;
+    let mut any_unread = false;
+    let mut total_entries = 0i64;
+    let mut append_failures = 0i64;
+    let mut per_shard: Vec<JsonValue> = Vec::with_capacity(shards.len());
+    for (sid, eps) in &shards {
+        let mut entry: BTreeMap<String, JsonValue> = BTreeMap::new();
+        entry.insert("shard_id".into(), JsonValue::Int(*sid as i64));
+        match send_with_safe_failover(
+            state,
+            eps,
+            "GET",
+            "/api/v1/audit/verify",
+            &[],
+            fwd_hdrs,
+            true,
+            state.max_fanin_bytes,
+        ) {
+            Ok((code @ (401 | 403), body)) => {
+                return HttpResponse::bytes(code, "application/json; charset=utf-8", body);
+            }
+            Ok((code, body)) if (200..300).contains(&code) => {
+                let report = std::str::from_utf8(&body).ok().and_then(|s| json::parse(s).ok());
+                match report {
+                    Some(JsonValue::Object(fields)) => {
+                        if fields.get("valid").and_then(|v| v.as_bool()) != Some(true) {
+                            all_valid = false;
+                        }
+                        total_entries = total_entries.saturating_add(
+                            fields.get("total_entries").and_then(|v| v.as_i64()).unwrap_or(0),
+                        );
+                        append_failures = append_failures.saturating_add(
+                            fields
+                                .get("append_failures_total")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0),
+                        );
+                        entry.extend(fields);
+                    }
+                    _ => {
+                        all_valid = false;
+                        any_unread = true;
+                        entry.insert("valid".into(), JsonValue::Bool(false));
+                        entry.insert(
+                            "error".into(),
+                            JsonValue::String("unreadable audit verification report".into()),
+                        );
+                    }
+                }
+            }
+            Ok((code, body)) => {
+                all_valid = false;
+                any_unread = true;
+                entry.insert("valid".into(), JsonValue::Bool(false));
+                entry.insert("http_status".into(), JsonValue::Int(code as i64));
+                entry.insert(
+                    "error".into(),
+                    JsonValue::String(String::from_utf8_lossy(&body).trim().to_string()),
+                );
+            }
+            Err(e) => {
+                all_valid = false;
+                any_unread = true;
+                entry.insert("valid".into(), JsonValue::Bool(false));
+                entry.insert("error".into(), JsonValue::String(e.to_string()));
+            }
+        }
+        // The shard's own report may not overwrite which shard it describes.
+        entry.insert("shard_id".into(), JsonValue::Int(*sid as i64));
+        per_shard.push(JsonValue::Object(entry));
+    }
+    let mut out = BTreeMap::new();
+    out.insert("valid".into(), JsonValue::Bool(all_valid));
+    out.insert("total_entries".into(), JsonValue::Int(total_entries));
+    out.insert("append_failures_total".into(), JsonValue::Int(append_failures));
+    out.insert("shards".into(), JsonValue::Array(per_shard));
+    let status = if any_unread { 502 } else { 200 };
+    HttpResponse::json(status, JsonValue::Object(out).to_canonical_string())
+}
+
+#[cfg(test)]
+mod shard_fanout_routing_tests {
+    use super::*;
+
+    #[test]
+    fn media_track_shard_cache_evicts_one_least_recently_used_entry() {
+        let mut cache = MediaTrackShardCache::new(3);
+        cache.insert("a", 0);
+        cache.insert("b", 1);
+        cache.insert("c", 2);
+        assert_eq!(cache.get("a"), Some(0), "reading `a` makes `b` the least recently used");
+        cache.insert("d", 3);
+        assert_eq!(cache.map.len(), 3);
+        assert_eq!(cache.get("b"), None, "only the least recently used entry is evicted");
+        assert_eq!(cache.get("a"), Some(0));
+        assert_eq!(cache.get("c"), Some(2));
+        assert_eq!(cache.get("d"), Some(3));
+        // Updating an entry keeps one copy; repeated reads keep the use queue bounded.
+        cache.insert("c", 7);
+        for _ in 0..1_000 {
+            assert_eq!(cache.get("c"), Some(7));
+        }
+        assert_eq!(cache.map.len(), 3);
+        assert!(cache.order.len() <= 4 * 3 + 1, "use queue grew to {}", cache.order.len());
+    }
+
+    #[test]
+    fn media_track_shard_cache_never_forgets_recent_tracks_when_full() {
+        let mut cache = MediaTrackShardCache::new(MEDIA_TRACK_SHARD_CACHE_CAPACITY);
+        let total = MEDIA_TRACK_SHARD_CACHE_CAPACITY + 4_464;
+        for i in 0..total {
+            cache.insert(&format!("trk_{i}"), (i % 7) as u32);
+        }
+        assert_eq!(cache.map.len(), MEDIA_TRACK_SHARD_CACHE_CAPACITY);
+        // The most recent tracks are all still known (the old cache cleared every entry here).
+        for i in (total - MEDIA_TRACK_SHARD_CACHE_CAPACITY)..total {
+            assert_eq!(cache.get(&format!("trk_{i}")), Some((i % 7) as u32), "trk_{i}");
+        }
+        assert_eq!(cache.get("trk_0"), None, "the oldest track is the one evicted");
+    }
+
+    /// Stand-in shard: answers `GET /api/...` with `get_status`, a `POST` to a media track with
+    /// an empty body (the coordinator's owner probe) with `probe_status`, any other `POST` to a
+    /// media track with `append_status`, and everything else with 200. Returns the body length
+    /// of each `POST` to a media track it received.
+    fn spawn_media_shard_stub(
+        get_status: u16,
+        probe_status: u16,
+        append_status: u16,
+    ) -> (String, Arc<Mutex<Vec<usize>>>) {
+        let post_lens = Arc::new(Mutex::new(Vec::new()));
+        let post_lens_t = post_lens.clone();
+        let (addr, _) = spawn_http_stub(move |request_line, body| {
+            // Health probes (`/readyz` and friends) always succeed, so the coordinator never
+            // ejects the stand-in; only API reads get `get_status`.
+            let status = if request_line.starts_with("GET /api/") {
+                get_status
+            } else if request_line.starts_with("POST /api/v1/media/tracks/") {
+                if let Ok(mut g) = post_lens_t.lock() {
+                    g.push(body.len());
+                }
+                if body.is_empty() { probe_status } else { append_status }
+            } else {
+                200
+            };
+            (status, format!(r#"{{"status":{status}}}"#))
+        });
+        (addr, post_lens)
+    }
+
+    /// Stand-in HTTP server: answers each request with `respond(request_line, body)` as JSON,
+    /// and records the request line of each request.
+    fn spawn_http_stub<F>(respond: F) -> (String, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &[u8]) -> (u16, String) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = seen.clone();
+        let _ = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let request_line = head.lines().next().unwrap_or("").to_string();
+                let req_body = &buf[head_end.min(buf.len())..(head_end + body_len).min(buf.len())];
+                let (status, body) = respond(&request_line, req_body);
+                if let Ok(mut g) = seen_t.lock() {
+                    g.push(request_line);
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Empty-body `POST`s (owner probes) a media stand-in received.
+    fn probes(post_lens: &Arc<Mutex<Vec<usize>>>) -> usize {
+        post_lens.lock().unwrap().iter().filter(|&&n| n == 0).count()
+    }
+
+    /// `POST`s with a chunk body a media stand-in received.
+    fn appends(post_lens: &Arc<Mutex<Vec<usize>>>) -> usize {
+        post_lens.lock().unwrap().iter().filter(|&&n| n > 0).count()
+    }
+
+    /// The shard of a two-shard ring (IDs 0 and 1) that `track_id` hashes to.
+    fn two_shard_guess(track_id: &str) -> u32 {
+        parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10")
+            .unwrap()
+            .route(&canonical_shard_key(track_id))
+            .map(|sg| sg.shard_id)
+            .unwrap()
+    }
+
+    fn chunk_request(track_id: &str) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            path: format!("/api/v1/media/tracks/{track_id}/chunks"),
+            query: String::new(),
+            headers: Default::default(),
+            body: br#"{"start_ms":0,"end_ms":100,"data_b64":"AAAA"}"#.to_vec(),
+        }
+    }
+
+    /// A caller whose read probe every shard refuses (a tenant-scoped writer) and a coordinator
+    /// that did not create the track: an empty-body probe finds the shard that stores the track,
+    /// only that shard gets the chunk body, and the next append goes there directly.
+    #[test]
+    fn chunk_append_finds_the_owning_shard_when_every_read_probe_is_refused() {
+        // Both shards refuse the read probe with 403; the hashed guess does not store the track,
+        // so it answers 404 to any append. The owner answers the empty probe 400 (its body check)
+        // and takes the chunk with 201.
+        let track_id = format!("trk_owner_{}", SpanId::new_random().to_hex());
+        let guess = two_shard_guess(&track_id);
+        let owner = 1 - guess;
+        let (addr_guess, posts_guess) = spawn_media_shard_stub(403, 404, 404);
+        let (addr_owner, posts_owner) = spawn_media_shard_stub(403, 400, 201);
+        let coord = if guess == 0 {
+            coordinator_over(&[addr_guess.as_str(), addr_owner.as_str()])
+        } else {
+            coordinator_over(&[addr_owner.as_str(), addr_guess.as_str()])
+        };
+        let st: &CoordinatorState = coord.state();
+
+        let first = route_media_track_chunk_or_slice(st, &track_id, &chunk_request(&track_id), &[]);
+        assert_eq!(first.status, 201, "the owning shard must take the append");
+        assert_eq!(probes(&posts_guess), 1, "the hashed guess is probed first");
+        assert_eq!(appends(&posts_guess), 0, "a shard without the track never gets the chunk body");
+        assert_eq!(probes(&posts_owner), 1);
+        assert_eq!(appends(&posts_owner), 1);
+        assert_eq!(lookup_cached_media_track_shard(&track_id), Some(owner));
+
+        let second = route_media_track_chunk_or_slice(st, &track_id, &chunk_request(&track_id), &[]);
+        assert_eq!(second.status, 201);
+        assert_eq!(posts_guess.lock().unwrap().len(), 1, "a known track goes straight to its shard");
+        assert_eq!(probes(&posts_owner), 1);
+        assert_eq!(appends(&posts_owner), 2);
+        drop(coord);
+
+        // No shard stores the track: the reply stays 404, no shard gets the chunk body and
+        // nothing is remembered.
+        let missing = format!("trk_missing_{}", SpanId::new_random().to_hex());
+        let (a0, p0) = spawn_media_shard_stub(403, 404, 404);
+        let (a1, p1) = spawn_media_shard_stub(403, 404, 404);
+        let coord = coordinator_over(&[a0.as_str(), a1.as_str()]);
+        let st: &CoordinatorState = coord.state();
+        let resp = route_media_track_chunk_or_slice(st, &missing, &chunk_request(&missing), &[]);
+        assert_eq!(resp.status, 404);
+        assert_eq!(probes(&p0) + probes(&p1), 2);
+        assert_eq!(appends(&p0) + appends(&p1), 0);
+        assert_eq!(lookup_cached_media_track_shard(&missing), None);
+    }
+
+    /// A shard that answers the probe with 503 (a draining shard) does not block the search: the
+    /// chunk still reaches the shard that stores the track.
+    /// When no shard is found to store it, that 503 is the answer rather than 404, because the
+    /// unavailable shard may store the track.
+    #[test]
+    fn chunk_append_owner_search_skips_an_unavailable_shard() {
+        let track_id = format!("trk_unavailable_{}", SpanId::new_random().to_hex());
+        let guess = two_shard_guess(&track_id);
+        let owner = 1 - guess;
+        let (addr_guess, posts_guess) = spawn_media_shard_stub(403, 503, 503);
+        let (addr_owner, posts_owner) = spawn_media_shard_stub(403, 400, 201);
+        let coord = if guess == 0 {
+            coordinator_over(&[addr_guess.as_str(), addr_owner.as_str()])
+        } else {
+            coordinator_over(&[addr_owner.as_str(), addr_guess.as_str()])
+        };
+        let resp =
+            route_media_track_chunk_or_slice(coord.state(), &track_id, &chunk_request(&track_id), &[]);
+        assert_eq!(resp.status, 201, "an unavailable hashed guess must not block the owner");
+        assert_eq!(probes(&posts_guess), 1);
+        assert_eq!(appends(&posts_guess), 0);
+        assert_eq!(appends(&posts_owner), 1);
+        assert_eq!(lookup_cached_media_track_shard(&track_id), Some(owner));
+        drop(coord);
+
+        let missing = format!("trk_unavailable_missing_{}", SpanId::new_random().to_hex());
+        let (a0, p0) = spawn_media_shard_stub(403, 503, 503);
+        let (a1, p1) = spawn_media_shard_stub(403, 404, 404);
+        let coord = coordinator_over(&[a0.as_str(), a1.as_str()]);
+        let resp =
+            route_media_track_chunk_or_slice(coord.state(), &missing, &chunk_request(&missing), &[]);
+        assert_eq!(resp.status, 503, "a shard that may store the track did not answer");
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert!(text.contains("shard 0 answered HTTP 503"), "{text}");
+        assert_eq!(probes(&p0) + probes(&p1), 2);
+        assert_eq!(appends(&p0) + appends(&p1), 0);
+        assert_eq!(lookup_cached_media_track_shard(&missing), None);
+    }
+
+    /// With Multi-Raft shard groups, an append for a track that no group shows to the caller is
+    /// refused with 404 and nothing is proposed to any group: a group without the track would
+    /// commit the append, and its followers would stop applying at the missing track.
+    #[test]
+    fn chunk_append_for_an_unseen_track_on_multi_raft_proposes_nothing() {
+        let track_id = format!("trk_multi_raft_unseen_{}", SpanId::new_random().to_hex());
+        let (a0, p0) = spawn_media_shard_stub(403, 400, 201);
+        let (a1, p1) = spawn_media_shard_stub(403, 400, 201);
+        let mut replicas = HashMap::new();
+        for (sid, addr) in [(0u32, &a0), (1u32, &a1)] {
+            replicas.insert(
+                sid,
+                vec![crate::cluster::multi_raft::ShardReplicaEndpoint::new(
+                    1,
+                    sid,
+                    format!("http://{addr}"),
+                    "127.0.0.1:9",
+                )],
+            );
+        }
+        let router = Arc::new(crate::cluster::multi_raft::ShardLeaderRouter::with_replicas(
+            replicas,
+            None,
+            "localhost",
+        ));
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router);
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(
+            parse_shard_spec(&format!("0=http://{a0},1=http://{a1}")).unwrap(),
+            cfg,
+        )
+        .unwrap();
+        let resp =
+            route_media_track_chunk_or_slice(coord.state(), &track_id, &chunk_request(&track_id), &[]);
+        assert_eq!(resp.status, 404);
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert!(text.contains("trace_id"), "the refusal says how to route the chunk: {text}");
+        assert_eq!(p0.lock().unwrap().len() + p1.lock().unwrap().len(), 0, "no append was sent");
+        assert_eq!(lookup_cached_media_track_shard(&track_id), None);
+    }
+
+    fn audit_entry(seq: u64, ts_ns: u64, action: &str) -> String {
+        format!(
+            r#"{{"seq":{seq},"ts_ns":{ts_ns},"actor":"admin","role":"admin","tenant":"","action":"{action}","resource":"r{seq}","outcome":"allow","prev_hash":"p{seq}","entry_hash":"h{seq}"}}"#
+        )
+    }
+
+    /// Stand-in shard whose audit log page and audit verification report are fixed.
+    fn spawn_audit_shard_stub(
+        logs: String,
+        verify: (u16, String),
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        spawn_http_stub(move |line, _body| {
+            if line.starts_with("GET /api/v1/audit/logs") {
+                (200, logs.clone())
+            } else if line.starts_with("GET /api/v1/audit/verify") {
+                verify.clone()
+            } else {
+                (200, "{}".to_string())
+            }
+        })
+    }
+
+    fn coordinator_over(addrs: &[&str]) -> CoordinatorHandle {
+        let spec = addrs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| format!("{i}=http://{a}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        spawn_coordinator_with_config(parse_shard_spec(&spec).unwrap(), cfg).unwrap()
+    }
+
+    fn get_request(path: &str, query: &str) -> HttpRequest {
+        HttpRequest {
+            method: "GET".into(),
+            path: path.into(),
+            query: query.into(),
+            headers: Default::default(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Audit logs through a coordinator come from every shard's ledger, newest first, cut to
+    /// `limit`, and say which shard each entry came from; CEF is rendered from the merged JSON.
+    #[test]
+    fn audit_logs_merge_every_shard_newest_first() {
+        let ok_verify = (200, r#"{"valid":true,"total_entries":0}"#.to_string());
+        let logs0 = format!(
+            r#"{{"count":2,"entries":[{},{}]}}"#,
+            audit_entry(2, 300, "sql.query"),
+            audit_entry(1, 100, "auth.success")
+        );
+        let logs1 = format!(
+            r#"{{"count":2,"entries":[{},{}]}}"#,
+            audit_entry(5, 250, "trace.purge"),
+            audit_entry(4, 50, "rbac.change")
+        );
+        let (a0, seen0) = spawn_audit_shard_stub(logs0, ok_verify.clone());
+        let (a1, _) = spawn_audit_shard_stub(logs1, ok_verify);
+        let coord = coordinator_over(&[a0.as_str(), a1.as_str()]);
+        let st: &CoordinatorState = coord.state();
+
+        let resp = scatter_gather_audit_logs(st, &get_request("/api/v1/audit/logs", "limit=10"), &[]);
+        assert_eq!(resp.status, 200);
+        let doc = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        let entries = doc.get("entries").and_then(|e| e.as_array()).unwrap();
+        let order: Vec<(u64, i64)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.get("ts_ns").and_then(|x| x.as_u64()).unwrap(),
+                    e.get("shard_id").and_then(|x| x.as_i64()).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(order, vec![(300, 0), (250, 1), (100, 0), (50, 1)]);
+        assert_eq!(doc.get("count").and_then(|c| c.as_i64()), Some(4));
+
+        let cef = scatter_gather_audit_logs(
+            st,
+            &get_request("/api/v1/audit/logs", "limit=3&format=cef"),
+            &[],
+        );
+        assert_eq!(cef.status, 200);
+        let text = String::from_utf8(cef.body).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "limit applies after the merge: {text}");
+        assert!(lines[0].contains("seq=2") && lines[0].ends_with("cs3Label=shard_id cs3=0"), "{text}");
+        assert!(lines[1].contains("seq=5") && lines[1].ends_with("cs3Label=shard_id cs3=1"), "{text}");
+        assert!(lines[2].contains("seq=1") && lines[2].ends_with("cs3Label=shard_id cs3=0"), "{text}");
+        // Shards are always read as JSON, with the caller's other parameters.
+        let shard_reads: Vec<String> = seen0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("GET /api/v1/audit/logs"))
+            .cloned()
+            .collect();
+        assert!(
+            shard_reads
+                .iter()
+                .any(|l| l.contains("limit=3") && l.contains("format=json") && !l.contains("cef")),
+            "{shard_reads:?}"
+        );
+    }
+
+    /// Audit verification through a coordinator reports every shard's chain; one broken or
+    /// unreadable chain makes the whole answer invalid.
+    #[test]
+    fn audit_verify_reports_every_shard_chain() {
+        let logs = r#"{"count":0,"entries":[]}"#.to_string();
+        let good = (
+            200,
+            r#"{"valid":true,"total_entries":10,"first_corrupt_seq":null,"head_hash":"aa","append_failures_total":0}"#
+                .to_string(),
+        );
+        let broken = (
+            200,
+            r#"{"valid":false,"total_entries":5,"first_corrupt_seq":3,"head_hash":"bb","append_failures_total":2}"#
+                .to_string(),
+        );
+        let (a0, _) = spawn_audit_shard_stub(logs.clone(), good.clone());
+        let (a1, _) = spawn_audit_shard_stub(logs.clone(), good.clone());
+        let coord = coordinator_over(&[a0.as_str(), a1.as_str()]);
+        let resp = scatter_gather_audit_verify(coord.state(), &[]);
+        assert_eq!(resp.status, 200);
+        let doc = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        assert_eq!(doc.get("valid").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(doc.get("total_entries").and_then(|v| v.as_i64()), Some(20));
+        assert_eq!(doc.get("shards").and_then(|s| s.as_array()).map(|a| a.len()), Some(2));
+        drop(coord);
+
+        let (b0, _) = spawn_audit_shard_stub(logs.clone(), good.clone());
+        let (b1, _) = spawn_audit_shard_stub(logs.clone(), broken);
+        let coord = coordinator_over(&[b0.as_str(), b1.as_str()]);
+        let resp = scatter_gather_audit_verify(coord.state(), &[]);
+        assert_eq!(resp.status, 200);
+        let doc = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        assert_eq!(doc.get("valid").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(doc.get("total_entries").and_then(|v| v.as_i64()), Some(15));
+        assert_eq!(doc.get("append_failures_total").and_then(|v| v.as_i64()), Some(2));
+        let shards = doc.get("shards").and_then(|s| s.as_array()).unwrap();
+        assert_eq!(shards[1].get("shard_id").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(shards[1].get("first_corrupt_seq").and_then(|v| v.as_i64()), Some(3));
+        drop(coord);
+
+        let (c0, _) = spawn_audit_shard_stub(logs.clone(), good);
+        let (c1, _) = spawn_audit_shard_stub(
+            logs,
+            (500, r#"{"error":"ledger read failed"}"#.to_string()),
+        );
+        let coord = coordinator_over(&[c0.as_str(), c1.as_str()]);
+        let resp = scatter_gather_audit_verify(coord.state(), &[]);
+        assert_eq!(resp.status, 502, "an unreadable ledger must not answer 200");
+        let doc = json::parse(std::str::from_utf8(&resp.body).unwrap()).unwrap();
+        assert_eq!(doc.get("valid").and_then(|v| v.as_bool()), Some(false));
     }
 }
 
@@ -9807,7 +12531,7 @@ impl crate::server::clickhouse_tcp::ClickHouseTcpHandler for CoordinatorClickHou
             // ClickHouse native clients send username `"default"` with an empty password by default;
             // on an open coordinator without OIDC/API keys, treat `"default"` as anonymous so we do
             // not forward a bogus `X-Api-Key: default` token to open Multi-Raft shards (`TRA-15`).
-            if !self.state.oidc_enabled && raw_key.eq_ignore_ascii_case("default") {
+            if !self.state.oidc_active() && raw_key.eq_ignore_ascii_case("default") {
                 return Ok(crate::engine::AuthenticatedPrincipal {
                     actor: "anonymous".into(),
                     resolved_role: None,
@@ -10131,6 +12855,248 @@ fn resolve_read_split_mode(
     }
 }
 
+/// Deepest expression or subquery nesting that [`first_unsupported_cast_target`] inspects. The
+/// parser bounds nesting well below it.
+const MAX_CAST_TARGET_CHECK_DEPTH: usize = 256;
+
+/// First `CAST` target type in a read-only statement that the engine does not support, if any.
+///
+/// A shard rejects such a statement when it runs it, but the coordinator evaluates some
+/// expressions itself: projections and `HAVING` over merged aggregates, and the outer query of a
+/// derived table. Those evaluators have no error path and would turn the failed cast into `NULL`.
+/// The coordinator therefore checks every target before it plans the query, as a single node
+/// does when the statement arrives, so both return the same error.
+fn first_unsupported_cast_target(stmt: &crate::query::ast::Statement) -> Option<String> {
+    use crate::query::ast::Statement;
+    match stmt {
+        Statement::Select(sel) => cast_target_in_select(sel, 0),
+        Statement::SetOp {
+            left,
+            right,
+            order_by,
+            ..
+        } => first_unsupported_cast_target(left)
+            .or_else(|| first_unsupported_cast_target(right))
+            .or_else(|| {
+                order_by
+                    .iter()
+                    .filter_map(|ob| ob.expr.as_ref())
+                    .find_map(|e| cast_target_in_expr(e, 0))
+            }),
+        Statement::Explain(inner)
+        | Statement::ExplainAnalyze(inner)
+        | Statement::ExplainEstimate(inner) => first_unsupported_cast_target(inner),
+        _ => None,
+    }
+}
+
+fn cast_target_in_select(sel: &crate::query::ast::SelectStmt, depth: usize) -> Option<String> {
+    use crate::query::ast::{Expr, SelectItem, SelectStmt, TableRef};
+    if depth >= MAX_CAST_TARGET_CHECK_DEPTH {
+        return None;
+    }
+    let next = depth + 1;
+    let mut exprs: Vec<&Expr> = Vec::new();
+    let mut subqueries: Vec<&SelectStmt> = Vec::new();
+    for cte in &sel.ctes {
+        subqueries.push(&cte.query);
+    }
+    if let TableRef::Subquery(sub) = &sel.from {
+        subqueries.push(sub);
+    }
+    for jc in &sel.joins {
+        if let TableRef::Subquery(sub) = &jc.table {
+            subqueries.push(sub);
+        }
+        if let Some(on) = &jc.on {
+            exprs.push(on);
+        }
+    }
+    for aj in &sel.array_joins {
+        exprs.push(&aj.expr);
+    }
+    for p in &sel.projections {
+        if let SelectItem::Expr { expr, .. } = p {
+            exprs.push(expr);
+        }
+    }
+    exprs.extend(sel.where_clause.as_ref());
+    exprs.extend(sel.group_by_exprs.iter());
+    exprs.extend(sel.having.as_ref());
+    exprs.extend(sel.order_by.iter().filter_map(|ob| ob.expr.as_ref()));
+    if let Some((_, by_exprs)) = &sel.limit_by {
+        exprs.extend(by_exprs.iter());
+    }
+    for (_, right) in &sel.set_ops {
+        subqueries.push(right);
+    }
+    exprs
+        .into_iter()
+        .find_map(|e| cast_target_in_expr(e, next))
+        .or_else(|| {
+            subqueries
+                .into_iter()
+                .find_map(|s| cast_target_in_select(s, next))
+        })
+}
+
+fn cast_target_in_expr(e: &crate::query::ast::Expr, depth: usize) -> Option<String> {
+    use crate::query::ast::Expr;
+    if depth >= MAX_CAST_TARGET_CHECK_DEPTH {
+        return None;
+    }
+    let next = depth + 1;
+    match e {
+        Expr::Cast { expr, target_type } => {
+            if crate::storage::custom_tables::CustomColType::parse_ch_type(target_type).is_err() {
+                return Some(target_type.clone());
+            }
+            cast_target_in_expr(expr, next)
+        }
+        // A single node does not check the arguments of `indexHint` either.
+        Expr::Function { name, .. } if name == "INDEXHINT" => None,
+        Expr::Function { args, .. } => args.iter().find_map(|a| cast_target_in_expr(a, next)),
+        Expr::Lambda { body, .. } => cast_target_in_expr(body, next),
+        Expr::CountDistinct(x) | Expr::UnaryNeg(x) | Expr::Not(x) => cast_target_in_expr(x, next),
+        Expr::IsNull { expr, .. } | Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
+            cast_target_in_expr(expr, next)
+        }
+        Expr::Window {
+            args,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => args
+            .iter()
+            .chain(partition_by_exprs.iter())
+            .chain(order_by.iter().filter_map(|ob| ob.expr.as_ref()))
+            .find_map(|a| cast_target_in_expr(a, next)),
+        Expr::InSubquery { expr, subquery } | Expr::NotInSubquery { expr, subquery } => {
+            cast_target_in_expr(expr, next).or_else(|| cast_target_in_select(subquery, next))
+        }
+        Expr::Exists(sub) | Expr::ScalarSubquery(sub) => cast_target_in_select(sub, next),
+        Expr::Binary { left, right, .. } => {
+            cast_target_in_expr(left, next).or_else(|| cast_target_in_expr(right, next))
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => cast_target_in_expr(expr, next)
+            .or_else(|| cast_target_in_expr(low, next))
+            .or_else(|| cast_target_in_expr(high, next)),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => operand
+            .as_deref()
+            .and_then(|o| cast_target_in_expr(o, next))
+            .or_else(|| {
+                branches.iter().find_map(|(c, v)| {
+                    cast_target_in_expr(c, next).or_else(|| cast_target_in_expr(v, next))
+                })
+            })
+            .or_else(|| {
+                else_expr
+                    .as_deref()
+                    .and_then(|x| cast_target_in_expr(x, next))
+            }),
+        Expr::Literal(_)
+        | Expr::Column(_)
+        | Expr::JsonExtract { .. }
+        | Expr::Matches(_)
+        | Expr::SimilarTo { .. }
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => None,
+    }
+}
+
+/// Staleness bound in milliseconds for the reader replies of one request: the coordinator's
+/// `--reader-max-staleness-ms`, tightened by a positive `X-TrajectDB-Max-Staleness` value. 0 means
+/// unbounded. The header can only tighten the bound, never loosen or remove it.
+fn effective_reader_staleness_bound_ms(
+    configured_ms: u64,
+    header: Option<&str>,
+) -> std::result::Result<u64, String> {
+    let Some(raw) = header else {
+        return Ok(configured_ms);
+    };
+    let requested: u64 = raw.trim().parse().map_err(|_| {
+        format!("invalid X-TrajectDB-Max-Staleness header '{raw}': expected a whole number of milliseconds")
+    })?;
+    Ok(match (configured_ms, requested) {
+        (configured, 0) => configured,
+        (0, requested) => requested,
+        (configured, requested) => configured.min(requested),
+    })
+}
+
+/// Whether a reader reply may be served under a staleness bound of `bound_ms` (0: unbounded).
+/// It may when the reader reports a checkpoint age within the bound, or when its Raft index has
+/// reached the shard leader's commit index, read no longer than half the bound ago
+/// (`leader_commit`, called only when needed). A reply without an age, as from a reader or writer
+/// on an earlier release, is served only in the second case. Under a bound, the caller also
+/// discards every reply at Raft index 0 before asking this.
+fn reader_reply_within_staleness(
+    bound_ms: u64,
+    age_ms: Option<u64>,
+    reader_index: u64,
+    leader_commit: impl FnOnce() -> Option<u64>,
+) -> bool {
+    if bound_ms == 0 || age_ms.is_some_and(|age| age <= bound_ms) {
+        return true;
+    }
+    leader_commit().is_some_and(|commit| reader_index >= commit)
+}
+
+/// Commit index of `shard_id`'s Raft leader, read through the Multi-Raft router and cached per
+/// shard for half of `bound_ms`. A reader whose index has reached it holds every write committed
+/// before it was read, so its reply is at most half the bound stale. `None` when no leader
+/// answers; that outcome is cached for the same time, so a shard whose replicas are slow or
+/// unreachable costs one lookup per half bound instead of one per query. One query per shard
+/// looks the index up at a time, and the others wait for its result. The lookup asks the
+/// router's cached leader first and probes every replica only when that replica no longer
+/// reports itself leader in at least the cached term, or does not answer. Runs on the
+/// coordinator's read path, never during Raft apply.
+fn reader_leader_commit_index(state: &CoordinatorState, shard_id: u32, bound_ms: u64) -> Option<u64> {
+    let max_age = Duration::from_millis(bound_ms / 2);
+    let cached = || -> Option<Option<u64>> {
+        let cache = state.reader_commit_index_cache.lock().ok()?;
+        let &(index, read_at) = cache.get(&shard_id)?;
+        (read_at.elapsed() <= max_age).then_some(index)
+    };
+    if let Some(index) = cached() {
+        return index;
+    }
+    let router = state.multi_raft_router.as_ref()?;
+    // One lookup per shard at a time: a caller that waited reuses the result just cached.
+    let probe_lock = state
+        .reader_commit_index_probes
+        .lock()
+        .ok()
+        .map(|mut probes| Arc::clone(probes.entry(shard_id).or_default()));
+    let _probing = probe_lock.as_ref().and_then(|lock| lock.lock().ok());
+    if let Some(index) = cached() {
+        return index;
+    }
+    // Taken before the probe, so the cached age never understates how old the index is.
+    let read_at = Instant::now();
+    let from_cached_leader = router.tracker().cached_leader(shard_id).and_then(|(ep, term)| {
+        router
+            .shard_status(shard_id, &ep.raft_addr)
+            .ok()
+            .filter(|status| {
+                status.role == crate::cluster::raft::RaftRole::Leader && status.current_term >= term
+            })
+            .map(|status| status.commit_index)
+    });
+    let index = from_cached_leader
+        .or_else(|| router.discover_leader(shard_id).map(|(_, status)| status.commit_index));
+    if let Ok(mut cache) = state.reader_commit_index_cache.lock() {
+        cache.insert(shard_id, (index, read_at));
+    }
+    index
+}
+
 fn execute_scatter_gather_sql(
     state: &CoordinatorState,
     sql_text: &str,
@@ -10267,6 +13233,9 @@ fn execute_scatter_gather_sql_depth_cancellable(
             ));
         }
     }
+    if let Some(target) = parsed_stmt.as_ref().and_then(first_unsupported_cast_target) {
+        return Err((400, format!("unsupported CAST target type '{target}'")));
+    }
     let explain_mode = match parsed_stmt.as_ref() {
         Some(crate::query::ast::Statement::Explain(inner)) if is_sql_readonly_statement(inner) => {
             Some(ExplainMode::Plan)
@@ -10401,6 +13370,16 @@ fn execute_scatter_gather_sql_depth_cancellable(
     }
     let (use_readers, allow_writer_fallback) =
         resolve_read_split_mode(state, is_read_only_select, fwd_hdrs);
+    // Bounded staleness for Multi-Raft reader replies (0: unbounded).
+    let reader_staleness_bound_ms = if use_readers && state.multi_raft_router.is_some() {
+        effective_reader_staleness_bound_ms(
+            state.reader_max_staleness_ms,
+            extract_header_value(fwd_hdrs, "x-trajectdb-max-staleness"),
+        )
+        .map_err(|msg| (400, msg))?
+    } else {
+        0
+    };
 
     if shards.len() > 1 {
         // A routable `SHOW TREE` was already pinned to one shard above; anything left here
@@ -10959,6 +13938,56 @@ fn execute_scatter_gather_sql_depth_cancellable(
                             release_fanin(&fanin_bytes, rb);
                             continue;
                         }
+                        // Checkpoint age the reader reports for a Multi-Raft writer, observed in
+                        // `trajectdb_reader_checkpoint_age_seconds` whether or not a bound is set.
+                        let age_ms = if state.multi_raft_router.is_some() {
+                            resp_hdrs
+                                .get("x-trajectdb-checkpoint-age-ms")
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                        } else {
+                            None
+                        };
+                        // Bounded staleness: a reply older than the bound is discarded unless
+                        // the reader has caught up with the shard leader's commit index.
+                        if reader_staleness_bound_ms > 0 {
+                            let reader_index = resp_hdrs
+                                .get("x-trajectdb-raft-index")
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                                .unwrap_or(0);
+                            // A checkpoint at index 0 was published before its writer applied any
+                            // entry, so neither its age nor the leader's commit index shows that
+                            // the reply holds the shard's committed writes.
+                            let index_zero = reader_index == 0;
+                            if index_zero
+                                || !reader_reply_within_staleness(
+                                    reader_staleness_bound_ms,
+                                    age_ms,
+                                    reader_index,
+                                    || reader_leader_commit_index(state, shard_id, reader_staleness_bound_ms),
+                                )
+                            {
+                                state.reader_stale_replies.fetch_add(1, Ordering::Relaxed);
+                                if let Some(age) = age_ms {
+                                    state.reader_checkpoint_age_discarded.observe_ms(age);
+                                }
+                                let age = age_ms.map_or_else(|| "unknown".to_string(), |a| format!("{a} ms"));
+                                let msg = if index_zero {
+                                    format!(
+                                        "reader reply for shard {shard_id} is at raft index 0, which cannot meet the {reader_staleness_bound_ms} ms staleness bound (checkpoint age {age})"
+                                    )
+                                } else {
+                                    format!(
+                                        "reader reply for shard {shard_id} exceeds the {reader_staleness_bound_ms} ms staleness bound (raft index {reader_index}, checkpoint age {age})"
+                                    )
+                                };
+                                last_reader_err = Some((503, msg));
+                                release_fanin(&fanin_bytes, rb);
+                                continue;
+                            }
+                        }
+                        if let Some(age) = age_ms {
+                            state.reader_checkpoint_age_served.observe_ms(age);
+                        }
                         state.health.record_success(rep);
                         state.reader_routed_queries.fetch_add(1, Ordering::Relaxed);
                         used_cold_reader.store(true, Ordering::Relaxed);
@@ -10978,8 +14007,12 @@ fn execute_scatter_gather_sql_depth_cancellable(
                         ));
                         release_fanin(&fanin_bytes, rb);
                     }
-                    Ok((503, _resp_hdrs, rb)) => {
-                        state.health.record_failure(rep, true);
+                    Ok((503, resp_hdrs, rb)) => {
+                        // A busy reader that refused the request before running it stays in
+                        // rotation; the next reader is tried as for any 503.
+                        if !is_overload_503(&resp_hdrs) {
+                            state.health.record_failure(rep, true);
+                        }
                         last_reader_err = Some((
                             503,
                             format!(
@@ -11851,6 +14884,36 @@ pub fn migration_body_has_refused_lww_full_reconcile(body: &[u8]) -> bool {
         .any(|stmt| is_coordinator_refused_lww_full_reconcile(&stmt))
 }
 
+/// `true` for a schema statement: `CREATE`, `ALTER`, `DROP` or `RENAME` of a table, view,
+/// materialized view, dictionary or database. An `ALTER TABLE` that deletes, updates or clears
+/// rows (`DELETE`, `UPDATE`, `CLEAR COLUMN`) is a row change, not a schema change.
+fn is_cluster_schema_ddl(stmt: &crate::query::ast::Statement) -> bool {
+    use crate::query::ast::{AlterTableAction, Statement};
+    match stmt {
+        Statement::AlterTable { actions, .. } => !actions.iter().any(|a| {
+            matches!(
+                a,
+                AlterTableAction::Update { .. }
+                    | AlterTableAction::DeleteWhere { .. }
+                    | AlterTableAction::ClearColumn { .. }
+            )
+        }),
+        Statement::CreateTable { .. }
+        | Statement::CreateCustomTable { .. }
+        | Statement::RenameTable { .. }
+        | Statement::DropTable { .. }
+        | Statement::CreateView { .. }
+        | Statement::CreateMaterializedView { .. }
+        | Statement::CreateClickHouseMv { .. }
+        | Statement::DropMaterializedView { .. }
+        | Statement::CreateDictionary { .. }
+        | Statement::DropDictionary { .. }
+        | Statement::CreateDatabase { .. }
+        | Statement::DropDatabase { .. } => true,
+        _ => false,
+    }
+}
+
 /// Broadcast a cluster DDL statement across every shard in the ring (replicating through
 /// Multi-Raft `ExecuteDdl` when attached, or parallel HTTP `POST /api/v1/query`).
 ///
@@ -11956,12 +15019,36 @@ fn broadcast_cluster_ddl(
     if shards.is_empty() {
         return Err(HttpResponse::error_json(503, "coordinator has no shards configured"));
     }
+    // Every Multi-Raft replica applies replicated schema DDL with its own binary, and a statement
+    // that fails on one build can succeed on another. Refuse a schema statement while the
+    // replicas of any target shard report different binary versions, before any shard is asked.
+    // Row and erasure statements (`DELETE`, `DELETE USER`, `PURGE`, `UPDATE`, `TRUNCATE`,
+    // `ALTER TABLE ... DELETE`, `... UPDATE`, `... CLEAR COLUMN`) are never refused here.
+    if let Some(ref router) = state.multi_raft_router
+        && crate::query::parser::parse_query_with_dialect(sql, sql_dialect)
+            .is_ok_and(|stmt| is_cluster_schema_ddl(&stmt))
+    {
+        let shard_ids: Vec<u32> = shards.iter().map(|(sid, _)| *sid).collect();
+        if let Err((sid, detail)) = router.check_shards_binary_versions_uniform(&shard_ids) {
+            return Err(HttpResponse::error_json(
+                503,
+                &format!(
+                    "schema change refused during a rolling upgrade: shard {sid} {detail}; \
+                     upgrade every replica to the same release, then retry"
+                ),
+            ));
+        }
+    }
     let mut q_obj = BTreeMap::new();
     q_obj.insert("query".into(), JsonValue::String(sql.to_string()));
     let q_body = JsonValue::Object(q_obj).to_canonical_string().into_bytes();
     let role_ref = caller_role.as_deref();
     let allow_direct_multiraft = state.can_use_direct_multiraft_write(req, role_ref)
         && direct_multiraft_sql_context(fwd_hdrs);
+    let ddl_assertion = (allow_direct_multiraft && role_ref.is_none())
+        .then(|| state.multiraft_admin_assertion(req, "coordinator DDL"))
+        .flatten();
+    let ddl_assertion_ref = ddl_assertion.as_ref();
     let outcomes: Vec<ShardHttpOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = shards
             .iter()
@@ -11984,10 +15071,16 @@ fn broadcast_cluster_ddl(
                             );
                         }
                         if allow_direct_multiraft {
-                            let res = match router.propose_ddl_quorum(
-                                sid,
+                            let ddl_cmd = crate::cluster::multi_raft::MultiRaftCmd::execute_ddl(
+                                0,
                                 sql.to_string(),
                                 role_ref.map(str::to_string),
+                            );
+                            let res = match router.propose_cmd_with_admin_assertion(
+                                sid,
+                                &ddl_cmd,
+                                None,
+                                ddl_assertion_ref,
                                 Duration::from_secs(30),
                             ) {
                                 Ok(_) => Ok((200u16, Vec::new())),
@@ -12034,6 +15127,7 @@ fn broadcast_cluster_ddl(
     let mut committed = Vec::new();
     let mut failed = Vec::new();
     let mut first_code = 502u16;
+    let mut hints = ShardRetryHints::default();
     for (sid, res) in outcomes {
         match res {
             Ok((200..=299, _)) => committed.push(sid),
@@ -12041,14 +15135,18 @@ fn broadcast_cluster_ddl(
                 if failed.is_empty() {
                     first_code = code;
                 }
+                hints.observe_body(&body);
                 failed.push((sid, format!("HTTP {code}: {}", String::from_utf8_lossy(&body))));
             }
-            Err(e) => failed.push((sid, e.to_string())),
+            Err(e) => {
+                hints.observe_error(&e);
+                failed.push((sid, e.to_string()));
+            }
         }
     }
     if !failed.is_empty() {
-        return Err(build_multi_shard_insert_error_response(
-            first_code, &committed, &failed,
+        return Err(build_multi_shard_insert_error_response_with_hints(
+            first_code, &committed, &failed, &hints,
         ));
     }
     Ok((committed.len(), shards.len()))
@@ -12796,6 +15894,10 @@ fn route_clickhouse_jsoneachrow_insert(
                 (sid, eps, rows, op_id)
             })
             .collect();
+        let rows_assertion = (allow_direct_multiraft && role_ref.is_none())
+            .then(|| state.multiraft_admin_assertion(req, "coordinator custom-table insert"))
+            .flatten();
+        let rows_assertion_ref = rows_assertion.as_ref();
         let outcomes: Vec<ShardHttpOutcome> = thread::scope(|scope| {
             let handles: Vec<_> = jobs
                 .into_iter()
@@ -12818,12 +15920,19 @@ fn route_clickhouse_jsoneachrow_insert(
                             }
                             if allow_direct_multiraft && !rows.is_empty() {
                                 let rjson = JsonValue::Array(rows).to_canonical_string();
-                                let res = match router.propose_custom_rows_quorum_with_op_id(
+                                let rows_cmd =
+                                    crate::cluster::multi_raft::MultiRaftCmd::insert_custom_rows_with_op_id(
+                                        0,
+                                        tname.to_string(),
+                                        rjson,
+                                        role_ref.map(str::to_string),
+                                        Some(op_id),
+                                    );
+                                let res = match router.propose_cmd_with_admin_assertion(
                                     sid,
-                                    tname.to_string(),
-                                    rjson,
-                                    role_ref.map(str::to_string),
-                                    Some(op_id),
+                                    &rows_cmd,
+                                    None,
+                                    rows_assertion_ref,
                                     Duration::from_secs(30),
                                 ) {
                                     Ok(receipt) => Ok((
@@ -12895,6 +16004,7 @@ fn route_clickhouse_jsoneachrow_insert(
         let mut first_err_code = 502u16;
         let mut first_raw_body: Option<Vec<u8>> = None;
         let mut all_replayed = allow_direct_multiraft && idemp_key.is_some();
+        let mut hints = ShardRetryHints::default();
         for (sid, res) in outcomes {
             match res {
                 Ok((200..=299, body)) => {
@@ -12908,12 +16018,16 @@ fn route_clickhouse_jsoneachrow_insert(
                         first_err_code = code;
                         first_raw_body = Some(body.clone());
                     }
+                    hints.observe_body(&body);
                     failed_shards.push((
                         sid,
                         format!("HTTP {code}: {}", String::from_utf8_lossy(&body)),
                     ));
                 }
-                Err(e) => failed_shards.push((sid, e.to_string())),
+                Err(e) => {
+                    hints.observe_error(&e);
+                    failed_shards.push((sid, e.to_string()));
+                }
             }
         }
         if !failed_shards.is_empty() {
@@ -12924,10 +16038,11 @@ fn route_clickhouse_jsoneachrow_insert(
             {
                 return HttpResponse::bytes(400, "text/plain; charset=utf-8", raw_b);
             }
-            return build_multi_shard_insert_error_response(
+            return build_multi_shard_insert_error_response_with_hints(
                 first_err_code,
                 &committed_shards,
                 &failed_shards,
+                &hints,
             );
         }
         state
@@ -13101,6 +16216,7 @@ fn route_clickhouse_jsoneachrow_insert(
         let mut committed_shards = Vec::new();
         let mut failed_shards = Vec::new();
         let mut first_err_code = 502u16;
+        let mut hints = ShardRetryHints::default();
         for (sid, _, res) in outcomes {
             match res {
                 Ok((200..=299, _)) => {
@@ -13110,21 +16226,24 @@ fn route_clickhouse_jsoneachrow_insert(
                     if failed_shards.is_empty() {
                         first_err_code = code;
                     }
+                    hints.observe_body(&body);
                     failed_shards.push((
                         sid,
                         format!("HTTP {code}: {}", String::from_utf8_lossy(&body)),
                     ));
                 }
                 Err(e) => {
+                    hints.observe_error(&e);
                     failed_shards.push((sid, e.to_string()));
                 }
             }
         }
         if !failed_shards.is_empty() {
-            return build_multi_shard_insert_error_response(
+            return build_multi_shard_insert_error_response_with_hints(
                 first_err_code,
                 &committed_shards,
                 &failed_shards,
+                &hints,
             );
         }
         state
@@ -13220,6 +16339,10 @@ fn route_clickhouse_jsoneachrow_insert(
     let role_ref = caller_role.as_deref();
     let tenant_ref = caller_tenant_scope.as_deref();
     let allow_direct_multiraft = state.can_use_direct_multiraft_write(req, role_ref);
+    let score_assertion = (allow_direct_multiraft && role_ref.is_none())
+        .then(|| state.multiraft_admin_assertion(req, "coordinator score insert"))
+        .flatten();
+    let score_assertion_ref = score_assertion.as_ref();
     let outcomes: Vec<ChScoreShardInsertOutcome> = thread::scope(|scope| {
         let handles: Vec<_> = jobs
             .into_iter()
@@ -13246,11 +16369,12 @@ fn route_clickhouse_jsoneachrow_insert(
                             );
                         }
                         if allow_direct_multiraft {
-                            let res = match router.propose_score_batch_lww_quorum_scoped(
+                            let res = match router.propose_score_batch_lww_quorum_asserted(
                                 sid,
                                 batch,
                                 role_ref.map(str::to_string),
                                 tenant_ref.map(str::to_string),
+                                score_assertion_ref,
                                 Duration::from_secs(30),
                             ) {
                                 Ok(_) => Ok((201u16, Vec::new())),
@@ -13305,6 +16429,7 @@ fn route_clickhouse_jsoneachrow_insert(
     let mut committed_shards = Vec::new();
     let mut failed_shards = Vec::new();
     let mut first_err_code = 502u16;
+    let mut hints = ShardRetryHints::default();
     for (sid, _, res) in outcomes {
         match res {
             Ok((200..=299, _)) => {
@@ -13314,21 +16439,24 @@ fn route_clickhouse_jsoneachrow_insert(
                 if failed_shards.is_empty() {
                     first_err_code = code;
                 }
+                hints.observe_body(&body);
                 failed_shards.push((
                     sid,
                     format!("HTTP {code}: {}", String::from_utf8_lossy(&body)),
                 ));
             }
             Err(e) => {
+                hints.observe_error(&e);
                 failed_shards.push((sid, e.to_string()));
             }
         }
     }
     if !failed_shards.is_empty() {
-        return build_multi_shard_insert_error_response(
+        return build_multi_shard_insert_error_response_with_hints(
             first_err_code,
             &committed_shards,
             &failed_shards,
+            &hints,
         );
     }
     state
@@ -13380,6 +16508,17 @@ fn scatter_gather_clickhouse(
                     401,
                     "text/plain; charset=utf-8",
                     b"Code: 516. DB::Exception: Authentication failed: valid API key required\n"
+                        .to_vec(),
+                );
+            }
+            // The coordinator routes these rows without a span write's `lww_scope`, so refuse
+            // one instead of storing the rows without it.
+            if crate::server::routes::request_sets_lww_scope(req) {
+                return HttpResponse::bytes(
+                    400,
+                    "text/plain; charset=utf-8",
+                    b"Code: 36. DB::Exception: lww_scope is not supported on ClickHouse inserts \
+                      through the coordinator; use POST /api/v1/spans/batch with lww_scope\n"
                         .to_vec(),
                 );
             }
@@ -13518,6 +16657,12 @@ fn scatter_gather_clickhouse(
         })
         .collect();
     let ch_cell = |v: JsonValue, idx: usize| -> JsonValue {
+        if let Some(date) = ch_col_types
+            .get(idx)
+            .and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(&v, t))
+        {
+            return JsonValue::String(date);
+        }
         if let JsonValue::Bool(b) = v
             && ch_col_types
                 .get(idx)
@@ -13611,7 +16756,12 @@ fn scatter_gather_clickhouse(
                 for r in rows_iter.by_ref() {
                     let mut rm = BTreeMap::new();
                     for (idx, (c, v)) in cols.iter().zip(r).enumerate() {
-                        let cell = if let JsonValue::Bool(b) = v
+                        let cell = if let Some(date) = types_owned
+                            .get(idx)
+                            .and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(&v, t))
+                        {
+                            JsonValue::String(date)
+                        } else if let JsonValue::Bool(b) = v
                             && types_owned
                                 .get(idx)
                                 .is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
@@ -13691,22 +16841,60 @@ fn scatter_gather_clickhouse(
     resp.with_header("X-ClickHouse-Format", canon_fmt)
 }
 
+/// Take `require_index` out of a vector search body. The coordinator enforces it from the
+/// `index` each shard reports, so shards never see it: a shard on a build without the field
+/// would ignore it, and a shard's 503 would make failover mark a healthy replica as draining.
+/// Returns whether an IVF answer is required and, when the field was present, the body to
+/// forward instead of the original.
+fn take_vector_require_index(
+    parsed: Option<JsonValue>,
+) -> std::result::Result<(bool, Option<Vec<u8>>), &'static str> {
+    let Some(JsonValue::Object(mut obj)) = parsed else {
+        return Ok((false, None));
+    };
+    let Some(value) = obj.remove("require_index") else {
+        return Ok((false, None));
+    };
+    let require_ivf = match value {
+        JsonValue::Null => false,
+        JsonValue::String(s) if s.trim().eq_ignore_ascii_case("ivf") => true,
+        _ => return Err("require_index must be \"ivf\" when present"),
+    };
+    Ok((
+        require_ivf,
+        Some(JsonValue::Object(obj).to_canonical_string().into_bytes()),
+    ))
+}
+
 /// Parallel scatter-gather cluster stats across all shards!
 fn scatter_gather_vector_search(
     state: &CoordinatorState,
     req: &HttpRequest,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    let k = std::str::from_utf8(&req.body)
+    let parsed = std::str::from_utf8(&req.body)
         .ok()
-        .and_then(|s| json::parse(s).ok())
+        .and_then(|s| json::parse(s).ok());
+    let k = parsed
+        .as_ref()
         .and_then(|v| v.get("k").and_then(|x| x.as_u64()))
         .unwrap_or(10)
         .clamp(1, 10_000) as usize;
+    let (require_ivf, stripped_body) = match take_vector_require_index(parsed) {
+        Ok(pair) => pair,
+        Err(msg) => return HttpResponse::error_json(400, msg),
+    };
+    let shard_body: &[u8] = stripped_body.as_deref().unwrap_or(&req.body);
     let (_read_guard, shards, exclude_by_shard) = match state.enter_read_ring_and_exclusions(None) {
         Ok(pair) => pair,
         Err((code, msg)) => return HttpResponse::error_json(code, &msg),
     };
+    if require_ivf && shards.is_empty() {
+        return HttpResponse::error_json(
+            503,
+            "IVF vector index unavailable: no shard is serving; require_index is \"ivf\"",
+        );
+    }
     let mut all_hits: Vec<(f64, JsonValue)> = Vec::new();
     let mut tot_probed = 0i64;
     let mut tot_scanned = 0i64;
@@ -13714,6 +16902,11 @@ fn scatter_gather_vector_search(
     let mut tot_rerank = 0i64;
     let mut tot_bytes = 0i64;
     let mut any_exact = false;
+    // `index_used` of each shard's 2xx reply; `None` when the reply named none (a shard on an
+    // earlier release) or did not parse.
+    let mut indexes_used: Vec<Option<String>> = Vec::with_capacity(shards.len());
+    let mut shard_indexes: BTreeSet<String> = BTreeSet::new();
+    let mut degraded: Vec<String> = Vec::new();
     for (sid, eps) in &shards {
         let mut sh_hdrs = fwd_hdrs.to_vec();
         if let Some(ex) = exclude_by_shard.get(sid) {
@@ -13724,13 +16917,43 @@ fn scatter_gather_vector_search(
             eps,
             "POST",
             "/api/v1/vectors/search",
-            &req.body,
+            shard_body,
             &sh_hdrs,
             true,
             state.max_fanin_bytes,
         ) {
             Ok((code, body)) if (200..300).contains(&code) => {
-                if let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) {
+                let parsed = json::parse(&String::from_utf8_lossy(&body));
+                indexes_used.push(parsed.as_ref().ok().and_then(|v| {
+                    v.get("index_used")
+                        .and_then(|u| u.as_str())
+                        .map(str::to_string)
+                }));
+                if let Ok(v) = parsed {
+                    // A shard on a build that predates the field reports no index.
+                    let index = v.get("index").and_then(|x| x.as_str());
+                    let reason = v.get("degraded_reason").and_then(|x| x.as_str());
+                    if require_ivf && index != Some("ivf") {
+                        return HttpResponse::error_json(
+                            503,
+                            &format!(
+                                "IVF vector index unavailable on shard {sid} (index: {}, reason: {}); \
+                                 require_index is \"ivf\". Build an IVF index on every shard, or \
+                                 attach one built after the latest deletes, or omit require_index \
+                                 to accept the HNSW answer. Do not attach a remote index again \
+                                 after it was detached for deletes: it still holds the deleted \
+                                 vectors and can serve them",
+                                index.unwrap_or("not reported"),
+                                reason.unwrap_or("not reported"),
+                            ),
+                        );
+                    }
+                    shard_indexes.insert(index.unwrap_or("not_reported").to_string());
+                    match (index, reason) {
+                        (_, Some(r)) => degraded.push(format!("shard {sid}: {r}")),
+                        (None, None) => degraded.push(format!("shard {sid}: index not reported")),
+                        _ => {}
+                    }
                     if let Some(hits) = v.get("hits").and_then(|h| h.as_array()) {
                         for h in hits {
                             let dist = h.get("distance").and_then(|d| d.as_f64()).unwrap_or(f64::INFINITY);
@@ -13745,6 +16968,14 @@ fn scatter_gather_vector_search(
                         tot_bytes += st.get("bytes_fetched").and_then(|x| x.as_i64()).unwrap_or(0);
                         any_exact |= st.get("used_exact_rerank").and_then(|x| x.as_bool()).unwrap_or(false);
                     }
+                } else if require_ivf {
+                    return HttpResponse::error_json(
+                        503,
+                        &format!(
+                            "IVF vector index unavailable on shard {sid}: its reply could not be \
+                             read; require_index is \"ivf\""
+                        ),
+                    );
                 }
             }
             Ok((code, body)) => {
@@ -13766,7 +16997,73 @@ fn scatter_gather_vector_search(
     let mut out = BTreeMap::new();
     out.insert("hits".into(), JsonValue::Array(all_hits.into_iter().map(|(_, h)| h).collect()));
     out.insert("stats".into(), JsonValue::Object(sm));
+    if let Some(index_used) = merge_shard_index_used(&indexes_used) {
+        out.insert("index_used".into(), JsonValue::String(index_used));
+    }
+    // One index name when every shard answered from the same index, `mixed` otherwise.
+    let index = match shard_indexes.len() {
+        0 => JsonValue::Null,
+        1 => JsonValue::String(shard_indexes.into_iter().next().unwrap_or_default()),
+        _ => JsonValue::String("mixed".into()),
+    };
+    out.insert("index".into(), index);
+    out.insert(
+        "degraded_reason".into(),
+        if degraded.is_empty() {
+            JsonValue::Null
+        } else {
+            JsonValue::String(degraded.join("; "))
+        },
+    );
     HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
+}
+
+/// The `index_used` a coordinator reports for one vector search, from the value each shard's
+/// 2xx reply named (`None` when it named none):
+/// - `mixed` when two shards named different indexes;
+/// - otherwise `unknown` when any shard named none, because such a shard (an earlier release)
+///   may have answered from either index;
+/// - otherwise the index every shard named.
+///
+/// No value when no shard answered.
+fn merge_shard_index_used(reported: &[Option<String>]) -> Option<String> {
+    if reported.is_empty() {
+        return None;
+    }
+    let mut named = reported.iter().flatten();
+    let first = named.next();
+    if let Some(first) = first
+        && named.any(|other| other != first)
+    {
+        return Some("mixed".to_string());
+    }
+    match first {
+        Some(first) if reported.iter().all(Option::is_some) => Some(first.clone()),
+        _ => Some("unknown".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod vector_index_used_tests {
+    use super::merge_shard_index_used;
+
+    fn merged(reported: &[Option<&str>]) -> Option<String> {
+        let owned: Vec<Option<String>> = reported.iter().map(|r| r.map(str::to_string)).collect();
+        merge_shard_index_used(&owned)
+    }
+
+    #[test]
+    fn coordinator_index_used_across_shards() {
+        assert_eq!(merged(&[]), None, "no shard answered");
+        assert_eq!(merged(&[Some("ivf"), Some("ivf")]).as_deref(), Some("ivf"));
+        assert_eq!(merged(&[Some("hnsw")]).as_deref(), Some("hnsw"));
+        assert_eq!(merged(&[Some("ivf"), Some("hnsw")]).as_deref(), Some("mixed"));
+        // A shard on an earlier release names no index: it may have fallen back to HNSW.
+        assert_eq!(merged(&[Some("ivf"), None]).as_deref(), Some("unknown"));
+        assert_eq!(merged(&[None, Some("ivf")]).as_deref(), Some("unknown"));
+        assert_eq!(merged(&[None, None]).as_deref(), Some("unknown"));
+        assert_eq!(merged(&[Some("ivf"), None, Some("hnsw")]).as_deref(), Some("mixed"));
+    }
 }
 
 fn scatter_gather_vector_summary(
@@ -13782,6 +17079,11 @@ fn scatter_gather_vector_summary(
     let mut raw_f32_bytes = 0i64;
     let mut rabitq_bytes = 0i64;
     let mut file_bytes = 0i64;
+    let mut masked_vectors = 0i64;
+    let mut needs_rebuild = false;
+    // `true` when any shard's attached index is remote. A shard on a build without the field
+    // counts as local.
+    let mut is_remote = false;
     let mut dim = 0i64;
     let mut active_shards = 0i64;
     for (sid, eps) in &shards {
@@ -13810,6 +17112,9 @@ fn scatter_gather_vector_summary(
             raw_f32_bytes += v.get("raw_f32_bytes").and_then(|x| x.as_i64()).unwrap_or(0);
             rabitq_bytes += v.get("rabitq_bytes").and_then(|x| x.as_i64()).unwrap_or(0);
             file_bytes += v.get("file_bytes").and_then(|x| x.as_i64()).unwrap_or(0);
+            masked_vectors += v.get("masked_vectors").and_then(|x| x.as_i64()).unwrap_or(0);
+            needs_rebuild |= v.get("needs_rebuild").and_then(|x| x.as_bool()).unwrap_or(false);
+            is_remote |= v.get("is_remote").and_then(|x| x.as_bool()).unwrap_or(false);
         }
     }
     let mut out = BTreeMap::new();
@@ -13819,6 +17124,9 @@ fn scatter_gather_vector_summary(
     out.insert("raw_f32_bytes".into(), JsonValue::Int(raw_f32_bytes));
     out.insert("rabitq_bytes".into(), JsonValue::Int(rabitq_bytes));
     out.insert("file_bytes".into(), JsonValue::Int(file_bytes));
+    out.insert("masked_vectors".into(), JsonValue::Int(masked_vectors));
+    out.insert("needs_rebuild".into(), JsonValue::Bool(needs_rebuild));
+    out.insert("is_remote".into(), JsonValue::Bool(is_remote));
     out.insert("active_shards".into(), JsonValue::Int(active_shards));
     HttpResponse::json(200, JsonValue::Object(out).to_canonical_string())
 }
@@ -14250,9 +17558,19 @@ fn scatter_gather_admin_get_all_shards(
     HttpResponse::json(resp_status, JsonValue::Object(root_obj).to_canonical_string())
 }
 
+/// Parsed migration record: `(version, stamped_body, fallback_inverse_sqls, has_irreversible,
+/// fallback_irreversible)`.
+///
+/// `fallback_irreversible` is true when the migration holds a legacy `CREATE TABLE` or a legacy
+/// `CREATE MATERIALIZED VIEW`. Both statements replace an existing object of the same name
+/// without an error, so the static fallback cannot tell whether the object existed before the
+/// run. Only a shard that reports its own `created_inverses` can be compensated for such a
+/// migration.
+type MigrationRecordPayload = (String, Vec<u8>, Vec<String>, bool, bool);
+
 fn parse_migration_record_payload(
     body: &[u8],
-) -> std::result::Result<(String, Vec<u8>, Vec<String>, bool), HttpResponse> {
+) -> std::result::Result<MigrationRecordPayload, HttpResponse> {
     let body_str = std::str::from_utf8(body)
         .map_err(|_| HttpResponse::error_json(400, "invalid UTF-8 JSON body"))?;
     let mut val = json::parse(body_str)
@@ -14288,8 +17606,13 @@ fn parse_migration_record_payload(
     } else if let Some(sql) = map.get("sql").and_then(|v| v.as_str()) {
         stmts = crate::storage::migrations::split_sql_statements(sql);
     }
+    // Optional `down` statements, one per statement: a statement with one is reversible, and its
+    // `down` statement is its inverse.
+    let down = crate::server::routes::parse_migration_down(map.get("down"), stmts.len())
+        .map_err(|msg| HttpResponse::error_json(400, &format!("migration '{version}': {msg}")))?;
     let mut fallback_inverse_sqls = Vec::new();
     let mut has_irreversible = false;
+    let mut fallback_irreversible = false;
     for (idx, stmt) in stmts.iter().enumerate() {
         let parsed = crate::query::parser::parse_query(stmt).map_err(|e| {
             HttpResponse::error_json(
@@ -14302,6 +17625,42 @@ fn parse_migration_record_payload(
             )
         })?;
         use crate::query::ast::Statement;
+        // As on each node, a statement that may change nothing (`CREATE ... IF NOT EXISTS`,
+        // a read, transaction control) keeps no static inverse; each shard reports whether it
+        // used the statement's `down` statement in `created_inverses`.
+        let may_change_nothing = match &parsed {
+            Statement::CreateCustomTable { if_not_exists, .. }
+            | Statement::CreateView { if_not_exists, .. }
+            | Statement::CreateClickHouseMv { if_not_exists, .. }
+            | Statement::CreateDictionary { if_not_exists, .. } => *if_not_exists,
+            Statement::BeginTx { .. }
+            | Statement::CommitTx { .. }
+            | Statement::RollbackTx { .. }
+            | Statement::Savepoint { .. }
+            | Statement::ReleaseSavepoint { .. }
+            | Statement::RollbackToSavepoint { .. } => true,
+            other => crate::query::executor::is_read_only_sql_stmt(other),
+        };
+        // Set before the `down` shortcut below on purpose: an older shard build ignores `down`
+        // and cannot report whether a legacy CREATE TABLE or CREATE MATERIALIZED VIEW replaced
+        // an existing object, so such a shard is reported for manual rollback even when the
+        // statement has a `down` statement.
+        if matches!(
+            parsed,
+            Statement::CreateTable { .. } | Statement::CreateMaterializedView { .. }
+        ) {
+            fallback_irreversible = true;
+        }
+        if let Some(down_sql) = down
+            .as_ref()
+            .and_then(|d| d.get(idx))
+            .filter(|sql| !sql.is_empty())
+        {
+            if !may_change_nothing {
+                fallback_inverse_sqls.push(down_sql.clone());
+            }
+            continue;
+        }
         let quote_ident = |id: &str| format!("`{}`", id.replace('`', "``"));
         // Views, materialized views and dictionaries keep a qualified name as one joined
         // `db.name` string. `DROP` rejects a quoted identifier that contains a dot, so quote
@@ -14312,6 +17671,7 @@ fn parse_migration_record_payload(
         };
         match parsed {
             Statement::CreateTable { name, .. } => {
+                fallback_irreversible = true;
                 fallback_inverse_sqls.push(format!("DROP TABLE IF EXISTS {}", quote_ident(&name)));
             }
             Statement::CreateCustomTable {
@@ -14347,6 +17707,7 @@ fn parse_migration_record_payload(
                 }
             }
             Statement::CreateMaterializedView { name, .. } => {
+                fallback_irreversible = true;
                 fallback_inverse_sqls.push(format!(
                     "DROP MATERIALIZED VIEW IF EXISTS {}",
                     quote_object(&name)
@@ -14396,7 +17757,13 @@ fn parse_migration_record_payload(
     }
     fallback_inverse_sqls.reverse();
     let canonical = JsonValue::Object(map.clone()).to_canonical_string().into_bytes();
-    Ok((version, canonical, fallback_inverse_sqls, has_irreversible))
+    Ok((
+        version,
+        canonical,
+        fallback_inverse_sqls,
+        has_irreversible,
+        fallback_irreversible,
+    ))
 }
 
 fn build_migration_rollback_payload(version: &str, inverse_sqls: &[String]) -> Vec<u8> {
@@ -14415,13 +17782,134 @@ fn build_migration_rollback_payload(version: &str, inverse_sqls: &[String]) -> V
     JsonValue::Object(m).to_canonical_string().into_bytes()
 }
 
+/// Per-part rewrites for the inverse `DROP`s that a Multi-Raft shard reports for the views,
+/// materialized views and dictionaries a migration creates under a qualified name, keyed by the
+/// inverse as the shard reports it.
+///
+/// While a Raft log entry is applied, a shard keeps the joined `default.name` whole and quotes
+/// it as one identifier (`DROP VIEW IF EXISTS` followed by `` `default.name` ``). `DROP` cannot
+/// parse that, so neither the shard's own mid-batch rollback nor a rollback sent back to it can
+/// run. The rewrite quotes each part on its own, which every shard version parses; it changes
+/// only the SQL the coordinator proposes as a new log entry, not how an entry is applied.
+///
+/// These objects exist only in the `default` database (any other qualifier is refused at
+/// CREATE), so only a `default.` qualifier is split. Only a CREATE without `IF NOT EXISTS` or
+/// `OR REPLACE` qualifies: it fails on an existing object, so an inverse reported for it names
+/// an object the migration created. Inside Raft apply a shard cannot tell that an `IF NOT
+/// EXISTS`, `OR REPLACE` or legacy `CREATE MATERIALIZED VIEW ... AS` (which replaces) statement
+/// left a pre-existing object in place, so no inverse for a name such a statement uses is
+/// rewritten. It still fails to parse, the shard's rollback is refused before anything runs,
+/// and the shard is left out of `rolled_back_shards`.
+fn migration_qualified_inverse_rewrites(body: &[u8]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(text) = std::str::from_utf8(body) else {
+        return out;
+    };
+    let Ok(v) = json::parse(text) else {
+        return out;
+    };
+    let stmts: Vec<String> = if let Some(arr) = v.get("statements").and_then(|x| x.as_array()) {
+        arr.iter()
+            .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_string)
+            .collect()
+    } else if let Some(sql) = v.get("sql").and_then(|x| x.as_str()) {
+        crate::storage::migrations::split_sql_statements(sql)
+    } else {
+        Vec::new()
+    };
+    // The object a name refers to: `default.v` and `v` are the same view.
+    let object_key = |name: &str| -> String {
+        match name.split_once('.') {
+            Some((database, object)) if database.eq_ignore_ascii_case("default") => {
+                object.to_ascii_lowercase()
+            }
+            _ => name.to_ascii_lowercase(),
+        }
+    };
+    let mut plain: Vec<(&'static str, String)> = Vec::new();
+    let mut keeps_existing: HashSet<String> = HashSet::new();
+    for stmt in &stmts {
+        let Ok(parsed) = crate::query::parser::parse_query(stmt) else {
+            continue;
+        };
+        use crate::query::ast::Statement;
+        let (kind, name, creates_only_new) = match parsed {
+            Statement::CreateView {
+                name,
+                or_replace,
+                if_not_exists,
+                ..
+            } => ("VIEW", name, !or_replace && !if_not_exists),
+            Statement::CreateClickHouseMv {
+                name,
+                or_replace,
+                if_not_exists,
+                ..
+            } => ("MATERIALIZED VIEW", name, !or_replace && !if_not_exists),
+            Statement::CreateDictionary {
+                name,
+                or_replace,
+                if_not_exists,
+                ..
+            } => ("DICTIONARY", name, !or_replace && !if_not_exists),
+            Statement::CreateMaterializedView { name, .. } => ("MATERIALIZED VIEW", name, false),
+            _ => continue,
+        };
+        if creates_only_new {
+            plain.push((kind, name));
+        } else {
+            keeps_existing.insert(object_key(&name));
+        }
+    }
+    let quote_ident = |id: &str| format!("`{}`", id.replace('`', "``"));
+    for (kind, name) in plain {
+        if keeps_existing.contains(&object_key(&name)) {
+            continue;
+        }
+        let Some((database, object)) = name.split_once('.') else {
+            continue;
+        };
+        if !database.eq_ignore_ascii_case("default") || object.is_empty() || object.contains('.') {
+            continue;
+        }
+        out.insert(
+            format!("DROP {kind} IF EXISTS {}", quote_ident(&name)),
+            format!(
+                "DROP {kind} IF EXISTS {}.{}",
+                quote_ident(database),
+                quote_ident(object)
+            ),
+        );
+    }
+    out
+}
+
+/// Apply [`migration_qualified_inverse_rewrites`] to the inverses of one shard's rollback.
+/// Every other inverse is sent unchanged.
+fn rewrite_qualified_migration_inverses(
+    inverses: &[String],
+    rewrites: &HashMap<String, String>,
+) -> Vec<String> {
+    inverses
+        .iter()
+        .map(|inv| rewrites.get(inv).cloned().unwrap_or_else(|| inv.clone()))
+        .collect()
+}
+
 /// Extract rollback plan `(should_rollback, inverse_sqls)` from a shard's migration apply response.
 /// Returns `None` if the shard did not newly apply the migration OR if irreversible statements ran
 /// (in which case removing the applied migration record would risk duplicate backfill or drift).
+///
+/// A shard reply without `created_inverses` comes from an older shard build. The static fallback
+/// is used for it only when `fallback_irreversible` is false: for a legacy `CREATE TABLE` or a
+/// legacy `CREATE MATERIALIZED VIEW`, the fallback `DROP` could remove an object that existed
+/// before the run, so that shard keeps its record and is reported for manual rollback instead.
 fn extract_shard_rollback_plan(
     resp_bytes: &[u8],
     fallback_inverse_sqls: &[String],
     static_has_irreversible: bool,
+    fallback_irreversible: bool,
 ) -> Option<Vec<String>> {
     let v = json::parse(&String::from_utf8_lossy(resp_bytes)).ok()?;
     if v.get("status").and_then(|s| s.as_str()) != Some("applied") {
@@ -14442,9 +17930,53 @@ fn extract_shard_rollback_plan(
             }
         }
         Some(inverses)
+    } else if fallback_irreversible {
+        None
     } else {
         Some(fallback_inverse_sqls.to_vec())
     }
+}
+
+/// Reason reported under `manual_rollback_required` for a shard whose reply has no
+/// `created_inverses` while the migration holds a statement the static fallback cannot undo.
+const MANUAL_ROLLBACK_REASON_NO_CREATED_INVERSES: &str = "shard_build_lacks_created_inverses";
+
+/// True when a shard newly applied a reversible migration, its reply has no `created_inverses`,
+/// and the static fallback is unsafe for this migration (see [`extract_shard_rollback_plan`]).
+/// Such a shard gets no compensation and must be rolled back by an operator.
+fn shard_needs_manual_rollback(
+    resp_bytes: &[u8],
+    static_has_irreversible: bool,
+    fallback_irreversible: bool,
+) -> bool {
+    if static_has_irreversible || !fallback_irreversible {
+        return false;
+    }
+    let Ok(v) = json::parse(&String::from_utf8_lossy(resp_bytes)) else {
+        return false;
+    };
+    if v.get("status").and_then(|s| s.as_str()) != Some("applied") {
+        return false;
+    }
+    if v.get("has_irreversible").and_then(|b| b.as_bool()) == Some(true) {
+        return false;
+    }
+    v.get("created_inverses")
+        .and_then(|x| x.as_array())
+        .is_none()
+}
+
+fn manual_rollback_entry(shard_id: u32, endpoint: Option<&str>) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("shard_id".into(), JsonValue::Int(shard_id as i64));
+    if let Some(ep) = endpoint {
+        m.insert("endpoint".into(), JsonValue::String(ep.to_string()));
+    }
+    m.insert(
+        "reason".into(),
+        JsonValue::String(MANUAL_ROLLBACK_REASON_NO_CREATED_INVERSES.into()),
+    );
+    JsonValue::Object(m)
 }
 
 /// One replica endpoint's answer to an admin GET (parsed 2xx JSON, or an error summary).
@@ -14711,18 +18243,37 @@ fn broadcast_admin_all_replicas(
     body: &[u8],
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    let (mig_version, stamped_body_vec, fallback_inverse_sqls, has_irreversible) =
-        match parse_migration_record_payload(body) {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+    let (
+        mig_version,
+        stamped_body_vec,
+        fallback_inverse_sqls,
+        has_irreversible,
+        fallback_irreversible,
+    ) = match parse_migration_record_payload(body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let create_candidates = extract_migration_create_table_candidates(body);
+    let qualified_inverse_rewrites = migration_qualified_inverse_rewrites(body);
     let stamped_body = stamped_body_vec.as_slice();
+    // A batch whose statements are reversible only through their `down` statements must not get
+    // the CREATE-only fallback rollback on a failing shard that reports no inverses: that would
+    // drop its tables without running the `down` statements.
+    let batch_has_down = crate::server::routes::migration_body_has_down(body);
 
     // In Multi-Raft mode, replicate migrations through each shard's Raft log so ALL
     // replicas of every shard apply the migration atomically via quorum consensus (never partial
     // direct HTTP writes outside Raft!).
     if let Some(ref router) = state.multi_raft_router {
+        // Replicas would ignore `down` statements applied from this release's log entries (see
+        // `routes::MIGRATION_DOWN_SEMANTICS_LEVEL`), so refuse them before any shard applies.
+        if batch_has_down {
+            return HttpResponse::error_json(
+                400,
+                "migration 'down' statements are not supported on Multi-Raft shards in this \
+                 release; send the migration without 'down'",
+            );
+        }
         let shards: Vec<(u32, usize, Vec<String>)> = {
             let Ok(ring) = state.ring.read() else {
                 return HttpResponse::error_json(500, "shard ring lock poisoned");
@@ -14734,6 +18285,20 @@ fn broadcast_admin_all_replicas(
         };
         if shards.is_empty() {
             return HttpResponse::error_json(503, "no shards registered");
+        }
+        // Every replica applies a replicated migration with its own binary, and a statement that
+        // fails on one build can succeed on another. Refuse while any shard, including a
+        // single-shard cluster, has replicas that report different binary versions, before any
+        // shard applies anything. All replicas of all shards are probed in parallel.
+        let shard_ids: Vec<u32> = shards.iter().map(|(sid, _, _)| *sid).collect();
+        if let Err((sid, detail)) = router.check_shards_binary_versions_uniform(&shard_ids) {
+            return HttpResponse::error_json(
+                503,
+                &format!(
+                    "migration refused during a rolling upgrade: shard {sid} {detail}; \
+                     upgrade every replica to the same release, then retry"
+                ),
+            );
         }
         // Snapshot pre-existing tables per shard before executing reversible CREATE migrations so
         // a shard that fails partway through can safely drop ONLY tables newly created in this run.
@@ -14830,7 +18395,9 @@ fn broadcast_admin_all_replicas(
         let mut acked_replicas = 0usize;
         let mut first_err_status = 503u16;
         let mut errors = Vec::new();
+        let mut hints = ShardRetryHints::default();
         let mut newly_applied_shards: Vec<(u32, Vec<String>)> = Vec::new();
+        let mut manual_rollback_required: Vec<JsonValue> = Vec::new();
         let mut per_shard: Vec<JsonValue> = Vec::with_capacity(outcomes.len());
         for (sid, rep_cnt, res) in outcomes {
             let shard_ok = matches!(res, Ok((200..=299, _)));
@@ -14845,8 +18412,15 @@ fn broadcast_admin_all_replicas(
                         &resp_b,
                         &fallback_inverse_sqls,
                         has_irreversible,
+                        fallback_irreversible,
                     ) {
                         newly_applied_shards.push((sid, inverses));
+                    } else if shard_needs_manual_rollback(
+                        &resp_b,
+                        has_irreversible,
+                        fallback_irreversible,
+                    ) {
+                        manual_rollback_required.push(manual_rollback_entry(sid, None));
                     }
                 }
                 Ok((code, b)) => {
@@ -14862,12 +18436,16 @@ fn broadcast_admin_all_replicas(
                     ) {
                         newly_applied_shards.push((sid, inverses));
                     }
+                    hints.observe_body(&b);
                     errors.push(format!(
                         "shard {sid} HTTP {code}: {}",
                         String::from_utf8_lossy(&b)
                     ));
                 }
-                Err(e) => errors.push(format!("shard {sid}: {e}")),
+                Err(e) => {
+                    hints.observe_error(&e);
+                    errors.push(format!("shard {sid}: {e}"));
+                }
             }
         }
         if errors.is_empty() {
@@ -14881,6 +18459,8 @@ fn broadcast_admin_all_replicas(
         let mut rolled_back_shards = Vec::new();
         for (sid, inverses) in newly_applied_shards {
             let rb_hdrs = derive_shard_headers(fwd_hdrs, sid);
+            let inverses =
+                rewrite_qualified_migration_inverses(&inverses, &qualified_inverse_rewrites);
             let rollback_payload = build_migration_rollback_payload(&mig_version, &inverses);
             if matches!(
                 propose_http_write_via_multiraft(
@@ -14903,8 +18483,15 @@ fn broadcast_admin_all_replicas(
             "rolled_back_shards".into(),
             JsonValue::Array(rolled_back_shards),
         );
+        if !manual_rollback_required.is_empty() {
+            m.insert(
+                "manual_rollback_required".into(),
+                JsonValue::Array(manual_rollback_required),
+            );
+        }
         m.insert("per_shard".into(), JsonValue::Array(per_shard));
         m.insert("error".into(), JsonValue::String(errors.join("; ")));
+        hints.insert_into(&mut m);
         return HttpResponse::json(first_err_status, JsonValue::Object(m).to_canonical_string());
     }
 
@@ -14922,6 +18509,14 @@ fn broadcast_admin_all_replicas(
     };
     if endpoints.is_empty() {
         return HttpResponse::error_json(503, "no shards registered");
+    }
+    // Without Multi-Raft each replica runs the migration under its own build's checks, so a
+    // replica on an earlier build could store what this build refuses. Check the migration here
+    // first, so no replica receives a statement that this build refuses.
+    if let Some(refused) =
+        central_migration_value_check(state, &endpoints, fwd_hdrs, stamped_body, &mig_version)
+    {
+        return refused;
     }
     // Same per-endpoint snapshot rule as the Multi-Raft branch above: no snapshot (so no
     // fallback rollback) for an endpoint that already records this version or whose history
@@ -14999,8 +18594,12 @@ fn broadcast_admin_all_replicas(
     });
     let mut ok = 0usize;
     let mut newly_applied_eps: Vec<(String, Vec<String>)> = Vec::new();
+    let mut manual_rollback_required: Vec<JsonValue> = Vec::new();
     let mut shard_tally: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
+    // Each replica's HTTP status (`None` when it could not be reached), for the divergence report.
+    let mut replica_statuses: Vec<(u32, String, Option<u16>)> = Vec::with_capacity(outcomes.len());
     for (sid, ep, res) in outcomes {
+        replica_statuses.push((sid, ep.clone(), res.as_ref().ok().map(|(code, _)| *code)));
         let t = shard_tally.entry(sid).or_default();
         t.1 += 1;
         match res {
@@ -15011,8 +18610,15 @@ fn broadcast_admin_all_replicas(
                     &resp_b,
                     &fallback_inverse_sqls,
                     has_irreversible,
+                    fallback_irreversible,
                 ) {
                     newly_applied_eps.push((ep, inverses));
+                } else if shard_needs_manual_rollback(
+                    &resp_b,
+                    has_irreversible,
+                    fallback_irreversible,
+                ) {
+                    manual_rollback_required.push(manual_rollback_entry(sid, Some(ep.as_str())));
                 }
             }
             Ok((code, err_b)) => {
@@ -15021,7 +18627,7 @@ fn broadcast_admin_all_replicas(
                     &err_b,
                     &create_candidates,
                     pre_existing_by_ep.get(&ep),
-                    has_irreversible,
+                    has_irreversible || batch_has_down,
                 ) {
                     newly_applied_eps.push((ep, inverses));
                 }
@@ -15029,20 +18635,29 @@ fn broadcast_admin_all_replicas(
             Err(_) => {}
         }
     }
+    // Replicas whose rollback answered 2xx, so they no longer hold this run's changes or record.
+    let mut rolled_back_eps: HashSet<String> = HashSet::new();
     if ok < endpoints.len() {
         for (ep, inverses) in newly_applied_eps {
             let single = vec![ep];
+            let inverses =
+                rewrite_qualified_migration_inverses(&inverses, &qualified_inverse_rewrites);
             let rollback_payload = build_migration_rollback_payload(&mig_version, &inverses);
-            let _ = send_with_safe_failover(
-                state,
-                &single,
-                "POST",
-                "/api/v1/admin/migrations/rollback",
-                &rollback_payload,
-                fwd_hdrs,
-                false,
-                1024 * 1024,
-            );
+            if matches!(
+                send_with_safe_failover(
+                    state,
+                    &single,
+                    "POST",
+                    "/api/v1/admin/migrations/rollback",
+                    &rollback_payload,
+                    fwd_hdrs,
+                    false,
+                    1024 * 1024,
+                ),
+                Ok((200..=299, _))
+            ) {
+                rolled_back_eps.extend(single);
+            }
         }
     }
     let per_shard: Vec<JsonValue> = shard_tally
@@ -15056,12 +18671,896 @@ fn broadcast_admin_all_replicas(
             JsonValue::Object(m)
         })
         .collect();
-    let status = if ok == endpoints.len() { 200 } else { 502 };
+    let outcomes_for_divergence: Vec<(Option<u16>, bool)> = replica_statuses
+        .iter()
+        .map(|(_, ep, s)| (*s, rolled_back_eps.contains(ep)))
+        .collect();
+    let diverged = migration_replicas_diverged(&outcomes_for_divergence);
+    let status = if ok == endpoints.len() {
+        200
+    } else if diverged {
+        500
+    } else {
+        502
+    };
     let mut m = BTreeMap::new();
     m.insert("replicas_acked".into(), JsonValue::Int(ok as i64));
     m.insert("total_replicas".into(), JsonValue::Int(endpoints.len() as i64));
     m.insert("per_shard".into(), JsonValue::Array(per_shard));
+    if ok < endpoints.len() && !manual_rollback_required.is_empty() {
+        m.insert(
+            "manual_rollback_required".into(),
+            JsonValue::Array(manual_rollback_required),
+        );
+    }
+    if diverged {
+        // Some replicas ran the migration and kept it while others refused it: their data and
+        // migration histories now differ. Report every replica's outcome instead of a plain
+        // failure.
+        m.insert("diverged".into(), JsonValue::Bool(true));
+        m.insert(
+            "replicas".into(),
+            JsonValue::Array(
+                replica_statuses
+                    .into_iter()
+                    .map(|(sid, ep, code)| {
+                        let mut r = BTreeMap::new();
+                        r.insert("shard_id".into(), JsonValue::Int(sid as i64));
+                        r.insert(
+                            "rolled_back".into(),
+                            JsonValue::Bool(rolled_back_eps.contains(&ep)),
+                        );
+                        r.insert("endpoint".into(), JsonValue::String(ep));
+                        r.insert(
+                            "status".into(),
+                            code.map_or(JsonValue::Null, |c| JsonValue::Int(c as i64)),
+                        );
+                        JsonValue::Object(r)
+                    })
+                    .collect(),
+            ),
+        );
+    }
     HttpResponse::json(status, JsonValue::Object(m).to_canonical_string())
+}
+
+/// `true` for a `503` that a shard or reader sent because it was busy and refused the request
+/// before running it (`X-TrajectDB-Overloaded`), as opposed to draining or failing.
+fn is_overload_503(resp_hdrs: &HashMap<String, String>) -> bool {
+    resp_hdrs
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(OVERLOADED_HEADER))
+}
+
+/// Retries of reads that a busy replica refused with an overload `503`. Each routed read earns a
+/// tenth of a retry and the budget holds at most 10 retries, so these retries stay within about
+/// 10% of reads, as in the per-client retry budget of Google's SRE book. It starts full.
+struct OverloadRetryBudget {
+    tenths: AtomicU64,
+}
+
+const OVERLOAD_RETRY_BUDGET_CAP_TENTHS: u64 = 100;
+
+impl OverloadRetryBudget {
+    fn deposit(&self) {
+        let mut cur = self.tenths.load(Ordering::Relaxed);
+        while cur < OVERLOAD_RETRY_BUDGET_CAP_TENTHS {
+            match self.tenths.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn try_spend(&self) -> bool {
+        let mut cur = self.tenths.load(Ordering::Relaxed);
+        while let Some(next) = cur.checked_sub(10) {
+            match self.tenths.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
+    }
+}
+
+static OVERLOAD_RETRY_BUDGET: OverloadRetryBudget = OverloadRetryBudget {
+    tenths: AtomicU64::new(OVERLOAD_RETRY_BUDGET_CAP_TENTHS),
+};
+
+#[cfg(test)]
+mod overload_503_tests {
+    use super::*;
+
+    #[test]
+    fn overload_503_is_recognised_by_header_in_any_case() {
+        let mut hdrs = HashMap::new();
+        assert!(!is_overload_503(&hdrs));
+        hdrs.insert("retry-after".to_string(), "1".to_string());
+        assert!(!is_overload_503(&hdrs), "a drain 503 without the marker still ejects");
+        hdrs.insert("x-trajectdb-overloaded".to_string(), "admission".to_string());
+        assert!(is_overload_503(&hdrs));
+    }
+
+    #[test]
+    fn overload_retry_budget_allows_about_one_retry_per_ten_reads() {
+        let budget = OverloadRetryBudget {
+            tenths: AtomicU64::new(OVERLOAD_RETRY_BUDGET_CAP_TENTHS),
+        };
+        // Starts with 10 retries.
+        for _ in 0..10 {
+            assert!(budget.try_spend());
+        }
+        assert!(!budget.try_spend(), "an empty budget refuses retries");
+        for _ in 0..9 {
+            budget.deposit();
+        }
+        assert!(!budget.try_spend(), "9 reads earn less than one retry");
+        budget.deposit();
+        assert!(budget.try_spend(), "10 reads earn one retry");
+        // Deposits stop at the cap.
+        for _ in 0..1_000 {
+            budget.deposit();
+        }
+        assert_eq!(
+            budget.tenths.load(Ordering::Relaxed),
+            OVERLOAD_RETRY_BUDGET_CAP_TENTHS
+        );
+    }
+
+    /// Headers of a shard's admission `503`.
+    const ADMISSION_503_HEADERS: &str = "Retry-After: 1\r\nX-TrajectDB-Overloaded: admission\r\n";
+
+    /// A fake shard on loopback. `/readyz` answers `200`; every other request is counted and
+    /// answered with `status`, the extra `headers` and `body`, then the connection is closed.
+    struct FakeShard {
+        endpoint: String,
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl FakeShard {
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Path of one request read from `stream`, after reading its headers and body.
+    fn read_request_path(stream: &mut TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_length = head
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut have = buf.len() - header_end;
+        while have < content_length {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            have += n;
+        }
+        head.split_whitespace().nth(1).map(str::to_string)
+    }
+
+    fn fake_shard(status: u16, headers: &'static str, body: String) -> FakeShard {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        let body = Arc::new(body);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let (counted, body) = (Arc::clone(&counted), Arc::clone(&body));
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let Some(path) = read_request_path(&mut stream) else {
+                        return;
+                    };
+                    let (status, headers, body) = if path == "/readyz" {
+                        (200, "", "{}")
+                    } else {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        (status, headers, body.as_str())
+                    };
+                    let reason = if status == 200 { "OK" } else { "Service Unavailable" };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+        FakeShard { endpoint, requests }
+    }
+
+    /// A coordinator whose ring points at an unused address, so its background health prober
+    /// never touches the fake shards that the tests call directly.
+    fn coordinator_off_ring() -> CoordinatorHandle {
+        let ring = parse_shard_spec("0=http://127.0.0.1:1").unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.health_probe_interval_ms = 60_000;
+        spawn_coordinator_with_config(ring, cfg).unwrap()
+    }
+
+    fn admission_body() -> String {
+        crate::server::http::admission_503_body("server overloaded: admission queue full")
+    }
+
+    /// A read that a busy replica refuses with an admission `503` is served by the next replica,
+    /// and the busy replica is not ejected. A `503` without the marker, as a draining replica
+    /// sends, still ejects the replica.
+    #[test]
+    fn overload_503_read_is_served_by_another_replica_without_ejecting_and_drain_503_ejects() {
+        let coord = coordinator_off_ring();
+        let state = coord.state();
+        let busy = fake_shard(503, ADMISSION_503_HEADERS, admission_body());
+        let draining = fake_shard(503, "Retry-After: 1\r\n", r#"{"error":"draining"}"#.into());
+        let healthy = fake_shard(200, "", r#"{"ok":true}"#.into());
+
+        let failovers = state.replica_failovers.load(Ordering::Relaxed);
+        let eps = vec![busy.endpoint.clone(), healthy.endpoint.clone()];
+        let (status, body) =
+            send_with_safe_failover(state, &eps, "GET", "/api/v1/stats", b"", &[], false, 1 << 20)
+                .expect("read through a busy replica");
+        assert_eq!(status, 200);
+        assert_eq!(body, br#"{"ok":true}"#.to_vec());
+        assert_eq!((busy.requests(), healthy.requests()), (1, 1));
+        assert!(!state.health.is_ejected(&busy.endpoint), "a busy replica is not ejected");
+        assert_eq!(state.replica_failovers.load(Ordering::Relaxed), failovers + 1);
+
+        let eps = vec![draining.endpoint.clone(), healthy.endpoint.clone()];
+        let (status, _) =
+            send_with_safe_failover(state, &eps, "GET", "/api/v1/stats", b"", &[], false, 1 << 20)
+                .expect("read through a draining replica");
+        assert_eq!(status, 200);
+        assert_eq!((draining.requests(), healthy.requests()), (1, 2));
+        assert!(state.health.is_ejected(&draining.endpoint), "a draining replica is ejected");
+        assert!(!state.health.is_ejected(&busy.endpoint));
+        assert_eq!(state.replica_failovers.load(Ordering::Relaxed), failovers + 2);
+        coord.stop();
+    }
+
+    /// A write that a busy replica refuses goes back to the caller as the `503`, with no retry
+    /// on another replica and no ejection, and its body keeps the retry hint the coordinator
+    /// turns into `Retry-After`.
+    #[test]
+    fn overload_503_write_goes_back_to_the_caller_with_its_retry_hint() {
+        let coord = coordinator_off_ring();
+        let state = coord.state();
+        let busy = fake_shard(503, ADMISSION_503_HEADERS, admission_body());
+        let healthy = fake_shard(200, "", "{}".into());
+        let eps = vec![busy.endpoint.clone(), healthy.endpoint.clone()];
+        let (status, body) = send_with_safe_failover(
+            state,
+            &eps,
+            "POST",
+            "/api/v1/spans/batch",
+            b"[]",
+            &[],
+            false,
+            1 << 20,
+        )
+        .expect("write to a busy replica");
+        assert_eq!(status, 503);
+        assert_eq!(busy.requests(), 1);
+        assert_eq!(healthy.requests(), 0, "a write is never retried on another replica");
+        assert!(!state.health.is_ejected(&busy.endpoint));
+        let mut resp = HttpResponse::bytes(status, "application/json; charset=utf-8", body);
+        add_retry_after_from_json_body(&mut resp);
+        let retry_after: Vec<&str> = resp
+            .extra_headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(retry_after, vec!["1"]);
+        coord.stop();
+    }
+
+    /// A span write routed through the coordinator to a shard that answers an admission `503`
+    /// gets a `503` whose body keeps the shard's hint, and `Retry-After: 1` from the
+    /// coordinator's response hook.
+    #[test]
+    fn routed_span_write_refused_by_a_busy_shard_gets_retry_after() {
+        let busy = fake_shard(503, ADMISSION_503_HEADERS, admission_body());
+        let ring = parse_shard_spec(&format!("0={}", busy.endpoint)).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.health_probe_interval_ms = 60_000;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let mut headers = HashMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans/batch".into(),
+            query: String::new(),
+            headers,
+            body: br#"[{"trace_id":"5b8efff798038103d269b633813fc60c","span_id":"eee19b7ec3c1b174","name":"busy-shard"}]"#
+                .to_vec(),
+        };
+        let mut resp = route_span_write(coord.state(), &req, &[]);
+        add_retry_after_from_json_body(&mut resp);
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 503, "{text}");
+        assert!(busy.requests() >= 1, "the write reached the shard");
+        let v = json::parse(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+        assert_eq!(v.get("retry_after_ms").and_then(|x| x.as_u64()), Some(1_000), "{text}");
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("overloaded"), "{text}");
+        let retry_after: Vec<&str> = resp
+            .extra_headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(retry_after, vec!["1"], "{text}");
+        coord.stop();
+    }
+}
+
+/// Whether a migration sent directly to every replica (no Multi-Raft) left them diverged, given
+/// each replica's HTTP status (`None` when unreachable) and whether its rollback succeeded: at
+/// least one replica answered 2xx and was not rolled back, so it ran the migration and keeps its
+/// record, while another answered 4xx, so it refused the migration. An unreachable replica's
+/// outcome is unknown and does not count either way.
+fn migration_replicas_diverged(outcomes: &[(Option<u16>, bool)]) -> bool {
+    outcomes
+        .iter()
+        .any(|(s, rolled_back)| matches!(s, Some(200..=299)) && !rolled_back)
+        && outcomes.iter().any(|(s, _)| matches!(s, Some(400..=499)))
+}
+
+/// Rows of a `POST /api/v1/query` answer from one replica in `eps`, each as the string values
+/// of `columns` in order. A row given as an array is read by position, one given as an object by
+/// column name. `None` when the replica does not answer 2xx or any row cannot be read.
+fn fetch_replica_query_rows(
+    state: &CoordinatorState,
+    eps: &[String],
+    fwd_hdrs: &[(String, String)],
+    sql: &str,
+    columns: &[&str],
+) -> Option<Vec<Vec<String>>> {
+    let mut req = BTreeMap::new();
+    req.insert("query".to_string(), JsonValue::String(sql.to_string()));
+    let req_body = JsonValue::Object(req).to_canonical_string();
+    let (200..=299, body) = send_with_safe_failover(
+        state,
+        eps,
+        "POST",
+        "/api/v1/query",
+        req_body.as_bytes(),
+        fwd_hdrs,
+        true,
+        4 * 1024 * 1024,
+    )
+    .ok()?
+    else {
+        return None;
+    };
+    let v = json::parse(&String::from_utf8_lossy(&body)).ok()?;
+    v.get("rows")?
+        .as_array()?
+        .iter()
+        .map(|row| {
+            let values: Option<Vec<String>> = if let Some(arr) = row.as_array() {
+                arr.iter()
+                    .take(columns.len())
+                    .map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            } else if let Some(obj) = row.as_object() {
+                columns
+                    .iter()
+                    .map(|c| obj.get(*c).and_then(|x| x.as_str()).map(str::to_string))
+                    .collect()
+            } else {
+                None
+            };
+            values.filter(|vals| vals.len() == columns.len())
+        })
+        .collect()
+}
+
+/// What a replica lists in `SHOW TABLES`, by lowercase name: every listed object, and the custom
+/// tables among them (rows whose engine is a `MergeTree`-family engine, without the target tables
+/// listed only for a materialized view). Built-in tables are listed with `NATIVE_*` kinds, legacy
+/// tables as `USER_TABLE` and views with their own kinds, so none of them is a custom table.
+/// Earlier builds answer this statement the same way.
+struct ReplicaTableCatalog {
+    listed: HashSet<String>,
+    custom: HashSet<String>,
+}
+
+fn fetch_replica_table_catalog(
+    state: &CoordinatorState,
+    eps: &[String],
+    fwd_hdrs: &[(String, String)],
+) -> Option<ReplicaTableCatalog> {
+    let rows = fetch_replica_query_rows(
+        state,
+        eps,
+        fwd_hdrs,
+        "SHOW TABLES",
+        &["table_name", "engine", "description"],
+    )?;
+    let mut catalog = ReplicaTableCatalog {
+        listed: HashSet::new(),
+        custom: HashSet::new(),
+    };
+    for r in rows {
+        let low = r[0].to_ascii_lowercase();
+        if r[1].ends_with("MergeTree") && !r[2].starts_with("Target table for MV") {
+            catalog.custom.insert(low.clone());
+        }
+        catalog.listed.insert(low);
+    }
+    Some(catalog)
+}
+
+/// A replica's answer to `DESCRIBE TABLE`, as [`fetch_replica_table_columns`] returns it.
+type ReplicaTableColumns = Option<Option<Vec<crate::storage::custom_tables::CustomColDef>>>;
+
+/// Declared columns of custom table `table`, in order, as a replica reports them in
+/// `DESCRIBE TABLE`. `None` when the answer cannot be read, and `Some(None)` when a reported type
+/// does not parse here, so the coordinator cannot model the table.
+fn fetch_replica_table_columns(
+    state: &CoordinatorState,
+    eps: &[String],
+    fwd_hdrs: &[(String, String)],
+    table: &str,
+) -> ReplicaTableColumns {
+    let plain = !table.is_empty() && table.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let sql = if plain {
+        format!("DESCRIBE TABLE {table}")
+    } else {
+        format!("DESCRIBE TABLE `{}`", table.replace('`', "``"))
+    };
+    let rows = fetch_replica_query_rows(state, eps, fwd_hdrs, &sql, &["name", "type"])?;
+    Some(
+        rows.into_iter()
+            .map(|r| {
+                let col_type =
+                    crate::storage::custom_tables::CustomColType::parse_ch_type(&r[1]).ok()?;
+                Some(crate::storage::custom_tables::CustomColDef::new(
+                    r[0].clone(),
+                    col_type,
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// The columns the coordinator checks the values written to one table against.
+enum MigrationColumns {
+    /// Check the values against these columns.
+    Columns(Vec<crate::storage::custom_tables::CustomColDef>),
+    /// Not a custom table, or a table whose columns the coordinator does not model: the values
+    /// are left to the replicas.
+    Skip,
+    /// The replica the coordinator read does not list the table, and no earlier statement of the
+    /// migration creates it.
+    Missing,
+    /// No replica answered the catalog read the statement needs.
+    Unreadable,
+}
+
+/// How earlier statements of a migration left one table's columns.
+enum MigrationTableBase {
+    /// Created by the migration with these columns, in declaration order.
+    Created(Vec<crate::storage::custom_tables::CustomColDef>),
+    /// `CREATE TABLE IF NOT EXISTS` with these columns: the replica's table when it already has
+    /// one, these columns otherwise.
+    CreatedIfAbsent(Vec<crate::storage::custom_tables::CustomColDef>),
+    /// The replica's table.
+    Replica,
+    /// Changed in a way the coordinator does not model: a column dropped, renamed, retyped or
+    /// added at a position other than the end, the table dropped or renamed, a column type that
+    /// does not parse here, or the name taken by a legacy table, a view or a dictionary.
+    Unknown,
+}
+
+/// A table that earlier statements of a migration created or changed, with the columns they
+/// added at the end and whether each was added with `IF NOT EXISTS`.
+struct MigrationTablePlan {
+    base: MigrationTableBase,
+    added: Vec<(crate::storage::custom_tables::CustomColDef, bool)>,
+}
+
+impl MigrationTablePlan {
+    fn unknown() -> Self {
+        Self {
+            base: MigrationTableBase::Unknown,
+            added: Vec::new(),
+        }
+    }
+}
+
+/// Reads table catalogs from the replicas a migration goes to, at most once per table. The
+/// catalog comes from the first replica whose `SHOW TABLES` answer can be read, and a table's
+/// columns from that replica first and then from the others.
+struct MigrationCatalogReader<'a> {
+    state: &'a CoordinatorState,
+    endpoints: &'a [(u32, String)],
+    fwd_hdrs: &'a [(String, String)],
+    /// The index of the replica that answered `SHOW TABLES`, and its answer. `Some(None)` once
+    /// no replica answered.
+    catalog: Option<Option<(usize, ReplicaTableCatalog)>>,
+    columns: HashMap<String, ReplicaTableColumns>,
+}
+
+impl MigrationCatalogReader<'_> {
+    /// The columns of `table` as the replicas report them.
+    fn replica_columns(&mut self, table: &str) -> MigrationColumns {
+        let (state, endpoints, fwd_hdrs) = (self.state, self.endpoints, self.fwd_hdrs);
+        let catalog = self.catalog.get_or_insert_with(|| {
+            endpoints.iter().enumerate().find_map(|(i, (_, ep))| {
+                fetch_replica_table_catalog(state, std::slice::from_ref(ep), fwd_hdrs)
+                    .map(|c| (i, c))
+            })
+        });
+        let low = table.to_ascii_lowercase();
+        let first = match catalog {
+            None => return MigrationColumns::Unreadable,
+            Some((i, cat)) => {
+                if !cat.listed.contains(&low) {
+                    return MigrationColumns::Missing;
+                }
+                if !cat.custom.contains(&low) {
+                    return MigrationColumns::Skip;
+                }
+                *i
+            }
+        };
+        let described = self.columns.entry(low).or_insert_with(|| {
+            std::iter::once(first)
+                .chain((0..endpoints.len()).filter(|&i| i != first))
+                .find_map(|i| {
+                    fetch_replica_table_columns(
+                        state,
+                        std::slice::from_ref(&endpoints[i].1),
+                        fwd_hdrs,
+                        table,
+                    )
+                })
+        });
+        match described {
+            None => MigrationColumns::Unreadable,
+            Some(None) => MigrationColumns::Skip,
+            Some(Some(cols)) => MigrationColumns::Columns(cols.clone()),
+        }
+    }
+}
+
+/// The columns to check a value written to `table` against, after the earlier statements of the
+/// migration recorded in `plans`.
+fn migration_columns_for(
+    table: &str,
+    plans: &HashMap<String, MigrationTablePlan>,
+    reader: &mut MigrationCatalogReader<'_>,
+) -> MigrationColumns {
+    let Some(plan) = plans.get(&table.to_ascii_lowercase()) else {
+        return reader.replica_columns(table);
+    };
+    let mut cols = match &plan.base {
+        MigrationTableBase::Unknown => return MigrationColumns::Skip,
+        MigrationTableBase::Created(cols) => cols.clone(),
+        MigrationTableBase::CreatedIfAbsent(cols) => match reader.replica_columns(table) {
+            MigrationColumns::Missing => cols.clone(),
+            MigrationColumns::Columns(existing) => existing,
+            other => return other,
+        },
+        MigrationTableBase::Replica => match reader.replica_columns(table) {
+            MigrationColumns::Columns(existing) => existing,
+            other => return other,
+        },
+    };
+    for (col, if_not_exists) in &plan.added {
+        if cols.iter().any(|c| c.name == col.name) {
+            if *if_not_exists {
+                continue;
+            }
+            // Adding a column that already exists fails on the replicas.
+            return MigrationColumns::Skip;
+        }
+        cols.push(col.clone());
+    }
+    MigrationColumns::Columns(cols)
+}
+
+/// Record in `plans` how `stmt` changes table columns. Returns `false` for a statement whose
+/// effect on table columns the coordinator does not model; later statements are then left to
+/// the replicas.
+fn record_migration_schema_change(
+    stmt: &crate::query::ast::Statement,
+    plans: &mut HashMap<String, MigrationTablePlan>,
+) -> bool {
+    use crate::query::ast::{AlterColumnPosition, AlterTableAction, Statement};
+    use crate::storage::custom_tables::{CustomColDef, CustomColType};
+    let column_def = |name: &str, ch_type: &str| {
+        CustomColType::parse_ch_type(ch_type)
+            .ok()
+            .map(|t| CustomColDef::new(name.to_string(), t))
+    };
+    match stmt {
+        Statement::CreateCustomTable {
+            name,
+            if_not_exists,
+            columns,
+            ..
+        } => {
+            let low = name.to_ascii_lowercase();
+            // An earlier statement of this migration already made the table, so this one is a
+            // no-op on the replicas.
+            if *if_not_exists && plans.contains_key(&low) {
+                return true;
+            }
+            let cols: Option<Vec<CustomColDef>> = if columns.is_empty() {
+                None
+            } else {
+                columns
+                    .iter()
+                    .map(|c| column_def(&c.name, &c.ch_type))
+                    .collect()
+            };
+            let base = match cols {
+                Some(cols) if *if_not_exists => MigrationTableBase::CreatedIfAbsent(cols),
+                Some(cols) => MigrationTableBase::Created(cols),
+                None => MigrationTableBase::Unknown,
+            };
+            plans.insert(
+                low,
+                MigrationTablePlan {
+                    base,
+                    added: Vec::new(),
+                },
+            );
+        }
+        Statement::AlterTable { table, actions, .. } => {
+            let low = table.to_ascii_lowercase();
+            for action in actions {
+                match action {
+                    AlterTableAction::AddColumn {
+                        if_not_exists,
+                        column,
+                        position: AlterColumnPosition::End,
+                        ..
+                    } => {
+                        let plan = plans.entry(low.clone()).or_insert_with(|| MigrationTablePlan {
+                            base: MigrationTableBase::Replica,
+                            added: Vec::new(),
+                        });
+                        match column_def(&column.name, &column.ch_type) {
+                            Some(def) => plan.added.push((def, *if_not_exists)),
+                            None => *plan = MigrationTablePlan::unknown(),
+                        }
+                    }
+                    AlterTableAction::AddColumn { .. }
+                    | AlterTableAction::DropColumn { .. }
+                    | AlterTableAction::ModifyColumn { .. }
+                    | AlterTableAction::RenameColumn { .. } => {
+                        plans.insert(low.clone(), MigrationTablePlan::unknown());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Statement::DropTable { name, .. }
+        | Statement::CreateTable { name, .. }
+        | Statement::CreateView { name, .. }
+        | Statement::CreateMaterializedView { name, .. }
+        | Statement::CreateClickHouseMv { name, .. }
+        | Statement::CreateDictionary { name, .. } => {
+            plans.insert(name.to_ascii_lowercase(), MigrationTablePlan::unknown());
+        }
+        Statement::RenameTable {
+            old_name, new_name, ..
+        } => {
+            plans.insert(old_name.to_ascii_lowercase(), MigrationTablePlan::unknown());
+            plans.insert(new_name.to_ascii_lowercase(), MigrationTablePlan::unknown());
+        }
+        Statement::InsertInto { .. }
+        | Statement::UpdateTable { .. }
+        | Statement::DeleteFrom { .. }
+        | Statement::TruncateTable { .. }
+        | Statement::OptimizeTable { .. }
+        | Statement::UseDatabase { .. }
+        | Statement::SetRole { .. }
+        | Statement::BeginTx { .. }
+        | Statement::CommitTx { .. }
+        | Statement::RollbackTx { .. }
+        | Statement::Savepoint { .. }
+        | Statement::ReleaseSavepoint { .. }
+        | Statement::RollbackToSavepoint { .. } => {}
+        other => return crate::query::executor::is_read_only_sql_stmt(other),
+    }
+    true
+}
+
+/// Check a migration on the coordinator before it is sent to any replica, the way a replica of
+/// this build checks it: every incremental materialized view body (in the statements and in the
+/// `down` entries), and the string and vector literals of `INSERT`, `UPDATE` and
+/// `ALTER TABLE ... UPDATE` statements against the custom table columns. A replica on an earlier
+/// build would store what this build refuses, so refusing here keeps replicas of mixed builds
+/// from diverging.
+///
+/// The columns of a table that an earlier statement of the migration creates (`CREATE TABLE`)
+/// or extends (`ALTER TABLE ... ADD COLUMN` at the end) come from those statements; the columns
+/// of any other table come from the first replica that answers `SHOW TABLES`, then
+/// `DESCRIBE TABLE`. The check continues past `DELETE`, `TRUNCATE`, `OPTIMIZE` and read-only
+/// statements. It skips a table the replica lists but not as a custom table, and a table whose
+/// columns it does not model (a column dropped, renamed, retyped or added at a position, or a
+/// column type it cannot parse); those values are left to the replicas. A statement whose effect
+/// on table columns it does not model ends the check, and later statements are left to the
+/// replicas. A value written to a table that the replica does not list and no earlier statement
+/// creates is refused with 400. When a statement needs a replica's catalog and no replica
+/// answers, the migration is refused with 503 instead of being sent unchecked. Nothing is
+/// checked when every replica already records this version, so resending a recorded migration
+/// keeps its earlier answer. Returns the refusal, if any.
+fn central_migration_value_check(
+    state: &CoordinatorState,
+    endpoints: &[(u32, String)],
+    fwd_hdrs: &[(String, String)],
+    body: &[u8],
+    version: &str,
+) -> Option<HttpResponse> {
+    use crate::query::ast::{AlterTableAction, Statement};
+    let parsed = json::parse(std::str::from_utf8(body).ok()?).ok()?;
+    let sqls: Vec<String> = if let Some(arr) = parsed.get("statements").and_then(|v| v.as_array())
+    {
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        let sql = parsed.get("sql").and_then(|v| v.as_str())?;
+        crate::storage::migrations::split_sql_statements(sql)
+    };
+    let mut stmts = Vec::with_capacity(sqls.len());
+    for sql in &sqls {
+        stmts.push(crate::query::parser::parse_query(sql).ok()?);
+    }
+    let writes_values = |stmt: &Statement| match stmt {
+        Statement::InsertInto { .. } | Statement::UpdateTable { .. } => true,
+        Statement::AlterTable { actions, .. } => actions
+            .iter()
+            .any(|action| matches!(action, AlterTableAction::Update { .. })),
+        _ => false,
+    };
+    // A `down` entry runs when a later statement fails, so each non-empty entry that parses gets
+    // the view body check too. An entry that does not parse is left to the replicas.
+    let down = parsed.get("down").and_then(|v| v.as_array());
+    let down_total = down.map_or(0, |d| d.len());
+    let down_stmts: Vec<(usize, Statement)> = down
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(idx, v)| {
+            let sql = v.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+            crate::query::parser::parse_query(sql).ok().map(|stmt| (idx, stmt))
+        })
+        .collect();
+    let down_has_view = down_stmts
+        .iter()
+        .any(|(_, s)| matches!(s, Statement::CreateClickHouseMv { .. }));
+    let needs_check = stmts
+        .iter()
+        .any(|s| matches!(s, Statement::CreateClickHouseMv { .. }) || writes_values(s));
+    if !needs_check && !down_has_view {
+        return None;
+    }
+    let recorded_everywhere = endpoints.iter().all(|(_, ep)| {
+        fetch_shard_migration_recorded(state, std::slice::from_ref(ep), fwd_hdrs, version)
+            == Some(true)
+    });
+    if recorded_everywhere {
+        return None;
+    }
+    let total = stmts.len();
+    let refuse = |idx: usize, e: DbError| {
+        HttpResponse::error_json(
+            400,
+            &format!(
+                "migration '{version}' statement {}/{total} was refused by the coordinator before it was sent to any replica: {e}",
+                idx + 1
+            ),
+        )
+    };
+    for (idx, stmt) in stmts.iter().enumerate() {
+        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt) {
+            return Some(refuse(idx, e));
+        }
+    }
+    for (idx, stmt) in &down_stmts {
+        if let Err(e) = crate::query::executor::pre_check_incremental_mv_create(stmt) {
+            return Some(HttpResponse::error_json(
+                400,
+                &format!(
+                    "migration '{version}' 'down' entry {}/{down_total} was refused by the coordinator before it was sent to any replica: {e}",
+                    idx + 1
+                ),
+            ));
+        }
+    }
+    let mut reader = MigrationCatalogReader {
+        state,
+        endpoints,
+        fwd_hdrs,
+        catalog: None,
+        columns: HashMap::new(),
+    };
+    let mut plans: HashMap<String, MigrationTablePlan> = HashMap::new();
+    for (idx, stmt) in stmts.iter().enumerate() {
+        if writes_values(stmt) {
+            // A target the check could not resolve, and why.
+            let mut blocked: Option<(MigrationColumns, String)> = None;
+            let checked = crate::query::executor::pre_check_container_text_for_columns(
+                stmt,
+                &mut |table: &str| match migration_columns_for(table, &plans, &mut reader) {
+                    MigrationColumns::Columns(cols) => Some(cols),
+                    MigrationColumns::Skip => None,
+                    other => {
+                        blocked = Some((other, table.to_string()));
+                        None
+                    }
+                },
+            );
+            if let Err(e) = checked {
+                return Some(refuse(idx, e));
+            }
+            match blocked {
+                Some((MigrationColumns::Unreadable, _)) => {
+                    return Some(HttpResponse::error_json(
+                        503,
+                        &format!(
+                            "migration '{version}' statement {}/{total} cannot be checked by the coordinator because no replica answered its catalog read; the migration was not sent to any replica, retry once the replicas answer",
+                            idx + 1
+                        ),
+                    ));
+                }
+                Some((MigrationColumns::Missing, table)) => {
+                    return Some(refuse(
+                        idx,
+                        DbError::InvalidArgument(format!(
+                            "table '{table}' is not listed by the replica the coordinator read, and no earlier statement of this migration creates it"
+                        )),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if !record_migration_schema_change(stmt, &mut plans) {
+            break;
+        }
+    }
+    None
 }
 
 enum ShardCallError {
@@ -15121,9 +19620,13 @@ fn send_with_safe_failover_budgeted(
     let primary = endpoints.first().map(|s| s.as_str());
     let ordered = state.health.order_endpoints(endpoints);
     let mut last_err = DbError::Http("no shard endpoints".into());
+    if is_read_idempotent {
+        OVERLOAD_RETRY_BUDGET.deposit();
+    }
+    let mut overload_retry_used = false;
 
     for (ep_idx, ep) in ordered.iter().enumerate() {
-        match http_call_pooled_budgeted(
+        match http_call_pooled_with_headers(
             state,
             ep,
             method,
@@ -15133,8 +19636,30 @@ fn send_with_safe_failover_budgeted(
             max_resp_bytes,
             shared_fanin,
             is_read_idempotent || has_idemp_key,
+            state.effective_client_tls(),
         ) {
-            Ok((503, rbody)) if is_read_idempotent && ep_idx + 1 < ordered.len() => {
+            Ok((503, resp_hdrs, rbody)) if is_overload_503(&resp_hdrs) => {
+                // The replica is busy and refused the request before running it. It is not
+                // failing, so it is never ejected. A read is retried once on the next replica
+                // while the retry budget allows; otherwise the 503 goes back to the caller.
+                if is_read_idempotent
+                    && ep_idx + 1 < ordered.len()
+                    && !overload_retry_used
+                    && OVERLOAD_RETRY_BUDGET.try_spend()
+                {
+                    overload_retry_used = true;
+                    last_err = DbError::Http(format!(
+                        "endpoint {ep} overloaded (HTTP 503): {}",
+                        String::from_utf8_lossy(&rbody)
+                    ));
+                    if let Some((counter, _)) = shared_fanin {
+                        release_fanin(counter, rbody);
+                    }
+                } else {
+                    return Ok((503, rbody));
+                }
+            }
+            Ok((503, _resp_hdrs, rbody)) if is_read_idempotent && ep_idx + 1 < ordered.len() => {
                 // Draining shard/reader returned HTTP 503 during rolling restart: immediately eject
                 // it and transparently fail over to the next healthy replica with ZERO dropped reads!
                 state.health.record_failure(ep, true);
@@ -15147,12 +19672,17 @@ fn send_with_safe_failover_budgeted(
                     release_fanin(counter, rbody);
                 }
             }
-            Ok(resp) => {
+            Ok((status, _resp_hdrs, rbody)) => {
                 state.health.record_success(ep);
                 if primary.is_some_and(|p| p != ep.as_str()) {
                     state.replica_failovers.fetch_add(1, Ordering::Relaxed);
                 }
-                return Ok(resp);
+                // A shard fenced at a newer routing epoch refused this write. Make the next
+                // write re-sync the topology first instead of waiting for the background poll.
+                if status == 409 && crate::server::route_fence::is_stale_route_body(&rbody) {
+                    state.quorum_lease_valid.store(false, Ordering::Release);
+                }
+                return Ok((status, rbody));
             }
             Err(ShardCallError::ConnectFailed(e)) => {
                 state.health.record_failure(ep, true);
@@ -15391,8 +19921,11 @@ fn http_call_pooled_with_headers(
     } else {
         "Content-Type: application/json\r\n"
     };
+    // `X-TrajectDB-Overload-Aware: 1`: this coordinator treats an admission 503 marked
+    // `X-TrajectDB-Overloaded` as busy, not failed, so shards may expire its queued keep-alive
+    // requests instead of holding them.
     let req_head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\n{ct_hdr}{extra}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\n{ct_hdr}{extra}X-TrajectDB-Overload-Aware: 1\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         body.len()
     );
 
@@ -15950,11 +20483,27 @@ fn route_otlp_write(
     {
         return HttpResponse::error_json(code, &msg);
     }
-    let otlp_branch_target = extract_span_branch_target(req, None);
-    let otlp_fwd_hdrs = with_optional_branch_header(fwd_hdrs, otlp_branch_target.as_deref());
-    let otlp_fwd_hdrs_ref = otlp_fwd_hdrs.as_slice();
-    let allow_direct_multiraft = otlp_branch_target.is_none()
-        && state.can_use_direct_multiraft_write(req, otlp_caller_role.as_deref());
+    let lww_scope = match state.requested_span_lww_scope(req) {
+        Ok(scope) => scope,
+        Err((code, msg)) => return HttpResponse::error_json(code, &msg),
+    };
+    if let Some(policies) = lww_scope.as_deref()
+        && let Err(e) = crate::engine::stamp_span_lww_scope(&mut spans, policies)
+    {
+        return HttpResponse::error_json(400, &e.to_string());
+    }
+    let allow_direct_multiraft =
+        state.can_use_direct_multiraft_write(req, otlp_caller_role.as_deref());
+    // As for native span writes: the stamped scope survives only when the coordinator proposes
+    // the batch itself, so refuse every other path before anything is written.
+    let proposes_directly = state.multi_raft_router.is_some() && allow_direct_multiraft;
+    if lww_scope.is_some() && !proposes_directly {
+        return HttpResponse::error_json(
+            400,
+            "lww_scope through the coordinator requires Multi-Raft shards and a coordinator \
+             admin key; on other clusters send the write to the shard",
+        );
+    }
 
     let (_write_guard, ring, dual_write_target) = match state.enter_write_snapshot() {
         Ok(s) => s,
@@ -16037,7 +20586,7 @@ fn route_otlp_write(
                             JsonValue::Array(batch.iter().map(|s| s.to_json()).collect())
                                 .to_canonical_string()
                                 .into_bytes();
-                        let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
+                        let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
                         let path = if is_dual {
                             "/api/v1/spans/batch?dedup_span_id=1"
                         } else {
@@ -16051,7 +20600,7 @@ fn route_otlp_write(
                     let payload = JsonValue::Array(batch.iter().map(|s| s.to_json()).collect())
                         .to_canonical_string()
                         .into_bytes();
-                    let sh_hdrs = derive_shard_headers(otlp_fwd_hdrs_ref, sid);
+                    let sh_hdrs = derive_shard_headers(fwd_hdrs, sid);
                     let path = if is_dual {
                         "/api/v1/spans/batch?dedup_span_id=1"
                     } else {
@@ -16090,6 +20639,7 @@ fn route_otlp_write(
     let mut rejected = 0usize;
     let mut first_primary_err_code: Option<u16> = None;
     let mut primary_errors = Vec::new();
+    let mut primary_hints = ShardRetryHints::default();
     let mut shadow_errors = Vec::new();
     for (sid, is_dual, cnt, res) in outcomes {
         match res {
@@ -16109,6 +20659,7 @@ fn route_otlp_write(
                 if is_dual {
                     shadow_errors.push(msg);
                 } else {
+                    primary_hints.observe_body(&b);
                     if first_primary_err_code.is_none() {
                         // OTLP/HTTP (`TRA-55`): shard `5xx` storage/IO failures (incl. 500) MUST
                         // map to a retryable OTLP status (`503`/`502`/`504`) rather than `500`!
@@ -16128,6 +20679,7 @@ fn route_otlp_write(
                 if is_dual {
                     shadow_errors.push(msg);
                 } else {
+                    primary_hints.observe_error(&e);
                     if first_primary_err_code.is_none() {
                         first_primary_err_code = Some(502);
                     }
@@ -16180,7 +20732,9 @@ fn route_otlp_write(
         HttpResponse::json(status, JsonValue::Object(out).to_canonical_string())
     };
     if matches!(status, 429 | 502 | 503 | 504) {
-        resp.with_header("Retry-After", "1")
+        // The largest retry hint a failed primary shard gave, or one second without one.
+        let secs = primary_hints.header_secs().unwrap_or(1);
+        resp.with_header("Retry-After", secs.to_string())
     } else {
         resp
     }
@@ -17700,15 +22254,16 @@ enum FinalColSpec {
         p_frac: f64,
         desc: bool,
     },
+    /// ClickHouse element selection at the level as written (normally `[0.0, 1.0]`).
     QuantileExact {
         name: String,
         map_idx: usize,
-        q_pct: f64,
+        level: f64,
     },
     QuantilesExact {
         name: String,
         map_idx: usize,
-        q_pcts: Vec<f64>,
+        levels: Vec<f64>,
     },
     AvgForEach {
         name: String,
@@ -17798,10 +22353,20 @@ fn format_expr_sql_with_dialect(
             Literal::Float(f) => format!("{f}"),
             Literal::Str(s) => sql_quote_string_literal_for_dialect(s, dialect),
         }),
-        Expr::JsonExtract { column, path } => Some(format!(
-            "{column}->{}",
-            sql_quote_string_literal_for_dialect(path, dialect)
-        )),
+        Expr::JsonExtract {
+            column,
+            path,
+            source_column,
+        } => {
+            let key = sql_quote_string_literal_for_dialect(path, dialect);
+            // A subscript keeps the column name it was written with, so each shard binds it to
+            // a custom table's own `Map` column of that name. A shard on an earlier release
+            // parses `attrs_string['k']` as the same span lookup as `attributes->'k'`.
+            Some(match source_column.written_column(column) {
+                Some(written) => format!("{written}[{key}]"),
+                None => format!("{column}->{key}"),
+            })
+        }
         Expr::CountDistinct(inner) => Some(format!(
             "COUNT(DISTINCT {})",
             format_expr_sql_with_dialect(inner, dialect)?
@@ -17815,6 +22380,31 @@ fn format_expr_sql_with_dialect(
         }
         Expr::UnaryNeg(inner) => Some(format!("-({})", format_expr_sql_with_dialect(inner, dialect)?)),
         Expr::Not(inner) => Some(format!("NOT ({})", format_expr_sql_with_dialect(inner, dialect)?)),
+        // `mapContains(attrs_string, 'k')` renders as written, so a shard binds it to a custom
+        // table's own `Map` column as `mapContains`, not as the subscript `attrs_string['k']`.
+        Expr::IsNull {
+            expr,
+            negated: true,
+        } if matches!(
+            &**expr,
+            Expr::JsonExtract { source_column, .. }
+                if source_column.1 == crate::query::ast::SubscriptForm::MapContains
+        ) =>
+        {
+            let Expr::JsonExtract {
+                column,
+                path,
+                source_column,
+            } = &**expr
+            else {
+                return None;
+            };
+            let key = sql_quote_string_literal_for_dialect(path, dialect);
+            Some(match source_column.written_column(column) {
+                Some(written) => format!("mapContains({written}, {key})"),
+                None => format!("({column}->{key} IS NOT NULL)"),
+            })
+        }
         Expr::IsNull { expr, negated } => Some(if *negated {
             format!("({} IS NOT NULL)", format_expr_sql_with_dialect(expr, dialect)?)
         } else {
@@ -18007,8 +22597,26 @@ fn canonical_expr_key(e: &crate::query::ast::Expr) -> Option<String> {
             Literal::Float(f) => format!("{f}"),
             Literal::Str(s) => format!("'{}'", s.replace('\'', "''")),
         }),
-        Expr::JsonExtract { column, path } => {
-            Some(format!("{}->'{}'", column.to_ascii_lowercase(), path.replace('\'', "''")))
+        Expr::JsonExtract {
+            column,
+            path,
+            source_column,
+        } => {
+            // Keyed by the written column name, as `format_expr_sql_with_dialect` renders it:
+            // on a custom table `attrs_string['k']` and `attributes['k']` read different columns.
+            let col = source_column
+                .written_column(column)
+                .unwrap_or_else(|| column.clone());
+            // The `mapContains` form keys apart from the subscript `IS NOT NULL` it is read as.
+            let form = match source_column.1 {
+                crate::query::ast::SubscriptForm::Subscript => "",
+                crate::query::ast::SubscriptForm::MapContains => "mapcontains:",
+            };
+            Some(format!(
+                "{form}{}->'{}'",
+                col.to_ascii_lowercase(),
+                path.replace('\'', "''")
+            ))
         }
         Expr::CountDistinct(inner) => Some(format!("count_distinct({})", canonical_expr_key(inner)?)),
         Expr::Function { name, args } => {
@@ -18487,7 +23095,7 @@ fn register_dremel_leaf_agg(
                     Expr::Literal(Literal::Int(i)) => *i as f64,
                     _ => return None,
                 };
-                let q_pct = if q_raw <= 1.0 { q_raw * 100.0 } else { q_raw };
+                let level = crate::eval::stats::quantile_exact_ch_level(q_raw);
                 let arg_sql = format_expr_sql(&args[1])?;
                 let arg_key = canonical_expr_key(&args[1])?;
                 let map_idx = push_or_reuse_map_item(
@@ -18501,7 +23109,7 @@ fn register_dremel_leaf_agg(
                 let spec = FinalColSpec::QuantileExact {
                     name: col_name,
                     map_idx,
-                    q_pct,
+                    level,
                 };
                 if let Some(key) = normalize_agg_key(name, args)
                     && !having_aggs.iter().any(|(k, _)| k == &key)
@@ -18573,14 +23181,14 @@ fn register_dremel_leaf_agg(
                 Some(spec)
             }
             "QUANTILESEXACT" if args.len() >= 2 => {
-                let mut q_pcts = Vec::with_capacity(args.len() - 1);
+                let mut levels = Vec::with_capacity(args.len() - 1);
                 for lvl in &args[..args.len() - 1] {
                     let q_raw = match lvl {
                         Expr::Literal(Literal::Float(f)) => *f,
                         Expr::Literal(Literal::Int(i)) => *i as f64,
                         _ => return None,
                     };
-                    q_pcts.push(if q_raw <= 1.0 { q_raw * 100.0 } else { q_raw });
+                    levels.push(crate::eval::stats::quantile_exact_ch_level(q_raw));
                 }
                 let val_arg = args.last()?;
                 let arg_sql = format_expr_sql(val_arg)?;
@@ -18596,7 +23204,7 @@ fn register_dremel_leaf_agg(
                 let spec = FinalColSpec::QuantilesExact {
                     name: col_name,
                     map_idx,
-                    q_pcts,
+                    levels,
                 };
                 if let Some(key) = normalize_agg_key(name, args)
                     && !having_aggs.iter().any(|(k, _)| k == &key)
@@ -18644,7 +23252,7 @@ fn register_dremel_leaf_agg(
                     Expr::Literal(Literal::Int(i)) => *i as f64,
                     _ => return None,
                 };
-                let q_pct = if q_raw <= 1.0 { q_raw * 100.0 } else { q_raw };
+                let level = crate::eval::stats::quantile_exact_ch_level(q_raw);
                 let val_sql = format_expr_sql(&args[1])?;
                 let cond_sql = format_expr_sql(&args[2])?;
                 let val_key = canonical_expr_key(&args[1])?;
@@ -18662,7 +23270,7 @@ fn register_dremel_leaf_agg(
                 let spec = FinalColSpec::QuantileExact {
                     name: col_name,
                     map_idx,
-                    q_pct,
+                    level,
                 };
                 if let Some(key) = normalize_agg_key(name, args)
                     && !having_aggs.iter().any(|(k, _)| k == &key)
@@ -18707,14 +23315,14 @@ fn register_dremel_leaf_agg(
                 Some(spec)
             }
             "QUANTILESEXACTIF" if args.len() >= 3 => {
-                let mut q_pcts = Vec::with_capacity(args.len() - 2);
+                let mut levels = Vec::with_capacity(args.len() - 2);
                 for lvl in &args[..args.len() - 2] {
                     let q_raw = match lvl {
                         Expr::Literal(Literal::Float(f)) => *f,
                         Expr::Literal(Literal::Int(i)) => *i as f64,
                         _ => return None,
                     };
-                    q_pcts.push(if q_raw <= 1.0 { q_raw * 100.0 } else { q_raw });
+                    levels.push(crate::eval::stats::quantile_exact_ch_level(q_raw));
                 }
                 let val_arg = &args[args.len() - 2];
                 let cond_arg = args.last()?;
@@ -18735,7 +23343,7 @@ fn register_dremel_leaf_agg(
                 let spec = FinalColSpec::QuantilesExact {
                     name: col_name,
                     map_idx,
-                    q_pcts,
+                    levels,
                 };
                 if let Some(key) = normalize_agg_key(name, args)
                     && !having_aggs.iter().any(|(k, _)| k == &key)
@@ -23198,7 +27806,7 @@ fn eval_final_spec_guarded(
             ),
             _ => JsonValue::Array(vec![JsonValue::Null; q_pcts.len()]),
         },
-        FinalColSpec::QuantileExact { map_idx, q_pct, .. } => match acc.get(*map_idx) {
+        FinalColSpec::QuantileExact { map_idx, level, .. } => match acc.get(*map_idx) {
             Some(DremelAcc::Array(vals)) => {
                 let fvals: Vec<f64> = vals
                     .iter()
@@ -23208,13 +27816,13 @@ fn eval_final_spec_guarded(
                 if fvals.is_empty() {
                     JsonValue::Null
                 } else {
-                    JsonValue::Float(crate::eval::stats::quantile_exact_ch(&fvals, *q_pct))
+                    JsonValue::Float(crate::eval::stats::quantile_exact_ch_at_level(&fvals, *level))
                 }
             }
             _ => JsonValue::Null,
         },
         FinalColSpec::QuantilesExact {
-            map_idx, q_pcts, ..
+            map_idx, levels, ..
         } => match acc.get(*map_idx) {
             Some(DremelAcc::Array(vals)) => {
                 let fvals: Vec<f64> = vals
@@ -23223,19 +27831,21 @@ fn eval_final_spec_guarded(
                     .filter(|f| f.is_finite())
                     .collect();
                 if fvals.is_empty() {
-                    JsonValue::Array(vec![JsonValue::Null; q_pcts.len()])
+                    JsonValue::Array(vec![JsonValue::Null; levels.len()])
                 } else {
                     JsonValue::Array(
-                        q_pcts
+                        levels
                             .iter()
-                            .map(|&p| {
-                                JsonValue::Float(crate::eval::stats::quantile_exact_ch(&fvals, p))
+                            .map(|&level| {
+                                JsonValue::Float(crate::eval::stats::quantile_exact_ch_at_level(
+                                    &fvals, level,
+                                ))
                             })
                             .collect(),
                     )
                 }
             }
-            _ => JsonValue::Array(vec![JsonValue::Null; q_pcts.len()]),
+            _ => JsonValue::Array(vec![JsonValue::Null; levels.len()]),
         },
         FinalColSpec::PercentileDisc {
             map_idx,
@@ -23459,6 +28069,10 @@ fn json_val_to_string(v: &JsonValue) -> String {
     }
 }
 
+/// `eval_cast_value` fails only on a target type it does not support.
+/// `execute_scatter_gather_sql_depth_cancellable` refuses every such target before it plans a
+/// query (`first_unsupported_cast_target`), so a query run through it never reaches the `NULL`
+/// here.
 fn eval_dremel_cast(v: JsonValue, target_type: &str) -> JsonValue {
     crate::query::executor::eval_cast_value(v, target_type).unwrap_or(JsonValue::Null)
 }
@@ -24065,6 +28679,9 @@ fn eval_having_val_guarded(
                     JsonValue::Bool(res)
                 }
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                    if let Some(wrapped) = wrapping_int64_arith(*op, &lv, &rv) {
+                        return wrapped;
+                    }
                     let (Some(a), Some(b)) = (lv.as_f64(), rv.as_f64()) else {
                         return JsonValue::Null;
                     };
@@ -24786,6 +29403,26 @@ fn like_escape_for_dialect(dialect: crate::query::lexer::SqlDialect) -> Option<c
     }
 }
 
+/// Int64 `+`, `-` and `*` over two Int64 values wrap on overflow, as on a single node
+/// (`TRA-164`). `None` for any other operator or operand type, which the caller computes in
+/// Float64.
+fn wrapping_int64_arith(
+    op: crate::query::ast::BinOp,
+    lv: &JsonValue,
+    rv: &JsonValue,
+) -> Option<JsonValue> {
+    use crate::query::ast::BinOp;
+    let (JsonValue::Int(a), JsonValue::Int(b)) = (lv, rv) else {
+        return None;
+    };
+    match op {
+        BinOp::Add => Some(JsonValue::Int(a.wrapping_add(*b))),
+        BinOp::Sub => Some(JsonValue::Int(a.wrapping_sub(*b))),
+        BinOp::Mul => Some(JsonValue::Int(a.wrapping_mul(*b))),
+        _ => None,
+    }
+}
+
 fn eval_derived_binop(
     op: crate::query::ast::BinOp,
     lv: JsonValue,
@@ -24829,6 +29466,9 @@ fn eval_derived_binop(
             JsonValue::Bool(if neg { !matched } else { matched })
         }
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+            if let Some(wrapped) = wrapping_int64_arith(op, &lv, &rv) {
+                return wrapped;
+            }
             let (Some(a), Some(b)) = (lv.as_f64(), rv.as_f64()) else {
                 return JsonValue::Null;
             };
@@ -24901,7 +29541,16 @@ fn eval_derived_row_expr(
         Expr::Column(c) => resolve_derived_col_idx(c, ctx.from_alias, ctx.in_cols)
             .and_then(|idx| row.get(idx).cloned())
             .unwrap_or(JsonValue::Null),
-        Expr::JsonExtract { column, path } => resolve_derived_col_idx(column, ctx.from_alias, ctx.in_cols)
+        // A subscript reads the derived column it was written with when the input has one (a
+        // custom table's own `Map` column), and the span `attributes` column otherwise.
+        Expr::JsonExtract {
+            column,
+            path,
+            source_column,
+        } => source_column
+            .written_column(column)
+            .and_then(|written| resolve_derived_col_idx(&written, ctx.from_alias, ctx.in_cols))
+            .or_else(|| resolve_derived_col_idx(column, ctx.from_alias, ctx.in_cols))
             .and_then(|idx| row.get(idx))
             .and_then(|cell| match cell {
                 JsonValue::Object(m) => m.get(path).cloned(),
@@ -26643,14 +31292,60 @@ fn propose_catalog_command_via_raft(
     cmd: &ClusterCatalogCommand,
     timeout: Duration,
 ) -> std::result::Result<(u64, usize), String> {
+    propose_catalog_command_via_raft_classified(state, cmd, timeout).map_err(|f| f.message)
+}
+
+/// A failed catalog proposal. `outcome_unknown` is `false` only when no attempt can have
+/// reached the Raft log: every attempt failed to connect, or the endpoint refused the command
+/// before proposing it (HTTP 400 invalid command, 401/403 refused caller, 404 no propose
+/// route). Any other failure (a timeout, a dropped connection, an HTTP 5xx, a reply that cannot
+/// be read, or an error from the embedded node, which may have forwarded the command to the
+/// leader) may have committed the entry, so it may still appear in the catalog later.
+#[derive(Debug, Clone)]
+struct CatalogProposeFailure {
+    message: String,
+    outcome_unknown: bool,
+}
+
+/// [`propose_catalog_command_via_raft`] that also reports whether the failure leaves the
+/// outcome unknown (see [`CatalogProposeFailure`]).
+fn propose_catalog_command_via_raft_classified(
+    state: &CoordinatorState,
+    cmd: &ClusterCatalogCommand,
+    timeout: Duration,
+) -> std::result::Result<(u64, usize), CatalogProposeFailure> {
     if let Some(ref cp) = state.control_plane {
         cp.propose_and_wait(cmd, timeout)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| CatalogProposeFailure {
+                message: e.to_string(),
+                outcome_unknown: true,
+            })?;
         return Ok((cp.catalog_epoch(), cp.peer_count()));
     }
     if state.raft_http_endpoints.is_empty() {
-        return Err("no Raft control plane configured".into());
+        return Err(CatalogProposeFailure {
+            message: "no Raft control plane configured".into(),
+            outcome_unknown: false,
+        });
     }
+    let mut outcome_unknown = false;
+    propose_catalog_command_via_raft_http(state, cmd, timeout, &mut outcome_unknown).map_err(
+        |message| CatalogProposeFailure {
+            message,
+            outcome_unknown,
+        },
+    )
+}
+
+/// The external Raft endpoint loop of [`propose_catalog_command_via_raft_classified`].
+/// `outcome_unknown` becomes `true` as soon as one attempt may have reached the log, and stays
+/// `true` even if a later attempt fails before proposing.
+fn propose_catalog_command_via_raft_http(
+    state: &CoordinatorState,
+    cmd: &ClusterCatalogCommand,
+    timeout: Duration,
+    outcome_unknown: &mut bool,
+) -> std::result::Result<(u64, usize), String> {
     let raft_tls = state
         .raft_client_tls
         .as_ref()
@@ -26681,6 +31376,7 @@ fn propose_catalog_command_via_raft(
                 Ok((200, resp_body)) => {
                     // The entry committed, but a reply without a valid epoch leaves the outcome
                     // unconfirmed: report it to the caller instead of epoch 0 (`TRA-65`).
+                    *outcome_unknown = true;
                     let txt = String::from_utf8_lossy(&resp_body);
                     let reply = json::parse(&txt).map_err(|e| {
                         format!("Raft endpoint {ep} /propose returned an unreadable reply: {e}")
@@ -26692,16 +31388,21 @@ fn propose_catalog_command_via_raft(
                     return Ok((ep_num, state.raft_http_endpoints.len()));
                 }
                 Ok((code, resp_body)) => {
+                    // 400 (invalid command), 401/403 (caller refused) and 404 (no propose
+                    // route) are answered before the command is proposed.
+                    if !matches!(code, 400 | 401 | 403 | 404) {
+                        *outcome_unknown = true;
+                    }
                     last_err = format!(
                         "Raft endpoint {ep} /propose returned HTTP {code}: {}",
                         String::from_utf8_lossy(&resp_body)
                     );
                 }
-                Err(
-                    ShardCallError::ConnectFailed(e)
-                    | ShardCallError::InFlightFailed(e)
-                    | ShardCallError::PayloadTooLarge(e),
-                ) => {
+                Err(ShardCallError::ConnectFailed(e)) => {
+                    last_err = format!("Raft endpoint {ep} /propose failed: {e}");
+                }
+                Err(ShardCallError::InFlightFailed(e) | ShardCallError::PayloadTooLarge(e)) => {
+                    *outcome_unknown = true;
                     last_err = format!("Raft endpoint {ep} /propose failed: {e}");
                 }
             }
@@ -26713,6 +31414,233 @@ fn propose_catalog_command_via_raft(
     }
 }
 
+/// How long a rebalance keeps retrying a `RegisterShard` whose outcome is unknown before it
+/// answers 503 and leaves the migration in VERIFYING with the target kept. Unit tests use a
+/// short window.
+#[cfg(not(test))]
+const REGISTER_SHARD_RETRY: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const REGISTER_SHARD_RETRY: Duration = Duration::from_secs(2);
+
+/// What a rebalance does after a failed `RegisterShard` proposal, given whether any attempt may
+/// have reached the log and what the catalog shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegisterShardFailureAction {
+    /// The catalog lists the target: the cutover is committed and rolls forward.
+    RollForward,
+    /// No attempt can have reached the log and the catalog does not list the target.
+    Abort,
+    /// The entry may still commit, or the catalog cannot be read: propose the same idempotent
+    /// command again. Never abort or wipe on this outcome.
+    Retry,
+}
+
+fn register_shard_failure_action(
+    outcome_unknown: bool,
+    catalog: Option<&HashSet<u32>>,
+    target: u32,
+) -> RegisterShardFailureAction {
+    match catalog {
+        Some(sids) if sids.contains(&target) => RegisterShardFailureAction::RollForward,
+        Some(_) if !outcome_unknown => RegisterShardFailureAction::Abort,
+        _ => RegisterShardFailureAction::Retry,
+    }
+}
+
+/// Result of [`propose_register_shard_until_resolved`].
+enum RegisterShardOutcome {
+    /// The proposal committed: `(catalog epoch, peer count)`.
+    Committed((u64, usize)),
+    /// A proposal reported an error, but the catalog lists the target.
+    Listed(String),
+    /// No attempt can have reached the log and the catalog does not list the target.
+    Rejected(String),
+    /// The retry window ran out without a confirmed outcome. `outcome_unknown` is `true` when
+    /// an attempt may have reached the log, so the entry may still commit later.
+    Unresolved {
+        message: String,
+        outcome_unknown: bool,
+    },
+}
+
+/// Propose `RegisterShard` for a rebalance cutover and resolve a failure without ever treating
+/// an unknown outcome as a failure: the same command is proposed again (apply re-inserts the
+/// same entry, so a repeat is harmless) until it commits, the catalog lists the target, every
+/// attempt is known not to have reached the log, or [`REGISTER_SHARD_RETRY`] runs out.
+fn propose_register_shard_until_resolved(
+    state: &CoordinatorState,
+    cmd: &ClusterCatalogCommand,
+    target: u32,
+) -> RegisterShardOutcome {
+    let deadline = Instant::now() + REGISTER_SHARD_RETRY;
+    let mut attempt_timeout = Duration::from_secs(10).min(REGISTER_SHARD_RETRY);
+    let mut outcome_unknown = false;
+    loop {
+        let failure = match propose_catalog_command_via_raft_classified(state, cmd, attempt_timeout)
+        {
+            Ok(v) => return RegisterShardOutcome::Committed(v),
+            Err(f) => f,
+        };
+        outcome_unknown |= failure.outcome_unknown;
+        let catalog = fetch_raft_catalog_shard_ids(state);
+        match register_shard_failure_action(outcome_unknown, catalog.as_ref(), target) {
+            RegisterShardFailureAction::RollForward => {
+                return RegisterShardOutcome::Listed(failure.message);
+            }
+            RegisterShardFailureAction::Abort => {
+                return RegisterShardOutcome::Rejected(failure.message);
+            }
+            RegisterShardFailureAction::Retry => {}
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return RegisterShardOutcome::Unresolved {
+                message: failure.message,
+                outcome_unknown,
+            };
+        }
+        thread::sleep(rem.min(Duration::from_millis(500)));
+        attempt_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(500), Duration::from_secs(5));
+    }
+}
+
+/// Background half of the `RegisterShard` roll-forward, run by the roll-forward worker: while
+/// the active pre-cutover migration records an unknown `RegisterShard` outcome, propose the
+/// same idempotent command again, at most once per `next_at` interval, and stop (clearing the
+/// flag) once it commits or the catalog lists the target. The catalog sync then sees the target
+/// listed with `rebalance.pruning` active, moves the migration to Pruning and the worker
+/// finishes the cutover. A rebalance request still resolving its own cutover is left alone.
+fn retry_unknown_register_shard(state: &CoordinatorState, next_at: &mut Instant) {
+    if Instant::now() < *next_at
+        || !has_raft_control_plane(state)
+        || state.rebalance_cutover_started.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let pending = state.active_migration.read().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|m| {
+                m.register_outcome_unknown
+                    && !m.new_endpoints.is_empty()
+                    && !matches!(m.phase, RebalancePhase::Pruning | RebalancePhase::Committed)
+            })
+            .map(|m| (m.new_shard_id, m.new_endpoints.clone()))
+    });
+    let Some((shard_id, endpoints)) = pending else {
+        return;
+    };
+    *next_at = Instant::now() + Duration::from_secs(2);
+    // Once the catalog lists the target the outcome is known: stop proposing. The abort
+    // endpoint then refuses because the catalog lists it, and the catalog sync rolls it forward
+    // while `rebalance.pruning` is active.
+    if fetch_raft_catalog_shard_ids(state).is_some_and(|sids| sids.contains(&shard_id)) {
+        set_register_outcome_unknown(state, shard_id, false);
+        return;
+    }
+    let cmd = ClusterCatalogCommand::RegisterShard {
+        shard_id,
+        endpoints,
+    };
+    match propose_catalog_command_via_raft(state, &cmd, Duration::from_secs(5)) {
+        Ok(_) => set_register_outcome_unknown(state, shard_id, false),
+        Err(e) => eprintln!(
+            "[trajectdb-coord] warning: retrying RegisterShard({shard_id}) for a cutover with an unknown outcome failed: {e}"
+        ),
+    }
+}
+
+/// Set or clear [`ActiveMigration::register_outcome_unknown`] on the active migration to
+/// `shard_id` and persist it, so a restart sees the same value. Persistence is best-effort
+/// here, which is only acceptable for clearing the flag; setting it before a `RegisterShard`
+/// proposal goes through [`mark_register_outcome_unknown_durable`].
+fn set_register_outcome_unknown(state: &CoordinatorState, shard_id: u32, unknown: bool) {
+    if let Ok(mut guard) = state.active_migration.write()
+        && let Some(ref mut m) = *guard
+        && m.new_shard_id == shard_id
+        && m.register_outcome_unknown != unknown
+    {
+        m.register_outcome_unknown = unknown;
+        if let Err(e) = state.persist_migration_snapshot(Some(m)) {
+            eprintln!(
+                "[trajectdb-coord] warning: failed persisting the RegisterShard outcome flag for shard {shard_id}: {e}"
+            );
+        }
+    }
+}
+
+/// Record on the active migration to `shard_id` that its `RegisterShard` outcome may become
+/// unknown, before the first proposal, and persist it. Clearing the flag
+/// ([`set_register_outcome_unknown`]) stays best-effort, but setting it must be durable: a
+/// restart without the flag wipes a target that the proposal may still register. On an error
+/// nothing has been proposed, the in-memory flag is left unset and the caller takes the
+/// pre-cutover abort.
+fn mark_register_outcome_unknown_durable(state: &CoordinatorState, shard_id: u32) -> Result<()> {
+    let mut guard = state
+        .active_migration
+        .write()
+        .map_err(|_| DbError::LockPoisoned("rebalance lock poisoned".into()))?;
+    let Some(ref mut m) = *guard else {
+        return Err(DbError::InvalidArgument(format!(
+            "no active migration to shard {shard_id} to record the RegisterShard outcome on"
+        )));
+    };
+    if m.new_shard_id != shard_id {
+        return Err(DbError::InvalidArgument(format!(
+            "the active migration targets shard {}, not shard {shard_id}",
+            m.new_shard_id
+        )));
+    }
+    m.register_outcome_unknown = true;
+    if let Err(e) = state.persist_migration_snapshot(Some(&*m)) {
+        m.register_outcome_unknown = false;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// `rebalance.dual_write` catalog value for an active dual-write to `new_shard_id`. When
+/// `register_outcome_unknown` is set it also carries `"register_outcome_unknown":true`, which
+/// tells every coordinator that a `RegisterShard` for this target may still commit, so none of
+/// them may wipe the target. Only coordinators read this value; older ones ignore the key.
+fn build_raft_dual_write_metadata_json(
+    new_shard_id: u32,
+    new_endpoints: &[String],
+    migration_id: &str,
+    register_outcome_unknown: bool,
+) -> String {
+    let mut dw_meta = BTreeMap::new();
+    dw_meta.insert("active".into(), JsonValue::Bool(true));
+    dw_meta.insert("shard_id".into(), JsonValue::Int(new_shard_id as i64));
+    dw_meta.insert(
+        "endpoints".into(),
+        JsonValue::Array(new_endpoints.iter().cloned().map(JsonValue::String).collect()),
+    );
+    if !migration_id.is_empty() {
+        dw_meta.insert("migration_id".into(), JsonValue::String(migration_id.to_string()));
+    }
+    if register_outcome_unknown {
+        dw_meta.insert("register_outcome_unknown".into(), JsonValue::Bool(true));
+    }
+    JsonValue::Object(dw_meta).to_canonical_string()
+}
+
+/// Whether a raw `rebalance.dual_write` catalog value records an active dual-write to
+/// `shard_id` whose `RegisterShard` outcome is unknown (see
+/// [`build_raft_dual_write_metadata_json`]).
+fn dual_write_records_unknown_register(dw_raw: Option<&str>, shard_id: u32) -> bool {
+    let Some(v) = dw_raw.and_then(|raw| json::parse(raw).ok()) else {
+        return false;
+    };
+    v.get("active").and_then(|x| x.as_bool()).unwrap_or(false)
+        && v.get("shard_id").and_then(|x| x.as_u64()) == Some(u64::from(shard_id))
+        && v
+            .get("register_outcome_unknown")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+}
+
 /// Fetch the set of shard IDs already registered in the Raft catalog (embedded or external HTTP).
 ///
 /// Returns `None` when the catalog could not be read: the embedded node has no fresh quorum
@@ -26721,11 +31649,21 @@ fn propose_catalog_command_via_raft(
 /// "unknown" and fail closed: an unreadable catalog never counts as "target not registered", so
 /// it can never lead to aborting a cutover and wiping its target shard (`TRA-18`).
 fn fetch_raft_catalog_shard_ids(state: &CoordinatorState) -> Option<HashSet<u32>> {
+    fetch_raft_catalog_shards_and_dual_write(state).map(|(sids, _)| sids)
+}
+
+/// [`fetch_raft_catalog_shard_ids`] together with the raw `rebalance.dual_write` value from the
+/// same catalog read (`None` when the key is absent).
+fn fetch_raft_catalog_shards_and_dual_write(
+    state: &CoordinatorState,
+) -> Option<(HashSet<u32>, Option<String>)> {
     if let Some(ref cp) = state.control_plane {
-        return cp
-            .catalog_quorum_checked()
-            .ok()
-            .map(|c| c.shards.keys().copied().collect());
+        return cp.catalog_quorum_checked().ok().map(|c| {
+            (
+                c.shards.keys().copied().collect(),
+                c.metadata.get("rebalance.dual_write").cloned(),
+            )
+        });
     }
     let raft_tls = state
         .raft_client_tls
@@ -26750,12 +31688,18 @@ fn fetch_raft_catalog_shard_ids(state: &CoordinatorState) -> Option<HashSet<u32>
         ) && let Ok(val) = json::parse(&String::from_utf8_lossy(&body))
             && let Some(shards_obj) = val.get("shards").and_then(|v| v.as_object())
         {
-            return Some(
+            let dual_write = val
+                .get("metadata")
+                .and_then(|m| m.get("rebalance.dual_write"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            return Some((
                 shards_obj
                     .keys()
                     .filter_map(|k| k.parse::<u32>().ok())
                     .collect(),
-            );
+                dual_write,
+            ));
         }
     }
     None
@@ -26967,11 +31911,16 @@ fn handle_cluster_rebalance(
         );
     }
 
-    // Internal rebalance headers: preserve caller auth & epoch, strip idempotency-key so paginated
+    // Internal rebalance headers: preserve caller auth, strip idempotency-key so paginated
     // backfill requests never collide on a client-supplied rebalance Idempotency-Key!
+    // Also strip the routing-epoch stamp: it records the topology when this request arrived,
+    // and a shard fenced at the cutover would refuse the migration's own later writes.
     let internal_hdrs: Vec<(String, String)> = fwd_hdrs
         .iter()
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("idempotency-key"))
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("idempotency-key")
+                && !k.eq_ignore_ascii_case(crate::server::route_fence::ROUTE_EPOCH_HEADER)
+        })
         .cloned()
         .collect();
 
@@ -26998,7 +31947,10 @@ fn handle_cluster_rebalance(
             None,
             Duration::from_millis(quiescence_timeout_ms),
         ) {
-            Ok(report) => HttpResponse::json(200, report.to_canonical_string()),
+            Ok(report) => with_route_fence_status(
+                HttpResponse::json(200, report.to_canonical_string()),
+                &report,
+            ),
             Err((code, msg)) => build_pruning_roll_forward_error_response(state, code, &msg),
         };
     }
@@ -27253,6 +32205,16 @@ fn handle_cluster_rebalance(
             "endpoints".into(),
             JsonValue::Array(norm_eps.iter().cloned().map(JsonValue::String).collect()),
         );
+        // Only coordinators read this value. Siblings adopt the id, so every coordinator names
+        // the migration the same way as `rebalance.pruning` does; older ones ignore the key.
+        if let Some(id) = state
+            .active_migration
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|m| m.migration_id.clone()))
+        {
+            dw_meta.insert("migration_id".into(), JsonValue::String(id));
+        }
         let cmd = ClusterCatalogCommand::SetMetadata {
             key: "rebalance.dual_write".into(),
             value: JsonValue::Object(dw_meta).to_canonical_string(),
@@ -27448,75 +32410,163 @@ fn handle_cluster_rebalance(
                 );
             }
         }
+        // A RegisterShard whose outcome is unknown may still commit later, so before the first
+        // proposal every coordinator must learn that the target may not be wiped. Publish that
+        // in `rebalance.dual_write` (sibling abort endpoints and restart cleanups read it from
+        // the catalog), then record it durably on this migration (a restart of this coordinator
+        // reads it from disk). Nothing of the cutover is in the log yet, so a failure of either
+        // step still takes the pre-cutover abort, which also clears `rebalance.dual_write`; the
+        // `rebalance.pruning` value published above is cleared first, as on a rejected
+        // RegisterShard.
+        let clear_pruning_before_abort = || {
+            if !source_shards.is_empty() {
+                let clear_pr = build_raft_pruning_metadata_json(
+                    false,
+                    &mig_id,
+                    new_shard_id,
+                    &norm_eps,
+                    &[],
+                    &[],
+                    prune_source,
+                );
+                let _ = propose_catalog_command_via_raft(
+                    state,
+                    &ClusterCatalogCommand::SetMetadata {
+                        key: "rebalance.pruning".into(),
+                        value: clear_pr,
+                    },
+                    Duration::from_secs(5),
+                );
+            }
+        };
+        if let Err(e) = propose_catalog_command_via_raft(
+            state,
+            &ClusterCatalogCommand::SetMetadata {
+                key: "rebalance.dual_write".into(),
+                value: build_raft_dual_write_metadata_json(new_shard_id, &norm_eps, &mig_id, true),
+            },
+            Duration::from_secs(10),
+        ) {
+            clear_pruning_before_abort();
+            return abort_migration(
+                format!(
+                    "Raft control-plane rebalance.dual_write update before RegisterShard failed: {e}"
+                ),
+                503,
+            );
+        }
+        if let Err(e) = mark_register_outcome_unknown_durable(state, new_shard_id) {
+            clear_pruning_before_abort();
+            return abort_migration(
+                format!(
+                    "failed persisting the RegisterShard outcome flag for shard {new_shard_id} before cutover: {e}"
+                ),
+                500,
+            );
+        }
         let cmd = ClusterCatalogCommand::RegisterShard {
             shard_id: new_shard_id,
             endpoints: norm_eps.clone(),
         };
+        // A RegisterShard whose outcome is unknown (a timeout, a dropped connection, an HTTP
+        // 5xx) may still commit after the catalog is read, so it never leads to an abort or a
+        // wipe. RegisterShard is idempotent (apply re-inserts the same entry), so the same
+        // command is retried until it commits and the cutover rolls forward. Only a proposal
+        // that cannot have reached the log may take the pre-cutover abort. The migration was
+        // flagged durably (and in the catalog) as having an unknown outcome above, before the
+        // first proposal, so a crash during the retries restarts without wiping the target.
         let (mut final_epoch, peer_cnt) =
-            match propose_catalog_command_via_raft(state, &cmd, Duration::from_secs(10)) {
-                Ok(v) => v,
-                Err(e) => match fetch_raft_catalog_shard_ids(state) {
-                    Some(sids) if sids.contains(&new_shard_id) => {
-                        // The proposal reported an error (e.g. a timeout) but the entry
-                        // committed: the catalog already lists the new shard, so siblings may
-                        // route to it. This is a committed cutover and must roll forward, never
-                        // abort and wipe.
-                        eprintln!(
-                            "[trajectdb-coord] warning: RegisterShard({new_shard_id}) reported '{e}' but the Raft catalog already lists the shard; treating the cutover as committed and rolling forward"
-                        );
-                        (0, 1)
-                    }
-                    None => {
-                        // The outcome is unknown: the entry may have committed, so neither abort
-                        // (which wipes the target) nor clear `rebalance.pruning`. The migration
-                        // stays in VERIFYING. If the entry committed, the catalog sync moves it
-                        // to Pruning and the roll-forward worker finishes it; otherwise the abort
-                        // endpoint aborts it once the catalog is readable again (`TRA-18`).
-                        eprintln!(
-                            "[trajectdb-coord] warning: RegisterShard({new_shard_id}) reported '{e}' and the Raft catalog could not be read; keeping target shard {new_shard_id} and leaving the migration in VERIFYING"
-                        );
-                        return HttpResponse::error_json(
-                            503,
-                            &format!(
-                                "Raft control-plane RegisterShard({new_shard_id}) reported '{e}' and the catalog could not be read to confirm whether it committed; the target shard is kept and the migration stays in VERIFYING (the catalog sync rolls it forward if it committed; otherwise retry POST /api/v1/cluster/rebalance/abort once the catalog is readable)"
-                            ),
-                        );
-                    }
-                    Some(_) => {
-                        if !source_shards.is_empty() {
-                            let clear_pr = build_raft_pruning_metadata_json(
-                                false,
-                                &mig_id,
-                                new_shard_id,
-                                &norm_eps,
-                                &[],
-                                &[],
-                                prune_source,
-                            );
-                            let _ = propose_catalog_command_via_raft(
-                                state,
-                                &ClusterCatalogCommand::SetMetadata {
-                                    key: "rebalance.pruning".into(),
-                                    value: clear_pr,
-                                },
-                                Duration::from_secs(5),
-                            );
+            match propose_register_shard_until_resolved(state, &cmd, new_shard_id) {
+                RegisterShardOutcome::Committed(v) => {
+                    set_register_outcome_unknown(state, new_shard_id, false);
+                    v
+                }
+                RegisterShardOutcome::Listed(e) => {
+                    // The proposal reported an error (e.g. a timeout) but the entry
+                    // committed: the catalog already lists the new shard, so siblings may
+                    // route to it. This is a committed cutover and must roll forward, never
+                    // abort and wipe.
+                    set_register_outcome_unknown(state, new_shard_id, false);
+                    eprintln!(
+                        "[trajectdb-coord] warning: RegisterShard({new_shard_id}) reported '{e}' but the Raft catalog already lists the shard; treating the cutover as committed and rolling forward"
+                    );
+                    (0, 1)
+                }
+                RegisterShardOutcome::Unresolved {
+                    message: e,
+                    outcome_unknown,
+                } => {
+                    // Neither abort (which wipes the target) nor clear `rebalance.pruning`. The
+                    // migration stays in VERIFYING. If the entry commits, the catalog sync moves
+                    // it to Pruning and the roll-forward worker finishes it. While the outcome
+                    // is unknown, the abort endpoint and a restart keep the target as well.
+                    if !outcome_unknown {
+                        // No attempt can have reached the log: lift the flag in the catalog
+                        // first, then here. If the catalog cannot be updated, the flag stays set
+                        // on every coordinator and the background retry rolls the cutover
+                        // forward instead of leaving a migration that nothing may abort.
+                        if propose_catalog_command_via_raft(
+                            state,
+                            &ClusterCatalogCommand::SetMetadata {
+                                key: "rebalance.dual_write".into(),
+                                value: build_raft_dual_write_metadata_json(
+                                    new_shard_id,
+                                    &norm_eps,
+                                    &mig_id,
+                                    false,
+                                ),
+                            },
+                            Duration::from_secs(5),
+                        )
+                        .is_ok()
+                        {
+                            set_register_outcome_unknown(state, new_shard_id, false);
                         }
-                        return abort_migration(
-                            format!("Raft control-plane RegisterShard failed: {e}"),
-                            503,
+                    }
+                    eprintln!(
+                        "[trajectdb-coord] warning: RegisterShard({new_shard_id}) reported '{e}' and its outcome could not be confirmed; keeping target shard {new_shard_id} and leaving the migration in VERIFYING"
+                    );
+                    return HttpResponse::error_json(
+                        503,
+                        &format!(
+                            "Raft control-plane RegisterShard({new_shard_id}) reported '{e}' and could not be confirmed as committed or as never proposed; the target shard is kept and the migration stays in VERIFYING (the catalog sync rolls the cutover forward once the catalog lists the shard)"
+                        ),
+                    );
+                }
+                RegisterShardOutcome::Rejected(e) => {
+                    // No attempt can have reached the log and the catalog does not list the
+                    // shard: the cutover is not committed, so the pre-cutover abort is safe.
+                    set_register_outcome_unknown(state, new_shard_id, false);
+                    if !source_shards.is_empty() {
+                        let clear_pr = build_raft_pruning_metadata_json(
+                            false,
+                            &mig_id,
+                            new_shard_id,
+                            &norm_eps,
+                            &[],
+                            &[],
+                            prune_source,
+                        );
+                        let _ = propose_catalog_command_via_raft(
+                            state,
+                            &ClusterCatalogCommand::SetMetadata {
+                                key: "rebalance.pruning".into(),
+                                value: clear_pr,
+                            },
+                            Duration::from_secs(5),
                         );
                     }
-                },
+                    return abort_migration(
+                        format!("Raft control-plane RegisterShard failed: {e}"),
+                        503,
+                    );
+                }
             };
-        let mut dw_clear = BTreeMap::new();
-        dw_clear.insert("active".into(), JsonValue::Bool(false));
-        dw_clear.insert("shard_id".into(), JsonValue::Int(new_shard_id as i64));
         if let Ok((ep2, _)) = propose_catalog_command_via_raft(
             state,
             &ClusterCatalogCommand::SetMetadata {
                 key: "rebalance.dual_write".into(),
-                value: JsonValue::Object(dw_clear).to_canonical_string(),
+                value: build_raft_dual_write_cleared_json(new_shard_id, &mig_id),
             },
             Duration::from_secs(5),
         ) {
@@ -27607,6 +32657,9 @@ fn handle_cluster_rebalance(
                     // and reader registered before that point.
                     mig.cutover_epoch = *ep_w;
                 }
+                if let Some((cat_ep, _)) = committed_cat_epoch {
+                    mig.route_fence_epoch = mig.route_fence_epoch.max(cat_ep);
+                }
                 mig.spans_migrated = mig.spans_migrated.max(total_spans_migrated);
                 if let Err(e) = state.persist_migration_snapshot(Some(mig)) {
                     eprintln!(
@@ -27631,6 +32684,9 @@ fn handle_cluster_rebalance(
                 next_mig.pending_prune_sources = initial_pending_sources;
                 next_mig.prune_source = prune_source;
                 next_mig.cutover_epoch = next_epoch;
+                // The roll-forward raises the shards' routing fence at this epoch on every attempt,
+                // including after a restart that resumes the migration from disk.
+                next_mig.route_fence_epoch = committed_cat_epoch.map_or(0, |(cat_ep, _)| cat_ep);
                 next_mig.spans_migrated = total_spans_migrated;
                 next_mig.last_error = None;
                 if let Err(e) = state.persist_migration_snapshot(Some(&next_mig)) {
@@ -27705,23 +32761,243 @@ fn handle_cluster_rebalance(
         );
     }
 
-    if committed_cat_epoch.is_some_and(|(_, peers)| peers > 0) {
+    // Siblings on an earlier release send no routing epoch, and a shard without fence support
+    // cannot refuse a stale write: both rely on this fixed wait for the other coordinators to
+    // sync the cutover. The routing fence itself is raised by the roll-forward below, before
+    // its final delta and prune, here and on every later attempt (`raise_route_fence_for_migration`).
+    if let Some((_, peers)) = committed_cat_epoch
+        && peers > 0
+    {
         thread::sleep(raft_sibling_fence_duration());
     }
 
     // 2. Post-cutover roll-forward finalization: NEVER aborts after cutover!
-    //    Any failure (quiescence timeout, final delta, final flush, prune non-2xx, partial prune)
-    //    keeps `RebalancePhase::Pruning` persisted with `X-TrajectDB-Exclude-Migrated-To` active
-    //    and lets the background roll-forward worker (and restarts) finish pruning cleanly!
+    //    Any failure (quiescence timeout, routing fence not confirmed, final delta, final flush,
+    //    prune non-2xx, partial prune) keeps `RebalancePhase::Pruning` persisted with
+    //    `X-TrajectDB-Exclude-Migrated-To` active and lets the background roll-forward worker
+    //    (and restarts) finish pruning cleanly!
     match run_post_cutover_roll_forward_inner(
         state,
         &internal_hdrs,
         Some(&mut migrated_by_source),
         Duration::from_millis(quiescence_timeout_ms),
     ) {
-        Ok(report_json) => HttpResponse::json(200, report_json.to_canonical_string()),
+        Ok(report_json) => with_route_fence_status(
+            HttpResponse::json(200, report_json.to_canonical_string()),
+            &report_json,
+        ),
         Err((code, msg)) => build_pruning_roll_forward_error_response(state, code, &msg),
     }
+}
+
+/// Rebalance response header: `acked` when every source and target shard endpoint raised its
+/// routing fence and drained older writes, `fallback` when at least one endpoint, or the whole
+/// cutover, relied on the fixed sibling wait alone.
+const ROUTE_FENCE_STATUS_HEADER: &str = "X-TrajectDB-Route-Fence";
+
+/// Key of the roll-forward report that carries the routing fence status.
+const ROUTE_FENCE_REPORT_KEY: &str = "route_fence";
+
+/// How many times a roll-forward attempt raises the routing fence on one endpoint before it
+/// gives up and keeps the migration in `RebalancePhase::Pruning`.
+const ROUTE_FENCE_RAISE_ATTEMPTS: u32 = 3;
+
+/// Routing fence result of one roll-forward attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteFenceStatus {
+    /// Every source and target endpoint raised the fence and no older stamped request was
+    /// still running on it.
+    Acked,
+    /// At least one endpoint has no fence: HTTP 404 from a release without the route, or 501
+    /// from a Multi-Raft replica or a stateless or read-only store. Multi-Raft shard groups,
+    /// whose writes are applied from the log, are not fenced at all. These rely on the fixed
+    /// sibling wait.
+    Fallback,
+}
+
+impl RouteFenceStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            RouteFenceStatus::Acked => "acked",
+            RouteFenceStatus::Fallback => "fallback",
+        }
+    }
+}
+
+/// Add [`ROUTE_FENCE_STATUS_HEADER`] to a rebalance response from the roll-forward `report`.
+fn with_route_fence_status(resp: HttpResponse, report: &JsonValue) -> HttpResponse {
+    match report.get(ROUTE_FENCE_REPORT_KEY).and_then(|v| v.as_str()) {
+        Some(status @ ("acked" | "fallback")) => resp.with_header(ROUTE_FENCE_STATUS_HEADER, status),
+        _ => resp,
+    }
+}
+
+/// Outcome of raising the routing fence on one shard endpoint.
+enum EndpointFenceOutcome {
+    Acked,
+    /// A definite answer that the endpoint has no route fence.
+    Unsupported(String),
+    /// Anything else: older writes still running, an unexpected reply, an error status or a
+    /// transport error. The raise is idempotent and may be sent again.
+    Failed(String),
+}
+
+fn raise_route_fence_on_endpoint(
+    state: &CoordinatorState,
+    endpoint: &str,
+    min_epoch: u64,
+    internal_hdrs: &[(String, String)],
+) -> EndpointFenceOutcome {
+    let body = format!(r#"{{"min_route_epoch":{min_epoch},"wait_ms":5000}}"#);
+    match send_with_safe_failover(
+        state,
+        &[endpoint.to_string()],
+        "POST",
+        crate::server::route_fence::ROUTE_FENCE_PATH,
+        body.as_bytes(),
+        internal_hdrs,
+        true,
+        64 * 1024,
+    ) {
+        Ok((200, resp)) => {
+            let reply = json::parse(&String::from_utf8_lossy(&resp)).ok();
+            let drained = reply
+                .as_ref()
+                .and_then(|v| v.get("drained").and_then(|d| d.as_bool()))
+                == Some(true);
+            let in_force = reply
+                .as_ref()
+                .and_then(|v| v.get("min_route_epoch").and_then(|e| e.as_u64()));
+            if in_force.is_none_or(|e| e < min_epoch) {
+                EndpointFenceOutcome::Failed(format!(
+                    "the reply does not confirm a fence at epoch {min_epoch}: {}",
+                    String::from_utf8_lossy(&resp)
+                ))
+            } else if !drained {
+                EndpointFenceOutcome::Failed(
+                    "writes routed with an older epoch were still running when it answered".into(),
+                )
+            } else {
+                EndpointFenceOutcome::Acked
+            }
+        }
+        Ok((code @ (404 | 501), resp)) => EndpointFenceOutcome::Unsupported(format!(
+            "HTTP {code}: {}",
+            String::from_utf8_lossy(&resp)
+        )),
+        Ok((code, resp)) => EndpointFenceOutcome::Failed(format!(
+            "HTTP {code}: {}",
+            String::from_utf8_lossy(&resp)
+        )),
+        Err(e) => EndpointFenceOutcome::Failed(e.to_string()),
+    }
+}
+
+/// Raise the routing fence to `min_epoch` on every endpoint of `shards`. An endpoint that does
+/// not confirm the fence is asked again, up to [`ROUTE_FENCE_RAISE_ATTEMPTS`] times. Returns
+/// `Acked` when every endpoint raised the fence and drained older writes, `Fallback` when at
+/// least one answered that it has no fence (or the shards are Multi-Raft groups), and an error
+/// when an endpoint that supports the fence still has not confirmed it. On an error the final
+/// delta and the prune must not run.
+fn raise_route_fence_on_shards(
+    state: &CoordinatorState,
+    min_epoch: u64,
+    shards: &[(u32, Vec<String>)],
+    internal_hdrs: &[(String, String)],
+) -> std::result::Result<RouteFenceStatus, String> {
+    if state.multi_raft_router.is_some() {
+        // Multi-Raft shards apply writes from their logs, which the HTTP fence never checks.
+        return Ok(RouteFenceStatus::Fallback);
+    }
+    let mut status = RouteFenceStatus::Acked;
+    for (sid, eps) in shards {
+        for ep in eps {
+            let mut attempt = 1u32;
+            loop {
+                match raise_route_fence_on_endpoint(state, ep, min_epoch, internal_hdrs) {
+                    EndpointFenceOutcome::Acked => break,
+                    EndpointFenceOutcome::Unsupported(reason) => {
+                        eprintln!(
+                            "[trajectdb-coord] warning: shard {sid} endpoint {ep} has no route fence ({reason}); relying on the fixed sibling wait"
+                        );
+                        status = RouteFenceStatus::Fallback;
+                        break;
+                    }
+                    EndpointFenceOutcome::Failed(reason) => {
+                        if attempt >= ROUTE_FENCE_RAISE_ATTEMPTS {
+                            return Err(format!(
+                                "route fence at epoch {min_epoch} on shard {sid} endpoint {ep} not confirmed after {attempt} attempts ({reason}); keeping RebalancePhase::Pruning, the final delta and the prune wait for the fence"
+                            ));
+                        }
+                        eprintln!(
+                            "[trajectdb-coord] warning: route fence at epoch {min_epoch} on shard {sid} endpoint {ep} not confirmed ({reason}); asking again"
+                        );
+                        attempt += 1;
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            }
+        }
+    }
+    Ok(status)
+}
+
+/// Sync the ring from the Raft control plane now and return the catalog epoch read.
+fn sync_topology_from_raft(state: &CoordinatorState) -> Result<u64> {
+    if state.control_plane.is_some() {
+        sync_ring_from_control_plane(state)
+    } else {
+        sync_ring_from_raft_http(state)
+    }
+}
+
+/// Roll-forward step before the final delta and the prune: raise the routing fence on every
+/// pending source shard (every source when none is pending) and on the target, at the
+/// migration's recorded cutover catalog epoch. A migration without a recorded epoch (rebuilt
+/// from the catalog, or saved by an earlier release) is fenced at the catalog epoch read now,
+/// which is at least the cutover's, and that epoch is recorded. Raft control plane only: other
+/// coordinators send no routing epoch.
+fn raise_route_fence_for_migration(
+    state: &CoordinatorState,
+    snapshot: &ActiveMigration,
+    internal_hdrs: &[(String, String)],
+) -> std::result::Result<RouteFenceStatus, String> {
+    let mut fence_epoch = snapshot.route_fence_epoch;
+    if fence_epoch == 0 {
+        let read = sync_topology_from_raft(state).map_err(|e| {
+            format!(
+                "Raft catalog could not be read to choose the routing fence epoch for migration {}: {e}; keeping RebalancePhase::Pruning",
+                snapshot.migration_id
+            )
+        })?;
+        // A lagging Raft endpoint can answer with an older catalog than the one this coordinator
+        // already applied, which is the one that moved the migration into Pruning.
+        fence_epoch = read.max(state.synced_catalog_epoch.load(Ordering::Acquire));
+        if fence_epoch == 0 {
+            return Err(format!(
+                "Raft catalog reported epoch 0 for migration {}; keeping RebalancePhase::Pruning until the routing fence can be raised",
+                snapshot.migration_id
+            ));
+        }
+        if let Ok(mut g) = state.active_migration.write()
+            && let Some(ref mut mig) = *g
+            && mig.migration_id == snapshot.migration_id
+            && mig.phase == RebalancePhase::Pruning
+            && mig.route_fence_epoch == 0
+        {
+            mig.route_fence_epoch = fence_epoch;
+            // Best effort: a later attempt that finds no recorded epoch reads a catalog epoch at
+            // least as high, and a fence is never lowered.
+            let _ = state.persist_migration_snapshot(Some(mig));
+        }
+    }
+    let mut fenced = if snapshot.pending_prune_sources.is_empty() {
+        snapshot.source_shards.clone()
+    } else {
+        snapshot.pending_prune_sources.clone()
+    };
+    fenced.push((snapshot.new_shard_id, snapshot.new_endpoints.clone()));
+    raise_route_fence_on_shards(state, fence_epoch, &fenced, internal_hdrs)
 }
 
 fn build_raft_pruning_metadata_json(
@@ -27858,7 +33134,9 @@ fn run_post_cutover_roll_forward(
 }
 
 /// Post-cutover roll-forward engine (`TRA-18`):
-/// 1. Drains pre-cutover in-flight writers (`< cutover_epoch`).
+/// 1. Drains pre-cutover in-flight writers (`< cutover_epoch`). With a Raft control plane it
+///    then raises the shards' routing fence (`raise_route_fence_for_migration`) and stops, still
+///    in `RebalancePhase::Pruning`, when a shard that supports the fence does not confirm it.
 /// 2. Re-exports any remaining migrated spans & scores from every shard in `pending_prune_sources`
 ///    into `new_shard_id` (works identically even after a coordinator restart!).
 /// 3. Flushes `new_shard_id` before pruning any source shard.
@@ -27918,6 +33196,20 @@ fn run_post_cutover_roll_forward_inner(
             ));
         }
     }
+
+    // Step 1b (Raft control plane): raise the shards' routing fence before the final delta and
+    // the prune, on every attempt (the foreground cutover, the background worker and a resume
+    // after a restart), so a sibling still routing by the old ring cannot write to a source
+    // after the final delta. A fence that an endpoint supports but has not confirmed keeps
+    // RebalancePhase::Pruning; the raise is idempotent and the next attempt sends it again.
+    let route_fence_status = if has_raft_control_plane(state) {
+        match raise_route_fence_for_migration(state, &snapshot, internal_hdrs) {
+            Ok(status) => Some(status),
+            Err(msg) => return Err(record_pruning_err(msg, 503)),
+        }
+    } else {
+        None
+    };
 
     let mut local_migrated: HashMap<u32, HashSet<String>> = HashMap::new();
     let migrated_map: &mut HashMap<u32, HashSet<String>> = match initial_migrated {
@@ -28137,7 +33429,7 @@ fn run_post_cutover_roll_forward_inner(
 
     let total_traces_migrated: u64 = migrated_map.values().map(|set| set.len() as u64).sum();
     let done_ns = now_unix_nanos();
-    let report_json = {
+    let mut report_json = {
         let Ok(mut guard) = state.active_migration.write() else {
             return Err((500, "rebalance lock poisoned".into()));
         };
@@ -28160,6 +33452,12 @@ fn run_post_cutover_roll_forward_inner(
             JsonValue::Object(BTreeMap::new())
         }
     };
+    if let (Some(status), JsonValue::Object(fields)) = (route_fence_status, &mut report_json) {
+        fields.insert(
+            ROUTE_FENCE_REPORT_KEY.into(),
+            JsonValue::String(status.as_str().into()),
+        );
+    }
     if !snapshot.prune_source {
         let _ = state.record_retained_exclusion(&snapshot, true);
     }
@@ -28333,55 +33631,19 @@ fn backfill_pass_for_migration(
         // Also export & migrate eval scores belonging to traces routed to `new_shard_id`
         // (serialized under `migration_mutation_lock` so deleted scores cannot resurrect!).
         let _score_mut_lock = state.migration_mutation_lock.lock().ok();
-        // `rationale` is the public text only (no `__meta__` suffix), so also export the
-        // metadata columns that `EvalScore::from_json` re-embeds. Otherwise a commented score
-        // lands on the new shard without its project and under a different key (`TRA-309`).
-        let score_query = br#"{"query":"SELECT score_id, trace_id, span_id, name, value_num, value_bool, value_cat, source, evaluator_version, rationale, experiment_id, dataset_item_id, created_ns, version_ns, project_id, session_id, target_type, custom_eval_config_id, annotator_id FROM scores"}"#;
-        let (sc_code, sc_body) = send_with_safe_failover(
-            state,
-            src_eps,
-            "POST",
-            "/api/v1/query",
-            score_query,
-            internal_hdrs,
-            true,
-            state.max_fanin_bytes,
-        )
-        .map_err(|e| (502, format!("score export from shard {src_sid} failed: {e}")))?;
-        if !(200..300).contains(&sc_code) {
-            let err_code = if sc_code == 401 || sc_code == 403 {
-                sc_code
-            } else {
-                502
-            };
-            return Err((
-                err_code,
-                format!(
-                    "score export from shard {src_sid} HTTP {sc_code}: {}",
-                    String::from_utf8_lossy(&sc_body)
-                ),
-            ));
-        }
-        let sc_val = json::parse(&String::from_utf8_lossy(&sc_body)).map_err(|e| {
-            (
-                502,
-                format!("invalid JSON from shard {src_sid} score export: {e}"),
-            )
-        })?;
+        let exported_scores = export_scores_for_rebalance(state, *src_sid, src_eps, internal_hdrs)?;
         let mut scores_to_transfer = Vec::new();
-        if let Some(rows) = sc_val.get("rows").and_then(|v| v.as_array()) {
-            for row in rows {
-                if let Some(tid_raw) = row.get("trace_id").and_then(|v| v.as_str()) {
-                    let key = canonical_shard_key(tid_raw);
-                    if target_ring.route(&key).map(|s| s.shard_id) == Some(new_shard_id)
-                        && let Ok(sc) = EvalScore::from_json(row)
-                    {
-                        migrated_by_source
-                            .entry(*src_sid)
-                            .or_default()
-                            .insert(tid_raw.to_string());
-                        scores_to_transfer.push(sc.to_replication_json());
-                    }
+        for row in &exported_scores {
+            if let Some(tid_raw) = row.get("trace_id").and_then(|v| v.as_str()) {
+                let key = canonical_shard_key(tid_raw);
+                if target_ring.route(&key).map(|s| s.shard_id) == Some(new_shard_id)
+                    && let Ok(sc) = EvalScore::from_json(row)
+                {
+                    migrated_by_source
+                        .entry(*src_sid)
+                        .or_default()
+                        .insert(tid_raw.to_string());
+                    scores_to_transfer.push(sc.to_replication_json());
                 }
             }
         }
@@ -28424,6 +33686,85 @@ fn backfill_pass_for_migration(
     Ok(imported_count)
 }
 
+/// Read every live score of source shard `src_sid` for a rebalance, as JSON objects from which
+/// [`EvalScore::from_json`] rebuilds each score with its key, scope and metadata.
+///
+/// The source's `GET /api/v1/internal/shard/export_scores` returns each score in its lossless
+/// replication form ([`EvalScore::to_replication_json`]). That keeps scope and metadata that have
+/// no SQL column, such as a `tenant_id`, `org_id` or `workspace_id` scope. A source on an earlier
+/// release has no such route and answers 404 `route not found`; it is then read through
+/// `SELECT ... FROM scores` with the metadata columns that SQL does show, as earlier
+/// coordinators did. Any other reply that is not a success, including any other 404, is
+/// returned as an error.
+fn export_scores_for_rebalance(
+    state: &CoordinatorState,
+    src_sid: u32,
+    src_eps: &[String],
+    internal_hdrs: &[(String, String)],
+) -> std::result::Result<Vec<JsonValue>, (u16, String)> {
+    let failed = |code: u16, body: &[u8]| {
+        let err_code = if code == 401 || code == 403 { code } else { 502 };
+        (
+            err_code,
+            format!(
+                "score export from shard {src_sid} HTTP {code}: {}",
+                String::from_utf8_lossy(body)
+            ),
+        )
+    };
+    let rows_of = |body: &[u8], field: &str| -> std::result::Result<Vec<JsonValue>, (u16, String)> {
+        let val = json::parse(&String::from_utf8_lossy(body)).map_err(|e| {
+            (502, format!("invalid JSON from shard {src_sid} score export: {e}"))
+        })?;
+        Ok(val
+            .get(field)
+            .and_then(|v| v.as_array())
+            .map(|rows| rows.to_vec())
+            .unwrap_or_default())
+    };
+    let (code, body) = send_with_safe_failover(
+        state,
+        src_eps,
+        "GET",
+        "/api/v1/internal/shard/export_scores",
+        &[],
+        internal_hdrs,
+        true,
+        state.max_fanin_bytes,
+    )
+    .map_err(|e| (502, format!("score export from shard {src_sid} failed: {e}")))?;
+    // Only the catch-all reply of a router without this route (`route not found: GET ...`)
+    // marks an earlier release. A shard on this release also answers 404 when a score read
+    // fails with not found, for example an SST that is missing; that is reported, because the
+    // SQL export would move the scores without the scope it cannot show.
+    let route_missing = code == 404 && String::from_utf8_lossy(&body).contains("route not found");
+    if !route_missing {
+        if !(200..300).contains(&code) {
+            return Err(failed(code, &body));
+        }
+        return rows_of(&body, "scores");
+    }
+    // `rationale` is the public text only (no `__meta__` suffix), so also export the metadata
+    // columns that `EvalScore::from_json` re-embeds. Otherwise a commented score lands on the
+    // new shard without its project and under a different key.
+    let score_query = br#"{"query":"SELECT score_id, trace_id, span_id, name, value_num, value_bool, value_cat, source, evaluator_version, rationale, experiment_id, dataset_item_id, created_ns, version_ns, project_id, session_id, target_type, custom_eval_config_id, annotator_id FROM scores"}"#;
+    let (code, body) = send_with_safe_failover(
+        state,
+        src_eps,
+        "POST",
+        "/api/v1/query",
+        score_query,
+        internal_hdrs,
+        true,
+        state.max_fanin_bytes,
+    )
+    .map_err(|e| (502, format!("score export from shard {src_sid} failed: {e}")))?;
+    if !(200..300).contains(&code) {
+        return Err(failed(code, &body));
+    }
+    rows_of(&body, "rows")
+}
+
 /// Crash-atomic persistence of `ActiveMigration` state to `<state_dir>/active_migration.json`.
 fn persist_active_migration_atomic(dir: &Path, mig: Option<&ActiveMigration>) -> Result<()> {
     fs::create_dir_all(dir)?;
@@ -28455,6 +33796,10 @@ fn persist_active_migration_atomic(dir: &Path, mig: Option<&ActiveMigration>) ->
     if let Some(ref le) = m.last_error {
         root.insert("last_error".into(), JsonValue::String(le.clone()));
     }
+    // Written only when set; a previous release ignores the key.
+    if m.register_outcome_unknown {
+        root.insert("register_outcome_unknown".into(), JsonValue::Bool(true));
+    }
     let encode_pairs = |pairs: &[(u32, Vec<String>)]| -> JsonValue {
         JsonValue::Array(
             pairs
@@ -28481,6 +33826,13 @@ fn persist_active_migration_atomic(dir: &Path, mig: Option<&ActiveMigration>) ->
         "cutover_epoch".into(),
         crate::cluster::raft::encode_lossless_u64_json(m.cutover_epoch),
     );
+    // Written only when set; a previous release ignores the key.
+    if m.route_fence_epoch > 0 {
+        root.insert(
+            "route_fence_epoch".into(),
+            crate::cluster::raft::encode_lossless_u64_json(m.route_fence_epoch),
+        );
+    }
     root.insert("spans_migrated".into(), JsonValue::Int(m.spans_migrated as i64));
     root.insert("traces_migrated".into(), JsonValue::Int(m.traces_migrated as i64));
     root.insert(
@@ -28725,6 +34077,10 @@ fn load_active_migration_from_dir(dir: &Path) -> Result<Option<ActiveMigration>>
     // corrupt: reading it as 0 would skip the pre-cutover drain (`TRA-65`).
     let cutover_epoch =
         crate::cluster::raft::optional_lossless_u64(&v, "cutover_epoch")?.unwrap_or(0);
+    // Absent in files written before the field existed: the roll-forward then fences at the
+    // current catalog epoch.
+    let route_fence_epoch =
+        crate::cluster::raft::optional_lossless_u64(&v, "route_fence_epoch")?.unwrap_or(0);
     let last_error = v
         .get("last_error")
         .and_then(|x| x.as_str())
@@ -28752,6 +34108,12 @@ fn load_active_migration_from_dir(dir: &Path) -> Result<Option<ActiveMigration>>
         prune_source,
         cutover_epoch,
         last_error,
+        // Absent in files written before the field existed: no unknown outcome is recorded.
+        register_outcome_unknown: v
+            .get("register_outcome_unknown")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        route_fence_epoch,
     }))
 }
 
@@ -28788,19 +34150,58 @@ fn apply_rebalance_catalog_metadata(
                             norm_eps.push(norm);
                         }
                     }
-                    if !norm_eps.is_empty()
-                        && !mig_w
-                            .as_ref()
-                            .is_some_and(|m| m.dual_write_active && m.new_shard_id == new_sid)
-                    {
+                    let active_same_target = mig_w
+                        .as_ref()
+                        .is_some_and(|m| m.dual_write_active && m.new_shard_id == new_sid);
+                    if !norm_eps.is_empty() && active_same_target {
+                        // `rebalance.dual_write` holds one migration at a time, so this
+                        // coordinator can miss the clear between an aborted migration and a retry
+                        // to the same shard. It adopts the retry's id, and its endpoints when they
+                        // differ, in place, so the retry's own clear also ends this dual-write and
+                        // writes go to the retry's target. Phase, sources and the unknown-outcome
+                        // flag are kept.
+                        if let Some(id) = dw_val
+                            .get("migration_id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            && let Some(ref mut m) = *mig_w
+                            && m.migration_id != id
+                        {
+                            m.migration_id = id.to_string();
+                            if m.new_endpoints != norm_eps {
+                                let mut t_ring = ring_w.clone();
+                                t_ring.add_shard(new_sid, norm_eps.clone());
+                                m.target_ring = t_ring;
+                                m.new_endpoints = norm_eps;
+                            }
+                        }
+                    } else if !norm_eps.is_empty() {
                         let mut t_ring = ring_w.clone();
                         t_ring.add_shard(new_sid, norm_eps.clone());
-                        *mig_w = Some(ActiveMigration::new(new_sid, norm_eps, t_ring));
+                        // A local migration to the same shard whose `RegisterShard` outcome is
+                        // unknown keeps that record, so the target is still never wiped.
+                        let carried = mig_w
+                            .as_ref()
+                            .filter(|m| m.new_shard_id == new_sid && m.register_outcome_unknown)
+                            .map(|m| m.migration_id.clone());
+                        let mut m = ActiveMigration::new(new_sid, norm_eps, t_ring);
+                        if let Some(id) = dw_val
+                            .get("migration_id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            m.migration_id = id.to_string();
+                        } else if let Some(ref id) = carried {
+                            m.migration_id = id.clone();
+                        }
+                        m.register_outcome_unknown = carried.is_some();
+                        *mig_w = Some(m);
                     }
                 }
             }
         } else if let Some(ref mut mig) = *mig_w
             && mig.dual_write_active
+            && inactive_dual_write_applies_to(&dw_val, mig)
         {
             mig.dual_write_active = false;
         }
@@ -28891,6 +34292,8 @@ fn apply_rebalance_catalog_metadata(
                     mig.pending_prune_sources = pending_sources;
                     mig.prune_source = prune_source;
                     mig.phase = RebalancePhase::Pruning;
+                    // The catalog lists the target: its `RegisterShard` outcome is now known.
+                    mig.register_outcome_unknown = false;
                     if !prune_source
                         && !all_sources.is_empty()
                         && !ret_w.iter().any(|r| r.migration_id == mig.migration_id)
@@ -29016,18 +34419,57 @@ fn validate_recovered_target_ring(
 
 fn clear_raft_dual_write_metadata(state: &CoordinatorState, new_shard_id: u32) {
     if has_raft_control_plane(state) {
-        let mut m = BTreeMap::new();
-        m.insert("active".into(), JsonValue::Bool(false));
-        m.insert("shard_id".into(), JsonValue::Int(new_shard_id as i64));
+        let migration_id = state
+            .active_migration
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .filter(|m| m.new_shard_id == new_shard_id)
+                    .map(|m| m.migration_id.clone())
+            })
+            .unwrap_or_default();
         let _ = propose_catalog_command_via_raft(
             state,
             &ClusterCatalogCommand::SetMetadata {
                 key: "rebalance.dual_write".into(),
-                value: JsonValue::Object(m).to_canonical_string(),
+                value: build_raft_dual_write_cleared_json(new_shard_id, &migration_id),
             },
             Duration::from_secs(5),
         );
     }
+}
+
+/// `rebalance.dual_write` catalog value that ends the dual-write of the migration
+/// `migration_id` to `new_shard_id`. It names the migration, so a coordinator that has since
+/// adopted another migration's dual-write ignores a late or repeated clear of an earlier one
+/// (see [`inactive_dual_write_applies_to`]). Only coordinators read this value; older ones ignore
+/// the `migration_id` key.
+fn build_raft_dual_write_cleared_json(new_shard_id: u32, migration_id: &str) -> String {
+    let mut m = BTreeMap::new();
+    m.insert("active".into(), JsonValue::Bool(false));
+    m.insert("shard_id".into(), JsonValue::Int(new_shard_id as i64));
+    if !migration_id.is_empty() {
+        m.insert("migration_id".into(), JsonValue::String(migration_id.to_string()));
+    }
+    JsonValue::Object(m).to_canonical_string()
+}
+
+/// Whether an inactive `rebalance.dual_write` value ends the dual-write of `mig`. A value that
+/// names another migration or another target shard is a clear of an earlier migration and is
+/// ignored. A value without those keys (written by an older coordinator) applies to the active
+/// migration, as it did before.
+fn inactive_dual_write_applies_to(dw_val: &JsonValue, mig: &ActiveMigration) -> bool {
+    let same_migration = dw_val
+        .get("migration_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .is_none_or(|id| id == mig.migration_id);
+    let same_shard = dw_val
+        .get("shard_id")
+        .and_then(|v| v.as_u64())
+        .is_none_or(|sid| sid == u64::from(mig.new_shard_id));
+    same_migration && same_shard
 }
 
 fn wipe_partial_target_shard(
@@ -29072,7 +34514,10 @@ fn handle_cluster_rebalance_abort(
     state: &CoordinatorState,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    let internal_hdrs = build_internal_tdbr_headers(fwd_hdrs);
+    let mut internal_hdrs = build_internal_tdbr_headers(fwd_hdrs);
+    // The abort cleanup is not routed by the ring, so a routing fence must not refuse it.
+    internal_hdrs
+        .retain(|(k, _)| !k.eq_ignore_ascii_case(crate::server::route_fence::ROUTE_EPOCH_HEADER));
     // In Raft mode, a target shard that the catalog already lists is a committed cutover:
     // siblings route to it, so wiping it here would lose their writes (`TRA-18`). Read the
     // catalog before taking the locks, since it can be a network call.
@@ -29090,9 +34535,21 @@ fn handle_cluster_rebalance_abort(
             })
             .map(|m| m.new_shard_id)
     });
+    // The same catalog read also tells whether the coordinator running the cutover published
+    // an unknown `RegisterShard` outcome for this target in `rebalance.dual_write`. This
+    // coordinator's own flag covers only a cutover it proposed; a sibling that rebuilt the
+    // migration from the catalog learns of it only here.
+    let mut catalog_unknown_register_target: Option<u32> = None;
     let raft_registered_target: Option<u32> = match pre_cutover_target {
-        Some(sid) if has_raft_control_plane(state) => match fetch_raft_catalog_shard_ids(state) {
-            Some(sids) => sids.contains(&sid).then_some(sid),
+        Some(sid) if has_raft_control_plane(state) => match fetch_raft_catalog_shards_and_dual_write(
+            state,
+        ) {
+            Some((sids, dual_write)) => {
+                if dual_write_records_unknown_register(dual_write.as_deref(), sid) {
+                    catalog_unknown_register_target = Some(sid);
+                }
+                sids.contains(&sid).then_some(sid)
+            }
             None => {
                 return HttpResponse::error_json(
                     503,
@@ -29134,6 +34591,20 @@ fn handle_cluster_rebalance_abort(
                 409,
                 &format!(
                     "cannot abort migration {}: its cutover to shard {} is being committed or is already committed in the Raft catalog, so it rolls forward",
+                    mig.migration_id, mig.new_shard_id
+                ),
+            );
+        }
+        if mig.register_outcome_unknown
+            || catalog_unknown_register_target == Some(mig.new_shard_id)
+        {
+            // The catalog does not list the target yet, but a proposed `RegisterShard` with an
+            // unknown outcome may still commit, after which siblings route writes to it. Wiping
+            // it now could lose those writes.
+            return HttpResponse::error_json(
+                409,
+                &format!(
+                    "cannot abort migration {}: the outcome of its RegisterShard({}) is unknown and it may still commit, so the target shard is kept and the migration only rolls forward",
                     mig.migration_id, mig.new_shard_id
                 ),
             );
@@ -29649,8 +35120,420 @@ fn strip_trailing_clickhouse_format(sql: &str) -> (String, Option<String>) {
 }
 
 #[cfg(test)]
+mod lww_scope_tests {
+    use super::*;
+
+    /// A coordinator span write may carry `lww_scope` only from a coordinator admin, with a valid
+    /// scope, and only on the direct Multi-Raft path. Each refusal comes before any shard write.
+    #[test]
+    fn coordinator_lww_scope_needs_an_admin_a_valid_scope_and_multi_raft() {
+        let ring = parse_shard_spec("0=http://127.0.0.1:9").unwrap();
+        let cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_api_keys(&["writer-key".to_string(), "admin-key".to_string()])
+            .with_admin_api_keys(&["admin-key".to_string()]);
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st = coord.state();
+        let req = |key: &str, query: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/spans/batch".into(),
+            query: query.into(),
+            headers: HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]),
+            body: br#"[{"trace_id":"5c0e0000000000000000000000000003","span_id":"5c0e000000000003","name":"s"}]"#
+                .to_vec(),
+        };
+        let scoped = "lww_scope=user_id%3DA";
+
+        assert!(matches!(st.requested_span_lww_scope(&req("admin-key", "")), Ok(None)));
+        let policies = st
+            .requested_span_lww_scope(&req("admin-key", scoped))
+            .unwrap()
+            .unwrap();
+        let pairs: Vec<(&str, &str)> = policies
+            .iter()
+            .map(|p| (p.filter_column.as_str(), p.filter_value.as_str()))
+            .collect();
+        assert_eq!(pairs, vec![("user_id", "A")]);
+        assert!(matches!(
+            st.requested_span_lww_scope(&req("writer-key", scoped)),
+            Err((403, _))
+        ));
+        assert!(matches!(
+            st.requested_span_lww_scope(&req("admin-key", "lww_scope=user_id")),
+            Err((400, _))
+        ));
+
+        // Without Multi-Raft shards the coordinator cannot carry the stamp to the shard, so it
+        // refuses the write before routing it.
+        let resp = route_span_write(st, &req("admin-key", scoped), &[]);
+        assert_eq!(resp.status, 400);
+        assert!(String::from_utf8_lossy(&resp.body).contains("Multi-Raft"));
+        let resp = route_span_write(st, &req("writer-key", scoped), &[]);
+        assert_eq!(resp.status, 403);
+    }
+
+    /// Through a Multi-Raft coordinator, a span write with `lww_scope` is stamped before the
+    /// coordinator proposes it, so every replica stores the stamp as row data. A tombstone without
+    /// a scope reaches neither stamped row, and a tombstone with `lww_scope=user_id=A` deletes A's
+    /// row and leaves B's row with the same IDs, on every replica.
+    #[test]
+    fn coordinator_lww_scope_stamps_multi_raft_rows_and_scoped_tombstone_deletes_only_its_row() {
+        fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ok() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "coord_lww_scope_mr_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut nodes = Vec::new();
+        let mut dbs = Vec::new();
+        let mut srvs = Vec::new();
+        for i in 1..=3u64 {
+            let mut db_cfg = crate::engine::DbConfig::new(dir.join(format!("n{i}")));
+            db_cfg.auto_sketch_embeddings = false;
+            db_cfg.async_secondary_indexing = false;
+            let db = Arc::new(crate::engine::TrajectDb::open(db_cfg).unwrap());
+            srvs.push(crate::server::http::spawn_server((*db).clone(), "127.0.0.1:0", 2).unwrap());
+            let mut rcfg = crate::cluster::multi_raft::MultiRaftNodeConfig::new(
+                i,
+                "127.0.0.1:0",
+                dir.join(format!("raft_n{i}")),
+            );
+            rcfg.heartbeat_ms = 35;
+            rcfg.election_timeout_ms = 180;
+            nodes.push(crate::cluster::multi_raft::MultiRaftClusterNode::spawn(rcfg).unwrap());
+            dbs.push(db);
+        }
+        for (idx, node) in nodes.iter().enumerate() {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|n| n.node_id() != node.node_id())
+                .map(|n| (n.node_id(), n.addr().to_string()))
+                .collect();
+            node.add_shard(0, peers, dbs[idx].clone(), None).unwrap();
+        }
+        wait_until("a leader for shard 0", || {
+            nodes.iter().any(|n| {
+                n.shard_status(0)
+                    .is_ok_and(|s| s.role == crate::cluster::raft::RaftRole::Leader)
+            })
+        });
+        let replicas: Vec<ShardReplicaEndpoint> = nodes
+            .iter()
+            .zip(&srvs)
+            .map(|(n, srv)| {
+                ShardReplicaEndpoint::new(
+                    n.node_id(),
+                    0,
+                    format!("http://{}", srv.addr),
+                    n.addr().to_string(),
+                )
+            })
+            .collect();
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([(0u32, replicas)]),
+            None,
+            "localhost",
+        ));
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, srvs.iter().map(|s| format!("http://{}", s.addr)).collect());
+        // No coordinator authentication: every caller is a coordinator admin.
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+        let st = coord.state();
+
+        let tid = "5c0e0000000000000000000000000004";
+        let span = |sid: &str, name: &str, version: i64, deleted: bool| {
+            let deleted_attr = if deleted { r#","is_deleted":true"# } else { "" };
+            format!(
+                r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"{name}","start_ns":1760000000000000000,"end_ns":1760000000000000500,"attributes":{{"_version":{version}{deleted_attr}}}}}"#
+            )
+        };
+        let write = |query: &str, spans: &[String]| {
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/spans/batch".into(),
+                query: query.into(),
+                headers: HashMap::new(),
+                body: format!("[{}]", spans.join(",")).into_bytes(),
+            };
+            let resp = route_span_write(st, &req, &[]);
+            assert!(
+                (200..300).contains(&resp.status),
+                "{query}: HTTP {} {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        };
+        let on_every_replica = |name: &str, n: i64| {
+            dbs.iter().all(|db| {
+                db.query(&format!("SELECT count() FROM spans WHERE name = '{name}'"))
+                    .is_ok_and(|r| r.rows[0][0].as_i64() == Some(n))
+            })
+        };
+        let sid = "5c0e000000000004";
+
+        write("dedup_span_id=1&lww_scope=user_id%3DA", &[span(sid, "a_row", 1, false)]);
+        write("dedup_span_id=1&lww_scope=user_id%3DB", &[span(sid, "b_row", 1, false)]);
+        wait_until("both rows on every replica", || {
+            on_every_replica("a_row", 1) && on_every_replica("b_row", 1)
+        });
+        let trace_id = TraceId::parse_flexible(tid).unwrap();
+        for (i, db) in dbs.iter().enumerate() {
+            let stored = db.get_trace_spans(&trace_id).unwrap();
+            for (name, user, stamp) in [("a_row", "A", "user_id=A"), ("b_row", "B", "user_id=B")] {
+                let sp = stored
+                    .iter()
+                    .find(|s| s.name == name)
+                    .unwrap_or_else(|| panic!("replica {i} stores {name}"));
+                assert_eq!(sp.rls_tenant_scope(), Some(stamp), "replica {i} {name}");
+                assert_eq!(sp.user_id, user, "replica {i} {name}");
+            }
+        }
+
+        // An unscoped tombstone is keyed by its attribute scope and deletes neither stamped row.
+        // The live marker in the same batch shows when a replica has applied it.
+        write(
+            "dedup_span_id=1",
+            &[
+                span(sid, "tombstone", 2, true),
+                span("5c0e000000000005", "marker_unscoped", 1, false),
+            ],
+        );
+        wait_until("the unscoped tombstone on every replica", || {
+            on_every_replica("marker_unscoped", 1)
+        });
+        assert!(on_every_replica("a_row", 1), "an unscoped tombstone keeps A's row");
+        assert!(on_every_replica("b_row", 1), "an unscoped tombstone keeps B's row");
+
+        // A tombstone with A's scope deletes A's row only. Both tombstones are applied on every
+        // replica once A's row is gone there, so B's row must still be live.
+        write(
+            "dedup_span_id=1&lww_scope=user_id%3DA",
+            &[
+                span(sid, "tombstone", 3, true),
+                span("5c0e000000000006", "marker_scoped", 1, false),
+            ],
+        );
+        wait_until("the scoped tombstone deleting A's row on every replica", || {
+            on_every_replica("marker_scoped", 1) && on_every_replica("a_row", 0)
+        });
+        assert!(on_every_replica("b_row", 1), "neither tombstone deletes B's row");
+
+        drop(coord);
+        for n in &nodes {
+            n.stop();
+        }
+        drop(srvs);
+        drop(dbs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The per-request header only tightens the coordinator's reader staleness bound, and a value
+    /// that is not a whole number of milliseconds is refused.
+    #[test]
+    fn reader_staleness_bound_header_only_tightens() {
+        assert_eq!(effective_reader_staleness_bound_ms(0, None), Ok(0));
+        assert_eq!(effective_reader_staleness_bound_ms(10_000, None), Ok(10_000));
+        assert_eq!(effective_reader_staleness_bound_ms(10_000, Some("2500")), Ok(2_500));
+        assert_eq!(effective_reader_staleness_bound_ms(10_000, Some(" 60000 ")), Ok(10_000));
+        assert_eq!(effective_reader_staleness_bound_ms(10_000, Some("0")), Ok(10_000));
+        assert_eq!(effective_reader_staleness_bound_ms(0, Some("750")), Ok(750));
+        for bad in ["-1", "1.5", "10s", "soon"] {
+            assert!(effective_reader_staleness_bound_ms(10_000, Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// Under a bound a reader reply is served when its age is within the bound, or when its
+    /// index has reached the leader's commit index. The leader is asked only when needed, and a
+    /// reply without an age (an earlier release) never passes on age alone.
+    #[test]
+    fn reader_reply_staleness_rule() {
+        let never = || -> Option<u64> { panic!("the leader must not be asked") };
+        assert!(reader_reply_within_staleness(0, None, 0, never), "no bound");
+        assert!(reader_reply_within_staleness(1_000, Some(1_000), 3, never), "age at the bound");
+        assert!(reader_reply_within_staleness(1_000, Some(10), 0, never), "fresh index zero");
+        // Too old or no age: served only once the reader has caught up with the leader.
+        assert!(reader_reply_within_staleness(1_000, Some(1_001), 9, || Some(9)));
+        assert!(reader_reply_within_staleness(1_000, None, 12, || Some(9)));
+        assert!(!reader_reply_within_staleness(1_000, Some(5_000), 8, || Some(9)));
+        assert!(!reader_reply_within_staleness(1_000, None, 0, || Some(9)), "stale index zero");
+        assert!(!reader_reply_within_staleness(1_000, None, 9, || None), "no leader answered");
+    }
+
+    /// Without a Multi-Raft router no leader commit index is known, and a cached index is reused
+    /// only for half the bound.
+    #[test]
+    fn reader_leader_commit_index_uses_a_fresh_cache_entry_only() {
+        let coord = spawn_coordinator_with_config(
+            ConsistentHashRing::new(16),
+            CoordinatorConfig::new("127.0.0.1:0").with_reader_max_staleness_ms(1_000),
+        )
+        .unwrap();
+        let state = coord.state();
+        assert_eq!(reader_leader_commit_index(state, 0, 1_000), None);
+        state
+            .reader_commit_index_cache
+            .lock()
+            .unwrap()
+            .insert(0, (Some(41), Instant::now()));
+        assert_eq!(reader_leader_commit_index(state, 0, 1_000), Some(41));
+        state.reader_commit_index_cache.lock().unwrap().insert(
+            0,
+            (Some(41), Instant::now().checked_sub(Duration::from_millis(600)).unwrap()),
+        );
+        assert_eq!(reader_leader_commit_index(state, 0, 1_000), None, "older than half the bound");
+        coord.stop();
+    }
+
+    /// A lookup that finds no leader is cached like an index, so a shard whose replicas do not
+    /// answer is probed once per half bound rather than on every query, and probed again once
+    /// that entry is older than half the bound.
+    #[test]
+    fn reader_leader_commit_index_caches_a_failed_lookup_for_half_the_bound() {
+        use crate::cluster::multi_raft::{ShardLeaderRouter, ShardReplicaEndpoint};
+        use std::sync::atomic::AtomicUsize;
+
+        // A replica Raft address that accepts each connection and closes it at once.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let raft_addr = listener.local_addr().unwrap().to_string();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&connections);
+        let _ = thread::spawn(move || {
+            for stream in listener.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let topology = HashMap::from([(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, "http://127.0.0.1:9".to_string(), raft_addr)],
+        )]);
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0")
+            .with_reader_max_staleness_ms(10_000)
+            .with_multi_raft_router(Arc::new(ShardLeaderRouter::with_replicas(
+                topology,
+                None,
+                "localhost",
+            )));
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ConsistentHashRing::new(16), cfg).unwrap();
+        let state = coord.state();
+
+        assert_eq!(reader_leader_commit_index(state, 0, 10_000), None, "no leader answers");
+        let probed = connections.load(Ordering::SeqCst);
+        assert!(probed > 0, "the first lookup probes the replica");
+        let first_read_at = state.reader_commit_index_cache.lock().unwrap().get(&0).copied();
+        assert!(matches!(first_read_at, Some((None, _))), "the failed lookup is cached");
+        for _ in 0..5 {
+            assert_eq!(reader_leader_commit_index(state, 0, 10_000), None);
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), probed, "no probe within half the bound");
+
+        // Once the cached failure is older than half the bound, the lookup runs again.
+        let aged = Instant::now().checked_sub(Duration::from_millis(6_000)).unwrap();
+        state.reader_commit_index_cache.lock().unwrap().insert(0, (None, aged));
+        let before = Instant::now();
+        assert_eq!(reader_leader_commit_index(state, 0, 10_000), None);
+        let refreshed = state.reader_commit_index_cache.lock().unwrap().get(&0).copied();
+        assert!(
+            refreshed.is_some_and(|(index, read_at)| index.is_none() && read_at >= before),
+            "an expired failure is looked up again: {refreshed:?}"
+        );
+        coord.stop();
+    }
+
+    /// A raw image upload that names its user or trace gets the routing trace and a timestamp
+    /// before proposal, so every replica writes the same media asset row. An upload that names
+    /// neither is a standalone upload and is left unchanged, and a given trace or timestamp is kept.
+    #[test]
+    fn image_upload_stamp_adds_trace_and_timestamp_only_to_owned_images() {
+        let stamp = |body: &str| {
+            let mut v = json::parse(body).unwrap();
+            stamp_deterministic_keyed_write_body("/api/v1/media/image", &mut v, "routingtrace");
+            v
+        };
+        let text = |v: &JsonValue, key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_string);
+
+        let owned = stamp(r#"{"user_id":"alice","width":1}"#);
+        assert_eq!(text(&owned, "trace_id").as_deref(), Some("routingtrace"));
+        assert!(owned.get("timestamp_ns").and_then(|x| x.as_u64()).is_some_and(|ts| ts > 0));
+        assert_eq!(text(&owned, "user_id").as_deref(), Some("alice"));
+
+        for unowned in [r#"{"width":1}"#, r#"{"user_id":"  ","trace_id":"","width":1}"#] {
+            let v = stamp(unowned);
+            assert!(v.get("timestamp_ns").is_none(), "{unowned}");
+            assert!(text(&v, "trace_id").is_none_or(|t| t.is_empty()), "{unowned}");
+        }
+
+        let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let traced = stamp(&format!(r#"{{"trace_id":"{trace}","timestamp_ns":7,"width":1}}"#));
+        assert_eq!(text(&traced, "trace_id").as_deref(), Some(trace));
+        assert_eq!(traced.get("timestamp_ns").and_then(|x| x.as_u64()), Some(7));
+        assert!(traced.get("user_id").is_none());
+
+        // A client cannot mark its own upload as owned: the reserved body marker is removed,
+        // with or without an owner.
+        let marker = crate::server::routes::REPLICATED_IMAGE_OWNER_MARKER;
+        for forged in [
+            format!(r#"{{"{marker}":true,"user_id":"alice","width":1}}"#),
+            format!(r#"{{"{marker}":true,"width":1}}"#),
+        ] {
+            assert!(stamp(&forged).get(marker).is_none(), "{forged}");
+        }
+    }
+
+    /// The coordinator keeps `require_index` to itself: shards get the body without it, and an
+    /// unsupported value is refused before any shard is called.
+    #[test]
+    fn vector_search_require_index_is_taken_out_of_the_shard_body() {
+        let parse = |s: &str| json::parse(s).ok();
+        assert_eq!(
+            take_vector_require_index(parse(r#"{"vector":[1.0,0.5],"k":3}"#)),
+            Ok((false, None)),
+            "a body without the field is forwarded unchanged"
+        );
+        assert_eq!(take_vector_require_index(None), Ok((false, None)));
+
+        let (required, body) =
+            take_vector_require_index(parse(r#"{"vector":[1.0,0.5],"k":3,"require_index":" IVF "}"#))
+                .unwrap();
+        assert!(required);
+        let forwarded = json::parse(std::str::from_utf8(&body.unwrap()).unwrap()).unwrap();
+        assert!(forwarded.get("require_index").is_none(), "shards never see the field");
+        assert_eq!(forwarded.get("k").and_then(|v| v.as_u64()), Some(3));
+        assert_eq!(
+            forwarded.get("vector").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(2)
+        );
+
+        let (required, body) =
+            take_vector_require_index(parse(r#"{"vector":[1.0],"require_index":null}"#)).unwrap();
+        assert!(!required);
+        assert!(body.is_some());
+
+        for bad in [r#""hnsw""#, "true", "1", r#"["ivf"]"#] {
+            let body = format!(r#"{{"vector":[1.0],"require_index":{bad}}}"#);
+            assert!(
+                take_vector_require_index(parse(&body)).is_err(),
+                "require_index {bad} must be refused"
+            );
+        }
+    }
 
     /// TRA-65: `cutover_epoch` survives a persist/load round trip above `i64::MAX` instead of
     /// wrapping negative and reloading as 0, and a corrupt stored value is refused.
@@ -29693,6 +35576,40 @@ mod tests {
         assert_eq!(next_route_epoch(1).unwrap(), 2);
         assert_eq!(next_route_epoch(u64::MAX - 1).unwrap(), u64::MAX);
         assert!(matches!(next_route_epoch(u64::MAX), Err(DbError::Storage(_))));
+    }
+
+    /// The coordinator finds an unsupported `CAST` target anywhere a single node checks one,
+    /// including the places it evaluates itself, and accepts supported targets.
+    #[test]
+    fn unsupported_cast_targets_are_found_in_every_clause() {
+        let target = |sql: &str| {
+            let stmt = crate::query::parser::parse_query(sql)
+                .unwrap_or_else(|e| panic!("parse `{sql}`: {e}"));
+            first_unsupported_cast_target(&stmt)
+        };
+        for sql in [
+            "SELECT CAST(count() AS NOSUCHTYPE) AS c FROM t",
+            "SELECT id, count() AS n FROM t GROUP BY id HAVING CAST(n AS NOSUCHTYPE) IS NULL",
+            "SELECT CAST(c AS NOSUCHTYPE) AS x FROM (SELECT count() AS c FROM t) AS s",
+            "SELECT x FROM (SELECT CAST(v AS NOSUCHTYPE) AS x FROM t) AS s",
+            "SELECT id FROM t WHERE CAST(v AS NOSUCHTYPE) IS NULL",
+            "SELECT id FROM t ORDER BY CAST(v AS NOSUCHTYPE)",
+            "SELECT id FROM t WHERE id IN (SELECT CAST(v AS NOSUCHTYPE) FROM t)",
+            "SELECT CASE WHEN id = 1 THEN CAST(v AS NOSUCHTYPE) ELSE 0 END FROM t",
+            "SELECT id FROM t UNION ALL SELECT CAST(v AS NOSUCHTYPE) FROM t",
+            "EXPLAIN SELECT CAST(v AS NOSUCHTYPE) FROM t",
+        ] {
+            assert_eq!(target(sql).as_deref(), Some("NOSUCHTYPE"), "{sql}");
+        }
+        for sql in [
+            "SELECT CAST(count() AS Int64) AS c FROM t",
+            "SELECT CAST(v AS Decimal(10,2)), v::float8, CAST(id AS String) FROM t",
+            "SELECT id FROM t WHERE CAST(v AS Nullable(Float64)) < 10",
+            // Not a read-only statement: the shard that runs it checks it.
+            "INSERT INTO t VALUES (1, 2)",
+        ] {
+            assert_eq!(target(sql), None, "{sql}");
+        }
     }
 
     #[test]
@@ -29779,11 +35696,59 @@ mod tests {
                 "{sql} / {msg}"
             );
         }
-        // Other variants keep their status and body.
+        // Other variants keep their status. The router returns `NotFound` only for the leader's
+        // definite missing-object answer, which keeps its 404 and gains the `Not found: ` tag.
+        let (status, body) =
+            map_direct_ddl_propose_err_to_http(0, sql, DbError::NotFound(leader_msg.clone()));
+        assert_eq!(status, 404);
         assert_eq!(
-            map_direct_ddl_propose_err_to_http(0, sql, DbError::NotFound(leader_msg.clone())),
-            (404, leader_msg.into_bytes())
+            String::from_utf8(body).unwrap(),
+            format!(
+                r#"{{"error":{}}}"#,
+                JsonValue::String(format!("Not found: {leader_msg}")).to_canonical_string()
+            )
         );
+    }
+
+    /// The leader's definite missing-object answer reaches PGwire clients of a Multi-Raft
+    /// coordinator as 42P01 or 3D000, and a missing object reported after an attempt with an
+    /// unknown outcome as 40003, never as "does not exist".
+    #[test]
+    fn multiraft_missing_object_and_unknown_outcome_sqlstates() {
+        use crate::server::pgwire::pg_sqlstate;
+        // How broadcast DDL reports one failed shard, and how `execute_in_database` turns the
+        // response into the error the PGwire listener maps (404 -> NotFound, other -> 400 kind).
+        let envelope = |status: u16, body: Vec<u8>| -> DbError {
+            let shard_err = format!("HTTP {status}: {}", String::from_utf8(body).unwrap());
+            let resp = build_multi_shard_insert_error_response(status, &[], &[(0, shard_err)]);
+            let msg = String::from_utf8(resp.body).unwrap();
+            match resp.status {
+                404 => DbError::NotFound(msg),
+                _ => DbError::InvalidArgument(msg),
+            }
+        };
+        let sql = "DROP TABLE missing_object_x";
+        for (msg, want) in [
+            ("table 'missing_object_x' does not exist", "42P01"),
+            ("database 'missing_object_db' not found", "3D000"),
+        ] {
+            let (status, body) =
+                map_direct_ddl_propose_err_to_http(0, sql, DbError::NotFound(msg.into()));
+            assert_eq!(status, 404, "{msg}");
+            assert_eq!(pg_sqlstate(&envelope(status, body), false), want, "{msg}");
+        }
+
+        let unknown = format!(
+            "{}the outcome of an earlier attempt on shard 0 is unknown and it may have committed; the leader now reports: table 'missing_object_x' does not exist",
+            crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX
+        );
+        let (status, body) =
+            map_direct_ddl_propose_err_to_http(0, sql, DbError::QueryExec(unknown.clone()));
+        assert_eq!(status, 500);
+        let text = String::from_utf8(body.clone()).unwrap();
+        assert!(text.contains(r#""retryable":false"#), "{text}");
+        assert_eq!(pg_sqlstate(&envelope(status, body), false), "40003");
+        assert_eq!(pg_sqlstate(&DbError::QueryExec(unknown), false), "40003");
     }
 
     #[test]
@@ -29844,6 +35809,46 @@ mod tests {
         );
     }
 
+    /// Int64 `+`, `-` and `*` over a derived table wrap on overflow and stay Int64, as on a single
+    /// node (`TRA-164`), on the row path and on the group path. `/` still gives a Float64.
+    #[test]
+    fn tra164_derived_table_int64_arithmetic_wraps_like_single_node() {
+        let cols = vec!["x".to_string()];
+        let evaluate = |rows: &[Vec<JsonValue>], projection: &str| {
+            let sql = format!("SELECT {projection} FROM (SELECT x FROM t) AS s");
+            let crate::query::ast::Statement::Select(sel) =
+                crate::query::parser::parse_query(&sql).expect("parse derived select")
+            else {
+                panic!("expected select");
+            };
+            let (_, out) = eval_select_over_derived_table(&sel, &cols, rows)
+                .expect("evaluate derived select");
+            assert_eq!(out.len(), 1, "one row: {projection}");
+            out[0].clone()
+        };
+        let max_row = vec![vec![JsonValue::Int(i64::MAX)]];
+
+        // Row path (`eval_derived_row_expr`).
+        assert_eq!(
+            evaluate(&max_row, "x + 1 AS a, x * 2 AS b, x - 1 AS c"),
+            vec![
+                JsonValue::Int(i64::MIN),
+                JsonValue::Int(-2),
+                JsonValue::Int(i64::MAX - 1),
+            ]
+        );
+        assert_eq!(
+            evaluate(&[vec![JsonValue::Int(2)]], "x + 1 AS a, x / 2 AS d"),
+            vec![JsonValue::Int(3), JsonValue::Float(1.0)]
+        );
+
+        // Group path (`eval_derived_group_expr`).
+        assert_eq!(
+            evaluate(&max_row, "max(x) + 1 AS a, max(x) * 2 AS b"),
+            vec![JsonValue::Int(i64::MIN), JsonValue::Int(-2)]
+        );
+    }
+
     #[test]
     fn tra364_query_param_sql_is_decoded_once_before_classification() {
         let get = |path: &str, query: &str| HttpRequest {
@@ -29862,6 +35867,366 @@ mod tests {
             "/",
             "query=INSERT%20INTO%20t%20VALUES%20(1)"
         )));
+    }
+
+    /// The `admin_assertion` actor comes from the token the admin check matched. A request with
+    /// a viewer policy key in `X-ClickHouse-Key` and an admin key as a Bearer token passes the
+    /// admin check on the Bearer token, so it is recorded as that admin key, not as the viewer.
+    #[test]
+    fn admin_assertion_actor_uses_the_token_the_admin_check_matched() {
+        let policies = vec![
+            CoordinatorApiKeyPolicy::new("viewer", "viewer-key", false, false, BTreeMap::new()),
+            CoordinatorApiKeyPolicy::new("ops_admin", "ops-admin-key", true, true, BTreeMap::new()),
+        ];
+        let req = |headers: &[(&str, &str)], query: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/admin/delete-by-filter".into(),
+            query: query.into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: Vec::new(),
+        };
+
+        // Mixed headers: the broader credential reader picks the viewer key, the admin check reads
+        // the Bearer token, and the actor follows the admin check.
+        let mixed = req(
+            &[
+                ("x-clickhouse-key", "viewer-key"),
+                ("authorization", "Bearer ops-admin-key"),
+            ],
+            "",
+        );
+        assert_eq!(
+            CoordinatorState::extract_coord_auth_token(&mixed).as_deref(),
+            Some("viewer-key")
+        );
+        assert_eq!(
+            CoordinatorState::coord_admin_supplied_token(&mixed).as_deref(),
+            Some("ops-admin-key")
+        );
+        assert_eq!(
+            CoordinatorState::coord_admin_key_actor(&policies, &mixed),
+            "api_key_role:ops_admin"
+        );
+
+        // An admin key that belongs to no policy is recorded as `admin_api_key`, even next to a
+        // policy key in another header.
+        let legacy = req(
+            &[
+                ("x-clickhouse-key", "viewer-key"),
+                ("authorization", "Bearer legacy-admin-key"),
+            ],
+            "password=viewer-key",
+        );
+        assert_eq!(
+            CoordinatorState::coord_admin_key_actor(&policies, &legacy),
+            "admin_api_key"
+        );
+
+        // `X-API-Key` wins over Bearer, as it does in the admin check.
+        let both = req(
+            &[
+                ("x-api-key", "ops-admin-key"),
+                ("authorization", "Bearer viewer-key"),
+            ],
+            "",
+        );
+        assert_eq!(
+            CoordinatorState::coord_admin_key_actor(&policies, &both),
+            "api_key_role:ops_admin"
+        );
+
+        // Basic credentials and `?password` are not admin credentials.
+        let basic_auth = format!(
+            "Basic {}",
+            crate::codec::base64::base64_encode(b"u:ops-admin-key")
+        );
+        let basic = req(
+            &[("authorization", basic_auth.as_str())],
+            "password=ops-admin-key",
+        );
+        assert_eq!(CoordinatorState::coord_admin_supplied_token(&basic), None);
+    }
+
+    /// Reads sent as `POST` on a classified route are not fenced as writes, ingest on a
+    /// classified route still is, and an unknown `POST` keeps counting as a write.
+    #[test]
+    fn route_classes_decide_which_posts_are_writes() {
+        let post = |path: &str, body: &str| HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            query: String::new(),
+            headers: Default::default(),
+            body: body.as_bytes().to_vec(),
+        };
+        for path in [
+            "/api/v1/merkle/scan-pii",
+            "/api/v1/analytics/drift",
+            "/api/v1/rl/rollout-forest",
+            "/api/v1/robotics/spatial/query",
+            "/api/v1/robotics/video/slice",
+            "/api/v1/training/per/sample",
+            "/api/v1/branches/diff",
+            "/api/v1/lake/query",
+            "/api/v1/compaction/rehydrate",
+        ] {
+            assert!(!is_write_request(&post(path, "{}")), "{path} is a read");
+        }
+        assert!(!is_write_request(&post(
+            "/api/v1/edge/sync",
+            r#"{"mode":"manifest","chunk_hashes":[]}"#
+        )));
+        for path in [
+            "/api/v1/edge/sync",
+            "/api/v1/robotics/mcap",
+            "/api/v1/robotics/video/ingest",
+            "/api/v1/robotics/spatial/ingest",
+            "/api/v1/training/per/priorities",
+            "/api/v1/compaction/record",
+            "/api/v1/admin/backup",
+            "/api/v1/alerts",
+            "/v1/namespaces",
+            "/api/v1/no-such-route",
+            "/api/v1/merkle/not-a-route",
+        ] {
+            assert!(is_write_request(&post(path, r#"{"mode":"push"}"#)), "{path} is a write");
+        }
+    }
+
+    fn unsigned_test_jwt(claims: &str, signature: &str) -> String {
+        format!(
+            "{}.{}.{signature}",
+            crate::codec::base64::base64_encode(br#"{"alg":"HS256","typ":"JWT"}"#),
+            crate::codec::base64::base64_encode(claims.as_bytes())
+        )
+    }
+
+    /// The trace ID of an MCAP upload with an `Idempotency-Key` depends on who the caller is, not
+    /// on the secret it presents: two callers get different IDs for the same key, a new key or
+    /// token for the same role or subject keeps the ID, and no credential text enters the
+    /// derivation. A key that only the shards know gives no name, so the upload gets a random ID.
+    #[test]
+    fn mcap_upload_trace_id_is_scoped_by_caller_name_not_by_credential() {
+        let writer = CoordinatorApiKeyPolicy::new("writer", "pass-1", false, true, BTreeMap::new());
+        let writer_rotated =
+            CoordinatorApiKeyPolicy::new("writer", "rotated-2", false, true, BTreeMap::new());
+        let other_role =
+            CoordinatorApiKeyPolicy::new("robot_ingest", "pass-1", false, true, BTreeMap::new());
+        let scoped = CoordinatorApiKeyPolicy::new("writer", "pass-3", false, true, BTreeMap::new())
+            .with_scope("project_id", "fleet_a");
+        let name = |pol: &CoordinatorApiKeyPolicy| mcap_upload_caller(true, Some(pol), None).unwrap();
+        assert_eq!(name(&writer), name(&writer_rotated));
+        assert_ne!(name(&writer), name(&other_role));
+        assert_ne!(name(&writer), name(&scoped));
+        for pol in [&writer, &writer_rotated, &other_role, &scoped] {
+            let n = name(pol);
+            assert!(
+                !n.contains("pass-") && !n.contains("rotated-"),
+                "a caller name must not hold the credential: {n:?}"
+            );
+        }
+
+        let key = "episode-0001.mcap";
+        assert_eq!(
+            mcap_upload_trace_id_for(&name(&writer), key),
+            mcap_upload_trace_id_for(&name(&writer_rotated), key)
+        );
+        assert_ne!(
+            mcap_upload_trace_id_for(&name(&writer), key),
+            mcap_upload_trace_id_for(&name(&other_role), key)
+        );
+        assert_ne!(
+            mcap_upload_trace_id_for(&name(&writer), key),
+            mcap_upload_trace_id_for(&name(&writer), "episode-0002.mcap")
+        );
+
+        // A JWT names its subject, so a refreshed token keeps the trace ID.
+        let alice = unsigned_test_jwt(r#"{"iss":"https://idp.example","sub":"alice","exp":1}"#, "sig-one");
+        let alice_refreshed =
+            unsigned_test_jwt(r#"{"iss":"https://idp.example","sub":"alice","exp":2}"#, "sig-two");
+        let bob = unsigned_test_jwt(r#"{"iss":"https://idp.example","sub":"bob","exp":1}"#, "sig-one");
+        let jwt_name = |token: &str| mcap_upload_caller(true, None, Some(token)).unwrap();
+        assert_eq!(jwt_name(alice.as_str()), jwt_name(alice_refreshed.as_str()));
+        assert_ne!(jwt_name(alice.as_str()), jwt_name(bob.as_str()));
+        assert!(!jwt_name(alice.as_str()).contains("sig-"));
+
+        // A credential the coordinator cannot name gives no name.
+        assert_eq!(mcap_upload_caller(true, None, None), None);
+        assert_eq!(mcap_upload_caller(true, None, Some("a.b.c")), None);
+        // Without any credential every request runs as the anonymous caller.
+        assert_eq!(mcap_upload_caller(false, None, None).as_deref(), Some("anonymous"));
+
+        // A shard authenticates `X-Api-Key` or `X-ClickHouse-Key` before `Authorization`, so a
+        // bearer token sent next to one of them names nobody: a caller with a key of its own
+        // cannot borrow another subject's trace IDs by adding a forged token.
+        fn request(headers: &[(&str, &str)]) -> HttpRequest {
+            HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/robotics/mcap".into(),
+                query: String::new(),
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                body: Vec::new(),
+            }
+        }
+        let bearer = format!("Bearer {alice}");
+        let only_bearer = request(&[("authorization", bearer.as_str())]);
+        assert_eq!(shard_verified_bearer_token(&only_bearer), Some(alice.as_str()));
+        for key_header in ["x-api-key", "x-clickhouse-key"] {
+            let both = request(&[("authorization", bearer.as_str()), (key_header, "own-key")]);
+            assert_eq!(shard_verified_bearer_token(&both), None, "{key_header}");
+        }
+        assert_eq!(
+            shard_verified_bearer_token(&request(&[("authorization", "Basic dTpw")])),
+            None
+        );
+    }
+
+    /// A coordinator started without OIDC flags or API keys that gets OIDC settings later
+    /// (`POST /api/v1/security/oidc`) names a JWT caller from then on, as one started with OIDC
+    /// does: a retried MCAP upload with the same `Idempotency-Key` gets the same derived trace
+    /// ID, so it reaches the shard that holds its receipt. Before the settings arrive the bearer
+    /// token names nobody and the upload gets a random ID.
+    #[test]
+    fn mcap_upload_trace_id_names_a_jwt_caller_once_oidc_is_configured_after_startup() {
+        let verifier = Arc::new(crate::security::OidcVerifier::new(None));
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.workers = 2;
+        cfg.oidc_enabled = false;
+        cfg.oidc_verifier = Some(Arc::clone(&verifier));
+        let coord = spawn_coordinator_with_config(ConsistentHashRing::new(16), cfg).unwrap();
+        let state = coord.state();
+
+        let jwt = unsigned_test_jwt(
+            r#"{"iss":"https://sso.example","sub":"late-user","exp":4102444800}"#,
+            "sig-one",
+        );
+        let bearer = format!("Bearer {jwt}");
+        let key = "episode-0001.mcap";
+        let req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/robotics/mcap".into(),
+            query: String::new(),
+            headers: [("authorization", bearer.as_str()), ("idempotency-key", key)]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: Vec::new(),
+        };
+
+        assert!(!state.oidc_active());
+        assert_eq!(mcap_upload_trace_id(state, &req, &[]), None, "no OIDC yet");
+
+        let mut oidc = crate::security::OidcConfig::new("https://sso.example", "trajectdb-coord");
+        oidc.hs256_secret = Some("test-only-late-oidc-secret".into());
+        verifier.configure(oidc).unwrap();
+        assert!(state.oidc_active(), "OIDC applied after startup is active");
+
+        let first = mcap_upload_trace_id(state, &req, &[]);
+        let caller = mcap_upload_caller(true, None, Some(jwt.as_str())).unwrap();
+        assert_eq!(first, Some(mcap_upload_trace_id_for(&caller, key)));
+        assert_eq!(
+            mcap_upload_trace_id(state, &req, &[]),
+            first,
+            "a retry with the same key gets the same trace ID"
+        );
+        coord.stop();
+    }
+
+    /// During a live rebalance an MCAP upload is written to one shard and not copied to the new
+    /// one, so its trace ID must stay on its shard: a random ID is drawn again until it stays, and
+    /// a derived ID that would move is refused, so the client retries later with the same ID.
+    /// Without a rebalance the first ID is used.
+    #[test]
+    fn mcap_trace_id_stays_on_its_shard_during_a_live_rebalance() {
+        let ring = ConsistentHashRing::for_shard_count(2);
+        let target = ConsistentHashRing::for_shard_count(3);
+        let moves = |tid: &TraceId| key_moves_in_rebalance(&ring, Some(&target), &tid.to_hex());
+        let no_rebalance = |tid: &TraceId| key_moves_in_rebalance(&ring, None, &tid.to_hex());
+
+        let candidates: Vec<TraceId> = (1..=200u64)
+            .map(|i| mcap_upload_trace_id_for("role\0writer\0", &format!("k{i}")))
+            .collect();
+        let moving = candidates
+            .iter()
+            .copied()
+            .find(moves)
+            .expect("growing from 2 to 3 shards moves some traces");
+        let staying = candidates
+            .iter()
+            .copied()
+            .find(|t| !moves(t))
+            .expect("growing from 2 to 3 shards keeps some traces");
+
+        assert_eq!(choose_mcap_trace_id(Some(staying), moves, || unreachable!()), Some(staying));
+        assert_eq!(choose_mcap_trace_id(Some(moving), moves, || unreachable!()), None);
+        assert_eq!(
+            choose_mcap_trace_id(Some(moving), no_rebalance, || unreachable!()),
+            Some(moving)
+        );
+
+        let mut draws_left = vec![staying, moving, moving];
+        let chosen = choose_mcap_trace_id(None, moves, || draws_left.pop().unwrap());
+        assert_eq!(chosen, Some(staying), "random IDs that move are drawn again");
+        let mut draws = 0usize;
+        let none = choose_mcap_trace_id(None, moves, || {
+            draws += 1;
+            moving
+        });
+        assert_eq!(none, None);
+        assert_eq!(draws, MCAP_STABLE_TRACE_DRAWS);
+        assert_eq!(choose_mcap_trace_id(None, no_rebalance, || moving), Some(moving));
+    }
+
+    /// An edge push span without an ID gets one derived from its trace and content, so a retry of
+    /// the same push stores the same span again instead of a second copy. Identical spans of one
+    /// push stay distinct, and a client's `span_id` or `id` is kept.
+    #[test]
+    fn edge_sync_span_ids_are_derived_from_content_and_stable_across_retries() {
+        fn sid(spans: &[JsonValue], i: usize) -> Option<String> {
+            spans[i]
+                .get("span_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        }
+        let body = r#"[
+            {"trace_id":"0000000000000000000000000000aa01","name":"step"},
+            {"trace_id":"0000000000000000000000000000aa01","name":"step"},
+            {"trace_id":"0000000000000000000000000000aa01","name":"other"},
+            {"trace_id":"0000000000000000000000000000aa01","span_id":"00000000000000c1","name":"step"},
+            {"trace_id":"0000000000000000000000000000aa01","id":"client-id","name":"step"},
+            {"project_id":"p1","name":"no trace"}
+        ]"#;
+        let pin = |pin_trace_ids: bool| {
+            let mut spans = json::parse(body).unwrap().as_array().unwrap().to_vec();
+            let keys = pin_edge_sync_span_ids(&mut spans, pin_trace_ids);
+            (spans, keys)
+        };
+        let (first, keys) = pin(false);
+        let (retry, retry_keys) = pin(false);
+        assert_eq!(keys, retry_keys);
+        for i in 0..first.len() {
+            assert_eq!(sid(&first, i), sid(&retry, i), "span {i} must get the same ID on a retry");
+        }
+        let derived: Vec<String> = (0..3).map(|i| sid(&first, i).unwrap()).collect();
+        assert_ne!(derived[0], derived[1], "identical spans of one push stay distinct");
+        assert_ne!(derived[0], derived[2]);
+        assert_eq!(sid(&first, 3).as_deref(), Some("00000000000000c1"));
+        assert_eq!(sid(&first, 4), None, "a client `id` stays the span ID");
+        assert!(first[5].get("trace_id").is_none());
+        assert!(sid(&first, 5).is_some());
+
+        // With Multi-Raft or during a rebalance a span without a trace ID gets its routing key.
+        let (pinned, pinned_keys) = pin(true);
+        assert_eq!(
+            pinned[5].get("trace_id").and_then(|v| v.as_str()),
+            Some(pinned_keys[5].as_str())
+        );
+        assert_eq!(sid(&pinned, 0), sid(&first, 0));
     }
 
     #[test]
@@ -31897,6 +38262,135 @@ mod tests {
         (addr, seen)
     }
 
+    /// A source shard for the rebalance score export: it answers
+    /// `GET /api/v1/internal/shard/export_scores` with `export_status` and `export_body`, and
+    /// every other request with 200 and `query_body`. Returns its address and the request line
+    /// of every request it received.
+    fn spawn_score_export_source(
+        export_status: u16,
+        export_body: String,
+        query_body: String,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = seen.clone();
+        let _ = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let request_line = head.lines().next().unwrap_or_default().to_string();
+                let (status, body) =
+                    if request_line.contains("/api/v1/internal/shard/export_scores") {
+                        (export_status, export_body.as_str())
+                    } else {
+                        (200, query_body.as_str())
+                    };
+                if let Ok(mut g) = seen_t.lock() {
+                    g.push(request_line);
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (addr, seen)
+    }
+
+    /// A rebalance reads a source shard's scores through its lossless score export, which keeps
+    /// a scope that has no SQL column. Only a source that answers 404 `route not found`, as an
+    /// earlier release without the route does, is read through the SQL export; any other
+    /// refusal, including a 404 for a failed score read, is reported, never bypassed through the
+    /// SQL export.
+    #[test]
+    fn rebalance_score_export_falls_back_to_sql_only_when_the_source_answers_404() {
+        let ring = parse_shard_spec("0=http://127.0.0.1:9").unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+        let scoped = EvalScore::from_json(
+            &json::parse(
+                r#"{"score_id":"t1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value":0.9,"version_ns":5,"tenant_id":"tenant-a","comment":"checked"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scoped.tenant_scope(), "tenant-a");
+        let export_body = format!(
+            r#"{{"count":1,"scores":[{}]}}"#,
+            scoped.to_replication_json().to_canonical_string()
+        );
+        let query_body = r#"{"columns":["score_id","trace_id","name","value_num"],"rows":[{"score_id":"sql1","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","name":"correctness","value_num":0.5}]}"#.to_string();
+        let export = |status: u16, body: &str| {
+            let (addr, seen) = spawn_score_export_source(status, body.into(), query_body.clone());
+            let result = export_scores_for_rebalance(st, 0, &[format!("http://{addr}")], &[]);
+            let lines = seen.lock().unwrap().clone();
+            (result, lines)
+        };
+
+        // A source on this release: the lossless export keeps the scope; no SQL query is sent.
+        let (result, lines) = export(200, &export_body);
+        let rows = result.expect("lossless export");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let got = EvalScore::from_json(&rows[0]).unwrap();
+        assert_eq!(got.tenant_scope(), "tenant-a");
+        assert_eq!(got.lsm_key(), scoped.lsm_key());
+        assert!(lines.iter().all(|l| !l.contains("/api/v1/query")), "{lines:?}");
+
+        // A source on an earlier release has no such route and answers 404 with its router's
+        // catch-all reply: the SQL export is read instead.
+        let no_route = r#"{"error":"route not found: GET /api/v1/internal/shard/export_scores"}"#;
+        let (result, lines) = export(404, no_route);
+        let rows = result.expect("SQL export fallback");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].get("score_id").and_then(|v| v.as_str()), Some("sql1"));
+        assert!(lines.iter().any(|l| l.starts_with("POST /api/v1/query")), "{lines:?}");
+
+        // A source on this release whose score read fails with not found (here an SST that is
+        // missing) also answers 404. That is reported, not bypassed through the SQL export,
+        // which would move the scores without their scope.
+        let sst_missing = r#"{"error":"Not found: SST \"/data/eval/sst_7.tsst\" missing"}"#;
+        let (result, lines) = export(404, sst_missing);
+        assert!(matches!(result, Err((502, _))), "{result:?}");
+        assert!(lines.iter().all(|l| !l.contains("/api/v1/query")), "{lines:?}");
+
+        // A refusal is reported with its status, not bypassed through the SQL export.
+        let (result, lines) = export(403, &export_body);
+        assert!(matches!(result, Err((403, _))), "{result:?}");
+        assert!(lines.iter().all(|l| !l.contains("/api/v1/query")), "{lines:?}");
+        drop(coord);
+    }
+
     /// TRA-18: in Raft mode the operator abort reads the catalog before it may wipe a pre-cutover
     /// target. It answers 409 when the catalog lists the target (a committed cutover) and 503 when
     /// the catalog cannot be read, and leaves the migration unchanged in both cases.
@@ -31963,6 +38457,761 @@ mod tests {
         assert_eq!(aborted.status, 200);
         assert!(matches!(phase_of(st), Some(RebalancePhase::Aborted(_))));
         drop(coord);
+    }
+
+    /// After a failed `RegisterShard`, only a proposal that cannot have reached the log may
+    /// abort, and only while the catalog omits the target. An unknown outcome is retried, even
+    /// when the catalog was read and does not list the target yet.
+    #[test]
+    fn test_register_shard_failure_action_never_aborts_an_unknown_outcome() {
+        use RegisterShardFailureAction::{Abort, Retry, RollForward};
+        let listed = HashSet::from([0u32, 1, 3]);
+        let omitted = HashSet::from([0u32, 1]);
+        assert_eq!(register_shard_failure_action(true, Some(&listed), 3), RollForward);
+        assert_eq!(register_shard_failure_action(false, Some(&listed), 3), RollForward);
+        assert_eq!(register_shard_failure_action(false, Some(&omitted), 3), Abort);
+        // The case that used to abort and wipe: the entry may still commit after the read.
+        assert_eq!(register_shard_failure_action(true, Some(&omitted), 3), Retry);
+        assert_eq!(register_shard_failure_action(true, None, 3), Retry);
+        assert_eq!(register_shard_failure_action(false, None, 3), Retry);
+    }
+
+    /// Minimal Raft control-plane stand-in: `POST /propose` answers `propose`, every other
+    /// request answers 200 with `topology`.
+    fn spawn_raft_cp_stub(propose: (u16, String), topology: String) -> String {
+        spawn_raft_cp_stub_timed(propose, topology.clone(), topology, Duration::ZERO)
+    }
+
+    /// [`spawn_raft_cp_stub`] whose catalog changes once: every non-`/propose` request answers
+    /// 200 with `before` until `switch_after` has passed since the stub started, then with
+    /// `after`. This stands in for a proposal that times out and commits later.
+    fn spawn_raft_cp_stub_timed(
+        propose: (u16, String),
+        before: String,
+        after: String,
+        switch_after: Duration,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let started = Instant::now();
+        let _ = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                let body_len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let (code, body) = if head.starts_with("post /propose") {
+                    propose.clone()
+                } else if started.elapsed() < switch_after {
+                    (200, before.clone())
+                } else {
+                    (200, after.clone())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        addr
+    }
+
+    /// A `RegisterShard` that fails with an unknown outcome (HTTP 5xx from the control plane)
+    /// while the catalog does not list the target is retried and reported as unresolved, never
+    /// as rejected (which would abort and wipe the target). A control plane that cannot be
+    /// reached at all is known not to have the entry. The flag that keeps the target survives a
+    /// restart, and the abort endpoint refuses while it is set.
+    #[test]
+    fn test_unknown_register_shard_outcome_keeps_target() {
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let omitted = r#"{"epoch":1,"shards":{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"]},"metadata":{}}"#;
+        let listed = r#"{"epoch":2,"shards":{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"],"3":["http://127.0.0.1:12"]},"metadata":{}}"#;
+        let cmd = ClusterCatalogCommand::RegisterShard {
+            shard_id: 3,
+            endpoints: vec!["http://127.0.0.1:12".to_string()],
+        };
+        let coord_for = |raft_endpoint: String| {
+            let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+            cfg.raft_http_endpoints = vec![raft_endpoint];
+            cfg.shard_connect_timeout_ms = 200;
+            spawn_coordinator_with_config(ring.clone(), cfg).unwrap()
+        };
+
+        // 1. HTTP 503 from the control plane, catalog readable and without shard 3.
+        let stub = spawn_raft_cp_stub(
+            (503, r#"{"error":"Raft propose timed out waiting for leader/quorum"}"#.into()),
+            omitted.to_string(),
+        );
+        let coord = coord_for(format!("http://{stub}"));
+        let st: &CoordinatorState = coord.state();
+        let failure =
+            propose_catalog_command_via_raft_classified(st, &cmd, Duration::from_millis(300))
+                .expect_err("a 503 reply is not a commit");
+        assert!(failure.outcome_unknown, "an HTTP 5xx may have committed: {failure:?}");
+        match propose_register_shard_until_resolved(st, &cmd, 3) {
+            RegisterShardOutcome::Unresolved {
+                outcome_unknown: true,
+                ..
+            } => {}
+            RegisterShardOutcome::Rejected(e) => {
+                panic!("an unknown outcome must never be treated as rejected: {e}")
+            }
+            _ => panic!("expected an unresolved outcome"),
+        }
+        drop(coord);
+
+        // 2. The catalog lists shard 3 after the failed proposal: roll forward.
+        let stub = spawn_raft_cp_stub((503, r#"{"error":"timeout"}"#.into()), listed.to_string());
+        let coord = coord_for(format!("http://{stub}"));
+        assert!(matches!(
+            propose_register_shard_until_resolved(coord.state(), &cmd, 3),
+            RegisterShardOutcome::Listed(_)
+        ));
+        drop(coord);
+
+        // 3. A refused command (HTTP 400) never reached the log: the pre-cutover abort is safe.
+        let stub = spawn_raft_cp_stub(
+            (400, r#"{"error":"invalid catalog command"}"#.into()),
+            omitted.to_string(),
+        );
+        let coord = coord_for(format!("http://{stub}"));
+        assert!(matches!(
+            propose_register_shard_until_resolved(coord.state(), &cmd, 3),
+            RegisterShardOutcome::Rejected(_)
+        ));
+        drop(coord);
+
+        // 4. Nothing listens: no attempt reached the log.
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let coord = coord_for(format!("http://127.0.0.1:{dead_port}"));
+        let failure = propose_catalog_command_via_raft_classified(
+            coord.state(),
+            &cmd,
+            Duration::from_millis(300),
+        )
+        .expect_err("nothing listens");
+        assert!(!failure.outcome_unknown, "a refused connection sent nothing: {failure:?}");
+        drop(coord);
+
+        // 5. The flag survives a restart and blocks the operator abort.
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_register_unknown_flag_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let mut m = ActiveMigration::new(3, vec!["http://127.0.0.1:12".to_string()], ring.clone());
+        m.phase = RebalancePhase::Verifying;
+        m.register_outcome_unknown = true;
+        persist_active_migration_atomic(&dir, Some(&m)).unwrap();
+        let loaded = load_active_migration_from_dir(&dir).unwrap().unwrap();
+        assert!(loaded.register_outcome_unknown);
+        let _ = fs::remove_dir_all(&dir);
+
+        let coord = spawn_coordinator_with_config(ring.clone(), CoordinatorConfig::new("127.0.0.1:0"))
+            .unwrap();
+        let st = coord.state();
+        *st.active_migration.write().unwrap() = Some(loaded);
+        let refused = handle_cluster_rebalance_abort(st, &[]);
+        assert_eq!(refused.status, 409, "abort must refuse while the outcome is unknown");
+        assert_eq!(
+            st.active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|m| m.phase.clone()),
+            Some(RebalancePhase::Verifying)
+        );
+        drop(coord);
+    }
+
+    /// A restart that finds a pre-cutover migration whose `RegisterShard` outcome is unknown
+    /// keeps the target even when the catalog was read and does not list it. The catalog still
+    /// carries the active `rebalance.dual_write` (it is not cleared while the outcome is
+    /// unknown), and the catalog sync that rebuilds the migration from it keeps the flag, so
+    /// the operator abort still refuses afterwards.
+    #[test]
+    fn test_restart_keeps_target_when_register_outcome_unknown() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_register_unknown_restart_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let (target, seen) = spawn_recording_json_http(r#"{"ok":true}"#.to_string());
+        let target_ep = format!("http://{target}");
+        let mut t_ring = ring.clone();
+        t_ring.add_shard(3, vec![target_ep.clone()]);
+        let mut m = ActiveMigration::new(3, vec![target_ep.clone()], t_ring);
+        m.phase = RebalancePhase::Verifying;
+        m.dual_write_active = true;
+        m.register_outcome_unknown = true;
+        persist_active_migration_atomic(&dir, Some(&m)).unwrap();
+        let dual_write = JsonValue::String(format!(
+            r#"{{"active":true,"shard_id":3,"endpoints":["{target_ep}"]}}"#
+        ))
+        .to_canonical_string();
+        // The control plane keeps answering the background RegisterShard retry with 503, so the
+        // outcome stays unknown for the whole test.
+        let raft = spawn_raft_cp_stub(
+            (503, r#"{"error":"Raft propose timed out waiting for leader/quorum"}"#.into()),
+            format!(
+                r#"{{"epoch":1,"shards":{{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"]}},"metadata":{{"rebalance.dual_write":{dual_write}}}}}"#
+            ),
+        );
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.state_dir = Some(dir.clone());
+        cfg.raft_http_endpoints = vec![format!("http://{raft}")];
+        cfg.shard_connect_timeout_ms = 200;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        // The catalog is readable at once, so a wiping cleanup would start right away.
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("DELETE FROM spans")),
+            "a restart must not wipe a target whose RegisterShard outcome is unknown"
+        );
+        let st = coord.state();
+        assert_eq!(
+            st.active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|m| (m.new_shard_id, m.register_outcome_unknown)),
+            Some((3, true)),
+            "the catalog sync must keep the unknown-outcome flag"
+        );
+        let refused = handle_cluster_rebalance_abort(st, &[]);
+        assert_eq!(refused.status, 409, "abort must refuse while the outcome is unknown");
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("DELETE FROM spans")),
+            "a refused abort must not wipe the target"
+        );
+        drop(coord);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A sibling coordinator rebuilds the migration from `rebalance.dual_write` and never holds
+    /// the originator's local unknown-outcome flag. When the catalog records an unknown
+    /// `RegisterShard` outcome for the target, the sibling's abort refuses with 409 and does not
+    /// wipe the target. Without that catalog flag the same sibling abort wipes the target, which
+    /// is the case the flag exists for.
+    #[test]
+    fn test_sibling_abort_refuses_when_catalog_records_unknown_register() {
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let eps = vec!["http://x:1".to_string()];
+        let flagged = build_raft_dual_write_metadata_json(3, &eps, "m1", true);
+        assert!(dual_write_records_unknown_register(Some(&flagged), 3));
+        assert!(!dual_write_records_unknown_register(Some(&flagged), 4));
+        let plain = build_raft_dual_write_metadata_json(3, &eps, "m1", false);
+        assert!(!dual_write_records_unknown_register(Some(&plain), 3));
+        assert!(!dual_write_records_unknown_register(None, 3));
+
+        for catalog_flag in [true, false] {
+            let (target, seen) = spawn_recording_json_http(r#"{"ok":true}"#.to_string());
+            let target_ep = format!("http://{target}");
+            // What the originator published before proposing RegisterShard(3); the catalog
+            // does not list shard 3 yet.
+            let dual_write = JsonValue::String(build_raft_dual_write_metadata_json(
+                3,
+                std::slice::from_ref(&target_ep),
+                "rebal-sibling-test",
+                catalog_flag,
+            ))
+            .to_canonical_string();
+            let raft = spawn_raft_cp_stub(
+                (503, r#"{"error":"Raft propose timed out waiting for leader/quorum"}"#.into()),
+                format!(
+                    r#"{{"epoch":1,"shards":{{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"]}},"metadata":{{"rebalance.dual_write":{dual_write}}}}}"#
+                ),
+            );
+            let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+            cfg.raft_http_endpoints = vec![format!("http://{raft}")];
+            cfg.shard_connect_timeout_ms = 200;
+            let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+            let st = coord.state();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while st
+                .active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|m| m.new_shard_id != 3)
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(
+                st.active_migration
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .map(|m| (m.new_shard_id, m.migration_id.clone())),
+                Some((3, "rebal-sibling-test".to_string())),
+                "the sibling rebuilds the migration from rebalance.dual_write"
+            );
+            let resp = handle_cluster_rebalance_abort(st, &[]);
+            let wiped = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("DELETE FROM spans"));
+            if catalog_flag {
+                assert_eq!(
+                    resp.status, 409,
+                    "a sibling abort must refuse while the catalog records an unknown RegisterShard outcome"
+                );
+                assert!(!wiped, "a refused sibling abort must not wipe the target");
+            } else {
+                assert_eq!(resp.status, 200, "control: without the flag the abort proceeds");
+                assert!(wiped, "control: without the flag the abort wipes the target");
+            }
+            drop(coord);
+        }
+    }
+
+    /// A clear of `rebalance.dual_write` names the migration it ends. A coordinator that has
+    /// adopted a later migration's dual-write keeps it when a late clear of an earlier migration
+    /// (another id or another target shard) arrives, and ends it for its own clear. A clear
+    /// without those keys, as an older coordinator writes it, still ends the active dual-write.
+    /// An activation that names another migration to the same shard replaces the local id, so a
+    /// missed clear between an abort and a retry cannot leave the dual-write running.
+    #[test]
+    fn test_dual_write_clear_of_an_earlier_migration_keeps_the_active_one() {
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let coord =
+            spawn_coordinator_with_config(ring.clone(), CoordinatorConfig::new("127.0.0.1:0"))
+                .unwrap();
+        let st: &CoordinatorState = coord.state();
+        let target_ep = "http://127.0.0.1:12".to_string();
+        let mut target_ring = ring.clone();
+        target_ring.add_shard(4, vec![target_ep.clone()]);
+        let mut active = ActiveMigration::new(4, vec![target_ep], target_ring);
+        active.migration_id = "rebal-later".into();
+        active.dual_write_active = true;
+
+        let cleared = build_raft_dual_write_cleared_json(4, "rebal-later");
+        let parsed = json::parse(&cleared).unwrap();
+        assert_eq!(
+            parsed.get("migration_id").and_then(|v| v.as_str()),
+            Some("rebal-later"),
+            "a clear names the migration it ends"
+        );
+        assert_eq!(parsed.get("active").and_then(|v| v.as_bool()), Some(false));
+
+        let sync = |dual_write: &str, mig: &mut Option<ActiveMigration>| {
+            let mut retained = Vec::new();
+            let mut ring_w = ring.clone();
+            apply_rebalance_catalog_metadata(
+                st,
+                Some(dual_write),
+                None,
+                None,
+                &[0u32, 1].into_iter().collect::<HashSet<u32>>(),
+                &mut retained,
+                mig,
+                &mut ring_w,
+                false,
+            );
+        };
+        for stale in [
+            build_raft_dual_write_cleared_json(4, "rebal-earlier"),
+            build_raft_dual_write_cleared_json(3, "rebal-earlier"),
+            r#"{"active":false,"shard_id":3}"#.to_string(),
+        ] {
+            let mut mig = Some(active.clone());
+            sync(stale.as_str(), &mut mig);
+            assert!(
+                mig.as_ref().is_some_and(|m| m.dual_write_active),
+                "a clear of an earlier migration must not end the active dual-write: {stale}"
+            );
+        }
+        for own in [
+            cleared,
+            build_raft_dual_write_cleared_json(4, ""),
+            r#"{"active":false,"shard_id":4}"#.to_string(),
+            r#"{"active":false}"#.to_string(),
+        ] {
+            let mut mig = Some(active.clone());
+            sync(own.as_str(), &mut mig);
+            assert!(
+                mig.as_ref().is_some_and(|m| !m.dual_write_active),
+                "a clear of the active migration ends its dual-write: {own}"
+            );
+        }
+
+        // This coordinator missed the clear between an aborted migration and a retry to the
+        // same shard, so it still holds the aborted migration's dual-write when the retry's
+        // activation arrives. It adopts the retry's id and keeps the rest of its state, and the
+        // retry's clear then ends the dual-write.
+        let retry_eps = ["http://127.0.0.1:12".to_string()];
+        let mut held = active.clone();
+        held.phase = RebalancePhase::Backfilling;
+        held.register_outcome_unknown = true;
+        held.source_shards = vec![(0, vec!["http://127.0.0.1:9".to_string()])];
+        let mut mig = Some(held);
+        sync(
+            build_raft_dual_write_metadata_json(4, &retry_eps, "rebal-retry", false).as_str(),
+            &mut mig,
+        );
+        let adopted = mig.as_ref().expect("the dual-write migration is kept");
+        assert_eq!(adopted.migration_id, "rebal-retry", "the retry's id is adopted");
+        assert!(adopted.dual_write_active, "adoption keeps the dual-write");
+        assert_eq!(adopted.phase, RebalancePhase::Backfilling, "adoption keeps the phase");
+        assert!(
+            adopted.register_outcome_unknown,
+            "adoption keeps the unknown-outcome flag"
+        );
+        assert_eq!(adopted.source_shards.len(), 1, "adoption keeps the sources");
+        sync(
+            build_raft_dual_write_cleared_json(4, "rebal-retry").as_str(),
+            &mut mig,
+        );
+        assert!(
+            mig.as_ref().is_some_and(|m| !m.dual_write_active),
+            "the retry's clear must end the dual-write after a missed clear of the aborted migration"
+        );
+        // An activation without an id, as an older coordinator writes it, keeps the local id.
+        let mut unnamed = Some(active.clone());
+        sync(
+            build_raft_dual_write_metadata_json(4, &retry_eps, "", false).as_str(),
+            &mut unnamed,
+        );
+        assert_eq!(
+            unnamed.as_ref().map(|m| m.migration_id.as_str()),
+            Some("rebal-later")
+        );
+        drop(coord);
+    }
+
+    /// A map subscript that the coordinator renders into per-shard SQL keeps the column name it
+    /// was written with, so a shard binds it to a custom table's own `Map` column of that name.
+    /// The `->` form keeps rendering as before. `SubscriptSource` equality ignores the name, so
+    /// the re-parsed name is compared directly.
+    #[test]
+    fn test_rendered_subscript_keeps_written_column_name() {
+        use crate::query::ast::{Expr, SelectItem, Statement};
+        let first_expr = |sql: &str| -> Expr {
+            let Ok(Statement::Select(sel)) = crate::query::parser::parse_query(sql) else {
+                panic!("{sql} must parse as a SELECT");
+            };
+            let Some(SelectItem::Expr { expr, .. }) = sel.projections.first() else {
+                panic!("{sql} must project an expression");
+            };
+            expr.clone()
+        };
+        for (sql, rendered, written) in [
+            ("SELECT attrs_string['k'] FROM t", "attrs_string['k']", Some("attrs_string")),
+            (
+                "SELECT b.attrs_number['k'] FROM t AS b",
+                "b.attrs_number['k']",
+                Some("attrs_number"),
+            ),
+            ("SELECT attributes['k'] FROM t", "attributes['k']", Some("attributes")),
+            ("SELECT attributes->'k' FROM t", "attributes->'k'", None),
+        ] {
+            let out = format_expr_sql(&first_expr(sql)).expect("the subscript renders");
+            assert_eq!(out, rendered, "{sql}");
+            let Expr::JsonExtract { source_column, .. } =
+                first_expr(&format!("SELECT {out} FROM t AS b"))
+            else {
+                panic!("{sql}: the rendered form must parse as the same lookup");
+            };
+            assert_eq!(source_column.0.as_deref(), written, "{sql}");
+        }
+        assert_ne!(
+            canonical_expr_key(&first_expr("SELECT attrs_string['k'] FROM t")),
+            canonical_expr_key(&first_expr("SELECT attributes['k'] FROM t")),
+            "on a custom table these subscripts read different columns"
+        );
+    }
+
+    /// `mapContains` on a column named like a span attribute map renders back as `mapContains`
+    /// with its written column name, so a shard binds it to a custom table's own `Map` column the
+    /// same way. It never renders as the subscript `IS NOT NULL` it is read as, which is true for
+    /// a missing key on a custom `Map(String, String)` column.
+    #[test]
+    fn test_rendered_map_contains_keeps_its_form() {
+        use crate::query::ast::{Expr, SelectItem, Statement, SubscriptForm};
+        let first_expr = |sql: &str| -> Expr {
+            let Ok(Statement::Select(sel)) = crate::query::parser::parse_query(sql) else {
+                panic!("{sql} must parse as a SELECT");
+            };
+            let Some(SelectItem::Expr { expr, .. }) = sel.projections.first() else {
+                panic!("{sql} must project an expression");
+            };
+            expr.clone()
+        };
+        for (sql, rendered, written) in [
+            (
+                "SELECT mapContains(attrs_string, 'k') FROM t",
+                "mapContains(attrs_string, 'k')",
+                "attrs_string",
+            ),
+            (
+                "SELECT mapContains(b.attributes_extra, 'k') FROM t AS b",
+                "mapContains(b.attributes_extra, 'k')",
+                "attributes_extra",
+            ),
+        ] {
+            let out = format_expr_sql(&first_expr(sql)).expect("mapContains renders");
+            assert_eq!(out, rendered, "{sql}");
+            let Expr::IsNull {
+                expr: inner,
+                negated: true,
+            } = first_expr(&format!("SELECT {out} FROM t AS b"))
+            else {
+                panic!("{sql}: the rendered form must parse as the same lookup");
+            };
+            let Expr::JsonExtract { source_column, .. } = *inner else {
+                panic!("{sql}: the rendered form must parse as the same lookup");
+            };
+            assert_eq!(source_column.0.as_deref(), Some(written), "{sql}");
+            assert_eq!(source_column.1, SubscriptForm::MapContains, "{sql}");
+        }
+        assert_ne!(
+            canonical_expr_key(&first_expr("SELECT mapContains(attrs_string, 'k') FROM t")),
+            canonical_expr_key(&first_expr("SELECT attrs_string['k'] IS NOT NULL FROM t")),
+            "on a custom table these read differently"
+        );
+    }
+
+    /// A `RegisterShard` that times out and commits about 3 s later never leads to a wipe. The
+    /// control plane answers every proposal with 503 (outcome unknown) and starts listing the
+    /// target, with `rebalance.pruning` active, about 3 s after the start. The background retry
+    /// keeps the flag until then, the catalog sync moves the migration to Pruning, the flag is
+    /// cleared, and the target never receives the wiping `DELETE`.
+    #[test]
+    fn test_register_shard_committing_late_rolls_forward_without_wipe() {
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let (target, seen) = spawn_recording_json_http(r#"{"ok":true}"#.to_string());
+        let target_ep = format!("http://{target}");
+        let mig_id = "rebal-late-commit-test";
+        let dual_write = JsonValue::String(build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_ep),
+            mig_id,
+            true,
+        ))
+        .to_canonical_string();
+        let pruning = JsonValue::String(build_raft_pruning_metadata_json(
+            true,
+            mig_id,
+            3,
+            std::slice::from_ref(&target_ep),
+            &[(0, vec!["http://127.0.0.1:9".to_string()])],
+            &[],
+            false,
+        ))
+        .to_canonical_string();
+        let before = format!(
+            r#"{{"epoch":1,"shards":{{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"]}},"metadata":{{"rebalance.dual_write":{dual_write},"rebalance.pruning":{pruning}}}}}"#
+        );
+        let after = format!(
+            r#"{{"epoch":2,"shards":{{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"],"3":["{target_ep}"]}},"metadata":{{"rebalance.dual_write":{dual_write},"rebalance.pruning":{pruning}}}}}"#
+        );
+        let raft = spawn_raft_cp_stub_timed(
+            (503, r#"{"error":"Raft propose timed out waiting for leader/quorum"}"#.into()),
+            before,
+            after,
+            Duration::from_secs(3),
+        );
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://{raft}")];
+        cfg.shard_connect_timeout_ms = 200;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st = coord.state();
+        // The cutover's own coordinator: RegisterShard(3) was proposed and its outcome is unknown.
+        let mut t_ring = ring.clone();
+        t_ring.add_shard(3, vec![target_ep.clone()]);
+        let mut m = ActiveMigration::new(3, vec![target_ep.clone()], t_ring);
+        m.migration_id = mig_id.to_string();
+        m.phase = RebalancePhase::Verifying;
+        m.dual_write_active = true;
+        m.register_outcome_unknown = true;
+        m.source_shards = vec![(0, vec!["http://127.0.0.1:9".to_string()])];
+        m.prune_source = false;
+        *st.active_migration.write().unwrap() = Some(m);
+
+        // Before the late commit the target is kept and the abort refuses.
+        thread::sleep(Duration::from_millis(1_000));
+        assert_eq!(handle_cluster_rebalance_abort(st, &[]).status, 409);
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let rolled_forward = loop {
+            let state_now = st
+                .active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|m| (m.phase.clone(), m.register_outcome_unknown));
+            let done = matches!(
+                &state_now,
+                Some((RebalancePhase::Pruning | RebalancePhase::Committed, false))
+            );
+            if done || Instant::now() >= deadline {
+                break state_now;
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        assert!(
+            matches!(
+                &rolled_forward,
+                Some((RebalancePhase::Pruning | RebalancePhase::Committed, false))
+            ),
+            "the late commit must roll the migration forward and clear the flag: {rolled_forward:?}"
+        );
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("DELETE FROM spans")),
+            "a RegisterShard that commits late must never lead to a wipe of the target"
+        );
+        drop(coord);
+    }
+
+    /// Setting the unknown-outcome flag before a `RegisterShard` proposal must be durable. When
+    /// the state dir cannot be written, the call fails and leaves the flag unset, so the caller
+    /// takes the pre-cutover abort before anything is proposed.
+    #[test]
+    fn test_mark_register_outcome_unknown_durable_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_register_flag_durable_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.state_dir = Some(dir.clone());
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st = coord.state();
+        let mut m = ActiveMigration::new(3, vec!["http://127.0.0.1:12".to_string()], ring);
+        m.phase = RebalancePhase::Verifying;
+        *st.active_migration.write().unwrap() = Some(m);
+
+        assert!(
+            mark_register_outcome_unknown_durable(st, 4).is_err(),
+            "the flag belongs to the active migration's target only"
+        );
+        mark_register_outcome_unknown_durable(st, 3).expect("a writable state dir persists the flag");
+        assert!(
+            load_active_migration_from_dir(&dir)
+                .unwrap()
+                .expect("the migration is on disk")
+                .register_outcome_unknown,
+            "the flag must be on disk before RegisterShard is proposed"
+        );
+        set_register_outcome_unknown(st, 3, false);
+
+        // Replace the state dir with a regular file, so persisting fails.
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&dir, b"not a directory").unwrap();
+        assert!(
+            mark_register_outcome_unknown_durable(st, 3).is_err(),
+            "a flag that cannot be persisted must be reported"
+        );
+        assert_eq!(
+            st.active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|m| m.register_outcome_unknown),
+            Some(false),
+            "a flag that could not be persisted must not stay set"
+        );
+        drop(coord);
+        let _ = fs::remove_file(&dir);
+    }
+
+    /// A restart whose on-disk migration does not carry the unknown-outcome flag (for example a
+    /// crash between publishing it in the catalog and saving it locally, or a coordinator that
+    /// only rebuilt the migration from the catalog) still keeps the target when the catalog's
+    /// `rebalance.dual_write` records an unknown `RegisterShard` outcome for it.
+    #[test]
+    fn test_restart_keeps_target_when_catalog_records_unknown_register() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_register_unknown_catalog_restart_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let ring = parse_shard_spec("0=http://127.0.0.1:9,1=http://127.0.0.1:10").unwrap();
+        let (target, seen) = spawn_recording_json_http(r#"{"ok":true}"#.to_string());
+        let target_ep = format!("http://{target}");
+        let mut t_ring = ring.clone();
+        t_ring.add_shard(3, vec![target_ep.clone()]);
+        let mut m = ActiveMigration::new(3, vec![target_ep.clone()], t_ring);
+        m.phase = RebalancePhase::Verifying;
+        m.dual_write_active = true;
+        m.register_outcome_unknown = false;
+        persist_active_migration_atomic(&dir, Some(&m)).unwrap();
+        let dual_write = JsonValue::String(build_raft_dual_write_metadata_json(
+            3,
+            std::slice::from_ref(&target_ep),
+            &m.migration_id,
+            true,
+        ))
+        .to_canonical_string();
+        let raft = spawn_raft_cp_stub(
+            (503, r#"{"error":"Raft propose timed out waiting for leader/quorum"}"#.into()),
+            format!(
+                r#"{{"epoch":1,"shards":{{"0":["http://127.0.0.1:9"],"1":["http://127.0.0.1:10"]}},"metadata":{{"rebalance.dual_write":{dual_write}}}}}"#
+            ),
+        );
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.state_dir = Some(dir.clone());
+        cfg.raft_http_endpoints = vec![format!("http://{raft}")];
+        cfg.shard_connect_timeout_ms = 200;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        // The catalog is readable at once, so a wiping cleanup would start right away.
+        thread::sleep(Duration::from_millis(1_500));
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("DELETE FROM spans")),
+            "a restart must not wipe a target for which the catalog records an unknown RegisterShard outcome"
+        );
+        let refused = handle_cluster_rebalance_abort(coord.state(), &[]);
+        assert_eq!(refused.status, 409, "abort must refuse while the catalog records the flag");
+        drop(coord);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Every coordinator-to-shard HTTP request leaves through `http_call_pooled_with_headers`. A
@@ -32125,11 +39374,15 @@ mod tests {
         // A qualified view, materialized view or dictionary name is one joined `db.name` string.
         // The fallback inverse must quote each part on its own: DROP rejects a single quoted
         // identifier that contains a dot.
-        let (_, _, inverses, irreversible) = parse_migration_record_payload(
+        let (_, _, inverses, irreversible, fallback_irreversible) = parse_migration_record_payload(
             br#"{"version":"vq","statements":["CREATE VIEW default.v1 AS SELECT count() AS n FROM spans","CREATE MATERIALIZED VIEW default.mv_legacy AS SELECT count(*) AS n FROM spans","CREATE MATERIALIZED VIEW default.mv_ch ENGINE = AggregatingMergeTree() ORDER BY model AS SELECT model, countState() AS c FROM spans GROUP BY model","CREATE DICTIONARY default.d1 (id String, label String DEFAULT '') PRIMARY KEY id LAYOUT(HASHED())"]}"#,
         )
         .unwrap();
         assert!(!irreversible);
+        assert!(
+            fallback_irreversible,
+            "a legacy CREATE MATERIALIZED VIEW makes the static fallback unsafe"
+        );
         assert_eq!(
             inverses,
             vec![
@@ -32156,11 +39409,339 @@ mod tests {
         }
     }
 
+    /// Inside Raft apply a shard reports the inverse of a qualified view, materialized view or
+    /// dictionary with the joined name quoted whole, which DROP cannot parse. The coordinator
+    /// rewrites it per part before proposing the rollback, but only for a plain CREATE in the
+    /// `default` database; an inverse for a name that an `IF NOT EXISTS`, `OR REPLACE` or legacy
+    /// CREATE can have left in place is sent unchanged, so that rollback is refused, not run.
+    #[test]
+    fn test_coordinator_rewrites_whole_quoted_qualified_inverses_only_for_plain_creates() {
+        let body = br#"{"version":"vq2","statements":["CREATE VIEW default.v_new AS SELECT count() AS n FROM spans","CREATE MATERIALIZED VIEW default.mv_new ENGINE = AggregatingMergeTree() ORDER BY model AS SELECT model, countState() AS c FROM spans GROUP BY model","CREATE DICTIONARY default.d_new (id String, label String DEFAULT '') PRIMARY KEY id LAYOUT(HASHED())","CREATE VIEW IF NOT EXISTS default.v_ine AS SELECT count() AS n FROM spans","CREATE OR REPLACE VIEW default.v_repl AS SELECT count() AS n FROM spans","CREATE MATERIALIZED VIEW default.mv_legacy AS SELECT count(*) AS n FROM spans","CREATE VIEW default.v_twice AS SELECT count() AS n FROM spans","CREATE VIEW IF NOT EXISTS v_twice AS SELECT count() AS n FROM spans","CREATE VIEW plain_v AS SELECT count() AS n FROM spans"]}"#;
+        let rewrites = migration_qualified_inverse_rewrites(body);
+        // As a shard reports them inside Raft apply, in rollback order.
+        let reported: Vec<String> = [
+            "DROP VIEW IF EXISTS `plain_v`",
+            "DROP VIEW IF EXISTS `default.v_twice`",
+            "DROP MATERIALIZED VIEW IF EXISTS `default.mv_legacy`",
+            "DROP VIEW IF EXISTS `default.v_repl`",
+            "DROP VIEW IF EXISTS `default.v_ine`",
+            "DROP DICTIONARY IF EXISTS `default.d_new`",
+            "DROP MATERIALIZED VIEW IF EXISTS `default.mv_new`",
+            "DROP VIEW IF EXISTS `default.v_new`",
+            "DROP TABLE IF EXISTS `orders--archive`",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let sent = rewrite_qualified_migration_inverses(&reported, &rewrites);
+        assert_eq!(
+            sent,
+            vec![
+                "DROP VIEW IF EXISTS `plain_v`".to_string(),
+                "DROP VIEW IF EXISTS `default.v_twice`".to_string(),
+                "DROP MATERIALIZED VIEW IF EXISTS `default.mv_legacy`".to_string(),
+                "DROP VIEW IF EXISTS `default.v_repl`".to_string(),
+                "DROP VIEW IF EXISTS `default.v_ine`".to_string(),
+                "DROP DICTIONARY IF EXISTS `default`.`d_new`".to_string(),
+                "DROP MATERIALIZED VIEW IF EXISTS `default`.`mv_new`".to_string(),
+                "DROP VIEW IF EXISTS `default`.`v_new`".to_string(),
+                "DROP TABLE IF EXISTS `orders--archive`".to_string(),
+            ]
+        );
+        // Every rewritten inverse parses as a DROP of the joined name; the inverses left whole
+        // still do not parse, so a rollback that carries one is refused before anything runs.
+        for (inverse, joined) in [
+            ("DROP DICTIONARY IF EXISTS `default`.`d_new`", "default.d_new"),
+            ("DROP MATERIALIZED VIEW IF EXISTS `default`.`mv_new`", "default.mv_new"),
+            ("DROP VIEW IF EXISTS `default`.`v_new`", "default.v_new"),
+        ] {
+            match crate::query::parser::parse_query(inverse) {
+                Ok(crate::query::ast::Statement::DropMaterializedView { name, if_exists })
+                | Ok(crate::query::ast::Statement::DropDictionary { name, if_exists }) => {
+                    assert!(if_exists, "{inverse}");
+                    assert_eq!(name, joined, "{inverse}");
+                }
+                other => panic!("rewritten inverse must parse as a DROP: {inverse}: {other:?}"),
+            }
+        }
+        for whole in &sent[1..5] {
+            assert!(
+                crate::query::parser::parse_query(whole).is_err(),
+                "{whole} must stay unparseable"
+            );
+        }
+
+        // A qualifier other than `default` is refused at CREATE, so it is never split.
+        let other_db = migration_qualified_inverse_rewrites(
+            br#"{"version":"vq3","statements":["CREATE VIEW analytics.v AS SELECT count() AS n FROM spans"]}"#,
+        );
+        assert!(other_db.is_empty(), "{other_db:?}");
+        // The `sql` form of the request body is read the same way.
+        let from_sql = migration_qualified_inverse_rewrites(
+            br#"{"version":"vq4","sql":"CREATE VIEW default.v_sql AS SELECT count() AS n FROM spans;"}"#,
+        );
+        assert_eq!(
+            from_sql.get("DROP VIEW IF EXISTS `default.v_sql`").map(String::as_str),
+            Some("DROP VIEW IF EXISTS `default`.`v_sql`")
+        );
+    }
+
+    #[test]
+    fn test_coordinator_static_fallback_never_drops_for_legacy_create_without_shard_inverses() {
+        // A legacy CREATE TABLE or legacy CREATE MATERIALIZED VIEW replaces an existing object of
+        // the same name, so a shard reply without `created_inverses` (an older shard build) must
+        // get no compensation: the static DROP could remove an object the run did not create.
+        // SQL-standard column types only: a ClickHouse type such as Int64 or String makes the
+        // parser return a custom table instead.
+        let legacy_table = "CREATE TABLE legacy_t (id INTEGER, name TEXT)";
+        assert!(
+            matches!(
+                crate::query::parser::parse_query(legacy_table),
+                Ok(crate::query::ast::Statement::CreateTable { .. })
+            ),
+            "precondition: {legacy_table} parses as a legacy CREATE TABLE"
+        );
+        let legacy_mv = "CREATE MATERIALIZED VIEW mv_legacy AS SELECT count(*) AS n FROM spans";
+        assert!(
+            matches!(
+                crate::query::parser::parse_query(legacy_mv),
+                Ok(crate::query::ast::Statement::CreateMaterializedView { .. })
+            ),
+            "precondition: {legacy_mv} parses as a legacy CREATE MATERIALIZED VIEW"
+        );
+        let old_build_reply = br#"{"status":"applied"}"#;
+        for stmt in [legacy_table, legacy_mv] {
+            let body = format!(r#"{{"version":"v404","statements":["{stmt}"]}}"#);
+            let (_, _, fallback, irreversible, fallback_irreversible) =
+                parse_migration_record_payload(body.as_bytes()).unwrap();
+            assert!(!irreversible, "{stmt}");
+            assert!(fallback_irreversible, "{stmt}");
+            assert_eq!(fallback.len(), 1, "{stmt}: {fallback:?}");
+            assert_eq!(
+                extract_shard_rollback_plan(
+                    old_build_reply,
+                    &fallback,
+                    irreversible,
+                    fallback_irreversible
+                ),
+                None,
+                "{stmt}: an older shard reply must not be compensated with the static DROP"
+            );
+            assert!(
+                shard_needs_manual_rollback(old_build_reply, irreversible, fallback_irreversible),
+                "{stmt}: the shard must be reported for manual rollback"
+            );
+            // A shard that reports its own plan keeps it exactly.
+            let new_build_reply =
+                br#"{"status":"applied","created_inverses":["DROP TABLE IF EXISTS `x`"]}"#;
+            assert_eq!(
+                extract_shard_rollback_plan(
+                    new_build_reply,
+                    &fallback,
+                    irreversible,
+                    fallback_irreversible
+                ),
+                Some(vec!["DROP TABLE IF EXISTS `x`".to_string()]),
+                "{stmt}"
+            );
+            assert!(!shard_needs_manual_rollback(
+                new_build_reply,
+                irreversible,
+                fallback_irreversible
+            ));
+            // A shard that did not newly apply the migration is never reported.
+            assert!(!shard_needs_manual_rollback(
+                br#"{"status":"already_applied"}"#,
+                irreversible,
+                fallback_irreversible
+            ));
+        }
+
+        // A `down` statement does not lift the rule: an older shard build ignores `down`, so its
+        // reply still cannot say whether the legacy CREATE TABLE replaced an existing table.
+        let down_sql = "DROP TABLE legacy_t";
+        let with_down = format!(
+            r#"{{"version":"v404d","statements":["{legacy_table}"],"down":["{down_sql}"]}}"#
+        );
+        let (_, _, fallback_down, irreversible_down, fallback_irreversible_down) =
+            parse_migration_record_payload(with_down.as_bytes()).unwrap();
+        assert!(!irreversible_down);
+        assert!(
+            fallback_irreversible_down,
+            "a down statement must not clear fallback_irreversible for a legacy CREATE TABLE"
+        );
+        assert_eq!(
+            extract_shard_rollback_plan(
+                old_build_reply,
+                &fallback_down,
+                irreversible_down,
+                fallback_irreversible_down
+            ),
+            None,
+            "an older shard reply must not be compensated with the down statement"
+        );
+        assert!(shard_needs_manual_rollback(
+            old_build_reply,
+            irreversible_down,
+            fallback_irreversible_down
+        ));
+        let new_build_down_reply =
+            br#"{"status":"applied","created_inverses":["DROP TABLE legacy_t"]}"#;
+        assert_eq!(
+            extract_shard_rollback_plan(
+                new_build_down_reply,
+                &fallback_down,
+                irreversible_down,
+                fallback_irreversible_down
+            ),
+            Some(vec![down_sql.to_string()])
+        );
+        assert!(!shard_needs_manual_rollback(
+            new_build_down_reply,
+            irreversible_down,
+            fallback_irreversible_down
+        ));
+
+        // CREATE TABLE IF NOT EXISTS (custom table) keeps the fallback, which holds no DROP.
+        let ine = br#"{"version":"v404b","statements":["CREATE TABLE IF NOT EXISTS events (id Int64) ENGINE=MergeTree ORDER BY id"]}"#;
+        let (_, _, fallback_ine, irrev_ine, fb_irrev_ine) =
+            parse_migration_record_payload(ine).unwrap();
+        assert!(!irrev_ine);
+        assert!(!fb_irrev_ine);
+        assert_eq!(
+            extract_shard_rollback_plan(old_build_reply, &fallback_ine, irrev_ine, fb_irrev_ine),
+            Some(Vec::new()),
+            "IF NOT EXISTS keeps the fallback, and the fallback has no DROP"
+        );
+        assert!(!shard_needs_manual_rollback(
+            old_build_reply,
+            irrev_ine,
+            fb_irrev_ine
+        ));
+
+        // A new custom table without IF NOT EXISTS errors on a pre-existing name, so the
+        // fallback DROP stays safe for an older shard.
+        let custom = br#"{"version":"v404c","statements":["CREATE TABLE brand_new (id Int64) ENGINE=MergeTree ORDER BY id"]}"#;
+        let (_, _, fallback_custom, irrev_custom, fb_irrev_custom) =
+            parse_migration_record_payload(custom).unwrap();
+        assert!(!fb_irrev_custom);
+        assert_eq!(
+            extract_shard_rollback_plan(
+                old_build_reply,
+                &fallback_custom,
+                irrev_custom,
+                fb_irrev_custom
+            ),
+            Some(vec!["DROP TABLE IF EXISTS `brand_new`".to_string()])
+        );
+    }
+
+    /// HTTP stand-in for a shard that answers every `GET` with `200 {}` (so the migration
+    /// preflight passes) and every other request with `500`.
+    fn spawn_get_ok_else_500_http() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let _ = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                let body_len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let (status, body) = if head.starts_with("get ") {
+                    ("200 OK", "{}")
+                } else {
+                    ("500 Internal Server Error", r#"{"error":"injected shard failure"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        addr
+    }
+
+    /// A partial-failure migration broadcast with a legacy CREATE TABLE: the shard that applied
+    /// it runs an older build (its reply has no `created_inverses`), so it gets no compensating
+    /// rollback, which keeps a pre-existing table of the same name and the migration record on
+    /// that shard. The response reports it under `manual_rollback_required`.
+    #[test]
+    fn test_partial_failure_migration_reports_old_build_shard_and_sends_it_no_rollback() {
+        let (old_build, seen) = spawn_recording_json_http(r#"{"status":"applied"}"#.to_string());
+        let failing = spawn_get_ok_else_500_http();
+        let old_build_ep = format!("http://{old_build}");
+        let ring = parse_shard_spec(&format!("0={old_build_ep},1=http://{failing}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        let body = br#"{"version":"v404i","statements":["CREATE TABLE legacy_t (id INTEGER, name TEXT)"]}"#;
+        let resp = broadcast_admin_all_replicas(st, "/api/v1/admin/migrations", body, &[]);
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 502, "{text}");
+        let v = json::parse(&text).unwrap();
+        let manual = v
+            .get("manual_rollback_required")
+            .and_then(|m| m.as_array())
+            .unwrap_or_else(|| panic!("manual_rollback_required missing: {text}"));
+        assert_eq!(manual.len(), 1, "{text}");
+        assert_eq!(manual[0].get("shard_id").and_then(|s| s.as_i64()), Some(0));
+        assert_eq!(
+            manual[0].get("endpoint").and_then(|s| s.as_str()),
+            Some(old_build_ep.as_str())
+        );
+        assert_eq!(
+            manual[0].get("reason").and_then(|s| s.as_str()),
+            Some(MANUAL_ROLLBACK_REASON_NO_CREATED_INVERSES)
+        );
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.starts_with("POST /api/v1/admin/migrations ")),
+            "precondition: the old-build shard received the migration: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.contains("/api/v1/admin/migrations/rollback")),
+            "the old-build shard must get no rollback, so its legacy table and record survive: {requests:?}"
+        );
+        drop(coord);
+    }
+
     #[test]
     fn test_coordinator_migration_compensation_preserves_preexisting_table_and_irreversible_record() {
         // 1. Static parser must never synthesize DROP TABLE for `CREATE TABLE IF NOT EXISTS`
         //    and must flag irreversible ALTER/INSERT/UPDATE migrations.
-        let (_, _, inv_ine, irrev_ine) = parse_migration_record_payload(
+        let (_, _, inv_ine, irrev_ine, _) = parse_migration_record_payload(
             br#"{"version":"v1","statements":["CREATE TABLE IF NOT EXISTS events (id Int64) ENGINE=MergeTree ORDER BY id","CREATE TABLE brand_new (id Int64) ENGINE=MergeTree ORDER BY id"]}"#,
         )
         .unwrap();
@@ -32171,12 +39752,12 @@ mod tests {
         );
         assert_eq!(inv_ine, vec!["DROP TABLE IF EXISTS `brand_new`".to_string()]);
 
-        let (_, _, _, irrev_alter) = parse_migration_record_payload(
+        let (_, _, _, irrev_alter, _) = parse_migration_record_payload(
             br#"{"version":"v2","statements":["ALTER TABLE events ADD COLUMN extra Int64"]}"#,
         )
         .unwrap();
         assert!(irrev_alter, "ALTER TABLE must be marked irreversible");
-        let (_, _, _, irrev_ins) = parse_migration_record_payload(
+        let (_, _, _, irrev_ins, _) = parse_migration_record_payload(
             br#"{"version":"v3","statements":["INSERT INTO events VALUES (1)"]}"#,
         )
         .unwrap();
@@ -32356,7 +39937,8 @@ mod tests {
         // never drops an IF NOT EXISTS target, but shard 0 reports it in `created_inverses`,
         // so the rollback must drop it.
         let mig_c = r#"{"version":"20261214_safe_plan","name":"safe_plan","statements":["CREATE TABLE IF NOT EXISTS ine_new (id Int64) ENGINE=MergeTree ORDER BY id","CREATE TABLE conflict_c (id Int64) ENGINE=MergeTree ORDER BY id"]}"#;
-        let (_, _, fallback_c, irrev_c) = parse_migration_record_payload(mig_c.as_bytes()).unwrap();
+        let (_, _, fallback_c, irrev_c, _) =
+            parse_migration_record_payload(mig_c.as_bytes()).unwrap();
         assert!(!irrev_c);
         assert!(
             !fallback_c.iter().any(|s| s.contains("ine_new")),
@@ -32390,7 +39972,8 @@ mod tests {
         db0.query("CREATE MATERIALIZED VIEW mv_keep AS SELECT count(*) AS n FROM spans")
             .unwrap();
         let mig_d = r#"{"version":"20261214_safe_mv","name":"safe_mv","statements":["CREATE MATERIALIZED VIEW mv_keep AS SELECT count(*) AS m FROM spans","CREATE TABLE conflict_d (id Int64) ENGINE=MergeTree ORDER BY id"]}"#;
-        let (_, _, fallback_d, irrev_d) = parse_migration_record_payload(mig_d.as_bytes()).unwrap();
+        let (_, _, fallback_d, irrev_d, _) =
+            parse_migration_record_payload(mig_d.as_bytes()).unwrap();
         assert!(!irrev_d);
         assert!(
             fallback_d.iter().any(|s| s.contains("mv_keep")),
@@ -32416,12 +39999,482 @@ mod tests {
             "an irreversible migration must keep shard 0's applied record"
         );
 
+        // Case F: an INSERT with a `down` statement is reversible. Shard 0 applies the whole
+        // migration and shard 1 fails, so the coordinator rolls shard 0 back with the `down`
+        // statement and the drops of the tables it created, and removes its record.
+        db1.query("CREATE TABLE conflict_f (id Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        let events_before = db0.query("SELECT count() FROM events").unwrap().rows[0][0].as_i64();
+        let mig_f = r#"{"version":"20261215_safe_down","name":"safe_down","statements":["INSERT INTO events VALUES (303)","CREATE TABLE down_new_f (id Int64) ENGINE=MergeTree ORDER BY id","CREATE TABLE conflict_f (id Int64) ENGINE=MergeTree ORDER BY id"],"down":["ALTER TABLE events DELETE WHERE id = 303","",""]}"#;
+        let (st_f, body_f) = post(&coord.addr, "/api/v1/admin/migrations/record", mig_f);
+        assert!(
+            !(200..300).contains(&st_f),
+            "partial migration failure must not return 2xx: {st_f} {body_f}"
+        );
+        assert_eq!(
+            db0.query("SELECT count() FROM events WHERE id = 303").unwrap().rows[0][0].as_i64(),
+            Some(0),
+            "shard 0 must run the INSERT's down statement: {body_f}"
+        );
+        assert_eq!(
+            db0.query("SELECT count() FROM events").unwrap().rows[0][0].as_i64(),
+            events_before
+        );
+        assert!(db0.query("SELECT count() FROM down_new_f").is_err());
+        assert!(db0.query("SELECT count() FROM conflict_f").is_err());
+        assert!(
+            db0.migrations()
+                .get_applied("20261215_safe_down")
+                .unwrap()
+                .is_none(),
+            "a migration made reversible by its down statements must lose its record"
+        );
+        assert!(
+            db1.query("SELECT count() FROM conflict_f").is_ok(),
+            "the failing shard's pre-existing table stays"
+        );
+
         drop(coord);
         drop(srv0);
         drop(srv1);
         drop(db0);
         drop(db1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_divergence_needs_a_kept_success_and_a_refusal() {
+        // One replica ran and kept the migration, another refused it.
+        assert!(migration_replicas_diverged(&[(Some(200), false), (Some(400), false)]));
+        assert!(migration_replicas_diverged(&[(Some(201), false), (Some(409), false), (None, false)]));
+        // The replica that ran it was rolled back, so nothing differs.
+        assert!(!migration_replicas_diverged(&[(Some(200), true), (Some(400), false)]));
+        // Every replica failed, or the others are unreachable or failed on the server side.
+        assert!(!migration_replicas_diverged(&[(Some(400), false), (Some(400), false)]));
+        assert!(!migration_replicas_diverged(&[(Some(200), false), (None, false)]));
+        assert!(!migration_replicas_diverged(&[(Some(200), false), (Some(503), false)]));
+        assert!(!migration_replicas_diverged(&[]));
+    }
+
+    /// The coordinator's check against column definitions a replica reports gives the same
+    /// answer as the replica's own check against its catalog.
+    #[test]
+    fn coordinator_value_check_matches_the_replica_catalog_check() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_coord_value_check_parity_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = crate::DbConfig::new(dir.join("db"));
+        cfg.async_secondary_indexing = false;
+        let db = crate::engine::TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE cv (id Int64, vals Array(Int64), emb Vector(2), note String) \
+             ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        let mut columns_for = |table: &str| -> Option<Vec<crate::storage::custom_tables::CustomColDef>> {
+            let name = db.custom_tables().sql_table_name(table)?;
+            db.custom_tables()
+                .describe_table(&name)
+                .ok()
+                .map(|schema| schema.columns)
+        };
+        for (sql, ok) in [
+            ("INSERT INTO cv (id, vals) VALUES (2, 'abc')", false),
+            ("INSERT INTO cv VALUES (2, '[1,2]', [0.1, 0.2], 'n')", true),
+            ("INSERT INTO cv VALUES (2, '[1,2', [0.1, 0.2], 'n')", false),
+            ("UPDATE cv SET vals = 'abc' WHERE id = 1", false),
+            ("UPDATE cv SET vals = '[3]', note = 'abc' WHERE id = 1", true),
+            ("ALTER TABLE cv UPDATE emb = [1, 2, 3] WHERE id = 1", false),
+            ("UPDATE cv SET emb = [0.1, -0.2] WHERE id = 1", true),
+            ("UPDATE cv SET vals = note WHERE id = 1", true),
+            ("UPDATE missing_table SET vals = 'abc' WHERE id = 1", true),
+        ] {
+            let stmt = crate::query::parser::parse_query(sql).unwrap();
+            let replica = crate::query::executor::pre_check_container_text(&db, &stmt);
+            let coordinator =
+                crate::query::executor::pre_check_container_text_for_columns(&stmt, &mut columns_for);
+            assert_eq!(replica.is_ok(), ok, "{sql}: replica check {replica:?}");
+            assert_eq!(coordinator.is_ok(), ok, "{sql}: coordinator check {coordinator:?}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without Multi-Raft the coordinator checks a migration before it sends it to any replica.
+    /// A string an `Array` column cannot store, a wrong-length literal vector and an incremental
+    /// view body the view cannot compute are each refused with 400 naming the statement; no
+    /// replica records the version, and earlier statements of that migration ran nowhere. A
+    /// valid migration still applies everywhere.
+    #[test]
+    fn coordinator_refuses_invalid_migration_values_before_sending_to_replicas() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_coord_mig_value_check_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg0 = crate::DbConfig::new(dir.join("s0"));
+        cfg0.async_secondary_indexing = false;
+        let mut cfg1 = crate::DbConfig::new(dir.join("s1"));
+        cfg1.async_secondary_indexing = false;
+        let db0 = crate::engine::TrajectDb::open(cfg0).unwrap();
+        let db1 = crate::engine::TrajectDb::open(cfg1).unwrap();
+        for db in [&db0, &db1] {
+            db.query(
+                "CREATE TABLE cv (id Int64, vals Array(Int64), emb Vector(2), note String) \
+                 ENGINE=MergeTree ORDER BY id",
+            )
+            .unwrap();
+            db.query("INSERT INTO cv VALUES (1, [1], [0.5, 0.5], 'a')").unwrap();
+        }
+        let srv0 = crate::server::http::spawn_server(db0.clone(), "127.0.0.1:0", 2).unwrap();
+        let srv1 = crate::server::http::spawn_server(db1.clone(), "127.0.0.1:0", 2).unwrap();
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![format!("http://{}", srv0.addr)]);
+        ring.add_shard(1, vec![format!("http://{}", srv1.addr)]);
+        let coord =
+            spawn_coordinator_with_config(ring, CoordinatorConfig::new("127.0.0.1:0")).unwrap();
+        let post = |addr: &str, path: &str, body: &str| -> (u16, String) {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let raw = format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(raw.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            let txt = String::from_utf8_lossy(&buf).to_string();
+            let (hdr, b) = txt.split_once("\r\n\r\n").unwrap_or((&txt, ""));
+            let code = hdr
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            (code, b.to_string())
+        };
+        let note = |db: &crate::engine::TrajectDb| {
+            db.query("SELECT note FROM cv WHERE id = 1").unwrap().rows[0][0].clone()
+        };
+        let expect_refused = |version: &str, statements: &str, statement_no: &str, what: &str| {
+            let body = format!(
+                r#"{{"version":"{version}","name":"{version}","statements":{statements}}}"#
+            );
+            let (st, text) = post(&coord.addr, "/api/v1/admin/migrations/record", &body);
+            assert_eq!(st, 400, "{what}: {text}");
+            assert!(
+                text.contains("refused by the coordinator before it was sent to any replica"),
+                "{what}: {text}"
+            );
+            assert!(text.contains(statement_no), "{what}: {text}");
+            for db in [&db0, &db1] {
+                assert!(
+                    db.migrations().get_applied(version).unwrap().is_none(),
+                    "{what}: no replica may record the refused version"
+                );
+                assert_eq!(
+                    note(db),
+                    JsonValue::String("a".into()),
+                    "{what}: no statement of the refused migration may run"
+                );
+            }
+        };
+        expect_refused(
+            "cv1",
+            r#"["UPDATE cv SET note = 'b' WHERE id = 1","UPDATE cv SET vals = 'abc' WHERE id = 1"]"#,
+            "statement 2/2",
+            "a string the Array column cannot store",
+        );
+        expect_refused(
+            "cv2",
+            r#"["UPDATE cv SET note = 'b' WHERE id = 1","ALTER TABLE cv UPDATE emb = [1, 2, 3] WHERE id = 1"]"#,
+            "statement 2/2",
+            "a wrong-length vector",
+        );
+        expect_refused(
+            "cv3",
+            r#"["UPDATE cv SET note = 'b' WHERE id = 1","CREATE MATERIALIZED VIEW cv_mv TO cv_mv_t AS SELECT countState() AS c FROM cv GROUP BY isNull(note)"]"#,
+            "statement 2/2",
+            "a view body the view cannot compute",
+        );
+        // A `down` entry runs when a later statement fails, so its view body is checked too. The
+        // `statements` argument is spliced into the body as is, so it also carries `down`.
+        expect_refused(
+            "cv5",
+            r#"["UPDATE cv SET note = 'b' WHERE id = 1"],"down":["CREATE MATERIALIZED VIEW cv_mv TO cv_mv_t AS SELECT countState() AS c FROM cv GROUP BY isNull(note)"]"#,
+            "'down' entry 1/1",
+            "a view body the view cannot compute in a `down` entry",
+        );
+        // The `down` view is checked even when no statement would start the check by itself.
+        expect_refused(
+            "cv6",
+            r#"["CREATE TABLE cv_new (k Int64) ENGINE = MergeTree ORDER BY k"],"down":["CREATE MATERIALIZED VIEW cv_mv TO cv_mv_t AS SELECT countState() AS c FROM cv GROUP BY isNull(note)"]"#,
+            "'down' entry 1/1",
+            "a bad `down` view after a statement that writes no values",
+        );
+
+        let (st, text) = post(
+            &coord.addr,
+            "/api/v1/admin/migrations/record",
+            r#"{"version":"cv4","name":"cv4","statements":["UPDATE cv SET vals = '[7]', note = 'c' WHERE id = 1"]}"#,
+        );
+        assert!((200..300).contains(&st), "a valid migration must apply: {st} {text}");
+        for db in [&db0, &db1] {
+            assert!(db.migrations().get_applied("cv4").unwrap().is_some());
+            assert_eq!(note(db), JsonValue::String("c".into()));
+        }
+
+        drop(coord);
+        drop(srv0);
+        drop(srv1);
+        drop(db0);
+        drop(db1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HTTP stand-in for one replica in the coordinator migration tests. It answers every `GET`
+    /// with `200` and an empty migration history, `POST /api/v1/query` with `query_status` and
+    /// `query_body`, and every other request with `post_status` and `post_body`. It records each
+    /// raw request so a test can see what the coordinator sent.
+    fn spawn_scripted_migration_replica(
+        query_status: u16,
+        query_body: &'static str,
+        post_status: u16,
+        post_body: &'static str,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = seen.clone();
+        let _ = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                let body_len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if let Ok(mut g) = seen_t.lock() {
+                    g.push(String::from_utf8_lossy(&buf).into_owned());
+                }
+                let (status, body) = if head.starts_with("get ") {
+                    (200, r#"{"migrations":[]}"#)
+                } else if head.starts_with("post /api/v1/query") {
+                    (query_status, query_body)
+                } else {
+                    (post_status, post_body)
+                };
+                let reason = match status {
+                    200 => "OK",
+                    400 => "Bad Request",
+                    500 => "Internal Server Error",
+                    _ => "Status",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Without Multi-Raft, a migration that one replica runs and keeps while another refuses it
+    /// is reported as diverged: HTTP 500 with `diverged: true` and every replica's shard,
+    /// endpoint, status and rollback state. Its first statement creates the table, so the
+    /// coordinator checks the later `UPDATE` against that statement's columns and sends the
+    /// migration to both replicas.
+    #[test]
+    fn coordinator_reports_a_migration_that_replicas_answered_differently_as_diverged() {
+        let no_rows = r#"{"columns":[],"rows":[]}"#;
+        let (applied, applied_seen) =
+            spawn_scripted_migration_replica(200, no_rows, 200, r#"{"status":"applied"}"#);
+        let (refused, refused_seen) = spawn_scripted_migration_replica(
+            200,
+            no_rows,
+            400,
+            r#"{"error":"Invalid argument: refused by this replica"}"#,
+        );
+        let applied_ep = format!("http://{applied}");
+        let refused_ep = format!("http://{refused}");
+        let ring = parse_shard_spec(&format!("0={applied_ep},1={refused_ep}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        let body = br#"{"version":"div1","statements":["CREATE TABLE div_t (id Int64, note String) ENGINE=MergeTree ORDER BY id","UPDATE div_t SET note = 'x' WHERE id = 1"]}"#;
+        let resp = broadcast_admin_all_replicas(st, "/api/v1/admin/migrations/record", body, &[]);
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 500, "{text}");
+        let v = json::parse(&text).unwrap();
+        assert_eq!(v.get("diverged").and_then(|d| d.as_bool()), Some(true), "{text}");
+        let replicas = v
+            .get("replicas")
+            .and_then(|r| r.as_array())
+            .unwrap_or_else(|| panic!("replicas missing: {text}"));
+        assert_eq!(replicas.len(), 2, "{text}");
+        for (ep, status, shard) in [(applied_ep.as_str(), 200, 0), (refused_ep.as_str(), 400, 1)] {
+            let r = replicas
+                .iter()
+                .find(|r| r.get("endpoint").and_then(|e| e.as_str()) == Some(ep))
+                .unwrap_or_else(|| panic!("{ep} missing: {text}"));
+            assert_eq!(r.get("status").and_then(|s| s.as_i64()), Some(status), "{text}");
+            assert_eq!(r.get("shard_id").and_then(|s| s.as_i64()), Some(shard), "{text}");
+            assert_eq!(r.get("rolled_back").and_then(|b| b.as_bool()), Some(false), "{text}");
+        }
+        for seen in [&applied_seen, &refused_seen] {
+            let requests = seen.lock().unwrap().clone();
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r.starts_with("POST /api/v1/admin/migrations/record ")),
+                "precondition: every replica received the migration: {requests:?}"
+            );
+            assert!(
+                !requests.iter().any(|r| r.contains("/rollback")),
+                "no replica may be sent a rollback: {requests:?}"
+            );
+        }
+        drop(coord);
+    }
+
+    /// The coordinator's migration check follows the tables a migration creates and the columns
+    /// it adds, and keeps checking after `DELETE`. A string an `Array` column cannot store is
+    /// refused with 400 before any replica receives the migration, also when no replica can
+    /// answer a catalog read. A statement that needs a replica's catalog when none answers gets
+    /// 503 and is not sent. A valid value in a table the migration creates needs no catalog.
+    #[test]
+    fn coordinator_migration_check_follows_created_tables_and_fails_closed_without_a_catalog() {
+        let spawn = || {
+            spawn_scripted_migration_replica(
+                500,
+                r#"{"error":"catalog unavailable"}"#,
+                200,
+                r#"{"status":"applied"}"#,
+            )
+        };
+        let (a, a_seen) = spawn();
+        let (b, b_seen) = spawn();
+        let ring = parse_shard_spec(&format!("0=http://{a},1=http://{b}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+        let sent_records = || -> usize {
+            [&a_seen, &b_seen]
+                .iter()
+                .map(|seen| {
+                    seen.lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|r| r.starts_with("POST /api/v1/admin/migrations/record "))
+                        .count()
+                })
+                .sum()
+        };
+        let migrate = |version: &str, statements: &str| {
+            let body = format!(r#"{{"version":"{version}","statements":{statements}}}"#);
+            let resp = broadcast_admin_all_replicas(
+                st,
+                "/api/v1/admin/migrations/record",
+                body.as_bytes(),
+                &[],
+            );
+            (resp.status, String::from_utf8_lossy(&resp.body).into_owned())
+        };
+
+        let (status, text) = migrate(
+            "ov1",
+            r#"["CREATE TABLE ov_t (id Int64, vals Array(Int64)) ENGINE=MergeTree ORDER BY id","INSERT INTO ov_t VALUES (1, 'abc')"]"#,
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(
+            text.contains("refused by the coordinator before it was sent to any replica"),
+            "{text}"
+        );
+        assert!(text.contains("statement 2/2"), "{text}");
+        let (status, text) = migrate(
+            "ov2",
+            r#"["CREATE TABLE ov_u (id Int64) ENGINE=MergeTree ORDER BY id","ALTER TABLE ov_u ADD COLUMN tags Array(String)","UPDATE ov_u SET tags = 'abc' WHERE id = 1"]"#,
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("statement 3/3"), "{text}");
+        assert_eq!(sent_records(), 0, "a refused migration must reach no replica");
+
+        let (status, text) = migrate(
+            "ov3",
+            r#"["DELETE FROM existing_t WHERE id = 0","UPDATE existing_t SET vals = 'abc' WHERE id = 1"]"#,
+        );
+        assert_eq!(status, 503, "{text}");
+        assert!(text.contains("statement 2/2"), "{text}");
+        assert_eq!(sent_records(), 0, "an unchecked migration must reach no replica");
+
+        let (status, text) = migrate(
+            "ov4",
+            r#"["CREATE TABLE ov_v (id Int64, vals Array(Int64)) ENGINE=MergeTree ORDER BY id","INSERT INTO ov_v VALUES (1, '[1,2]')"]"#,
+        );
+        assert!((200..300).contains(&status), "{status} {text}");
+        assert_eq!(sent_records(), 2, "a checked migration reaches every replica");
+        drop(coord);
+    }
+
+    /// A value written to a table that the replica the coordinator read does not list, and that
+    /// no earlier statement of the migration creates, is refused before any replica receives it.
+    #[test]
+    fn coordinator_migration_check_refuses_a_target_no_replica_lists() {
+        let catalog = r#"{"columns":["table_name","engine","description"],"rows":[["spans","NATIVE_COLUMNAR","Individual spans"]]}"#;
+        let (a, a_seen) =
+            spawn_scripted_migration_replica(200, catalog, 200, r#"{"status":"applied"}"#);
+        let (b, b_seen) =
+            spawn_scripted_migration_replica(200, catalog, 200, r#"{"status":"applied"}"#);
+        let ring = parse_shard_spec(&format!("0=http://{a},1=http://{b}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        let coord = spawn_coordinator_with_config(ring, cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+        let body =
+            br#"{"version":"nl1","statements":["UPDATE not_listed SET vals = 'abc' WHERE id = 1"]}"#;
+        let resp = broadcast_admin_all_replicas(st, "/api/v1/admin/migrations/record", body, &[]);
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 400, "{text}");
+        assert!(text.contains("'not_listed' is not listed"), "{text}");
+        for seen in [&a_seen, &b_seen] {
+            let requests = seen.lock().unwrap().clone();
+            assert!(
+                !requests
+                    .iter()
+                    .any(|r| r.starts_with("POST /api/v1/admin/migrations/record ")),
+                "a refused migration must reach no replica: {requests:?}"
+            );
+        }
+        drop(coord);
     }
 
     #[test]
@@ -32588,6 +40641,650 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A Multi-Raft write refused by the mixed-version check or by an overloaded leader answers
+    /// HTTP 503 with the refusal's reason and hint in the body and a matching `Retry-After`.
+    #[test]
+    fn multiraft_write_refusals_send_retry_after_from_the_error_hint() {
+        let retry_after = |resp: &HttpResponse| {
+            resp.extra_headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // The only replica is recorded without the gated op and cannot be probed, so the
+        // router's mixed-version check refuses the write before any propose RPC.
+        let addr = "127.0.0.1:1".to_string();
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, addr.clone(), addr.clone())],
+        );
+        let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+        router
+            .tracker()
+            .update_replica_supported_ops(0, &addr, vec!["noop".to_string()]);
+        let (status, body) = propose_http_write_via_multiraft(
+            &router,
+            0,
+            "POST",
+            "/api/v1/datasets",
+            br#"{"name":"gated","items":[]}"#,
+            &[],
+        )
+        .expect("a refused proposal maps to an HTTP reply");
+        assert_eq!(status, 503);
+        let mut resp = HttpResponse::bytes(status, "application/json; charset=utf-8", body);
+        add_retry_after_from_json_body(&mut resp);
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        let v = json::parse(&text).expect("the reply is JSON");
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("mixed_version_gate"), "{text}");
+        assert_eq!(v.get("retry_after_ms").and_then(|x| x.as_u64()), Some(5_000), "{text}");
+        assert_eq!(v.get("ambiguous").and_then(|x| x.as_bool()), Some(false), "{text}");
+        assert_eq!(v.get("retryable").and_then(|x| x.as_bool()), Some(true), "{text}");
+        assert_eq!(retry_after(&resp), vec!["5".to_string()]);
+
+        // An overloaded leader's hint is rounded up to whole seconds.
+        let overloaded = DbError::unavailable("overloaded", 100, false, "propose worker pool saturated; retry");
+        let mut resp = HttpResponse::bytes(
+            503,
+            "application/json; charset=utf-8",
+            multiraft_write_failure_body(0, &overloaded),
+        );
+        add_retry_after_from_json_body(&mut resp);
+        let v = json::parse(&String::from_utf8_lossy(&resp.body)).unwrap();
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("overloaded"));
+        assert_eq!(retry_after(&resp), vec!["1".to_string()]);
+        assert_eq!(retry_after_secs(0), 1);
+        assert_eq!(retry_after_secs(1_001), 2);
+
+        // Other failures keep the plain body and get no hint; an existing header is not doubled.
+        let mut resp = HttpResponse::bytes(
+            503,
+            "application/json; charset=utf-8",
+            multiraft_write_failure_body(0, &DbError::Timeout("no quorum".into())),
+        );
+        add_retry_after_from_json_body(&mut resp);
+        let v = json::parse(&String::from_utf8_lossy(&resp.body)).unwrap();
+        assert!(v.get("reason").is_none() && v.get("retry_after_ms").is_none());
+        assert!(retry_after(&resp).is_empty());
+        let mut resp = HttpResponse::bytes(
+            503,
+            "application/json; charset=utf-8",
+            multiraft_write_failure_body(0, &overloaded),
+        )
+        .with_header("Retry-After", "2");
+        add_retry_after_from_json_body(&mut resp);
+        assert_eq!(retry_after(&resp), vec!["2".to_string()]);
+    }
+
+    /// The direct Multi-Raft write paths (span, score, DDL, custom-row, delete and epoch-fence
+    /// proposals) keep an overloaded leader's reason and hint in a JSON body, so a reply that is
+    /// that body alone gets a `Retry-After` header. Other failures keep the plain text body.
+    #[test]
+    fn direct_multiraft_write_overload_keeps_the_retry_hint() {
+        let overloaded =
+            DbError::unavailable("overloaded", 1_500, false, "propose worker pool saturated; retry");
+        let (status, body) = map_multiraft_propose_err_to_http(3, overloaded);
+        assert_eq!(status, 503);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        let v = json::parse(&text).expect("the overload reply is JSON");
+        assert_eq!(v.get("reason").and_then(|x| x.as_str()), Some("overloaded"), "{text}");
+        assert_eq!(v.get("retry_after_ms").and_then(|x| x.as_u64()), Some(1_500), "{text}");
+        assert_eq!(v.get("ambiguous").and_then(|x| x.as_bool()), Some(false), "{text}");
+        assert!(
+            v.get("error")
+                .and_then(|x| x.as_str())
+                .is_some_and(|e| e.starts_with("Multi-Raft quorum write failed for shard 3: ")),
+            "{text}"
+        );
+        let mut resp = HttpResponse::bytes(status, "application/json; charset=utf-8", body);
+        add_retry_after_from_json_body(&mut resp);
+        let hints: Vec<String> = resp
+            .extra_headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert_eq!(hints, vec!["2".to_string()]);
+
+        let (status, body) =
+            map_multiraft_propose_err_to_http(3, DbError::Timeout("no quorum".into()));
+        assert_eq!(status, 503);
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "Multi-Raft quorum write failed for shard 3: Timeout exceeded: no quorum"
+        );
+    }
+
+    /// The failed shards of a split write keep the largest `retry_after_ms`, and `reason` only
+    /// when every failed shard gave the same one.
+    #[test]
+    fn shard_retry_hints_keep_the_largest_hint_and_a_shared_reason() {
+        let gate = multiraft_write_failure_body(
+            0,
+            &DbError::unavailable("mixed_version_gate", 5_000, false, "gate"),
+        );
+        let busy =
+            multiraft_write_failure_body(1, &DbError::unavailable("overloaded", 1_500, false, "busy"));
+        let fields = |hints: &ShardRetryHints| {
+            let mut obj = BTreeMap::new();
+            hints.insert_into(&mut obj);
+            let v = JsonValue::Object(obj);
+            (
+                v.get("retry_after_ms").and_then(|x| x.as_u64()),
+                v.get("reason").and_then(|x| x.as_str()).map(str::to_string),
+            )
+        };
+
+        // Different reasons: the larger hint and no reason.
+        let mut hints = ShardRetryHints::default();
+        hints.observe_body(&busy);
+        hints.observe_body(&gate);
+        assert_eq!(fields(&hints), (Some(5_000), None));
+        assert_eq!(hints.header_secs(), Some(5));
+
+        // The same reason on every failed shard is kept, from a reply body or an error.
+        let mut hints = ShardRetryHints::default();
+        hints.observe_body(&busy);
+        hints.observe_error(&DbError::unavailable("overloaded", 300, false, "busy"));
+        assert_eq!(fields(&hints), (Some(1_500), Some("overloaded".to_string())));
+        assert_eq!(hints.header_secs(), Some(2));
+
+        // A failed shard without a hint keeps the other shard's hint but drops the reason.
+        let mut hints = ShardRetryHints::default();
+        hints.observe_body(b"Multi-Raft quorum write failed for shard 0: Timeout exceeded: x");
+        hints.observe_body(&gate);
+        assert_eq!(fields(&hints), (Some(5_000), None));
+
+        // No hint at all: nothing is added.
+        let mut hints = ShardRetryHints::default();
+        hints.observe_error(&DbError::Timeout("no quorum".into()));
+        hints.observe_body(br#"{"error":"bad row"}"#);
+        assert_eq!(fields(&hints), (None, None));
+        assert_eq!(hints.header_secs(), None);
+    }
+
+    /// Coordinator over Multi-Raft shard 0 whose only replica is recorded without
+    /// `apply_local_http_write` and cannot be reached, so the router's mixed-version check refuses
+    /// every routed HTTP write at once, with its 5 s retry hint.
+    fn coordinator_with_gated_shard() -> CoordinatorHandle {
+        let addr = "127.0.0.1:1".to_string();
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, addr.clone(), addr.clone())],
+        );
+        let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+        router
+            .tracker()
+            .update_replica_supported_ops(0, &addr, vec!["noop".to_string()]);
+        let ring = parse_shard_spec("0=http://127.0.0.1:1").unwrap();
+        spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(Arc::new(router)),
+        )
+        .unwrap()
+    }
+
+    /// A write that carries a caller credential while the coordinator has no keys configured, so
+    /// it takes the routed HTTP path (`apply_local_http_write`) instead of a direct proposal.
+    fn credentialed_write(path: &str, body: &[u8]) -> HttpRequest {
+        let mut headers = HashMap::new();
+        headers.insert("x-api-key".to_string(), "caller-token".to_string());
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            query: String::new(),
+            headers,
+            body: body.to_vec(),
+        }
+    }
+
+    fn retry_after_values(resp: &HttpResponse) -> Vec<String> {
+        resp.extra_headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
+    /// The aggregated reply of a split write refused by the gate keeps the gate's hint: HTTP 503,
+    /// a top-level `retry_after_ms` of 5000 with the gate's `reason`, and `Retry-After: 5` once
+    /// the coordinator's response hook has run.
+    fn assert_gate_hint_kept(mut resp: HttpResponse, path: &str) {
+        add_retry_after_from_json_body(&mut resp);
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 503, "{path}: {text}");
+        let v = json::parse(&text).unwrap_or_else(|e| panic!("{path}: {e}: {text}"));
+        assert_eq!(
+            v.get("retry_after_ms").and_then(|x| x.as_u64()),
+            Some(5_000),
+            "{path}: {text}"
+        );
+        assert_eq!(
+            v.get("reason").and_then(|x| x.as_str()),
+            Some("mixed_version_gate"),
+            "{path}: {text}"
+        );
+        assert_eq!(retry_after_values(&resp), vec!["5".to_string()], "{path}: {text}");
+    }
+
+    const RETRY_HINT_TRACE: &str = "5b8efff798038103d269b633813fc60c";
+
+    #[test]
+    fn split_span_batch_keeps_the_shard_retry_hint() {
+        let coord = coordinator_with_gated_shard();
+        let body = format!(
+            r#"[{{"trace_id":"{RETRY_HINT_TRACE}","span_id":"eee19b7ec3c1b174","name":"retry-hint"}}]"#
+        );
+        let req = credentialed_write("/api/v1/spans/batch", body.as_bytes());
+        assert_gate_hint_kept(route_span_write(coord.state(), &req, &[]), "span batch");
+    }
+
+    #[test]
+    fn split_score_batch_keeps_the_shard_retry_hint() {
+        let coord = coordinator_with_gated_shard();
+        let body = format!(r#"[{{"trace_id":"{RETRY_HINT_TRACE}","name":"quality","value":0.5}}]"#);
+        let req = credentialed_write("/api/v1/scores", body.as_bytes());
+        assert_gate_hint_kept(
+            route_keyed_write(coord.state(), &req, "trace_id", &[]),
+            "score batch",
+        );
+    }
+
+    fn clickhouse_insert(coord: &CoordinatorHandle, target: &str, row: &str) -> HttpResponse {
+        let req = credentialed_write("/", b"");
+        route_clickhouse_jsoneachrow_insert(
+            coord.state(),
+            &req,
+            &format!("INSERT INTO {target} FORMAT JSONEachRow"),
+            &format!("{row}\n"),
+            &[],
+        )
+    }
+
+    #[test]
+    fn clickhouse_custom_row_insert_keeps_the_shard_retry_hint() {
+        let coord = coordinator_with_gated_shard();
+        let row = format!(r#"{{"trace_id":"{RETRY_HINT_TRACE}","v":1}}"#);
+        assert_gate_hint_kept(
+            clickhouse_insert(&coord, "retry_hint_events", &row),
+            "ClickHouse custom rows",
+        );
+    }
+
+    #[test]
+    fn clickhouse_span_insert_keeps_the_shard_retry_hint() {
+        let coord = coordinator_with_gated_shard();
+        let row = format!(
+            r#"{{"trace_id":"{RETRY_HINT_TRACE}","span_id":"eee19b7ec3c1b174","name":"retry-hint"}}"#
+        );
+        assert_gate_hint_kept(clickhouse_insert(&coord, "spans", &row), "ClickHouse spans");
+    }
+
+    #[test]
+    fn clickhouse_score_insert_keeps_the_shard_retry_hint() {
+        let coord = coordinator_with_gated_shard();
+        let row = format!(r#"{{"trace_id":"{RETRY_HINT_TRACE}","name":"quality","value":0.5}}"#);
+        assert_gate_hint_kept(clickhouse_insert(&coord, "scores", &row), "ClickHouse scores");
+    }
+
+    #[test]
+    fn cluster_ddl_keeps_the_shard_retry_hint() {
+        let coord = coordinator_with_gated_shard();
+        let req = credentialed_write("/api/v1/query", b"");
+        let Err(resp) = broadcast_cluster_ddl(
+            coord.state(),
+            &req,
+            "CREATE TABLE retry_hint_t (id Int64) ENGINE = MergeTree() ORDER BY id",
+            &[],
+        ) else {
+            panic!("a DDL refused on every shard must fail");
+        };
+        assert_gate_hint_kept(resp, "cluster DDL");
+    }
+
+    #[test]
+    fn broadcast_dimension_dml_keeps_the_shard_retry_hint() {
+        let coord = coordinator_with_gated_shard();
+        let resp = fanout_broadcast_dim_sql_dml(
+            coord.state(),
+            &[(0, vec!["http://127.0.0.1:1".to_string()])],
+            br#"{"query":"UPDATE end_users SET name = 'x' WHERE id = 1"}"#,
+            &[],
+        );
+        assert_gate_hint_kept(resp, "broadcast dimension DML");
+    }
+
+    #[test]
+    fn multi_raft_migration_keeps_the_shard_retry_hint() {
+        let coord = coordinator_with_gated_shard();
+        let resp = broadcast_admin_all_replicas(
+            coord.state(),
+            "/api/v1/admin/migrations/record",
+            br#"{"version":"retry_hint_1","statements":[]}"#,
+            &[],
+        );
+        assert_gate_hint_kept(resp, "migration");
+    }
+
+    /// An OTLP export refused on every shard answers `Retry-After` from the largest shard hint
+    /// instead of the fixed one second.
+    #[test]
+    fn otlp_export_uses_the_shard_retry_hint() {
+        let coord = coordinator_with_gated_shard();
+        let body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{RETRY_HINT_TRACE}","spanId":"eee19b7ec3c1b174","name":"retry-hint","startTimeUnixNano":"1","endTimeUnixNano":"2"}}]}}]}}]}}"#
+        );
+        let req = credentialed_write("/v1/traces", body.as_bytes());
+        let resp = route_otlp_write(coord.state(), &req, &[]);
+        let text = String::from_utf8_lossy(&resp.body).into_owned();
+        assert_eq!(resp.status, 503, "{text}");
+        assert_eq!(retry_after_values(&resp), vec!["5".to_string()], "{text}");
+    }
+
+    /// A Multi-Raft migration is refused with 503 before any shard is asked while the replicas of
+    /// a shard report different binary versions on `/status`.
+    #[test]
+    fn test_multiraft_migration_refused_while_replicas_report_different_binary_versions() {
+        let status = |node: u64, version: &str| {
+            format!(
+                r#"{{"shard_id":0,"node_id":{node},"role":"FOLLOWER","binary_version":"{version}"}}"#
+            )
+        };
+        let (addr_a, seen_a) = spawn_recording_json_http(status(1, "9.9.1"));
+        let (addr_b, seen_b) = spawn_recording_json_http(status(2, "9.9.2"));
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![
+                ShardReplicaEndpoint::new(1, 0, format!("http://{addr_a}"), addr_a.clone()),
+                ShardReplicaEndpoint::new(2, 0, format!("http://{addr_b}"), addr_b.clone()),
+            ],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![format!("http://{addr_a}"), format!("http://{addr_b}")]);
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        let body = r#"{"version":"mixed_v1","statements":["CREATE TABLE mixed_t (id Int64) ENGINE=MergeTree ORDER BY id"]}"#;
+        let mut s = TcpStream::connect(&coord.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let raw = format!(
+            "POST /api/v1/admin/migrations/record HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            coord.addr,
+            body.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let txt = String::from_utf8_lossy(&buf).to_string();
+        let (hdr, resp_body) = txt.split_once("\r\n\r\n").unwrap_or((&txt, ""));
+        let code = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        assert_eq!(code, 503, "{txt}");
+        assert!(
+            resp_body.contains("rolling upgrade")
+                && resp_body.contains("9.9.1")
+                && resp_body.contains("9.9.2"),
+            "{resp_body}"
+        );
+        for (name, seen) in [("a", &seen_a), ("b", &seen_b)] {
+            let requests = seen.lock().unwrap().clone();
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r.starts_with("GET /raft/group/0/status ")),
+                "replica {name} must be probed: {requests:?}"
+            );
+            assert!(
+                !requests
+                    .iter()
+                    .any(|r| r.contains("/propose") || r.contains("migrations/record")),
+                "nothing may reach replica {name} after the refusal: {requests:?}"
+            );
+        }
+    }
+
+    /// A Multi-Raft coordinator refuses a migration with `down` statements with 400 before any
+    /// replica is asked, because replicas would ignore them when applying this release's entries.
+    #[test]
+    fn test_multiraft_migration_with_down_refused_before_any_shard() {
+        let status = r#"{"shard_id":0,"node_id":1,"role":"FOLLOWER","binary_version":"9.9.1"}"#;
+        let (addr_a, seen_a) = spawn_recording_json_http(status.to_string());
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![ShardReplicaEndpoint::new(1, 0, format!("http://{addr_a}"), addr_a.clone())],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![format!("http://{addr_a}")]);
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        let body = r#"{"version":"down_v1","statements":["INSERT INTO events VALUES (1)"],"down":["ALTER TABLE events DELETE WHERE id = 1"]}"#;
+        let mut s = TcpStream::connect(&coord.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let raw = format!(
+            "POST /api/v1/admin/migrations/record HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            coord.addr,
+            body.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let txt = String::from_utf8_lossy(&buf).to_string();
+        let (hdr, resp_body) = txt.split_once("\r\n\r\n").unwrap_or((&txt, ""));
+        let code = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        assert_eq!(code, 400, "{txt}");
+        assert!(resp_body.contains("'down'"), "{resp_body}");
+        let requests = seen_a.lock().unwrap().clone();
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r.contains("/propose") || r.contains("migrations")),
+            "nothing may reach the replica after the refusal: {requests:?}"
+        );
+    }
+
+    /// The coordinator's static rollback plan uses a statement's `down` statement as its inverse
+    /// and treats that statement as reversible; a `down` field that does not match the statements
+    /// is refused.
+    #[test]
+    fn test_parse_migration_record_payload_uses_down_statements_as_inverses() {
+        let (_, _, inverses, irreversible, _) = parse_migration_record_payload(
+            br#"{"version":"v_down","statements":["INSERT INTO events VALUES (1)","CREATE TABLE t_down (id Int64) ENGINE=MergeTree ORDER BY id"],"down":["ALTER TABLE events DELETE WHERE id = 1",""]}"#,
+        )
+        .unwrap();
+        assert!(!irreversible, "every irreversible statement has a down statement");
+        assert_eq!(
+            inverses,
+            vec![
+                "DROP TABLE IF EXISTS `t_down`".to_string(),
+                "ALTER TABLE events DELETE WHERE id = 1".to_string(),
+            ]
+        );
+        let (_, _, _, irreversible, _) = parse_migration_record_payload(
+            br#"{"version":"v_down","statements":["INSERT INTO events VALUES (1)","INSERT INTO events VALUES (2)"],"down":["ALTER TABLE events DELETE WHERE id = 1",""]}"#,
+        )
+        .unwrap();
+        assert!(irreversible, "a statement without a down statement stays irreversible");
+        for bad in [
+            br#"{"version":"v_down","statements":["SELECT 1"],"down":["",""]}"#.as_slice(),
+            br#"{"version":"v_down","statements":["SELECT 1"],"down":"SELECT 1"}"#.as_slice(),
+            br#"{"version":"v_down","statements":["SELECT 1"],"down":["NOT SQL !!!"]}"#.as_slice(),
+        ] {
+            let err = parse_migration_record_payload(bad).unwrap_err();
+            assert_eq!(err.status, 400);
+        }
+    }
+
+    /// Cluster schema DDL through a Multi-Raft coordinator is refused with 503 before any shard
+    /// is asked while the replicas of a shard report different binary versions.
+    #[test]
+    fn test_multiraft_schema_ddl_refused_while_replicas_report_different_binary_versions() {
+        let status = |node: u64, version: &str| {
+            format!(
+                r#"{{"shard_id":0,"node_id":{node},"role":"FOLLOWER","binary_version":"{version}"}}"#
+            )
+        };
+        let (addr_a, seen_a) = spawn_recording_json_http(status(1, "9.9.1"));
+        let (addr_b, seen_b) = spawn_recording_json_http(status(2, "9.9.2"));
+        let mut replicas = HashMap::new();
+        replicas.insert(
+            0u32,
+            vec![
+                ShardReplicaEndpoint::new(1, 0, format!("http://{addr_a}"), addr_a.clone()),
+                ShardReplicaEndpoint::new(2, 0, format!("http://{addr_b}"), addr_b.clone()),
+            ],
+        );
+        let router = Arc::new(ShardLeaderRouter::with_replicas(replicas, None, "localhost"));
+        let mut ring = ConsistentHashRing::new(64);
+        ring.add_shard(0, vec![format!("http://{addr_a}"), format!("http://{addr_b}")]);
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+
+        let body = r#"{"query":"CREATE TABLE mixed_ddl_t (id Int64) ENGINE=MergeTree ORDER BY id"}"#;
+        let mut s = TcpStream::connect(&coord.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let raw = format!(
+            "POST /api/v1/query HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            coord.addr,
+            body.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let txt = String::from_utf8_lossy(&buf).to_string();
+        let (hdr, resp_body) = txt.split_once("\r\n\r\n").unwrap_or((&txt, ""));
+        let code = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        assert_eq!(code, 503, "{txt}");
+        assert!(
+            resp_body.contains("schema change refused during a rolling upgrade")
+                && resp_body.contains("9.9.1")
+                && resp_body.contains("9.9.2"),
+            "{resp_body}"
+        );
+        for (name, seen) in [("a", &seen_a), ("b", &seen_b)] {
+            let requests = seen.lock().unwrap().clone();
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r.starts_with("GET /raft/group/0/status ")),
+                "replica {name} must be probed: {requests:?}"
+            );
+            assert!(
+                !requests
+                    .iter()
+                    .any(|r| r.contains("/propose") || r.contains("/api/v1/query")),
+                "nothing may reach replica {name} after the refusal: {requests:?}"
+            );
+        }
+    }
+
+    /// Only schema statements wait for uniform binary versions; row and erasure statements are
+    /// never refused by that check.
+    #[test]
+    fn test_is_cluster_schema_ddl_covers_schema_statements_only() {
+        let classify = |sql: &str| {
+            is_cluster_schema_ddl(
+                &crate::query::parser::parse_query(sql)
+                    .unwrap_or_else(|e| panic!("{sql} must parse: {e}")),
+            )
+        };
+        for sql in [
+            "CREATE TABLE sd_t (id Int64) ENGINE=MergeTree ORDER BY id",
+            "ALTER TABLE sd_t ADD COLUMN d UInt64",
+            "DROP TABLE sd_t",
+        ] {
+            assert!(classify(sql), "{sql} is a schema statement");
+        }
+        for sql in [
+            "ALTER TABLE sd_t DELETE WHERE id = 3",
+            "ALTER TABLE sd_t UPDATE v = 99 WHERE id = 2",
+            "DELETE USER 'u1'",
+            "TRUNCATE TABLE sd_t",
+            "SELECT 1",
+        ] {
+            assert!(!classify(sql), "{sql} is not a schema statement");
+        }
+    }
+
+    /// The multi-shard probe names the first shard, in the order given, whose replicas disagree,
+    /// and skips replicas that do not answer.
+    #[test]
+    fn test_check_shards_binary_versions_uniform_reports_first_mixed_shard() {
+        let status = |shard: u32, node: u64, version: &str| {
+            format!(
+                r#"{{"shard_id":{shard},"node_id":{node},"role":"FOLLOWER","binary_version":"{version}"}}"#
+            )
+        };
+        let (s0_a, _) = spawn_recording_json_http(status(0, 1, "9.9.1"));
+        let (s0_b, _) = spawn_recording_json_http(status(0, 2, "9.9.1"));
+        let (s1_a, seen_s1_a) = spawn_recording_json_http(status(1, 1, "9.9.1"));
+        let (s1_b, seen_s1_b) = spawn_recording_json_http(status(1, 2, "9.9.2"));
+        // A replica that never answers: nothing listens on this port once the listener is gone.
+        let dead = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let ep = |node: u64, shard: u32, addr: &str| {
+            ShardReplicaEndpoint::new(node, shard, format!("http://{addr}"), addr.to_string())
+        };
+        let mut replicas = HashMap::new();
+        replicas.insert(0u32, vec![ep(1, 0, &s0_a), ep(2, 0, &s0_b), ep(3, 0, &dead)]);
+        replicas.insert(1u32, vec![ep(1, 1, &s1_a), ep(2, 1, &s1_b)]);
+        let router = ShardLeaderRouter::with_replicas(replicas, None, "localhost");
+
+        assert!(router.check_shards_binary_versions_uniform(&[0]).is_ok());
+        let (sid, detail) = router
+            .check_shards_binary_versions_uniform(&[0, 1])
+            .unwrap_err();
+        assert_eq!(sid, 1);
+        assert!(detail.contains("9.9.1") && detail.contains("9.9.2"), "{detail}");
+        assert!(router.check_shard_binary_versions_uniform(1).is_err());
+        for seen in [&seen_s1_a, &seen_s1_b] {
+            assert!(
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.starts_with("GET /raft/group/1/status ")),
+                "every replica of shard 1 must be probed"
+            );
+        }
+    }
+
     /// TRA-15: a Multi-Raft write that committed but whose stored response status was evicted
     /// before readback comes back as a receipt without `http_status`. The coordinator answers 500
     /// with `committed: true` and `retryable: false`, never a success and never a retryable error.
@@ -32716,6 +41413,578 @@ mod tests {
             vec![pending[0].0]
         );
         assert!(m.target_ring.all_shards().iter().any(|s| s.shard_id == 3));
+        drop(coord);
+    }
+}
+
+#[cfg(test)]
+mod route_fence_cutover_tests {
+    use super::*;
+    use crate::server::route_fence::ROUTE_FENCE_PATH;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// Stand-in shard: answers every request with `status` and the JSON `body`, and records the
+    /// request line of each request. Returns its base URL.
+    fn spawn_fixed_stub(status: u16, body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = Arc::clone(&seen);
+        let _ = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if let Ok(mut g) = seen_t.lock() {
+                    g.push(head.lines().next().unwrap_or("").to_string());
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
+    fn coordinator_over(url: &str) -> CoordinatorHandle {
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.shard_connect_timeout_ms = 500;
+        spawn_coordinator_with_config(parse_shard_spec(&format!("0={url}")).unwrap(), cfg).unwrap()
+    }
+
+    /// The cutover reports `acked` only when every endpoint raised the fence and drained older
+    /// writes. A shard without the route (404 from an older release, 501 from a store that
+    /// cannot hold a fence) makes it rely on the fixed sibling wait. A shard that supports the
+    /// fence but does not confirm it (older writes still running, 5xx, no connection, a lower
+    /// epoch in the reply) is an error after the retries: the final delta and the prune must
+    /// not run.
+    #[test]
+    fn cutover_fence_is_acked_only_when_every_endpoint_raises_and_drains() {
+        let (acked, acked_seen) =
+            spawn_fixed_stub(200, r#"{"drained":true,"min_route_epoch":9}"#);
+        let (busy, busy_seen) = spawn_fixed_stub(200, r#"{"drained":false,"min_route_epoch":9}"#);
+        let (older, _) = spawn_fixed_stub(404, r#"{"error":"route not found"}"#);
+        let (unsupported, _) = spawn_fixed_stub(501, r#"{"error":"route fences are not supported"}"#);
+        let (failing, _) = spawn_fixed_stub(503, r#"{"error":"draining"}"#);
+        let (lower, _) = spawn_fixed_stub(200, r#"{"drained":true,"min_route_epoch":8}"#);
+        let dead = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let coord = coordinator_over(&acked);
+        let st: &CoordinatorState = coord.state();
+
+        assert_eq!(
+            raise_route_fence_on_shards(st, 9, &[(0, vec![acked.clone()])], &[]),
+            Ok(RouteFenceStatus::Acked)
+        );
+        assert!(
+            acked_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with(&format!("POST {ROUTE_FENCE_PATH}"))),
+            "the fence must be raised through the internal shard route"
+        );
+        for no_fence in [&older, &unsupported] {
+            assert_eq!(
+                raise_route_fence_on_shards(
+                    st,
+                    9,
+                    &[(0, vec![acked.clone()]), (1, vec![no_fence.clone()])],
+                    &[]
+                ),
+                Ok(RouteFenceStatus::Fallback),
+                "{no_fence}"
+            );
+        }
+        for unconfirmed in [&busy, &failing, &lower, &dead] {
+            assert!(
+                raise_route_fence_on_shards(
+                    st,
+                    9,
+                    &[(0, vec![acked.clone()]), (1, vec![unconfirmed.clone()])],
+                    &[]
+                )
+                .is_err(),
+                "an unconfirmed fence on {unconfirmed} must stop the roll-forward"
+            );
+        }
+        assert_eq!(
+            busy_seen.lock().unwrap().len(),
+            ROUTE_FENCE_RAISE_ATTEMPTS as usize,
+            "an unconfirmed fence is asked for again"
+        );
+        drop(coord);
+    }
+
+    /// A shard's stale-route refusal makes the next write re-sync the topology first; any other
+    /// 409 does not.
+    #[test]
+    fn stale_route_refusal_makes_the_next_write_resync_the_topology() {
+        let (stale, _) = spawn_fixed_stub(
+            409,
+            r#"{"error":"stale route","error_class":"stale_route","min_route_epoch":9}"#,
+        );
+        let (conflict, _) = spawn_fixed_stub(409, r#"{"error":"already in flight"}"#);
+        // The ring shard only answers the coordinator's own probes.
+        let (ring_shard, _) = spawn_fixed_stub(200, "{}");
+        let coord = coordinator_over(&ring_shard);
+        let st: &CoordinatorState = coord.state();
+
+        st.quorum_lease_valid.store(true, Ordering::Release);
+        let other = send_with_safe_failover(
+            st,
+            std::slice::from_ref(&conflict),
+            "POST",
+            "/api/v1/spans/batch",
+            b"[]",
+            &[],
+            false,
+            1 << 20,
+        )
+        .unwrap();
+        assert_eq!(other.0, 409);
+        assert!(st.quorum_lease_valid.load(Ordering::Acquire));
+
+        let refused = send_with_safe_failover(
+            st,
+            std::slice::from_ref(&stale),
+            "POST",
+            "/api/v1/spans/batch",
+            b"[]",
+            &[],
+            false,
+            1 << 20,
+        )
+        .unwrap();
+        assert_eq!(refused.0, 409);
+        assert!(
+            !st.quorum_lease_valid.load(Ordering::Acquire),
+            "a stale-route refusal must force a topology sync before the next write"
+        );
+        drop(coord);
+    }
+
+    /// Stand-in server that answers each request with `respond(request line)` and records each
+    /// request as its head (request line and headers) followed by its body. Returns its base URL.
+    fn spawn_route_stub(
+        respond: impl Fn(&str) -> (u16, String) + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_t = Arc::clone(&seen);
+        let _ = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(p + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let body_len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + body_len {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let line = head.lines().next().unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(&buf[head_end..]).into_owned();
+                if let Ok(mut g) = seen_t.lock() {
+                    g.push(format!("{head}{body}"));
+                }
+                let (status, reply) = respond(&line);
+                let resp = format!(
+                    "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
+    /// Shard stand-in for a roll-forward: every request succeeds with an empty export page, a
+    /// confirmed fence at `fence_epoch` and a prune of 0 traces, except that the route fence
+    /// answers `fence_reply` when one is given.
+    fn spawn_rollforward_shard(
+        fence_epoch: u64,
+        fence_reply: Option<(u16, &'static str)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let ok = format!(r#"{{"drained":true,"min_route_epoch":{fence_epoch},"pruned_traces":0}}"#);
+        spawn_route_stub(move |line| match fence_reply {
+            Some((status, body)) if line.starts_with(&format!("POST {ROUTE_FENCE_PATH}")) => {
+                (status, body.to_string())
+            }
+            _ => (200, ok.clone()),
+        })
+    }
+
+    /// A coordinator with a Raft HTTP control plane whose catalog, at epoch 8, lists shard 0
+    /// (`src`) and the migration target, shard 3 (`target`). Proposals commit at epoch 9.
+    fn raft_coordinator(src: &str, target: &str) -> CoordinatorHandle {
+        let topology = format!(
+            r#"{{"epoch":8,"shards":{{"0":["{src}"],"3":["{target}"]}},"metadata":{{}}}}"#
+        );
+        let (raft, _) = spawn_route_stub(move |line| {
+            if line.starts_with("POST /propose") {
+                (200, r#"{"epoch":9}"#.to_string())
+            } else {
+                (200, topology.clone())
+            }
+        });
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![raft];
+        cfg.shard_connect_timeout_ms = 500;
+        spawn_coordinator_with_config(parse_shard_spec(&format!("0={src}")).unwrap(), cfg).unwrap()
+    }
+
+    /// A post-cutover migration from shard 0 (`src`) to shard 3 (`target`) with the given
+    /// recorded fence epoch.
+    fn pruning_migration(src: &str, target: &str, route_fence_epoch: u64) -> ActiveMigration {
+        let mut t_ring = parse_shard_spec(&format!("0={src}")).unwrap();
+        t_ring.add_shard(3, vec![target.to_string()]);
+        let mut m = ActiveMigration::new(3, vec![target.to_string()], t_ring);
+        m.phase = RebalancePhase::Pruning;
+        m.dual_write_active = false;
+        m.source_shards = vec![(0, vec![src.to_string()])];
+        m.pending_prune_sources = vec![(0, vec![src.to_string()])];
+        m.prune_source = true;
+        m.route_fence_epoch = route_fence_epoch;
+        m
+    }
+
+    fn position_of(seen: &Arc<Mutex<Vec<String>>>, request_prefix: &str) -> Option<usize> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .position(|r| r.starts_with(request_prefix))
+    }
+
+    fn phase_of(st: &CoordinatorState) -> Option<RebalancePhase> {
+        st.active_migration
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|m| m.phase.clone())
+    }
+
+    /// Every roll-forward raises the routing fence at the recorded cutover epoch on the source
+    /// and the target before its final delta, flush and prune, and reports the result.
+    #[test]
+    fn roll_forward_raises_the_route_fence_before_the_final_delta_and_prune() {
+        let fence_line = format!("POST {ROUTE_FENCE_PATH}");
+        for (fence_reply, expected) in [
+            (None, "acked"),
+            (Some((404, r#"{"error":"not found"}"#)), "fallback"),
+        ] {
+            let (src, src_seen) = spawn_rollforward_shard(7, fence_reply);
+            let (target, target_seen) = spawn_rollforward_shard(7, None);
+            let coord = raft_coordinator(&src, &target);
+            let st: &CoordinatorState = coord.state();
+            // Hold the roll-forward latch so the background worker leaves this migration alone.
+            st.roll_forward_in_progress.store(true, Ordering::Release);
+            *st.active_migration.write().unwrap() = Some(pruning_migration(&src, &target, 7));
+            let report = run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(1))
+                .expect("the roll-forward completes");
+            st.roll_forward_in_progress.store(false, Ordering::Release);
+
+            assert_eq!(phase_of(st), Some(RebalancePhase::Committed));
+            assert_eq!(
+                report.get(ROUTE_FENCE_REPORT_KEY).and_then(|v| v.as_str()),
+                Some(expected)
+            );
+            let resp = with_route_fence_status(HttpResponse::json(200, "{}".into()), &report);
+            assert!(
+                resp.extra_headers
+                    .iter()
+                    .any(|(k, v)| k == ROUTE_FENCE_STATUS_HEADER && v == expected),
+                "the rebalance response must carry {ROUTE_FENCE_STATUS_HEADER}: {expected}"
+            );
+            let fence = position_of(&src_seen, &fence_line).expect("the source was fenced");
+            assert!(src_seen.lock().unwrap()[fence].contains(r#""min_route_epoch":7"#));
+            let export = position_of(&src_seen, "GET /api/v1/internal/shard/export")
+                .expect("the final delta read the source");
+            let prune = position_of(&src_seen, "POST /api/v1/internal/shard/prune_traces")
+                .expect("the source was pruned");
+            assert!(fence < export && export < prune, "{:?}", src_seen.lock().unwrap());
+            let target_fence =
+                position_of(&target_seen, &fence_line).expect("the target was fenced");
+            let flush = position_of(&target_seen, "POST /api/v1/admin/flush")
+                .expect("the target was flushed");
+            assert!(target_fence < flush);
+            drop(coord);
+        }
+    }
+
+    /// A fence that a shard supports but does not confirm stops the roll-forward before the
+    /// final delta and the prune, and keeps the migration in Pruning.
+    #[test]
+    fn unconfirmed_route_fence_keeps_the_migration_pruning() {
+        let (src, src_seen) = spawn_rollforward_shard(7, Some((503, r#"{"error":"draining"}"#)));
+        let (target, _) = spawn_rollforward_shard(7, None);
+        let coord = raft_coordinator(&src, &target);
+        let st: &CoordinatorState = coord.state();
+        st.roll_forward_in_progress.store(true, Ordering::Release);
+        *st.active_migration.write().unwrap() = Some(pruning_migration(&src, &target, 7));
+        // The latch stays held, so the background worker does not retry while this test checks
+        // what the one attempt sent.
+        let res = run_post_cutover_roll_forward_inner(st, &[], None, Duration::from_secs(1));
+
+        assert!(matches!(res, Err((503, _))), "{res:?}");
+        assert_eq!(phase_of(st), Some(RebalancePhase::Pruning));
+        let seen = src_seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.iter()
+                .filter(|r| r.starts_with(&format!("POST {ROUTE_FENCE_PATH}")))
+                .count(),
+            ROUTE_FENCE_RAISE_ATTEMPTS as usize
+        );
+        assert!(
+            !seen.iter().any(|r| r.starts_with("GET /api/v1/internal/shard/export")
+                || r.starts_with("POST /api/v1/internal/shard/prune_traces")),
+            "no final delta or prune may run before the fence is confirmed: {seen:?}"
+        );
+        drop(coord);
+    }
+
+    /// The background worker resumes a Pruning migration that carries no recorded fence epoch
+    /// (rebuilt from the catalog, or saved by an earlier release): it fences at the catalog
+    /// epoch it reads, records that epoch, and fences before it prunes.
+    #[test]
+    fn roll_forward_worker_fences_a_resumed_migration_before_it_prunes() {
+        let (src, src_seen) = spawn_rollforward_shard(8, None);
+        let (target, target_seen) = spawn_rollforward_shard(8, None);
+        let coord = raft_coordinator(&src, &target);
+        let st: &CoordinatorState = coord.state();
+        *st.active_migration.write().unwrap() = Some(pruning_migration(&src, &target, 0));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while phase_of(st) != Some(RebalancePhase::Committed) && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(phase_of(st), Some(RebalancePhase::Committed));
+        assert_eq!(
+            st.active_migration
+                .read()
+                .unwrap()
+                .as_ref()
+                .map(|m| m.route_fence_epoch),
+            Some(8),
+            "the catalog epoch used for the fence is recorded on the migration"
+        );
+        let fence_line = format!("POST {ROUTE_FENCE_PATH}");
+        let fence = position_of(&src_seen, &fence_line).expect("the source was fenced");
+        assert!(src_seen.lock().unwrap()[fence].contains(r#""min_route_epoch":8"#));
+        let prune = position_of(&src_seen, "POST /api/v1/internal/shard/prune_traces")
+            .expect("the source was pruned");
+        assert!(fence < prune);
+        assert!(position_of(&target_seen, &fence_line).is_some());
+        drop(coord);
+    }
+
+    /// The recorded fence epoch survives a restart; a file without it (an earlier release)
+    /// loads with 0, so the roll-forward fences at the catalog epoch it reads.
+    #[test]
+    fn route_fence_epoch_is_persisted_with_the_migration() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_route_fence_epoch_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let m = pruning_migration("http://127.0.0.1:9", "http://127.0.0.1:12", 41);
+        persist_active_migration_atomic(&dir, Some(&m)).unwrap();
+        let text = fs::read_to_string(dir.join("active_migration.json")).unwrap();
+        assert!(text.contains(r#""route_fence_epoch":41"#), "{text}");
+        let loaded = load_active_migration_from_dir(&dir).unwrap().expect("saved");
+        assert_eq!(loaded.route_fence_epoch, 41);
+
+        let legacy = pruning_migration("http://127.0.0.1:9", "http://127.0.0.1:12", 0);
+        persist_active_migration_atomic(&dir, Some(&legacy)).unwrap();
+        let text = fs::read_to_string(dir.join("active_migration.json")).unwrap();
+        assert!(!text.contains("route_fence_epoch"), "an unset epoch is not written: {text}");
+        let loaded = load_active_migration_from_dir(&dir).unwrap().expect("saved");
+        assert_eq!(loaded.route_fence_epoch, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const STALE_REFUSAL: &str =
+        r#"{"error":"stale route","error_class":"stale_route","min_route_epoch":8}"#;
+
+    /// A coordinator routing by a stale ring, whose Raft catalog at epoch 8 moves shard 0 to
+    /// `fresh`. Returns the coordinator and the stale shard's URL.
+    fn stale_ring_coordinator(fresh: &str) -> (CoordinatorHandle, String) {
+        let (stale, _) = spawn_fixed_stub(409, STALE_REFUSAL);
+        let topology =
+            format!(r#"{{"epoch":8,"shards":{{"0":["{fresh}"]}},"metadata":{{}}}}"#);
+        let (raft, _) = spawn_route_stub(move |_| (200, topology.clone()));
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![raft];
+        cfg.shard_connect_timeout_ms = 500;
+        let coord =
+            spawn_coordinator_with_config(parse_shard_spec(&format!("0={stale}")).unwrap(), cfg)
+                .unwrap();
+        (coord, stale)
+    }
+
+    /// A keyed write that a fenced shard refuses is resent once, after a topology sync, to the
+    /// owner in the new ring and stamped with the new epoch. It is not resent when a dual-write
+    /// copy already went to another shard.
+    #[test]
+    fn stale_route_refusal_of_a_keyed_write_is_resent_by_the_new_ring() {
+        let (fresh, fresh_seen) = spawn_route_stub(|_| (200, r#"{"upserted":1}"#.to_string()));
+        let (coord, stale) = stale_ring_coordinator(&fresh);
+        let st: &CoordinatorState = coord.state();
+        let stamp = |epoch: u64| {
+            vec![(
+                crate::server::route_fence::ROUTE_EPOCH_HEADER.to_string(),
+                epoch.to_string(),
+            )]
+        };
+
+        let (sid, kept) = send_keyed_write_rerouting_stale(
+            st,
+            "trace-key",
+            0,
+            std::slice::from_ref(&stale),
+            "POST",
+            "/api/v1/annotations",
+            b"{}",
+            &stamp(3),
+            false,
+        );
+        // The new owner also answers the coordinator's health probes; count only the writes.
+        let writes_to_fresh = || -> Vec<String> {
+            fresh_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.starts_with("POST "))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(sid, 0);
+        assert!(is_stale_route_reply(&kept), "with a dual-write copy the refusal is returned");
+        assert!(writes_to_fresh().is_empty());
+
+        let (sid, resent) = send_keyed_write_rerouting_stale(
+            st,
+            "trace-key",
+            0,
+            std::slice::from_ref(&stale),
+            "POST",
+            "/api/v1/annotations",
+            b"{}",
+            &stamp(3),
+            true,
+        );
+        assert_eq!(sid, 0);
+        assert_eq!(resent.as_ref().map(|(code, _)| *code).ok(), Some(200));
+        let seen = writes_to_fresh();
+        assert_eq!(seen.len(), 1, "the write is resent exactly once: {seen:?}");
+        let head = seen[0].to_ascii_lowercase();
+        assert!(head.starts_with("post /api/v1/annotations"));
+        assert!(
+            head.contains("x-trajectdb-topology-epoch: 8") && !head.contains("x-trajectdb-topology-epoch: 3"),
+            "the resend carries the synced epoch only: {head}"
+        );
+        drop(coord);
+    }
+
+    /// Span batches that a fenced shard refused are resent, after a topology sync, to their
+    /// owners in the new ring; batches that were not refused keep their outcome.
+    #[test]
+    fn stale_route_refused_span_batches_are_resent_by_the_new_ring() {
+        let (fresh, fresh_seen) = spawn_route_stub(|_| (200, r#"{"ingested":2}"#.to_string()));
+        let (coord, stale) = stale_ring_coordinator(&fresh);
+        let st: &CoordinatorState = coord.state();
+        let span = |id: &str| {
+            json::parse(&format!(r#"{{"trace_id":"{id}","span_id":"{id}","name":"n"}}"#)).unwrap()
+        };
+        let jobs = vec![
+            (0u32, vec![stale.clone()], false, vec![span("aa"), span("bb")]),
+            (1u32, vec!["http://127.0.0.1:9".to_string()], false, vec![span("cc")]),
+        ];
+        let outcomes: Vec<SpanBatchOutcome> = vec![
+            (0, false, 2, Ok((409, STALE_REFUSAL.as_bytes().to_vec()))),
+            (1, false, 1, Ok((201, br#"{"ingested":1}"#.to_vec()))),
+        ];
+        let out = resend_stale_refused_span_batches(st, &jobs, outcomes, &[]);
+
+        assert_eq!(out.len(), 2);
+        assert!(
+            out.iter()
+                .any(|(sid, _, cnt, res)| *sid == 1 && *cnt == 1 && matches!(res, Ok((201, _)))),
+            "a batch that was not refused keeps its outcome"
+        );
+        assert!(
+            out.iter()
+                .any(|(sid, _, cnt, res)| *sid == 0 && *cnt == 2 && matches!(res, Ok((200, _)))),
+            "the refused spans are stored by the owner in the new ring"
+        );
+        assert!(!out.iter().any(|(_, _, _, res)| is_stale_route_reply(res)));
+        // The new owner also answers the coordinator's health probes; count only the writes.
+        let seen: Vec<String> = fresh_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.starts_with("POST "))
+            .cloned()
+            .collect();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].starts_with("POST /api/v1/spans/batch"));
+        assert!(seen[0].contains(r#""trace_id":"aa""#) && seen[0].contains(r#""trace_id":"bb""#));
+        assert!(!seen[0].contains(r#""trace_id":"cc""#));
         drop(coord);
     }
 }

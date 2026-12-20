@@ -282,6 +282,7 @@ def collect_table_storage_stats(client: ClickHouseHttpAdmin, database: str, tabl
         f"""
         SELECT
             countIf(active = 1) AS parts_count,
+            countIf(active = 0) AS inactive_parts_count,
             sumIf(rows, active = 1) AS total_rows,
             sumIf(bytes_on_disk, active = 1) AS active_bytes_on_disk,
             sum(bytes_on_disk) AS all_parts_bytes_on_disk,
@@ -303,6 +304,7 @@ def collect_table_storage_stats(client: ClickHouseHttpAdmin, database: str, tabl
     return {
         "table": f"{database}.{table}",
         "parts_count": int(r.get("parts_count") or 0),
+        "inactive_parts_count": int(r.get("inactive_parts_count") or 0),
         "total_rows": int(r.get("total_rows") or 0),
         "bytes_on_disk": on_disk,
         "source": "system.parts.bytes_on_disk WHERE active = 1",
@@ -315,6 +317,103 @@ def collect_table_storage_stats(client: ClickHouseHttpAdmin, database: str, tabl
         "compression_ratio_vs_uncompressed": round(uncomp / max(1, on_disk), 2),
         "disks": r.get("disks") or [],
     }
+
+
+# ClickHouse's default `old_parts_lifetime` (seconds an inactive part stays after a merge), used
+# only when the server does not report the setting.
+CH_DEFAULT_OLD_PARTS_LIFETIME_SECS = 480.0
+# How far past `old_parts_lifetime` the inactive-part wait goes before it gives up.
+INACTIVE_PARTS_WAIT_MARGIN_SECS = 120.0
+INACTIVE_PARTS_POLL_SECS = 10.0
+
+
+def _sql_str(value: str) -> str:
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def read_effective_settings(client: Any) -> dict[str, Any]:
+    """Server settings that change what the load measures: the merge-tree `old_parts_lifetime`
+    and every session setting changed from its default (for example `use_query_cache`)."""
+    merge_tree = {
+        str(r["name"]): str(r["value"])
+        for r in client.query_json(
+            "SELECT name, value FROM system.merge_tree_settings WHERE name = 'old_parts_lifetime'"
+        )
+    }
+    changed = {str(r["name"]): str(r["value"]) for r in client.query_json("SELECT name, value FROM system.settings WHERE changed")}
+    return {"merge_tree": merge_tree, "changed_session_settings": changed}
+
+
+def wait_for_inactive_parts_cleanup(
+    client: Any,
+    database: str,
+    tables: list[str],
+    *,
+    timeout_secs: float,
+    poll_secs: float = INACTIVE_PARTS_POLL_SECS,
+    sleep: Any = time.sleep,
+    clock: Any = time.monotonic,
+) -> dict[str, Any]:
+    """Poll `system.parts` until no table in `tables` has an inactive part (`active = 0`).
+
+    `OPTIMIZE ... FINAL` leaves the merged-away parts on disk, and on an object-storage disk in the
+    bucket, until `old_parts_lifetime` has passed, so byte counts taken before then also count
+    them. Returns the wait record; `complete` is False and `inactive_parts_remaining` names the
+    tables still holding inactive parts when `timeout_secs` passed first."""
+    names = ", ".join(_sql_str(t) for t in tables)
+    sql = (
+        "SELECT table, countIf(active = 0) AS inactive FROM system.parts "
+        f"WHERE database = {_sql_str(database)} AND table IN ({names}) GROUP BY table"
+    )
+    start = clock()
+    at_start: dict[str, int] | None = None
+    polls = 0
+    while True:
+        polls += 1
+        counts = {str(r["table"]): int(r.get("inactive") or 0) for r in client.query_json(sql)}
+        remaining = {t: n for t, n in sorted(counts.items()) if n > 0}
+        if at_start is None:
+            at_start = remaining
+        waited = clock() - start
+        if not remaining or waited >= timeout_secs:
+            return {
+                "tables": sorted(tables),
+                "inactive_parts_at_start": at_start,
+                "inactive_parts_remaining": remaining,
+                "waited_secs": round(waited, 3),
+                "timeout_secs": timeout_secs,
+                "polls": polls,
+                "complete": not remaining,
+            }
+        sleep(min(poll_secs, timeout_secs - waited))
+
+
+def collect_remote_active_bytes(client: Any, database: str, table: str) -> dict[str, Any]:
+    """Object-store bytes behind the table's active parts, from `system.remote_data_paths`.
+
+    Diagnostic only: the report's ClickHouse size stays the active-part `bytes_on_disk`. Blob keys
+    on an object-storage disk are random, so a bucket-prefix listing cannot be split by table; this
+    sums the remote objects whose local metadata path lies under an active part's path. A failed
+    read is recorded with its error, never as zero bytes."""
+    sql = f"""
+        SELECT sum(r.size) AS remote_bytes, count() AS remote_objects
+        FROM system.remote_data_paths AS r
+        WHERE arrayExists(
+            p -> startsWith(concat(r.path, r.local_path), p),
+            (SELECT groupArray(path) FROM system.parts
+             WHERE database = {_sql_str(database)} AND table = {_sql_str(table)} AND active))
+    """
+    source = "system.remote_data_paths under active part paths"
+    try:
+        rows = client.query_json(sql)
+        row = rows[0]
+        return {
+            "source": source,
+            "remote_bytes": int(row["remote_bytes"]),
+            "remote_objects": int(row["remote_objects"]),
+        }
+    except Exception as exc:
+        return {"source": source, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
 
 
 def measure_gcs_uri_bytes(gcs_uri: str | None) -> int | None:
@@ -474,6 +573,15 @@ def main() -> int:
         default=None,
         help="Output path for structured JSON load & storage report (default: <data-dir>/clickhouse_load_stats.json)",
     )
+    parser.add_argument(
+        "--inactive-parts-timeout-secs",
+        type=float,
+        default=None,
+        help=(
+            "After OPTIMIZE FINAL, how long to wait for the merged-away (inactive) parts to be removed before "
+            "the final byte counts (default: the server's old_parts_lifetime plus 120 s)"
+        ),
+    )
     args = parser.parse_args()
 
     password = os.environ.get(args.ch_password_env, "")
@@ -513,6 +621,7 @@ def main() -> int:
         "cold_storage_policy": args.cold_storage_policy,
         "disks": disks_info,
         "storage_policies": policies_info,
+        "settings": read_effective_settings(client),
         "tables": {},
     }
 
@@ -569,6 +678,35 @@ def main() -> int:
                 decompress_client_side=args.decompress_client_side,
                 run_optimize=run_opt,
             )
+
+    # OPTIMIZE FINAL leaves merged-away parts until old_parts_lifetime passes. Wait for them to go,
+    # once for every table, then take the final counts; the counts from before are kept as
+    # `storage_before_cleanup`.
+    if run_opt and summary["tables"]:
+        lifetime_raw = summary["settings"]["merge_tree"].get("old_parts_lifetime")
+        try:
+            lifetime = float(lifetime_raw) if lifetime_raw is not None else CH_DEFAULT_OLD_PARTS_LIFETIME_SECS
+        except ValueError:
+            lifetime = CH_DEFAULT_OLD_PARTS_LIFETIME_SECS
+        timeout = (
+            args.inactive_parts_timeout_secs
+            if args.inactive_parts_timeout_secs is not None
+            else lifetime + INACTIVE_PARTS_WAIT_MARGIN_SECS
+        )
+        print(f"[ch_setup] Waiting up to {timeout:.0f} s for inactive parts to be removed...", flush=True)
+        cleanup = wait_for_inactive_parts_cleanup(client, args.database, sorted(summary["tables"]), timeout_secs=timeout)
+        summary["inactive_parts_cleanup"] = cleanup
+        if not cleanup["complete"]:
+            print(f"[ch_setup] Inactive parts remain after {timeout:.0f} s: {cleanup['inactive_parts_remaining']}", flush=True)
+        for name, entry in summary["tables"].items():
+            entry["storage_before_cleanup"] = entry["storage"]
+            entry["storage"] = collect_table_storage_stats(client, args.database, name)
+    for name, entry in summary["tables"].items():
+        if name.endswith("_cold_gcs"):
+            # Diagnostic per-table object bytes; the report's size stays active-part bytes_on_disk.
+            entry["storage"]["remote_active_parts"] = collect_remote_active_bytes(client, args.database, name)
+
+    if "cold" in modes:
         gcs_bytes = measure_gcs_uri_bytes(args.gcs_cold_uri)
         if gcs_bytes is not None:
             # Not the ClickHouse cold size: that is the active-parts `bytes_on_disk` of the cold tables.

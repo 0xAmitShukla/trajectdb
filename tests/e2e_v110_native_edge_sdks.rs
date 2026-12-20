@@ -258,6 +258,13 @@ fn test_c_header_jni_and_sdk_manifest_parity() {
             "sdk/c/trajectdb_edge.h failed strict C99 check:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    } else {
+        // Panics under TDB_STRICT_SKIPS=1 (CI); otherwise prints a skip line.
+        crate::require::require_or_skip(
+            crate::require::Capability::NativeDrivers,
+            "no C compiler (clang, cc or gcc) on PATH, so the strict C99 check of \
+             sdk/c/trajectdb_edge.h did not run",
+        );
     }
 
     // 2. Exact 1-to-1 JNI symbol parity between `src/edge_abi.rs` and `sdk/android/TrajectEdge.kt`
@@ -1019,6 +1026,19 @@ do {
     check(memHits.count == 1, "encrypted memory must restore intact")
     try restored.setEncryptionPassphrase("swift6-passphrase", salt: Data("swift6-salt-16b!".utf8))
     check(restored.isEncrypted, "passphrase KDF must keep DB encrypted")
+    let defaultLevel = try restored.formatLevel()
+    check(defaultLevel == 1, "the .tedge format level must default to 1")
+    var generatedAtLevelOneFailed = false
+    do { try restored.setEncryptionPassphraseGeneratedSalt("swift6-passphrase") } catch { generatedAtLevelOneFailed = true }
+    check(generatedAtLevelOneFailed, "a generated salt must be refused at format level 1")
+    try restored.setFormatLevel(2)
+    let raisedLevel = try restored.formatLevel()
+    check(raisedLevel == 2, "setFormatLevel(2) must be reported by formatLevel()")
+    try restored.setEncryptionPassphraseGeneratedSalt("swift6-passphrase")
+    check(restored.isEncrypted, "a generated-salt passphrase key must keep DB encrypted")
+    var lowerFailed = false
+    do { try restored.setFormatLevel(1) } catch { lowerFailed = true }
+    check(lowerFailed, "level 1 must be refused while the key came from a level-2 passphrase")
 
     // 3. Crash-safe persistent encrypted `.tedge` + `.tedge.wal` + flushWal + checkpoint
     let persistDir = FileManager.default.temporaryDirectory.appendingPathComponent("trajectdb_swift6_persist_\(ProcessInfo.processInfo.processIdentifier)")

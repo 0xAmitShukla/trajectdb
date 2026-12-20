@@ -26,8 +26,8 @@ use std::time::Instant;
 use trajectdb::{DbConfig, TrajectDb};
 use trajectdb::codec::json::JsonValue;
 use trajectdb::storage::custom_tables::{
-    AddColumnPosition, CtColPred, CustomColDef, CustomColType, CustomFastAgg, CustomRow,
-    CustomTableEngine, CustomTableSchema, CustomTableStore,
+    AddColumnPosition, CompactionOptions, CtColPred, CustomColDef, CustomColType, CustomFastAgg,
+    CustomRow, CustomTableEngine, CustomTableSchema, CustomTableStore,
 };
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -646,8 +646,38 @@ fn test_uncompacted_replacing_mergetree_lww_exactness_and_pre_pk_filter() {
     assert_eq!(got[1].get("item_id"), Some(&JsonValue::String("d".into())));
     assert_eq!(got[1].get("amount"), Some(&JsonValue::Float(50.0)));
 
-    // After `compact_table`, `clean_deduped == true` -> fast agg MUST now succeed with exact sum!
-    store.compact_table("items_lww").unwrap();
+    // `compact_table` keeps the winning delete row of `p1/b` (as ClickHouse does), so the table
+    // still needs FINAL resolution: the fast agg must keep refusing, and reads stay exact.
+    let rep = store.compact_table("items_lww").unwrap();
+    assert_eq!(rep.delete_rows_kept, 1);
+    let still_none = store
+        .aggregate_columnar_fast_filtered(
+            "items_lww",
+            true,
+            &[CtColPred::EqStr("project_id".into(), "p1".into())],
+            None,
+            &[CustomFastAgg::SumCol("amount".into())],
+        )
+        .unwrap();
+    assert!(still_none.is_none());
+    let got_after = store
+        .read_rows_filtered(
+            "items_lww",
+            &[
+                CtColPred::EqStr("project_id".into(), "p1".into()),
+                CtColPred::EqStr("status".into(), "open".into()),
+            ],
+            Some(&needed),
+            None,
+        )
+        .unwrap();
+    assert_eq!(got_after, expected);
+
+    // After `OPTIMIZE ... FINAL CLEANUP`, `clean_deduped == true` -> fast agg MUST now succeed
+    // with exact sum!
+    store
+        .compact_table_with("items_lww", CompactionOptions::for_current_context(true))
+        .unwrap();
     let fast_ok = store
         .aggregate_columnar_fast_filtered(
             "items_lww",

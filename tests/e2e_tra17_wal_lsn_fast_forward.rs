@@ -1109,6 +1109,84 @@ fn tra17_span_erased_before_interrupted_publish_boots() {
     assert_eq!(count("SELECT count(*) FROM spans WHERE name LIKE 'erased_%'"), Some(0));
 }
 
+/// TRA-426: an LWW tombstone frame goes to the WAL only, so no segment ever holds it. A delete
+/// of a key that was never written and a delete of a key in the segment published before the
+/// checkpoint, followed by more rows and an interrupted publish, leave both frames between the
+/// stale marker and the local flushed watermark. The rows after them are covered by the
+/// published segment, so the shard boots and both keys stay deleted.
+#[test]
+fn tra426_lww_tombstones_before_interrupted_publish_boot() {
+    let g = DirGuard(temp_dir("lww_tombstones_before_publish"));
+    let data = g.0.join("db");
+    let mut cfg = DbConfig::new(&data);
+    cfg.object_store_primary = true;
+    cfg.node_id = "writer".into();
+    cfg.cold_store = Some(Arc::new(LocalFsObjectStore::new(g.0.join("objects")).unwrap()));
+    let first = named_spans("first", 10);
+    // K is `first_3`; D is never written, so its delete takes the Phase 4 `None` branch.
+    let (k_tid, k_sid) = (first[3].trace_id, first[3].span_id);
+    let (d_tid, d_sid) = (TraceId::new_random(), SpanId::new_random());
+    let tombstone = |trace_id: TraceId, span_id: SpanId| {
+        let mut sp = Span {
+            trace_id,
+            span_id,
+            start_ns: 1_700_000_000_000_000_500,
+            end_ns: 1_700_000_000_000_000_501,
+            ..Span::default()
+        };
+        sp.attributes.insert("_version".into(), json::JsonValue::Int(1));
+        sp.attributes.insert("is_deleted".into(), json::JsonValue::Bool(true));
+        sp
+    };
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.ingest_spans(first).unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.ingest_spans_lww(vec![tombstone(d_tid, d_sid)]).unwrap(), 1);
+        assert_eq!(db.ingest_spans_lww(vec![tombstone(k_tid, k_sid)]).unwrap(), 1);
+        db.ingest_spans(named_spans("kept", 20)).unwrap();
+        let blocked = data.join("wal/wal_00000003.log");
+        fs::create_dir(&blocked).unwrap();
+        let err = db.flush().expect_err("the checkpoint must reach the failed rotation");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("already exists") || msg.contains("is a directory"),
+            "{err}"
+        );
+        fs::remove_dir(&blocked).unwrap();
+    }
+    // Precondition: both tombstone frames sit inside the range the coverage check reads.
+    let (marker_lsn, _, entries) = assert_stale_checkpoint(&data, &g.0.join("wal_probe"));
+    let flushed = local_manifest_flushed_lsn(&data);
+    let mut tombstoned: Vec<(TraceId, SpanId)> = entries
+        .iter()
+        .filter(|e| {
+            e.record_type == WalRecordType::Span && e.lsn > marker_lsn && e.lsn <= flushed
+        })
+        .filter_map(|e| Span::decode_bin(&e.payload).ok())
+        .filter(Span::is_lww_deleted)
+        .map(|sp| (sp.trace_id, sp.span_id))
+        .collect();
+    tombstoned.sort();
+    let mut want = vec![(d_tid, d_sid), (k_tid, k_sid)];
+    want.sort();
+    assert_eq!(
+        tombstoned,
+        want,
+        "both tombstone frames must lie between marker {marker_lsn} and flushed_lsn {flushed}"
+    );
+
+    let db = TrajectDb::open(cfg)
+        .expect("LWW tombstones before an interrupted publish must not block boot");
+    let count = |sql: &str| db.query(sql).unwrap().rows[0][0].as_i64();
+    assert_eq!(count("SELECT count(*) FROM spans"), Some(29));
+    assert_eq!(count("SELECT count(*) FROM spans WHERE name LIKE 'kept_%'"), Some(20));
+    assert_eq!(count("SELECT count(*) FROM spans WHERE name LIKE 'first_%'"), Some(9));
+    assert_eq!(count("SELECT count(*) FROM spans WHERE name = 'first_3'"), Some(0));
+    let d_sql = format!("SELECT count(*) FROM spans WHERE trace_id = '{}'", d_tid.to_hex());
+    assert_eq!(count(d_sql.as_str()), Some(0));
+}
+
 /// The erase rule exempts a span only on an exact match. A later prune of an unrelated trace
 /// leaves a legacy LSN-reuse tail refused, and a tail whose spans were all erased is refused as
 /// well, because no surviving span proves coverage.

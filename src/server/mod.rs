@@ -3,9 +3,10 @@ pub mod clickhouse_tcp;
 pub mod grpc;
 pub mod http;
 pub mod pgwire;
+pub mod route_fence;
 pub mod routes;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -33,25 +34,103 @@ pub enum QueryLane {
     Heavy,
 }
 
+/// Environment variable setting a node-wide cap on queries waiting for a permit, over every
+/// protocol and wait class (`0` or unset: no cap).
+pub const ENV_MAX_WAITING_QUERIES: &str = "TRAJECTDB_MAX_WAITING_QUERIES";
+
+/// A fixed-size worker pool whose threads wait for query permits. Each pool keeps its own
+/// active and waiting counts, so one pool's waiters never use up another pool's share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerPool {
+    /// The HTTP worker pool (`--workers`).
+    Http,
+    /// The gRPC worker pool that serves OTLP/gRPC and Arrow Flight SQL.
+    Grpc,
+}
+
+impl WorkerPool {
+    const COUNT: usize = 2;
+
+    #[inline]
+    fn index(self) -> usize {
+        match self {
+            WorkerPool::Http => 0,
+            WorkerPool::Grpc => 1,
+        }
+    }
+}
+
+/// How the calling thread is accounted while it waits for a query permit. Set once per thread
+/// with [`set_thread_wait_class`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitClass {
+    /// Internal callers and threads that set no class: a query waits only while its lane has
+    /// fewer waiters than its permit limit.
+    Unclassified,
+    /// A worker of a fixed-size pool that serves many connections. A waiting worker serves no
+    /// one else, so the lane waiter limit applies and, in addition, at most half of the pool
+    /// (rounded down) may hold or wait for permits at once. The rest of the pool stays free
+    /// for health checks, ingest and other requests.
+    BoundedPool {
+        /// The pool the worker belongs to.
+        pool: WorkerPool,
+        /// The number of workers in the pool.
+        size: usize,
+    },
+    /// A thread that serves exactly one client connection (PostgreSQL wire, ClickHouse native
+    /// TCP). Waiting blocks only that client, so the query waits up to its full timeout with no
+    /// waiter limit other than `TRAJECTDB_MAX_WAITING_QUERIES`, and honours cancellation.
+    PerConnection,
+}
+
 #[derive(Debug, Default)]
 struct GovernorState {
     fast_active: usize,
     heavy_active: usize,
     fast_waiting: usize,
     heavy_waiting: usize,
-    http_active: usize,
-    http_waiting: usize,
+    pool_active: [usize; WorkerPool::COUNT],
+    pool_waiting: [usize; WorkerPool::COUNT],
 }
 
 thread_local! {
-    static HTTP_WORKER_POOL_SIZE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WAIT_CLASS: std::cell::Cell<WaitClass> =
+        const { std::cell::Cell::new(WaitClass::Unclassified) };
 }
 
-/// Record the active HTTP worker pool size on an HTTP worker thread so [`QueryConcurrencyGovernor`]
-/// bounds HTTP query waiters strictly below the worker pool size (preventing fast-lane or
-/// small-pool heavy saturation from pinning every HTTP worker).
+/// Set how the current thread is accounted while it waits for a query permit. Server threads
+/// call this once before they serve requests: HTTP and gRPC workers set
+/// [`WaitClass::BoundedPool`], PostgreSQL wire and ClickHouse native TCP connection threads set
+/// [`WaitClass::PerConnection`].
+pub fn set_thread_wait_class(class: WaitClass) {
+    WAIT_CLASS.set(class);
+}
+
+/// The wait class of the current thread (see [`set_thread_wait_class`]).
+pub fn thread_wait_class() -> WaitClass {
+    WAIT_CLASS.get()
+}
+
+/// Record the HTTP worker pool size on an HTTP worker thread, so [`QueryConcurrencyGovernor`]
+/// keeps at least half of the HTTP pool free of query waits. `0` clears the class.
 pub(crate) fn set_http_worker_pool_size(workers: usize) {
-    HTTP_WORKER_POOL_SIZE.set(workers);
+    set_thread_wait_class(if workers == 0 {
+        WaitClass::Unclassified
+    } else {
+        WaitClass::BoundedPool {
+            pool: WorkerPool::Http,
+            size: workers,
+        }
+    });
+}
+
+/// The pool a thread of class `class` is counted in, if any.
+#[inline]
+fn wait_class_pool(class: WaitClass) -> Option<WorkerPool> {
+    match class {
+        WaitClass::BoundedPool { pool, .. } => Some(pool),
+        WaitClass::Unclassified | WaitClass::PerConnection => None,
+    }
 }
 
 /// Point-in-time observability snapshot of a two-lane [`QueryConcurrencyGovernor`].
@@ -164,6 +243,8 @@ pub fn classify_query_lane(sql: &str) -> QueryLane {
 pub struct QueryConcurrencyGovernor {
     max_concurrent: usize,
     max_heavy: usize,
+    /// Node-wide cap on waiting queries over every wait class; `0` means no cap.
+    max_waiting: usize,
     state: Mutex<GovernorState>,
     fast_cvar: Condvar,
     heavy_cvar: Condvar,
@@ -179,7 +260,7 @@ pub struct QueryConcurrencyGovernor {
 pub struct QueryPermit<'a> {
     gov: &'a QueryConcurrencyGovernor,
     lane: QueryLane,
-    from_http_worker: bool,
+    pool: Option<WorkerPool>,
 }
 
 impl QueryPermit<'_> {
@@ -204,8 +285,9 @@ impl Drop for QueryPermit<'_> {
                 guard.heavy_active = guard.heavy_active.saturating_sub(1);
             }
         }
-        if self.from_http_worker {
-            guard.http_active = guard.http_active.saturating_sub(1);
+        if let Some(pool) = self.pool {
+            let i = pool.index();
+            guard.pool_active[i] = guard.pool_active[i].saturating_sub(1);
         }
         if guard.fast_waiting > 0 {
             self.gov.fast_cvar.notify_one();
@@ -239,6 +321,7 @@ impl QueryConcurrencyGovernor {
         Self {
             max_concurrent: max_c,
             max_heavy: max_h,
+            max_waiting: 0,
             state: Mutex::new(GovernorState::default()),
             fast_cvar: Condvar::new(),
             heavy_cvar: Condvar::new(),
@@ -262,7 +345,24 @@ impl QueryConcurrencyGovernor {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(DEFAULT_MAX_HEAVY_CONCURRENT_QUERIES);
-        Self::with_lanes(max_q, max_h)
+        let max_w = std::env::var(ENV_MAX_WAITING_QUERIES)
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        Self::with_lanes(max_q, max_h).with_max_waiting(max_w)
+    }
+
+    /// Cap the number of queries waiting for a permit at `max_waiting`, over every wait class
+    /// and lane (`0`: no cap). A query that would exceed it is rejected at once.
+    pub fn with_max_waiting(mut self, max_waiting: usize) -> Self {
+        self.max_waiting = max_waiting;
+        self
+    }
+
+    /// The node-wide waiting-query cap (`0`: no cap).
+    #[inline]
+    pub fn max_waiting(&self) -> usize {
+        self.max_waiting
     }
 
     #[inline]
@@ -360,12 +460,41 @@ impl QueryConcurrencyGovernor {
         }
     }
 
+    /// Whether a query of `class` on `lane` that found no free permit must be rejected at once
+    /// instead of waiting:
+    /// - every class: the node-wide `max_waiting` cap, when set, is full;
+    /// - [`WaitClass::Unclassified`]: the lane already has as many waiters as its permit limit;
+    /// - [`WaitClass::BoundedPool`]: the lane limit above, or half of the pool (rounded down; `0`
+    ///   for a one-worker pool) already holds or waits for permits;
+    /// - [`WaitClass::PerConnection`]: only the node-wide cap.
+    fn waiter_cap_reached(&self, state: &GovernorState, lane: QueryLane, class: WaitClass) -> bool {
+        if self.max_waiting > 0
+            && state.fast_waiting.saturating_add(state.heavy_waiting) >= self.max_waiting
+        {
+            return true;
+        }
+        let lane_cap_reached = match lane {
+            QueryLane::Heavy => state.heavy_waiting >= self.max_heavy,
+            QueryLane::Fast => state.fast_waiting >= self.max_concurrent,
+        };
+        match class {
+            WaitClass::PerConnection => false,
+            WaitClass::Unclassified => lane_cap_reached,
+            WaitClass::BoundedPool { pool, size } => {
+                let max_governed = if size <= 1 { 0 } else { size / 2 };
+                let i = pool.index();
+                lane_cap_reached
+                    || state.pool_active[i].saturating_add(state.pool_waiting[i]) >= max_governed
+            }
+        }
+    }
+
     #[inline]
     fn record_acquired(
         &self,
         state: &mut GovernorState,
         lane: QueryLane,
-        from_http_worker: bool,
+        pool: Option<WorkerPool>,
     ) -> QueryPermit<'_> {
         match lane {
             QueryLane::Fast => {
@@ -379,13 +508,13 @@ impl QueryConcurrencyGovernor {
                     .fetch_add(1, AtomicOrdering::Relaxed);
             }
         }
-        if from_http_worker {
-            state.http_active += 1;
+        if let Some(pool) = pool {
+            state.pool_active[pool.index()] += 1;
         }
         QueryPermit {
             gov: self,
             lane,
-            from_http_worker,
+            pool,
         }
     }
 
@@ -410,10 +539,10 @@ impl QueryConcurrencyGovernor {
 
     /// Non-blocking permit acquisition on an explicit [`QueryLane`].
     pub fn try_acquire_lane(&self, lane: QueryLane) -> Option<QueryPermit<'_>> {
-        let from_http_worker = HTTP_WORKER_POOL_SIZE.get() > 0;
+        let pool = wait_class_pool(WAIT_CLASS.get());
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if self.can_acquire(&guard, lane) {
-            Some(self.record_acquired(&mut guard, lane, from_http_worker))
+            Some(self.record_acquired(&mut guard, lane, pool))
         } else {
             None
         }
@@ -452,45 +581,30 @@ impl QueryConcurrencyGovernor {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Option<QueryPermit<'_>> {
-        let http_workers = HTTP_WORKER_POOL_SIZE.get();
-        let from_http_worker = http_workers > 0;
+        let class = WAIT_CLASS.get();
+        let pool = wait_class_pool(class);
         let cancelled = || cancel.is_some_and(|flag| flag.load(AtomicOrdering::Acquire));
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if cancelled() {
             return None;
         }
         if self.can_acquire(&guard, lane) {
-            return Some(self.record_acquired(&mut guard, lane, from_http_worker));
+            return Some(self.record_acquired(&mut guard, lane, pool));
         }
         if timeout.is_zero() {
             self.record_rejected(lane);
             return None;
         }
-        // Bound concurrent waiters so saturated governor waits never pin an entire HTTP worker
-        // pool (leaving fast queries, health checks, and OTLP ingest unblocked even under small
-        // `--workers` counts or when PGwire/ClickHouse TCP saturate the fast lane).
-        let http_pool_cap_reached = if from_http_worker {
-            let max_http_governed = if http_workers <= 1 {
-                0
-            } else {
-                (http_workers / 2).max(1)
-            };
-            guard.http_active.saturating_add(guard.http_waiting) >= max_http_governed
-        } else {
-            false
-        };
-        let waiter_cap_reached = http_pool_cap_reached
-            || match lane {
-                QueryLane::Heavy => guard.heavy_waiting >= self.max_heavy,
-                QueryLane::Fast => guard.fast_waiting >= self.max_concurrent,
-            };
-        if waiter_cap_reached {
+        // Bound waiters only where a waiting thread pins a shared, fixed-size worker pool (so
+        // health checks, ingest and fast queries keep free workers), plus the optional node-wide
+        // cap. A per-connection thread blocks only its own client and waits the full timeout.
+        if self.waiter_cap_reached(&guard, lane, class) {
             self.record_rejected(lane);
             return None;
         }
         let deadline = Instant::now() + timeout;
-        if from_http_worker {
-            guard.http_waiting += 1;
+        if let Some(pool) = pool {
+            guard.pool_waiting[pool.index()] += 1;
         }
         let cvar = match lane {
             QueryLane::Fast => {
@@ -527,8 +641,9 @@ impl QueryConcurrencyGovernor {
                 break;
             }
         }
-        if from_http_worker {
-            guard.http_waiting = guard.http_waiting.saturating_sub(1);
+        if let Some(pool) = pool {
+            let i = pool.index();
+            guard.pool_waiting[i] = guard.pool_waiting[i].saturating_sub(1);
         }
         match lane {
             QueryLane::Fast => {
@@ -545,7 +660,7 @@ impl QueryConcurrencyGovernor {
             }
             None
         } else if self.can_acquire(&guard, lane) {
-            Some(self.record_acquired(&mut guard, lane, from_http_worker))
+            Some(self.record_acquired(&mut guard, lane, pool))
         } else {
             self.record_rejected(lane);
             None
@@ -637,4 +752,714 @@ fn with_query_permit<T>(
             )
         })?;
     execute()
+}
+
+/// Process-wide budget of file descriptors for client connections, sized from the soft
+/// `RLIMIT_NOFILE`:
+/// - a reserve of `clamp(soft / 4, 32, 256)` descriptors stays free for segment files, the WAL,
+///   object-store sockets and other engine work;
+/// - of the rest (at least half the limit), a small reject share lets a listener accept a
+///   connection only to answer it with an overload error and close it;
+/// - the remainder is the serving share for connections that are served.
+///
+/// A listener takes a [`ConnPermit`] before it serves a connection and keeps it until the socket
+/// closes. When the serving share is used up, it answers new connections with an overload error
+/// from the reject share. Only when the reject share is also used up does it stop calling
+/// `accept()`, so further clients wait in the kernel backlog instead of the process running out
+/// of descriptors.
+///
+/// The client listeners take permits: HTTP and PostgreSQL wire (standalone node and
+/// coordinator), and on a standalone node gRPC (OTLP and Flight SQL) and ClickHouse native TCP.
+/// The health-probe and Raft listeners take none: their connections, bounded by their own caps,
+/// come out of the reserve, so a client flood cannot refuse probes or heartbeats.
+#[derive(Debug)]
+pub struct FdBudget {
+    soft_limit: AtomicUsize,
+    in_use: AtomicUsize,
+    accept_paused_total: AtomicU64,
+    /// Listener threads waiting for a permit to be released. A released permit takes the lock
+    /// and notifies only while one is waiting, so a polling listener that takes and gives back a
+    /// permit on every idle poll costs two atomic operations, not a lock round trip and a wakeup.
+    waiters: AtomicUsize,
+    /// When the budget was created; `refreshed_at_ms` counts from here.
+    created: Instant,
+    /// Milliseconds after `created` when the soft limit was last read (see [`global_fd_budget`]).
+    refreshed_at_ms: AtomicU64,
+    lock: Mutex<()>,
+    released: Condvar,
+}
+
+/// Minimum time between two reads of the soft open-file limit by [`global_fd_budget`].
+const FD_BUDGET_REFRESH_INTERVAL_MS: u64 = 1_000;
+
+/// RAII share of the [`FdBudget`], held for as long as its connection's socket is open.
+#[derive(Debug)]
+pub struct ConnPermit {
+    budget: &'static FdBudget,
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let budget = self.budget;
+        // SeqCst here and in `FdBudget::wait_released`: either a waiter that found the budget
+        // full is seen here and notified, or the waiter sees this release before it waits. A
+        // missed wakeup could only delay a waiter until its timeout.
+        budget.in_use.fetch_sub(1, AtomicOrdering::SeqCst);
+        if budget.waiters.load(AtomicOrdering::SeqCst) > 0 {
+            let _guard = budget.lock.lock().unwrap_or_else(|p| p.into_inner());
+            budget.released.notify_all();
+        }
+    }
+}
+
+impl FdBudget {
+    /// A budget sized from a soft open-file limit of `soft_limit` descriptors.
+    pub fn new(soft_limit: usize) -> Self {
+        Self {
+            soft_limit: AtomicUsize::new(soft_limit),
+            in_use: AtomicUsize::new(0),
+            accept_paused_total: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
+            created: Instant::now(),
+            refreshed_at_ms: AtomicU64::new(0),
+            lock: Mutex::new(()),
+            released: Condvar::new(),
+        }
+    }
+
+    /// Whether the soft limit is due to be read again at `now_ms` milliseconds after the budget
+    /// was created. A `true` answer claims that read, so callers racing on the same interval
+    /// make one `getrlimit` call between them.
+    fn claim_refresh_at(&self, now_ms: u64) -> bool {
+        let last = self.refreshed_at_ms.load(AtomicOrdering::Relaxed);
+        now_ms.saturating_sub(last) >= FD_BUDGET_REFRESH_INTERVAL_MS
+            && self
+                .refreshed_at_ms
+                .compare_exchange(last, now_ms, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+                .is_ok()
+    }
+
+    fn claim_refresh(&self) -> bool {
+        let now_ms = u64::try_from(self.created.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.claim_refresh_at(now_ms)
+    }
+
+    /// `(serving, reject)` shares for a soft limit of `soft` descriptors.
+    pub fn shares_for(soft: usize) -> (usize, usize) {
+        let reserve = (soft / 4).clamp(32, 256);
+        let usable = soft.saturating_sub(reserve).max(soft / 2);
+        let reject = (usable / 16).clamp(1, 64).min(usable / 2);
+        (usable - reject, reject)
+    }
+
+    /// Size the budget from a new soft limit, after a program raised it (only programs change
+    /// it; see `trajectdb serve`). [`http::raise_open_file_limit`] does this for the process-wide
+    /// budget at once, and [`global_fd_budget`] re-reads the limit at most once a second.
+    pub fn set_soft_limit(&self, soft_limit: usize) {
+        self.soft_limit.store(soft_limit, AtomicOrdering::Release);
+    }
+
+    fn shares(&self) -> (usize, usize) {
+        Self::shares_for(self.soft_limit.load(AtomicOrdering::Acquire))
+    }
+
+    /// Descriptors permits may hold for served connections.
+    pub fn serving_limit(&self) -> usize {
+        self.shares().0
+    }
+
+    /// Descriptors currently held by permits.
+    pub fn in_use(&self) -> usize {
+        self.in_use.load(AtomicOrdering::Acquire)
+    }
+
+    fn try_take(&'static self, limit: usize) -> Option<ConnPermit> {
+        let mut cur = self.in_use.load(AtomicOrdering::Acquire);
+        while cur < limit {
+            match self.in_use.compare_exchange_weak(
+                cur,
+                cur + 1,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => return Some(ConnPermit { budget: self }),
+                Err(actual) => cur = actual,
+            }
+        }
+        None
+    }
+
+    /// A permit from the serving share, or `None` when it is used up.
+    pub fn try_acquire(&'static self) -> Option<ConnPermit> {
+        let (serving, _) = self.shares();
+        self.try_take(serving)
+    }
+
+    /// A permit from the reject share, to accept a connection only to refuse it, or `None` when
+    /// it is used up too.
+    pub fn try_acquire_reject(&'static self) -> Option<ConnPermit> {
+        let (serving, reject) = self.shares();
+        self.try_take(serving + reject)
+    }
+
+    /// Count one accept pause: a listener stopped calling `accept()` because both shares are
+    /// used up. Listeners count a pause once, when they go from accepting to paused.
+    pub fn note_accept_paused(&self) {
+        self.accept_paused_total
+            .fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
+    /// Wait up to `timeout` for any permit to be released, counting one accept pause. The
+    /// server's listeners instead count each pause once, however many waits it lasts.
+    pub fn wait_for_release(&self, timeout: Duration) {
+        self.note_accept_paused();
+        self.wait_released(timeout);
+    }
+
+    /// Wait up to `timeout` for any permit to be released, without counting a pause. Returns at
+    /// once when a permit is free.
+    fn wait_released(&self, timeout: Duration) {
+        let (serving, reject) = self.shares();
+        let guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        // Registered before `in_use` is read, so a permit given back after the read sees this
+        // waiter and notifies (see `ConnPermit::drop`).
+        self.waiters.fetch_add(1, AtomicOrdering::SeqCst);
+        if self.in_use.load(AtomicOrdering::SeqCst) < serving + reject {
+            self.waiters.fetch_sub(1, AtomicOrdering::SeqCst);
+            return;
+        }
+        let _ = self
+            .released
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|p| p.into_inner());
+        self.waiters.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
+
+    /// Before `accept()`: a serving permit, else a reject permit, else `None` without waiting.
+    fn admission_now(&'static self) -> Option<FdAdmission> {
+        if let Some(p) = self.try_acquire() {
+            return Some(FdAdmission::Serve(p));
+        }
+        self.try_acquire_reject().map(FdAdmission::Refuse)
+    }
+
+    /// Before `accept()`: a serving permit, else a reject permit, else wait up to `wait` for a
+    /// release and return `None`, so the listener loops without accepting. `paused` is the
+    /// listener's own flag, `false` when it starts: a pause is counted once, when the listener
+    /// goes from accepting to paused, however many waits it lasts.
+    pub(crate) fn admission_before_accept(
+        &'static self,
+        paused: &mut bool,
+        wait: Duration,
+    ) -> Option<FdAdmission> {
+        if let Some(admission) = self.admission_now() {
+            *paused = false;
+            return Some(admission);
+        }
+        if !*paused {
+            *paused = true;
+            self.note_accept_paused();
+        }
+        self.wait_released(wait);
+        None
+    }
+
+    /// Prometheus text for the budget.
+    pub fn prometheus_metrics(&self) -> String {
+        let (serving, reject) = self.shares();
+        format!(
+            "# HELP trajectdb_process_fd_budget Descriptors client connections may hold (serving share plus reject share), from the soft open-file limit minus the engine reserve\n\
+             # TYPE trajectdb_process_fd_budget gauge\n\
+             trajectdb_process_fd_budget {}\n\
+             # HELP trajectdb_process_fd_in_use Descriptors held by client connections that take a budget permit\n\
+             # TYPE trajectdb_process_fd_in_use gauge\n\
+             trajectdb_process_fd_in_use {}\n\
+             # HELP trajectdb_http_accept_paused_total Times a listener stopped accepting because the descriptor budget was used up\n\
+             # TYPE trajectdb_http_accept_paused_total counter\n\
+             trajectdb_http_accept_paused_total {}\n",
+            serving + reject,
+            self.in_use(),
+            self.accept_paused_total.load(AtomicOrdering::Relaxed),
+        )
+    }
+}
+
+static FD_BUDGET: OnceLock<FdBudget> = OnceLock::new();
+
+/// The process-wide [`FdBudget`], sized from the current soft open-file limit (read, never
+/// raised). Listeners call this on every accept poll, so the limit is read again at most once a
+/// second rather than on each call; [`http::raise_open_file_limit`] applies a raised limit at once.
+pub fn global_fd_budget() -> &'static FdBudget {
+    let budget = FD_BUDGET.get_or_init(|| FdBudget::new(http::fd_budget_soft_nofile_limit()));
+    if budget.claim_refresh() {
+        budget.set_soft_limit(http::fd_budget_soft_nofile_limit());
+    }
+    budget
+}
+
+/// The process-wide [`FdBudget`] if a listener has started it.
+pub(crate) fn fd_budget_if_started() -> Option<&'static FdBudget> {
+    FD_BUDGET.get()
+}
+
+/// Read the soft open-file limit into the process-wide budget at once, if a listener has started
+/// it. Called after the limit is raised.
+pub(crate) fn refresh_fd_budget_soft_limit() {
+    if let Some(budget) = FD_BUDGET.get() {
+        budget.set_soft_limit(http::fd_budget_soft_nofile_limit());
+    }
+}
+
+/// How a listener handles one accepted connection under the [`FdBudget`].
+pub(crate) enum FdAdmission {
+    /// Serve it; keep the permit until the socket closes.
+    Serve(ConnPermit),
+    /// Answer it with an overload error and close it; keep the permit until then.
+    Refuse(ConnPermit),
+}
+
+impl FdAdmission {
+    /// Recheck a decision taken before a blocking `accept()`: the serving share may have room
+    /// again by the time a client arrives, and then the client is served instead of refused.
+    fn recheck(self, budget: &'static FdBudget) -> Self {
+        match self {
+            FdAdmission::Refuse(reject) => match budget.try_acquire() {
+                Some(serving) => {
+                    drop(reject);
+                    FdAdmission::Serve(serving)
+                }
+                None => FdAdmission::Refuse(reject),
+            },
+            serve => serve,
+        }
+    }
+}
+
+/// After a blocking `accept()` returns: serve the connection if the serving share has room now,
+/// even when the permit taken before `accept()` was a reject permit.
+pub(crate) fn fd_admission_after_accept(admission: FdAdmission) -> FdAdmission {
+    admission.recheck(global_fd_budget())
+}
+
+/// Before `accept()`: a serving permit, else a reject permit, else `None` without waiting. For a
+/// listener thread that also serves its own connections between accepts; it counts a pause with
+/// [`FdBudget::note_accept_paused`] when it goes from accepting to paused.
+pub(crate) fn fd_admission_now() -> Option<FdAdmission> {
+    global_fd_budget().admission_now()
+}
+
+/// Before `accept()`: a serving permit, else a reject permit, else wait briefly for a release
+/// and return `None` so the caller loops without accepting. `paused` is the listener's own flag
+/// (`false` when it starts), so each pause is counted once (see
+/// [`FdBudget::admission_before_accept`]).
+pub(crate) fn fd_admission_before_accept(paused: &mut bool) -> Option<FdAdmission> {
+    global_fd_budget().admission_before_accept(paused, Duration::from_millis(50))
+}
+
+#[cfg(test)]
+mod fd_budget_tests {
+    use super::*;
+
+    #[test]
+    fn shares_leave_a_reserve_and_never_reach_zero() {
+        // nofile 256 (the macOS default): reserve 64, at most 192 for connections.
+        let (serving, reject) = FdBudget::shares_for(256);
+        assert_eq!(serving + reject, 192);
+        assert!(serving > 0 && reject > 0);
+        // nofile 1024: reserve 256.
+        assert_eq!(FdBudget::shares_for(1024).0 + FdBudget::shares_for(1024).1, 768);
+        // nofile 65536: the reserve is capped at 256.
+        assert_eq!(FdBudget::shares_for(65_536).0 + FdBudget::shares_for(65_536).1, 65_280);
+        // Very small limits keep half for connections.
+        let (s, r) = FdBudget::shares_for(40);
+        assert_eq!(s + r, 20);
+        assert!(s > 0);
+    }
+
+    #[test]
+    fn permits_fill_serving_then_reject_share_and_release_on_drop() {
+        let budget: &'static FdBudget = Box::leak(Box::new(FdBudget::new(256)));
+        let (serving, reject) = FdBudget::shares_for(256);
+        let held: Vec<_> = (0..serving).map(|_| budget.try_acquire().expect("serving permit")).collect();
+        assert!(budget.try_acquire().is_none(), "the serving share is used up");
+        let rejects: Vec<_> = (0..reject)
+            .map(|_| budget.try_acquire_reject().expect("reject permit"))
+            .collect();
+        assert!(budget.try_acquire_reject().is_none(), "both shares are used up");
+        assert_eq!(budget.in_use(), serving + reject);
+        budget.wait_for_release(Duration::from_millis(20));
+        assert!(budget.prometheus_metrics().contains("trajectdb_http_accept_paused_total 1"));
+        assert!(budget.prometheus_metrics().contains("trajectdb_process_fd_budget 192"));
+        drop(rejects);
+        drop(held);
+        assert_eq!(budget.in_use(), 0);
+        assert!(budget.try_acquire().is_some());
+    }
+
+    /// A reject permit taken before a blocking `accept()` becomes a serving permit when the
+    /// serving share has room again once a client arrives, and stays a reject permit otherwise.
+    #[test]
+    fn refuse_taken_before_accept_is_rechecked_after_it() {
+        let budget: &'static FdBudget = Box::leak(Box::new(FdBudget::new(256)));
+        let (serving, _) = FdBudget::shares_for(256);
+        let mut held: Vec<_> = (0..serving).map(|_| budget.try_acquire().expect("serving permit")).collect();
+        let reject = budget.try_acquire_reject().expect("reject permit");
+
+        // Still full: the decision stands.
+        let admission = FdAdmission::Refuse(reject).recheck(budget);
+        assert!(matches!(admission, FdAdmission::Refuse(_)));
+        assert_eq!(budget.in_use(), serving + 1);
+
+        // Room again: the client is served and the reject permit is given back.
+        held.truncate(serving - 10);
+        let admission = admission.recheck(budget);
+        assert!(matches!(admission, FdAdmission::Serve(_)));
+        assert_eq!(budget.in_use(), serving - 10 + 1);
+
+        // A serving decision is kept as it is.
+        let admission = admission.recheck(budget);
+        assert!(matches!(admission, FdAdmission::Serve(_)));
+        drop(admission);
+        drop(held);
+        assert_eq!(budget.in_use(), 0);
+    }
+
+    /// A listener that polls instead of waiting counts a pause without blocking.
+    #[test]
+    fn note_accept_paused_counts_without_waiting() {
+        let budget = FdBudget::new(1_024);
+        let started = Instant::now();
+        budget.note_accept_paused();
+        budget.note_accept_paused();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(budget
+            .prometheus_metrics()
+            .contains("trajectdb_http_accept_paused_total 2"));
+        assert!(budget.prometheus_metrics().contains("trajectdb_process_fd_budget 768"));
+    }
+
+    fn paused_total(budget: &FdBudget) -> u64 {
+        budget.accept_paused_total.load(AtomicOrdering::Relaxed)
+    }
+
+    /// A listener that stays paused through many waits counts one pause; it counts again only
+    /// after it accepted in between.
+    #[test]
+    fn accept_pause_is_counted_once_per_pause_not_per_wait() {
+        let budget: &'static FdBudget = Box::leak(Box::new(FdBudget::new(256)));
+        let (serving, reject) = FdBudget::shares_for(256);
+        let mut held: Vec<_> = (0..serving + reject)
+            .map(|_| budget.try_acquire_reject().expect("permit"))
+            .collect();
+        let mut paused = false;
+        for _ in 0..5 {
+            assert!(budget
+                .admission_before_accept(&mut paused, Duration::from_millis(1))
+                .is_none());
+        }
+        assert!(paused);
+        assert_eq!(paused_total(budget), 1, "five waits of one pause count once");
+
+        // A permit comes back: the listener accepts again and the flag clears.
+        drop(held.pop());
+        let admission = budget
+            .admission_before_accept(&mut paused, Duration::from_millis(1))
+            .expect("a permit is free again");
+        assert!(!paused);
+        // Full again: a new pause is counted once more.
+        for _ in 0..3 {
+            assert!(budget
+                .admission_before_accept(&mut paused, Duration::from_millis(1))
+                .is_none());
+        }
+        assert_eq!(paused_total(budget), 2);
+        drop(admission);
+        drop(held);
+        assert_eq!(budget.in_use(), 0);
+    }
+
+    /// With no listener waiting, giving a permit back takes no lock, so an idle polling listener
+    /// that takes and gives back a permit on every poll never touches the mutex.
+    #[test]
+    fn released_permit_takes_no_lock_while_no_listener_waits() {
+        let budget: &'static FdBudget = Box::leak(Box::new(FdBudget::new(256)));
+        let permit = budget.try_acquire().expect("permit");
+        let guard = budget.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(permit);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "giving a permit back blocked on the budget lock with no waiter"
+        );
+        drop(guard);
+        dropper.join().unwrap();
+        assert_eq!(budget.in_use(), 0);
+    }
+
+    /// A listener waiting on a full budget wakes as soon as a permit is given back, well before
+    /// its timeout.
+    #[test]
+    fn waiting_listener_wakes_when_a_permit_is_given_back() {
+        let budget: &'static FdBudget = Box::leak(Box::new(FdBudget::new(256)));
+        let (serving, reject) = FdBudget::shares_for(256);
+        let mut held: Vec<_> = (0..serving + reject)
+            .map(|_| budget.try_acquire_reject().expect("permit"))
+            .collect();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            budget.wait_released(Duration::from_secs(30));
+            started.elapsed()
+        });
+        let start = Instant::now();
+        while budget.waiters.load(AtomicOrdering::SeqCst) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "the listener never waited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(held.pop());
+        let waited = waiter.join().unwrap();
+        assert!(waited < Duration::from_secs(10), "woke only at its timeout: {waited:?}");
+        assert_eq!(budget.waiters.load(AtomicOrdering::SeqCst), 0);
+        // A free permit means no wait at all.
+        let started = Instant::now();
+        budget.wait_released(Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drop(held);
+    }
+
+    /// The soft limit is read again at most once per interval, and only one of the callers in an
+    /// interval does it.
+    #[test]
+    fn soft_limit_is_read_again_at_most_once_a_second() {
+        let budget = FdBudget::new(1_024);
+        assert!(!budget.claim_refresh_at(0), "just read at creation");
+        assert!(!budget.claim_refresh_at(999));
+        assert!(budget.claim_refresh_at(1_000));
+        assert!(!budget.claim_refresh_at(1_000), "the read is claimed once");
+        assert!(!budget.claim_refresh_at(1_999));
+        assert!(budget.claim_refresh_at(2_500));
+        budget.set_soft_limit(256);
+        assert!(budget.prometheus_metrics().contains("trajectdb_process_fd_budget 192"));
+    }
+}
+
+#[cfg(test)]
+mod wait_class_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn state(heavy_waiting: usize, fast_waiting: usize) -> GovernorState {
+        GovernorState {
+            heavy_waiting,
+            fast_waiting,
+            ..GovernorState::default()
+        }
+    }
+
+    fn wait_until(what: &str, gov: &QueryConcurrencyGovernor, done: impl Fn(&QueryGovernorSnapshot) -> bool) {
+        let start = Instant::now();
+        loop {
+            let snap = gov.snapshot();
+            if done(&snap) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for {what}: {snap:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn unclassified_keeps_the_lane_waiter_limit() {
+        let gov = QueryConcurrencyGovernor::with_lanes(8, 2);
+        let c = WaitClass::Unclassified;
+        assert!(!gov.waiter_cap_reached(&state(1, 0), QueryLane::Heavy, c));
+        assert!(gov.waiter_cap_reached(&state(2, 0), QueryLane::Heavy, c));
+        assert!(!gov.waiter_cap_reached(&state(0, 7), QueryLane::Fast, c));
+        assert!(gov.waiter_cap_reached(&state(0, 8), QueryLane::Fast, c));
+    }
+
+    #[test]
+    fn per_connection_has_no_waiter_limit_unless_the_node_cap_is_set() {
+        let gov = QueryConcurrencyGovernor::with_lanes(8, 2);
+        let c = WaitClass::PerConnection;
+        assert!(!gov.waiter_cap_reached(&state(100, 0), QueryLane::Heavy, c));
+        assert!(!gov.waiter_cap_reached(&state(0, 100), QueryLane::Fast, c));
+
+        let capped = QueryConcurrencyGovernor::with_lanes(8, 2).with_max_waiting(5);
+        assert_eq!(capped.max_waiting(), 5);
+        assert!(!capped.waiter_cap_reached(&state(2, 2), QueryLane::Heavy, c));
+        assert!(capped.waiter_cap_reached(&state(3, 2), QueryLane::Heavy, c));
+        assert!(capped.waiter_cap_reached(&state(0, 5), QueryLane::Fast, WaitClass::Unclassified));
+    }
+
+    #[test]
+    fn bounded_pool_caps_half_of_its_own_pool_and_the_lane() {
+        let gov = QueryConcurrencyGovernor::with_lanes(64, 32);
+        let http = WaitClass::BoundedPool {
+            pool: WorkerPool::Http,
+            size: 8,
+        };
+        let grpc = WaitClass::BoundedPool {
+            pool: WorkerPool::Grpc,
+            size: 8,
+        };
+        let mut st = state(0, 0);
+        st.pool_active[WorkerPool::Http.index()] = 3;
+        st.pool_waiting[WorkerPool::Http.index()] = 0;
+        assert!(!gov.waiter_cap_reached(&st, QueryLane::Fast, http));
+        st.pool_waiting[WorkerPool::Http.index()] = 1;
+        assert!(gov.waiter_cap_reached(&st, QueryLane::Fast, http), "4 of 8 HTTP workers are governed");
+        // The gRPC pool keeps its own count.
+        assert!(!gov.waiter_cap_reached(&st, QueryLane::Fast, grpc));
+        // The lane limit still applies to a pool worker.
+        assert!(gov.waiter_cap_reached(&state(32, 0), QueryLane::Heavy, grpc));
+        // A one-worker pool never waits.
+        let single = WaitClass::BoundedPool {
+            pool: WorkerPool::Grpc,
+            size: 1,
+        };
+        assert!(gov.waiter_cap_reached(&state(0, 0), QueryLane::Fast, single));
+    }
+
+    #[test]
+    fn per_connection_waiters_queue_past_the_lane_limit_and_finish_in_turn() {
+        let gov = Arc::new(QueryConcurrencyGovernor::with_lanes(4, 1));
+        let held = gov.try_acquire_lane(QueryLane::Heavy).expect("first heavy permit");
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let g = Arc::clone(&gov);
+                std::thread::spawn(move || {
+                    set_thread_wait_class(WaitClass::PerConnection);
+                    let permit = g.acquire_lane_timeout(QueryLane::Heavy, Duration::from_secs(10));
+                    let ok = permit.is_some();
+                    std::thread::sleep(Duration::from_millis(5));
+                    drop(permit);
+                    ok
+                })
+            })
+            .collect();
+        wait_until("3 per-connection heavy waiters", &gov, |s| s.heavy_waiting == 3);
+        assert_eq!(gov.snapshot().heavy_rejected_total, 0);
+
+        // An unclassified caller at the same moment is still refused at once.
+        assert!(gov
+            .acquire_lane_timeout(QueryLane::Heavy, Duration::from_secs(10))
+            .is_none());
+        assert_eq!(gov.snapshot().heavy_rejected_total, 1);
+
+        drop(held);
+        for h in handles {
+            assert!(h.join().unwrap(), "every queued per-connection query gets a permit");
+        }
+        let snap = gov.snapshot();
+        assert_eq!(snap.heavy_acquired_total, 4);
+        assert_eq!(snap.heavy_rejected_total, 1);
+        assert_eq!(snap.heavy_waiting, 0);
+        assert_eq!(snap.heavy_active, 0);
+    }
+
+    #[test]
+    fn bounded_pool_worker_is_refused_at_half_its_pool_and_counts_release() {
+        // Two fast permits, so the fast lane allows 2 waiters: only the pool share can refuse.
+        let gov = Arc::new(QueryConcurrencyGovernor::with_lanes(2, 1));
+        let held = (
+            gov.try_acquire_lane(QueryLane::Fast).expect("first permit"),
+            gov.try_acquire_lane(QueryLane::Fast).expect("second permit"),
+        );
+        let g = Arc::clone(&gov);
+        let waiter = std::thread::spawn(move || {
+            set_thread_wait_class(WaitClass::BoundedPool {
+                pool: WorkerPool::Grpc,
+                size: 2,
+            });
+            g.acquire_lane_timeout(QueryLane::Fast, Duration::from_secs(10)).is_some()
+        });
+        wait_until("one gRPC worker waiting", &gov, |s| s.fast_waiting == 1);
+        let g = Arc::clone(&gov);
+        let refused = std::thread::spawn(move || {
+            set_thread_wait_class(WaitClass::BoundedPool {
+                pool: WorkerPool::Grpc,
+                size: 2,
+            });
+            g.acquire_lane_timeout(QueryLane::Fast, Duration::from_secs(10)).is_none()
+        })
+        .join()
+        .unwrap();
+        assert!(refused, "the second of 2 gRPC workers must not wait");
+        drop(held);
+        assert!(waiter.join().unwrap());
+        let st = gov.state.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(st.pool_active, [0, 0], "pool counts return to zero once permits drop");
+        assert_eq!(st.pool_waiting, [0, 0]);
+    }
+
+    #[test]
+    fn cancelled_per_connection_waiter_is_not_counted_as_rejected() {
+        let gov = Arc::new(QueryConcurrencyGovernor::with_lanes(2, 1));
+        let held = gov.try_acquire_lane(QueryLane::Heavy).expect("heavy permit");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (g, c) = (Arc::clone(&gov), Arc::clone(&cancel));
+        let waiter = std::thread::spawn(move || {
+            set_thread_wait_class(WaitClass::PerConnection);
+            g.acquire_lane_timeout_with_cancel(QueryLane::Heavy, Duration::from_secs(30), Some(&*c))
+                .is_none()
+        });
+        wait_until("one heavy waiter", &gov, |s| s.heavy_waiting == 1);
+        cancel.store(true, AtomicOrdering::Release);
+        assert!(waiter.join().unwrap());
+        let snap = gov.snapshot();
+        assert_eq!(snap.heavy_rejected_total, 0);
+        assert_eq!(snap.heavy_waiting, 0);
+        drop(held);
+    }
+
+    /// A per-connection query queued past the lane waiter limit is refused once its own timeout
+    /// passes (PostgreSQL wire answers it 53000), and each one is counted as rejected.
+    #[test]
+    fn per_connection_waiters_past_the_lane_limit_are_rejected_when_their_timeout_passes() {
+        let gov = Arc::new(QueryConcurrencyGovernor::with_lanes(2, 1));
+        let held = gov.try_acquire_lane(QueryLane::Heavy).expect("heavy permit");
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let g = Arc::clone(&gov);
+                std::thread::spawn(move || {
+                    set_thread_wait_class(WaitClass::PerConnection);
+                    let started = Instant::now();
+                    let refused = g
+                        .acquire_lane_timeout(QueryLane::Heavy, Duration::from_millis(300))
+                        .is_none();
+                    (refused, started.elapsed())
+                })
+            })
+            .collect();
+        for w in waiters {
+            let (refused, waited) = w.join().unwrap();
+            assert!(refused, "a query that never gets a permit is refused after its timeout");
+            assert!(
+                waited >= Duration::from_millis(300),
+                "the query waited its full timeout, not refused at once: {waited:?}"
+            );
+        }
+        let snap = gov.snapshot();
+        assert_eq!(snap.heavy_rejected_total, 3);
+        assert_eq!(snap.heavy_waiting, 0);
+        assert_eq!(snap.heavy_acquired_total, 1);
+        drop(held);
+    }
+
+    #[test]
+    fn http_worker_pool_size_setter_maps_to_a_bounded_pool() {
+        set_http_worker_pool_size(6);
+        assert_eq!(
+            thread_wait_class(),
+            WaitClass::BoundedPool {
+                pool: WorkerPool::Http,
+                size: 6
+            }
+        );
+        set_http_worker_pool_size(0);
+        assert_eq!(thread_wait_class(), WaitClass::Unclassified);
+    }
 }

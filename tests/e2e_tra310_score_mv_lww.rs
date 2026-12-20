@@ -449,6 +449,77 @@ fn tra310_gdpr_purge_trace_replay_retracts_scores_from_score_mv() {
     assert_view_matches_base(&db, "after second replay");
 }
 
+/// DELETE USER logs the linked score keys inside its single `GdprPurgeUser` record. Crash right
+/// after that record, before any live effect: open-time replay must erase the user's span and
+/// the linked score, and retract the score from the view.
+#[test]
+fn gdpr_purge_user_replay_retracts_linked_scores_from_score_mv() {
+    let dir = TempDirGuard::new("tdb_purge_user_replay");
+    let victim_trace = TraceId::new_random();
+    let victim_span = SpanId::new_random();
+    let other_trace = TraceId::new_random();
+    let linked_json = format!(
+        r#"{{"score_id":"linked","trace_id":"{}","span_id":"{}","name":"correctness","value":0.4,"version_ns":100}}"#,
+        victim_trace.to_hex(),
+        victim_span.to_hex()
+    );
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query(SC_MV_DDL).expect("create sc_mv");
+        db.ingest_spans(vec![Span {
+            trace_id: victim_trace,
+            span_id: victim_span,
+            user_id: "u1".into(),
+            name: "n1".into(),
+            start_ns: 1,
+            end_ns: 2,
+            ..Default::default()
+        }])
+        .expect("ingest u1 span");
+        post_score(&db, &linked_json);
+        post_score(
+            &db,
+            &format!(
+                r#"{{"score_id":"keep","trace_id":"{}","name":"correctness","value":0.9}}"#,
+                other_trace.to_hex()
+            ),
+        );
+        let (mc, _) = query_sc_mv(&db);
+        assert_eq!(mc, 2);
+        assert_eq!(db.get_trace_spans(&victim_trace).expect("spans").len(), 1);
+    }
+
+    // The V3 record a live DELETE USER writes: `V3\0`, varint floor, varint-length target
+    // (the user id), then per key a varint (version - floor) and a varint-length composite
+    // key (`1:` = score namespace).
+    let linked_key = EvalScore::from_json(&json::parse(&linked_json).expect("parse linked"))
+        .expect("linked score")
+        .lsm_key();
+    let floor: u64 = 1_000;
+    let target = "u1";
+    let composite = format!("1:{linked_key}");
+    let mut payload = b"V3\0".to_vec();
+    varint::encode_u64(floor, &mut payload);
+    varint::encode_u64(target.len() as u64, &mut payload);
+    payload.extend_from_slice(target.as_bytes());
+    varint::encode_u64(0, &mut payload);
+    varint::encode_u64(composite.len() as u64, &mut payload);
+    payload.extend_from_slice(composite.as_bytes());
+    {
+        let (mut wal, _, _) = WriteAheadLog::open(dir.0.join("wal"), 1 << 20, SyncMode::Always)
+            .expect("open wal");
+        wal.append(WalRecordType::GdprPurgeUser, &payload)
+            .expect("append purge record");
+    }
+
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen after crash");
+    assert!(db.get_trace_spans(&victim_trace).expect("spans").is_empty());
+    assert_view_matches_base(&db, "after user purge replay");
+    drop(db);
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("second reopen");
+    assert_view_matches_base(&db, "after second user purge replay");
+}
+
 /// Catalog export and import move views in a Multi-Raft snapshot install. A score view must
 /// keep its per-score LWW history across them, from both its immutable runs and memory, so a
 /// later re-grade or delete still retracts the value counted before the transfer, also after

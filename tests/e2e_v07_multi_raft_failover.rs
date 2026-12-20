@@ -292,7 +292,13 @@ fn test_01_three_replica_two_shard_live_multi_raft_quorum_replication() {
     let (del_tid, _) = *expected_s1.iter().next().unwrap();
     expected_s1.retain(|(t, _)| *t != del_tid);
     router
-        .propose_delete_by_filter_quorum(1, Some(del_tid.to_hex()), None, Duration::from_secs(5))
+        .propose_delete_by_filter_quorum(
+            1,
+            Some(del_tid.to_hex()),
+            None,
+            None,
+            Duration::from_secs(5),
+        )
         .expect("replicated DeleteByFilter quorum commit");
     let expected_after_del = expected_s1.len();
     wait_until(
@@ -957,6 +963,7 @@ fn test_06_regression_snapshot_partial_trace_delete_and_stale_term_atomic() {
             0,
             None,
             Some("user_alice_delete_me".into()),
+            None,
             Duration::from_secs(5),
         )
         .expect("replicated partial-trace user delete");
@@ -1033,7 +1040,8 @@ fn test_06_regression_snapshot_partial_trace_delete_and_stale_term_atomic() {
     // Part B: Stale-term `InstallSnapshot` MUST be rejected BEFORE mutating `self.db`!
     let stale_group = restarted.shard_group(0).unwrap();
     let cur_term = stale_group.fencing_term();
-    let stale_payload = br#"{"applied_index":999,"fencing_leader_id":9,"fencing_term":0,"format":"trajectdb_multi_raft_snap_v1","shard_id":0,"spans":[]}"#;
+    // The payload carries the current format marker, so only its stale term can refuse it.
+    let stale_payload = br#"{"applied_index":999,"fencing_leader_id":9,"fencing_term":0,"format":"trajectdb_multi_raft_snap_v1","shard_id":0,"snapshot_format_version":3,"spans":[]}"#;
     let stale_req = InstallSnapshotReq {
         term: cur_term.saturating_sub(1),
         leader_id: 99,

@@ -225,9 +225,9 @@ fn make_plain_span(span_hex: &str, cost: f64) -> Span {
     sp
 }
 
-// Stateless S3 mode has no WAL. A replacement node restores rollups only from the published
-// catalog bundle, so the bundle must carry every batch, not the snapshot of the last 64-batch
-// checkpoint (here: the empty view saved by CREATE).
+// Stateless S3 mode has no WAL. A replacement node restores the rollup checkpoint from the
+// published catalog bundle (here: the one taken after the first batch) and feeds the rollups
+// every segment committed after it, so it holds every batch, not only the checkpointed ones.
 #[test]
 fn tra282_stateless_replacement_node_restores_current_rollup_totals() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
@@ -295,6 +295,7 @@ fn make_cost_rule(name: &str, consecutive_breaches: u32) -> AlertRule {
             consecutive_breaches,
         },
         cooldown_ms: 0,
+        dedup_window_secs: 0,
         sink: AlertSinkConfig::InMemoryRing,
         created_ns: 1,
     }
@@ -375,4 +376,440 @@ fn tra282_alert_v2_changing_only_end_ns_does_not_refire() {
     db.ingest_spans_dedup(vec![make_lww_span("000000000000000d", 2.0, 3, false)])
         .expect("D v3, new cost");
     assert_eq!(db.alert_history(Some("default"), 100).len(), 2);
+}
+
+fn span_hex(i: u64) -> String {
+    format!("{:016x}", i + 1)
+}
+
+// Past the in-memory threshold, a save moves per-span records to on-disk runs. After a
+// restart, updates and deletes of spans whose records live only in runs retract exactly.
+#[test]
+fn tra282_rollup_records_in_on_disk_runs_stay_exact_across_restart() {
+    const N: u64 = 70_000;
+    let dir = TempDirGuard::new("tdb_tra282_runs");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
+            .expect("create per_min");
+        for start in (0..N).step_by(10_000) {
+            let batch: Vec<Span> = (start..start + 10_000)
+                .map(|i| make_lww_span(&span_hex(i), 1.0, 1, false))
+                .collect();
+            db.ingest_spans_dedup(batch).expect("v1 batch");
+        }
+        db.flush().expect("flush");
+        let runs_dir = dir.0.join("streaming").join("incremental_mvs.runs");
+        let has_runs = fs::read_dir(&runs_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .any(|e| e.path().extension().is_some_and(|x| x == "rrun"))
+            })
+            .unwrap_or(false);
+        assert!(has_runs, "records past the threshold live in runs");
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen");
+    assert_eq!(query_rollup_count_sum(&db, "per_min"), (N as i64, N as f64));
+    let updates: Vec<Span> = (0..100)
+        .map(|i| make_lww_span(&span_hex(i), 3.0, 2, false))
+        .collect();
+    db.ingest_spans_dedup(updates).expect("v2 updates");
+    let deletes: Vec<Span> = (100..200)
+        .map(|i| make_lww_span(&span_hex(i), 0.0, 2, true))
+        .collect();
+    db.ingest_spans_dedup(deletes).expect("v2 deletes");
+    let expected = (N as i64 - 100, N as f64 + 100.0);
+    assert_eq!(query_rollup_count_sum(&db, "per_min"), expected);
+    assert_eq!(query_base_count_sum(&db), expected);
+}
+
+// The alert dedup record of a span survives FLUSH and a restart: an unchanged update after
+// reopen does not fire again, and a changed metric still does.
+#[test]
+fn tra282_alert_dedup_survives_flush_and_restart() {
+    let dir = TempDirGuard::new("tdb_tra282_alert_restart");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.create_continuous_alert(make_cost_rule("r_restart", 1), true)
+            .expect("create rule");
+        db.ingest_spans_dedup(vec![make_lww_span("000000000000000d", 1.0, 1, false)])
+            .expect("D v1");
+        assert_eq!(db.alert_history(Some("default"), 100).len(), 1);
+        db.flush().expect("flush");
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen");
+    db.ingest_spans_dedup(vec![make_lww_span("000000000000000d", 1.0, 2, false)])
+        .expect("D v2");
+    assert_eq!(db.alert_history(Some("default"), 100).len(), 0);
+    db.ingest_spans_dedup(vec![make_lww_span("000000000000000d", 2.0, 3, false)])
+        .expect("D v3, new cost");
+    assert_eq!(db.alert_history(Some("default"), 100).len(), 1);
+}
+
+fn rollup_runs_exist(data_dir: &std::path::Path) -> bool {
+    fs::read_dir(data_dir.join("streaming").join("incremental_mvs.runs"))
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "rrun"))
+        })
+        .unwrap_or(false)
+}
+
+// Past the in-memory threshold, ingest saves the rollup snapshot early and moves records to a
+// run, with no FLUSH. Updates and deletes follow, and the engine is dropped with no FLUSH, as
+// after a kill. Open-time replay of the WAL over that snapshot and its run counts no span
+// twice.
+#[test]
+fn rollup_early_save_then_reopen_without_flush_matches_the_base_table() {
+    const N: u64 = 70_000;
+    let dir = TempDirGuard::new("tdb_rollup_early_save");
+    let expected = (N as i64 - 100, N as f64 + 100.0);
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
+            .expect("create per_min");
+        for start in (0..N).step_by(10_000) {
+            let batch: Vec<Span> = (start..start + 10_000)
+                .map(|i| make_lww_span(&span_hex(i), 1.0, 1, false))
+                .collect();
+            db.ingest_spans_dedup(batch).expect("v1 batch");
+        }
+        assert!(rollup_runs_exist(&dir.0), "the early save moved records to a run");
+        let updates: Vec<Span> = (0..100)
+            .map(|i| make_lww_span(&span_hex(i), 3.0, 2, false))
+            .collect();
+        db.ingest_spans_dedup(updates).expect("v2 updates");
+        let deletes: Vec<Span> = (100..200)
+            .map(|i| make_lww_span(&span_hex(i), 0.0, 2, true))
+            .collect();
+        db.ingest_spans_dedup(deletes).expect("v2 deletes");
+        assert_eq!(query_rollup_count_sum(&db, "per_min"), expected);
+        // Dropped with no FLUSH, as after a kill.
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    assert_eq!(query_rollup_count_sum(&db, "per_min"), expected);
+    assert_eq!(query_base_count_sum(&db), expected);
+}
+
+// The alert dedup record of a span is not checkpointed before the engine is dropped with no
+// FLUSH, as after a kill. Open-time replay of the WAL restores it, so an unchanged update
+// after the reopen does not fire again, and a changed metric still does.
+#[test]
+fn alert_dedup_survives_a_drop_without_flush() {
+    let dir = TempDirGuard::new("tdb_alert_dedup_noflush");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+        db.create_continuous_alert(make_cost_rule("r_noflush", 1), true)
+            .expect("create rule");
+        db.ingest_spans_dedup(vec![make_lww_span("000000000000000d", 1.0, 1, false)])
+            .expect("D v1");
+        assert_eq!(db.alert_history(Some("default"), 100).len(), 1);
+        // Dropped with no FLUSH, as after a kill.
+    }
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("reopen without flush");
+    db.ingest_spans_dedup(vec![make_lww_span("000000000000000d", 1.0, 2, false)])
+        .expect("D v2");
+    assert_eq!(db.alert_history(Some("default"), 100).len(), 0);
+    db.ingest_spans_dedup(vec![make_lww_span("000000000000000d", 2.0, 3, false)])
+        .expect("D v3, new cost");
+    assert_eq!(db.alert_history(Some("default"), 100).len(), 1);
+}
+
+// A rule's dedup window is measured in span time (the end time): a newer version with an
+// unchanged metric and the same times stays silent, one that ends more than the window later
+// is evaluated again, and an older version never is.
+#[test]
+fn alert_dedup_window_counts_span_time() {
+    const SEC: u64 = 1_000_000_000;
+    let dir = TempDirGuard::new("tdb_alert_dedup_window");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).expect("open db");
+    let mut rule = make_cost_rule("r_window", 1);
+    rule.dedup_window_secs = 60;
+    db.create_continuous_alert(rule, true).expect("create rule");
+    db.ingest_spans_dedup(vec![make_lww_span("000000000000000d", 1.0, 1, false)])
+        .expect("D v1");
+    assert_eq!(db.alert_history(Some("default"), 100).len(), 1);
+    db.ingest_spans_dedup(vec![make_lww_span("000000000000000d", 1.0, 2, false)])
+        .expect("D v2, same times");
+    assert_eq!(db.alert_history(Some("default"), 100).len(), 1);
+    let mut v3 = make_lww_span("000000000000000d", 1.0, 3, false);
+    v3.start_ns += 120 * SEC;
+    v3.end_ns += 120 * SEC;
+    db.ingest_spans_dedup(vec![v3]).expect("D v3, 120 s later");
+    assert_eq!(db.alert_history(Some("default"), 100).len(), 2);
+    db.ingest_spans_dedup(vec![make_lww_span("000000000000000d", 1.0, 2, false)])
+        .expect("D v2 again");
+    assert_eq!(db.alert_history(Some("default"), 100).len(), 2);
+}
+
+fn open_stateless_node(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    dir: &TempDirGuard,
+) -> TrajectDb {
+    TrajectDb::open_stateless_s3(
+        Arc::clone(store),
+        StatelessS3Config::new(prefix, &dir.0).with_manifest_poll_ttl_ms(0),
+        None,
+    )
+    .expect("open stateless node")
+}
+
+// Stateless S3 mode with rollup views only, where every batch arrives through LWW ingest. The
+// first LWW batch publishes a rollup checkpoint. A replacement node opened without FLUSH feeds
+// the rollups every segment committed after it, so v1 inserts, v2 updates, an identical retry,
+// a tombstone and a v3 update all count exactly, and so does a second replacement.
+#[test]
+fn stateless_lww_only_replacement_without_flush_is_exact() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "lww-replace";
+    let first = TempDirGuard::new("tdb_lww_only_first");
+    {
+        let db = open_stateless_node(&store, prefix, &first);
+        db.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
+            .expect("create per_min");
+        for (i, cost) in [5.0, 1.0, 2.0, 4.0, 3.0].into_iter().enumerate() {
+            db.ingest_spans_lww(vec![make_lww_span(&span_hex(i as u64), cost, 1, false)])
+                .expect("v1");
+        }
+        db.ingest_spans_lww(vec![make_lww_span(&span_hex(0), 1.0, 2, false)])
+            .expect("span 0 v2");
+        db.ingest_spans_lww(vec![make_lww_span(&span_hex(1), 6.0, 2, false)])
+            .expect("span 1 v2");
+        db.ingest_spans_lww(vec![make_lww_span(&span_hex(1), 6.0, 2, false)])
+            .expect("span 1 v2 identical retry");
+        db.ingest_spans_lww(vec![make_lww_span(&span_hex(2), 0.0, 2, true)])
+            .expect("span 2 tombstone");
+        db.ingest_spans_lww(vec![make_lww_span(&span_hex(3), 7.0, 3, false)])
+            .expect("span 3 v3");
+        // Spans 0, 1, 3 and 4 remain, at 1.0 + 6.0 + 7.0 + 3.0.
+        assert_eq!(query_rollup_count_sum(&db, "per_min"), (4, 17.0));
+        // Dropped with no FLUSH, as when a pod is replaced.
+    }
+    for round in 0..2 {
+        let dir = TempDirGuard::new("tdb_lww_only_next");
+        let db = open_stateless_node(&store, prefix, &dir);
+        assert_eq!(
+            query_rollup_count_sum(&db, "per_min"),
+            (4, 17.0),
+            "replacement {round}"
+        );
+    }
+}
+
+// Replay after a partial compaction counts each span once. 260 single-span LWW batches take
+// rollup checkpoints as they go, then three more batches update, delete and add a span. A
+// compaction of the oldest 256 segments keeps tombstones and moves spans the last checkpoint
+// already counted into a segment it does not list. A replacement node feeds that segment and
+// the later ones: a span already counted at the same version changes nothing, so the totals
+// stay exact.
+#[test]
+fn stateless_replay_after_partial_compaction_counts_each_span_once() {
+    const BATCHES: u64 = 260;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "partial-compaction";
+    // 260 spans at 1.0; span 0 moves to 5.0, span 1 is deleted and a new span adds 2.0.
+    let expected = (BATCHES as i64, BATCHES as f64 + 5.0);
+    let first = TempDirGuard::new("tdb_partial_compaction_first");
+    {
+        let db = open_stateless_node(&store, prefix, &first);
+        db.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
+            .expect("create per_min");
+        for i in 0..BATCHES {
+            db.ingest_spans_lww(vec![make_lww_span(&span_hex(i), 1.0, 1, false)])
+                .expect("v1");
+        }
+        db.ingest_spans_lww(vec![make_lww_span(&span_hex(0), 5.0, 2, false)])
+            .expect("span 0 v2");
+        db.ingest_spans_lww(vec![make_lww_span(&span_hex(1), 0.0, 2, true)])
+            .expect("span 1 tombstone");
+        db.ingest_spans_lww(vec![make_lww_span(&span_hex(BATCHES), 2.0, 1, false)])
+            .expect("new span");
+        let s3 = db.stateless_s3().expect("stateless engine");
+        let active = s3.list_active_segments().expect("list segments").len();
+        let stats = s3
+            .compact_segments(2)
+            .expect("compact")
+            .expect("a compaction ran");
+        assert!(
+            stats.input_segments < active,
+            "the compaction must leave segments out ({} of {active})",
+            stats.input_segments
+        );
+        assert_eq!(query_rollup_count_sum(&db, "per_min"), expected);
+        // Dropped with no FLUSH, as when a pod is replaced.
+    }
+    for round in 0..2 {
+        let dir = TempDirGuard::new("tdb_partial_compaction_next");
+        let db = open_stateless_node(&store, prefix, &dir);
+        assert_eq!(
+            query_rollup_count_sum(&db, "per_min"),
+            expected,
+            "replacement {round}"
+        );
+    }
+}
+
+// With `async` durability a batch is acknowledged before its segment is written. A rollup
+// checkpoint writes buffered spans before it lists the segments, and between checkpoints an
+// LWW batch that only updates rollup views publishes no rollup state. So after a drop without
+// FLUSH, the replacement node's rollup totals never count a span that the object store lacks.
+// Buffered spans may reach the object store later or never, so only that bound is checked.
+#[test]
+fn stateless_async_lww_rollup_never_exceeds_stored_spans_after_a_drop() {
+    use trajectdb::storage::stateless_ingest::StatelessDurability;
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let open = |dir: &TempDirGuard| {
+        TrajectDb::open_stateless_s3(
+            Arc::clone(&store),
+            StatelessS3Config::new("async-lww", &dir.0)
+                .with_manifest_poll_ttl_ms(0)
+                .with_durability(StatelessDurability::Async),
+            None,
+        )
+        .expect("open stateless node")
+    };
+    let first = TempDirGuard::new("tdb_async_lww_first");
+    {
+        let db = open(&first);
+        db.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
+            .expect("create per_min");
+        for i in 0..6u64 {
+            db.ingest_spans_lww(vec![make_lww_span(&span_hex(i), (i + 1) as f64, 1, false)])
+                .expect("v1");
+        }
+        assert_eq!(query_rollup_count_sum(&db, "per_min"), (6, 21.0));
+        // Dropped with no FLUSH, as when a pod is replaced.
+    }
+    let second = TempDirGuard::new("tdb_async_lww_next");
+    let db = open(&second);
+    // The first batch's checkpoint wrote its span, so the restored view has a row.
+    let (count, sum) = query_rollup_count_sum(&db, "per_min");
+    let (stored_count, stored_sum) = query_base_count_sum(&db);
+    assert!(count >= 1, "the first checkpoint holds the first span");
+    assert!(
+        count <= stored_count && sum <= stored_sum,
+        "rollup ({count}, {sum}) counts spans the object store lacks ({stored_count}, {stored_sum})"
+    );
+}
+
+// Stateless S3 mode with rollup views only: LWW batches add no catalog publish per batch. The
+// first LWW batch publishes a rollup checkpoint, then one follows every 64 LWW batches that
+// update a rollup view (or after 30 seconds), so 200 single-span LWW batches publish at least
+// 3 and at most ceil(200 / 64) + 1 catalog bundles.
+#[test]
+fn stateless_lww_batches_publish_checkpoints_not_bundles() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct BundleCountingStore {
+        inner: InMemoryObjectStore,
+        bundle_puts: AtomicUsize,
+    }
+    impl ObjectStore for BundleCountingStore {
+        fn uri_root(&self) -> trajectdb::Result<Option<String>> {
+            self.inner.uri_root()
+        }
+        fn put(&self, k: &str, d: &[u8]) -> trajectdb::Result<()> {
+            if k.ends_with("catalog_bundle.json") {
+                self.bundle_puts.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.put(k, d)
+        }
+        fn put_if_none_match(&self, k: &str, d: &[u8]) -> trajectdb::Result<bool> {
+            self.inner.put_if_none_match(k, d)
+        }
+        fn get(&self, k: &str) -> trajectdb::Result<Vec<u8>> {
+            self.inner.get(k)
+        }
+        fn head_size(&self, k: &str) -> trajectdb::Result<Option<u64>> {
+            self.inner.head_size(k)
+        }
+        fn last_modified_secs(&self, k: &str) -> trajectdb::Result<Option<u64>> {
+            self.inner.last_modified_secs(k)
+        }
+        fn get_range(&self, k: &str, a: u64, b: u64) -> trajectdb::Result<Vec<u8>> {
+            self.inner.get_range(k, a, b)
+        }
+        fn exists(&self, k: &str) -> trajectdb::Result<bool> {
+            self.inner.exists(k)
+        }
+        fn delete(&self, k: &str) -> trajectdb::Result<()> {
+            self.inner.delete(k)
+        }
+        fn list(&self, k: &str) -> trajectdb::Result<Vec<String>> {
+            self.inner.list(k)
+        }
+    }
+
+    const BATCHES: u64 = 200;
+    let dir = TempDirGuard::new("tdb_lww_checkpoint_puts");
+    let store = Arc::new(BundleCountingStore::default());
+    let db = TrajectDb::open_stateless_s3(
+        store.clone(),
+        StatelessS3Config::new("lww-puts", &dir.0),
+        None,
+    )
+    .expect("open stateless");
+    db.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
+        .expect("create per_min");
+    let before = store.bundle_puts.load(Ordering::SeqCst);
+    for i in 0..BATCHES {
+        db.ingest_spans_lww(vec![make_lww_span(&span_hex(i), 1.0, 1, false)])
+            .expect("LWW batch");
+    }
+    let published = (store.bundle_puts.load(Ordering::SeqCst) - before) as u64;
+    assert!(
+        published >= BATCHES / 64,
+        "LWW batches must keep taking rollup checkpoints; {BATCHES} batches published {published}"
+    );
+    assert!(
+        published <= BATCHES.div_ceil(64) + 1,
+        "{BATCHES} LWW batches published {published} catalog bundles"
+    );
+    assert_eq!(
+        query_rollup_count_sum(&db, "per_min"),
+        (BATCHES as i64, BATCHES as f64)
+    );
+}
+
+// Two writer pods on one object-store prefix, then a replacement. Each pod's rollup views hold
+// only the spans that pod ingested, so a pod's checkpoint must not list the other pod's
+// segments as covered. Once it finds one, `FLUSH` publishes the rollup snapshot without a new
+// segment list and the pod reports the other writer. The replacement then still feeds the
+// other pod's segment, so its totals equal the stored spans instead of silently missing that
+// pod's batch.
+#[test]
+fn stateless_second_writer_pod_is_refused_rollup_coverage_and_a_replacement_counts_every_span() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "two-writers";
+    let a_dir = TempDirGuard::new("tdb_two_writers_a");
+    let b_dir = TempDirGuard::new("tdb_two_writers_b");
+    {
+        let a = open_stateless_node(&store, prefix, &a_dir);
+        a.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
+            .expect("create per_min");
+        // The first batch publishes the first rollup checkpoint.
+        a.ingest_spans(vec![make_plain_span(&span_hex(0), 1.0)])
+            .expect("pod A batch 1");
+        let b = open_stateless_node(&store, prefix, &b_dir);
+        b.ingest_spans(vec![make_plain_span(&span_hex(1), 2.0)])
+            .expect("pod B batch");
+        a.ingest_spans(vec![make_plain_span(&span_hex(2), 4.0)])
+            .expect("pod A batch 2");
+        a.flush().expect("pod A FLUSH");
+        let metrics = a.prometheus_metrics().expect("metrics");
+        assert!(
+            metrics.contains("trajectdb_stateless_rollup_other_writer 1"),
+            "pod A must report the other writer: {metrics}"
+        );
+        // Pod A's own view holds only the spans pod A ingested.
+        assert_eq!(query_rollup_count_sum(&a, "per_min"), (2, 5.0));
+        // Both dropped, pod B with no FLUSH, as when the pods are replaced.
+    }
+    let replacement = TempDirGuard::new("tdb_two_writers_next");
+    let db = open_stateless_node(&store, prefix, &replacement);
+    assert_eq!(query_base_count_sum(&db), (3, 7.0));
+    assert_eq!(query_rollup_count_sum(&db, "per_min"), (3, 7.0));
 }

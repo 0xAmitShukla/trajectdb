@@ -34,6 +34,7 @@ import concurrent.futures
 import json
 import math
 import os
+import secrets
 import shutil
 import signal
 import socket
@@ -1725,14 +1726,32 @@ def run_gate_e(
     try:
         src_port, dst_port = pick_free_ports(2)
         src_dir = sandbox.subdir("gate_e_src_data")
-        backup_dir = sandbox.subdir("gate_e_backup")
-        # Remove empty backup_dir so `trajectdb backup` can create it cleanly if it expects fresh path
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        # Online `backup --url` takes a plain name and writes under <data_dir>/backups/<name> on
+        # the server; it refuses a path-like --out.
+        backup_name = "gate_e_snap"
+        backup_dir = src_dir / "backups" / backup_name
         dst_dir = sandbox.subdir("gate_e_restored_data")
         shutil.rmtree(dst_dir, ignore_errors=True)
 
+        # Online backup returns 401 on a server without authentication, so the source runs with
+        # an admin API key. The restored server uses the same keys file, so one key works on both.
+        api_key = secrets.token_hex(32)
+        keys_file = sandbox.root_dir / "gate_e_api_keys"
+        keys_file.write_text(f"admin:{api_key}\n")
+        os.chmod(keys_file, 0o600)
+        cli_env = {"TRAJECTDB_API_KEY": api_key}
+
         src_url = f"http://127.0.0.1:{src_port}"
         dst_url = f"http://127.0.0.1:{dst_port}"
+
+        def src_sql(sql: str) -> Dict[str, Any]:
+            return sql_query(src_url, sql, api_key=api_key)
+
+        def dst_sql(sql: str) -> Dict[str, Any]:
+            return sql_query(dst_url, sql, api_key=api_key)
+
+        # A leftover snapshot from an earlier run in the same sandbox would not be a fresh backup.
+        shutil.rmtree(backup_dir, ignore_errors=True)
 
         src_proc, src_log = sandbox.spawn(
             "gate_e_src",
@@ -1751,20 +1770,23 @@ def run_gate_e(
                 "0",
                 "--scrub-interval-secs",
                 "0",
+                "--api-keys-file",
+                str(keys_file),
             ],
         )
         wait_for_health(src_url, timeout_secs=20.0, proc=src_proc, log_path=src_log)
 
         # 1. Apply migrations (populates system.migrations, MVs, dictionaries, tables)
         up_res = run_cli(
-            bin_path, ["migrate", "up", "--dir", str(migrations_dir), "--url", src_url]
+            bin_path,
+            ["migrate", "up", "--dir", str(migrations_dir), "--url", src_url],
+            env=cli_env,
         )
         if up_res.returncode != 0:
             raise RuntimeError(f"Gate E migrate up failed: {up_res.stderr or up_res.stdout}")
 
         # 2. Populate spans + built-in spans extension (explicit attribute on span_0, default fallback on span_1..9)
-        sql_query(
-            src_url,
+        src_sql(
             "ALTER TABLE spans ADD COLUMN IF NOT EXISTS release_channel String DEFAULT 'stable'",
         )
         proj_id = str(uuid.uuid4())
@@ -1781,7 +1803,9 @@ def run_gate_e(
             )
             for i in range(10)
         ]
-        st, _, raw = http_json(src_url, "POST", "/api/v1/spans/batch", spans_batch)
+        st, _, raw = http_json(
+            src_url, "POST", "/api/v1/spans/batch", spans_batch, api_key=api_key
+        )
         if st not in (200, 201, 202):
             raise RuntimeError(f"Gate E spans ingest failed ({st}): {raw}")
 
@@ -1792,13 +1816,14 @@ def run_gate_e(
             "value": 0.97,
             "comment": "sandbox backup verification score",
         }
-        st_sc, _, raw_sc = http_json(src_url, "POST", "/api/v1/scores", score_payload)
+        st_sc, _, raw_sc = http_json(
+            src_url, "POST", "/api/v1/scores", score_payload, api_key=api_key
+        )
         if st_sc not in (200, 201, 202):
             raise RuntimeError(f"Gate E score ingest failed ({st_sc}): {raw_sc}")
 
         # 4. Populate trace_sessions + trace_dict & reload dictionaries
-        sql_query(
-            src_url,
+        src_sql(
             f"INSERT INTO trace_sessions (project_id, trace_session_id, external_session_id, first_seen, is_deleted) "
             f"VALUES ('{proj_id}', '{sess_id}', 'backup-verified-session', '2026-01-20 00:00:00.000000', 0)",
         )
@@ -1818,58 +1843,70 @@ def run_gate_e(
                     "is_deleted": 0,
                 }
             ],
+            api_key=api_key,
         )
         if st_td not in (200, 201, 202):
             raise RuntimeError(f"Gate E trace_dict seed failed ({st_td}): {raw_td}")
-        sql_query(src_url, "SYSTEM RELOAD DICTIONARIES")
+        src_sql("SYSTEM RELOAD DICTIONARIES")
 
         # 5. Populate disk-backed .ctseg evolved custom table
-        sql_query(
-            src_url,
+        src_sql(
             "CREATE TABLE backup_evo_tbl (id Int64, label String, _version UInt64) "
             "ENGINE = ReplacingMergeTree(_version) ORDER BY id",
         )
-        sql_query(
-            src_url,
+        src_sql(
             "INSERT INTO backup_evo_tbl (id, label, _version) VALUES (1, 'one', 1), (2, 'two', 1), (3, 'three', 1)",
         )
-        sql_query(src_url, "OPTIMIZE TABLE backup_evo_tbl FINAL")
-        sql_query(
-            src_url,
+        src_sql("OPTIMIZE TABLE backup_evo_tbl FINAL")
+        src_sql(
             "ALTER TABLE backup_evo_tbl ADD COLUMN region String DEFAULT 'us-west'",
         )
-        sql_query(
-            src_url,
+        src_sql(
             "ALTER TABLE backup_evo_tbl RENAME COLUMN region TO dc_region",
         )
-        sql_query(
-            src_url,
+        src_sql(
             "ALTER TABLE backup_evo_tbl UPDATE dc_region = 'ap-south' WHERE id = 2",
         )
-        sql_query(src_url, "OPTIMIZE TABLE spans FINAL")
-        sql_query(src_url, "OPTIMIZE TABLE backup_evo_tbl FINAL")
+        src_sql("OPTIMIZE TABLE spans FINAL")
+        src_sql("OPTIMIZE TABLE backup_evo_tbl FINAL")
 
         # Capture source baseline counts & checksums
         src_spans_cnt = int(
-            row_value(extract_rows(sql_query(src_url, "SELECT count() FROM spans"))[0], [], "count", 0)
+            row_value(extract_rows(src_sql("SELECT count() FROM spans"))[0], [], "count", 0)
         )
         src_scores_cnt = int(
-            row_value(extract_rows(sql_query(src_url, "SELECT count() FROM scores"))[0], [], "count", 0)
+            row_value(extract_rows(src_sql("SELECT count() FROM scores"))[0], [], "count", 0)
         )
         src_evo_rows = extract_rows(
-            sql_query(src_url, "SELECT id, label, dc_region FROM backup_evo_tbl ORDER BY id ASC")
+            src_sql("SELECT id, label, dc_region FROM backup_evo_tbl ORDER BY id ASC")
         )
         src_migs_cnt = len(
-            extract_rows(sql_query(src_url, "SELECT version FROM system.migrations"))
+            extract_rows(src_sql("SELECT version FROM system.migrations"))
         )
 
         # 6. Run live `trajectdb backup --url ... --out ...`
         b_t0 = time.monotonic()
-        b_res = run_cli(bin_path, ["backup", "--url", src_url, "--out", str(backup_dir)])
+        b_res = run_cli(
+            bin_path,
+            ["backup", "--url", src_url, "--out", backup_name],
+            env=cli_env,
+        )
         if b_res.returncode != 0:
             raise RuntimeError(
                 f"trajectdb backup failed (rc={b_res.returncode}):\n{b_res.stdout}\n{b_res.stderr}"
             )
+        server_note = "backup written on the server at '"
+        noted = [
+            line.split(server_note, 1)[1].split("'", 1)[0]
+            for line in b_res.stdout.splitlines()
+            if server_note in line
+        ]
+        if len(noted) != 1 or Path(noted[0]).resolve() != backup_dir.resolve():
+            raise RuntimeError(
+                f"trajectdb backup did not report the server path {backup_dir}:\n{b_res.stdout}"
+            )
+        if not (backup_dir / "BACKUP_MANIFEST.json").is_file():
+            raise RuntimeError(f"trajectdb backup left no BACKUP_MANIFEST.json in {backup_dir}")
         metrics["backup_ms"] = round((time.monotonic() - b_t0) * 1000.0, 2)
         details.append(f"Atomic BLAKE3 backup completed in {metrics['backup_ms']} ms")
 
@@ -1917,35 +1954,36 @@ def run_gate_e(
                 "0",
                 "--scrub-interval-secs",
                 "0",
+                "--api-keys-file",
+                str(keys_file),
             ],
         )
         wait_for_health(dst_url, timeout_secs=20.0, proc=dst_proc, log_path=dst_log)
 
         dst_spans_cnt = int(
-            row_value(extract_rows(sql_query(dst_url, "SELECT count() FROM spans"))[0], [], "count", 0)
+            row_value(extract_rows(dst_sql("SELECT count() FROM spans"))[0], [], "count", 0)
         )
         dst_scores_cnt = int(
-            row_value(extract_rows(sql_query(dst_url, "SELECT count() FROM scores"))[0], [], "count", 0)
+            row_value(extract_rows(dst_sql("SELECT count() FROM scores"))[0], [], "count", 0)
         )
         dst_evo_rows = extract_rows(
-            sql_query(dst_url, "SELECT id, label, dc_region FROM backup_evo_tbl ORDER BY id ASC")
+            dst_sql("SELECT id, label, dc_region FROM backup_evo_tbl ORDER BY id ASC")
         )
         dst_migs_cnt = len(
-            extract_rows(sql_query(dst_url, "SELECT version FROM system.migrations"))
+            extract_rows(dst_sql("SELECT version FROM system.migrations"))
         )
         dst_ext = extract_rows(
-            sql_query(dst_url, "SELECT name, release_channel FROM spans WHERE name = 'backup_span_0'")
+            dst_sql("SELECT name, release_channel FROM spans WHERE name = 'backup_span_0'")
         )
         dst_ext_default = extract_rows(
-            sql_query(dst_url, "SELECT name, release_channel FROM spans WHERE name = 'backup_span_1'")
+            dst_sql("SELECT name, release_channel FROM spans WHERE name = 'backup_span_1'")
         )
         dst_dict = extract_rows(
-            sql_query(
-                dst_url,
+            dst_sql(
                 f"SELECT dictGetOrDefault('trace_dict', 'name', '{tr_id}', 'missing')",
             )
         )
-        dst_tables = json.dumps(sql_query(dst_url, "SELECT name FROM system.tables"))
+        dst_tables = json.dumps(dst_sql("SELECT name FROM system.tables"))
 
         if dst_spans_cnt != src_spans_cnt:
             raise RuntimeError(f"Restored spans count mismatch: {dst_spans_cnt} != {src_spans_cnt}")

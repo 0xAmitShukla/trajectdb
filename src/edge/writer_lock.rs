@@ -44,9 +44,16 @@ impl WriterLock {
         let mut held = WRITERS
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if held.contains(&path) || !try_exclusive(&file)? {
+        // Check this process's set first: a second open here would also fail the OS lock.
+        if held.contains(&path) {
             return Err(DbError::Storage(format!(
-                "'{}' is already open",
+                "'{}' is already open in this process",
+                path.display()
+            )));
+        }
+        if !try_exclusive(&file)? {
+            return Err(DbError::Storage(format!(
+                "'{}' is already open by another process (its lock file is held)",
                 path.display()
             )));
         }
@@ -133,4 +140,59 @@ fn try_exclusive(file: &File) -> io::Result<bool> {
 #[cfg(not(any(unix, windows)))]
 fn try_exclusive(_file: &File) -> io::Result<bool> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{WriterLock, try_exclusive};
+
+    fn refusal(path: &Path) -> String {
+        match WriterLock::acquire(path) {
+            Ok(_) => panic!("a second writer for '{}' must be refused", path.display()),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn refusal_says_whether_this_process_or_a_held_lock_file_owns_the_path() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("edge_writer_lock_unit_{}_{stamp}", std::process::id()));
+        fs::create_dir(&dir).expect("create test directory");
+
+        // Separate paths: neither case waits for the OS to release the other's lock.
+        let mine = dir.join("mine.tedge");
+        let owner = WriterLock::acquire(&mine).expect("first writer");
+        let err = refusal(&mine);
+        assert!(err.contains("is already open in this process"), "{err}");
+        assert!(!err.contains("another process"), "{err}");
+
+        // Holding the sidecar lock through another handle is what a second process does.
+        let theirs = dir.join("theirs.tedge");
+        let sidecar = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("theirs.tedge.lock"))
+            .expect("open sidecar");
+        assert!(try_exclusive(&sidecar).expect("lock sidecar"));
+        let err = refusal(&theirs);
+        assert!(
+            err.contains("is already open by another process (its lock file is held)"),
+            "{err}"
+        );
+        assert!(!err.contains("in this process"), "{err}");
+
+        drop(owner);
+        drop(sidecar);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1,6 +1,8 @@
 {{- if .Values.readers.hpa.enabled }}
 {{- $full := include "trajectdb.fullname" . -}}
-{{- $targetName := default (printf "%s-readers" $full) .Values.readers.hpa.targetDeploymentName -}}
+{{- /* readers.hpa.targetName names the reader StatefulSet; targetDeploymentName is its earlier
+       name and is still read when targetName is empty. */}}
+{{- $targetName := default (printf "%s-readers" $full) (.Values.readers.hpa.targetName | default .Values.readers.hpa.targetDeploymentName) -}}
 {{- $hasScaleUpWin := and (not (kindIs "invalid" .Values.readers.hpa.behavior.scaleUpStabilizationWindowSeconds)) (ne (toString .Values.readers.hpa.behavior.scaleUpStabilizationWindowSeconds) "") -}}
 {{- $hasScaleDownWin := and (not (kindIs "invalid" .Values.readers.hpa.behavior.scaleDownStabilizationWindowSeconds)) (ne (toString .Values.readers.hpa.behavior.scaleDownStabilizationWindowSeconds) "") -}}
 apiVersion: autoscaling/v2
@@ -14,7 +16,7 @@ metadata:
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
-    kind: Deployment
+    kind: StatefulSet
     name: {{ $targetName }}
   minReplicas: {{ .Values.readers.hpa.minReplicas }}
   maxReplicas: {{ .Values.readers.hpa.maxReplicas }}

@@ -1,0 +1,626 @@
+//! TRA-426: every winning LWW tombstone accepted by `ingest_spans_lww` is written to the WAL as a
+//! compact `is_deleted` span, also on a plain store (no span MV, no rollup, no pending cold
+//! segment). WAL-shipping followers and PITR restores rebuild state only from WAL records, and
+//! open-time replay restores the per-key version floor from them, so each of them must hide a
+//! key the leader hides:
+//! 1. a WAL-shipping follower (`apply_replicated_wal_entries`), also after its flush and reopen;
+//! 2. a point-in-time restore (`restore_pitr`);
+//! 3. both of them when the leader checkpointed its WAL before the delete;
+//! 4. the leader reopened before a checkpoint: a redelivered older version stays rejected;
+//! 5. a rollup created after a plain-store delete never counts the deleted row, across reopens:
+//!    replay re-feeds the rows already in segments, so the tombstone record must follow them;
+//! 6. replay keeps no memtable copy of a tombstone whose storage deletes are applied, so a
+//!    reopen, a flush after it and a second reopen leave `total_spans` and `total_traces` (also
+//!    under a rebalance filter) where the delete left them, and an identical tombstone retry
+//!    after a reopen is skipped, as on a node that never reopened.
+//!
+//! Dropping a handle neither flushes nor checkpoints, so "drop" below keeps the WAL tail on disk.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use trajectdb::codec::json::JsonValue;
+use trajectdb::model::ids::{SpanId, TraceId};
+use trajectdb::model::span::{Span, SpanKind, SpanStatus};
+use trajectdb::query::executor::RebalanceExcludeFilter;
+use trajectdb::storage::wal::{SyncMode, WalEntry, WalRecordType};
+use trajectdb::{DbConfig, TrajectDb};
+
+const BASE_NS: u64 = 1_780_500_000_000_000_000;
+const BUCKET_TS: u64 = 1_760_000_040_000_001_000;
+
+fn make_temp_dir(tag: &str) -> PathBuf {
+    let nonce = SpanId::new_random().to_hex();
+    let dir = std::env::temp_dir().join(format!("trajectdb_tra426_{tag}_{nonce}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn cfg(dir: &Path) -> DbConfig {
+    let mut cfg = DbConfig::new(dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.auto_cost_estimation = false;
+    cfg.async_secondary_indexing = false;
+    cfg.enable_query_cache = false;
+    // Only explicit `flush()` calls and tombstone-hit flushes create segments in these tests.
+    cfg.span_memtable_flush_rows = 10_000_000;
+    cfg.span_memtable_flush_bytes = usize::MAX;
+    cfg.wal_sync_mode = SyncMode::Always;
+    cfg
+}
+
+fn lww_span(tid: TraceId, sid: SpanId, name: &str, ver: u64, deleted: bool) -> Span {
+    let mut attrs = BTreeMap::new();
+    attrs.insert("_version".to_string(), JsonValue::Int(ver as i64));
+    if deleted {
+        attrs.insert("is_deleted".to_string(), JsonValue::Int(1));
+    }
+    Span {
+        trace_id: tid,
+        span_id: sid,
+        name: name.into(),
+        kind: SpanKind::Llm,
+        start_ns: BASE_NS + ver,
+        end_ns: BASE_NS + ver + 1_000,
+        status: SpanStatus::Ok,
+        attributes: attrs,
+        ..Span::default()
+    }
+}
+
+/// Sorted names of every visible row of trace `tid`.
+fn names_for_trace(db: &TrajectDb, tid: TraceId) -> Vec<String> {
+    let res = db
+        .query(&format!(
+            "SELECT name FROM spans WHERE trace_id = '{}'",
+            tid.to_hex()
+        ))
+        .unwrap();
+    let mut names: Vec<String> = res
+        .rows
+        .iter()
+        .filter_map(|r| r[0].as_str().map(str::to_string))
+        .collect();
+    names.sort();
+    names
+}
+
+fn count_all(db: &TrajectDb) -> i64 {
+    let res = db.query("SELECT COUNT(*) FROM spans").unwrap();
+    res.rows[0][0].as_i64().unwrap()
+}
+
+/// `(trace_id, span_id, version)` of every tombstone `Span` frame in `entries`, sorted. Compact
+/// tombstone copies carry no payload reference, so `wal_entries_since` returns them raw.
+fn tombstone_frames(entries: &[WalEntry]) -> Vec<(TraceId, SpanId, u64)> {
+    let mut out: Vec<(TraceId, SpanId, u64)> = entries
+        .iter()
+        .filter(|e| e.record_type == WalRecordType::Span)
+        .filter_map(|e| Span::decode_bin(&e.payload).ok())
+        .filter(Span::is_lww_deleted)
+        .map(|sp| (sp.trace_id, sp.span_id, sp.lww_version()))
+        .collect();
+    out.sort();
+    out
+}
+
+fn rollup_span(span_hex: &str, cost: f64, ver: i64, deleted: bool) -> Span {
+    let tid = TraceId::from_hex("0af7651916cd43dd8448eb211c80426a").unwrap();
+    let sid = SpanId::from_hex(span_hex).unwrap();
+    let mut attrs = BTreeMap::new();
+    attrs.insert("_version".into(), JsonValue::Int(ver));
+    if deleted {
+        attrs.insert("is_deleted".into(), JsonValue::Int(1));
+    }
+    Span {
+        trace_id: tid,
+        span_id: sid,
+        name: "llm".into(),
+        kind: SpanKind::Llm,
+        status: SpanStatus::Ok,
+        model: "m1".into(),
+        start_ns: BUCKET_TS,
+        end_ns: BUCKET_TS + 49_000_000,
+        cost_usd: cost,
+        attributes: attrs,
+        ..Default::default()
+    }
+}
+
+fn query_rollup_count_sum(db: &TrajectDb, view: &str) -> (i64, f64) {
+    let qr = db
+        .query(&format!("SELECT model, count, sum_cost_usd FROM rollup('{view}')"))
+        .expect("query rollup");
+    assert_eq!(qr.rows.len(), 1, "expected 1 row in rollup('{view}'), got {:?}", qr.rows);
+    (
+        qr.rows[0][1].as_i64().unwrap(),
+        qr.rows[0][2].as_f64().unwrap(),
+    )
+}
+
+fn query_base_count_sum(db: &TrajectDb) -> (i64, f64) {
+    let qr = db
+        .query("SELECT count(), sum(cost_usd) FROM spans WHERE model = 'm1'")
+        .expect("query base spans");
+    assert_eq!(qr.rows.len(), 1);
+    (
+        qr.rows[0][0].as_i64().unwrap(),
+        qr.rows[0][1].as_f64().unwrap(),
+    )
+}
+
+#[test]
+fn tra426_wal_follower_hides_key_deleted_in_a_later_batch() {
+    let base = make_temp_dir("follower");
+    let leader_dir = base.join("leader");
+    let follower_dir = base.join("follower");
+    let (k_tid, k_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (j_tid, j_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (d_tid, d_sid) = (TraceId::new_random(), SpanId::new_random());
+
+    let leader = TrajectDb::open(cfg(&leader_dir)).unwrap();
+    for sp in [
+        lww_span(k_tid, k_sid, "k_v19", 19, false),
+        lww_span(k_tid, k_sid, "k_v20_deleted", 20, true),
+        lww_span(j_tid, j_sid, "j_v1", 1, false),
+        lww_span(j_tid, j_sid, "j_v2", 2, false),
+        // D was never written: this delete takes the Phase 4 `None` branch.
+        lww_span(d_tid, d_sid, "d_v5_deleted", 5, true),
+    ] {
+        let name = sp.name.clone();
+        assert_eq!(leader.ingest_spans_lww(vec![sp]).unwrap(), 1, "{name}");
+    }
+    assert!(names_for_trace(&leader, k_tid).is_empty(), "leader must hide deleted K");
+    assert!(names_for_trace(&leader, d_tid).is_empty(), "leader must hide deleted D");
+    assert_eq!(names_for_trace(&leader, j_tid), vec!["j_v2".to_string()]);
+    let leader_count = count_all(&leader);
+    assert_eq!(leader_count, 1);
+
+    let entries = leader.wal_entries_since(0, 5000).unwrap();
+    let mut want: Vec<(TraceId, SpanId, u64)> = vec![(k_tid, k_sid, 20), (d_tid, d_sid, 5)];
+    want.sort();
+    assert_eq!(
+        tombstone_frames(&entries),
+        want,
+        "the leader WAL must hold every winning tombstone of a plain store"
+    );
+
+    let check = |db: &TrajectDb, ctx: &str| {
+        assert!(names_for_trace(db, k_tid).is_empty(), "{ctx}: K must stay deleted");
+        assert!(names_for_trace(db, d_tid).is_empty(), "{ctx}: D must stay deleted");
+        assert_eq!(names_for_trace(db, j_tid), vec!["j_v2".to_string()], "{ctx}");
+        assert_eq!(count_all(db), leader_count, "{ctx}: count must match the leader");
+    };
+    {
+        let follower = TrajectDb::open(cfg(&follower_dir)).unwrap();
+        follower.apply_replicated_wal_entries(entries).unwrap();
+        check(&follower, "follower");
+        follower.flush().unwrap();
+        check(&follower, "follower after flush");
+    }
+    let follower = TrajectDb::open(cfg(&follower_dir)).unwrap();
+    check(&follower, "follower reopened");
+    drop(follower);
+    drop(leader);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn tra426_pitr_restore_hides_key_deleted_in_a_later_batch() {
+    let base = make_temp_dir("pitr");
+    let leader_dir = base.join("leader");
+    let pitr_dir = base.join("pitr_restored");
+    let (k_tid, k_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (f_tid, f_sid) = (TraceId::new_random(), SpanId::new_random());
+
+    let last_lsn = {
+        let leader = TrajectDb::open(cfg(&leader_dir)).unwrap();
+        for sp in [
+            lww_span(k_tid, k_sid, "k_v19", 19, false),
+            lww_span(k_tid, k_sid, "k_v20_deleted", 20, true),
+            lww_span(f_tid, f_sid, "f_v1", 1, false),
+        ] {
+            let name = sp.name.clone();
+            assert_eq!(leader.ingest_spans_lww(vec![sp]).unwrap(), 1, "{name}");
+        }
+        assert!(names_for_trace(&leader, k_tid).is_empty(), "leader must hide deleted K");
+        leader.stats().unwrap().last_lsn
+    };
+
+    let replayed = TrajectDb::restore_pitr(&leader_dir, &pitr_dir, last_lsn).unwrap();
+    assert!(
+        replayed >= 3,
+        "replayed {replayed}: the K v20 tombstone must be one of the WAL records"
+    );
+    let restored = TrajectDb::open(cfg(&pitr_dir)).unwrap();
+    assert!(
+        names_for_trace(&restored, k_tid).is_empty(),
+        "a PITR restore must hide the deleted K"
+    );
+    assert_eq!(names_for_trace(&restored, f_tid), vec!["f_v1".to_string()]);
+    assert_eq!(count_all(&restored), 1);
+    drop(restored);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn tra426_follower_and_pitr_hide_key_deleted_after_leader_flush() {
+    let base = make_temp_dir("after_flush");
+    let leader_dir = base.join("leader");
+    let follower_dir = base.join("follower");
+    let pitr_dir = base.join("pitr_restored");
+    let (k_tid, k_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (f_tid, f_sid) = (TraceId::new_random(), SpanId::new_random());
+
+    let leader = TrajectDb::open(cfg(&leader_dir)).unwrap();
+    assert_eq!(
+        leader
+            .ingest_spans_lww(vec![
+                lww_span(k_tid, k_sid, "k_v10", 10, false),
+                lww_span(f_tid, f_sid, "f_v1", 1, false),
+            ])
+            .unwrap(),
+        2
+    );
+    // Checkpoints the WAL through its last LSN and archives the checkpointed WAL segment.
+    leader.flush().unwrap();
+    // F keeps the segment alive, so the delete soft-deletes K in it.
+    assert_eq!(
+        leader
+            .ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v20_deleted", 20, true)])
+            .unwrap(),
+        1
+    );
+    assert!(names_for_trace(&leader, k_tid).is_empty(), "leader must hide deleted K");
+
+    // `wal_entries_since` reads `wal_archive/` as well as `wal/`.
+    let entries = leader.wal_entries_since(0, 5000).unwrap();
+    let want: Vec<(TraceId, SpanId, u64)> = vec![(k_tid, k_sid, 20)];
+    assert_eq!(
+        tombstone_frames(&entries),
+        want,
+        "the delete after the checkpoint must be in the leader WAL"
+    );
+    {
+        let follower = TrajectDb::open(cfg(&follower_dir)).unwrap();
+        follower.apply_replicated_wal_entries(entries).unwrap();
+        assert!(
+            names_for_trace(&follower, k_tid).is_empty(),
+            "a follower must hide the deleted K"
+        );
+        assert_eq!(names_for_trace(&follower, f_tid), vec!["f_v1".to_string()]);
+        assert_eq!(count_all(&follower), 1);
+    }
+
+    let last_lsn = leader.stats().unwrap().last_lsn;
+    drop(leader);
+    TrajectDb::restore_pitr(&leader_dir, &pitr_dir, last_lsn).unwrap();
+    let restored = TrajectDb::open(cfg(&pitr_dir)).unwrap();
+    assert!(
+        names_for_trace(&restored, k_tid).is_empty(),
+        "a PITR restore must hide the deleted K"
+    );
+    assert_eq!(names_for_trace(&restored, f_tid), vec!["f_v1".to_string()]);
+    assert_eq!(count_all(&restored), 1);
+    drop(restored);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn tra426_reopen_keeps_floor_for_absent_key_delete() {
+    let dir = make_temp_dir("absent_key_floor");
+    let (d_tid, d_sid) = (TraceId::new_random(), SpanId::new_random());
+    {
+        let db = TrajectDb::open(cfg(&dir)).unwrap();
+        // D was never written: only the watermark and the WAL frame record this delete.
+        assert_eq!(
+            db.ingest_spans_lww(vec![lww_span(d_tid, d_sid, "d_v5_deleted", 5, true)])
+                .unwrap(),
+            1
+        );
+    }
+
+    // Replay restores the D watermark; with no segment, no memtable copy is kept.
+    let db = TrajectDb::open(cfg(&dir)).unwrap();
+    assert_eq!(
+        db.ingest_spans_lww(vec![lww_span(d_tid, d_sid, "d_v3", 3, false)])
+            .unwrap(),
+        0,
+        "a version older than the delete must stay rejected after reopen"
+    );
+    assert!(names_for_trace(&db, d_tid).is_empty());
+    assert_eq!(
+        db.ingest_spans_lww(vec![lww_span(d_tid, d_sid, "d_v5_deleted", 5, true)])
+            .unwrap(),
+        0,
+        "an identical tombstone retry is skipped"
+    );
+    assert_eq!(
+        db.ingest_spans_lww(vec![lww_span(d_tid, d_sid, "d_v6", 6, false)])
+            .unwrap(),
+        1,
+        "a version newer than the delete is accepted"
+    );
+    assert_eq!(names_for_trace(&db, d_tid), vec!["d_v6".to_string()]);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tra426_reopen_keeps_floor_after_tombstone_hit_flush_dropped_segment() {
+    let dir = make_temp_dir("dropped_segment_floor");
+    let (k_tid, k_sid) = (TraceId::new_random(), SpanId::new_random());
+    {
+        let db = TrajectDb::open(cfg(&dir)).unwrap();
+        assert_eq!(
+            db.ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v19", 19, false)])
+                .unwrap(),
+            1
+        );
+        // The tombstone-hit flush moves K v19 into a segment that holds only K, and the delete
+        // then removes that segment whole.
+        assert_eq!(
+            db.ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v20_deleted", 20, true)])
+                .unwrap(),
+            1
+        );
+        assert!(names_for_trace(&db, k_tid).is_empty());
+    }
+
+    let db = TrajectDb::open(cfg(&dir)).unwrap();
+    assert_eq!(
+        db.ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v19", 19, false)])
+            .unwrap(),
+        0,
+        "a redelivered version older than the delete must stay rejected after reopen"
+    );
+    assert!(names_for_trace(&db, k_tid).is_empty());
+    assert_eq!(count_all(&db), 0);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tra426_reopen_before_checkpoint_rejects_redelivered_version_soft_deleted_in_segment() {
+    let dir = make_temp_dir("soft_deleted_floor");
+    let (k_tid, k_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (f_tid, f_sid) = (TraceId::new_random(), SpanId::new_random());
+    {
+        let db = TrajectDb::open(cfg(&dir)).unwrap();
+        assert_eq!(
+            db.ingest_spans_lww(vec![
+                lww_span(k_tid, k_sid, "k_v1", 1, false),
+                lww_span(f_tid, f_sid, "f_v1", 1, false),
+            ])
+            .unwrap(),
+            2
+        );
+        db.flush().unwrap();
+        // F keeps the segment alive, so the delete soft-deletes K in it (`.tdv`).
+        assert_eq!(
+            db.ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v2_deleted", 2, true)])
+                .unwrap(),
+            1
+        );
+    }
+
+    // Dropped without a flush: the K v2 tombstone is the only WAL record after the checkpoint.
+    let db = TrajectDb::open(cfg(&dir)).unwrap();
+    assert!(names_for_trace(&db, k_tid).is_empty());
+    assert_eq!(names_for_trace(&db, f_tid), vec!["f_v1".to_string()]);
+    assert_eq!(
+        db.ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v1", 1, false)])
+            .unwrap(),
+        0,
+        "a redelivered version soft-deleted in a segment must stay rejected after reopen"
+    );
+    assert!(names_for_trace(&db, k_tid).is_empty());
+    assert_eq!(count_all(&db), 1);
+    // The `.tdv` delete already hides K v1, so replay kept only K's watermark and no memtable
+    // copy: an identical tombstone retry is an idempotent duplicate (`[T0-3]`), as on a node that
+    // never reopened.
+    let last_lsn = db.stats().unwrap().last_lsn;
+    assert_eq!(
+        db.stats().unwrap().memtable_spans, 0,
+        "replay keeps no copy of a tombstone whose `.tdv` delete is applied"
+    );
+    assert_eq!(
+        db.ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v2_deleted", 2, true)])
+            .unwrap(),
+        0,
+        "an identical tombstone retry after the reopen is skipped"
+    );
+    assert_eq!(
+        db.stats().unwrap().last_lsn, last_lsn,
+        "a skipped retry logs no new frame"
+    );
+    assert!(names_for_trace(&db, k_tid).is_empty());
+    assert_eq!(names_for_trace(&db, f_tid), vec!["f_v1".to_string()]);
+    assert_eq!(count_all(&db), 1);
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tra426_rollup_created_after_plain_store_delete_counts_exactly_once_across_reopen() {
+    let dir = make_temp_dir("rollup_after_delete");
+    {
+        // No view exists while the delete runs.
+        let db = TrajectDb::open(cfg(&dir)).unwrap();
+        db.ingest_spans_lww(vec![rollup_span("000000000000000a", 5.0, 1, false)])
+            .expect("A v1");
+        db.ingest_spans_lww(vec![rollup_span("000000000000000b", 1.0, 1, false)])
+            .expect("B v1");
+        // The tombstone-hit flush writes one segment holding A and B, then soft-deletes B.
+        assert_eq!(
+            db.ingest_spans_lww(vec![rollup_span("000000000000000b", 0.0, 2, true)])
+                .expect("B v2 delete"),
+            1
+        );
+        assert_eq!(query_base_count_sum(&db), (1, 5.0));
+        // The backfill skips the deleted B.
+        db.query("CREATE ROLLUP VIEW per_min BUCKET 60s GROUP BY model METRICS COUNT, SUM(cost_usd)")
+            .expect("create per_min");
+        assert_eq!(query_rollup_count_sum(&db, "per_min"), (1, 5.0));
+    }
+
+    {
+        // Replay re-feeds the rows already in the segment to the rollup; the B v2 tombstone
+        // record that follows them must retract B again.
+        let db = TrajectDb::open(cfg(&dir)).unwrap();
+        assert_eq!(
+            query_rollup_count_sum(&db, "per_min"),
+            (1, 5.0),
+            "the rollup must not count the deleted B after reopen"
+        );
+        assert_eq!(query_base_count_sum(&db), (1, 5.0));
+        // An identical tombstone retry and a stale live B change nothing. The `.tdv` delete
+        // already hides B v1, so replay kept only B's watermark and no memtable copy: the retry
+        // is skipped as an idempotent duplicate, as on a node that never reopened.
+        assert_eq!(
+            db.ingest_spans_lww(vec![rollup_span("000000000000000b", 0.0, 2, true)])
+                .expect("B v2 delete retry"),
+            0,
+            "an identical tombstone retry after the reopen is skipped"
+        );
+        assert_eq!(
+            db.ingest_spans_lww(vec![rollup_span("000000000000000b", 1.0, 1, false)])
+                .expect("stale B v1"),
+            0
+        );
+        assert_eq!(query_rollup_count_sum(&db, "per_min"), (1, 5.0));
+        assert_eq!(query_base_count_sum(&db), (1, 5.0));
+    }
+
+    let db = TrajectDb::open(cfg(&dir)).unwrap();
+    assert_eq!(
+        query_rollup_count_sum(&db, "per_min"),
+        (1, 5.0),
+        "the rollup must still exclude the deleted B after a second reopen"
+    );
+    assert_eq!(query_base_count_sum(&db), (1, 5.0));
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tra426_reopen_stats_skip_replayed_tombstone_copy() {
+    let dir = make_temp_dir("stats_after_reopen");
+    let (k_tid, k_sid) = (TraceId::new_random(), SpanId::new_random());
+    let (f_tid, f_sid) = (TraceId::new_random(), SpanId::new_random());
+    {
+        let db = TrajectDb::open(cfg(&dir)).unwrap();
+        assert_eq!(
+            db.ingest_spans_lww(vec![
+                lww_span(k_tid, k_sid, "k_v1", 1, false),
+                lww_span(f_tid, f_sid, "f_v1", 1, false),
+            ])
+            .unwrap(),
+            2
+        );
+        db.flush().unwrap();
+        // F keeps the segment alive, so the delete soft-deletes K in it (`.tdv`) and logs the
+        // K v2 tombstone above the flushed LSN.
+        assert_eq!(
+            db.ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v2_deleted", 2, true)])
+                .unwrap(),
+            1
+        );
+        let st = db.stats().unwrap();
+        assert_eq!(st.total_spans, 1, "only F is a span after the delete");
+        assert_eq!(
+            st.total_traces, 1,
+            "only F's trace has a span after the delete"
+        );
+    }
+
+    // Dropped without a flush: replay restores K's watermark. The `.tdv` delete already hides
+    // K v1, so replay keeps no compact copy of the tombstone in the memtable.
+    let db = TrajectDb::open(cfg(&dir)).unwrap();
+    let st = db.stats().unwrap();
+    assert_eq!(
+        st.memtable_spans, 0,
+        "replay keeps no copy of a tombstone whose `.tdv` delete is applied"
+    );
+    assert_eq!(
+        st.total_spans, 1,
+        "a reopen must not count the replayed tombstone copy as a span"
+    );
+    assert_eq!(
+        st.total_traces, 1,
+        "a reopen must not count the fully deleted K trace"
+    );
+    assert_eq!(count_all(&db), 1);
+    assert_eq!(names_for_trace(&db, f_tid), vec!["f_v1".to_string()]);
+    assert!(names_for_trace(&db, k_tid).is_empty());
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tra426_stats_unchanged_across_reopen_flush_and_second_reopen() {
+    let dir = make_temp_dir("stats_after_reopen_flush");
+    // Shard 1 of a two-shard ring takes the migrated traces: the filtered stats path skips them.
+    let filter = RebalanceExcludeFilter::parse_header("1;128;0,1").expect("rebalance filter");
+    let routed_trace = |excluded: bool| loop {
+        let tid = TraceId::new_random();
+        if filter.should_exclude_trace_id(&tid) == excluded {
+            break tid;
+        }
+    };
+    let (k_tid, k_sid) = (routed_trace(false), SpanId::new_random());
+    let (f_tid, f_sid) = (routed_trace(false), SpanId::new_random());
+    let (e_tid, e_sid) = (routed_trace(true), SpanId::new_random());
+    // F and E are the live spans and K is deleted; the filter excludes only E's trace. A K
+    // tombstone row in the memtable or in a segment would raise every count below.
+    let check = |db: &TrajectDb, ctx: &str| {
+        let st = db.stats().unwrap();
+        assert_eq!(st.total_spans, 2, "{ctx}: F and E only");
+        assert_eq!(st.total_traces, 2, "{ctx}: no K trace");
+        let filtered = db.stats_with_rebalance_filter(Some(&filter)).unwrap();
+        assert_eq!(filtered.total_spans, 1, "{ctx}: F only");
+        assert_eq!(filtered.total_traces, 1, "{ctx}: F only");
+        assert_eq!(count_all(db), 2, "{ctx}");
+        assert_eq!(names_for_trace(db, f_tid), vec!["f_v1".to_string()], "{ctx}");
+        assert_eq!(names_for_trace(db, e_tid), vec!["e_v1".to_string()], "{ctx}");
+        assert!(names_for_trace(db, k_tid).is_empty(), "{ctx}: K must stay deleted");
+    };
+    {
+        let db = TrajectDb::open(cfg(&dir)).unwrap();
+        assert_eq!(
+            db.ingest_spans_lww(vec![
+                lww_span(k_tid, k_sid, "k_v1", 1, false),
+                lww_span(f_tid, f_sid, "f_v1", 1, false),
+                lww_span(e_tid, e_sid, "e_v1", 1, false),
+            ])
+            .unwrap(),
+            3
+        );
+        db.flush().unwrap();
+        // F and E keep the segment alive, so the delete soft-deletes K in it (`.tdv`) and logs
+        // the K v2 tombstone above the flushed LSN.
+        assert_eq!(
+            db.ingest_spans_lww(vec![lww_span(k_tid, k_sid, "k_v2_deleted", 2, true)])
+                .unwrap(),
+            1
+        );
+        check(&db, "after the delete");
+    }
+    {
+        // Dropped without a flush: replay restores K's watermark and keeps no memtable copy, so
+        // the flush below has no tombstone row to write into a segment.
+        let db = TrajectDb::open(cfg(&dir)).unwrap();
+        assert_eq!(
+            db.stats().unwrap().memtable_spans, 0,
+            "replay keeps no copy of a tombstone whose `.tdv` delete is applied"
+        );
+        check(&db, "reopened");
+        db.flush().unwrap();
+        check(&db, "reopened and flushed");
+    }
+    let db = TrajectDb::open(cfg(&dir)).unwrap();
+    check(&db, "reopened after the flush");
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

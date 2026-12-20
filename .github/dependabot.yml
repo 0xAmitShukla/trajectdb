@@ -13,7 +13,7 @@ updates:
           - "minor"
           - "patch"
     ignore:
-      # Pinned zero-CVE RustCrypto / TLS stack — upgrade deliberately as a coordinated set
+      # Pinned RustCrypto / TLS stack — upgrade deliberately as a coordinated set
       - dependency-name: "aes-gcm"
         update-types: ["version-update:semver-major"]
       - dependency-name: "hkdf"

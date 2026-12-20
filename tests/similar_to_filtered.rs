@@ -435,22 +435,26 @@ fn projecting_a_large_blob_does_not_change_the_on_demand_sketch() {
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
 
+/// A live span whose offloaded output reference has no stored payload has lost that payload: a
+/// purge removes the rows of the spans it erases. The ranking fails instead of returning without
+/// that candidate, and each failure is counted.
 #[test]
-fn missing_optional_sketch_input_does_not_abort_ranking() {
+fn missing_sketch_input_fails_the_ranking() {
     let (db, dir) = open();
     let mut missing = span("acme", "");
     missing.output_blob_ref = Some(trajectdb::Hash256([0x42; 32]));
     let best = span("acme", TEXT);
-    let expected = best.span_id.to_hex();
     db.ingest_spans(vec![best, missing])
         .expect("ingest with unavailable optional input");
     for source in ["spans", "spans AS s"] {
         let sql = format!("SELECT span_id FROM {source} WHERE SIMILAR_TO '{TEXT}' TOP 2");
-        let result = db
+        let err = db
             .query_as_role(&sql, READER)
-            .expect("rank remaining vectors");
-        assert_eq!(result.rows.len(), 1, "{sql}");
-        assert_eq!(result.rows[0][0].as_str(), Some(expected.as_str()), "{sql}");
+            .expect_err("a lost sketch input must fail the ranking, not shorten it");
+        assert!(
+            err.to_string().contains("sketch payload"),
+            "{sql}: the error must name the missing sketch payload: {err}"
+        );
     }
     let metrics = db.prometheus_metrics().expect("read sketch error count");
     assert!(
@@ -458,6 +462,36 @@ fn missing_optional_sketch_input_does_not_abort_ranking() {
             .lines()
             .any(|line| line == "trajectdb_sketch_input_errors_total 2")
     );
+    drop(db);
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}
+
+/// A payload that is missing although no purge erased it fails the query by default; with
+/// partial results allowed it is skipped and counted.
+#[test]
+fn missing_sketch_payload_fails_by_default_and_counts_as_a_partial_skip() {
+    use trajectdb::query::executor::SimilarToPartialScope;
+
+    let (db, dir) = open();
+    let mut missing = span("acme", "");
+    missing.output_blob_ref = Some(trajectdb::Hash256([0x43; 32]));
+    let best = span("acme", TEXT);
+    let expected = best.span_id.to_hex();
+    db.ingest_spans(vec![best, missing])
+        .expect("ingest with a missing optional input");
+    let sql = format!("SELECT span_id FROM spans WHERE SIMILAR_TO '{TEXT}' TOP 2");
+    let scope = SimilarToPartialScope::enter();
+    let partial = db
+        .query_as_role(&sql, READER)
+        .expect("rank with partial results allowed");
+    assert_eq!(scope.skipped(), 1, "a lost payload is skipped and counted");
+    drop(scope);
+    assert_eq!(partial.rows.len(), 1, "{sql}");
+    assert_eq!(partial.rows[0][0].as_str(), Some(expected.as_str()), "{sql}");
+    let err = db
+        .query_as_role(&sql, READER)
+        .expect_err("a lost payload fails the default ranking");
+    assert!(err.to_string().contains("sketch payload"), "{err}");
     drop(db);
     std::fs::remove_dir_all(dir).expect("cleanup");
 }

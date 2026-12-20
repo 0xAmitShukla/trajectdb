@@ -1635,6 +1635,18 @@ impl KeyRing {
         }
     }
 
+    /// True for a vault-only `KeyRing` (see [`Self::new_named_vault_only`]): no whole-database
+    /// master key was ever configured on it, so it can seal values only under its named keys.
+    /// Returns `false` once a master key is restored into it (for example by a TDE upgrade), for a
+    /// locked master `KeyRing` (see [`Self::is_master_locked`]), and if the internal lock is
+    /// poisoned. Read it at each use: clones share their state, so the answer can change.
+    pub fn is_vault_only(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| !g.master_configured && !g.keys.contains_key(&g.active_kid))
+            .unwrap_or(false)
+    }
+
     /// Return the total number of master key versions currently loaded (active + historical).
     pub fn master_key_count(&self) -> usize {
         self.inner.read().map(|g| g.keys.len()).unwrap_or(0)
@@ -2661,6 +2673,28 @@ fn decrypt_legacy_tae1(master_key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A vault-only ring is told apart from a locked master ring, and stops being vault-only for
+    /// every clone once a master key is restored into it.
+    #[test]
+    fn vault_only_ring_is_told_apart_from_a_locked_master() {
+        let vault = KeyRing::new_named_vault_only();
+        vault.register_named_key("column_key", [4; 32]).unwrap();
+        let clone = vault.clone();
+        assert!(vault.is_vault_only());
+        assert!(!vault.has_master_key() && !vault.is_master_locked());
+        vault.lock_and_zeroize().unwrap();
+        assert!(vault.is_vault_only(), "locking a vault-only ring keeps it vault-only");
+        vault.restore_master_key(1, [5; 32]).unwrap();
+        assert!(!clone.is_vault_only(), "a restored master key applies to every clone");
+        assert!(clone.has_master_key());
+
+        let master = KeyRing::new(1, [6; 32]);
+        assert!(!master.is_vault_only());
+        master.lock_and_zeroize().unwrap();
+        assert!(master.is_master_locked());
+        assert!(!master.is_vault_only(), "a locked master ring is not vault-only");
+    }
 
     #[test]
     fn tra16_concurrent_handles_cannot_use_staged_versions() {

@@ -14,7 +14,7 @@ Ordinary queries, persisted materialized views and streaming rollups can use dif
 | **`count(expr)`** | — | `Int64` | Exact count of rows where `expr` is not `NULL`. |
 | **`count(DISTINCT expr)`** | `uniqExact(expr)`, `uniq_exact(expr)` | `Int64` | Exact count of unique non-null values. In distributed queries, shards send their exact distinct keys and the coordinator takes their exact union. Memory grows with cardinality and queries can exceed the configured memory budget. |
 | **`uniq(expr)`** | `uniqCombined(expr)`, `uniqHLL12(expr)` | `Int64` | Approximate count using sparse and dense HyperLogLog++ sketches, mergeable across shards. |
-| **`sum(expr)`** | `sumOrNull(expr)` | `Nullable(Float64)` | Numeric sum over non-`NULL` numeric values (`NULL` if no non-`NULL` values). |
+| **`sum(expr)`** | `sumOrNull(expr)` | `Int64` or `Float64` (nullable) | Numeric sum over non-`NULL` values (`NULL` if none). Integer input is summed exactly and returned as `Int64`; a total outside the Int64 range is returned as `Float64` (ClickHouse wraps it). Aggregates over a join of custom tables can run on a vectorized join path that sums in Float64 and returns `Float64`, rounding values beyond 2^53; see [casts and arithmetic](../POSTGRES_CLICKHOUSE_PARITY.md). |
 | **`sumKahan(expr)`** | `sumKahanIf(expr, cond)` | `Float64` | Neumaier/Kahan compensated floating-point sum minimizing rounding error over millions of tiny costs/scores; distributed mergeable. |
 | **`avg(expr)`** | `avgOrNull(expr)` | `Nullable(Float64)` | Arithmetic mean over non-`NULL` numeric values (`NULL` on empty group). |
 | **`min(expr)`** | `minOrNull(expr)` | Same as input | Minimum non-`NULL` value (supports numeric, timestamp, boolean, string, and lexicographical `tuple(...)` columns; `NULL` on empty group). |
@@ -367,6 +367,10 @@ TrajectDB also supports **post-aggregate `arrayJoin(...)` expansion** (e.g., `SE
 Exact distinct and quantile queries can exhaust their memory budget. Review [precision by execution path](#precision-by-execution-path) before persisting results.
 
 On vectorized `spans` queries, `quantileExact`, `quantilesExact`, `p25` to `p99`, `median` and `PERCENTILE_DISC` keep every sample of a group and charge the budget as that group's sample buffer grows, with no fixed per-group sketch allowance. Exact functions over the same column share one buffer per group. `PERCENTILE_DISC` on an integer column keeps a separate `Int64` buffer. Ranks are selected in that buffer without copying it.
+
+Memory for an exact quantile grows with the number of values, as in ClickHouse `quantileExact`. Each kept value is 8 bytes (`Float64` or `Int64`), and the budget is charged for the buffer's capacity. An unfiltered integer column is appended at its exact size. Other inputs grow the buffer by doubling, so the charged capacity can reach twice the number of values. With the default 256 MiB query budget, one ungrouped exact quantile therefore holds at most 33,554,432 values, and only when nothing else in the query has reserved memory. Where the buffer grows by doubling, the step after 16,777,216 values needs the whole budget, so the practical limit there is 16,777,216 values. Past that point the query fails with a resource-exhausted error instead of returning an estimate. Raise `--max-query-memory-mb` or use `quantile` for an estimate over larger inputs.
+
+`quantileExact` and `quantilesExact` use the level as written: the rank is ClickHouse's `(size_t)(level * n)`, computed in binary floating point, or `n - 1` for a level of at least 1. A level above 1 is read as a percentage and divided by 100. Over no values `quantileExact` returns `NULL` and `quantilesExact` returns an array of `NULL` values; ClickHouse returns `nan` and zeros. Both return `Float64` for integer input; ClickHouse returns the input type.
 
 ## Not supported
 

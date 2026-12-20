@@ -6,7 +6,7 @@ You do **not** need to install any TrajectDB SDK to ingest, query, visualize, or
 
 ---
 
-## 1. Zero-SDK Adoption (Nothing to Install!)
+## 1. Zero-SDK Adoption (Nothing to Install)
 
 ### A. OpenTelemetry (OTLP/HTTP JSON or Protobuf)
 Point ANY existing OTel-instrumented service, LiveKit/Pipecat voice agent, LangGraph/CrewAI/OpenAI Agents SDK, or OTel Collector directly at TrajectDB:
@@ -53,7 +53,7 @@ curl -sS -X POST http://127.0.0.1:4318/ \
   -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
   --data "SELECT model, COUNT(*) AS calls, SUM(cost_usd) AS spend FROM spans GROUP BY model FORMAT JSONEachRow"
 
-# Zstd-compressed Apache Parquet v2 directly to disk for DuckDB / Spark / PyTorch!
+# Zstd-compressed Apache Parquet v2 directly to disk for DuckDB / Spark / PyTorch
 curl -sS -X POST http://127.0.0.1:4318/api/v1/export/parquet \
   -H "Authorization: Bearer $TRAJECTDB_API_KEY" \
   -H "Content-Type: application/json" \
@@ -64,16 +64,27 @@ curl -sS -X POST http://127.0.0.1:4318/api/v1/export/parquet \
 ### C. PostgreSQL Wire v3.0 (`psql`, Grafana, JDBC, `psycopg3`, `pgx`, DBeaver)
 The PostgreSQL listener is off by default on `trajectdb serve`. Start the server with `--pg-bind 127.0.0.1:5432` (`trajectdb quickstart` enables it on that address). With `sslmode=verify-full`, use a hostname that matches the server's TLS certificate. See [credentials by subcommand](interfaces/pgwire-and-flight-sql.md#credentials-by-subcommand) for the username and password rules.
 
-Connect using standard Postgres tooling over TLS 1.3 + `SCRAM-SHA-256`:
+The password is an API key, and the username is the role that owns that key. A `role:key` entry uses its role name. The first bare key is `admin` (also accepted as `postgres`, `trajectdb` or `root`), and later bare keys are `user_1`, `user_2` and so on. On `serve`, the password is checked with `SCRAM-SHA-256` and is not sent in cleartext.
+
+**Local server without TLS.** Use `sslmode=disable` against a loopback listener. The CI-tested example below assumes `TRAJECTDB_API_KEY` belongs to `ingestor`. Change both settings together if your key belongs to another role.
+
+<!-- test pg -->
+```bash
+PGPASSWORD="$TRAJECTDB_API_KEY" psql -X -v ON_ERROR_STOP=1 \
+  "host=127.0.0.1 port=5432 dbname=trajectdb user=ingestor sslmode=disable" \
+  -c "SELECT model, COUNT(*) AS calls FROM spans GROUP BY model"
+```
+
+**Server with TLS and API keys.** Run `./scripts/generate_compose_secrets.sh` from the repository root. It writes a local CA (`deploy/local-secrets/ca.crt`), a server certificate for `localhost` and `127.0.0.1`, and an `api-keys` file with one `admin:<key>` line. Start the server as in [Docker with TLS and API keys](getting-started/installation.md#docker-with-tls-and-api-keys), and add `--pg-bind 0.0.0.0:5432` to the `serve` flags and `-p 127.0.0.1:5432:5432` to `docker run`. Then connect with `sslmode=verify-full`. In production, use a certificate from your own CA and a hostname that matches it.
 
 <!-- illustrative -->
 ```bash
-PGPASSWORD="$TRAJECTDB_API_KEY" psql \
-  "host=127.0.0.1 port=5432 user=admin dbname=trajectdb sslmode=verify-full sslrootcert=ca.pem" \
+PGPASSWORD="$(cut -d: -f2 deploy/local-secrets/api-keys)" psql \
+  "host=127.0.0.1 port=5432 user=admin dbname=trajectdb sslmode=verify-full sslrootcert=deploy/local-secrets/ca.crt" \
   -c "SELECT agent_name, COUNT(*) AS spans, SUM(cost_usd) AS total_cost FROM spans GROUP BY agent_name;"
 ```
 
-### D. Streaming Apache Arrow IPC (PyArrow / DuckDB / Polars — No TrajectDB SDK Needed!)
+### D. Streaming Apache Arrow IPC (PyArrow / DuckDB / Polars, No TrajectDB SDK Needed)
 <!-- illustrative -->
 ```python
 import urllib.request, json, pyarrow.ipc as ipc
@@ -87,7 +98,7 @@ with urllib.request.urlopen(req) as resp:
     table = ipc.open_stream(resp).read_all()
 ```
 
-### E. Native MCP (Model Context Protocol) JSON-RPC 2.0 Server (Zero-SDK Agent Self-Improvement!)
+### E. Native MCP (Model Context Protocol) JSON-RPC 2.0 Server (Zero-SDK Agent Self-Improvement)
 Connect Claude, GPT, Gemini, or any custom Mem-Agent directly to `POST /mcp` with your API key:
 
 <!-- illustrative -->
@@ -105,11 +116,11 @@ Available MCP tools include `trajectdb_query_sql`, `trajectdb_recall_memory`, `t
 
 When you want persistent Keep-Alive pooling, automatic exponential backoff + jitter on `429`/`503`, `Idempotency-Key` protection, mTLS config, decorators, and deterministic PyTorch keyset iterators with **zero third-party dependencies**:
 
-- **Python:** [`sdk/python/trajectdb.py`](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb.py)
+- **Python:** [`sdk/python/trajectdb.py`](https://github.com/future-agi/trajectdb/blob/main/sdk/python/trajectdb.py). From a checkout, run `export PYTHONPATH="$PWD/sdk/python"` or, in a virtual environment, `python3 -m pip install -e sdk/python` first.
   <!-- illustrative -->
   ```python
   import os
-  from sdk.python.trajectdb import TrajectClient, TorchTrajectoryDataset
+  from trajectdb import TrajectClient, TorchTrajectoryDataset
 
   with TrajectClient(
       "https://trajectdb.internal:4318",
@@ -123,7 +134,7 @@ When you want persistent Keep-Alive pooling, automatic exponential backoff + jit
       # Select every keyset column: start_ns, span_id and trace_id by default
       ds = TorchTrajectoryDataset(client, "SELECT start_ns, span_id, trace_id, model FROM spans")
   ```
-- **TypeScript / Node 20+:** [`sdk/typescript/trajectdb.ts`](https://github.com/future-agi/trajectdb/blob/main/sdk/typescript/trajectdb.ts)
+- **TypeScript / Node.js 20+ (compiled dist/; 22.6+ for the .ts source):** [`sdk/typescript/trajectdb.ts`](https://github.com/future-agi/trajectdb/blob/main/sdk/typescript/trajectdb.ts)
 - **Go:** [`sdk/go/trajectdb.go`](https://github.com/future-agi/trajectdb/blob/main/sdk/go/trajectdb.go)
 
 ---

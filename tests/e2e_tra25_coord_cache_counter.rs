@@ -278,6 +278,10 @@ fn tra25_bench_200x_cache_hit_python_suite_passes() {
         "test_shard_hit_aborts",
         "test_offsetting_reset_aborts",
         "test_node_set_change_aborts",
+        "test_reads_query_cache_hits_with_zero_values_shown",
+        "test_absent_event_is_zero_but_failed_read_is_not",
+        "test_clickhouse_delta_is_none_when_unread_or_reset",
+        "test_per_query_windows_sum_and_fail_closed",
     ] {
         assert!(
             stderr.lines().any(|l| l.starts_with(&format!("{name} ("))),

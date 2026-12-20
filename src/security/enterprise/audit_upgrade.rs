@@ -12,7 +12,7 @@ fn check_archive(
     path: &Path,
     expected_count: u64,
     expected_head: &str,
-    tip: Option<&str>,
+    tip: Option<(&str, Option<u64>)>,
 ) -> Result<bool> {
     if expected_count == 0 || !fs::symlink_metadata(path)?.is_file() {
         return Err(invalid());
@@ -37,7 +37,9 @@ fn check_archive(
         {
             return Err(invalid());
         }
-        matched |= tip == Some(&event.entry_hash);
+        matched |= tip.is_some_and(|(h, c)| {
+            ct_str_eq(h, &event.entry_hash) && c.is_none_or(|c| c == event.seq)
+        });
         prev = event.entry_hash;
         line.clear();
     }
@@ -47,7 +49,11 @@ fn check_archive(
     Ok(matched)
 }
 
-pub(super) fn check_marker(ledger: &Path, event: &AuditEvent, tip: Option<&str>) -> Result<bool> {
+pub(super) fn check_marker(
+    ledger: &Path,
+    event: &AuditEvent,
+    tip: Option<(&str, Option<u64>)>,
+) -> Result<bool> {
     let link = json::parse(&event.resource).map_err(|_| invalid())?;
     let archive = link
         .get("archive")

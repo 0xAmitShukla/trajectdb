@@ -14,7 +14,7 @@ Use a matching [release binary](../getting-started/installation.md) for local ev
 
 ## What is the license and how do I get packages? {#license}
 
-The repository includes the [Apache License](https://github.com/future-agi/trajectdb/blob/main/LICENSE). Each GitHub release attaches prebuilt binaries, and the release workflow pushes a container image. Install the SDKs from a checkout or, for Go, with `go get`. See [release artifacts and SDKs](../getting-started/access.md), including what to check if a download fails.
+The repository includes the [Apache License](https://github.com/future-agi/trajectdb/blob/main/LICENSE). Each GitHub release attaches prebuilt binaries, and the release workflow pushes a container image. Releases built by the current workflow also attach the Python SDK wheel and sdist. Install the Python SDK from a checkout or from that wheel, the TypeScript SDK from a checkout and the Go SDK with `go get`. See [release artifacts and SDKs](../getting-started/access.md), including what to check if a download fails.
 
 ## How mature are the features? {#maturity}
 

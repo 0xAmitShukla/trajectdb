@@ -1,6 +1,7 @@
 {
   "schema_version": "200x_report_v1",
   "generated_at_utc": "2026-12-13T15:01:38Z",
+  "label_note": "The TrajectDB label and the 200x scaling-curve note were edited by hand after the run to drop a shard count the harness hard-coded; this run recorded no coordinator shard count. No measured value was changed.",
   "hardware_spec": "GCP n2d-standard-32 (32 vCPU AMD EPYC 7B13, 125 GiB RAM, Local SSD)",
   "dataset_meta": {
     "total_spans": 1000000,
@@ -58,7 +59,7 @@
   "targets": {
     "traject_hot": {
       "target": "traject_hot",
-      "label": "TrajectDB Hot SSD (8-Shard)",
+      "label": "TrajectDB Hot SSD",
       "measured_at_utc": "2026-12-13T15:01:35Z",
       "uncached": true,
       "query_cache_hits_delta": {
@@ -1167,7 +1168,7 @@
     "measured_storage": {
       "traject_hot": {
         "target": "traject_hot",
-        "label": "TrajectDB Hot SSD (8-Shard)",
+        "label": "TrajectDB Hot SSD",
         "raw_gb": 2.76,
         "stored_gb": 3.315,
         "local_ssd_gb": 3.315,
@@ -1485,7 +1486,7 @@
         "traject_ratio": 0.83,
         "traject_hot_p50_ms": 2.88,
         "traject_cold_p50_ms": null,
-        "notes": "8-shard Multi-Agent + 20 Monster Traces (250k spans/trace) vs ClickHouse Hot & Cold"
+        "notes": "Multi-Agent + 20 Monster Traces (250k spans/trace) vs ClickHouse Hot & Cold"
       },
       {
         "scale": "10 TB Raw",

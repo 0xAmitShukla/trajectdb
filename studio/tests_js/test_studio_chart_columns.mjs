@@ -208,7 +208,33 @@ try {
   assert.equal(info.yLabel, "big_calls");
   assert.equal(info.title, `north: ${BIG}`, `Check 4c: expected north: ${BIG}, got ${info.title}`);
 
-  // Check 2: fresh page, set X = latency_ms, then run qC (latency_ms absent) -> X falls back to region ('north').
+  // Check 2: fresh page, run qA, set X = latency_ms, then run qB (region, latency_ms). The bar
+  // label is the value of the column shown as selected in Label (X), never a row number. With a
+  // stale X position (index 2 of a 2-column result) the old page labelled the bar "0" while the
+  // dropdown showed region.
+  await loadFresh();
+  await page.eval(`document.querySelector('[data-rv="chart"]').click(); true`);
+  await runSql(qA);
+  await page.eval(`
+    const opt = [...document.querySelectorAll('#ch-x option')].find(o => o.textContent === 'latency_ms');
+    document.getElementById('ch-x').value = opt.value;
+    document.getElementById('ch-x').dispatchEvent(new Event('change'));
+    true
+  `);
+  await runSql(qB);
+  info = await chartInfo();
+  const qBRow = { region: "north", latency_ms: 72 };
+  assert.ok(info.xLabel in qBRow, `Check 2: Label (X) shows ${info.xLabel}, not a qB column`);
+  assert.equal(info.xLabel, "latency_ms", "Check 2: X stays bound to latency_ms by name");
+  assert.equal(
+    info.title,
+    `${qBRow[info.xLabel]}: 72`,
+    `Check 2: bar label must be the ${info.xLabel} value, got ${info.title}`,
+  );
+  // Check 4 across the X change: the selected Y option names the plotted column.
+  assert.equal(info.yLabel, "latency_ms");
+
+  // Check 2 (fallback): fresh page, set X = latency_ms, then run qC (latency_ms absent) -> X falls back to region ('north').
   await loadFresh();
   await page.eval(`document.querySelector('[data-rv="chart"]').click(); true`);
   await runSql(qA);

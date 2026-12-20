@@ -37,6 +37,7 @@ pub mod nvme_cache_ring;
 pub mod object_store;
 pub mod relations;
 pub mod scrubber;
+pub mod seen_store;
 #[cfg(feature = "full")]
 pub mod spatial_4d;
 pub(crate) mod span_winners;

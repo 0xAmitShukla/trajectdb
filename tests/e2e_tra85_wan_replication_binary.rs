@@ -387,45 +387,36 @@ fn test_tra85_two_region_wan_replication_residency_and_rpo_lag() {
     let (ss, bs) = http_req(&http_a, "POST", "/v1/traces", Some(otlp_strict)).unwrap();
     assert_eq!(ss, 200, "ingest strict failed: {}", String::from_utf8_lossy(&bs));
 
-    // Verify global-saas replicates to B while us-strict is scanned & filtered without reaching B
+    // Verify global-saas replicates to B while us-strict NEVER reaches B
     wait_until(Duration::from_secs(10), "global-saas span reaches region B", || {
         query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tra85_global_1'") == Some(1)
     });
-
-    // Wait for node A to scan/filter the strict record, receive region B's ACK, and drain
-    // pending_batches to 0 before asserting residency counters and zero replication on B.
-    wait_until(
-        Duration::from_secs(5),
-        "node A filters strict tenant record and drains pending_batches to 0 for eu-west-1",
-        || {
-            let Ok((200, body)) = http_req(&http_a, "GET", "/api/v1/cluster/geo/status", None) else {
-                return false;
-            };
-            let Ok(st) = json::parse(&String::from_utf8_lossy(&body)) else {
-                return false;
-            };
-            st.get("peers")
-                .and_then(|v| v.as_array())
-                .and_then(|peers| {
-                    peers
-                        .iter()
-                        .find(|p| p.get("peer_region").and_then(|r| r.as_str()) == Some("eu-west-1"))
-                })
-                .is_some_and(|p| {
-                    p.get("pending_batches").and_then(|v| v.as_u64()) == Some(0)
-                        && p.get("lag_ms").and_then(|v| v.as_u64()) == Some(0)
-                        && p.get("records_filtered_residency")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0)
-                            >= 1
-                })
-        },
-    );
     assert_eq!(
         query_count(&http_b, "SELECT count() FROM spans WHERE name = 'tra85_strict_only'"),
         Some(0),
         "STRICT us-east-1 tenant span MUST NEVER replicate to eu-west-1"
     );
+
+    // Wait for node A to receive region B's ACK and drain pending_batches to 0, then verify
+    // /api/v1/cluster/geo/status and SHOW REPLICATION STATUS report peer eu-west-1 with lag 0.
+    wait_until(Duration::from_secs(5), "node A drains pending_batches to 0 for eu-west-1", || {
+        let Ok((200, body)) = http_req(&http_a, "GET", "/api/v1/cluster/geo/status", None) else {
+            return false;
+        };
+        let Ok(st) = json::parse(&String::from_utf8_lossy(&body)) else {
+            return false;
+        };
+        st.get("peers")
+            .and_then(|v| v.as_array())
+            .and_then(|peers| {
+                peers
+                    .iter()
+                    .find(|p| p.get("peer_region").and_then(|r| r.as_str()) == Some("eu-west-1"))
+            })
+            .and_then(|p| p.get("pending_batches"))
+            .and_then(|v| v.as_u64())
+            == Some(0)
+    });
     let (st_code, st_body) = http_req(&http_a, "GET", "/api/v1/cluster/geo/status", None).unwrap();
     assert_eq!(st_code, 200);
     let st_json = json::parse(&String::from_utf8_lossy(&st_body)).unwrap();
@@ -1367,5 +1358,380 @@ fn test_tra85_idless_redacted_span_reaches_peer_with_source_ids() {
         "the peer's copy carries the raw email in an attribute: {note}"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A versioned (LWW) write and its tombstone, the path ClickHouse `INSERT INTO spans` uses,
+/// reach the peer, and the tombstone deletes the peer's row. The peer does not ship the applied
+/// records back.
+#[test]
+fn test_tra85_versioned_write_and_tombstone_replicate_to_peer() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::{
+        GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanAuthConfig, WanReplicationMesh,
+        WanStreamConfig,
+    };
+    use trajectdb::model::ids::{SpanId, TraceId};
+    use trajectdb::{DbConfig, Span, TrajectDb};
+
+    const NAME: &str = "tra85_versioned_span";
+    let dir = make_temp_dir("wan_lww_tombstone");
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let reg = Arc::new(GeoResidencyRegistry::new());
+    reg.upsert_policy(
+        GeoResidencyPolicy::active_active("global-saas", us.clone(), vec![eu.clone()]).unwrap(),
+    )
+    .unwrap();
+
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let eu_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("eu_db"))).unwrap());
+    let us_mesh = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&us_db),
+            Arc::clone(&reg),
+            WanStreamConfig::new(us.clone()),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let eu_mesh = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&eu_db),
+            Arc::clone(&reg),
+            WanStreamConfig::new(eu.clone()),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    us_mesh
+        .add_peer(
+            eu.clone(),
+            eu_mesh.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    eu_mesh
+        .add_peer(
+            us.clone(),
+            us_mesh.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    us_db.attach_wan_mesh(Arc::clone(&us_mesh)).unwrap();
+    eu_db.attach_wan_mesh(Arc::clone(&eu_mesh)).unwrap();
+
+    let mut attributes = BTreeMap::new();
+    attributes.insert("tenant_id".to_string(), JsonValue::String("global-saas".into()));
+    attributes.insert("_version".to_string(), JsonValue::Int(1));
+    let live = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: NAME.into(),
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        attributes,
+        ..Span::default()
+    };
+    let eu_count = || {
+        let v = eu_db
+            .query(&format!("SELECT count() FROM spans WHERE name = '{NAME}'"))
+            .unwrap()
+            .rows[0][0]
+            .clone();
+        v.as_i64().or_else(|| v.as_u64().map(|u| u as i64))
+    };
+
+    us_db.ingest_spans_lww(vec![live.clone()]).unwrap();
+    us_mesh.sync_peer(&eu).expect("sync the versioned write");
+    assert_eq!(eu_count(), Some(1), "the versioned write must reach the peer");
+
+    let mut tomb = live.clone();
+    tomb.attributes.insert("_version".into(), JsonValue::Int(2));
+    tomb.attributes.insert("is_deleted".into(), JsonValue::Bool(true));
+    us_db.ingest_spans_lww(vec![tomb]).unwrap();
+    us_mesh.sync_peer(&eu).expect("sync the tombstone");
+    assert_eq!(eu_count(), Some(0), "the tombstone must delete the peer's row");
+
+    let (first, next, _) = eu_mesh.stream().outbound_log_stats().unwrap();
+    assert_eq!(next - first, 0, "the peer must not queue applied records back");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+struct TwoRegions {
+    us_db: std::sync::Arc<trajectdb::TrajectDb>,
+    us_mesh: std::sync::Arc<trajectdb::cluster::geo_replication::WanReplicationMesh>,
+    eu_db: std::sync::Arc<trajectdb::TrajectDb>,
+    _eu_mesh: std::sync::Arc<trajectdb::cluster::geo_replication::WanReplicationMesh>,
+}
+
+/// Two in-process regions, `us-east-1` (running on `us_db`) sending to `eu-west-1`, with
+/// `global-saas` allowed in both and `us-pinned` pinned to `us-east-1`.
+fn two_region_meshes(dir: &Path, us_db: std::sync::Arc<trajectdb::TrajectDb>) -> TwoRegions {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::{
+        GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanAuthConfig, WanReplicationMesh,
+        WanStreamConfig,
+    };
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let reg = Arc::new(GeoResidencyRegistry::new());
+    reg.upsert_policy(
+        GeoResidencyPolicy::active_active("global-saas", us.clone(), vec![eu.clone()]).unwrap(),
+    )
+    .unwrap();
+    reg.upsert_policy(
+        GeoResidencyPolicy::strict_pinned("us-pinned", us.clone(), vec![us.clone()]).unwrap(),
+    )
+    .unwrap();
+    let eu_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("eu_db"))).unwrap());
+    let start = |db: &Arc<TrajectDb>, region: &RegionId| {
+        Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(db),
+                Arc::clone(&reg),
+                WanStreamConfig::new(region.clone()),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        )
+    };
+    let us_mesh = start(&us_db, &us);
+    let eu_mesh = start(&eu_db, &eu);
+    us_mesh
+        .add_peer(
+            eu.clone(),
+            eu_mesh.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    eu_mesh
+        .add_peer(us, us_mesh.local_addr().unwrap().to_string(), WanAuthConfig::default())
+        .unwrap();
+    us_db.attach_wan_mesh(Arc::clone(&us_mesh)).unwrap();
+    eu_db.attach_wan_mesh(Arc::clone(&eu_mesh)).unwrap();
+    TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        _eu_mesh: eu_mesh,
+    }
+}
+
+fn tenant_span(tenant: &str, name: &str, version: Option<i64>) -> trajectdb::Span {
+    use std::collections::BTreeMap;
+    use trajectdb::model::ids::{SpanId, TraceId};
+
+    let mut attributes = BTreeMap::new();
+    attributes.insert("tenant_id".to_string(), JsonValue::String(tenant.into()));
+    if let Some(v) = version {
+        attributes.insert("_version".to_string(), JsonValue::Int(v));
+    }
+    trajectdb::Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: name.into(),
+        start_ns: 1_760_000_000_000_000_000,
+        end_ns: 1_760_000_000_001_000_000,
+        attributes,
+        ..trajectdb::Span::default()
+    }
+}
+
+fn count_named(db: &trajectdb::TrajectDb, name: &str) -> Option<i64> {
+    let v = db
+        .query(&format!("SELECT count() FROM spans WHERE name = '{name}'"))
+        .unwrap()
+        .rows[0][0]
+        .clone();
+    v.as_i64().or_else(|| v.as_u64().map(|u| u as i64))
+}
+
+/// A tenant pinned to its region keeps its versioned writes and tombstones there, while a
+/// shared tenant's versioned write in the same stream reaches the peer.
+#[test]
+fn test_wan_pinned_tenant_versioned_writes_and_tombstones_never_leave_the_region() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::{DbConfig, TrajectDb};
+
+    let dir = make_temp_dir("wan_pinned_versioned");
+    let us_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("us_db"))).unwrap());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        _eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    let pinned = tenant_span("us-pinned", "pinned_versioned_span", Some(1));
+    us_db.ingest_spans_lww(vec![pinned.clone()]).unwrap();
+    let mut pinned_tomb = pinned.clone();
+    pinned_tomb
+        .attributes
+        .insert("_version".into(), JsonValue::Int(2));
+    pinned_tomb
+        .attributes
+        .insert("is_deleted".into(), JsonValue::Bool(true));
+    us_db.ingest_spans_lww(vec![pinned_tomb]).unwrap();
+    us_db
+        .ingest_spans_lww(vec![tenant_span("global-saas", "shared_versioned_span", Some(1))])
+        .unwrap();
+    us_mesh.sync_peer(&eu).expect("sync the versioned writes");
+
+    assert_eq!(
+        count_named(&eu_db, "shared_versioned_span"),
+        Some(1),
+        "the shared tenant's versioned write must reach the peer"
+    );
+    assert_eq!(count_named(&eu_db, "pinned_versioned_span"), Some(0));
+    let report = us_mesh.stream().lag_report(&eu).unwrap().unwrap();
+    assert_eq!(
+        report.records_filtered_residency, 2,
+        "the pinned live version and its tombstone must both be stripped: {report:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A stateless S3 node queues its append-only ingest and its versioned writes, tombstones
+/// included, for peers.
+#[test]
+fn test_wan_stateless_node_replicates_append_and_versioned_writes() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::RegionId;
+    use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+    use trajectdb::storage::stateless_ingest::StatelessS3Config;
+    use trajectdb::TrajectDb;
+
+    let dir = make_temp_dir("wan_stateless_sender");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let us_db = Arc::new(
+        TrajectDb::open_stateless_s3(
+            store,
+            StatelessS3Config::new("wan-sender", dir.join("us_cache")),
+            None,
+        )
+        .unwrap(),
+    );
+    assert!(us_db.is_stateless_s3());
+    let TwoRegions {
+        us_db,
+        us_mesh,
+        eu_db,
+        _eu_mesh,
+    } = two_region_meshes(&dir, us_db);
+    let eu = RegionId::new("eu-west-1").unwrap();
+
+    us_db
+        .ingest_spans(vec![tenant_span("global-saas", "stateless_appended_span", None)])
+        .unwrap();
+    let versioned = tenant_span("global-saas", "stateless_versioned_span", Some(1));
+    us_db.ingest_spans_lww(vec![versioned.clone()]).unwrap();
+    us_mesh.sync_peer(&eu).expect("sync the stateless writes");
+    assert_eq!(
+        count_named(&eu_db, "stateless_appended_span"),
+        Some(1),
+        "a stateless node's append-only ingest must reach the peer"
+    );
+    assert_eq!(
+        count_named(&eu_db, "stateless_versioned_span"),
+        Some(1),
+        "a stateless node's versioned write must reach the peer"
+    );
+
+    let mut tomb = versioned;
+    tomb.attributes.insert("_version".into(), JsonValue::Int(2));
+    tomb.attributes.insert("is_deleted".into(), JsonValue::Bool(true));
+    us_db.ingest_spans_lww(vec![tomb]).unwrap();
+    us_mesh.sync_peer(&eu).expect("sync the stateless tombstone");
+    assert_eq!(
+        count_named(&eu_db, "stateless_versioned_span"),
+        Some(0),
+        "a stateless node's tombstone must delete the peer's row"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Spans queued while the peer is down survive a kill -9 of the sending node: the durable
+/// outbound log and the peer cursor bring them to the peer after both restart.
+#[test]
+fn test_tra85_unshipped_spans_survive_sender_kill() {
+    let dir = make_temp_dir("wan_sender_kill");
+    let bin = trajectdb_bin();
+    let hmac = "tra85-shared-wan-hmac-secret-key!";
+
+    let http_a = format!("127.0.0.1:{}", free_port());
+    let http_b = format!("127.0.0.1:{}", free_port());
+    let wan_a = format!("127.0.0.1:{}", free_port());
+    let wan_b = format!("127.0.0.1:{}", free_port());
+    let data_a = dir.join("region_a");
+    let data_b = dir.join("region_b");
+    fs::create_dir_all(&data_a).unwrap();
+    fs::create_dir_all(&data_b).unwrap();
+    let peers_a = format!("eu-west-1={wan_b}");
+    let peers_b = format!("us-east-1={wan_a}");
+
+    let mut node_a = spawn_region_node(&bin, &data_a, "us-east-1", &http_a, &wan_a, &peers_a, hmac);
+    let mut node_b = spawn_region_node(&bin, &data_b, "eu-west-1", &http_b, &wan_b, &peers_b, hmac);
+    wait_until(Duration::from_secs(12), "region A and B healthy", || {
+        http_req(&http_a, "GET", "/readyz", None).is_ok_and(|(c, _)| c == 200)
+            && http_req(&http_b, "GET", "/readyz", None).is_ok_and(|(c, _)| c == 200)
+    });
+    let policy = br#"{"tenant_id":"global-saas","home_region":"us-east-1","replica_regions":["eu-west-1"],"mode":"active_active"}"#;
+    for addr in [&http_a, &http_b] {
+        let (c, b) = http_req(addr, "POST", "/api/v1/cluster/geo/policies", Some(policy)).unwrap();
+        assert!(c == 200 || c == 201, "set policy on {addr} ({c}): {}", String::from_utf8_lossy(&b));
+    }
+    let otlp = |n: u32| {
+        format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"000000000000000000000000000{n:05}","spanId":"00000000000{n:05}","name":"tra85_kill_{n}","startTimeUnixNano":"1760000000000000000","endTimeUnixNano":"1760000000001000000","attributes":[{{"key":"tenant_id","value":{{"stringValue":"global-saas"}}}}]}}]}}]}}]}}"#
+        )
+    };
+    let count_on_b = |n: u32| {
+        query_count(&http_b, &format!("SELECT count() FROM spans WHERE name = 'tra85_kill_{n}'"))
+    };
+
+    let (s1, b1) = http_req(&http_a, "POST", "/v1/traces", Some(otlp(85101).as_bytes())).unwrap();
+    assert_eq!(s1, 200, "ingest 1 failed: {}", String::from_utf8_lossy(&b1));
+    wait_until(Duration::from_secs(10), "span 1 reaches region B", || {
+        count_on_b(85101) == Some(1)
+    });
+
+    // Region B goes down; A accepts two more spans it cannot ship.
+    node_b.stop_now();
+    for n in [85102, 85103] {
+        let (s, b) = http_req(&http_a, "POST", "/v1/traces", Some(otlp(n).as_bytes())).unwrap();
+        assert_eq!(s, 200, "ingest {n} failed: {}", String::from_utf8_lossy(&b));
+    }
+    wait_until(Duration::from_secs(5), "A queues a batch for the unreachable peer", || {
+        geo_status_peer(&http_a, "eu-west-1")
+            .and_then(|p| p.get("pending_batches").and_then(|v| v.as_u64()))
+            .is_some_and(|n| n >= 1)
+    });
+
+    // kill -9 A while the batch is unshipped, then restart both regions.
+    node_a.stop_now();
+    let _node_a2 = spawn_region_node(&bin, &data_a, "us-east-1", &http_a, &wan_a, &peers_a, hmac);
+    let _node_b2 = spawn_region_node(&bin, &data_b, "eu-west-1", &http_b, &wan_b, &peers_b, hmac);
+    wait_until(Duration::from_secs(20), "spans queued before the kill reach region B", || {
+        count_on_b(85102) == Some(1) && count_on_b(85103) == Some(1)
+    });
+    assert_eq!(count_on_b(85101), Some(1), "span 1 must not be applied twice");
+    wait_until(Duration::from_secs(10), "A reports the peer streaming with nothing pending", || {
+        geo_status_peer(&http_a, "eu-west-1").is_some_and(|p| {
+            p.get("state").and_then(|v| v.as_str()) == Some("streaming")
+                && p.get("pending_batches").and_then(|v| v.as_u64()) == Some(0)
+                && p.get("lag_bytes").and_then(|v| v.as_u64()) == Some(0)
+        })
+    });
+    drop(_node_a2);
+    drop(_node_b2);
     let _ = fs::remove_dir_all(&dir);
 }

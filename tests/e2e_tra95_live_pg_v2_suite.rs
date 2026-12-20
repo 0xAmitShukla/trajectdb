@@ -236,7 +236,7 @@ fn require_or_spawn_pg(root: &Path, test_name: &str) -> Option<LivePg15> {
     match LivePg15::try_spawn(root) {
         Some(pg) => Some(pg),
         None => {
-            if std::env::var("TDB_REQUIRE_LIVE_PG").as_deref() == Ok("1") {
+            if crate::require::strict_var(crate::require::Capability::LivePg).is_some() {
                 panic!(
                     "TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable for {test_name}"
                 );
@@ -343,6 +343,13 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
         INSERT INTO public.events_p1 SELECT g, 'p1_' || g FROM generate_series(1, 10) g;
         INSERT INTO public.events_p2 SELECT 100 + g, 'p2_' || g FROM generate_series(1, 10) g;
         INSERT INTO public.events_p3 SELECT 200 + g, 'p3_' || g FROM generate_series(1, 10) g;
+        ALTER TABLE public.events_p3 ADD CONSTRAINT events_p3_payload_key UNIQUE (payload);
+        -- Starts empty, so `events` still holds 30 rows after the snapshot. Its foreign key
+        -- makes `TRUNCATE public.events_p3 CASCADE` truncate it too.
+        CREATE TABLE public.events_c3 (
+            id BIGINT PRIMARY KEY,
+            payload TEXT NOT NULL REFERENCES public.events_p3 (payload)
+        );
 
         CREATE TABLE public.dlq_src (id BIGINT PRIMARY KEY, note TEXT NOT NULL, payload TEXT NOT NULL);
         ALTER TABLE public.dlq_src ALTER COLUMN payload SET STORAGE EXTERNAL;
@@ -353,6 +360,7 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
             public.events_p1,
             public.events_p2,
             public.events_p3,
+            public.events_c3,
             public.dlq_src;
         "#,
     );
@@ -366,7 +374,8 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let ck_path = dir.join("tra95.pgcd");
     let metrics_port = free_port();
-    let route_spec = "public.events_p1=events,public.events_p2=events,public.events_p3=events";
+    let route_spec = "public.events_p1=events,public.events_p2=events,public.events_p3=events,\
+                      public.events_c3=events";
 
     let spawn_mirror = |mport: u16| -> Child {
         Command::new(bin)
@@ -472,6 +481,132 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
         },
     );
 
+    // 3c. A TRUNCATE supersedes the changes its own transaction made to the truncated source
+    //     before it, on the shared destination too, while sibling sources keep theirs.
+    let events_ids = || -> Vec<i64> {
+        db.query("SELECT id FROM events FINAL WHERE _peerdb_is_deleted = 0 ORDER BY id")
+            .ok()
+            .map(|r| {
+                r.rows
+                    .iter()
+                    .filter_map(|row| row.first().and_then(JsonValue::as_i64))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let with = |extra: &[i64], p2: bool| -> Vec<i64> {
+        let mut ids: Vec<i64> = extra.to_vec();
+        if p2 {
+            ids.extend(101..=110);
+        }
+        ids.extend(201..=210);
+        ids.sort_unstable();
+        ids
+    };
+    let mirror_counter = |name: &str| -> u64 {
+        http_get_text(metrics_port, "/metrics")
+            .and_then(|m| prom_metric_value(&m, name))
+            .unwrap_or(0)
+    };
+    // The fourth field marks the case that must be streamed in progress by PostgreSQL (this
+    // server runs with `logical_decoding_work_mem = 64kB` and the mirror requests streaming) and
+    // spilled to disk by the mirror (over `--tx-spill-threshold-mb 1`).
+    let same_tx_cases: [(&str, &str, Vec<i64>, bool); 7] = [
+        (
+            "INSERT then TRUNCATE: the inserted row is gone, siblings intact",
+            "BEGIN; INSERT INTO public.events_p1 VALUES (11, 'x'); \
+             TRUNCATE public.events_p1; COMMIT;",
+            with(&[], true),
+            false,
+        ),
+        (
+            "INSERT, TRUNCATE, INSERT: only the row inserted after the TRUNCATE survives",
+            "BEGIN; INSERT INTO public.events_p1 VALUES (11, 'x'); TRUNCATE public.events_p1; \
+             INSERT INTO public.events_p1 VALUES (12, 'y'); COMMIT;",
+            with(&[12], true),
+            false,
+        ),
+        (
+            "UPDATE of an existing row then TRUNCATE: the row is gone",
+            "BEGIN; UPDATE public.events_p1 SET payload = 'u' WHERE id = 12; \
+             TRUNCATE public.events_p1; COMMIT;",
+            with(&[], true),
+            false,
+        ),
+        (
+            "TRUNCATE rolled back to a savepoint supersedes nothing",
+            "BEGIN; INSERT INTO public.events_p1 VALUES (11, 'x'); SAVEPOINT s; \
+             TRUNCATE public.events_p1; ROLLBACK TO SAVEPOINT s; COMMIT;",
+            with(&[11], true),
+            false,
+        ),
+        (
+            "streamed in-progress transaction spilled to disk (over the 1 MiB spill threshold) \
+             then TRUNCATE",
+            // Hex payloads do not compress, so the decoded changes exceed both limits.
+            "BEGIN; INSERT INTO public.events_p1 SELECT 1000 + g, \
+             (SELECT string_agg(md5(g::text || '_' || k::text), '') FROM generate_series(1, 40) k) \
+             FROM generate_series(1, 1000) g; TRUNCATE public.events_p1; \
+             INSERT INTO public.events_p1 VALUES (12, 'y'); COMMIT;",
+            with(&[12], true),
+            true,
+        ),
+        (
+            "one TRUNCATE listing two sources sets a barrier for each",
+            "BEGIN; INSERT INTO public.events_p2 VALUES (111, 'w'); \
+             TRUNCATE public.events_p1, public.events_p2; \
+             INSERT INTO public.events_p2 VALUES (112, 'v'); COMMIT;",
+            with(&[112], false),
+            false,
+        ),
+        (
+            "TRUNCATE ... CASCADE supersedes the earlier changes to every routed relation it lists",
+            "BEGIN; INSERT INTO public.events_c3 VALUES (301, 'p3_1'); \
+             TRUNCATE public.events_p3 CASCADE; \
+             INSERT INTO public.events_p3 VALUES (212, 'p3_new'); COMMIT;",
+            vec![112, 212],
+            false,
+        ),
+    ];
+    for (desc, sql, expected, streamed_and_spilled) in same_tx_cases {
+        let spills_before = mirror_counter("trajectdb_pg_mirror_tx_spills_total");
+        let streamed_before = mirror_counter("trajectdb_pg_mirror_streamed_tx_committed_total");
+        pg.exec(sql);
+        wait_until(Duration::from_secs(30), desc, || events_ids() == expected);
+        if streamed_and_spilled {
+            // Both counters rise before the transaction's rows are applied.
+            let spills = mirror_counter("trajectdb_pg_mirror_tx_spills_total");
+            let streamed = mirror_counter("trajectdb_pg_mirror_streamed_tx_committed_total");
+            assert!(
+                spills > spills_before,
+                "{desc}: the transaction must spill to disk (tx_spills_total {spills_before} -> \
+                 {spills})"
+            );
+            assert!(
+                streamed > streamed_before,
+                "{desc}: the transaction must arrive streamed in progress \
+                 (streamed_tx_committed_total {streamed_before} -> {streamed})"
+            );
+        }
+    }
+    // Restore the three sources to their original 30 rows for the later steps.
+    pg.exec(
+        "BEGIN; DELETE FROM public.events_p2 WHERE id = 112; \
+         DELETE FROM public.events_p3 WHERE id = 212; \
+         INSERT INTO public.events_p1 SELECT g, 'p1_restored' FROM generate_series(1, 10) g; \
+         INSERT INTO public.events_p2 SELECT 100 + g, 'p2_' || g FROM generate_series(1, 10) g; \
+         INSERT INTO public.events_p3 SELECT 200 + g, 'p3_' || g FROM generate_series(1, 10) g; \
+         COMMIT;",
+    );
+    wait_until(
+        Duration::from_secs(20),
+        "shared destination restored to 30 rows after the same-transaction TRUNCATE cases",
+        || events_ids().len() == 30,
+    );
+    // Baseline for step 4: every spill from the cases above was counted before their rows were
+    // applied, so a further increase below comes from the step 4 transaction.
+    let spills_before_step4 = mirror_counter("trajectdb_pg_mirror_tx_spills_total");
+
     // 4. Trigger large streamed TX (>1 MiB -> spills to disk) + unchanged-TOAST UPDATE on big_docs!
     pg.exec(
         r#"
@@ -499,13 +634,16 @@ fn test_01_live_pg_shipped_binary_v2_streaming_2pc_spill_parallel_heartbeat_dlq_
                 .ok()
                 .and_then(|r| r.rows.first().and_then(|row| row.first()).cloned())
                 == Some(JsonValue::Int(3));
-            spills > 0 && hbs > 0 && st3
+            spills > spills_before_step4 && hbs > 0 && st3
         },
     );
     let m_phase1 = http_get_text(metrics_port, "/metrics").unwrap();
+    let spills_after_step4 =
+        prom_metric_value(&m_phase1, "trajectdb_pg_mirror_tx_spills_total").unwrap_or(0);
     assert!(
-        prom_metric_value(&m_phase1, "trajectdb_pg_mirror_tx_spills_total").unwrap_or(0) > 0,
-        "expected tx_spills_total > 0"
+        spills_after_step4 > spills_before_step4,
+        "expected the big_docs transaction to spill: tx_spills_total {spills_before_step4} -> \
+         {spills_after_step4}"
     );
     assert!(
         prom_metric_value(&m_phase1, "trajectdb_pg_mirror_heartbeats_received_total").unwrap_or(0)

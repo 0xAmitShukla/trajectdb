@@ -546,24 +546,6 @@ impl Parser<'_> {
         ))
     }
 
-    fn parse_optional_branch_clause(&mut self) -> Result<(Option<crate::storage::iceberg_catalog::IcebergReadTarget>, Option<String>)> {
-        if self.peek_kw("AS") && self.peek_kw_at(1, "OF") && self.peek_kw_at(2, "BRANCH") {
-            self.advance(); // AS
-            self.advance(); // OF
-            self.advance(); // BRANCH
-            let b = self.expect_str_or_ident()?;
-            crate::storage::branching::validate_branch_name(&b)?;
-            return Ok((None, Some(b)));
-        }
-        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
-            self.advance(); // BRANCH
-            let b = self.expect_str_or_ident()?;
-            crate::storage::branching::validate_branch_name(&b)?;
-            return Ok((None, Some(b)));
-        }
-        Ok((self.parse_optional_time_travel()?, None))
-    }
-
     fn expect_bounded_usize(&mut self, label: &str, min: usize, max: usize) -> Result<usize> {
         let neg = if matches!(self.peek(), Token::Minus) {
             self.advance();
@@ -929,6 +911,7 @@ impl Parser<'_> {
             }
             let mut final_modifier = false;
             let mut deduplicate = false;
+            let mut cleanup = false;
             loop {
                 if self.eat_kw("FINAL") {
                     final_modifier = true;
@@ -937,6 +920,8 @@ impl Parser<'_> {
                     if self.eat_kw("BY") {
                         let _ = self.parse_key_list()?;
                     }
+                } else if self.eat_kw("CLEANUP") {
+                    cleanup = true;
                 } else {
                     break;
                 }
@@ -949,6 +934,7 @@ impl Parser<'_> {
                 table,
                 final_modifier,
                 deduplicate,
+                cleanup,
             });
         }
         if self.eat_kw("CHECK") {
@@ -997,12 +983,6 @@ impl Parser<'_> {
         if self.eat_kw("INSERT") {
             self.expect_kw("INTO")?;
             let (database, table) = self.parse_db_and_table_ident()?;
-            let mut branch: Option<String> = None;
-            if self.eat_kw("BRANCH") {
-                let b = self.expect_str_or_ident()?;
-                crate::storage::branching::validate_branch_name(&b)?;
-                branch = Some(b);
-            }
             let mut columns = Vec::new();
             if matches!(self.peek(), Token::LParen) {
                 self.advance();
@@ -1043,17 +1023,11 @@ impl Parser<'_> {
                     break;
                 }
             }
-            if branch.is_none() && self.eat_kw("BRANCH") {
-                let b = self.expect_str_or_ident()?;
-                crate::storage::branching::validate_branch_name(&b)?;
-                branch = Some(b);
-            }
             return Ok(Statement::InsertInto {
                 database,
                 table,
                 columns,
                 values,
-                branch,
             });
         }
         if self.eat_kw("UPDATE") {
@@ -1716,10 +1690,16 @@ impl Parser<'_> {
                         )))
                     }
                 };
+                let base_backup = if self.eat_kw("BASE") {
+                    Some(self.expect_str_or_ident()?)
+                } else {
+                    None
+                };
                 return Ok(Statement::RestorePitr {
                     source_dir,
                     target_dir,
                     target_lsn,
+                    base_backup,
                 });
             }
             let _ = self.eat_kw("FROM");
@@ -2817,31 +2797,23 @@ impl Parser<'_> {
             from_alias,
             from_column_aliases,
             time_travel,
-            branch,
         ) = if has_from {
             let (tbl, raw) = self.parse_table_ref_with_raw()?;
             let mut is_final = self.eat_kw("FINAL");
-            let (mut time_travel, mut branch) = self.parse_optional_branch_clause()?;
+            let mut time_travel = self.parse_optional_time_travel()?;
             let alias = self.parse_optional_alias()?;
             let col_aliases = if alias.is_some() {
                 self.parse_optional_column_aliases()?
             } else {
                 Vec::new()
             };
-            if time_travel.is_none() && branch.is_none() {
-                let (tt, br) = self.parse_optional_branch_clause()?;
-                time_travel = tt;
-                branch = br;
-            } else if branch.is_none() && self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
-                self.advance();
-                let b = self.expect_str_or_ident()?;
-                crate::storage::branching::validate_branch_name(&b)?;
-                branch = Some(b);
+            if time_travel.is_none() {
+                time_travel = self.parse_optional_time_travel()?;
             }
             if self.eat_kw("FINAL") {
                 is_final = true;
             }
-            (tbl, raw, is_final, alias, col_aliases, time_travel, branch)
+            (tbl, raw, is_final, alias, col_aliases, time_travel)
         } else {
             (
                 TableRef::MaterializedView("__dual__".into()),
@@ -2849,7 +2821,6 @@ impl Parser<'_> {
                 false,
                 None,
                 Vec::new(),
-                None,
                 None,
             )
         };
@@ -3215,7 +3186,6 @@ impl Parser<'_> {
             from_alias,
             from_column_aliases,
             time_travel,
-            branch,
             joins,
             array_joins,
             sample,
@@ -3470,7 +3440,6 @@ impl Parser<'_> {
                         from_alias: None,
                         from_column_aliases: Vec::new(),
                         time_travel: None,
-                        branch: None,
                         joins: Vec::new(),
                         array_joins: Vec::new(),
                         sample: None,
@@ -3578,9 +3547,6 @@ impl Parser<'_> {
                 || self.peek_kw_at(1, "ANTI")
                 || self.peek_kw_at(1, "ASOF"))
         {
-            return Ok(None);
-        }
-        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
             return Ok(None);
         }
         if let Token::Ident(s) = self.peek()
@@ -3838,7 +3804,6 @@ impl Parser<'_> {
                                 from_alias: None,
                                 from_column_aliases: Vec::new(),
                                 time_travel: None,
-                                branch: None,
                                 joins: Vec::new(),
                                 array_joins: Vec::new(),
                                 sample: None,
@@ -6912,9 +6877,13 @@ impl Parser<'_> {
                 if let (Expr::Column(col), Expr::Literal(Literal::Str(key))) = (&expr, &idx_expr)
                     && is_attr_map_column(col)
                 {
+                    // Keep the written column name: a custom table may have its own `Map`
+                    // column of that name, which the executor then reads instead.
+                    let written = col.rsplit('.').next().unwrap_or(col).to_string();
                     expr = Expr::JsonExtract {
                         column: normalize_map_column(col),
                         path: key.clone(),
+                        source_column: SubscriptSource(Some(written), SubscriptForm::Subscript),
                     };
                 } else {
                     expr = Expr::Function {
@@ -7800,10 +7769,17 @@ impl Parser<'_> {
                             (&args[0], &args[1])
                         && is_attr_map_column(col)
                     {
+                        // Keep the written column name, marked as the `mapContains` form: a
+                        // custom table may have its own `Map` column of that name.
+                        let written = col.rsplit('.').next().unwrap_or(col).to_string();
                         return Ok(Expr::IsNull {
                             expr: Box::new(Expr::JsonExtract {
                                 column: normalize_map_column(col),
                                 path: key.clone(),
+                                source_column: SubscriptSource(
+                                    Some(written),
+                                    SubscriptForm::MapContains,
+                                ),
                             }),
                             negated: true,
                         });
@@ -7860,6 +7836,7 @@ impl Parser<'_> {
                         let extracted = Expr::JsonExtract {
                             column: col_resolved,
                             path: json_path,
+                            source_column: SubscriptSource::default(),
                         };
                         return Ok(Expr::Cast {
                             expr: Box::new(extracted),
@@ -7897,6 +7874,7 @@ impl Parser<'_> {
                     return Ok(Expr::JsonExtract {
                         column: normalize_map_column(&full_name),
                         path,
+                        source_column: SubscriptSource::default(),
                     });
                 }
                 Ok(Expr::Column(full_name))
@@ -8024,10 +8002,11 @@ fn normalize_map_column(full_name: &str) -> String {
     full_name.to_string()
 }
 
-fn expr_to_group_label(expr: &Expr) -> String {
+/// The `GROUP BY` / `ORDER BY` label the parser stores next to `expr`.
+pub(crate) fn expr_to_group_label(expr: &Expr) -> String {
     match expr {
         Expr::Column(c) => c.clone(),
-        Expr::JsonExtract { column, path } => format!("{column}->{path}"),
+        Expr::JsonExtract { column, path, .. } => format!("{column}->{path}"),
         Expr::Literal(Literal::Int(i)) => i.to_string(),
         Expr::Literal(Literal::Str(s)) => s.clone(),
         Expr::Function { name, args } => {
@@ -8313,7 +8292,7 @@ fn extract_drift_literal_value(expr: Expr) -> Result<String> {
 pub(crate) fn expr_display_name(expr: &Expr) -> String {
     match expr {
         Expr::Column(c) => c.clone(),
-        Expr::JsonExtract { column, path } => format!("{column}->'{path}'"),
+        Expr::JsonExtract { column, path, .. } => format!("{column}->'{path}'"),
         Expr::Function { name, .. } => name.to_ascii_lowercase(),
         Expr::Cast { expr, target_type } => format!("CAST({} AS {target_type})", expr_display_name(expr)),
         other => format!("{other:?}"),

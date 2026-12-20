@@ -5,8 +5,9 @@ Generates synthetic TPC-H-schema tables (`region`, `nation`, `supplier`, `part`,
 `orders`, `lineitem` — 7 tables; excludes `partsupp`) at 1/10 of `dbgen` row counts per scale
 factor (`--sf 0.1` -> ~60k lineitems, `--sf 1.0` -> ~600k lineitems; NOT `dbgen`), loads
 identical rows into TrajectDB, DuckDB (optional), and ClickHouse (optional), runs an 8-query
-synthetic subset (Q1, Q3, Q5, Q6, Q10, Q12, Q14, Q19 — NOT the full 22-query official TPC-H
-suite in `examples/tpch_bench.rs`), and verifies numerical parity.
+synthetic subset (Q1, Q3, Q5, Q6, Q10, Q12, Q14, Q19 — NOT the full 22-query suite derived from
+TPC-H in `examples/tpch_bench.rs`), and verifies numerical parity. Results are derived from TPC-H
+and are not comparable to published TPC-H results.
 
 Usage:
   python3 benchmarks/tpch/run_tpch.py \\

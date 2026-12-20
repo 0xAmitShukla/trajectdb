@@ -92,9 +92,16 @@ pub const MAX_PG_RELATION_COLUMNS: usize = 4096;
 /// Hard cap on HTTP sink response body bytes (64 MiB, aligned with `MAX_PG_WIRE_FRAME_BYTES`
 /// so unchanged-TOAST hydration queries can return large TOAST blobs cleanly).
 pub const MAX_SINK_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Largest accepted `max_copy_row_bytes` (128 MiB of COPY wire text). A copied row is held in
+/// memory several times while it is decoded and inserted, and the local sink's custom-table WAL
+/// frame holds at most 128 MiB, so larger rows could not be stored even if they were read.
+pub const MAX_PG_COPY_ROW_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 /// Durable checkpoint file magic header (`PGCD01`).
 pub const PG_CDC_CHECKPOINT_MAGIC: &[u8; 6] = b"PGCD01";
 const PG_CDC_CHECKPOINT_AAD: &[u8] = b"trajectdb.streaming.pg_cdc.v1";
+/// Sealed halt marker magic (`PGHL01`), stored next to the checkpoint as `<checkpoint>.halt`.
+pub const PG_CDC_HALT_MAGIC: &[u8; 6] = b"PGHL01";
+const PG_CDC_HALT_AAD: &[u8] = b"trajectdb.streaming.pg_cdc.halt.v1";
 /// Spill-to-disk transaction frame magic (`PGSP`).
 const PG_CDC_SPILL_MAGIC: &[u8; 4] = b"PGSP";
 const PG_CDC_SPILL_AAD: &[u8] = b"trajectdb.streaming.pg_cdc.spill.v1";
@@ -224,6 +231,44 @@ impl PgCdcCompatColumns {
     }
 }
 
+fn validate_pg_cdc_metadata_names<'a>(
+    schema: &str,
+    pg_table: &str,
+    columns: impl IntoIterator<Item = &'a str>,
+    compat: PgCdcCompatColumns,
+) -> Result<()> {
+    let reserved = [compat.version_col(), compat.is_deleted_col(), compat.synced_at_col()];
+    if let Some(name) = columns.into_iter().find(|name| reserved.contains(name)) {
+        let mode = match compat {
+            PgCdcCompatColumns::PeerDb => "PeerDB",
+            PgCdcCompatColumns::Native => "native",
+        };
+        return Err(DbError::InvalidArgument(format!(
+            "PostgreSQL table '{schema}.{pg_table}' has source column '{name}', which is reserved for {mode} pg-mirror metadata; rename the source column and restart; if it was added after the table was copied, also leave the table out with --tables or rebuild the mirror into a clean destination (see the PostgreSQL CDC guide)"
+        )));
+    }
+    Ok(())
+}
+
+/// Restrict catalog queries to real, non-dropped attributes without excluding generated columns.
+/// Generated source columns still occupy names in the snapshot target and must be checked against
+/// the CDC metadata names before any writes begin.
+fn pg_cdc_attribute_predicate(schema: &str, pg_table: &str) -> String {
+    format!(
+        "n.nspname = '{schema}' AND c.relname = '{pg_table}' AND a.attnum > 0 AND NOT a.attisdropped",
+        schema = schema,
+        pg_table = pg_table
+    )
+}
+
+fn pg_cdc_attribute_query(schema: &str, pg_table: &str, projection: &str) -> String {
+    format!(
+        "SELECT {projection} FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid JOIN pg_namespace n ON c.relnamespace = n.oid WHERE {predicate} ORDER BY a.attnum",
+        projection = projection,
+        predicate = pg_cdc_attribute_predicate(schema, pg_table),
+    )
+}
+
 /// Configuration for [`PgMirrorRunner`].
 #[derive(Clone)]
 pub struct PgMirrorConfig {
@@ -293,8 +338,8 @@ pub struct PgMirrorConfig {
     /// `public.events_2026_01` into unified TrajectDB table `events`). Several overridden sources
     /// may share one destination only with identical columns and keys, and their key values must
     /// never overlap (the destination has no per-source column). A `TRUNCATE` of one source of a
-    /// shared destination tombstones only rows absent from every sibling source (rows that the
-    /// same transaction upserted before the `TRUNCATE` are not removed), and any re-copy
+    /// shared destination tombstones only rows absent from every sibling source, and supersedes
+    /// the changes the same transaction made to that source before it, and any re-copy
     /// of a source that already wrote to a shared destination fails closed (`TRA-6`/`TRA-154`).
     pub table_route_overrides: BTreeMap<String, String>,
     /// Number of concurrent `EXPORT_SNAPSHOT` `CTID`-range `COPY` workers (default `1`).
@@ -338,6 +383,14 @@ pub struct PgMirrorConfig {
     /// from it. A GET error other than not-found, or an object that fails size, integrity or
     /// decryption checks, makes them return that error.
     pub checkpoint_object_store: Option<(Arc<dyn ObjectStore>, String)>,
+    /// Largest `COPY ... TO STDOUT` row, in wire bytes, that the initial copy and late-table
+    /// backfills accept (default 64 MiB, at most 128 MiB). Hex-encoded `bytea` takes about two
+    /// wire bytes per stored byte. Streamed WAL changes keep the fixed 64 MiB message limit, and
+    /// the HTTP sink keeps its own 64 MiB request limit.
+    pub max_copy_row_bytes: usize,
+    /// Delete the halt marker (`<checkpoint>.halt` and its Object Store copy) before the first
+    /// session, so a mirror stopped by a row it could not copy starts again (default `false`).
+    pub clear_halt: bool,
 }
 
 impl std::fmt::Debug for PgMirrorConfig {
@@ -417,6 +470,8 @@ impl PgMirrorConfig {
             rebootstrap: false,
             key_ring: None,
             checkpoint_object_store: None,
+            max_copy_row_bytes: MAX_PG_COPY_LINE_BYTES,
+            clear_halt: false,
         }
     }
 
@@ -531,6 +586,26 @@ impl PgMirrorConfig {
             return Err(DbError::InvalidArgument(
                 "--rebootstrap (unused replacement slot) and --allow-rebootstrap-on-missing-checkpoint (drop the existing slot) are conflicting rebootstrap modes; pass only one".into(),
             ));
+        }
+        if self.max_copy_row_bytes < 1024 * 1024
+            || self.max_copy_row_bytes > MAX_PG_COPY_ROW_LIMIT_BYTES
+        {
+            return Err(DbError::InvalidArgument(format!(
+                "max_copy_row_bytes must be 1 MiB..=128 MiB, got {} bytes",
+                self.max_copy_row_bytes
+            )));
+        }
+        // Each parallel snapshot worker holds its current row several times (wire frame, line
+        // buffer, parsed fields, JSON value, encoded WAL batch), so a raised row limit times the
+        // worker count could exceed the process memory limit. Above the default limit, copy with
+        // one worker.
+        if self.snapshot_parallelism > 1 && self.max_copy_row_bytes > MAX_PG_COPY_LINE_BYTES {
+            return Err(DbError::InvalidArgument(format!(
+                "max_copy_row_bytes above {} needs snapshot_parallelism 1, got {} bytes with snapshot_parallelism {}",
+                format_copy_row_limit(MAX_PG_COPY_LINE_BYTES),
+                self.max_copy_row_bytes,
+                self.snapshot_parallelism
+            )));
         }
         Ok(())
     }
@@ -1087,6 +1162,299 @@ pub fn snapshot_cdc_version(consistent_lsn: u64) -> i64 {
         .min(i64::MAX as u64) as i64
 }
 
+/// Number of versions above a checkpoint position that drift repairs of one destination table
+/// may use while the checkpoint stays at that position:
+/// `confirmed_flush_lsn + 1 ..= confirmed_flush_lsn + 16`. Each destination table has its own
+/// window, because versions are only compared between rows of the same table.
+///
+/// Every PostgreSQL WAL record starts with a 24-byte header (`SizeOfXLogRecord`).
+/// `confirmed_flush_lsn` is set to a record boundary (a commit, abort or prepare end, the
+/// walsender position sent in a keepalive, or the slot's consistent point), or to one byte before
+/// the start of a held `PREPARE` record. A commit that is not yet applied therefore ends at least
+/// 24 bytes after it, so its version, and its `TRUNCATE` tombstones one below that version, stay
+/// above every repair version.
+pub const PG_CDC_HEAL_VERSION_WINDOW: i64 = 16;
+
+/// Size of the PostgreSQL WAL record header (`SizeOfXLogRecord`): no WAL record is smaller.
+const PG_WAL_RECORD_HEADER_BYTES: i64 = 24;
+
+// A `TRUNCATE` tombstone of the next commit (its end LSN minus one) must stay above the window.
+const _: () = assert!(PG_CDC_HEAL_VERSION_WINDOW < PG_WAL_RECORD_HEADER_BYTES - 1);
+
+/// Version for the next drift repair of one destination table at checkpoint position
+/// `confirmed_flush_lsn`: one above `prior`, the highest version an earlier repair of that table
+/// at this position used, and at least `confirmed_flush_lsn + 1`. Refuses once the table's repair
+/// window above the position is used up.
+fn next_heal_repair_version(confirmed_flush_lsn: u64, prior: Option<i64>) -> Result<i64> {
+    let base = deterministic_cdc_version(confirmed_flush_lsn);
+    let ceiling = base.saturating_add(PG_CDC_HEAL_VERSION_WINDOW);
+    let next = match prior {
+        Some(v) if v > base => v.saturating_add(1),
+        _ => base.saturating_add(1),
+    };
+    if next > ceiling {
+        return Err(DbError::InvalidArgument(format!(
+            "drift repair refused: the {PG_CDC_HEAL_VERSION_WINDOW} repair versions above checkpoint position {} are used up for this destination table; resume the mirror so the checkpoint advances, then verify and repair again",
+            format_pg_lsn(confirmed_flush_lsn)
+        )));
+    }
+    Ok(next)
+}
+
+/// Magic of the drift-repair record (`PGHR01`), kept beside the checkpoint file and, when an
+/// object store is configured, beside the checkpoint object.
+const PG_CDC_HEAL_RECORD_MAGIC: &[u8; 6] = b"PGHR01";
+const PG_CDC_HEAL_RECORD_AAD: &[u8] = b"trajectdb.streaming.pg_cdc.heal.v1";
+/// Upper bound on the size of a drift-repair record. A record holds one entry per destination
+/// table repaired at the current checkpoint position.
+const MAX_PG_CDC_HEAL_RECORD_BYTES: usize = 16 * 1024 * 1024;
+/// Minimum gap between two writes of the drift-repair record object by one process, so a repair
+/// of many tables stays within per-object write limits (GCS allows about one write per second
+/// to one object).
+const HEAL_RECORD_REMOTE_PUT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Highest repair version used for each destination table at one checkpoint position.
+type HealVersions = BTreeMap<String, i64>;
+
+/// Path of the drift-repair record for the checkpoint at `checkpoint_path`: the checkpoint file
+/// name with `.heal` appended, in the same directory.
+fn heal_record_path(checkpoint_path: &Path) -> PathBuf {
+    let mut name = checkpoint_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("pg_cdc"));
+    name.push(".heal");
+    checkpoint_path.with_file_name(name)
+}
+
+/// Object key of the drift-repair record for the checkpoint object `checkpoint_key`: the key
+/// with `.heal` appended.
+fn heal_record_object_key(checkpoint_key: &str) -> String {
+    format!("{checkpoint_key}.heal")
+}
+
+/// Repair versions in a decoded record payload for `slot` at checkpoint position
+/// `confirmed_flush_lsn`. A record for another slot or another position gives an empty map.
+/// A malformed payload is an error.
+fn parse_heal_record_payload(
+    payload: &[u8],
+    slot: &str,
+    confirmed_flush_lsn: u64,
+) -> std::result::Result<HealVersions, String> {
+    let text = std::str::from_utf8(payload).map_err(|e| e.to_string())?;
+    let v = json::parse(text).map_err(|e| e.to_string())?;
+    let stored_slot = v.get("slot").and_then(|x| x.as_str());
+    let stored_lsn = v.get("confirmed_flush_lsn").and_then(|x| x.as_i64());
+    let tables = v.get("tables").and_then(|x| x.as_object());
+    let (Some(stored_slot), Some(stored_lsn), Some(tables)) = (stored_slot, stored_lsn, tables)
+    else {
+        return Err("missing field".to_string());
+    };
+    let mut versions = HealVersions::new();
+    for (table, version) in tables {
+        let Some(version) = version.as_i64() else {
+            return Err(format!("the version recorded for '{table}' is not an integer"));
+        };
+        versions.insert(table.clone(), version);
+    }
+    if stored_slot != slot || stored_lsn != deterministic_cdc_version(confirmed_flush_lsn) {
+        return Ok(HealVersions::new());
+    }
+    Ok(versions)
+}
+
+/// Repair versions recorded at `record_path` for `slot` at checkpoint position
+/// `confirmed_flush_lsn`, by destination table. A missing file, or a record for another slot or
+/// another position, gives an empty map. An unreadable record is an error, so a repair never
+/// reuses a version.
+fn load_heal_record(
+    record_path: &Path,
+    slot: &str,
+    key_ring: Option<&KeyRing>,
+    confirmed_flush_lsn: u64,
+) -> Result<HealVersions> {
+    if !record_path.try_exists()? {
+        return Ok(HealVersions::new());
+    }
+    let unreadable = |detail: String| {
+        DbError::Corruption(format!(
+            "drift repair record '{}' is unreadable ({detail}); a mirror using this checkpoint path deletes an unreadable record when its checkpoint advances, so resume the mirror until the checkpoint advances (or delete the file yourself once the checkpoint has advanced past the last repair), then verify and repair again",
+            record_path.display()
+        ))
+    };
+    let payload = load_sealed_envelope(
+        record_path,
+        PG_CDC_HEAL_RECORD_MAGIC,
+        PG_CDC_HEAL_RECORD_AAD,
+        key_ring,
+        MAX_PG_CDC_HEAL_RECORD_BYTES,
+    )
+    .map_err(|e| unreadable(e.to_string()))?;
+    parse_heal_record_payload(&payload, slot, confirmed_flush_lsn).map_err(unreadable)
+}
+
+/// Repair versions in the record object `key` of `store` for `slot` at checkpoint position
+/// `confirmed_flush_lsn`, by destination table. A missing object gives an empty map. Any other
+/// read error, and an unreadable record, is an error, so a repair never reuses a version.
+fn load_remote_heal_record(
+    store: &dyn ObjectStore,
+    key: &str,
+    slot: &str,
+    key_ring: Option<&KeyRing>,
+    confirmed_flush_lsn: u64,
+) -> Result<HealVersions> {
+    let raw = match store.get(key) {
+        Ok(raw) => raw,
+        Err(DbError::NotFound(_)) => return Ok(HealVersions::new()),
+        Err(e) => return Err(e),
+    };
+    let unreadable = |detail: String| {
+        DbError::Corruption(format!(
+            "drift repair record object '{key}' is unreadable ({detail}); once the checkpoint has advanced past the last repair, delete the object, then verify and repair again"
+        ))
+    };
+    if raw.len() > MAX_PG_CDC_HEAL_RECORD_BYTES {
+        return Err(unreadable(format!(
+            "{} bytes, above the {MAX_PG_CDC_HEAL_RECORD_BYTES}-byte limit",
+            raw.len()
+        )));
+    }
+    let payload = crate::streaming::decode_sealed_envelope(
+        &raw,
+        PG_CDC_HEAL_RECORD_MAGIC,
+        PG_CDC_HEAL_RECORD_AAD,
+        key_ring,
+    )
+    .map_err(|e| unreadable(e.to_string()))?;
+    parse_heal_record_payload(&payload, slot, confirmed_flush_lsn).map_err(unreadable)
+}
+
+/// Payload of a drift-repair record holding `versions` for `slot` at checkpoint position
+/// `confirmed_flush_lsn`.
+fn heal_record_payload(slot: &str, confirmed_flush_lsn: u64, versions: &HealVersions) -> String {
+    let tables: BTreeMap<String, JsonValue> = versions
+        .iter()
+        .map(|(table, version)| (table.clone(), JsonValue::Int(*version)))
+        .collect();
+    let mut obj: BTreeMap<String, JsonValue> = BTreeMap::new();
+    obj.insert("slot".to_string(), JsonValue::String(slot.to_string()));
+    obj.insert(
+        "confirmed_flush_lsn".to_string(),
+        JsonValue::Int(deterministic_cdc_version(confirmed_flush_lsn)),
+    );
+    obj.insert("tables".to_string(), JsonValue::Object(tables));
+    JsonValue::Object(obj).to_canonical_string()
+}
+
+/// Durably record `versions` as the highest repair versions used, by destination table, for
+/// `slot` at checkpoint position `confirmed_flush_lsn` (sealed with `key_ring` when one is
+/// configured).
+fn save_heal_record(
+    record_path: &Path,
+    slot: &str,
+    key_ring: Option<&KeyRing>,
+    confirmed_flush_lsn: u64,
+    versions: &HealVersions,
+) -> Result<()> {
+    let payload = heal_record_payload(slot, confirmed_flush_lsn, versions);
+    save_sealed_envelope(
+        record_path,
+        PG_CDC_HEAL_RECORD_MAGIC,
+        PG_CDC_HEAL_RECORD_AAD,
+        payload.as_bytes(),
+        key_ring,
+        false,
+    )
+}
+
+/// Write the drift-repair record object `key` of `store`, with the same content and sealing as
+/// [`save_heal_record`].
+fn save_remote_heal_record(
+    store: &dyn ObjectStore,
+    key: &str,
+    slot: &str,
+    key_ring: Option<&KeyRing>,
+    confirmed_flush_lsn: u64,
+    versions: &HealVersions,
+) -> Result<()> {
+    let payload = heal_record_payload(slot, confirmed_flush_lsn, versions);
+    let sealed = crate::streaming::encode_sealed_envelope(
+        PG_CDC_HEAL_RECORD_MAGIC,
+        PG_CDC_HEAL_RECORD_AAD,
+        payload.as_bytes(),
+        key_ring,
+        false,
+    )?;
+    store.put(key, &sealed)
+}
+
+/// Delete the drift-repair record at `record_path` when `key_ring` cannot read it. The mirror
+/// calls this when its checkpoint advances: a record is only used at the checkpoint position it
+/// names, and an unreadable one would otherwise block every later repair. A readable record is
+/// kept; repairs at a new position ignore it. Returns `true` when a record was deleted.
+fn remove_unreadable_heal_record(record_path: &Path, key_ring: Option<&KeyRing>) -> Result<bool> {
+    if !record_path.try_exists()? {
+        return Ok(false);
+    }
+    let readable = load_sealed_envelope(
+        record_path,
+        PG_CDC_HEAL_RECORD_MAGIC,
+        PG_CDC_HEAL_RECORD_AAD,
+        key_ring,
+        MAX_PG_CDC_HEAL_RECORD_BYTES,
+    )
+    .ok()
+    .is_some_and(|payload| parse_heal_record_payload(&payload, "", 0).is_ok());
+    if readable {
+        return Ok(false);
+    }
+    match std::fs::remove_file(record_path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(DbError::Io(e)),
+    }
+}
+
+/// Drift-repair state of one replication slot, shared by the repairs that run in this process.
+/// A repair holds its lock from before it reloads the checkpoint until its rows are written, so
+/// repairs of one slot run one at a time and claim versions in the order they read PostgreSQL.
+#[derive(Default)]
+struct HealSlotState {
+    /// When this process last wrote the slot's drift-repair record object.
+    last_remote_record_put: Option<Instant>,
+}
+
+/// Drift-repair state by replication slot name.
+type HealSlotStates = HashMap<String, Arc<Mutex<HealSlotState>>>;
+
+static HEAL_SLOT_STATES: LazyLock<Mutex<HealSlotStates>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The drift-repair state of `slot` in this process.
+fn heal_slot_state(slot: &str) -> Arc<Mutex<HealSlotState>> {
+    let mut states = HEAL_SLOT_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(states.entry(slot.to_string()).or_default())
+}
+
+/// Parse a stored version cell: an integer, or an integer in a numeric string. Anything else is
+/// an error, so a repair never silently starts at the bottom of its version window.
+fn stored_version_cell(
+    target_table: &str,
+    version_col: &str,
+    cell: Option<&JsonValue>,
+) -> Result<i64> {
+    let parsed = match cell {
+        Some(JsonValue::Int(i)) => Some(*i),
+        Some(JsonValue::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    parsed.ok_or_else(|| {
+        DbError::Storage(format!(
+            "stored `{version_col}` value in '{target_table}' is not an integer: {cell:?}"
+        ))
+    })
+}
+
 fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -1279,25 +1647,16 @@ fn b64_decode(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// PBKDF2-HMAC-SHA256 (RFC 2898) producing a 32-byte key for `SCRAM-SHA-256`.
+/// PBKDF2-HMAC-SHA256 (RFC 2898) producing a 32-byte key for `SCRAM-SHA-256`. The server's
+/// iteration count is bounded before any work, then the key is derived with the crate-wide
+/// [`crate::crypto::blake3::pbkdf2_hmac_sha256`] (`ring::pbkdf2` in full builds).
 fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> Result<[u8; 32]> {
     if iterations == 0 || iterations > 1_000_000 {
         return Err(DbError::InvalidArgument(format!(
             "SCRAM-SHA-256 iteration count {iterations} out of bounds (1..=1000000)"
         )));
     }
-    let mut salt_block = Vec::with_capacity(salt.len() + 4);
-    salt_block.extend_from_slice(salt);
-    salt_block.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256(password, &salt_block);
-    let mut acc = u;
-    for _ in 1..iterations {
-        u = hmac_sha256(password, &u);
-        for (a, b) in acc.iter_mut().zip(u.iter()) {
-            *a ^= *b;
-        }
-    }
-    Ok(acc)
+    Ok(crate::crypto::blake3::pbkdf2_hmac_sha256(password, salt, iterations))
 }
 
 fn generate_scram_nonce() -> Result<String> {
@@ -1453,6 +1812,10 @@ pub struct PgWireClient {
     backend_key: Option<(i32, i32)>,
     server_version_num: u32,
     copy_out_aborted: bool,
+    /// Largest backend message body accepted on this connection.
+    max_message_bytes: usize,
+    /// Largest `COPY ... TO STDOUT` row accepted on this connection.
+    max_copy_row_bytes: usize,
 }
 
 impl PgWireClient {
@@ -1509,12 +1872,21 @@ impl PgWireClient {
             }
         }
 
+        // A raised COPY row limit applies to SQL connections, which run the copies. Replication
+        // connections keep the fixed message limit.
+        let max_copy_row_bytes = if replication {
+            MAX_PG_COPY_LINE_BYTES
+        } else {
+            cfg.max_copy_row_bytes.clamp(1024 * 1024, MAX_PG_COPY_ROW_LIMIT_BYTES)
+        };
         let mut client = Self {
             stream: Some(stream),
             timeout: cfg.socket_timeout,
             backend_key: None,
             server_version_num: 0,
             copy_out_aborted: false,
+            max_message_bytes: max_copy_row_bytes.max(MAX_PG_WIRE_FRAME_BYTES),
+            max_copy_row_bytes,
         };
         client.startup_and_auth(cfg, replication, tls_active)?;
         Ok(client)
@@ -1785,9 +2157,10 @@ impl PgWireClient {
             )));
         }
         let body_len = total_len - 4;
-        if body_len > MAX_PG_WIRE_FRAME_BYTES {
+        if body_len > self.max_message_bytes {
             return Err(DbError::PayloadTooLarge(format!(
-                "PostgreSQL wire frame body {body_len} bytes exceeds max {MAX_PG_WIRE_FRAME_BYTES}"
+                "PostgreSQL wire frame body {body_len} bytes exceeds max {}",
+                self.max_message_bytes
             )));
         }
         let mut body = vec![0u8; body_len];
@@ -1799,6 +2172,7 @@ impl PgWireClient {
 
     fn read_backend_msg_poll(&mut self, poll_timeout: Duration) -> Result<Option<(u8, Vec<u8>)>> {
         let timeout = self.timeout;
+        let max_message_bytes = self.max_message_bytes;
         let stream = self.stream_mut()?;
         let _ = stream.set_read_timeout(Some(poll_timeout));
         let mut hdr = [0u8; 5];
@@ -1846,9 +2220,9 @@ impl PgWireClient {
             )));
         }
         let body_len = total_len - 4;
-        if body_len > MAX_PG_WIRE_FRAME_BYTES {
+        if body_len > max_message_bytes {
             return Err(DbError::PayloadTooLarge(format!(
-                "PostgreSQL wire frame body {body_len} bytes exceeds max {MAX_PG_WIRE_FRAME_BYTES}"
+                "PostgreSQL wire frame body {body_len} bytes exceeds max {max_message_bytes}"
             )));
         }
         let mut body = vec![0u8; body_len];
@@ -1953,10 +2327,11 @@ impl PgWireClient {
                     // CopyData (PostgreSQL normally sends one row per CopyData ending in `\n`,
                     // but we accumulate safely across chunk boundaries).
                     // Abort IMMEDIATELY on cap overflow or callback error instead of draining GBs!
-                    if line_buf.len().saturating_add(payload.len()) > MAX_PG_COPY_LINE_BYTES {
-                        return Err(DbError::PayloadTooLarge(
-                            "PostgreSQL COPY row exceeded 64 MiB safety cap".into(),
-                        ));
+                    if line_buf.len().saturating_add(payload.len()) > self.max_copy_row_bytes {
+                        return Err(DbError::PayloadTooLarge(format!(
+                            "PostgreSQL COPY row exceeded {} safety cap",
+                            format_copy_row_limit(self.max_copy_row_bytes)
+                        )));
                     }
                     line_buf.extend_from_slice(&payload);
                     while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
@@ -3688,6 +4063,21 @@ pub trait PgCdcSink: Send + Sync {
             "this PgCdcSink implementation does not support deep row-level parity scans".into(),
         ))
     }
+
+    /// Highest `version_col` value among the rows stored in `target_table` with a version in
+    /// `(above, at_most]`, counting tombstones and superseded rows, which `FINAL` reads do not
+    /// show. `Ok(None)` means no stored row is in that range, or this sink cannot read stored rows
+    /// that way; drift repair then relies on its local repair record alone.
+    fn max_stored_version_in_range(
+        &self,
+        target_table: &str,
+        version_col: &str,
+        above: i64,
+        at_most: i64,
+    ) -> Result<Option<i64>> {
+        let _ = (target_table, version_col, above, at_most);
+        Ok(None)
+    }
 }
 
 /// Parse the `COUNT(*)` cell of a local [`LocalTrajectDbSink`] `count_live_rows` query
@@ -3748,9 +4138,22 @@ impl PgCdcSink for LocalTrajectDbSink {
         &self,
         target_table: &str,
         rows: Vec<CustomRow>,
-        _idempotency_key: &str,
+        idempotency_key: &str,
     ) -> Result<usize> {
-        self.db.insert_custom_rows(target_table, rows)
+        // In stateless S3 mode an insert can fail after its rows are written on this node, so
+        // the batch key names the write and a replay of the same batch stores it once. The key
+        // is scoped by the table and its idempotency generation, which TRUNCATE, DROP and
+        // RENAME advance, as the HTTP route scopes its `Idempotency-Key`.
+        let scoped = format!(
+            "cdc|{target_table}|g{}|{idempotency_key}",
+            self.db.table_idempotency_generation(target_table)
+        );
+        let op_id = self
+            .db
+            .stateless_custom_insert_op_id(Some(scoped.as_str()), &rows);
+        self.db
+            .insert_custom_rows_idempotent(target_table, rows, op_id.as_deref())
+            .map(|(n, _)| n)
     }
 
     fn fetch_latest_row_by_pk(
@@ -3810,6 +4213,41 @@ impl PgCdcSink for LocalTrajectDbSink {
             out.push(row);
         }
         Ok(out)
+    }
+
+    fn max_stored_version_in_range(
+        &self,
+        target_table: &str,
+        version_col: &str,
+        above: i64,
+        at_most: i64,
+    ) -> Result<Option<i64>> {
+        validate_pg_ident(target_table, "target_table")?;
+        validate_pg_ident(version_col, "version_col")?;
+        if at_most <= above {
+            return Ok(None);
+        }
+        let store = self.db.custom_tables();
+        let table = store
+            .resolve_table_name(target_table)
+            .unwrap_or_else(|| target_table.to_string());
+        let pred = crate::storage::custom_tables::CustomScanPredicate::range(
+            version_col,
+            Some(JsonValue::Int(above.saturating_add(1))),
+            Some(JsonValue::Int(at_most)),
+        );
+        let cols = [version_col.to_string()];
+        // SQL applies `FINAL` to every `ReplacingMergeTree` read and drops tombstoned winners, so
+        // read the stored row versions directly (`apply_final = false`), tombstones included.
+        let rows = store.scan_rows_filtered(&table, false, &[pred], Some(cols.as_slice()))?;
+        let mut max: Option<i64> = None;
+        for row in &rows {
+            let v = stored_version_cell(target_table, version_col, row.get(version_col))?;
+            if v > above && v <= at_most {
+                max = Some(max.map_or(v, |m| m.max(v)));
+            }
+        }
+        Ok(max)
     }
 }
 
@@ -4379,11 +4817,17 @@ enum BufferedTxOp {
         pk_values: Vec<(String, JsonValue)>,
         row: CustomRow,
         is_insert: bool,
+        /// `schema.table` of the PostgreSQL relation the change was decoded from, so a later
+        /// `TRUNCATE` of that relation in the same transaction supersedes exactly its changes
+        /// (several sources may share one destination).
+        source_key: Option<String>,
     },
     Delete {
         target_table: String,
         pk_values: Vec<(String, JsonValue)>,
         row: CustomRow,
+        /// Source relation, as on `Upsert`.
+        source_key: Option<String>,
     },
     Truncate {
         target_table: String,
@@ -4416,6 +4860,7 @@ impl BufferedTxOp {
                 pk_values,
                 row,
                 is_insert,
+                source_key,
             } => {
                 m.insert("k".into(), JsonValue::String("U".into()));
                 m.insert("t".into(), JsonValue::String(target_table.clone()));
@@ -4426,11 +4871,15 @@ impl BufferedTxOp {
                     .collect();
                 m.insert("p".into(), JsonValue::Array(pks));
                 m.insert("r".into(), JsonValue::Object(row.clone()));
+                if let Some(sk) = source_key {
+                    m.insert("s".into(), JsonValue::String(sk.clone()));
+                }
             }
             BufferedTxOp::Delete {
                 target_table,
                 pk_values,
                 row,
+                source_key,
             } => {
                 m.insert("k".into(), JsonValue::String("D".into()));
                 m.insert("t".into(), JsonValue::String(target_table.clone()));
@@ -4440,6 +4889,9 @@ impl BufferedTxOp {
                     .collect();
                 m.insert("p".into(), JsonValue::Array(pks));
                 m.insert("r".into(), JsonValue::Object(row.clone()));
+                if let Some(sk) = source_key {
+                    m.insert("s".into(), JsonValue::String(sk.clone()));
+                }
             }
             BufferedTxOp::Truncate {
                 target_table,
@@ -4468,11 +4920,11 @@ impl BufferedTxOp {
             .and_then(|x| x.as_str())
             .ok_or_else(|| DbError::Corruption("PG CDC spill op missing target_table".into()))?
             .to_string();
+        let source_key = v
+            .get("s")
+            .and_then(|x| x.as_str())
+            .map(std::string::ToString::to_string);
         if kind == "T" {
-            let source_key = v
-                .get("s")
-                .and_then(|x| x.as_str())
-                .map(std::string::ToString::to_string);
             return Ok(BufferedTxOp::Truncate {
                 target_table,
                 source_key,
@@ -4500,16 +4952,82 @@ impl BufferedTxOp {
                 pk_values,
                 row,
                 is_insert: v.get("i").and_then(|x| x.as_bool()).unwrap_or(false),
+                source_key,
             }),
             "D" => Ok(BufferedTxOp::Delete {
                 target_table,
                 pk_values,
                 row,
+                source_key,
             }),
             other => Err(DbError::Corruption(format!(
                 "unknown PG CDC spill op kind '{other}'"
             ))),
         }
+    }
+}
+
+/// pgoutput delivers a transaction's changes in order, so a `TRUNCATE` of a source relation
+/// supersedes every change the same transaction made to that relation before it. Removes those
+/// earlier `Upsert`/`Delete` ops. Matching is by source relation, not destination, so other
+/// sources routed to the same destination keep their changes, and every relation listed in one
+/// `TRUNCATE` message (its own op each) sets its own barrier. Ops of aborted subtransactions must
+/// already be removed: a rolled-back `TRUNCATE` supersedes nothing.
+fn drop_ops_superseded_by_truncate(ops: Vec<BufferedTxOp>) -> Vec<BufferedTxOp> {
+    if !ops.iter().any(|op| {
+        matches!(
+            op,
+            BufferedTxOp::Truncate {
+                source_key: Some(_),
+                ..
+            }
+        )
+    }) {
+        return ops;
+    }
+    let mut truncated_later: HashSet<String> = HashSet::new();
+    let mut kept: Vec<BufferedTxOp> = Vec::with_capacity(ops.len());
+    for op in ops.into_iter().rev() {
+        match &op {
+            BufferedTxOp::Truncate {
+                source_key: Some(sk),
+                ..
+            } => {
+                truncated_later.insert(sk.clone());
+            }
+            BufferedTxOp::Upsert {
+                source_key: Some(sk),
+                ..
+            }
+            | BufferedTxOp::Delete {
+                source_key: Some(sk),
+                ..
+            } if truncated_later.contains(sk) => continue,
+            _ => {}
+        }
+        kept.push(op);
+    }
+    kept.reverse();
+    kept
+}
+
+/// `true` when a spilled `Upsert`/`Delete` at `frame_idx` precedes a later `TRUNCATE` of its
+/// source relation (`barriers` from [`InFlightTx::spill_truncate_barriers`]).
+fn spilled_op_superseded_by_truncate(
+    op: &BufferedTxOp,
+    frame_idx: u64,
+    barriers: &HashMap<String, u64>,
+) -> bool {
+    match op {
+        BufferedTxOp::Upsert {
+            source_key: Some(sk),
+            ..
+        }
+        | BufferedTxOp::Delete {
+            source_key: Some(sk),
+            ..
+        } => barriers.get(sk).is_some_and(|&barrier| frame_idx < barrier),
+        _ => false,
     }
 }
 
@@ -4830,6 +5348,10 @@ struct InFlightTx {
     spill_pk_prev: HashMap<(String, String), Vec<SpillIndexEntry>>,
     /// Per-table `(byte_offset, subxid)` barriers for `TRUNCATE` ops written to the spill file.
     spill_table_last_truncate_offset: HashMap<String, Vec<(u64, u32)>>,
+    /// `(frame_idx, subxid)` of every `TRUNCATE` written to the spill file, by source relation.
+    /// Unlike the spill index it is never cleared on overflow, because the commit flush relies on
+    /// it to skip the changes a later `TRUNCATE` of the same source supersedes.
+    spill_truncate_frames_by_source: HashMap<String, Vec<(u64, u32)>>,
     /// Keys whose `spill_pk_prev` history exceeded `MAX_SPILL_PK_PREV_DEPTH` before disk spill.
     spill_dirty_keys: HashSet<(String, String)>,
     /// Fixed-RAM on-disk hash-chain index promoted automatically once `spill_pk_index` exceeds
@@ -4869,6 +5391,7 @@ impl Default for InFlightTx {
             spill_pk_index: HashMap::new(),
             spill_pk_prev: HashMap::new(),
             spill_table_last_truncate_offset: HashMap::new(),
+            spill_truncate_frames_by_source: HashMap::new(),
             spill_dirty_keys: HashSet::new(),
             spill_disk_index: None,
             spill_index_overflowed: false,
@@ -5055,11 +5578,42 @@ impl InFlightTx {
             unregister_active_spill_file(&p);
         }
         self.has_delete_in_spill = false;
+        self.spill_truncate_frames_by_source.clear();
         self.spill_bytes = 0;
         self.spill_frames = 0;
         self.spill_index_overflowed = false;
         self.spill_offset_reads = 0;
         self.spill_full_scans = 0;
+    }
+
+    /// Record a spilled `TRUNCATE` frame for [`Self::spill_truncate_barriers`].
+    fn note_spilled_truncate(&mut self, frame_idx: u64, subxid: u32, op: &BufferedTxOp) {
+        if let BufferedTxOp::Truncate {
+            source_key: Some(sk),
+            ..
+        } = op
+        {
+            self.spill_truncate_frames_by_source
+                .entry(sk.clone())
+                .or_default()
+                .push((frame_idx, subxid));
+        }
+    }
+
+    /// Frame index of the last `TRUNCATE` per source relation in the spill file, ignoring
+    /// `TRUNCATE`s of aborted subtransactions (a rolled-back `TRUNCATE` supersedes nothing).
+    fn spill_truncate_barriers(&self) -> HashMap<String, u64> {
+        self.spill_truncate_frames_by_source
+            .iter()
+            .filter_map(|(sk, frames)| {
+                frames
+                    .iter()
+                    .filter(|(_, sx)| !self.aborted_subxids.contains(sx))
+                    .map(|(frame_idx, _)| *frame_idx)
+                    .max()
+                    .map(|frame_idx| (sk.clone(), frame_idx))
+            })
+            .collect()
     }
 
     fn reset(&mut self) {
@@ -5225,7 +5779,12 @@ impl InFlightTx {
             Ok(f) => f,
             Err(e) => {
                 unregister_active_spill_file(&spill_path);
-                return Err(e.into());
+                return Err(pg_cdc_storage_full_error(
+                    "spill",
+                    &spill_path,
+                    None,
+                    e.into(),
+                ));
             }
         };
         // Open an independent file description for indexed O(1) reads so seeking `spill_reader`
@@ -5271,6 +5830,7 @@ impl InFlightTx {
             });
             match write_and_index {
                 Ok(n) => {
+                    self.note_spilled_truncate(frame_idx, subxid, &op);
                     written_bytes = written_bytes.saturating_add(n);
                     frames += 1;
                 }
@@ -5282,8 +5842,14 @@ impl InFlightTx {
                     let _ = std::fs::remove_file(&spill_path);
                     unregister_active_spill_file(&spill_path);
                     self.has_delete_in_spill = false;
+                    self.spill_truncate_frames_by_source.clear();
                     self.spill_index_overflowed = false;
-                    return Err(e);
+                    return Err(pg_cdc_storage_full_error(
+                        "spill",
+                        &spill_path,
+                        Some(written_bytes),
+                        e,
+                    ));
                 }
             }
         }
@@ -5339,6 +5905,12 @@ impl InFlightTx {
                 ) {
                     Ok(n) => n,
                     Err(e) => {
+                        let e = match self.spill_path.clone() {
+                            Some(p) => {
+                                pg_cdc_storage_full_error("spill", &p, Some(self.spill_bytes), e)
+                            }
+                            None => e,
+                        };
                         self.cleanup_spill_file();
                         return Err(e);
                     }
@@ -5347,6 +5919,7 @@ impl InFlightTx {
                 self.spill_frames += 1;
                 self.total_ops += 1;
                 self.spill_writer_dirty = true;
+                self.note_spilled_truncate(frame_idx, subxid, &op);
                 if let Err(e) = self.record_spill_index_op(subxid, frame_offset, frame_idx, &op) {
                     self.cleanup_spill_file();
                     return Err(e);
@@ -5538,7 +6111,15 @@ impl InFlightTx {
         if self.spill_writer_dirty
             && let Some(ref mut w) = self.spill_writer
         {
-            w.flush()?;
+            if let Err(e) = w.flush() {
+                let spill_path = self.spill_path.clone().unwrap_or_default();
+                return Err(pg_cdc_storage_full_error(
+                    "spill",
+                    &spill_path,
+                    Some(self.spill_bytes),
+                    e.into(),
+                ));
+            }
             self.spill_writer_dirty = false;
         }
         if self.spill_reader.is_none() {
@@ -5574,7 +6155,15 @@ impl InFlightTx {
         mut f: impl FnMut(u64, u32, BufferedTxOp) -> Result<()>,
     ) -> Result<()> {
         if let Some(ref mut w) = self.spill_writer {
-            w.flush()?;
+            if let Err(e) = w.flush() {
+                let spill_path = self.spill_path.clone().unwrap_or_default();
+                return Err(pg_cdc_storage_full_error(
+                    "spill",
+                    &spill_path,
+                    Some(self.spill_bytes),
+                    e.into(),
+                ));
+            }
             self.spill_writer_dirty = false;
         }
         let Some(ref path) = self.spill_path else {
@@ -5815,17 +6404,19 @@ impl InFlightTx {
         Ok(latest)
     }
 
-    /// Consume and materialize all surviving (non-aborted-subxid) ops from RAM or verified spill file.
+    /// Consume and materialize all surviving (non-aborted-subxid) ops from RAM or verified spill
+    /// file, without the changes a later `TRUNCATE` of the same source relation supersedes.
     fn take_ops(&mut self, key_ring: Option<&KeyRing>) -> Result<Vec<BufferedTxOp>> {
         if !self.is_spilled() {
             let aborted = std::mem::take(&mut self.aborted_subxids);
             let raw = std::mem::take(&mut self.ops);
             self.approx_bytes = 0;
             self.total_ops = 0;
-            return Ok(raw
-                .into_iter()
-                .filter_map(|(sx, op)| if aborted.contains(&sx) { None } else { Some(op) })
-                .collect());
+            return Ok(drop_ops_superseded_by_truncate(
+                raw.into_iter()
+                    .filter_map(|(sx, op)| if aborted.contains(&sx) { None } else { Some(op) })
+                    .collect(),
+            ));
         }
         if self.spill_path.is_some() {
             let mut out = Vec::with_capacity(self.spill_frames as usize);
@@ -5836,7 +6427,7 @@ impl InFlightTx {
             self.cleanup_spill_file();
             self.aborted_subxids.clear();
             self.total_ops = 0;
-            Ok(out)
+            Ok(drop_ops_superseded_by_truncate(out))
         } else {
             self.cleanup_spill_file();
             Ok(Vec::new())
@@ -6096,6 +6687,14 @@ pub struct PgMirrorRunner {
     /// Test-only one-shot fault armed via `PgMirrorRunner::arm_reset_fault_for_test`
     /// (`0` = disarmed, otherwise `PgResetFaultPoint::code`); never set by config, CLI or env.
     reset_fault_armed: AtomicUsize,
+    /// `(schema.table, message)` of a row-size COPY error raised in the current session. When the
+    /// session ends with that error, it is written to the halt marker.
+    copy_halt: Mutex<Option<(String, String)>>,
+    /// Set once `--clear-halt` has deleted the halt marker in this process.
+    halt_cleared: AtomicBool,
+    /// Set once an Object Store read found no halt marker; later sessions read the local marker
+    /// only. Reset whenever this process writes a marker.
+    halt_remote_absent: AtomicBool,
 }
 
 /// Points inside the mid-snapshot crash reset (`TRA-93`) where a test can inject a stop through
@@ -6110,6 +6709,10 @@ pub enum PgResetFaultPoint {
     /// After every target TRUNCATE (and the slot drop, if any) succeeded, immediately before the
     /// cleared checkpoint is persisted.
     BeforeCheckpointSave,
+    /// Not part of the reset: in the halt after a row the mirror could not copy, right after the
+    /// local halt marker is fsynced. The halt stops there, as if the process were killed: no
+    /// Object Store copy, no TRUNCATE and no slot drop.
+    AfterHaltMarkerSave,
 }
 
 impl PgResetFaultPoint {
@@ -6117,6 +6720,7 @@ impl PgResetFaultPoint {
         match self {
             PgResetFaultPoint::AfterSlotDrop => 1,
             PgResetFaultPoint::BeforeCheckpointSave => 2,
+            PgResetFaultPoint::AfterHaltMarkerSave => 3,
         }
     }
 }
@@ -6199,6 +6803,9 @@ impl PgMirrorRunner {
             checkpoint_loaded: AtomicBool::new(checkpoint_loaded),
             truncate_epoch: AtomicU64::new(0),
             reset_fault_armed: AtomicUsize::new(0),
+            copy_halt: Mutex::new(None),
+            halt_cleared: AtomicBool::new(false),
+            halt_remote_absent: AtomicBool::new(false),
         })
     }
 
@@ -6332,11 +6939,29 @@ impl PgMirrorRunner {
         let mut ck_with_ddl = ck.clone();
         self.merge_introspected_ddl_into_checkpoint(&mut ck_with_ddl);
         let ck = &ck_with_ddl;
+        let previous_confirmed_flush_lsn =
+            self.checkpoint.lock().ok().map(|g| g.confirmed_flush_lsn);
         // 1. Always fsync local atomic `0600` `PGCD01` file FIRST and update in-memory state.
-        ck.save(&self.cfg.checkpoint_path, self.cfg.key_ring.as_deref(), None)?;
+        ck.save(&self.cfg.checkpoint_path, self.cfg.key_ring.as_deref(), None)
+            .map_err(|e| {
+                pg_cdc_storage_full_error("checkpoint", &self.cfg.checkpoint_path, None, e)
+            })?;
         self.checkpoint_loaded.store(true, Ordering::Release);
         if let Ok(mut g) = self.checkpoint.lock() {
             *g = ck.clone();
+        }
+        // A drift-repair record is only used at the checkpoint position it names. Once the
+        // checkpoint advances, an unreadable record beside it is deleted, so it cannot block
+        // every later repair.
+        if previous_confirmed_flush_lsn.is_some_and(|prev| ck.confirmed_flush_lsn > prev)
+            && let Err(e) = remove_unreadable_heal_record(
+                &heal_record_path(&self.cfg.checkpoint_path),
+                self.cfg.key_ring.as_deref(),
+            )
+        {
+            self.metrics.record_error(format!(
+                "could not delete the unreadable drift repair record beside the checkpoint: {e}"
+            ));
         }
         // 2. Mirror to remote ObjectStore only when forced (snapshot complete, schema evolution,
         //    graceful shutdown) OR >= 2 seconds elapsed since last remote PUT (respects GCS's
@@ -6430,6 +7055,300 @@ impl PgMirrorRunner {
     }
 
     fn run_single_session_tracked(
+        &self,
+        shutdown: &AtomicBool,
+        entered_streaming: &AtomicBool,
+    ) -> Result<()> {
+        // A row the mirror could not copy stopped an earlier run: refuse before touching
+        // PostgreSQL or the sink, so a restart never truncates and copies the tables again.
+        self.check_copy_halt_marker()?;
+        if let Ok(mut armed) = self.copy_halt.lock() {
+            *armed = None;
+        }
+        let res = self.run_session_body(shutdown, entered_streaming);
+        if let Err(ref e) = res
+            && let Some((table, message)) = self.take_copy_halt(e)
+        {
+            self.halt_on_copy_row_error(table, message);
+        }
+        res
+    }
+
+    /// Add the table name and row limit to a COPY error raised inside a mirror session (initial
+    /// snapshot, late-table backfill or sibling key copy), and remember a row-size error so the
+    /// session can write the halt marker if it ends with it.
+    fn annotate_session_copy_error(&self, schema: &str, pg_table: &str, err: DbError) -> DbError {
+        let err = annotate_copy_table_error(schema, pg_table, err, self.cfg.max_copy_row_bytes);
+        if let DbError::PayloadTooLarge(ref msg) = err
+            && let Ok(mut armed) = self.copy_halt.lock()
+            && armed.is_none()
+        {
+            *armed = Some((format!("{schema}.{pg_table}"), msg.clone()));
+        }
+        err
+    }
+
+    /// A sink write of copied rows that failed after the COPY loop (the last batch of a table):
+    /// name the table like [`name_sink_batch_error`] and arm the halt marker like a COPY error,
+    /// because a retry would write the same rows and fail again.
+    fn annotate_session_sink_error(&self, schema: &str, pg_table: &str, err: DbError) -> DbError {
+        self.annotate_session_copy_error(
+            schema,
+            pg_table,
+            name_sink_batch_error(schema, pg_table, err),
+        )
+    }
+
+    /// The remembered row-size COPY error, when the session ended with it.
+    fn take_copy_halt(&self, err: &DbError) -> Option<(String, String)> {
+        let (table, message) = self.copy_halt.lock().ok()?.take()?;
+        match err {
+            DbError::PayloadTooLarge(msg) if msg.contains(&table) => Some((table, message)),
+            _ => None,
+        }
+    }
+
+    fn copy_halt_remote(&self) -> Option<(Arc<dyn ObjectStore>, String)> {
+        self.cfg
+            .checkpoint_object_store
+            .as_ref()
+            .map(|(store, key)| (Arc::clone(store), pg_copy_halt_marker_key(key)))
+    }
+
+    /// Refuse to start while a halt marker exists, locally or in the Object Store. With
+    /// `clear_halt`, delete both copies instead (once per process). A read error other than
+    /// not-found is returned, so the caller retries instead of starting without the check.
+    fn check_copy_halt_marker(&self) -> Result<()> {
+        let path = pg_copy_halt_marker_path(&self.cfg.checkpoint_path);
+        let remote = self.copy_halt_remote();
+        if self.cfg.clear_halt {
+            if self.halt_cleared.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            // Delete the Object Store copy only when it exists, so a store whose DELETE of a
+            // missing key reports an error never keeps a cleared mirror from starting.
+            if let Some((store, key)) = remote.as_ref() {
+                match store.get(key) {
+                    Ok(_) => match store.delete(key) {
+                        Ok(()) | Err(DbError::NotFound(_)) => {}
+                        Err(e) => return Err(e),
+                    },
+                    Err(DbError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => eprintln!(
+                    "[WARN] pg-mirror: --clear-halt removed halt marker '{}'",
+                    path.display()
+                ),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(DbError::Io(e)),
+            }
+            self.halt_cleared.store(true, Ordering::Release);
+            return Ok(());
+        }
+        // The Object Store copy is read until one read finds no marker. After that only this
+        // process can write one, and `halt_on_copy_row_error` resets the latch when it does, so
+        // later sessions (streaming reconnects) read the local file only and an Object Store
+        // outage does not keep them from reconnecting.
+        let remote = if self.halt_remote_absent.load(Ordering::Acquire) {
+            None
+        } else {
+            remote
+        };
+        match PgCopyHalt::load(&path, self.cfg.key_ring.as_deref(), remote.as_ref())? {
+            Some(halt) => Err(halt.refusal(&path.display().to_string())),
+            None => {
+                if remote.is_some() {
+                    self.halt_remote_absent.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Write the halt marker for a row-size COPY error, then release the replication slot when
+    /// the error stopped the initial copy. The marker is fsynced before anything is truncated or
+    /// dropped. Failures here are logged; the caller still returns the session error.
+    fn halt_on_copy_row_error(&self, table: String, message: String) {
+        let ck = match self.checkpoint.lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return,
+        };
+        let path = pg_copy_halt_marker_path(&self.cfg.checkpoint_path);
+        let remote = self.copy_halt_remote();
+        let key_ring = self.cfg.key_ring.as_deref();
+        let mut halt = PgCopyHalt {
+            table,
+            message: redact_error_secrets(&message),
+            slot_name: self.cfg.slot_name.clone(),
+            during_initial_copy: !ck.snapshot_complete,
+            slot_dropped: false,
+            halted_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0),
+        };
+        // Later sessions of this process must read the Object Store copy written below.
+        self.halt_remote_absent.store(false, Ordering::Release);
+        // 1. Local marker (atomic `0600` write and fsync) before anything else.
+        if let Err(e) = halt.save(&path, key_ring, None) {
+            eprintln!(
+                "[WARN] pg-mirror: could not write halt marker '{}': {}",
+                path.display(),
+                redact_error_secrets(&e.to_string())
+            );
+            // The checkpoint volume may be full or read-only. Still store the Object Store copy,
+            // so a restart refuses instead of truncating and copying again. Nothing is truncated
+            // or dropped without the local marker, so the slot is kept.
+            if let Some((store, key)) = remote.as_ref() {
+                match halt
+                    .encode_sealed(key_ring)
+                    .and_then(|sealed| store.put(key, &sealed))
+                {
+                    Ok(()) => eprintln!(
+                        "[ERROR] pg-mirror: stopped on PostgreSQL table '{}'; stored halt marker object '{key}'. Later starts refuse until --clear-halt",
+                        halt.table
+                    ),
+                    Err(e) => eprintln!(
+                        "[WARN] pg-mirror: could not store halt marker object '{key}': {}",
+                        redact_error_secrets(&e.to_string())
+                    ),
+                }
+            }
+            if halt.during_initial_copy {
+                eprintln!(
+                    "[WARN] pg-mirror: replication slot '{}' is kept and retains WAL on the primary; drop it in PostgreSQL if the mirror stays stopped",
+                    self.cfg.slot_name
+                );
+            }
+            return;
+        }
+        if self
+            .maybe_inject_reset_fault(PgResetFaultPoint::AfterHaltMarkerSave)
+            .is_err()
+        {
+            return;
+        }
+        // 2. Object Store copy, so a replacement pod with an empty disk also refuses to start.
+        let remote_saved = match remote.as_ref() {
+            Some((store, key)) => match std::fs::read(&path)
+                .map_err(DbError::Io)
+                .and_then(|sealed| store.put(key, &sealed))
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!(
+                        "[WARN] pg-mirror: could not store halt marker object '{key}': {}",
+                        redact_error_secrets(&e.to_string())
+                    );
+                    false
+                }
+            },
+            None => false,
+        };
+        eprintln!(
+            "[ERROR] pg-mirror: stopped on PostgreSQL table '{}'; wrote halt marker '{}'. Later starts refuse until --clear-halt",
+            halt.table,
+            path.display()
+        );
+        if !halt.during_initial_copy {
+            // Streaming has started: the slot holds changes made after the copy, so keep it.
+            return;
+        }
+        // 3. The initial copy has streamed no changes, so the slot only retains WAL on the
+        //    primary. Drop it only when a lost marker cannot lead to a copy on top of the
+        //    partial one: with an Object Store, once the marker and the checkpoint (which lists
+        //    the partly copied tables) are stored there; without one, after the partly copied
+        //    targets are truncated (the same order as the mid-snapshot reset).
+        let safe_to_drop = if self.cfg.checkpoint_object_store.is_some() {
+            remote_saved && self.save_checkpoint_opts(&ck, true).is_ok()
+        } else {
+            self.truncate_halted_copy_targets(&ck)
+        };
+        if !safe_to_drop {
+            eprintln!(
+                "[WARN] pg-mirror: replication slot '{}' is kept and retains WAL on the primary; drop it in PostgreSQL if the mirror stays stopped",
+                self.cfg.slot_name
+            );
+            return;
+        }
+        match self.drop_slot_after_halt() {
+            Ok(()) => {
+                eprintln!("{}", halt_slot_dropped_warning(&self.cfg.slot_name));
+                halt.slot_dropped = true;
+                if let Err(e) = halt.save(&path, key_ring, remote.as_ref()) {
+                    eprintln!(
+                        "[WARN] pg-mirror: could not update halt marker '{}': {}",
+                        path.display(),
+                        redact_error_secrets(&e.to_string())
+                    );
+                }
+            }
+            Err(e) => eprintln!(
+                "[WARN] pg-mirror: could not drop replication slot '{}' after the halt ({}); it retains WAL on the primary until dropped",
+                self.cfg.slot_name,
+                redact_error_secrets(&e.to_string())
+            ),
+        }
+    }
+
+    /// Truncate every destination the stopped initial copy had started. Returns `false` on the
+    /// first failure.
+    fn truncate_halted_copy_targets(&self, ck: &PgMirrorCheckpoint) -> bool {
+        let targets: BTreeSet<String> = ck
+            .tables
+            .values()
+            .map(|meta| meta.target_table.clone())
+            .collect();
+        for target_table in &targets {
+            if validate_pg_ident(target_table, "target_table").is_err() {
+                return false;
+            }
+            match self
+                .sink
+                .execute_ddl(&format!("TRUNCATE TABLE IF EXISTS `{target_table}`"))
+            {
+                Ok(()) | Err(DbError::NotFound(_)) => {}
+                Err(e) => {
+                    eprintln!(
+                        "[WARN] pg-mirror: could not truncate '{target_table}' after the halt: {}",
+                        redact_error_secrets(&e.to_string())
+                    );
+                    return false;
+                }
+            }
+        }
+        if !targets.is_empty() {
+            eprintln!("{}", halt_truncated_targets_warning(&targets));
+        }
+        true
+    }
+
+    /// Drop the mirror's slot on a new replication connection. The stopped session's connection
+    /// can hold the slot for a moment after it closes, so "is active" is retried for 10 s.
+    fn drop_slot_after_halt(&self) -> Result<()> {
+        let mut repl = PgWireClient::connect(&self.cfg, true)?;
+        let drop_sql = format!("DROP_REPLICATION_SLOT \"{}\"", self.cfg.slot_name);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let res = loop {
+            match repl.simple_query(&drop_sql) {
+                Ok(_) => break Ok(()),
+                Err(e) => match classify_slot_drop_error(&e.to_string()) {
+                    SlotDropErrorKind::AlreadyDropped => break Ok(()),
+                    SlotDropErrorKind::InUse if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    _ => break Err(e),
+                },
+            }
+        };
+        repl.terminate();
+        res
+    }
+
+    fn run_session_body(
         &self,
         shutdown: &AtomicBool,
         entered_streaming: &AtomicBool,
@@ -7259,6 +8178,29 @@ impl PgMirrorRunner {
             .filter(|s| !s.is_empty()))
     }
 
+    fn validate_pg_cdc_metadata_columns_on_conn(
+        &self,
+        sql_conn: &mut PgWireClient,
+        schema: &str,
+        pg_table: &str,
+    ) -> Result<()> {
+        if !self.pg_catalog_available.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        validate_pg_ident(schema, "schema")?;
+        validate_pg_ident(pg_table, "pg_table")?;
+        let q = pg_cdc_attribute_query(schema, pg_table, "a.attname");
+        let columns = sql_conn.simple_query(&q)?;
+        let Some(first) = columns.first() else {
+            return Ok(());
+        };
+        let names = first
+            .rows
+            .iter()
+            .filter_map(|row| row.first().and_then(|value| value.as_deref()));
+        validate_pg_cdc_metadata_names(schema, pg_table, names, self.cfg.compat_columns)
+    }
+
     fn ensure_publication_and_resolve_tables(
         &self,
         sql_conn: &mut PgWireClient,
@@ -7341,6 +8283,13 @@ impl PgMirrorRunner {
             }
             out
         };
+
+        // Validate every published source schema before the snapshot can create a destination or
+        // write rows. This keeps a later table's reserved metadata column from being discovered
+        // only after an earlier table has already been copied.
+        for (schema, pg_table) in &out {
+            self.validate_pg_cdc_metadata_columns_on_conn(sql_conn, schema, pg_table)?;
+        }
 
         // Fail closed on accidental cross-schema destination table name collisions (e.g.
         // `app.users` vs `auth.users`). Explicit `table_route_overrides` entries are permitted to
@@ -7493,22 +8442,14 @@ impl PgMirrorRunner {
     ) -> Result<PgMirroredTableMeta> {
         validate_pg_ident(schema, "schema")?;
         validate_pg_ident(pg_table, "pg_table")?;
-        let cols_q = format!(
-            concat!(
-                "SELECT a.attname, a.atttypid::bigint, NOT a.attnotnull, ",
-                "       a.atttypmod::bigint, a.attnum::bigint ",
-                "FROM pg_attribute a ",
-                "JOIN pg_class c ON a.attrelid = c.oid ",
-                "JOIN pg_namespace n ON c.relnamespace = n.oid ",
-                "WHERE n.nspname = '{schema}' AND c.relname = '{pg_table}' ",
-                "  AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ",
-                "ORDER BY a.attnum"
-            ),
-            schema = schema,
-            pg_table = pg_table
+        let cols_q = pg_cdc_attribute_query(
+            schema,
+            pg_table,
+            "a.attname, a.atttypid::bigint, NOT a.attnotnull, a.atttypmod::bigint, a.attnum::bigint, a.attgenerated",
         );
         let cols_res = sql_conn.simple_query(&cols_q)?;
         let mut columns = Vec::new();
+        let mut attribute_names = Vec::new();
         let mut ddl_state = PgTableColumnDdlState::default();
         if let Some(first) = cols_res.first() {
             for row in &first.rows {
@@ -7516,6 +8457,18 @@ impl PgMirrorRunner {
                     .first()
                     .and_then(|x| x.as_deref())
                     .ok_or_else(|| DbError::Storage("missing attname in pg_attribute".into()))?;
+                attribute_names.push(name.to_string());
+                // Generated attributes must participate in the reserved-name check, but remain
+                // excluded from the mirrored schema until generated-column replication is handled.
+                // They are skipped before identifier validation, as they were before this check.
+                let is_generated = row
+                    .get(5)
+                    .and_then(|x| x.as_deref())
+                    .is_some_and(|value| !value.is_empty());
+                if is_generated {
+                    continue;
+                }
+                validate_pg_ident(name, "column")?;
                 let oid: u32 = row
                     .get(1)
                     .and_then(|x| x.as_deref())
@@ -7526,7 +8479,6 @@ impl PgMirrorRunner {
                     .and_then(|x| x.as_deref())
                     .map(|s| s == "t" || s == "true")
                     .unwrap_or(true);
-                validate_pg_ident(name, "column")?;
                 if let Some(tm) = row
                     .get(3)
                     .and_then(|x| x.as_deref())
@@ -7544,6 +8496,12 @@ impl PgMirrorRunner {
                 columns.push((name.to_string(), oid, nullable));
             }
         }
+        validate_pg_cdc_metadata_names(
+            schema,
+            pg_table,
+            attribute_names.iter().map(String::as_str),
+            self.cfg.compat_columns,
+        )?;
         if !ddl_state.is_empty()
             && let Ok(mut cache) = self.introspected_ddl_cache.lock()
         {
@@ -7815,12 +8773,13 @@ impl PgMirrorRunner {
                                                     )));
                                                 }
                                                 let mut row: CustomRow = BTreeMap::new();
+                                                let mut row_bytes = 0usize;
                                                 for ((col_name, oid, _), val_opt) in
                                                     meta_ref.columns.iter().zip(fields)
                                                 {
                                                     match val_opt {
                                                         Some(txt) => {
-                                                            batch_bytes += col_name.len() + txt.len() + 8;
+                                                            row_bytes += col_name.len() + txt.len() + 8;
                                                             row.insert(
                                                                 col_name.clone(),
                                                                 pg_text_value_to_json(*oid, &txt),
@@ -7837,6 +8796,30 @@ impl PgMirrorRunner {
                                                     sync_col.to_string(),
                                                     JsonValue::String(synced_ref.to_string()),
                                                 );
+
+                                                // A large row goes to the sink on its own.
+                                                if snapshot_row_needs_preflush(
+                                                    batch.len(),
+                                                    batch_bytes,
+                                                    row_bytes,
+                                                    self.cfg.snapshot_batch_bytes,
+                                                ) {
+                                                    let flush_rows = std::mem::take(&mut batch);
+                                                    let n = flush_rows.len() as u64;
+                                                    let ik = format!(
+                                                        "pgcdc-snap-{}-{}-{schema}.{pg_table}-{attempt_nonce_ref}-c{chunk_idx}-{batch_seq}",
+                                                        self.cfg.slot_name, meta_ref.target_table
+                                                    );
+                                                    self.sink
+                                                        .insert_rows(&meta_ref.target_table, flush_rows, &ik)
+                                                        .map_err(|e| name_sink_batch_error(schema, pg_table, e))?;
+                                                    self.metrics
+                                                        .snapshot_rows_total
+                                                        .fetch_add(n, Ordering::Relaxed);
+                                                    batch_bytes = 0;
+                                                    batch_seq += 1;
+                                                }
+                                                batch_bytes += row_bytes;
                                                 batch.push(row);
                                                 chunk_rows += 1;
 
@@ -7849,7 +8832,9 @@ impl PgMirrorRunner {
                                                         "pgcdc-snap-{}-{}-{schema}.{pg_table}-{attempt_nonce_ref}-c{chunk_idx}-{batch_seq}",
                                                         self.cfg.slot_name, meta_ref.target_table
                                                     );
-                                                    self.sink.insert_rows(&meta_ref.target_table, flush_rows, &ik)?;
+                                                    self.sink
+                                                        .insert_rows(&meta_ref.target_table, flush_rows, &ik)
+                                                        .map_err(|e| name_sink_batch_error(schema, pg_table, e))?;
                                                     self.metrics
                                                         .snapshot_rows_total
                                                         .fetch_add(n, Ordering::Relaxed);
@@ -7864,7 +8849,13 @@ impl PgMirrorRunner {
                                                     "pgcdc-snap-{}-{}-{schema}.{pg_table}-{attempt_nonce_ref}-c{chunk_idx}-{batch_seq}",
                                                     self.cfg.slot_name, meta_ref.target_table
                                                 );
-                                                self.sink.insert_rows(&meta_ref.target_table, batch, &ik)?;
+                                                self.sink
+                                                    .insert_rows(&meta_ref.target_table, batch, &ik)
+                                                    .map_err(|e| {
+                                                        self.annotate_session_sink_error(
+                                                            schema, pg_table, e,
+                                                        )
+                                                    })?;
                                                 self.metrics
                                                     .snapshot_rows_total
                                                     .fetch_add(n, Ordering::Relaxed);
@@ -7872,7 +8863,9 @@ impl PgMirrorRunner {
                                             if copy_res.is_err() || wconn.is_copy_out_aborted() {
                                                 wconn.cancel_and_abort(&self.cfg);
                                                 copy_res.map_err(|e| {
-                                                    annotate_copy_table_error(schema, pg_table, e)
+                                                    self.annotate_session_copy_error(
+                                                        schema, pg_table, e,
+                                                    )
                                                 })?;
                                             } else {
                                                 wconn.finish_copy_tx(&self.cfg, "COMMIT");
@@ -7934,10 +8927,11 @@ impl PgMirrorRunner {
                             )));
                         }
                         let mut row: CustomRow = BTreeMap::new();
+                        let mut row_bytes = 0usize;
                         for ((col_name, oid, _), val_opt) in meta.columns.iter().zip(fields) {
                             match val_opt {
                                 Some(txt) => {
-                                    batch_bytes += col_name.len() + txt.len() + 8;
+                                    row_bytes += col_name.len() + txt.len() + 8;
                                     row.insert(col_name.clone(), pg_text_value_to_json(*oid, &txt));
                                 }
                                 None => {
@@ -7948,6 +8942,31 @@ impl PgMirrorRunner {
                         row.insert(ver_col.to_string(), JsonValue::Int(snap_version));
                         row.insert(del_col.to_string(), JsonValue::Int(0));
                         row.insert(sync_col.to_string(), JsonValue::String(synced_at.clone()));
+
+                        // Write the pending rows first when this row would take the batch past
+                        // its byte budget, so a large row goes to the sink on its own.
+                        if snapshot_row_needs_preflush(
+                            batch.len(),
+                            batch_bytes,
+                            row_bytes,
+                            self.cfg.snapshot_batch_bytes,
+                        ) {
+                            let flush_rows = std::mem::take(&mut batch);
+                            let n = flush_rows.len() as u64;
+                            let ik = format!(
+                                "pgcdc-snap-{}-{}-{schema}.{pg_table}-{attempt_nonce_ref}-{batch_seq}",
+                                self.cfg.slot_name, meta.target_table
+                            );
+                            self.sink
+                                .insert_rows(&meta.target_table, flush_rows, &ik)
+                                .map_err(|e| name_sink_batch_error(schema, pg_table, e))?;
+                            self.metrics
+                                .snapshot_rows_total
+                                .fetch_add(n, Ordering::Relaxed);
+                            batch_bytes = 0;
+                            batch_seq += 1;
+                        }
+                        batch_bytes += row_bytes;
                         batch.push(row);
                         table_rows += 1;
 
@@ -7960,7 +8979,9 @@ impl PgMirrorRunner {
                                 "pgcdc-snap-{}-{}-{schema}.{pg_table}-{attempt_nonce_ref}-{batch_seq}",
                                 self.cfg.slot_name, meta.target_table
                             );
-                            self.sink.insert_rows(&meta.target_table, flush_rows, &ik)?;
+                            self.sink
+                                .insert_rows(&meta.target_table, flush_rows, &ik)
+                                .map_err(|e| name_sink_batch_error(schema, pg_table, e))?;
                             self.metrics
                                 .snapshot_rows_total
                                 .fetch_add(n, Ordering::Relaxed);
@@ -7969,7 +8990,7 @@ impl PgMirrorRunner {
                         }
                         Ok(())
                     })
-                    .map_err(|e| annotate_copy_table_error(schema, pg_table, e))?;
+                    .map_err(|e| self.annotate_session_copy_error(schema, pg_table, e))?;
 
                     if !batch.is_empty() {
                         let n = batch.len() as u64;
@@ -7977,7 +8998,9 @@ impl PgMirrorRunner {
                             "pgcdc-snap-{}-{}-{schema}.{pg_table}-{attempt_nonce_ref}-{batch_seq}",
                             self.cfg.slot_name, meta.target_table
                         );
-                        self.sink.insert_rows(&meta.target_table, batch, &ik)?;
+                        self.sink
+                            .insert_rows(&meta.target_table, batch, &ik)
+                            .map_err(|e| self.annotate_session_sink_error(schema, pg_table, e))?;
                         self.metrics
                             .snapshot_rows_total
                             .fetch_add(n, Ordering::Relaxed);
@@ -8171,10 +9194,11 @@ impl PgMirrorRunner {
                     )));
                 }
                 let mut row: CustomRow = BTreeMap::new();
+                let mut row_bytes = 0usize;
                 for ((col_name, oid, _), val_opt) in meta.columns.iter().zip(fields) {
                     match val_opt {
                         Some(txt) => {
-                            batch_bytes += col_name.len() + txt.len() + 8;
+                            row_bytes += col_name.len() + txt.len() + 8;
                             row.insert(col_name.clone(), pg_text_value_to_json(*oid, &txt));
                         }
                         None => {
@@ -8185,6 +9209,39 @@ impl PgMirrorRunner {
                 row.insert(ver_col.to_string(), JsonValue::Int(backfill_version));
                 row.insert(del_col.to_string(), JsonValue::Int(0));
                 row.insert(sync_col.to_string(), JsonValue::String(synced_at.clone()));
+
+                // A large row goes to the sink on its own.
+                if snapshot_row_needs_preflush(
+                    batch.len(),
+                    batch_bytes,
+                    row_bytes,
+                    self.cfg.snapshot_batch_bytes,
+                ) {
+                    let flush_rows = std::mem::take(&mut batch);
+                    let n = flush_rows.len() as u64;
+                    let ik = format!(
+                        "pgcdc-backfill-{}-{}-{schema}.{pg_table}-{attempt_nonce}-{batch_seq}",
+                        self.cfg.slot_name, meta.target_table
+                    );
+                    self.sink
+                        .insert_rows(&meta.target_table, flush_rows, &ik)
+                        .map_err(|e| name_sink_batch_error(schema, pg_table, e))?;
+                    if let Some((ref mut rc, ack_lsn)) = repl_keepalive
+                        && last_ka.elapsed() >= ka_interval
+                    {
+                        let _ = rc.send_standby_status_update(ack_lsn, ack_lsn, ack_lsn, false);
+                        self.metrics
+                            .keepalives_sent_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        last_ka = Instant::now();
+                    }
+                    self.metrics
+                        .snapshot_rows_total
+                        .fetch_add(n, Ordering::Relaxed);
+                    batch_bytes = 0;
+                    batch_seq += 1;
+                }
+                batch_bytes += row_bytes;
                 batch.push(row);
                 table_rows += 1;
 
@@ -8206,7 +9263,9 @@ impl PgMirrorRunner {
                         "pgcdc-backfill-{}-{}-{schema}.{pg_table}-{attempt_nonce}-{batch_seq}",
                         self.cfg.slot_name, meta.target_table
                     );
-                    self.sink.insert_rows(&meta.target_table, flush_rows, &ik)?;
+                    self.sink
+                        .insert_rows(&meta.target_table, flush_rows, &ik)
+                        .map_err(|e| name_sink_batch_error(schema, pg_table, e))?;
                     if let Some((ref mut rc, ack_lsn)) = repl_keepalive
                         && last_ka.elapsed() >= ka_interval
                     {
@@ -8224,7 +9283,7 @@ impl PgMirrorRunner {
                 }
                 Ok(())
             })
-            .map_err(|e| annotate_copy_table_error(schema, pg_table, e))?;
+            .map_err(|e| self.annotate_session_copy_error(schema, pg_table, e))?;
 
             if !batch.is_empty() {
                 if let Some((ref mut rc, ack_lsn)) = repl_keepalive
@@ -8241,7 +9300,9 @@ impl PgMirrorRunner {
                     "pgcdc-backfill-{}-{}-{schema}.{pg_table}-{attempt_nonce}-{batch_seq}",
                     self.cfg.slot_name, meta.target_table
                 );
-                self.sink.insert_rows(&meta.target_table, batch, &ik)?;
+                self.sink
+                    .insert_rows(&meta.target_table, batch, &ik)
+                    .map_err(|e| self.annotate_session_sink_error(schema, pg_table, e))?;
                 if let Some((ref mut rc, ack_lsn)) = repl_keepalive
                     && last_ka.elapsed() >= ka_interval
                 {
@@ -8279,6 +9340,40 @@ impl PgMirrorRunner {
         Ok(table_rows)
     }
 
+    /// Cache a Relation for decoding. An uncovered Relation of a mirrored table was already
+    /// checked for reserved metadata column names on the schema path. A Relation decoded inside
+    /// a transaction that a copy covers skips that path and may describe a historic layout the
+    /// copy supersedes, so it is not refused here: a mirrored table's layout that uses a
+    /// reserved name is marked instead, and the first uncovered change that would decode rows
+    /// with it stops the mirror (see `check_cached_relation_layout`). A published table that is
+    /// not mirrored is cached unmarked: its changes are skipped anyway.
+    fn cache_relation(
+        &self,
+        relations: &mut HashMap<u32, PgRelation>,
+        reserved_layouts: &mut HashSet<u32>,
+        rel: PgRelation,
+        mirrored: bool,
+    ) {
+        let reserved = mirrored && self.check_cached_relation_layout(&rel).is_err();
+        if reserved {
+            reserved_layouts.insert(rel.rel_id);
+        } else {
+            reserved_layouts.remove(&rel.rel_id);
+        }
+        relations.insert(rel.rel_id, rel);
+    }
+
+    /// Refuse to decode a change with a cached layout whose columns use the mirror's reserved
+    /// metadata names, so a source value is never overwritten by mirror metadata.
+    fn check_cached_relation_layout(&self, rel: &PgRelation) -> Result<()> {
+        validate_pg_cdc_metadata_names(
+            &rel.namespace,
+            &rel.name,
+            rel.columns.iter().map(|column| column.name.as_str()),
+            self.cfg.compat_columns,
+        )
+    }
+
     fn run_replication_loop(
         &self,
         repl_conn: &mut PgWireClient,
@@ -8286,6 +9381,8 @@ impl PgMirrorRunner {
         shutdown: &AtomicBool,
     ) -> Result<()> {
         let mut relations: HashMap<u32, PgRelation> = HashMap::new();
+        // Cached layouts of mirrored tables that use a reserved metadata column name.
+        let mut reserved_layouts: HashSet<u32> = HashSet::new();
         let mut cur_tx = InFlightTx::default();
         // `pgoutput` v2+ interleaved concurrent streaming transactions keyed by top-level `xid`.
         let mut streaming_txs: HashMap<u32, InFlightTx> = HashMap::new();
@@ -8543,9 +9640,20 @@ impl PgMirrorRunner {
                         }
                         PgOutputMessage::Relation(mut rel) => {
                             let full_key = format!("{}.{}", rel.namespace, rel.name);
-                            if allowed_filter
-                                .as_ref()
-                                .is_none_or(|f| f.contains(&full_key))
+                            // A Relation decoded inside a transaction that the table's latest copy
+                            // already covers describes a schema that copy supersedes (for example
+                            // the pre-DROP layout of a same-transaction DROP + re-ADD). That
+                            // transaction's changes are skipped at decode, so only register the
+                            // Relation for decoding; schema evolution would undo the copy.
+                            let relation_xid =
+                                active_stream_xid.or_else(|| cur_tx.active.then_some(cur_tx.xid));
+                            let covered_by_copy = relation_xid.is_some_and(|xid| {
+                                is_covered_by_backfill_snapshot(ck, &full_key, xid, wal_start)
+                            });
+                            if !covered_by_copy
+                                && allowed_filter
+                                    .as_ref()
+                                    .is_none_or(|f| f.contains(&full_key))
                             {
                                 // Flush already-committed buffered batches BEFORE any Relation-path
                                 // schema evolution (RENAME/DROP+ADD/retype) or re-add backfill so
@@ -8626,16 +9734,39 @@ impl PgMirrorRunner {
                                     // the column held before the DROP. PostgreSQL no longer has it, so
                                     // strip it; the column then reads NULL, as in PostgreSQL.
                                     toast_cache.invalidate_table(&target_tbl);
-                                    strip_buffered_op_columns(&mut cur_tx.ops, &target_tbl, &cleared);
+                                    strip_buffered_op_columns(
+                                        &mut cur_tx.ops,
+                                        &target_tbl,
+                                        &full_key,
+                                        &cleared,
+                                    );
                                     for tx in streaming_txs.values_mut() {
-                                        strip_buffered_op_columns(&mut tx.ops, &target_tbl, &cleared);
+                                        strip_buffered_op_columns(
+                                            &mut tx.ops,
+                                            &target_tbl,
+                                            &full_key,
+                                            &cleared,
+                                        );
                                     }
                                     for tx in prepared_txs.values_mut() {
-                                        strip_buffered_op_columns(&mut tx.ops, &target_tbl, &cleared);
+                                        strip_buffered_op_columns(
+                                            &mut tx.ops,
+                                            &target_tbl,
+                                            &full_key,
+                                            &cleared,
+                                        );
                                     }
                                 }
                             }
-                            relations.insert(rel.rel_id, rel);
+                            let mirrored = allowed_filter
+                                .as_ref()
+                                .is_none_or(|f| f.contains(&full_key));
+                            self.cache_relation(
+                                &mut relations,
+                                &mut reserved_layouts,
+                                rel,
+                                mirrored,
+                            );
                         }
                         PgOutputMessage::Insert { rel_id, tuple } => {
                             if active_stream_xid.is_none() && cur_tx.already_applied {
@@ -8657,6 +9788,9 @@ impl PgMirrorRunner {
                             if is_covered_by_backfill_snapshot(ck, &full_key, top_xid, wal_start) {
                                 continue;
                             }
+                            if reserved_layouts.contains(&rel_id) {
+                                self.check_cached_relation_layout(rel)?;
+                            }
                             let target =
                                 self.cfg.destination_table_name(&rel.namespace, &rel.name);
                             let op_res = (|| -> Result<BufferedTxOp> {
@@ -8668,6 +9802,7 @@ impl PgMirrorRunner {
                                     pk_values,
                                     row,
                                     is_insert: true,
+                                    source_key: Some(full_key.clone()),
                                 })
                             })();
                             let tx_target = if let Some(sx) = active_stream_xid {
@@ -8716,6 +9851,9 @@ impl PgMirrorRunner {
                             let top_xid = active_stream_xid.unwrap_or(cur_tx.xid);
                             if is_covered_by_backfill_snapshot(ck, &full_key, top_xid, wal_start) {
                                 continue;
+                            }
+                            if reserved_layouts.contains(&rel_id) {
+                                self.check_cached_relation_layout(rel)?;
                             }
                             let target =
                                 self.cfg.destination_table_name(&rel.namespace, &rel.name);
@@ -8769,6 +9907,7 @@ impl PgMirrorRunner {
                                         target_table: target.clone(),
                                         pk_values: old_pk_values,
                                         row: old_row,
+                                        source_key: Some(full_key.clone()),
                                     })
                                 } else {
                                     None
@@ -8789,6 +9928,7 @@ impl PgMirrorRunner {
                                     pk_values: new_pk_values,
                                     row,
                                     is_insert: false,
+                                    source_key: Some(full_key.clone()),
                                 };
                                 Ok((del_op, upsert_op))
                             })();
@@ -8835,6 +9975,9 @@ impl PgMirrorRunner {
                             if is_covered_by_backfill_snapshot(ck, &full_key, top_xid, wal_start) {
                                 continue;
                             }
+                            if reserved_layouts.contains(&rel_id) {
+                                self.check_cached_relation_layout(rel)?;
+                            }
                             let target =
                                 self.cfg.destination_table_name(&rel.namespace, &rel.name);
                             let tx_target = if let Some(sx) = active_stream_xid {
@@ -8854,6 +9997,7 @@ impl PgMirrorRunner {
                                     target_table: target,
                                     pk_values,
                                     row,
+                                    source_key: Some(full_key.clone()),
                                 })
                             })();
                             match del_res {
@@ -9848,11 +10992,18 @@ impl PgMirrorRunner {
         // `is_deleted` (`1 > 0`), so omitting superseded DELETE frames guarantees cross-chunk
         // `DELETE -> Upsert` ends live! (`Upsert -> Upsert` and `Upsert -> Delete` already end at
         // the final op via `write_seq` / `is_deleted`.)
+        // Changes to a source relation before a later `TRUNCATE` of that relation in this
+        // transaction are superseded by it and never written (also on a shared destination,
+        // where the `TRUNCATE` only tombstones rows from earlier transactions).
+        let truncate_barriers = tx.spill_truncate_barriers();
         let mut suppressed_delete_frames: HashSet<u64> = HashSet::new();
         if tx.has_delete_in_spill {
             let mut active_deletes: HashMap<(String, String), u64> = HashMap::new();
             tx.for_each_spilled_op(self.cfg.key_ring.as_deref(), |frame_idx, _subxid, op| {
                 send_spill_keepalive(frame_idx, repl_conn)?;
+                if spilled_op_superseded_by_truncate(&op, frame_idx, &truncate_barriers) {
+                    return Ok(());
+                }
                 match op {
                     BufferedTxOp::Delete {
                         target_table,
@@ -9980,7 +11131,9 @@ impl PgMirrorRunner {
 
         tx.for_each_spilled_op(self.cfg.key_ring.as_deref(), |frame_idx, _subxid, op| {
             send_spill_keepalive(frame_idx, repl_conn)?;
-            if suppressed_delete_frames.contains(&frame_idx) {
+            if suppressed_delete_frames.contains(&frame_idx)
+                || spilled_op_superseded_by_truncate(&op, frame_idx, &truncate_barriers)
+            {
                 return Ok(());
             }
             match &op {
@@ -10261,7 +11414,7 @@ impl PgMirrorRunner {
                         pks.insert(pk_canonical_key(&pk_vals));
                         Ok(())
                     })
-                    .map_err(|e| annotate_copy_table_error(sib_schema, sib_table, e))?;
+                    .map_err(|e| self.annotate_session_copy_error(sib_schema, sib_table, e))?;
             }
             Ok(pks)
         })();
@@ -10272,9 +11425,8 @@ impl PgMirrorRunner {
         // Stamp tombstones at `version - 1` so rows from earlier transactions (ver <= version - 1)
         // are beaten (including on equal version via `is_deleted = 1 > 0`), while any post-TRUNCATE
         // INSERT inside the SAME transaction (ver == version) strictly outranks the tombstone.
-        // Known gap (`TRA-154`): rows this transaction upserted BEFORE the TRUNCATE also carry
-        // `version` and were flushed by the caller first, so they outrank these tombstones and
-        // stay live.
+        // Changes this transaction made to the truncated source BEFORE the TRUNCATE never reach
+        // here: `drop_ops_superseded_by_truncate` and the spill barriers remove them first.
         let tomb_ver = if version > 0 { version - 1 } else { 0 };
         let max_chunk_rows = self.cfg.snapshot_batch_rows.max(1);
         let mut tomb_chunk: Vec<CustomRow> = Vec::new();
@@ -10408,6 +11560,12 @@ impl PgMirrorRunner {
     /// carry pre-rename column names or pre-DROP column values and cannot be rewritten, so a
     /// verified rename (`TRA-94`), a `DROP COLUMN` or a `DROP` + re-`ADD` (`TRA-252`) fails closed
     /// before that change's target DDL runs. In-RAM buffered ops are rewritten by the caller.
+    ///
+    /// A `DROP` + re-`ADD` detected from a changed attnum in the live catalog re-copies the table
+    /// instead (as a non-coercible retype does) and returns `backfilled == true` with no cleared
+    /// columns: the copy holds the final state of every transaction its snapshot sees, so no
+    /// buffered value needs stripping, and spilled ops of those transactions are filtered when
+    /// they are decoded again.
     #[allow(clippy::type_complexity)]
     fn ensure_relation_schema_with_shutdown(
         &self,
@@ -10421,6 +11579,12 @@ impl PgMirrorRunner {
         validate_pg_ident(&rel.name, "table")?;
         let key = format!("{}.{}", rel.namespace, rel.name);
         let target_table = self.cfg.destination_table_name(&rel.namespace, &rel.name);
+        validate_pg_cdc_metadata_names(
+            &rel.namespace,
+            &rel.name,
+            rel.columns.iter().map(|column| column.name.as_str()),
+            self.cfg.compat_columns,
+        )?;
 
         let mut needs_backfill = ck
             .tables
@@ -10721,50 +11885,171 @@ impl PgMirrorRunner {
             }
 
             // 0. Detect back-to-back DROP + re-ADD of a same-named column via `attnum` change.
+            //    A pgoutput Relation carries no attnum, and PostgreSQL can send one before any
+            //    change of a transaction (after a reconnect or a cache invalidation), so the
+            //    stream cannot place the DROP + re-ADD among the changes buffered around it.
+            //    Re-copy the table instead, as for a non-coercible retype: the copy's snapshot
+            //    already holds the final state of every transaction it sees, the caller drops the
+            //    ops those transactions buffered, and their later ops and Relations are skipped
+            //    at decode. A shared destination fails closed, as a retype does.
             if let Some(ref live_an) = live_attnums {
-                for col in &effective_rel.columns {
-                    if let (Some(&prev_an), Some(&cur_an)) =
-                        (ddl_state.attnums.get(&col.name), live_an.get(&col.name))
-                        && prev_an != cur_an
-                    {
-                        validate_pg_ident(&col.name, "column")?;
-                        if inflight_spill_holds_target {
+                let readded: Vec<(&PgRelationColumn, i16, i16)> = effective_rel
+                    .columns
+                    .iter()
+                    .filter_map(|col| {
+                        match (ddl_state.attnums.get(&col.name), live_an.get(&col.name)) {
+                            (Some(&prev_an), Some(&cur_an)) if prev_an != cur_an => {
+                                Some((col, prev_an, cur_an))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                if let Some(&(first_col, prev_an, cur_an)) = readded.first() {
+                    let first_name = first_col.name.as_str();
+                    if self.is_shared_destination(ck, &key, &target_table) {
+                        return Err(DbError::InvalidArgument(format!(
+                            "PostgreSQL column '{key}.{first_name}' was dropped and re-added (attnum {prev_an} -> {cur_an}) on shared destination '{target_table}'; refusing the automatic TRUNCATE + re-copy that would wipe sibling source tables — re-bootstrap required"
+                        )));
+                    }
+                    let readded_names: Vec<String> =
+                        readded.iter().map(|(c, _, _)| c.name.clone()).collect();
+                    for name in &readded_names {
+                        validate_pg_ident(name, "column")?;
+                    }
+                    // The columns the checkpoint tracks before the copy replaces them with the
+                    // live catalog's.
+                    let tracked_cols: Vec<(String, u32)> = ck
+                        .tables
+                        .get(&key)
+                        .map(|m| m.columns.iter().map(|(c, oid, _)| (c.clone(), *oid)).collect())
+                        .unwrap_or_default();
+                    let mut reconciled_drops: Vec<(String, u32)> = Vec::new();
+                    // Keep transient network/IO failures retryable: until the re-copy completes,
+                    // the checkpoint still holds the old attnum, so the next Relation for this
+                    // table (sent again after a reconnect) re-copies it again.
+                    let mut sql_conn = PgWireClient::connect(&self.cfg, false)?;
+                    let resnap_res = (|| -> Result<u64> {
+                        sql_conn.simple_query(
+                            "SET TimeZone = 'UTC'; SET DateStyle = 'ISO, MDY'; SET bytea_output = 'hex';",
+                        )?;
+                        // The target column still holds pre-DROP values and the old type, and
+                        // this Relation can show the old layout: drop the column and add it back
+                        // with its live PostgreSQL type before the copy refills the table.
+                        let live_meta = self.introspect_and_create_table(
+                            &mut sql_conn,
+                            &effective_rel.namespace,
+                            &effective_rel.name,
+                        )?;
+                        // The copy reads the live column list, which can be ahead of this
+                        // Relation: a column added or dropped in PostgreSQL by a later
+                        // transaction that the copy also covers. That transaction's Relation is
+                        // skipped as covered, so make the destination match the live catalog
+                        // now: drop tracked columns that are no longer live (recorded as
+                        // retired) and add live columns the destination does not have.
+                        let live_col_names: BTreeSet<&str> =
+                            live_meta.columns.iter().map(|(c, _, _)| c.as_str()).collect();
+                        let stale: Vec<(String, u32)> = tracked_cols
+                            .iter()
+                            .filter(|(c, _)| !live_col_names.contains(c.as_str()))
+                            .cloned()
+                            .collect();
+                        if !stale.is_empty() && inflight_spill_holds_target {
+                            let names: Vec<&str> = stale.iter().map(|(c, _)| c.as_str()).collect();
                             return Err(DbError::InvalidArgument(format!(
-                                "DROP + re-ADD of column '{key}.{}' (attnum {prev_an} -> {cur_an}) arrived while an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk; spilled rows still carry the column's pre-DROP values and cannot be rewritten, so the column was NOT reset on the target. Re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint)",
-                                col.name
+                                "DROP COLUMN {names:?} on '{key}' was found while re-copying the table, and an in-flight PostgreSQL transaction has already spilled rows for TrajectDB table '{target_table}' to disk; spilled rows still carry the dropped column values and cannot be rewritten, so the column(s) were NOT dropped on the target. Re-bootstrap the mirror (remove the PGCD01 checkpoint and restart with --allow-rebootstrap-on-missing-checkpoint)"
                             )));
                         }
-                        let drop_sql = format!(
-                            "ALTER TABLE `{target_table}` DROP COLUMN IF EXISTS `{}`",
-                            col.name
-                        );
-                        self.sink.execute_ddl(&drop_sql)?;
-                        let tdb_ty = pg_oid_to_trajectdb_type(col.type_oid, true);
-                        let add_sql = format!(
-                            "ALTER TABLE `{target_table}` ADD COLUMN IF NOT EXISTS `{}` {tdb_ty}",
-                            col.name
-                        );
-                        self.sink.execute_ddl(&add_sql)?;
-                        if let Some(slot) =
-                            existing.columns.iter_mut().find(|(c, _, _)| *c == col.name)
-                        {
-                            slot.1 = col.type_oid;
-                            slot.2 = true;
+                        for (name, _) in &stale {
+                            validate_pg_ident(name, "column")?;
+                            self.sink.execute_ddl(&format!(
+                                "ALTER TABLE `{target_table}` DROP COLUMN IF EXISTS `{name}`"
+                            ))?;
                         }
-                        ddl_state.attnums.insert(col.name.clone(), cur_an);
-                        if let Ok(mut ra) = self.attnum_resets_ahead.lock() {
-                            let entry = ra.entry(key.clone()).or_default();
-                            entry.insert(col.name.clone(), cur_an);
+                        reconciled_drops = stale;
+                        for (name, live_oid, _) in &live_meta.columns {
+                            if readded_names.contains(name)
+                                || tracked_cols.iter().any(|(c, _)| c == name)
+                            {
+                                continue;
+                            }
+                            validate_pg_ident(name, "column")?;
+                            let tdb_ty = pg_oid_to_trajectdb_type(*live_oid, true);
+                            self.sink.execute_ddl(&format!(
+                                "ALTER TABLE `{target_table}` ADD COLUMN IF NOT EXISTS `{name}` {tdb_ty}"
+                            ))?;
                         }
-                        ddl_state.type_mods.insert(col.name.clone(), col.type_mod);
-                        ddl_state.retired_columns.remove(&col.name);
-                        ddl_state.rename_aliases.remove(&col.name);
-                        cleared_columns.push(col.name.clone());
-                        self.metrics
-                            .schema_evolutions_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        evolved = true;
+                        for name in &readded_names {
+                            self.sink.execute_ddl(&format!(
+                                "ALTER TABLE `{target_table}` DROP COLUMN IF EXISTS `{name}`"
+                            ))?;
+                            if let Some((_, live_oid, _)) =
+                                live_meta.columns.iter().find(|(c, _, _)| c == name)
+                            {
+                                let tdb_ty = pg_oid_to_trajectdb_type(*live_oid, true);
+                                self.sink.execute_ddl(&format!(
+                                    "ALTER TABLE `{target_table}` ADD COLUMN IF NOT EXISTS `{name}` {tdb_ty}"
+                                ))?;
+                            }
+                        }
+                        self.backfill_table_consistent(
+                            &mut sql_conn,
+                            &effective_rel.namespace,
+                            &effective_rel.name,
+                            snapshot_cdc_version(ck.confirmed_flush_lsn),
+                            ck,
+                            shutdown,
+                            repl_keepalive.as_mut().map(|(c, l)| (&mut **c, *l)),
+                        )
+                    })();
+                    sql_conn.terminate();
+                    if shutdown.load(Ordering::Acquire) {
+                        return Ok((false, renamed_columns, effective_rel, Vec::new()));
                     }
+                    resnap_res?;
+                    // The copy re-read the columns, attnums and typmods from the live catalog;
+                    // track those, so later Relations compare against the state the copy holds.
+                    if let Ok(cache) = self.introspected_ddl_cache.lock()
+                        && let Some(live) = cache.get(&key)
+                    {
+                        ddl_state.attnums = live.attnums.clone();
+                        ddl_state.type_mods = live.type_mods.clone();
+                    }
+                    let live_names: BTreeSet<String> = ck
+                        .tables
+                        .get(&key)
+                        .map(|m| m.columns.iter().map(|(c, _, _)| c.clone()).collect())
+                        .unwrap_or_default();
+                    ddl_state.retired_columns.retain(|c, _| !live_names.contains(c));
+                    // Columns dropped above because PostgreSQL no longer has them are retired, as
+                    // a DROP COLUMN Relation would record them.
+                    for (name, oid) in &reconciled_drops {
+                        if !live_names.contains(name) {
+                            ddl_state.retired_columns.insert(name.clone(), *oid);
+                            ddl_state.type_mods.remove(name);
+                            ddl_state.attnums.remove(name);
+                            ddl_state.rename_aliases.retain(|_, v| v.as_str() != name.as_str());
+                        }
+                    }
+                    for name in &readded_names {
+                        ddl_state.rename_aliases.remove(name);
+                    }
+                    if let Ok(mut ra) = self.attnum_resets_ahead.lock() {
+                        ra.remove(&key);
+                    }
+                    if let Ok(mut dg) = self.dropped_columns.lock() {
+                        dg.remove(&key);
+                    }
+                    ck.table_column_ddl.insert(key.clone(), ddl_state);
+                    self.save_checkpoint_opts(ck, true)?;
+                    self.metrics
+                        .schema_evolutions_total
+                        .fetch_add(readded_names.len() as u64, Ordering::Relaxed);
+                    // Ops that open transactions buffered before this Relation can still carry
+                    // the dropped columns; the caller strips them, as for a DROP COLUMN.
+                    let cleared: Vec<String> =
+                        reconciled_drops.into_iter().map(|(name, _)| name).collect();
+                    return Ok((true, renamed_columns, effective_rel, cleared));
                 }
             }
 
@@ -10971,9 +12256,11 @@ impl PgMirrorRunner {
                     return Ok((false, renamed_columns, effective_rel, cleared_columns));
                 }
                 let _resnap_copied = resnap_res.map_err(|e| {
-                    DbError::InvalidArgument(format!(
-                        "PostgreSQL column '{key}.{first_col}' changed type/typmod (OID {prev_oid} typmod {prev_tm:?} -> OID {new_oid} typmod {new_tm}); re-snapshot of '{key}' failed ({e}); re-bootstrap required"
-                    ))
+                    map_type_change_resnapshot_error(e, |other| {
+                        format!(
+                            "PostgreSQL column '{key}.{first_col}' changed type/typmod (OID {prev_oid} typmod {prev_tm:?} -> OID {new_oid} typmod {new_tm}); re-snapshot of '{key}' failed ({other}); re-bootstrap required"
+                        )
+                    })
                 })?;
                 // Sync checkpoint columns + type_mods with the Relation message after re-snapshot.
                 if let Some(ex) = ck.tables.get_mut(&key) {
@@ -11451,7 +12738,9 @@ impl PgMirrorRunner {
                     pg_rows.insert(pk_k, canon);
                     Ok(())
                 })
-                .map_err(|e| annotate_copy_table_error(&schema, &pg_table, e))?;
+                .map_err(|e| {
+                    annotate_copy_table_error(&schema, &pg_table, e, self.cfg.max_copy_row_bytes)
+                })?;
                 pg_snapshots.push((schema, pg_table, meta, col_names, pg_digest, pg_rows));
             }
             let mut extra_sibling_pks: HashMap<String, HashSet<String>> = HashMap::new();
@@ -11502,7 +12791,14 @@ impl PgMirrorRunner {
                         target_set.insert(pk_canonical_key(&pk_vals));
                         Ok(())
                     })
-                    .map_err(|e| annotate_copy_table_error(&sib_schema, &sib_table, e))?;
+                    .map_err(|e| {
+                        annotate_copy_table_error(
+                            &sib_schema,
+                            &sib_table,
+                            e,
+                            self.cfg.max_copy_row_bytes,
+                        )
+                    })?;
             }
             Ok((pg_read_lsn, pg_snapshots, extra_sibling_pks))
         })();
@@ -11671,12 +12967,24 @@ impl PgMirrorRunner {
     /// allowing one-shot healing when a stopped/lagging checkpoint is still at or behind
     /// `report.pg_read_lsn` (since every row is re-verified live against PostgreSQL and stamped
     /// with a version strictly below future WAL commits).
+    ///
+    /// Repeated repairs of one destination table while the checkpoint stays at one position each
+    /// use a higher version (see [`PG_CDC_HEAL_VERSION_WINDOW`]), so a later repair of a key
+    /// outranks an earlier one, including an earlier repair's tombstone. Each destination table
+    /// has its own window. Once a table's window is used up, its repair is refused until the
+    /// mirror resumes and the checkpoint advances. Repairs of one slot in one process run one at
+    /// a time, so a repair that read PostgreSQL later never gets the lower version.
     pub fn heal_table_drift(&self, report: &PgDeepParityReport) -> Result<usize> {
         if report.matched {
             return Ok(0);
         }
-        // Reload checkpoint & compute repair_ver BEFORE reading PostgreSQL so any PG commit that
-        // lands after our PG read carries a strictly higher WAL LSN and outranks this repair.
+        // Held from before the checkpoint reload until the rows are written, so repairs of this
+        // slot take their PostgreSQL snapshots in the order of the versions they claim.
+        let slot_state = heal_slot_state(&self.cfg.slot_name);
+        let mut slot_guard = slot_state.lock().unwrap_or_else(|e| e.into_inner());
+        // Reload the checkpoint BEFORE reading PostgreSQL: the repair version is derived from this
+        // position, so any PG commit that lands after our PG read carries a strictly higher WAL
+        // LSN and outranks this repair.
         let ck = self.reload_checkpoint_from_disk()?;
         if report.confirmed_flush_lsn > 0 && ck.confirmed_flush_lsn < report.confirmed_flush_lsn {
             return Err(DbError::InvalidArgument(format!(
@@ -11705,7 +13013,6 @@ impl PgMirrorRunner {
                 "cannot heal unknown table '{key}' (not present in CDC checkpoint)"
             ))
         })?;
-        let repair_ver = deterministic_cdc_version(ck.confirmed_flush_lsn.saturating_add(1));
         let col_names: Vec<String> = meta.columns.iter().map(|(c, _, _)| c.clone()).collect();
         let pg_cols_sql: Vec<String> = col_names.iter().map(|c| format!("\"{c}\"")).collect();
 
@@ -11770,14 +13077,20 @@ impl PgMirrorRunner {
                             seen_extra_in_pg.insert(pk_k.clone());
                         }
                         if need_upsert.contains(pk_k.as_str()) || is_extra {
-                            row.insert(ver_col.to_string(), JsonValue::Int(repair_ver));
                             row.insert(del_col.to_string(), JsonValue::Int(0));
                             row.insert(sync_col.to_string(), JsonValue::String(synced_str.clone()));
                             repair_rows.push(row);
                         }
                         Ok(())
                     })
-                    .map_err(|e| annotate_copy_table_error(&report.schema, &report.pg_table, e))?;
+                    .map_err(|e| {
+                        annotate_copy_table_error(
+                            &report.schema,
+                            &report.pg_table,
+                            e,
+                            self.cfg.max_copy_row_bytes,
+                        )
+                    })?;
 
                 // On a shared destination, re-check EVERY sibling source table inside the SAME
                 // REPEATABLE READ snapshot before tombstoning any `extra_in_trajectdb` PK so
@@ -11834,7 +13147,6 @@ impl PgMirrorRunner {
                                 if extra_candidates.contains(pk_k.as_str())
                                     && seen_extra_in_pg.insert(pk_k)
                                 {
-                                    row.insert(ver_col.to_string(), JsonValue::Int(repair_ver));
                                     row.insert(del_col.to_string(), JsonValue::Int(0));
                                     row.insert(
                                         sync_col.to_string(),
@@ -11844,7 +13156,14 @@ impl PgMirrorRunner {
                                 }
                                 Ok(())
                             })
-                            .map_err(|e| annotate_copy_table_error(sib_schema, sib_table, e))?;
+                            .map_err(|e| {
+                                annotate_copy_table_error(
+                                    sib_schema,
+                                    sib_table,
+                                    e,
+                                    self.cfg.max_copy_row_bytes,
+                                )
+                            })?;
                     }
                 }
                 Ok(())
@@ -11870,7 +13189,6 @@ impl PgMirrorRunner {
                 for (pk_col, val) in meta.pk_columns.iter().zip(vals) {
                     tomb.insert(pk_col.clone(), val);
                 }
-                tomb.insert(ver_col.to_string(), JsonValue::Int(repair_ver));
                 tomb.insert(del_col.to_string(), JsonValue::Int(1));
                 tomb.insert(sync_col.to_string(), JsonValue::String(synced_str.clone()));
                 repair_rows.push(tomb);
@@ -11879,6 +13197,18 @@ impl PgMirrorRunner {
 
         let healed = repair_rows.len();
         if !repair_rows.is_empty() {
+            // One version for every row of this repair, above every earlier repair of this
+            // destination table at this checkpoint position. It is claimed only when there is
+            // something to write, so a refused or empty repair uses no version.
+            let repair_ver = self.claim_heal_repair_version(
+                &meta.target_table,
+                ver_col,
+                ck.confirmed_flush_lsn,
+                &mut slot_guard,
+            )?;
+            for row in &mut repair_rows {
+                row.insert(ver_col.to_string(), JsonValue::Int(repair_ver));
+            }
             // Content-bind the heal Idempotency-Key with a fresh nonce so repeated heals against a
             // frozen checkpoint never hit a stale cached 2xx HTTP response.
             let heal_nonce = now_unix_nanos();
@@ -11893,6 +13223,70 @@ impl PgMirrorRunner {
             self.sink.insert_rows(&meta.target_table, repair_rows, &ik)?;
         }
         Ok(healed)
+    }
+
+    /// Choose and record the version for a drift repair of `target_table` at checkpoint position
+    /// `confirmed_flush_lsn`. The caller holds the slot's repair lock (`slot_state`).
+    ///
+    /// The version is one above the highest version an earlier repair of the same destination
+    /// table at the same position used, as seen in the destination's stored rows (tombstones
+    /// included, where the sink can read them), in the repair record beside the checkpoint file
+    /// and, when an object store is configured, in the record object beside the checkpoint
+    /// object. Both records are written before any repair row, and a failed write of either one
+    /// refuses the repair, so a crash can skip a version but never reuse one.
+    fn claim_heal_repair_version(
+        &self,
+        target_table: &str,
+        ver_col: &str,
+        confirmed_flush_lsn: u64,
+        slot_state: &mut HealSlotState,
+    ) -> Result<i64> {
+        let base = deterministic_cdc_version(confirmed_flush_lsn);
+        let ceiling = base.saturating_add(PG_CDC_HEAL_VERSION_WINDOW);
+        let from_destination =
+            self.sink
+                .max_stored_version_in_range(target_table, ver_col, base, ceiling)?;
+        let slot = self.cfg.slot_name.as_str();
+        let key_ring = self.cfg.key_ring.as_deref();
+        let record_path = heal_record_path(&self.cfg.checkpoint_path);
+        let mut versions = load_heal_record(&record_path, slot, key_ring, confirmed_flush_lsn)?;
+        let remote: Option<(Arc<dyn ObjectStore>, String)> = self
+            .cfg
+            .checkpoint_object_store
+            .as_ref()
+            .map(|(store, key)| (Arc::clone(store), heal_record_object_key(key)));
+        if let Some((store, key)) = &remote {
+            let remote_versions =
+                load_remote_heal_record(&**store, key, slot, key_ring, confirmed_flush_lsn)?;
+            for (table, version) in remote_versions {
+                let highest = versions.entry(table).or_insert(version);
+                *highest = (*highest).max(version);
+            }
+        }
+        let from_record = versions.get(target_table).copied();
+        let version =
+            next_heal_repair_version(confirmed_flush_lsn, from_destination.max(from_record))?;
+        versions.insert(target_table.to_string(), version);
+        save_heal_record(&record_path, slot, key_ring, confirmed_flush_lsn, &versions)?;
+        if let Some((store, key)) = &remote {
+            if let Some(last) = slot_state.last_remote_record_put {
+                let elapsed = last.elapsed();
+                if elapsed < HEAL_RECORD_REMOTE_PUT_INTERVAL {
+                    std::thread::sleep(HEAL_RECORD_REMOTE_PUT_INTERVAL - elapsed);
+                }
+            }
+            let put = save_remote_heal_record(
+                &**store,
+                key,
+                slot,
+                key_ring,
+                confirmed_flush_lsn,
+                &versions,
+            );
+            slot_state.last_remote_record_put = Some(Instant::now());
+            put?;
+        }
+        Ok(version)
     }
 }
 
@@ -12056,29 +13450,37 @@ fn rename_buffered_op_columns(
 /// before the `DROP COLUMN`, which PostgreSQL no longer has. Applied unchanged, a re-added
 /// column would read that stale value instead of `NULL`, and a dropped column would keep it as
 /// an undeclared key that a later re-`ADD` of the name promotes.
+///
+/// Only ops decoded from `source_key` (`schema.table` of the relation whose column changed) are
+/// stripped: another source routed to the same destination still has the column in PostgreSQL,
+/// so its buffered values are kept. Ops that carry no source relation are matched by
+/// `target_table` alone.
 fn strip_buffered_op_columns(
     ops: &mut [(u32, BufferedTxOp)],
     target_table: &str,
+    source_key: &str,
     columns: &[String],
 ) {
     if columns.is_empty() {
         return;
     }
     for (_, op) in ops.iter_mut() {
-        let (t, row) = match op {
+        let (t, sk, row) = match op {
             BufferedTxOp::Upsert {
                 target_table: t,
+                source_key: sk,
                 row,
                 ..
             }
             | BufferedTxOp::Delete {
                 target_table: t,
+                source_key: sk,
                 row,
                 ..
-            } => (t, row),
+            } => (t, sk, row),
             BufferedTxOp::Truncate { .. } => continue,
         };
-        if t.as_str() != target_table {
+        if t.as_str() != target_table || sk.as_deref().is_some_and(|s| s != source_key) {
             continue;
         }
         for col in columns {
@@ -12138,12 +13540,300 @@ fn sweep_orphan_spill_files(checkpoint_path: &Path) {
     }
 }
 
-fn annotate_copy_table_error(schema: &str, pg_table: &str, err: DbError) -> DbError {
+fn annotate_copy_table_error(
+    schema: &str,
+    pg_table: &str,
+    err: DbError,
+    row_limit_bytes: usize,
+) -> DbError {
+    let qualified = format!("{schema}.{pg_table}");
+    match err {
+        DbError::PayloadTooLarge(msg) if !msg.contains(&qualified) => {
+            DbError::PayloadTooLarge(format!(
+                "PostgreSQL table '{qualified}': {msg} (per-row COPY wire limit is {})",
+                format_copy_row_limit(row_limit_bytes)
+            ))
+        }
+        other => other,
+    }
+}
+
+/// Name the table on a sink write of copied rows that was too large. The COPY row was read, so
+/// the message must not point at the COPY wire limit: the local sink's limit is on the encoded
+/// write (one custom-table WAL frame), which JSON escaping can make larger than the wire text.
+fn name_sink_batch_error(schema: &str, pg_table: &str, err: DbError) -> DbError {
     let qualified = format!("{schema}.{pg_table}");
     match err {
         DbError::PayloadTooLarge(msg) if !msg.contains(&qualified) => DbError::PayloadTooLarge(
-            format!("PostgreSQL table '{qualified}': {msg} (per-row COPY wire limit is 64 MiB)"),
+            format!("PostgreSQL table '{qualified}': the sink could not store copied rows: {msg}"),
         ),
+        other => other,
+    }
+}
+
+/// `true` when the pending snapshot batch must be written before a row of `row_bytes` joins it,
+/// so the batch stays within `batch_budget` and a large row is written on its own.
+fn snapshot_row_needs_preflush(
+    batch_len: usize,
+    batch_bytes: usize,
+    row_bytes: usize,
+    batch_budget: usize,
+) -> bool {
+    batch_len > 0 && batch_bytes.saturating_add(row_bytes) > batch_budget
+}
+
+/// How a failed `DROP_REPLICATION_SLOT` after a halt is handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotDropErrorKind {
+    /// `undefined_object`: the slot is already gone.
+    AlreadyDropped,
+    /// `object_in_use`: a closing walsender still holds the slot; retry.
+    InUse,
+    Other,
+}
+
+/// Classify a formatted PostgreSQL error by its SQLSTATE (`[42704]`, `[55006]`), which does not
+/// depend on the server's `lc_messages`. The English message text is a fallback for errors that
+/// carry no code.
+fn classify_slot_drop_error(msg: &str) -> SlotDropErrorKind {
+    if msg.contains("[42704]") {
+        SlotDropErrorKind::AlreadyDropped
+    } else if msg.contains("[55006]") {
+        SlotDropErrorKind::InUse
+    } else if msg.contains("does not exist") {
+        SlotDropErrorKind::AlreadyDropped
+    } else if msg.contains("is active") {
+        SlotDropErrorKind::InUse
+    } else {
+        SlotDropErrorKind::Other
+    }
+}
+
+/// Error of a failed re-snapshot after a column type change. A row the re-snapshot could not
+/// copy keeps its `PayloadTooLarge` error, so the session writes the halt marker for it instead
+/// of re-copying on every restart; any other error becomes the re-bootstrap error from
+/// `describe`.
+fn map_type_change_resnapshot_error(
+    err: DbError,
+    describe: impl FnOnce(DbError) -> String,
+) -> DbError {
+    match err {
+        DbError::PayloadTooLarge(_) => err,
+        other => DbError::InvalidArgument(describe(other)),
+    }
+}
+
+/// `64 MiB` for whole MiB values, otherwise the byte count.
+fn format_copy_row_limit(bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// Local halt marker path: the checkpoint path with `.halt` appended.
+pub fn pg_copy_halt_marker_path(checkpoint_path: &Path) -> PathBuf {
+    let mut raw = checkpoint_path.as_os_str().to_owned();
+    raw.push(".halt");
+    PathBuf::from(raw)
+}
+
+/// Object Store key of the halt marker: the checkpoint key with `.halt` appended.
+pub fn pg_copy_halt_marker_key(checkpoint_key: &str) -> String {
+    format!("{checkpoint_key}.halt")
+}
+
+/// A row the mirror could not copy (for example one over the COPY row limit). No retry can fix
+/// it, so the mirror records it in a sealed marker next to the checkpoint and refuses to start
+/// until an operator passes `--clear-halt`. Without the marker, every supervisor restart would
+/// reset the half-finished copy (truncate the targets and copy every table again) and stop at the
+/// same row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PgCopyHalt {
+    /// Source table as `schema.table`.
+    pub table: String,
+    /// The error that stopped the copy, with credentials redacted.
+    pub message: String,
+    /// Replication slot of the mirror that stopped.
+    pub slot_name: String,
+    /// `true` when the stop happened before the initial snapshot completed.
+    pub during_initial_copy: bool,
+    /// `true` once the slot was dropped so it no longer retains WAL on the primary.
+    pub slot_dropped: bool,
+    /// Unix milliseconds when the marker was written.
+    pub halted_at_ms: i64,
+}
+
+impl PgCopyHalt {
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        let mut m = BTreeMap::new();
+        m.insert("table".into(), JsonValue::String(self.table.clone()));
+        m.insert("message".into(), JsonValue::String(self.message.clone()));
+        m.insert("slot_name".into(), JsonValue::String(self.slot_name.clone()));
+        m.insert(
+            "during_initial_copy".into(),
+            JsonValue::Bool(self.during_initial_copy),
+        );
+        m.insert("slot_dropped".into(), JsonValue::Bool(self.slot_dropped));
+        m.insert("halted_at_ms".into(), JsonValue::Int(self.halted_at_ms));
+        JsonValue::Object(m).to_canonical_string().into_bytes()
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| DbError::Corruption("non-UTF-8 PG CDC halt marker JSON".into()))?;
+        let v = json::parse(text)?;
+        let s = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let b = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+        Ok(Self {
+            table: s("table"),
+            message: s("message"),
+            slot_name: s("slot_name"),
+            during_initial_copy: b("during_initial_copy"),
+            slot_dropped: b("slot_dropped"),
+            halted_at_ms: v.get("halted_at_ms").and_then(|x| x.as_i64()).unwrap_or(0),
+        })
+    }
+
+    /// Write the marker atomically (`0600`, fsync, optional key ring) to `path`, then PUT the same
+    /// sealed bytes to `remote` when given.
+    pub fn save(
+        &self,
+        path: &Path,
+        key_ring: Option<&KeyRing>,
+        remote: Option<&(Arc<dyn ObjectStore>, String)>,
+    ) -> Result<()> {
+        save_sealed_envelope(
+            path,
+            PG_CDC_HALT_MAGIC,
+            PG_CDC_HALT_AAD,
+            &self.to_json_bytes(),
+            key_ring,
+            false,
+        )?;
+        if let Some((store, key)) = remote {
+            let sealed = std::fs::read(path)?;
+            store.put(key, &sealed)?;
+        }
+        Ok(())
+    }
+
+    /// The sealed bytes [`PgCopyHalt::save`] writes, built in memory (for an Object Store copy
+    /// when the local file cannot be written).
+    pub fn encode_sealed(&self, key_ring: Option<&KeyRing>) -> Result<Vec<u8>> {
+        crate::streaming::encode_sealed_envelope(
+            PG_CDC_HALT_MAGIC,
+            PG_CDC_HALT_AAD,
+            &self.to_json_bytes(),
+            key_ring,
+            false,
+        )
+    }
+
+    /// Read the local marker, or the Object Store copy when there is no local file. Only a
+    /// missing file or object means "no marker"; any other read error is returned.
+    pub fn load(
+        path: &Path,
+        key_ring: Option<&KeyRing>,
+        remote: Option<&(Arc<dyn ObjectStore>, String)>,
+    ) -> Result<Option<Self>> {
+        if path.try_exists()? {
+            let payload = load_sealed_envelope(
+                path,
+                PG_CDC_HALT_MAGIC,
+                PG_CDC_HALT_AAD,
+                key_ring,
+                MAX_STREAMING_STATE_FILE_BYTES,
+            )?;
+            return Ok(Some(Self::from_json_bytes(&payload)?));
+        }
+        if let Some((store, key)) = remote {
+            let raw = match store.get(key) {
+                Ok(raw) => raw,
+                Err(DbError::NotFound(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if raw.len() > MAX_STREAMING_STATE_FILE_BYTES {
+                return Err(DbError::Corruption(format!(
+                    "remote halt marker '{key}' ({} bytes) exceeds max allowed {} bytes",
+                    raw.len(),
+                    MAX_STREAMING_STATE_FILE_BYTES
+                )));
+            }
+            let payload = crate::streaming::decode_sealed_envelope(
+                &raw,
+                PG_CDC_HALT_MAGIC,
+                PG_CDC_HALT_AAD,
+                key_ring,
+            )?;
+            return Ok(Some(Self::from_json_bytes(&payload)?));
+        }
+        Ok(None)
+    }
+
+    /// The error a start returns while this marker exists.
+    fn refusal(&self, marker: &str) -> DbError {
+        let slot_note = if self.slot_dropped {
+            format!(
+                " Replication slot '{}' was dropped, so the next run copies every table again.",
+                self.slot_name
+            )
+        } else if self.during_initial_copy {
+            format!(
+                " Replication slot '{}' may still exist and retain WAL on the primary.",
+                self.slot_name
+            )
+        } else {
+            format!(
+                " Replication slot '{}' is kept and retains WAL on the primary until the mirror resumes.",
+                self.slot_name
+            )
+        };
+        DbError::InvalidArgument(format!(
+            "pg-mirror stopped earlier on PostgreSQL table '{}': {}. Halt marker '{marker}' blocks restarts so the mirror does not truncate and copy its tables again.{slot_note} Fix or delete the row, leave the table out of --tables, or raise --max-copy-row-mb, then run once with --clear-halt. A raised limit alone does not clear the marker.",
+            self.table, self.message
+        ))
+    }
+}
+
+/// The WARN line printed after a halt during the initial copy dropped the replication slot.
+fn halt_slot_dropped_warning(slot_name: &str) -> String {
+    format!(
+        "[WARN] pg-mirror: dropped replication slot '{slot_name}' after the halt during the initial copy; it no longer retains WAL on the primary, and the next run after --clear-halt copies every table again"
+    )
+}
+
+/// The WARN line printed after a halt during the initial copy truncated the started destinations.
+fn halt_truncated_targets_warning(targets: &BTreeSet<String>) -> String {
+    let names: Vec<String> = targets.iter().map(|t| format!("'{t}'")).collect();
+    format!(
+        "[WARN] pg-mirror: truncated {} partly copied target table(s) after the halt: {}",
+        targets.len(),
+        names.join(", ")
+    )
+}
+
+/// Turn a full-volume or exhausted-quota I/O error from a spill or checkpoint write into
+/// [`DbError::StorageFull`] naming the path, the bytes being written and the remedies. Any other
+/// error is returned unchanged.
+fn pg_cdc_storage_full_error(what: &str, path: &Path, bytes: Option<u64>, err: DbError) -> DbError {
+    match err {
+        DbError::Io(ref io_err) if crate::error::is_storage_full_io(io_err) => {
+            let bytes_part = bytes
+                .map(|b| format!(" after {b} bytes"))
+                .unwrap_or_default();
+            DbError::StorageFull(format!(
+                "PostgreSQL mirror {what} write to '{}' failed{bytes_part}: {io_err}. Free space on that volume, raise --tx-spill-threshold-mb to keep more of each transaction in memory, lower --max-tx-spill-mb so the per-transaction ceiling stops a transaction before the volume fills, or move --checkpoint to a larger volume; the mirror stops instead of reconnecting because the same write would fail again",
+                path.display()
+            ))
+        }
         other => other,
     }
 }
@@ -12152,7 +13842,10 @@ fn is_fatal_cdc_error(e: &DbError) -> bool {
     match e {
         DbError::PermissionDenied(_)
         | DbError::InvalidArgument(_)
-        | DbError::PayloadTooLarge(_) => true,
+        | DbError::PayloadTooLarge(_)
+        | DbError::StorageFull(_) => true,
+        // A full volume or an exhausted quota fails the same write again on reconnect.
+        DbError::Io(io_err) => crate::error::is_storage_full_io(io_err),
         DbError::Corruption(msg) => {
             // Transient per-session spill file CRC/truncation errors and unknown relation OIDs on
             // a dropped stream recover cleanly on reconnect/replay. Permanent checkpoint/slot/2PC/
@@ -12545,6 +14238,217 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_copy_halt_slot_drop_and_truncate_warnings_name_slot_and_targets() {
+        let drop_line = halt_slot_dropped_warning("slot_halt");
+        assert!(drop_line.starts_with("[WARN] pg-mirror:"), "{drop_line}");
+        assert!(drop_line.contains("'slot_halt'"), "{drop_line}");
+        assert!(drop_line.contains("dropped replication slot"), "{drop_line}");
+
+        let targets: BTreeSet<String> = ["orders".to_string(), "pg_items".to_string()].into();
+        let truncate_line = halt_truncated_targets_warning(&targets);
+        assert!(truncate_line.starts_with("[WARN] pg-mirror:"), "{truncate_line}");
+        assert!(truncate_line.contains("truncated 2 "), "{truncate_line}");
+        assert!(truncate_line.contains("'orders', 'pg_items'"), "{truncate_line}");
+    }
+
+    #[test]
+    fn test_pg_cdc_reserved_metadata_columns_are_rejected_per_mode() {
+        let native_columns = ["id", "is_deleted"];
+        let err = validate_pg_cdc_metadata_names(
+            "public",
+            "events",
+            native_columns,
+            PgCdcCompatColumns::Native,
+        )
+        .expect_err("native metadata column must be rejected before snapshot writes");
+        assert!(matches!(err, DbError::InvalidArgument(_)));
+        assert!(err.to_string().contains("public.events"));
+        assert!(err.to_string().contains("is_deleted"));
+
+        let peerdb_columns = ["id", "_peerdb_is_deleted"];
+        let err = validate_pg_cdc_metadata_names(
+            "public",
+            "events",
+            peerdb_columns,
+            PgCdcCompatColumns::PeerDb,
+        )
+        .expect_err("PeerDB metadata column must be rejected before snapshot writes");
+        assert!(err.to_string().contains("_peerdb_is_deleted"));
+
+        assert!(validate_pg_cdc_metadata_names(
+            "public",
+            "events",
+            native_columns,
+            PgCdcCompatColumns::PeerDb,
+        )
+        .is_ok());
+        assert!(validate_pg_cdc_metadata_names(
+            "public",
+            "events",
+            peerdb_columns,
+            PgCdcCompatColumns::Native,
+        )
+        .is_ok());
+
+        // Generated PostgreSQL attributes are source columns too: the catalog query must pass
+        // their names through the same reservation check as ordinary attributes.
+        let generated_peerdb_columns = ["id", "_peerdb_version"];
+        let err = validate_pg_cdc_metadata_names(
+            "public",
+            "generated_events",
+            generated_peerdb_columns,
+            PgCdcCompatColumns::PeerDb,
+        )
+        .expect_err("generated PeerDB metadata column must be rejected before snapshot writes");
+        assert!(err.to_string().contains("_peerdb_version"));
+    }
+
+    #[test]
+    fn test_pg_cdc_relation_reserved_column_stops_before_sink_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_relation_reserved_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = Arc::new(DdlRecordingSink::default());
+        let cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_reserved",
+            "pub_reserved",
+            dir.join("ck.pgcd"),
+        );
+        let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+        let rel = PgRelation {
+            rel_id: 11,
+            namespace: "public".into(),
+            name: "events".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgRelationColumn {
+                    is_key: true,
+                    name: "id".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "_peerdb_version".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+            ],
+        };
+        let err = runner
+            .ensure_relation_schema(&rel, &mut PgMirrorCheckpoint::default())
+            .expect_err("a reserved source column must stop Relation handling");
+        assert!(matches!(err, DbError::InvalidArgument(_)), "got {err:?}");
+        assert!(err.to_string().contains("public.events"));
+        assert!(err.to_string().contains("_peerdb_version"));
+        assert!(sink.ddl.lock().unwrap().is_empty(), "no destination DDL before rejection");
+        assert!(sink.rows.lock().unwrap().is_empty(), "no source row before rejection");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pg_cdc_covered_relation_reserved_layout_is_marked_and_refused_on_use() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_cdc_covered_relation_reserved_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = Arc::new(DdlRecordingSink::default());
+        let cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_covered_reserved",
+            "pub_covered_reserved",
+            dir.join("ck.pgcd"),
+        );
+        let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+        let rel = PgRelation {
+            rel_id: 12,
+            namespace: "public".into(),
+            name: "covered_events".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgRelationColumn {
+                    is_key: true,
+                    name: "id".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+                PgRelationColumn {
+                    is_key: false,
+                    name: "_peerdb_is_deleted".into(),
+                    type_oid: 20,
+                    type_mod: -1,
+                },
+            ],
+        };
+        let mut relations = HashMap::new();
+        let mut reserved_layouts = HashSet::new();
+        // A published table that is not mirrored keeps its source column names: its changes
+        // are skipped, so its Relation is cached unmarked.
+        runner.cache_relation(&mut relations, &mut reserved_layouts, rel.clone(), false);
+        assert!(relations.contains_key(&12));
+        assert!(reserved_layouts.is_empty());
+
+        // A covered transaction skips ensure_relation_schema and may carry a historic layout
+        // that the copy supersedes, so caching it must not stop the mirror. The layout is
+        // marked, and a later uncovered change that would decode rows with it is refused.
+        runner.cache_relation(&mut relations, &mut reserved_layouts, rel.clone(), true);
+        assert!(relations.contains_key(&12));
+        assert!(reserved_layouts.contains(&12));
+        let err = runner
+            .check_cached_relation_layout(&relations[&12])
+            .expect_err("a change using a reserved layout must be refused");
+        assert!(matches!(err, DbError::InvalidArgument(_)), "got {err:?}");
+        assert!(err.to_string().contains("public.covered_events"));
+        assert!(err.to_string().contains("_peerdb_is_deleted"));
+
+        // A later Relation for the same table without the reserved name clears the mark.
+        let mut renamed = rel;
+        renamed.columns[1].name = "source_is_deleted".into();
+        runner.cache_relation(&mut relations, &mut reserved_layouts, renamed, true);
+        assert!(reserved_layouts.is_empty(), "a clean layout must clear the mark");
+        runner
+            .check_cached_relation_layout(&relations[&12])
+            .expect("a clean layout is accepted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pg_cdc_catalog_queries_include_generated_attributes() {
+        let preflight = pg_cdc_attribute_query("public", "events", "a.attname");
+        let introspection = pg_cdc_attribute_query(
+            "public",
+            "events",
+            "a.attname, a.atttypid::bigint, NOT a.attnotnull, a.atttypmod::bigint, a.attnum::bigint, a.attgenerated",
+        );
+        for query in [&preflight, &introspection] {
+            assert!(query.contains("a.attnum > 0"));
+            assert!(query.contains("NOT a.attisdropped"));
+            assert!(
+                !query.contains("a.attgenerated = ''"),
+                "generated columns must remain in the catalog result"
+            );
+        }
+        assert!(
+            introspection.contains("a.attgenerated"),
+            "introspection must identify generated attributes so it can validate then skip them"
+        );
+    }
+
+    #[test]
     fn test_lsn_parse_format_and_monotonic_version_above_8tb() {
         let lsn = parse_pg_lsn("0/16B3748").unwrap();
         assert_eq!(lsn, 0x16B_3748);
@@ -12560,6 +14464,110 @@ mod tests {
         let lsn_16tb_next = lsn_16tb + 64;
         assert!(deterministic_cdc_version(lsn_16tb) < deterministic_cdc_version(lsn_16tb_next));
         assert_eq!(deterministic_cdc_version(lsn_16tb), lsn_16tb as i64);
+    }
+
+    #[test]
+    fn test_heal_repair_versions_climb_within_window_then_refuse() {
+        let cfl = 0x1000u64;
+        let base = deterministic_cdc_version(cfl);
+        assert_eq!(next_heal_repair_version(cfl, None).unwrap(), base + 1);
+        // A version at or below the checkpoint position is not an earlier repair.
+        assert_eq!(next_heal_repair_version(cfl, Some(base)).unwrap(), base + 1);
+        assert_eq!(next_heal_repair_version(cfl, Some(base - 7)).unwrap(), base + 1);
+        assert_eq!(next_heal_repair_version(cfl, Some(base + 1)).unwrap(), base + 2);
+        assert_eq!(
+            next_heal_repair_version(cfl, Some(base + PG_CDC_HEAL_VERSION_WINDOW - 1)).unwrap(),
+            base + PG_CDC_HEAL_VERSION_WINDOW
+        );
+        let err = next_heal_repair_version(cfl, Some(base + PG_CDC_HEAL_VERSION_WINDOW))
+            .unwrap_err();
+        assert!(matches!(err, DbError::InvalidArgument(_)), "{err:?}");
+        assert!(err.to_string().contains("resume the mirror"), "{err}");
+
+        // Every repair version stays below the earliest possible end of a commit that is not yet
+        // applied, and below that commit's `TRUNCATE` tombstones (its end minus one), both when
+        // the position is a record boundary and when it is one byte before a held `PREPARE`.
+        for (position, next_record_start) in [(base, base), (base - 1, base)] {
+            let earliest_unapplied_commit_end = next_record_start + PG_WAL_RECORD_HEADER_BYTES;
+            assert!(position + PG_CDC_HEAL_VERSION_WINDOW < earliest_unapplied_commit_end - 1);
+        }
+    }
+
+    #[test]
+    fn test_heal_record_is_keyed_by_slot_and_checkpoint_position() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_heal_record_unit_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ck_path = dir.join("slot_a.pgcd");
+        let rec = heal_record_path(&ck_path);
+        assert_eq!(rec, dir.join("slot_a.pgcd.heal"));
+        assert!(load_heal_record(&rec, "slot_a", None, 0x1000).unwrap().is_empty());
+
+        // Versions are kept per destination table.
+        let versions: HealVersions =
+            BTreeMap::from([("ledger".to_string(), 0x1003), ("orders".to_string(), 0x1001)]);
+        save_heal_record(&rec, "slot_a", None, 0x1000, &versions).unwrap();
+        let loaded = load_heal_record(&rec, "slot_a", None, 0x1000).unwrap();
+        assert_eq!(loaded, versions);
+        assert_eq!(loaded.get("ledger"), Some(&0x1003));
+        assert_eq!(loaded.get("orders"), Some(&0x1001));
+        assert_eq!(loaded.get("other"), None);
+        // A new checkpoint position, or another slot, starts a new window.
+        assert!(load_heal_record(&rec, "slot_a", None, 0x2000).unwrap().is_empty());
+        assert!(load_heal_record(&rec, "slot_b", None, 0x1000).unwrap().is_empty());
+        // A readable record is kept when the checkpoint advances.
+        assert!(!remove_unreadable_heal_record(&rec, None).unwrap());
+        assert!(rec.is_file());
+
+        // Sealed with a key ring, the record reads back with that key ring.
+        let kr = KeyRing::new(1, [0x5Au8; 32]);
+        let sealed_versions: HealVersions = BTreeMap::from([("ledger".to_string(), 0x1005)]);
+        save_heal_record(&rec, "slot_a", Some(&kr), 0x1000, &sealed_versions).unwrap();
+        assert_eq!(
+            load_heal_record(&rec, "slot_a", Some(&kr), 0x1000).unwrap(),
+            sealed_versions
+        );
+
+        // The record object beside the checkpoint object holds the same content.
+        let store = crate::storage::object_store::InMemoryObjectStore::new();
+        let key = heal_record_object_key("pg_mirror/slot_a.pgcd");
+        assert_eq!(key, "pg_mirror/slot_a.pgcd.heal");
+        assert!(load_remote_heal_record(&store, &key, "slot_a", Some(&kr), 0x1000)
+            .unwrap()
+            .is_empty());
+        save_remote_heal_record(&store, &key, "slot_a", Some(&kr), 0x1000, &sealed_versions)
+            .unwrap();
+        assert_eq!(
+            load_remote_heal_record(&store, &key, "slot_a", Some(&kr), 0x1000).unwrap(),
+            sealed_versions
+        );
+        assert!(load_remote_heal_record(&store, &key, "slot_a", Some(&kr), 0x2000)
+            .unwrap()
+            .is_empty());
+        let err = load_remote_heal_record(&store, &key, "slot_a", None, 0x1000).unwrap_err();
+        assert!(matches!(err, DbError::Corruption(_)), "{err:?}");
+        assert!(err.to_string().contains("delete the object"), "{err}");
+
+        // A sealed record read without the key ring is unreadable and fails closed; the mirror
+        // deletes it when its checkpoint advances, so the next repair can run.
+        let err = load_heal_record(&rec, "slot_a", None, 0x1000).unwrap_err();
+        assert!(matches!(err, DbError::Corruption(_)), "{err:?}");
+        assert!(err.to_string().contains("resume the mirror"), "{err}");
+        assert!(remove_unreadable_heal_record(&rec, None).unwrap());
+        assert!(!rec.exists());
+        assert!(load_heal_record(&rec, "slot_a", None, 0x2000).unwrap().is_empty());
+
+        // An unreadable record fails closed instead of restarting the window.
+        std::fs::write(&rec, b"not a repair record").unwrap();
+        let err = load_heal_record(&rec, "slot_a", None, 0x1000).unwrap_err();
+        assert!(matches!(err, DbError::Corruption(_)), "{err:?}");
+        assert!(remove_unreadable_heal_record(&rec, Some(&kr)).unwrap());
+        assert!(!rec.exists());
+        assert!(!remove_unreadable_heal_record(&rec, None).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13307,6 +15315,7 @@ mod tests {
                 pk_values: vec![("id".into(), JsonValue::Int(id))],
                 row,
                 is_insert: true,
+                source_key: None,
             }
         };
         let make_spilled_tx = |use_kr: bool| -> (InFlightTx, PathBuf) {
@@ -13650,6 +15659,115 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A full volume or an exhausted quota stops the mirror instead of reconnecting: the same
+    /// spill or checkpoint write would fail again on every retry.
+    #[test]
+    fn test_storage_full_is_fatal_and_named() {
+        // Kinds and raw OS codes for a full volume or an exhausted quota are fatal.
+        assert!(is_fatal_cdc_error(&DbError::Io(io::Error::from(
+            io::ErrorKind::StorageFull
+        ))));
+        assert!(is_fatal_cdc_error(&DbError::Io(io::Error::from(
+            io::ErrorKind::QuotaExceeded
+        ))));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            // ENOSPC is 28 on Linux and macOS.
+            assert!(is_fatal_cdc_error(&DbError::Io(io::Error::from_raw_os_error(28))));
+            #[cfg(target_os = "linux")]
+            let edquot = 122;
+            #[cfg(target_os = "macos")]
+            let edquot = 69;
+            assert!(is_fatal_cdc_error(&DbError::Io(io::Error::from_raw_os_error(edquot))));
+            // EIO stays retryable.
+            assert!(!is_fatal_cdc_error(&DbError::Io(io::Error::from_raw_os_error(5))));
+        }
+        assert!(is_fatal_cdc_error(&DbError::StorageFull("x".into())));
+        assert!(!is_fatal_cdc_error(&DbError::Io(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "transient drop"
+        ))));
+
+        // The mapped error names the path, the bytes written and the remedies.
+        let path = std::path::PathBuf::from("/var/lib/mirror/.s.pgcd.spill.1_2_3.tmp");
+        let mapped = pg_cdc_storage_full_error(
+            "spill",
+            &path,
+            Some(4096),
+            DbError::Io(io::Error::from(io::ErrorKind::StorageFull)),
+        );
+        assert!(matches!(mapped, DbError::StorageFull(_)), "got: {mapped:?}");
+        let msg = mapped.to_string();
+        assert!(msg.contains(".s.pgcd.spill.1_2_3.tmp"), "got: {msg}");
+        assert!(msg.contains("4096 bytes"), "got: {msg}");
+        assert!(msg.contains("--max-tx-spill-mb"), "got: {msg}");
+        assert!(msg.contains("--tx-spill-threshold-mb"), "got: {msg}");
+        assert_eq!(mapped.error_code(), "ERR_STORAGE_FULL");
+        assert!(!mapped.is_retryable());
+        assert_eq!(
+            crate::server::pgwire::pg_sqlstate(&mapped, false),
+            "53100"
+        );
+
+        // Other errors pass through unchanged and stay retryable.
+        let other = pg_cdc_storage_full_error(
+            "spill",
+            &path,
+            None,
+            DbError::Io(io::Error::new(io::ErrorKind::ConnectionReset, "reset")),
+        );
+        assert!(matches!(other, DbError::Io(_)));
+        assert!(!is_fatal_cdc_error(&other));
+    }
+
+    /// A spill write that hits a full device fails with `StorageFull` naming the spill file, and
+    /// the partial spill file is removed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_spill_write_on_full_device_is_fatal_and_removes_spill_file() {
+        let Ok(dev_full) = std::fs::OpenOptions::new().write(true).open("/dev/full") else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "pg_cdc_spill_enospc_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_full",
+            "pub_full",
+            dir.join("s.pgcd"),
+        );
+        cfg.tx_spill_threshold_bytes = Some(1);
+        let metrics = PgMirrorMetrics::default();
+        let spill_path = dir.join(".s.pgcd.spill.0_1_1.tmp");
+        std::fs::write(&spill_path, b"").unwrap();
+        let mut tx = InFlightTx::new_active(1);
+        // A spill writer whose writes reach a device that always reports ENOSPC.
+        tx.spill_path = Some(spill_path.clone());
+        tx.spill_writer = Some(BufWriter::with_capacity(1, dev_full));
+        let op = BufferedTxOp::Truncate {
+            target_table: "t".into(),
+            source_key: None,
+        };
+        let err = tx.push_op(1, op, &cfg, &metrics).unwrap_err();
+        assert!(matches!(err, DbError::StorageFull(_)), "got: {err:?}");
+        assert!(is_fatal_cdc_error(&err), "must not be retried: {err}");
+        assert!(
+            err.to_string().contains(".s.pgcd.spill.0_1_1.tmp"),
+            "error must name the spill file: {err}"
+        );
+        assert!(tx.spill_path.is_none(), "spill state must be cleared");
+        assert!(!spill_path.exists(), "partial spill file must be removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_tra252_unit_non_coercible_retype_and_drop_readd() {
         let dir = std::env::temp_dir().join(format!(
@@ -13940,6 +16058,7 @@ mod tests {
                 pk_values: vec![("id".into(), JsonValue::Int(id))],
                 row,
                 is_insert: false,
+                source_key: None,
             }
         };
         let mut ops: Vec<(u32, BufferedTxOp)> =
@@ -13968,7 +16087,7 @@ mod tests {
             .unwrap();
         assert!(renamed.is_empty());
         assert_eq!(cleared, vec!["status".to_string()]);
-        strip_buffered_op_columns(&mut ops, "s", &cleared);
+        strip_buffered_op_columns(&mut ops, "s", "public.s", &cleared);
         match &ops[0].1 {
             BufferedTxOp::Upsert { row, .. } => {
                 assert!(!row.contains_key("status"), "pre-DROP value must be stripped: {row:?}");
@@ -14018,6 +16137,52 @@ mod tests {
         assert_eq!(id2.rows.len(), 1);
         assert_eq!(id2.rows[0][0], JsonValue::Null);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two sources routed to one destination: a column dropped (or dropped and re-added) in one
+    /// source is stripped only from that source's buffered ops. The other source still has the
+    /// column in PostgreSQL, so its buffered value is kept. An op without a source relation is
+    /// matched by destination, and ops for another destination are left alone.
+    #[test]
+    fn stripped_columns_are_removed_only_from_ops_of_the_changed_source() {
+        let op = |target: &str, source: Option<&str>, id: i64| -> (u32, BufferedTxOp) {
+            let mut row = BTreeMap::new();
+            row.insert("id".into(), JsonValue::Int(id));
+            row.insert("status".into(), JsonValue::String(format!("s{id}")));
+            (
+                7,
+                BufferedTxOp::Upsert {
+                    target_table: target.to_string(),
+                    pk_values: vec![("id".into(), JsonValue::Int(id))],
+                    row,
+                    is_insert: false,
+                    source_key: source.map(str::to_string),
+                },
+            )
+        };
+        let mut ops = vec![
+            op("events", Some("public.p1"), 1),
+            op("events", Some("public.p2"), 2),
+            op("events", None, 3),
+            op("other", Some("public.p1"), 4),
+        ];
+        strip_buffered_op_columns(&mut ops, "events", "public.p1", &["status".to_string()]);
+        let status_of = |idx: usize| match &ops[idx].1 {
+            BufferedTxOp::Upsert { row, .. } => row.get("status").cloned(),
+            other => panic!("unexpected op {other:?}"),
+        };
+        assert_eq!(status_of(0), None, "the changed source's value must be stripped");
+        assert_eq!(
+            status_of(1),
+            Some(JsonValue::String("s2".into())),
+            "a sibling source's value must be kept"
+        );
+        assert_eq!(status_of(2), None, "an op without a source is matched by destination");
+        assert_eq!(
+            status_of(3),
+            Some(JsonValue::String("s4".into())),
+            "ops for another destination must be left alone"
+        );
     }
 
     #[test]
@@ -14124,6 +16289,7 @@ mod tests {
                 pk_values: vec![("id".into(), JsonValue::Int(id))],
                 row,
                 is_insert: false,
+                source_key: None,
             }
         };
 
@@ -14332,6 +16498,7 @@ mod tests {
                 pk_values: vec![("id".into(), JsonValue::Int(id))],
                 row,
                 is_insert: false,
+                source_key: None,
             }
         };
         let make_delete = |tbl: &str, id: i64| -> BufferedTxOp {
@@ -14341,6 +16508,7 @@ mod tests {
                 target_table: tbl.to_string(),
                 pk_values: vec![("id".into(), JsonValue::Int(id))],
                 row,
+                source_key: None,
             }
         };
 
@@ -14677,6 +16845,7 @@ mod tests {
                 pk_values: vec![("id".into(), JsonValue::Int(id))],
                 row,
                 is_insert: false,
+                source_key: None,
             }
         };
         let pk7 = [("id".to_string(), JsonValue::Int(7))];
@@ -15338,6 +17507,7 @@ mod tests {
                 pk_values: vec![("id".into(), JsonValue::Int(id))],
                 row,
                 is_insert: false,
+                source_key: None,
             }
         };
         let op_target = |op: &BufferedTxOp| -> String {
@@ -15435,6 +17605,809 @@ mod tests {
         .unwrap();
         drop(spilled);
         drop(spilled_other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Object Store wrapper for halt marker tests: optional failing PUTs and GETs.
+    struct HaltTestStore {
+        inner: crate::storage::object_store::LocalFsObjectStore,
+        fail_puts: AtomicBool,
+        fail_gets: AtomicBool,
+    }
+
+    impl ObjectStore for HaltTestStore {
+        fn put(&self, key: &str, data: &[u8]) -> Result<()> {
+            if self.fail_puts.load(Ordering::Acquire) {
+                return Err(DbError::Http("simulated object store outage".into()));
+            }
+            self.inner.put(key, data)
+        }
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            if self.fail_gets.load(Ordering::Acquire) {
+                return Err(DbError::Http("simulated object store outage".into()));
+            }
+            self.inner.get(key)
+        }
+        fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>> {
+            self.inner.list(prefix)
+        }
+        fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key)
+        }
+        fn put_if_none_match(&self, key: &str, data: &[u8]) -> Result<bool> {
+            self.inner.put_if_none_match(key, data)
+        }
+        fn get_range(&self, key: &str, start: u64, end_inclusive: u64) -> Result<Vec<u8>> {
+            self.inner.get_range(key, start, end_inclusive)
+        }
+    }
+
+    /// Sink that records DDL and accepts everything else.
+    #[derive(Default)]
+    struct DdlRecordingSink {
+        ddl: Mutex<Vec<String>>,
+        rows: Mutex<Vec<(String, Vec<CustomRow>)>>,
+    }
+
+    impl PgCdcSink for DdlRecordingSink {
+        fn execute_ddl(&self, sql: &str) -> Result<()> {
+            self.ddl.lock().unwrap().push(sql.to_string());
+            Ok(())
+        }
+        fn insert_rows(
+            &self,
+            target_table: &str,
+            rows: Vec<CustomRow>,
+            _k: &str,
+        ) -> Result<usize> {
+            let count = rows.len();
+            self.rows
+                .lock()
+                .unwrap()
+                .push((target_table.to_string(), rows));
+            Ok(count)
+        }
+        fn fetch_latest_row_by_pk(
+            &self,
+            _t: &str,
+            _pk: &[(String, JsonValue)],
+        ) -> Result<Option<CustomRow>> {
+            Ok(None)
+        }
+        fn count_live_rows(&self, _t: &str, _d: &str) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    fn halt_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_pg_halt_{tag}_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn src_upsert(src: &str, id: i64) -> BufferedTxOp {
+        let mut row = BTreeMap::new();
+        row.insert("id".into(), JsonValue::Int(id));
+        BufferedTxOp::Upsert {
+            target_table: "events".into(),
+            pk_values: vec![("id".into(), JsonValue::Int(id))],
+            row,
+            is_insert: true,
+            source_key: Some(src.into()),
+        }
+    }
+
+    fn src_delete(src: &str, id: i64) -> BufferedTxOp {
+        let mut row = BTreeMap::new();
+        row.insert("id".into(), JsonValue::Int(id));
+        BufferedTxOp::Delete {
+            target_table: "events".into(),
+            pk_values: vec![("id".into(), JsonValue::Int(id))],
+            row,
+            source_key: Some(src.into()),
+        }
+    }
+
+    fn src_truncate(src: &str) -> BufferedTxOp {
+        BufferedTxOp::Truncate {
+            target_table: "events".into(),
+            source_key: Some(src.into()),
+        }
+    }
+
+    fn op_summary(op: &BufferedTxOp) -> String {
+        match op {
+            BufferedTxOp::Upsert {
+                source_key, row, ..
+            } => format!(
+                "U {} {}",
+                source_key.as_deref().unwrap_or("-"),
+                row.get("id").and_then(JsonValue::as_i64).unwrap_or(-1)
+            ),
+            BufferedTxOp::Delete {
+                source_key, row, ..
+            } => format!(
+                "D {} {}",
+                source_key.as_deref().unwrap_or("-"),
+                row.get("id").and_then(JsonValue::as_i64).unwrap_or(-1)
+            ),
+            BufferedTxOp::Truncate { source_key, .. } => {
+                format!("T {}", source_key.as_deref().unwrap_or("-"))
+            }
+        }
+    }
+
+    #[test]
+    fn truncate_supersedes_earlier_changes_of_its_source_only() {
+        // BEGIN; INSERT p1 11; INSERT p2 21; DELETE p1 5; TRUNCATE p1; INSERT p1 12; COMMIT
+        // with p1 and p2 routed to one destination.
+        let ops = vec![
+            src_upsert("public.p1", 11),
+            src_upsert("public.p2", 21),
+            src_delete("public.p1", 5),
+            src_truncate("public.p1"),
+            src_upsert("public.p1", 12),
+        ];
+        let kept: Vec<String> = drop_ops_superseded_by_truncate(ops)
+            .iter()
+            .map(op_summary)
+            .collect();
+        assert_eq!(kept, vec!["U public.p2 21", "T public.p1", "U public.p1 12"]);
+
+        // `TRUNCATE p1, p2` (or CASCADE) decodes to one op per relation: each sets a barrier.
+        let ops = vec![
+            src_upsert("public.p1", 11),
+            src_upsert("public.p2", 21),
+            src_upsert("public.p3", 31),
+            src_truncate("public.p1"),
+            src_truncate("public.p2"),
+            src_upsert("public.p2", 22),
+        ];
+        let kept: Vec<String> = drop_ops_superseded_by_truncate(ops)
+            .iter()
+            .map(op_summary)
+            .collect();
+        assert_eq!(
+            kept,
+            vec!["U public.p3 31", "T public.p1", "T public.p2", "U public.p2 22"]
+        );
+
+        // Two TRUNCATEs of one source: only changes after the last one survive.
+        let ops = vec![
+            src_upsert("public.p1", 1),
+            src_truncate("public.p1"),
+            src_upsert("public.p1", 2),
+            src_truncate("public.p1"),
+            src_upsert("public.p1", 3),
+        ];
+        let kept: Vec<String> = drop_ops_superseded_by_truncate(ops)
+            .iter()
+            .map(op_summary)
+            .collect();
+        assert_eq!(kept, vec!["T public.p1", "T public.p1", "U public.p1 3"]);
+
+        // Ops without a source relation are never dropped.
+        let anon = BufferedTxOp::Upsert {
+            target_table: "events".into(),
+            pk_values: vec![("id".into(), JsonValue::Int(9))],
+            row: BTreeMap::new(),
+            is_insert: true,
+            source_key: None,
+        };
+        let kept = drop_ops_superseded_by_truncate(vec![anon, src_truncate("public.p1")]);
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn spill_frame_payload_keeps_source_relation() {
+        for op in [
+            src_upsert("public.p1", 11),
+            src_delete("public.p2", 5),
+            src_truncate("public.p3"),
+        ] {
+            let back = BufferedTxOp::from_json_bytes(&op.to_json_bytes()).unwrap();
+            assert_eq!(op_summary(&back), op_summary(&op));
+        }
+        // A payload without the source field (no relation known) still decodes.
+        let legacy = br#"{"i":true,"k":"U","p":[["id",1]],"r":{"id":1},"t":"events"}"#;
+        let back = BufferedTxOp::from_json_bytes(legacy).unwrap();
+        assert_eq!(op_summary(&back), "U - 1");
+    }
+
+    fn halt_test_store(dir: &Path) -> Arc<HaltTestStore> {
+        Arc::new(HaltTestStore {
+            inner: crate::storage::object_store::LocalFsObjectStore::new(dir.join("obj")).unwrap(),
+            fail_puts: AtomicBool::new(false),
+            fail_gets: AtomicBool::new(false),
+        })
+    }
+
+    /// A closed loopback port: any PostgreSQL connection attempt fails at once.
+    fn halt_test_cfg(dir: &Path) -> PgMirrorConfig {
+        PgMirrorConfig::new(
+            "127.0.0.1",
+            1,
+            "postgres",
+            "u",
+            "p",
+            "slot_halt",
+            "pub_halt",
+            dir.join("ck.pgcd"),
+        )
+    }
+
+    #[test]
+    fn copy_halt_marker_round_trips_locally_and_from_the_object_store() {
+        let dir = halt_test_dir("roundtrip");
+        let store = halt_test_store(&dir);
+        let remote: (Arc<dyn ObjectStore>, String) =
+            (store.clone() as Arc<dyn ObjectStore>, "pg/ck.pgcd.halt".into());
+        let path = pg_copy_halt_marker_path(&dir.join("ck.pgcd"));
+        assert_eq!(path, dir.join("ck.pgcd.halt"));
+        assert_eq!(pg_copy_halt_marker_key("pg/ck.pgcd"), "pg/ck.pgcd.halt");
+
+        assert_eq!(PgCopyHalt::load(&path, None, Some(&remote)).unwrap(), None);
+        let halt = PgCopyHalt {
+            table: "public.z_bytea".into(),
+            message: "PostgreSQL COPY row exceeded 64 MiB safety cap".into(),
+            slot_name: "slot_halt".into(),
+            during_initial_copy: true,
+            slot_dropped: false,
+            halted_at_ms: 1_700_000_000_000,
+        };
+        halt.save(&path, None, Some(&remote)).unwrap();
+        assert_eq!(PgCopyHalt::load(&path, None, None).unwrap(), Some(halt.clone()));
+
+        // A replacement pod with an empty disk still sees the marker through the Object Store.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(PgCopyHalt::load(&path, None, Some(&remote)).unwrap(), Some(halt.clone()));
+        assert!(!path.exists(), "a remote read never writes the local file");
+
+        // Only not-found means "no marker": any other GET error is returned.
+        store.fail_gets.store(true, Ordering::Release);
+        let err = PgCopyHalt::load(&path, None, Some(&remote)).unwrap_err();
+        assert!(!is_fatal_cdc_error(&err), "a GET outage must be retried: {err:?}");
+        store.fail_gets.store(false, Ordering::Release);
+
+        // Unknown fields from a later release are ignored.
+        let mut extended = halt.to_json_bytes();
+        extended.pop();
+        extended.extend_from_slice(br#","later_field":7}"#);
+        assert_eq!(PgCopyHalt::from_json_bytes(&extended).unwrap(), halt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_halt_marker_refuses_start_until_clear_halt() {
+        let dir = halt_test_dir("refuse");
+        let store = halt_test_store(&dir);
+        let mut cfg = halt_test_cfg(&dir);
+        cfg.checkpoint_object_store =
+            Some((store.clone() as Arc<dyn ObjectStore>, "pg/ck.pgcd".into()));
+        let path = pg_copy_halt_marker_path(&cfg.checkpoint_path);
+        let remote = (store.clone() as Arc<dyn ObjectStore>, "pg/ck.pgcd.halt".to_string());
+        let halt = PgCopyHalt {
+            table: "public.z_text".into(),
+            message: "PostgreSQL COPY row exceeded 64 MiB safety cap".into(),
+            slot_name: "slot_halt".into(),
+            during_initial_copy: true,
+            slot_dropped: true,
+            halted_at_ms: 1,
+        };
+        halt.save(&path, None, Some(&remote)).unwrap();
+
+        let sink = Arc::new(DdlRecordingSink::default());
+        let runner = PgMirrorRunner::new(cfg.clone(), sink.clone()).unwrap();
+        let shutdown = AtomicBool::new(false);
+        let err = runner.run_single_session(&shutdown).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, DbError::InvalidArgument(_)), "{err:?}");
+        assert!(is_fatal_cdc_error(&err), "a halted mirror must not retry: {err:?}");
+        assert!(
+            msg.contains("public.z_text") && msg.contains("--clear-halt"),
+            "the refusal names the table and the remedy: {msg}"
+        );
+        assert!(sink.ddl.lock().unwrap().is_empty(), "no TRUNCATE before the refusal");
+
+        // The Object Store copy alone also refuses.
+        std::fs::remove_file(&path).unwrap();
+        let err = runner.run_single_session(&shutdown).unwrap_err();
+        assert!(err.to_string().contains("public.z_text"), "{err:?}");
+
+        // `--clear-halt` deletes both copies; the session then proceeds to connect (and fails on
+        // the closed port instead of refusing).
+        halt.save(&path, None, Some(&remote)).unwrap();
+        cfg.clear_halt = true;
+        let runner = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+        let err = runner.run_single_session(&shutdown).unwrap_err();
+        assert!(!err.to_string().contains("Halt marker"), "{err:?}");
+        assert!(!path.exists());
+        assert!(matches!(
+            store.get("pg/ck.pgcd.halt"),
+            Err(DbError::NotFound(_))
+        ));
+        assert!(sink.ddl.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_session_copy_row_errors_arm_the_halt_marker() {
+        let dir = halt_test_dir("arm");
+        let mut cfg = halt_test_cfg(&dir);
+        cfg.max_copy_row_bytes = 128 * 1024 * 1024;
+        let runner = PgMirrorRunner::new(cfg, Arc::new(DdlRecordingSink::default())).unwrap();
+
+        // A configuration error (for example wal_level) never arms the marker.
+        let cfg_err = DbError::InvalidArgument("PostgreSQL wal_level is 'replica'".into());
+        assert_eq!(runner.take_copy_halt(&cfg_err), None);
+
+        // A row-size error from a session COPY names the table and the configured limit.
+        let err = runner.annotate_session_copy_error(
+            "public",
+            "big",
+            DbError::PayloadTooLarge("PostgreSQL COPY row exceeded 128 MiB safety cap".into()),
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("public.big") && msg.contains("128 MiB"), "{msg}");
+        let (table, _) = runner.take_copy_halt(&err).expect("row-size error arms the marker");
+        assert_eq!(table, "public.big");
+        assert_eq!(runner.take_copy_halt(&err), None, "the arm is consumed");
+
+        // A transient COPY error is annotated but does not arm the marker.
+        let io_err = runner.annotate_session_copy_error(
+            "public",
+            "a",
+            DbError::Http("PostgreSQL replication connection closed (EOF)".into()),
+        );
+        assert_eq!(runner.take_copy_halt(&io_err), None);
+
+        // A different fatal error ending the session does not use an earlier arm.
+        let _ = runner.annotate_session_copy_error(
+            "public",
+            "big",
+            DbError::PayloadTooLarge("row".into()),
+        );
+        assert_eq!(runner.take_copy_halt(&cfg_err), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn halt_after_streaming_started_keeps_the_slot_and_targets() {
+        let dir = halt_test_dir("streaming");
+        let store = halt_test_store(&dir);
+        let mut cfg = halt_test_cfg(&dir);
+        cfg.checkpoint_object_store =
+            Some((store.clone() as Arc<dyn ObjectStore>, "pg/ck.pgcd".into()));
+        let sink = Arc::new(DdlRecordingSink::default());
+        let runner = PgMirrorRunner::new(cfg.clone(), sink.clone()).unwrap();
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_halt".into(),
+            publication_name: "pub_halt".into(),
+            snapshot_complete: true,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert("public.a".into(), tra154_meta("a", "a"));
+        runner.save_checkpoint_opts(&ck, true).unwrap();
+
+        runner.halt_on_copy_row_error("public.late".into(), "row too large".into());
+        let path = pg_copy_halt_marker_path(&cfg.checkpoint_path);
+        let halt = PgCopyHalt::load(&path, None, None).unwrap().expect("local marker");
+        assert_eq!(halt.table, "public.late");
+        assert!(!halt.during_initial_copy && !halt.slot_dropped);
+        let remote = (store.clone() as Arc<dyn ObjectStore>, "pg/ck.pgcd.halt".to_string());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(PgCopyHalt::load(&path, None, Some(&remote)).unwrap(), Some(halt));
+        assert!(sink.ddl.lock().unwrap().is_empty(), "streaming targets are never truncated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn halt_during_initial_copy_truncates_before_dropping_the_slot_or_keeps_both() {
+        // Without an Object Store: the partly copied targets are truncated before the slot drop
+        // is attempted, so a lost marker leads to a clean copy, not duplicates. The drop fails
+        // here (closed port), so the marker records the slot as kept.
+        let dir = halt_test_dir("initial");
+        let cfg = halt_test_cfg(&dir);
+        let sink = Arc::new(DdlRecordingSink::default());
+        let runner = PgMirrorRunner::new(cfg.clone(), sink.clone()).unwrap();
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_halt".into(),
+            publication_name: "pub_halt".into(),
+            snapshot_complete: false,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert("public.a".into(), tra154_meta("a", "a"));
+        ck.tables.insert("public.z_bytea".into(), tra154_meta("z_bytea", "z_bytea"));
+        runner.save_checkpoint_opts(&ck, false).unwrap();
+        runner.halt_on_copy_row_error("public.z_bytea".into(), "row too large".into());
+        let halt = PgCopyHalt::load(&pg_copy_halt_marker_path(&cfg.checkpoint_path), None, None)
+            .unwrap()
+            .expect("marker");
+        assert!(halt.during_initial_copy);
+        assert!(!halt.slot_dropped, "the slot drop failed, so the marker says it is kept");
+        let ddl = sink.ddl.lock().unwrap().clone();
+        assert_eq!(
+            ddl,
+            vec![
+                "TRUNCATE TABLE IF EXISTS `a`".to_string(),
+                "TRUNCATE TABLE IF EXISTS `z_bytea`".to_string(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // With an Object Store that refuses the marker PUT: nothing is truncated and the slot
+        // is kept, because a replacement pod could not see the marker.
+        let dir = halt_test_dir("initial_remote");
+        let store = halt_test_store(&dir);
+        let mut cfg = halt_test_cfg(&dir);
+        cfg.checkpoint_object_store =
+            Some((store.clone() as Arc<dyn ObjectStore>, "pg/ck.pgcd".into()));
+        let sink = Arc::new(DdlRecordingSink::default());
+        let runner = PgMirrorRunner::new(cfg.clone(), sink.clone()).unwrap();
+        runner.save_checkpoint_opts(&ck, true).unwrap();
+        store.fail_puts.store(true, Ordering::Release);
+        runner.halt_on_copy_row_error("public.z_bytea".into(), "row too large".into());
+        let halt = PgCopyHalt::load(&pg_copy_halt_marker_path(&cfg.checkpoint_path), None, None)
+            .unwrap()
+            .expect("local marker is written first");
+        assert!(halt.during_initial_copy && !halt.slot_dropped);
+        assert!(sink.ddl.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_copy_row_bytes_is_validated_and_reported_in_mib() {
+        let dir = halt_test_dir("limit");
+        let mut cfg = halt_test_cfg(&dir);
+        assert_eq!(cfg.max_copy_row_bytes, MAX_PG_COPY_LINE_BYTES);
+        cfg.validate().unwrap();
+        cfg.max_copy_row_bytes = 512 * 1024;
+        assert!(cfg.validate().is_err());
+        cfg.max_copy_row_bytes = MAX_PG_COPY_ROW_LIMIT_BYTES + 1;
+        assert!(cfg.validate().is_err());
+        cfg.max_copy_row_bytes = MAX_PG_COPY_ROW_LIMIT_BYTES;
+        cfg.validate().unwrap();
+        assert_eq!(format_copy_row_limit(MAX_PG_COPY_LINE_BYTES), "64 MiB");
+        assert_eq!(format_copy_row_limit(1024 * 1024 + 1), "1048577 bytes");
+        let err = annotate_copy_table_error(
+            "public",
+            "t",
+            DbError::PayloadTooLarge("x".into()),
+            MAX_PG_COPY_LINE_BYTES,
+        );
+        assert!(err.to_string().contains("per-row COPY wire limit is 64 MiB"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raised_copy_row_limit_needs_a_single_snapshot_worker() {
+        let dir = halt_test_dir("limit_workers");
+        let mut cfg = halt_test_cfg(&dir);
+        cfg.snapshot_parallelism = 64;
+        cfg.validate().unwrap();
+        cfg.max_copy_row_bytes = MAX_PG_COPY_LINE_BYTES;
+        cfg.validate().unwrap();
+        cfg.max_copy_row_bytes = MAX_PG_COPY_LINE_BYTES + 1024 * 1024;
+        cfg.snapshot_parallelism = 2;
+        let err = cfg.validate().unwrap_err();
+        assert!(matches!(err, DbError::InvalidArgument(_)), "{err:?}");
+        assert!(err.to_string().contains("snapshot_parallelism 1"), "{err}");
+        assert!(
+            PgMirrorRunner::new(cfg.clone(), Arc::new(DdlRecordingSink::default())).is_err(),
+            "the runner refuses the combination too"
+        );
+        cfg.snapshot_parallelism = 1;
+        cfg.max_copy_row_bytes = MAX_PG_COPY_ROW_LIMIT_BYTES;
+        cfg.validate().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversize_sink_writes_name_the_table_without_the_copy_wire_limit() {
+        let frame_err = || {
+            DbError::PayloadTooLarge(
+                "WAL batch payload (140000000 bytes) exceeds maximum custom-table WAL frame size (134217728 bytes)".into(),
+            )
+        };
+        let err = name_sink_batch_error("public", "t", frame_err());
+        let msg = err.to_string();
+        assert!(matches!(err, DbError::PayloadTooLarge(_)), "{err:?}");
+        assert!(msg.contains("public.t") && msg.contains("WAL frame"), "{msg}");
+        // The COPY step that wraps the sink error leaves it alone: the row was under the COPY
+        // wire limit, so the message must not point at it.
+        let wrapped = annotate_copy_table_error("public", "t", err, MAX_PG_COPY_LINE_BYTES);
+        assert!(!wrapped.to_string().contains("COPY wire limit"), "{wrapped}");
+        // Other errors pass through unchanged.
+        let http = name_sink_batch_error("public", "t", DbError::Http("timeout".into()));
+        assert!(matches!(http, DbError::Http(ref m) if m == "timeout"), "{http:?}");
+
+        // The last batch of a table, written after the COPY loop, arms the halt marker.
+        let dir = halt_test_dir("sink_arm");
+        let runner =
+            PgMirrorRunner::new(halt_test_cfg(&dir), Arc::new(DdlRecordingSink::default()))
+                .unwrap();
+        let err = runner.annotate_session_sink_error("public", "t", frame_err());
+        let (table, _) = runner.take_copy_halt(&err).expect("sink row-size error arms the halt");
+        assert_eq!(table, "public.t");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_snapshot_rows_are_written_on_their_own() {
+        const MIB: usize = 1024 * 1024;
+        // An empty batch never needs a write first, however large the row.
+        assert!(!snapshot_row_needs_preflush(0, 0, 100 * MIB, 8 * MIB));
+        // Small rows join the batch while it stays within the budget.
+        assert!(!snapshot_row_needs_preflush(3, MIB, MIB, 8 * MIB));
+        assert!(!snapshot_row_needs_preflush(3, 7 * MIB, MIB, 8 * MIB));
+        // A row that would take the batch past the budget is written after the pending rows.
+        assert!(snapshot_row_needs_preflush(3, 7 * MIB, MIB + 1, 8 * MIB));
+        assert!(snapshot_row_needs_preflush(1, 1, 100 * MIB, 8 * MIB));
+        assert!(snapshot_row_needs_preflush(1, usize::MAX, 1, 8 * MIB));
+    }
+
+    #[test]
+    fn slot_drop_errors_are_classified_by_sqlstate() {
+        // Localized server messages (lc_messages = de_DE) carry the same SQLSTATE.
+        assert_eq!(
+            classify_slot_drop_error(
+                "PostgreSQL FEHLER [55006]: Replikations-Slot »s« ist aktiv für PID 4242"
+            ),
+            SlotDropErrorKind::InUse
+        );
+        assert_eq!(
+            classify_slot_drop_error(
+                "corruption: PostgreSQL FEHLER [42704]: Replikations-Slot »s« existiert nicht"
+            ),
+            SlotDropErrorKind::AlreadyDropped
+        );
+        // English text without a code is still understood.
+        assert_eq!(
+            classify_slot_drop_error("replication slot \"s\" is active for PID 7"),
+            SlotDropErrorKind::InUse
+        );
+        assert_eq!(
+            classify_slot_drop_error("replication slot \"s\" does not exist"),
+            SlotDropErrorKind::AlreadyDropped
+        );
+        assert_eq!(
+            classify_slot_drop_error("PostgreSQL ERROR [42501]: must be superuser"),
+            SlotDropErrorKind::Other
+        );
+    }
+
+    #[test]
+    fn type_change_resnapshot_keeps_row_size_errors() {
+        let too_large = DbError::PayloadTooLarge("PostgreSQL table 'public.t': row".into());
+        let kept = map_type_change_resnapshot_error(too_large, |other| format!("wrapped {other}"));
+        assert!(
+            matches!(kept, DbError::PayloadTooLarge(ref m) if m == "PostgreSQL table 'public.t': row"),
+            "a row-size error must reach the halt marker unchanged: {kept:?}"
+        );
+        let other = map_type_change_resnapshot_error(DbError::Http("eof".into()), |other| {
+            format!("re-snapshot failed ({other}); re-bootstrap required")
+        });
+        assert!(matches!(other, DbError::InvalidArgument(ref m) if m.contains("re-bootstrap")));
+    }
+
+    #[test]
+    fn halt_marker_reaches_the_object_store_when_the_local_write_fails() {
+        let dir = halt_test_dir("local_fail");
+        let store = halt_test_store(&dir);
+        let mut cfg = halt_test_cfg(&dir);
+        cfg.checkpoint_object_store =
+            Some((store.clone() as Arc<dyn ObjectStore>, "pg/ck.pgcd".into()));
+        let sink = Arc::new(DdlRecordingSink::default());
+        let runner = PgMirrorRunner::new(cfg.clone(), sink.clone()).unwrap();
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_halt".into(),
+            publication_name: "pub_halt".into(),
+            snapshot_complete: false,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert("public.a".into(), tra154_meta("a", "a"));
+        runner.save_checkpoint_opts(&ck, true).unwrap();
+        // A directory where the marker file goes: the local write fails.
+        let path = pg_copy_halt_marker_path(&cfg.checkpoint_path);
+        std::fs::create_dir_all(&path).unwrap();
+
+        runner.halt_on_copy_row_error("public.a".into(), "row too large".into());
+        let remote = (store.clone() as Arc<dyn ObjectStore>, "pg/ck.pgcd.halt".to_string());
+        let halt = PgCopyHalt::load(&dir.join("absent.halt"), None, Some(&remote))
+            .unwrap()
+            .expect("the Object Store copy is written without the local file");
+        assert_eq!(halt.table, "public.a");
+        assert!(halt.during_initial_copy && !halt.slot_dropped);
+        assert!(
+            sink.ddl.lock().unwrap().is_empty(),
+            "nothing is truncated without the local marker"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn object_store_outage_blocks_only_the_first_halt_check() {
+        let dir = halt_test_dir("remote_once");
+        let store = halt_test_store(&dir);
+        let mut cfg = halt_test_cfg(&dir);
+        cfg.checkpoint_object_store =
+            Some((store.clone() as Arc<dyn ObjectStore>, "pg/ck.pgcd".into()));
+        let runner =
+            PgMirrorRunner::new(cfg.clone(), Arc::new(DdlRecordingSink::default())).unwrap();
+        let shutdown = AtomicBool::new(false);
+        let outage = |e: &DbError| e.to_string().contains("simulated object store outage");
+
+        // The first session cannot start without reading the Object Store copy.
+        store.fail_gets.store(true, Ordering::Release);
+        let err = runner.run_single_session(&shutdown).unwrap_err();
+        assert!(outage(&err), "{err:?}");
+        // Once a read found no marker, later sessions (reconnects) read the local file only.
+        store.fail_gets.store(false, Ordering::Release);
+        let err = runner.run_single_session(&shutdown).unwrap_err();
+        assert!(!outage(&err), "{err:?}");
+        store.fail_gets.store(true, Ordering::Release);
+        let err = runner.run_single_session(&shutdown).unwrap_err();
+        assert!(!outage(&err), "an Object Store outage must not block a reconnect: {err:?}");
+        store.fail_gets.store(false, Ordering::Release);
+
+        // A marker this process writes is read from the Object Store again.
+        let ck = PgMirrorCheckpoint {
+            slot_name: "slot_halt".into(),
+            publication_name: "pub_halt".into(),
+            snapshot_complete: true,
+            ..PgMirrorCheckpoint::default()
+        };
+        runner.save_checkpoint_opts(&ck, true).unwrap();
+        runner.halt_on_copy_row_error("public.late".into(), "row too large".into());
+        std::fs::remove_file(pg_copy_halt_marker_path(&cfg.checkpoint_path)).unwrap();
+        let err = runner.run_single_session(&shutdown).unwrap_err();
+        assert!(err.to_string().contains("public.late"), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_right_after_the_local_halt_marker_still_refuses_restarts() {
+        // A process killed between the marker fsync and the rest of the halt: the local marker
+        // alone refuses the restart, and nothing was truncated or dropped.
+        let dir = halt_test_dir("killed");
+        let store = halt_test_store(&dir);
+        let mut cfg = halt_test_cfg(&dir);
+        cfg.checkpoint_object_store =
+            Some((store.clone() as Arc<dyn ObjectStore>, "pg/ck.pgcd".into()));
+        let sink = Arc::new(DdlRecordingSink::default());
+        let runner = PgMirrorRunner::new(cfg.clone(), sink.clone()).unwrap();
+        let mut ck = PgMirrorCheckpoint {
+            slot_name: "slot_halt".into(),
+            publication_name: "pub_halt".into(),
+            snapshot_complete: false,
+            ..PgMirrorCheckpoint::default()
+        };
+        ck.tables.insert("public.a".into(), tra154_meta("a", "a"));
+        runner.save_checkpoint_opts(&ck, true).unwrap();
+        runner.arm_reset_fault_for_test(PgResetFaultPoint::AfterHaltMarkerSave);
+        runner.halt_on_copy_row_error("public.a".into(), "row too large".into());
+        assert!(!runner.reset_fault_pending_for_test(), "the stop point was reached");
+        let path = pg_copy_halt_marker_path(&cfg.checkpoint_path);
+        let halt = PgCopyHalt::load(&path, None, None).unwrap().expect("local marker");
+        assert!(halt.during_initial_copy && !halt.slot_dropped);
+        assert!(matches!(store.get("pg/ck.pgcd.halt"), Err(DbError::NotFound(_))));
+        assert!(sink.ddl.lock().unwrap().is_empty(), "no TRUNCATE before the stop");
+
+        let restarted = PgMirrorRunner::new(cfg, sink.clone()).unwrap();
+        let err = restarted.run_single_session(&AtomicBool::new(false)).unwrap_err();
+        assert!(is_fatal_cdc_error(&err), "{err:?}");
+        assert!(err.to_string().contains("public.a"), "{err:?}");
+        assert!(sink.ddl.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rolled_back_truncate_supersedes_nothing_in_ram_and_spill() {
+        let dir = std::env::temp_dir().join(format!(
+            "truncate_barrier_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ck_path = dir.join("ck.pgcd");
+        let cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_tb",
+            "pub_tb",
+            &ck_path,
+        );
+        let mut spill_cfg = PgMirrorConfig::new(
+            "127.0.0.1",
+            5432,
+            "postgres",
+            "u",
+            "p",
+            "slot_tb",
+            "pub_tb",
+            &ck_path,
+        );
+        spill_cfg.tx_spill_threshold_bytes = Some(1);
+        let metrics = PgMirrorMetrics::default();
+
+        for (label, push_cfg) in [("ram", &cfg), ("spill", &spill_cfg)] {
+            // BEGIN; INSERT p1 11; INSERT p2 21; SAVEPOINT s; TRUNCATE p1; ROLLBACK TO s;
+            // INSERT p1 12; COMMIT (streamed: subxid 2 is aborted by StreamAbort).
+            let mut tx = InFlightTx::new_active(1);
+            tx.push_op(1, src_upsert("public.p1", 11), push_cfg, &metrics).unwrap();
+            tx.push_op(1, src_upsert("public.p2", 21), push_cfg, &metrics).unwrap();
+            tx.push_op(2, src_truncate("public.p1"), push_cfg, &metrics).unwrap();
+            assert_eq!(tx.is_spilled(), label == "spill", "{label}");
+            if label == "spill" {
+                assert_eq!(
+                    tx.spill_truncate_barriers().get("public.p1"),
+                    Some(&2),
+                    "barrier at the TRUNCATE frame"
+                );
+            }
+            tx.abort_subxid(2);
+            tx.push_op(1, src_upsert("public.p1", 12), push_cfg, &metrics).unwrap();
+            if label == "spill" {
+                assert!(tx.spill_truncate_barriers().is_empty(), "aborted TRUNCATE sets no barrier");
+            }
+            let kept: Vec<String> = tx
+                .take_ops(None)
+                .unwrap()
+                .iter()
+                .map(op_summary)
+                .collect();
+            assert_eq!(
+                kept,
+                vec!["U public.p1 11", "U public.p2 21", "U public.p1 12"],
+                "{label}"
+            );
+
+            // Same transaction without the rollback: the TRUNCATE supersedes p1's earlier row.
+            let mut tx = InFlightTx::new_active(1);
+            tx.push_op(1, src_upsert("public.p1", 11), push_cfg, &metrics).unwrap();
+            tx.push_op(1, src_upsert("public.p2", 21), push_cfg, &metrics).unwrap();
+            tx.push_op(2, src_truncate("public.p1"), push_cfg, &metrics).unwrap();
+            tx.push_op(1, src_upsert("public.p1", 12), push_cfg, &metrics).unwrap();
+            if label == "spill" {
+                let barriers = tx.spill_truncate_barriers();
+                assert!(spilled_op_superseded_by_truncate(
+                    &src_upsert("public.p1", 11),
+                    0,
+                    &barriers
+                ));
+                assert!(!spilled_op_superseded_by_truncate(
+                    &src_upsert("public.p2", 21),
+                    1,
+                    &barriers
+                ));
+                assert!(!spilled_op_superseded_by_truncate(
+                    &src_upsert("public.p1", 12),
+                    3,
+                    &barriers
+                ));
+            }
+            let kept: Vec<String> = tx
+                .take_ops(None)
+                .unwrap()
+                .iter()
+                .map(op_summary)
+                .collect();
+            assert_eq!(
+                kept,
+                vec!["U public.p2 21", "T public.p1", "U public.p1 12"],
+                "{label}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

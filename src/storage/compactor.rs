@@ -255,11 +255,32 @@ pub struct ObjectStoreManifest {
     pub custom_tables_manifest_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct RaftCheckpoint {
     pub shard_id: u32,
     pub applied_index: u64,
+    /// Wall-clock time (Unix nanoseconds) up to which the writer had applied every entry its Raft
+    /// group had committed, taken when it captured this checkpoint; 0 when unknown. On a
+    /// follower it is the time the follower received, from its current-term leader, a commit
+    /// index it has since applied; on a leader it is the time of an apply pass that ended
+    /// caught up while the leader held a quorum. It never advances without leader or quorum
+    /// contact. The published data therefore holds every write the leader had committed when it
+    /// sent that index (up to the transit time of that message), so a reader reports
+    /// `now - captured_ns` as a bound on its staleness. Stored in the manifest as
+    /// `raft_checkpoint_ns`, which earlier releases ignore. It is advisory: two checkpoints that
+    /// name the same shard and index are equal whatever their times, so compaction and
+    /// garbage collection carry it forward unchanged and a flush without new entries does not
+    /// publish a new manifest just to refresh it.
+    pub captured_ns: u64,
 }
+
+impl PartialEq for RaftCheckpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.shard_id == other.shard_id && self.applied_index == other.applied_index
+    }
+}
+
+impl Eq for RaftCheckpoint {}
 
 impl RaftCheckpoint {
     pub(crate) fn validate_successor(self, next: Option<Self>) -> Result<()> {
@@ -354,6 +375,12 @@ impl ObjectStoreManifest {
         if let Some(cp) = self.raft_checkpoint {
             m.insert("raft_shard_id".into(), JsonValue::Int(i64::from(cp.shard_id)));
             m.insert("raft_applied_index".into(), JsonValue::String(cp.applied_index.to_string()));
+            if cp.captured_ns > 0 {
+                m.insert(
+                    "raft_checkpoint_ns".into(),
+                    JsonValue::String(cp.captured_ns.to_string()),
+                );
+            }
         }
         m.insert("flushed_lsn".into(), JsonValue::Int(self.flushed_lsn as i64));
         m.insert(
@@ -428,6 +455,11 @@ impl ObjectStoreManifest {
                     .ok_or_else(|| DbError::Corruption("invalid manifest Raft shard".into()))?,
                 applied_index: index.as_str().and_then(|n| n.parse().ok())
                     .ok_or_else(|| DbError::Corruption("invalid manifest Raft index".into()))?,
+                // Advisory freshness time; a missing or unreadable value means unknown.
+                captured_ns: v
+                    .get("raft_checkpoint_ns")
+                    .and_then(|t| t.as_str().and_then(|n| n.parse().ok()).or_else(|| t.as_u64()))
+                    .unwrap_or(0),
             }),
             _ => return Err(DbError::Corruption("incomplete manifest Raft checkpoint".into())),
         };
@@ -1713,6 +1745,26 @@ impl StatelessCompactor {
         let (segments, rows) = ingestor.compact_until_idle()?;
         let gc = ingestor.gc_orphan_segments(ingestor.config().effective_gc_grace_secs())?;
         Ok((segments, rows, gc.orphans_deleted))
+    }
+
+    /// Switch this prefix's stateless ingest manifest to the queued format, in which
+    /// compaction queues retired segments and orphan GC keeps them for the grace period after
+    /// their retirement. Run it only once every pod that reads or writes the prefix runs a
+    /// release that reads the format. Returns the version of the first manifest in the format
+    /// (or of the latest one if the prefix already uses it), or `None` when the prefix has no
+    /// stateless ingest manifest.
+    pub fn finalize_stateless_manifest(&self, grace_secs: u64) -> Result<Option<u64>> {
+        use crate::storage::stateless_ingest::{
+            load_latest_stateless_manifest, StatelessS3Config, StatelessS3Ingestor,
+        };
+        if load_latest_stateless_manifest(self.store.as_ref(), &self.catalog.prefix, 0)?.is_none() {
+            return Ok(None);
+        }
+        let config = StatelessS3Config::new(&self.catalog.prefix, &self.scratch_dir)
+            .with_gc_grace_secs(grace_secs);
+        StatelessS3Ingestor::new(self.store.clone(), config)
+            .finalize_retired_segment_queue()
+            .map(Some)
     }
 
     /// Spawn a continuous background compaction + deferred GC + manifest pruning daemon loop!
@@ -3037,41 +3089,17 @@ pub fn select_mixed_segments_for_cycle_with_pin_check<F>(
 where
     F: Fn(u64) -> bool,
 {
-    select_mixed_segments_for_cycle_with_pin_check_and_barriers(segments, config, is_pinned, &[])
-}
-
-pub(crate) fn select_mixed_segments_for_cycle_with_pin_check_and_barriers<F>(
-    segments: &[Arc<ColumnarSegment>],
-    config: &AutoTenantCompactorConfig,
-    is_pinned: F,
-    watermark_barriers: &[u64],
-) -> Vec<Arc<ColumnarSegment>>
-where
-    F: Fn(u64) -> bool,
-{
-    let min_req = config.min_mixed_segments.max(1);
-    let mut by_bucket: std::collections::BTreeMap<usize, Vec<Arc<ColumnarSegment>>> =
-        std::collections::BTreeMap::new();
-    for s in segments {
-        if !is_pinned(s.zonemap.segment_id)
-            && is_mixed_tenant_segment(s)
-            && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
-                s.zonemap.min_lsn,
-                s.zonemap.max_lsn,
-                watermark_barriers,
-            )
-        {
-            by_bucket.entry(bucket).or_default().push(s.clone());
-        }
+    let mut mixed: Vec<Arc<ColumnarSegment>> = segments
+        .iter()
+        .filter(|s| !is_pinned(s.zonemap.segment_id) && is_mixed_tenant_segment(s))
+        .cloned()
+        .collect();
+    if mixed.len() < config.min_mixed_segments.max(1) {
+        return Vec::new();
     }
-    for (_, mut mixed) in by_bucket {
-        if mixed.len() >= min_req {
-            mixed.sort_by_key(|s| s.zonemap.segment_id);
-            mixed.truncate(config.max_segments_per_cycle.max(1));
-            return mixed;
-        }
-    }
-    Vec::new()
+    mixed.sort_by_key(|s| s.zonemap.segment_id);
+    mixed.truncate(config.max_segments_per_cycle.max(1));
+    mixed
 }
 
 /// Bounded-memory local compaction of unpinned hot `.tseg` segments that guarantees ZERO segments
@@ -3084,18 +3112,6 @@ pub fn compact_local_unpinned_segments<F>(
 where
     F: Fn(u64) -> bool,
 {
-    compact_local_unpinned_segments_with_barriers(columnar, merkle_handle, is_pinned, &[])
-}
-
-pub(crate) fn compact_local_unpinned_segments_with_barriers<F>(
-    columnar: &mut ColumnarStore,
-    merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
-    is_pinned: F,
-    watermark_barriers: &[u64],
-) -> Result<usize>
-where
-    F: Fn(u64) -> bool,
-{
     const MAX_SPANS_PER_COMPACTED_SEG: usize = 131_072;
     const MAX_SPANS_PER_COMPACTION_BATCH: usize = 262_144;
     const MAX_DISK_BYTES_PER_COMPACTED_SEG: u64 = 96 * 1024 * 1024;
@@ -3103,49 +3119,42 @@ where
     let snapshot = columnar.snapshot_segments();
     let total_segments_before = snapshot.len();
     let has_pending_cold = columnar.has_pending_cold();
-    let mut by_bucket: std::collections::BTreeMap<usize, Vec<usize>> =
-        std::collections::BTreeMap::new();
-    for (idx, s) in snapshot.iter().enumerate() {
-        if !s.is_cold_remote()
-            && !is_pinned(s.zonemap.segment_id)
-            && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
-            && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
-            && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
-                s.zonemap.min_lsn,
-                s.zonemap.max_lsn,
-                watermark_barriers,
-            )
-        {
-            by_bucket.entry(bucket).or_default().push(idx);
-        }
-    }
-    if by_bucket.values().all(|v| v.len() <= 1) {
+    let small_hot_indices: Vec<usize> = snapshot
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            !s.is_cold_remote()
+                && !is_pinned(s.zonemap.segment_id)
+                && (s.zonemap.row_count as usize) < MAX_SPANS_PER_COMPACTED_SEG
+                && s.file_size_bytes < MAX_DISK_BYTES_PER_COMPACTED_SEG
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    if small_hot_indices.len() <= 1 {
         return Ok(0);
     }
 
     let mut batches: Vec<Vec<usize>> = Vec::new();
-    for (_, small_hot_indices) in by_bucket {
-        let mut curr_batch: Vec<usize> = Vec::new();
-        let mut curr_rows = 0usize;
-        let mut curr_bytes = 0u64;
-        for idx in small_hot_indices {
-            let rc = snapshot[idx].zonemap.row_count as usize;
-            let sz = snapshot[idx].file_size_bytes;
-            if !curr_batch.is_empty()
-                && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
-                    || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
-            {
-                batches.push(std::mem::take(&mut curr_batch));
-                curr_rows = 0;
-                curr_bytes = 0;
-            }
-            curr_batch.push(idx);
-            curr_rows += rc;
-            curr_bytes = curr_bytes.saturating_add(sz);
+    let mut curr_batch: Vec<usize> = Vec::new();
+    let mut curr_rows = 0usize;
+    let mut curr_bytes = 0u64;
+    for idx in small_hot_indices {
+        let rc = snapshot[idx].zonemap.row_count as usize;
+        let sz = snapshot[idx].file_size_bytes;
+        if !curr_batch.is_empty()
+            && (curr_rows + rc > MAX_SPANS_PER_COMPACTION_BATCH
+                || curr_bytes.saturating_add(sz) > MAX_DISK_BYTES_PER_COMPACTED_SEG)
+        {
+            batches.push(std::mem::take(&mut curr_batch));
+            curr_rows = 0;
+            curr_bytes = 0;
         }
-        if !curr_batch.is_empty() {
-            batches.push(curr_batch);
-        }
+        curr_batch.push(idx);
+        curr_rows += rc;
+        curr_bytes = curr_bytes.saturating_add(sz);
+    }
+    if !curr_batch.is_empty() {
+        batches.push(curr_batch);
     }
     let active_batches: Vec<Vec<usize>> = batches.into_iter().filter(|b| b.len() >= 2).collect();
     if active_batches.is_empty() {
@@ -3295,81 +3304,45 @@ pub fn compact_local_tenant_partitioned_unpinned<F>(
 where
     F: Fn(u64) -> bool,
 {
-    compact_local_tenant_partitioned_unpinned_with_barriers(
-        columnar,
-        merkle_handle,
-        target_rows,
-        is_pinned,
-        &[],
-    )
-}
-
-pub(crate) fn compact_local_tenant_partitioned_unpinned_with_barriers<F>(
-    columnar: &mut ColumnarStore,
-    merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
-    target_rows: usize,
-    is_pinned: F,
-    watermark_barriers: &[u64],
-) -> Result<usize>
-where
-    F: Fn(u64) -> bool,
-{
     let snapshot = columnar.snapshot_segments();
     // Detached pending cold segments may hold older versions of keys tombstoned locally;
     // inflate `total_segs` so `build_tenant_repack_offlock` keeps `retain_tombstones == true`.
     let total_segs = snapshot.len() + usize::from(columnar.has_pending_cold());
-    let mut by_bucket: std::collections::BTreeMap<usize, Vec<Arc<ColumnarSegment>>> =
-        std::collections::BTreeMap::new();
-    for s in &snapshot {
-        if !s.is_cold_remote()
-            && !is_pinned(s.zonemap.segment_id)
-            && let Some(bucket) = crate::storage::columnar_seg::segment_watermark_bucket(
-                s.zonemap.min_lsn,
-                s.zonemap.max_lsn,
-                watermark_barriers,
-            )
-        {
-            by_bucket.entry(bucket).or_default().push(s.clone());
-        }
+    let mut unpinned: Vec<Arc<ColumnarSegment>> = snapshot
+        .iter()
+        .filter(|s| !s.is_cold_remote() && !is_pinned(s.zonemap.segment_id))
+        .cloned()
+        .collect();
+    if unpinned.is_empty() {
+        return Ok(0);
     }
-    drop(snapshot);
-    let mut total_repacked = 0usize;
-    let force_keep_tombstones = by_bucket.len() > 1 || watermark_barriers.iter().any(|&w| w > 0);
-    let total_arg = if force_keep_tombstones {
-        usize::MAX
-    } else {
-        total_segs
+    unpinned.sort_by_key(|s| s.zonemap.segment_id);
+    let cfg = AutoTenantCompactorConfig::default()
+        .with_min_mixed_segments(1)
+        .with_tenant_split_threshold_rows(target_rows.clamp(16_384, 524_288))
+        .with_max_segments_per_cycle(unpinned.len().max(1));
+    let out_dir = columnar.dir().to_path_buf();
+    let key_ring = columnar.key_ring_clone();
+    let Some(plan) = build_tenant_repack_offlock(
+        &unpinned,
+        total_segs,
+        &out_dir,
+        &cfg,
+        key_ring,
+        merkle_handle,
+        || Ok(columnar.reserve_offlock_flush_slot()),
+    )?
+    else {
+        return Ok(0);
     };
-    for (_, mut unpinned) in by_bucket {
-        if unpinned.is_empty() {
-            continue;
-        }
-        unpinned.sort_by_key(|s| s.zonemap.segment_id);
-        let cfg = AutoTenantCompactorConfig::default()
-            .with_min_mixed_segments(1)
-            .with_tenant_split_threshold_rows(target_rows.clamp(16_384, 524_288))
-            .with_max_segments_per_cycle(unpinned.len().max(1));
-        let out_dir = columnar.dir().to_path_buf();
-        let key_ring = columnar.key_ring_clone();
-        let Some(plan) = build_tenant_repack_offlock(
-            &unpinned,
-            total_arg,
-            &out_dir,
-            &cfg,
-            key_ring,
-            merkle_handle,
-            || Ok(columnar.reserve_offlock_flush_slot()),
-        )?
-        else {
-            continue;
-        };
-        let in_cnt = plan.replaced_segments.len();
-        drop(unpinned);
-        if plan.commit_to_columnar_store_with_pin_check(columnar, &is_pinned)? {
-            total_repacked = total_repacked.saturating_add(in_cnt);
-        }
+    let in_cnt = plan.replaced_segments.len();
+    drop(unpinned);
+    drop(snapshot);
+    if plan.commit_to_columnar_store_with_pin_check(columnar, is_pinned)? {
+        Ok(in_cnt)
+    } else {
+        Ok(0)
     }
-    Ok(total_repacked)
 }
 
 fn fill_tenant_attr_column(

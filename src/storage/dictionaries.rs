@@ -873,6 +873,132 @@ fn json_object_to_dict_row(map: &BTreeMap<String, JsonValue>) -> BTreeMap<String
         .collect()
 }
 
+/// One piece of [`DictionaryStore::export_state_parts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DictStateExportPart {
+    /// The export document with every dictionary's `rows` left empty.
+    Defs(String),
+    /// `{"dict":<name>,"rows":[...]}` for one dictionary.
+    Part(String),
+}
+
+/// Rebuilds the dictionaries of [`DictionaryStore::export_state_parts`] one part at a time.
+/// Nothing reaches the store or its files until [`DictionaryStore::finish_state_import`].
+pub struct DictStateImport {
+    dicts: HashMap<String, LoadedDictionary>,
+}
+
+impl DictStateImport {
+    /// Start from the definitions document ([`DictStateExportPart::Defs`]).
+    pub fn begin(defs: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(defs).map_err(|e| DbError::Corruption(e.to_string()))?;
+        let parsed = json::parse(text)?;
+        let mut dicts = HashMap::new();
+        if let Some(arr) = parsed.get("dictionaries").and_then(|x| x.as_array()) {
+            for item in arr {
+                let loaded = LoadedDictionary::from_persisted_json(item)?;
+                validate_identifier(&loaded.def.name)?;
+                dicts.insert(loaded.def.name.clone(), loaded);
+            }
+        }
+        Ok(Self { dicts })
+    }
+
+    /// Add one [`DictStateExportPart::Part`]: rows of a dictionary that the definitions
+    /// document lists, applied in order as a whole document applies them.
+    pub fn add_part(&mut self, part: &[u8]) -> Result<()> {
+        let text = std::str::from_utf8(part).map_err(|e| DbError::Corruption(e.to_string()))?;
+        let parsed = json::parse(text)?;
+        let name = parsed
+            .get("dict")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| DbError::Corruption("dictionary row part names no dictionary".into()))?;
+        let loaded = self.dicts.get_mut(name).ok_or_else(|| {
+            DbError::Corruption(format!(
+                "dictionary row part for '{name}', which the definitions do not list"
+            ))
+        })?;
+        if let Some(rows) = parsed.get("rows") {
+            let rows = rows.as_array().ok_or_else(|| {
+                DbError::Corruption(format!("dictionary '{name}' has an invalid row part"))
+            })?;
+            for item in rows {
+                if let JsonValue::Object(map) = item {
+                    let row = json_object_to_dict_row(map);
+                    loaded.upsert_row(&row)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Join a definitions document and its parts into the single document that
+    /// [`DictionaryStore::import_state_bytes`] reads, for a receiver that does not accept
+    /// parts. The result has no size bound; the caller checks it.
+    pub fn assemble_document(defs: &str, parts: &[String]) -> Result<String> {
+        let mut root = json::parse(defs)?;
+        let JsonValue::Object(root_map) = &mut root else {
+            return Err(DbError::Corruption(
+                "dictionary definitions document is not an object".into(),
+            ));
+        };
+        let Some(JsonValue::Array(dicts)) = root_map.get_mut("dictionaries") else {
+            return Err(DbError::Corruption(
+                "dictionary definitions document lists no dictionaries".into(),
+            ));
+        };
+        let mut index: HashMap<String, usize> = HashMap::with_capacity(dicts.len());
+        for (i, dict) in dicts.iter().enumerate() {
+            let name = dict
+                .get("def")
+                .and_then(|d| d.get("name"))
+                .and_then(|n| n.as_str())
+                .ok_or_else(|| DbError::Corruption("dictionary file missing 'def'".into()))?;
+            index.insert(name.to_string(), i);
+        }
+        for part in parts {
+            let JsonValue::Object(mut fields) = json::parse(part)? else {
+                return Err(DbError::Corruption("dictionary row part is not an object".into()));
+            };
+            let Some(JsonValue::String(name)) = fields.remove("dict") else {
+                return Err(DbError::Corruption(
+                    "dictionary row part names no dictionary".into(),
+                ));
+            };
+            let i = *index.get(&name).ok_or_else(|| {
+                DbError::Corruption(format!(
+                    "dictionary row part for '{name}', which the definitions do not list"
+                ))
+            })?;
+            let Some(value) = fields.remove("rows") else {
+                continue;
+            };
+            let JsonValue::Array(rows) = value else {
+                return Err(DbError::Corruption(format!(
+                    "dictionary '{name}' has an invalid row part"
+                )));
+            };
+            let JsonValue::Object(dict) = &mut dicts[i] else {
+                return Err(DbError::Corruption(format!(
+                    "exported dictionary '{name}' is not an object"
+                )));
+            };
+            match dict
+                .entry("rows".to_string())
+                .or_insert_with(|| JsonValue::Array(Vec::new()))
+            {
+                JsonValue::Array(existing) => existing.extend(rows),
+                _ => {
+                    return Err(DbError::Corruption(format!(
+                        "exported dictionary '{name}' has an invalid rows field"
+                    )));
+                }
+            }
+        }
+        Ok(root.to_canonical_string())
+    }
+}
+
 fn custom_row_matches_tenant(row: &BTreeMap<String, JsonValue>, tenant: &str) -> bool {
     for col in ["project_id", "tenant_id", "org_id", "workspace_id"] {
         if let Some(val) = row.get(col) {
@@ -1664,6 +1790,59 @@ impl DictionaryStore {
         Ok(JsonValue::Object(root).to_canonical_string().into_bytes())
     }
 
+    /// Export the state of [`Self::export_state_bytes`] as a definitions document followed by
+    /// bounded row parts, so a Multi-Raft snapshot never needs one chunk for every dictionary.
+    ///
+    /// `emit` receives [`DictStateExportPart::Defs`] first, also when there are no
+    /// dictionaries, then the row parts of each dictionary in name order. A part holds at most
+    /// `target_part_bytes` of JSON unless one row is larger, which then travels alone.
+    /// [`DictStateImport`] followed by [`Self::finish_state_import`] installs exactly what
+    /// [`Self::import_state_bytes`] would.
+    pub fn export_state_parts<F>(&self, target_part_bytes: usize, mut emit: F) -> Result<()>
+    where
+        F: FnMut(DictStateExportPart) -> Result<()>,
+    {
+        let mut exported: Vec<(String, JsonValue, Vec<JsonValue>)> = Vec::new();
+        {
+            let guard = self
+                .dicts
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            let mut names: Vec<&String> = guard.keys().collect();
+            names.sort();
+            for name in names {
+                let mut header = guard[name].to_persisted_json();
+                let rows = match &mut header {
+                    JsonValue::Object(map) => match map.insert("rows".into(), JsonValue::Array(Vec::new())) {
+                        Some(JsonValue::Array(rows)) => rows,
+                        _ => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                exported.push((name.clone(), header, rows));
+            }
+        }
+        let headers: Vec<JsonValue> = exported.iter().map(|(_, h, _)| h.clone()).collect();
+        let mut root = BTreeMap::new();
+        root.insert("version".into(), JsonValue::Int(1));
+        root.insert("dictionaries".into(), JsonValue::Array(headers));
+        emit(DictStateExportPart::Defs(
+            JsonValue::Object(root).to_canonical_string(),
+        ))?;
+        for (name, _, rows) in exported {
+            let owner = JsonValue::String(name).to_canonical_string();
+            crate::storage::materialized_views::emit_json_array_parts(
+                "dict",
+                &owner,
+                "rows",
+                rows,
+                target_part_bytes,
+                |s| emit(DictStateExportPart::Part(s)),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Hydrate dictionaries from bytes produced by [`Self::export_state_bytes`].
     pub fn import_state_bytes(&self, bytes: &[u8]) -> Result<()> {
         self.ensure_writable()?;
@@ -1677,6 +1856,19 @@ impl DictionaryStore {
                 fresh.insert(loaded.def.name.clone(), loaded);
             }
         }
+        self.install_imported(fresh)
+    }
+
+    /// Install the dictionaries that `import` rebuilt from [`Self::export_state_parts`],
+    /// replacing every loaded dictionary exactly as [`Self::import_state_bytes`] does. An
+    /// import with no dictionaries removes every local one.
+    pub fn finish_state_import(&self, import: DictStateImport) -> Result<()> {
+        self.ensure_writable()?;
+        self.install_imported(import.dicts)
+    }
+
+    /// Replace every loaded dictionary with `fresh` and rewrite the dictionary files.
+    fn install_imported(&self, fresh: HashMap<String, LoadedDictionary>) -> Result<()> {
         let mut guard = self
             .dicts
             .write()
@@ -1888,4 +2080,134 @@ fn load_json_file_bounded(path: &Path, target: &mut LoadedDictionary) -> Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod state_parts_tests {
+    use super::*;
+
+    fn temp_store(tag: &str) -> (PathBuf, DictionaryStore) {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_dict_parts_{tag}_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let store = DictionaryStore::open(&dir).unwrap();
+        (dir, store)
+    }
+
+    fn hashed_def(name: &str) -> DictionaryDef {
+        DictionaryDef::new(
+            name,
+            DictionaryLayout::Hashed,
+            vec!["id".into()],
+            vec![DictionaryAttrDef::new(
+                "label",
+                DictionaryAttrType::String,
+                DictValue::String(String::new()),
+            )],
+            DictionarySource::Inline,
+            0,
+        )
+    }
+
+    fn fill(store: &DictionaryStore, name: &str, rows: usize) {
+        store.create_dictionary(hashed_def(name), false).unwrap();
+        let rows = (0..rows)
+            .map(|i| {
+                BTreeMap::from([
+                    ("id".to_string(), DictValue::String(format!("k{i:04}"))),
+                    ("label".to_string(), DictValue::String(format!("{name}-{i}-{}", "x".repeat(40)))),
+                ])
+            })
+            .collect();
+        store.upsert_rows(name, rows).unwrap();
+    }
+
+    fn export_parts(store: &DictionaryStore, target: usize) -> (String, Vec<String>) {
+        let mut defs = None;
+        let mut parts = Vec::new();
+        store
+            .export_state_parts(target, |part| {
+                match part {
+                    DictStateExportPart::Defs(d) => {
+                        assert!(defs.is_none(), "one definitions document per export");
+                        assert!(parts.is_empty(), "the definitions come first");
+                        defs = Some(d);
+                    }
+                    DictStateExportPart::Part(p) => parts.push(p),
+                }
+                Ok(())
+            })
+            .unwrap();
+        (defs.expect("the definitions document is always emitted"), parts)
+    }
+
+    #[test]
+    fn row_parts_are_bounded_and_install_the_same_state_as_one_document() {
+        let (dir_a, src) = temp_store("src");
+        fill(&src, "alpha", 120);
+        fill(&src, "beta", 3);
+        let whole = src.export_state_bytes().unwrap();
+
+        let (defs, parts) = export_parts(&src, 1024);
+        assert!(parts.len() > 2, "120 rows of about 80 bytes need several 1 KiB parts");
+        for part in &parts {
+            assert!(part.len() <= 1024, "part of {} bytes exceeds the target", part.len());
+        }
+
+        // The rebuilt document is the one-document export, byte for byte.
+        let assembled = DictStateImport::assemble_document(&defs, &parts).unwrap();
+        assert_eq!(assembled.as_bytes(), whole.as_slice());
+
+        // Parts replace every local dictionary, as a whole document does.
+        let (dir_b, dst) = temp_store("dst");
+        fill(&dst, "stale", 2);
+        let mut import = DictStateImport::begin(defs.as_bytes()).unwrap();
+        for part in &parts {
+            import.add_part(part.as_bytes()).unwrap();
+        }
+        dst.finish_state_import(import).unwrap();
+        assert_eq!(dst.export_state_bytes().unwrap(), whole);
+        assert!(dst.get_dictionary("stale").unwrap().is_none());
+        assert_eq!(dst.entry_count("alpha").unwrap(), 120);
+        drop(dst);
+        // The rewritten files reload to the same state.
+        let reopened = DictionaryStore::open(&dir_b).unwrap();
+        assert_eq!(reopened.export_state_bytes().unwrap(), whole);
+
+        let _ = fs::remove_dir_all(dir_a);
+        let _ = fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn empty_export_still_clears_the_receiver() {
+        let (dir_a, src) = temp_store("empty_src");
+        let (defs, parts) = export_parts(&src, 1024);
+        assert!(parts.is_empty());
+        let (dir_b, dst) = temp_store("empty_dst");
+        fill(&dst, "stale", 2);
+        dst.finish_state_import(DictStateImport::begin(defs.as_bytes()).unwrap())
+            .unwrap();
+        assert!(dst.list_dictionaries().unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir_a);
+        let _ = fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn a_part_for_an_unlisted_dictionary_is_refused() {
+        let (dir, src) = temp_store("unlisted");
+        fill(&src, "alpha", 2);
+        let (defs, _) = export_parts(&src, 1024);
+        let mut import = DictStateImport::begin(defs.as_bytes()).unwrap();
+        let err = import
+            .add_part(br#"{"dict":"ghost","rows":[{"id":"1","label":"x"}]}"#)
+            .unwrap_err();
+        assert!(matches!(err, DbError::Corruption(_)), "{err}");
+        assert!(DictStateImport::assemble_document(
+            &defs,
+            &[r#"{"dict":"ghost","rows":[]}"#.to_string()]
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
 }

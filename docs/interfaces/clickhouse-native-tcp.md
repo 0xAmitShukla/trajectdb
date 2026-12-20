@@ -315,25 +315,27 @@ print(client.execute("SELECT version, checksum, applied_at_ns FROM system.migrat
 
 Standard ClickHouse CLI binaries ([native client](https://clickhouse.com/docs/interfaces/cli)) connect directly without flags beyond host, port, and credentials. For TLS, add `--secure` and supply the server's verified hostname.
 
+The commands below and the NDJSON examples after them assume an `ingestor` key in `TRAJECTDB_API_KEY` and an admin key in `TRAJECTDB_ADMIN_KEY`. When the password is set, Native TCP takes the role from the key, not from `--user`, so the commands below pass the admin key. `CHECK TABLE` needs it.
+
 <!-- illustrative -->
 ```bash
 # Interactive session (plaintext local)
-clickhouse-client --host 127.0.0.1 --port 9000 --user admin --password "$TRAJECTDB_API_KEY"
+clickhouse-client --host 127.0.0.1 --port 9000 --user admin --password "$TRAJECTDB_ADMIN_KEY"
 
 # Interactive session over TLS 1.3 (:9440)
 clickhouse-client --host db.internal.example.com --port 9440 --secure \
-  --user admin --password "$TRAJECTDB_API_KEY"
+  --user admin --password "$TRAJECTDB_ADMIN_KEY"
 
 # Non-interactive query with TabSeparated or JSON output
-clickhouse-client --host 127.0.0.1 --port 9000 --user admin --password "$TRAJECTDB_API_KEY" \
+clickhouse-client --host 127.0.0.1 --port 9000 --user admin --password "$TRAJECTDB_ADMIN_KEY" \
   --query "SELECT agent_name, count() AS spans, sum(cost_usd) AS cost FROM spans GROUP BY agent_name FORMAT PrettyCompact"
 
 # Stream a local JSONEachRow file over native TCP
-clickhouse-client --host 127.0.0.1 --port 9000 --user admin --password "$TRAJECTDB_API_KEY" \
+clickhouse-client --host 127.0.0.1 --port 9000 --user admin --password "$TRAJECTDB_ADMIN_KEY" \
   --query "INSERT INTO billing_events FORMAT JSONEachRow" < billing_events.ndjson
 
 # Run maintenance & integrity verification over native TCP
-clickhouse-client --host 127.0.0.1 --port 9000 --user admin --password "$TRAJECTDB_API_KEY" \
+clickhouse-client --host 127.0.0.1 --port 9000 --user admin --password "$TRAJECTDB_ADMIN_KEY" \
   --query "CHECK TABLE spans"
 ```
 
@@ -420,7 +422,7 @@ When an error occurs, TrajectDB emits a standard `Server::Exception` (`packet_id
 | `CH_ERR_TIMEOUT_EXCEEDED` | `159` | Timeout Exceeded | Query exceeded `--max-query-ms` execution budget. Narrow time/partition filters or increase `--max-query-ms`. |
 | `CH_ERR_TOO_MANY_SIMULTANEOUS_QUERIES` | `202` | Concurrency limit | Reduce parallel requests and retry with exponential backoff. |
 | `CH_ERR_MEMORY_LIMIT_EXCEEDED` | `241` | Memory Limit Exceeded | Query exceeded `--max-query-memory-mb` or decoded block cap (`64 MiB`). Reduce batch size or add `LIMIT`/filters. |
-| `CH_ERR_CORRUPTED_DATA` | `271` | Corrupted Data | Invalid UTF-8 in a Native `String` or `FixedString(N)` column, CityHash128 checksum mismatch on compressed block, invalid LZ4 payload, or corrupted wire frame. After an invalid UTF-8 insert the server closes the connection; reconnect before the next query. Check network/driver compression version. |
+| `CH_ERR_CORRUPTED_DATA` | `271` | Corrupted Data | Invalid UTF-8 in a Native `String` or `FixedString(N)` column, CityHash128 checksum mismatch on compressed block, invalid LZ4 payload, or corrupted wire frame. On a Native TCP `INSERT`, invalid UTF-8 is reported once the whole block has been read: the server reads and discards the remaining data blocks up to the empty terminal block, stores no rows from that `INSERT`, sends this exception and keeps the connection open for the next query. A checksum, compression or framing error closes the connection; reconnect before the next query. Check network/driver compression version. |
 | `CH_ERR_QUERY_WAS_CANCELLED` | `394` | Query Cancelled | Client sent `Client::Cancel` or an operator executed `KILL QUERY WHERE query_id = '...'`. |
 | `CH_ERR_QUERY_PARAMETER_MISSING` | `456` | Query Parameter Missing | `{name:Type}` placeholder in SQL had no matching parameter in `Client::Query`. Supply all bound parameters. |
 | `CH_ERR_ACCESS_DENIED` | `497` | Access Denied | The role lacks WRITE on the INSERT target, admin privilege for DDL/system commands, table access, or violates tenant RLS scope. A write grant on a different table is not sufficient. |

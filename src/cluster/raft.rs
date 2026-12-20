@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::codec::json::JsonValue;
 use crate::crypto::aead::{is_aead_envelope, KeyRing};
@@ -26,10 +28,85 @@ pub(crate) const RAFT_SNAP_MANIFEST_CHUNK_IDX: u32 = u32::MAX;
 /// JSON integers and never exhausts the term space or overflows to `2^63` on `current_term + 1`.
 pub const MAX_RAFT_TERM: u64 = (i64::MAX as u64) - 1;
 
-/// Maximum single-RPC term jump accepted from a remote peer (`1_000_000_000`).
-/// Prevents a single buggy or compromised peer RPC from jumping straight to `MAX_RAFT_TERM`,
-/// exhausting the term space and permanently blocking future elections across restarts.
+/// Starting allowance of the peer-term admission ceiling (`1_000_000_000`): right after startup a
+/// node admits a peer term up to this far above the term it loaded. Also the largest step a
+/// proposed `EpochFence` may take above the leader's base term, and the bound of
+/// [`validate_peer_raft_term_jump`].
 pub const MAX_RAFT_TERM_JUMP: u64 = 1_000_000_000;
+
+/// Rate, in terms per second of the receiver's uptime, at which the peer-term admission ceiling
+/// grows past [`MAX_RAFT_TERM_JUMP`]. A follower left more than `MAX_RAFT_TERM_JUMP` behind its
+/// group is admitted again after `(gap - MAX_RAFT_TERM_JUMP) / TERM_ADVANCE_RATE_PER_SEC` seconds.
+pub const TERM_ADVANCE_RATE_PER_SEC: u64 = 1_000_000;
+
+/// A peer term at most this far above the receiver's own term is always admitted, so a node that
+/// missed elections, or whose term a committed `EpochFence` moved past the time-based ceiling,
+/// can still follow the next ones. It is also the most one message can add once the time-based
+/// ceiling is used up.
+pub const TERM_ADMISSION_MIN_STEP: u64 = 1_000;
+
+/// Process-wide count of peer terms refused by [`RaftNode::check_peer_term`], exported as
+/// `trajectdb_raft_peer_term_refused_total`.
+static RAFT_PEER_TERM_REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// The same refusals keyed by `(shard, field)`, exported as the `shard` and `field` labels of
+/// `trajectdb_raft_peer_term_refused_total`. `field` is the fixed name of the refused term (for
+/// example `AppendEntries.term`), so the key set stays small. Touched only when a term is refused.
+static RAFT_PEER_TERM_REFUSED_BY_FIELD: std::sync::Mutex<BTreeMap<(u32, String), u64>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Number of peer terms this process has refused as above `MAX_RAFT_TERM` or above the
+/// peer-term admission ceiling.
+pub fn raft_peer_term_refused_total() -> u64 {
+    RAFT_PEER_TERM_REFUSED_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Number of peer terms this process has refused for Raft group `shard` (0 for the control-plane
+/// and coordinator Raft) in the term field `field`.
+pub fn raft_peer_term_refused_count(shard: u32, field: &str) -> u64 {
+    RAFT_PEER_TERM_REFUSED_BY_FIELD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(shard, field.to_string()))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Every non-zero `((shard, field), count)` of [`raft_peer_term_refused_count`], ordered by shard
+/// and then field.
+pub fn raft_peer_term_refused_by_field() -> Vec<((u32, String), u64)> {
+    RAFT_PEER_TERM_REFUSED_BY_FIELD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect()
+}
+
+fn count_peer_term_refusal(shard: u32, field: &str) {
+    RAFT_PEER_TERM_REFUSED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let mut by_field = RAFT_PEER_TERM_REFUSED_BY_FIELD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let n = by_field.entry((shard, field.to_string())).or_insert(0);
+    *n = n.saturating_add(1);
+}
+
+/// The highest peer term a node admits:
+/// `min(MAX_RAFT_TERM, max(current_term + TERM_ADMISSION_MIN_STEP,
+/// anchor_term + MAX_RAFT_TERM_JUMP + TERM_ADVANCE_RATE_PER_SEC * elapsed))`, where `anchor_term`
+/// is the term the node loaded at startup and `elapsed` the time since then (whole milliseconds).
+/// Every addition saturates.
+pub fn term_admission_ceiling(current_term: u64, anchor_term: u64, elapsed: Duration) -> u64 {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let time_ceiling = anchor_term
+        .saturating_add(MAX_RAFT_TERM_JUMP)
+        .saturating_add(elapsed_ms.saturating_mul(TERM_ADVANCE_RATE_PER_SEC / 1_000));
+    current_term
+        .saturating_add(TERM_ADMISSION_MIN_STEP)
+        .max(time_ceiling)
+        .min(MAX_RAFT_TERM)
+}
 
 #[inline]
 fn validate_raft_term(term: u64, field: &str) -> Result<()> {
@@ -55,13 +132,42 @@ fn validate_raft_term_jump(current_term: u64, incoming_term: u64, field: &str) -
     Ok(())
 }
 
-/// Check a term that reaches a node outside the `RaftNode::handle_*` RPC handlers (Multi-Raft
-/// chunked and streamed `InstallSnapshot`, pre-vote / vote / append / snapshot responses, and a
-/// leader-side `EpochFence` proposal) against the same bounds those handlers apply: at most
-/// `MAX_RAFT_TERM`, and at most `MAX_RAFT_TERM_JUMP` above `current_term` (`TRA-65`).
+/// Stateless bound for callers that hold a base term but no `RaftNode`: `incoming_term` must be at
+/// most `MAX_RAFT_TERM` and at most `MAX_RAFT_TERM_JUMP` above `current_term`. A proposed
+/// `EpochFence` is checked with it against the leader's base term, in addition to
+/// [`RaftNode::check_peer_term`]. Peer RPC terms use [`RaftNode::check_peer_term`].
 /// Returns `InvalidArgument` (HTTP 400 on the Raft routes) and never mutates state.
 pub fn validate_peer_raft_term_jump(current_term: u64, incoming_term: u64, field: &str) -> Result<()> {
     validate_raft_term_jump(current_term, incoming_term, field)
+}
+
+/// Raft invariant on an `AppendEntries` request: no entry may carry a term above the request's
+/// own term, because a leader only holds entries from its own and earlier terms. Refused with
+/// `InvalidArgument` before any state changes.
+pub fn validate_append_entry_terms(req: &AppendEntriesReq) -> Result<()> {
+    for entry in &req.entries {
+        validate_raft_term(entry.term, "AppendEntries.entry.term")?;
+        if entry.term > req.term {
+            return Err(DbError::InvalidArgument(format!(
+                "Raft AppendEntries.entry.term={} at index {} exceeds AppendEntries.term={}",
+                entry.term, entry.index, req.term
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Raft invariant on an `InstallSnapshot` request: `last_included_term` may not exceed the
+/// request's own term. Refused with `InvalidArgument` before any state changes.
+pub fn validate_snapshot_term_order(req: &InstallSnapshotReq) -> Result<()> {
+    validate_raft_term(req.last_included_term, "InstallSnapshot.last_included_term")?;
+    if req.last_included_term > req.term {
+        return Err(DbError::InvalidArgument(format!(
+            "Raft InstallSnapshot.last_included_term={} exceeds InstallSnapshot.term={}",
+            req.last_included_term, req.term
+        )));
+    }
+    Ok(())
 }
 
 /// Highest Raft log index a node allocates (`i64::MAX`), so every index stays a nonnegative JSON
@@ -259,6 +365,13 @@ pub struct RaftNode {
     pub match_index: HashMap<u64, u64>,
     /// Deduplicated set of voter IDs that granted a vote in `current_term` (prevents duplicate-vote inflation!).
     voters_granted: HashSet<u64>,
+    /// Term this node loaded when it opened: the base of the peer-term admission ceiling.
+    /// Memory only, never persisted, so every restart re-anchors.
+    admission_anchor_term: u64,
+    /// Monotonic time at which `admission_anchor_term` was set.
+    admission_anchor: Instant,
+    /// Fixed time since the anchor, used instead of the clock when set (deterministic tests).
+    admission_elapsed_override: Option<Duration>,
 }
 
 /// Upper bound on encoded JSON wire size for a single `AppendEntries` HTTP RPC body (`8 MiB`,
@@ -320,12 +433,72 @@ impl RaftNode {
             next_index: HashMap::new(),
             match_index: HashMap::new(),
             voters_granted: HashSet::new(),
+            admission_anchor_term: 0,
+            admission_anchor: Instant::now(),
+            admission_elapsed_override: None,
         };
         if let Some(dir) = &persist_dir {
             fs::create_dir_all(dir)?;
             node.load_persisted(dir)?;
         }
+        // Anchor the peer-term admission ceiling at the term just loaded.
+        node.admission_anchor_term = node.current_term;
+        node.admission_anchor = Instant::now();
         Ok(node)
+    }
+
+    /// The highest peer term this node admits right now; see [`term_admission_ceiling`].
+    pub fn term_ceiling(&self) -> u64 {
+        let elapsed = self
+            .admission_elapsed_override
+            .unwrap_or_else(|| self.admission_anchor.elapsed());
+        term_admission_ceiling(self.current_term, self.admission_anchor_term, elapsed)
+    }
+
+    /// Term the peer-term admission ceiling is anchored at (the term loaded at startup).
+    pub fn admission_anchor_term(&self) -> u64 {
+        self.admission_anchor_term
+    }
+
+    /// `true` when [`Self::check_peer_term`] would admit `incoming`. Changes nothing and counts
+    /// nothing.
+    pub fn admits_peer_term(&self, incoming: u64) -> bool {
+        incoming <= MAX_RAFT_TERM && (incoming <= self.current_term || incoming <= self.term_ceiling())
+    }
+
+    /// Admission check for a term carried by a peer RPC, a peer response or an `epoch_fence`
+    /// entry received from a peer. A term at or below `current_term` is always admitted. A higher
+    /// term must be at most `MAX_RAFT_TERM` and at most [`Self::term_ceiling`]. A refused term
+    /// returns `InvalidArgument` (HTTP 400 on the Raft routes), changes no state and increments
+    /// `trajectdb_raft_peer_term_refused_total` for this node's shard and `field`. A leader checks
+    /// its own proposed `EpochFence` with [`Self::admits_peer_term`], which counts nothing.
+    ///
+    /// The ceiling reads the monotonic clock. It runs on receive and propose paths only, never
+    /// while a committed entry is applied.
+    pub fn check_peer_term(&self, incoming: u64, field: &str) -> Result<()> {
+        if let Err(err) = validate_raft_term(incoming, field) {
+            count_peer_term_refusal(self.shard_id, field);
+            return Err(err);
+        }
+        if incoming <= self.current_term {
+            return Ok(());
+        }
+        let ceiling = self.term_ceiling();
+        if incoming > ceiling {
+            count_peer_term_refusal(self.shard_id, field);
+            return Err(DbError::InvalidArgument(format!(
+                "Raft {field}={incoming} exceeds the peer-term admission ceiling {ceiling} (current_term={}, anchor_term={})",
+                self.current_term, self.admission_anchor_term
+            )));
+        }
+        Ok(())
+    }
+
+    /// Use a fixed time since the anchor instead of the clock (`None` restores the clock).
+    /// For deterministic tests and simulations.
+    #[doc(hidden)]
+    pub fn set_term_admission_elapsed(&mut self, elapsed: Option<Duration>) {
+        self.admission_elapsed_override = elapsed;
     }
 
     /// Builder-style setter attaching a KMS `KeyRing` for subsequent log/snapshot writes.
@@ -462,7 +635,7 @@ impl RaftNode {
 
     /// Handle incoming RequestVote RPC from a candidate.
     pub fn handle_request_vote(&mut self, req: &RequestVoteReq) -> Result<RequestVoteResp> {
-        validate_raft_term_jump(self.current_term, req.term, "RequestVote.term")?;
+        self.check_peer_term(req.term, "RequestVote.term")?;
         validate_raft_term(req.last_log_term, "RequestVote.last_log_term")?;
         if req.term < self.current_term {
             return Ok(RequestVoteResp {
@@ -498,7 +671,7 @@ impl RaftNode {
     /// Process a RequestVote response from `voter_id`; returns `true` if this node just won election.
     /// Deduplicates votes by `voter_id` so retried RPCs can NEVER inflate quorum!
     pub fn handle_vote_response(&mut self, voter_id: u64, resp: &RequestVoteResp) -> Result<bool> {
-        validate_raft_term_jump(self.current_term, resp.term, "RequestVoteResp.term")?;
+        self.check_peer_term(resp.term, "RequestVoteResp.term")?;
         if resp.term > self.current_term {
             self.step_down(resp.term)?;
             return Ok(false);
@@ -660,8 +833,8 @@ impl RaftNode {
         req: &InstallSnapshotReq,
         allow_committed_repair: bool,
     ) -> Result<InstallSnapshotResp> {
-        validate_raft_term_jump(self.current_term, req.term, "InstallSnapshot.term")?;
-        validate_raft_term(req.last_included_term, "InstallSnapshot.last_included_term")?;
+        self.check_peer_term(req.term, "InstallSnapshot.term")?;
+        validate_snapshot_term_order(req)?;
         if req.term < self.current_term {
             return Ok(InstallSnapshotResp {
                 term: self.current_term,
@@ -725,7 +898,7 @@ impl RaftNode {
         resp: &InstallSnapshotResp,
         sent_last_included: u64,
     ) -> Result<()> {
-        validate_raft_term_jump(self.current_term, resp.term, "InstallSnapshotResp.term")?;
+        self.check_peer_term(resp.term, "InstallSnapshotResp.term")?;
         if resp.term > self.current_term {
             self.step_down(resp.term)?;
             return Ok(());
@@ -749,11 +922,9 @@ impl RaftNode {
 
     /// Handle incoming AppendEntries (heartbeat or log replication) from Leader.
     pub fn handle_append_entries(&mut self, req: &AppendEntriesReq) -> Result<AppendEntriesResp> {
-        validate_raft_term_jump(self.current_term, req.term, "AppendEntries.term")?;
+        self.check_peer_term(req.term, "AppendEntries.term")?;
         validate_raft_term(req.prev_log_term, "AppendEntries.prev_log_term")?;
-        for entry in &req.entries {
-            validate_raft_term(entry.term, "AppendEntries.entry.term")?;
-        }
+        validate_append_entry_terms(req)?;
         if req.term < self.current_term {
             return Ok(AppendEntriesResp {
                 term: self.current_term,
@@ -858,7 +1029,7 @@ impl RaftNode {
 
     /// Process AppendEntries response from follower and advance quorum `commit_index`.
     pub fn handle_append_response(&mut self, peer_id: u64, resp: &AppendEntriesResp) -> Result<()> {
-        validate_raft_term_jump(self.current_term, resp.term, "AppendEntriesResp.term")?;
+        self.check_peer_term(resp.term, "AppendEntriesResp.term")?;
         if resp.term > self.current_term {
             self.step_down(resp.term)?;
             return Ok(());
@@ -1581,5 +1752,400 @@ mod tests {
             assert!(optional_lossless_u64(&parse(bad), "epoch").is_err(), "{bad}");
         }
         assert!(required_lossless_u64(&parse("{}"), "epoch").is_err());
+    }
+
+    fn heartbeat(term: u64) -> AppendEntriesReq {
+        AppendEntriesReq {
+            term,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![],
+            leader_commit: 0,
+        }
+    }
+
+    /// The peer-term admission ceiling on a frozen clock: exact boundaries at 0 s and 10 s after
+    /// the anchor, the `TERM_ADMISSION_MIN_STEP` floor above the node's own term, and a refused
+    /// term leaving the term, the vote and `raft_meta.state` unchanged.
+    #[test]
+    fn peer_term_ceiling_exact_boundaries_on_frozen_clock() {
+        let c = MAX_RAFT_TERM_JUMP;
+        let r = TERM_ADVANCE_RATE_PER_SEC;
+        let k = TERM_ADMISSION_MIN_STEP;
+        assert_eq!(term_admission_ceiling(0, 0, Duration::ZERO), c);
+        assert_eq!(term_admission_ceiling(0, 0, Duration::from_secs(10)), c + 10 * r);
+        assert_eq!(term_admission_ceiling(5 * c, 0, Duration::ZERO), 5 * c + k);
+        assert_eq!(
+            term_admission_ceiling(MAX_RAFT_TERM - 1, 0, Duration::ZERO),
+            MAX_RAFT_TERM
+        );
+        assert_eq!(
+            term_admission_ceiling(0, MAX_RAFT_TERM, Duration::from_secs(u64::MAX)),
+            MAX_RAFT_TERM
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_raft_ceiling_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let mut node = RaftNode::new(1, vec![2, 3], Some(dir.clone())).unwrap();
+        node.start_election().unwrap();
+        node.retire_campaign();
+        let anchor = node.admission_anchor_term();
+        assert_eq!(anchor, 0, "a fresh node anchors at the term it loaded");
+        node.set_term_admission_elapsed(Some(Duration::ZERO));
+        let meta = dir.join("raft_meta.state");
+        let saved = fs::read(&meta).unwrap();
+        let (term0, vote0) = (node.current_term, node.voted_for);
+
+        let refused_before = raft_peer_term_refused_total();
+        assert!(node.handle_append_entries(&heartbeat(anchor + c + 1)).is_err());
+        assert!(node
+            .handle_request_vote(&RequestVoteReq {
+                term: anchor + c + 1,
+                candidate_id: 2,
+                last_log_index: 0,
+                last_log_term: 0,
+            })
+            .is_err());
+        assert!(raft_peer_term_refused_total() >= refused_before + 2);
+        assert_eq!((node.current_term, node.voted_for), (term0, vote0));
+        assert_eq!(fs::read(&meta).unwrap(), saved, "a refused term must not touch raft_meta");
+
+        // At 10 s the ceiling is anchor + C + 10 R.
+        node.set_term_admission_elapsed(Some(Duration::from_secs(10)));
+        let edge = anchor + c + 10 * r;
+        assert!(node.handle_append_entries(&heartbeat(edge + 1)).is_err());
+        assert_eq!(node.current_term, term0);
+        assert!(node.handle_append_entries(&heartbeat(edge)).unwrap().success);
+        assert_eq!(node.current_term, edge);
+
+        // Above the time-based ceiling, up to TERM_ADMISSION_MIN_STEP past the node's own term is
+        // still admitted, so missed elections (or a term moved by a committed fence) never strand it.
+        assert!(node.handle_append_entries(&heartbeat(edge + k + 1)).is_err());
+        assert!(node.handle_append_entries(&heartbeat(edge + k)).unwrap().success);
+        assert_eq!(node.current_term, edge + k);
+        // Lower and equal terms are never refused by the ceiling.
+        assert!(!node.handle_append_entries(&heartbeat(1)).unwrap().success);
+        assert!(node.handle_append_entries(&heartbeat(edge + k)).unwrap().success);
+        drop(node);
+
+        // Every restart re-anchors at the persisted term.
+        let mut reopened = RaftNode::new(1, vec![2, 3], Some(dir.clone())).unwrap();
+        assert_eq!(reopened.admission_anchor_term(), edge + k);
+        reopened.set_term_admission_elapsed(Some(Duration::ZERO));
+        assert_eq!(reopened.term_ceiling(), edge + k + c);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Each refused peer term is counted under the node's Raft group and the refused field, and
+    /// the Prometheus text exports that count with `shard` and `field` labels. An admitted term
+    /// counts nothing. The shard id is unique to this test, so concurrent tests cannot move it.
+    #[test]
+    fn peer_term_refusals_are_counted_by_shard_and_field() {
+        let shard = 0xC0DE_u32;
+        let mut node = RaftNode::open_with_keyring_and_shard(1, shard, vec![2, 3], None, None).unwrap();
+        node.set_term_admission_elapsed(Some(Duration::ZERO));
+        let ceiling = node.term_ceiling();
+        assert_eq!(raft_peer_term_refused_count(shard, "AppendEntries.term"), 0);
+
+        assert!(node.handle_append_entries(&heartbeat(ceiling + 1)).is_err());
+        assert!(node.handle_append_entries(&heartbeat(MAX_RAFT_TERM + 1)).is_err());
+        assert!(node
+            .handle_request_vote(&RequestVoteReq {
+                term: ceiling + 1,
+                candidate_id: 2,
+                last_log_index: 0,
+                last_log_term: 0,
+            })
+            .is_err());
+        assert!(node.handle_append_entries(&heartbeat(ceiling)).unwrap().success);
+        assert_eq!(node.current_term, ceiling);
+
+        assert_eq!(raft_peer_term_refused_count(shard, "AppendEntries.term"), 2);
+        assert_eq!(raft_peer_term_refused_count(shard, "RequestVote.term"), 1);
+        assert_eq!(raft_peer_term_refused_count(shard + 1, "AppendEntries.term"), 0);
+        assert!(raft_peer_term_refused_by_field()
+            .contains(&((shard, "RequestVote.term".to_string()), 1)));
+        let text = crate::cluster::multi_raft::raft_peer_trust_prometheus_metrics();
+        assert!(
+            text.contains(&format!(
+                "trajectdb_raft_peer_term_refused_total{{shard=\"{shard}\",field=\"AppendEntries.term\"}} 2\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "trajectdb_raft_peer_term_refused_total{{shard=\"{shard}\",field=\"RequestVote.term\"}} 1\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains("trajectdb_raft_peer_term_refused_total 0\n"),
+            "the unlabelled zero series is only exported before the first refusal: {text}"
+        );
+    }
+
+    /// A follower left more than `MAX_RAFT_TERM_JUMP` below its leader is refused at first and
+    /// admitted once its uptime covers the excess at `TERM_ADVANCE_RATE_PER_SEC`, with no operator
+    /// action. The leader then sees the follower's acknowledgement in its own term.
+    #[test]
+    fn stranded_follower_is_admitted_after_bounded_delay() {
+        let c = MAX_RAFT_TERM_JUMP;
+        let r = TERM_ADVANCE_RATE_PER_SEC;
+        let x = 25 * r; // 25 s of growth past the starting allowance.
+        let mut follower = RaftNode::new(3, vec![1, 2], None).unwrap();
+        follower.set_term_admission_elapsed(Some(Duration::ZERO));
+        let leader_term = follower.admission_anchor_term() + c + x;
+        let req = heartbeat(leader_term);
+        assert!(follower.handle_append_entries(&req).is_err());
+        follower.set_term_admission_elapsed(Some(Duration::from_secs(24)));
+        assert!(follower.handle_append_entries(&req).is_err());
+        follower.set_term_admission_elapsed(Some(Duration::from_secs(25)));
+        let resp = follower.handle_append_entries(&req).unwrap();
+        assert!(resp.success);
+        assert_eq!(resp.term, leader_term);
+        assert_eq!(follower.leader_id, Some(2));
+    }
+
+    /// Three nodes on frozen clocks. Follower F (node 3) is pushed `C + X` terms above its leader
+    /// L (node 1), as an adversarial peer or a committed fence could do. L refuses F's reply term
+    /// at first and keeps leading. Once L's own clock has moved `X / R` (plus one second for L's
+    /// small starting term), L admits the term and steps down. In the next election round, with no
+    /// further clock movement and no operator action, L is elected with F's vote and replicates a
+    /// new entry to F. Node 2 rejoins the same way once its clock covers the gap.
+    #[test]
+    fn stranded_follower_rejoins_three_node_group_after_bounded_delay() {
+        let c = MAX_RAFT_TERM_JUMP;
+        let r = TERM_ADVANCE_RATE_PER_SEC;
+        let x_secs = 25u64;
+        let x = x_secs * r;
+        let mut group = RaftClusterGroup::new(&[1, 2, 3], None).unwrap();
+        for n in group.nodes.values_mut() {
+            n.set_term_admission_elapsed(Some(Duration::ZERO));
+        }
+        assert!(group.elect(1).unwrap());
+        group.propose_and_replicate(b"before".to_vec()).unwrap();
+        let leader_term = group.nodes[&1].current_term;
+        assert!(leader_term < r, "the starting term is below one second of growth");
+
+        let stranded = leader_term + c + x;
+        assert!(group.nodes.get_mut(&3).unwrap().observe_higher_term(stranded).unwrap());
+
+        // One round trip L -> F -> L. F answers L's append with its own higher term.
+        let deliver = |group: &mut RaftClusterGroup| -> Result<()> {
+            let req = group.nodes[&1].build_append_entries(3).expect("node 1 leads");
+            let resp = group.nodes.get_mut(&3).unwrap().handle_append_entries(&req)?;
+            assert_eq!(resp.term, stranded);
+            assert!(!resp.success);
+            group.nodes.get_mut(&1).unwrap().handle_append_response(3, &resp)
+        };
+        assert!(deliver(&mut group).is_err(), "L refuses F's term at first");
+        assert_eq!(group.nodes[&1].role, RaftRole::Leader);
+        assert_eq!(group.nodes[&1].current_term, leader_term);
+        group
+            .nodes
+            .get_mut(&1)
+            .unwrap()
+            .set_term_admission_elapsed(Some(Duration::from_secs(x_secs - 1)));
+        assert!(deliver(&mut group).is_err(), "still refused one second before X / R");
+        assert_eq!(group.nodes[&1].role, RaftRole::Leader);
+
+        group
+            .nodes
+            .get_mut(&1)
+            .unwrap()
+            .set_term_admission_elapsed(Some(Duration::from_secs(x_secs + 1)));
+        deliver(&mut group).unwrap();
+        assert_eq!(group.nodes[&1].role, RaftRole::Follower);
+        assert_eq!(group.nodes[&1].current_term, stranded);
+
+        // Next election round: F is within one step of L's campaign term and votes for it. Node 2
+        // has not covered the gap on its own clock yet and refuses, and two of three votes elect.
+        let rv = group.nodes.get_mut(&1).unwrap().start_election().unwrap();
+        assert_eq!(rv.term, stranded + 1);
+        assert!(group.nodes.get_mut(&2).unwrap().handle_request_vote(&rv).is_err());
+        let vote = group.nodes.get_mut(&3).unwrap().handle_request_vote(&rv).unwrap();
+        assert!(vote.vote_granted);
+        assert!(group.nodes.get_mut(&1).unwrap().handle_vote_response(3, &vote).unwrap());
+        assert_eq!(group.nodes[&1].role, RaftRole::Leader);
+
+        // The new leader replicates a new entry to F, and the two commit it as a quorum.
+        let idx = group.nodes.get_mut(&1).unwrap().propose(b"after-heal".to_vec()).unwrap();
+        for _ in 0..4 {
+            let req = group.nodes[&1].build_append_entries(3).expect("node 1 leads");
+            let resp = group.nodes.get_mut(&3).unwrap().handle_append_entries(&req).unwrap();
+            group
+                .nodes
+                .get_mut(&1)
+                .unwrap()
+                .handle_append_response(3, &resp)
+                .unwrap();
+        }
+        assert!(group.nodes[&1].commit_index >= idx);
+        let f = &group.nodes[&3];
+        assert_eq!(f.current_term, stranded + 1);
+        assert_eq!(f.leader_id, Some(1));
+        assert!(f.last_log_index() >= idx);
+        assert_eq!(f.log.last().unwrap().command, b"after-heal");
+
+        // Node 2 rejoins once its own clock covers the gap.
+        group
+            .nodes
+            .get_mut(&2)
+            .unwrap()
+            .set_term_admission_elapsed(Some(Duration::from_secs(x_secs + 1)));
+        group.sync_leader_to_followers(1).unwrap();
+        assert_eq!(group.nodes[&2].current_term, stranded + 1);
+        assert!(group.nodes[&2].commit_index >= idx);
+    }
+
+    /// An authenticated peer that sends the highest admissible term at every step cannot exhaust
+    /// the term space in practice: the term stays within
+    /// `anchor + MAX_RAFT_TERM_JUMP + TERM_ADVANCE_RATE_PER_SEC * t + TERM_ADMISSION_MIN_STEP *
+    /// messages`. Simulated in one-day steps over ten years, cycling through every message kind
+    /// `RaftNode` adopts a term from: `AppendEntries`, `RequestVote`, and the vote, append and
+    /// `InstallSnapshot` responses. One term above the ceiling is refused for `AppendEntries`,
+    /// `RequestVote` and `InstallSnapshot` alike. (Pre-vote and chunked or streamed snapshots are
+    /// Multi-Raft paths and are checked against the same ceiling in `multi_raft`.)
+    #[test]
+    fn term_flood_is_bounded_by_time_and_message_count() {
+        let c = MAX_RAFT_TERM_JUMP;
+        let r = TERM_ADVANCE_RATE_PER_SEC;
+        let k = TERM_ADMISSION_MIN_STEP;
+        let mut node = RaftNode::new(1, vec![2, 3], None).unwrap();
+        let anchor = node.admission_anchor_term();
+        let per_step = 50u64;
+        let mut messages = 0u64;
+        let day = 86_400u64;
+        for d in 0..=(10 * 365) {
+            let t = d * day;
+            node.set_term_admission_elapsed(Some(Duration::from_secs(t)));
+            for i in 0..per_step {
+                let target = node.term_ceiling();
+                let kind = i % 5;
+                let admitted = match kind {
+                    0 => node.handle_append_entries(&heartbeat(target)).is_ok(),
+                    1 => node
+                        .handle_request_vote(&RequestVoteReq {
+                            term: target,
+                            candidate_id: 2,
+                            last_log_index: 0,
+                            last_log_term: 0,
+                        })
+                        .is_ok(),
+                    2 => node
+                        .handle_vote_response(
+                            2,
+                            &RequestVoteResp {
+                                term: target,
+                                vote_granted: false,
+                            },
+                        )
+                        .is_ok(),
+                    3 => node
+                        .handle_append_response(
+                            3,
+                            &AppendEntriesResp {
+                                term: target,
+                                success: false,
+                                match_index: 0,
+                            },
+                        )
+                        .is_ok(),
+                    _ => node
+                        .handle_install_snapshot_response(
+                            2,
+                            &InstallSnapshotResp {
+                                term: target,
+                                success: false,
+                            },
+                            0,
+                        )
+                        .is_ok(),
+                };
+                assert!(admitted, "message kind {kind} at the ceiling must be admitted");
+                assert_eq!(node.current_term, target);
+                messages += 1;
+                let next_refused = node.term_ceiling() + 1;
+                assert!(node.handle_append_entries(&heartbeat(next_refused)).is_err());
+                assert!(node
+                    .handle_request_vote(&RequestVoteReq {
+                        term: next_refused,
+                        candidate_id: 2,
+                        last_log_index: 0,
+                        last_log_term: 0,
+                    })
+                    .is_err());
+                assert!(node
+                    .handle_install_snapshot(&InstallSnapshotReq {
+                        term: next_refused,
+                        leader_id: 2,
+                        last_included_index: 1,
+                        last_included_term: 1,
+                        data: Vec::new(),
+                    })
+                    .is_err());
+                assert_eq!(node.current_term, target, "a refused term changes nothing");
+            }
+            let bound = anchor + c + r * t + k * messages;
+            assert!(
+                node.current_term <= bound,
+                "term {} above the bound {bound} at day {d}",
+                node.current_term
+            );
+        }
+        // At 10,000 accepted messages per second the term grows by at most R + 10,000 K per
+        // second, so MAX_RAFT_TERM is more than 20,000 years away.
+        let worst_rate_per_sec = r + 10_000 * k;
+        let years = MAX_RAFT_TERM / worst_rate_per_sec / (365 * day);
+        assert!(years > 20_000, "exhaustion after {years} years");
+    }
+
+    /// Raft invariants checked before any state changes: no `AppendEntries` entry above the
+    /// request term, and no snapshot term above the `InstallSnapshot` request term.
+    #[test]
+    fn entry_and_snapshot_terms_above_the_request_term_are_refused() {
+        let mut node = RaftNode::new(1, vec![2, 3], None).unwrap();
+        let req = AppendEntriesReq {
+            term: 3,
+            leader_id: 2,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![
+                RaftLogEntry { index: 1, term: 3, command: b"a".to_vec() },
+                RaftLogEntry { index: 2, term: 4, command: b"b".to_vec() },
+            ],
+            leader_commit: 2,
+        };
+        assert!(matches!(
+            node.handle_append_entries(&req),
+            Err(DbError::InvalidArgument(_))
+        ));
+        assert_eq!((node.current_term, node.log.len(), node.commit_index), (0, 0, 0));
+        let snap = InstallSnapshotReq {
+            term: 3,
+            leader_id: 2,
+            last_included_index: 5,
+            last_included_term: 4,
+            data: vec![1],
+        };
+        assert!(matches!(
+            node.handle_install_snapshot(&snap),
+            Err(DbError::InvalidArgument(_))
+        ));
+        assert_eq!((node.current_term, node.snapshot_index), (0, 0));
+
+        // Entries and snapshots at or below the request term are accepted.
+        let ok = AppendEntriesReq {
+            entries: vec![
+                RaftLogEntry { index: 1, term: 2, command: b"a".to_vec() },
+                RaftLogEntry { index: 2, term: 3, command: b"b".to_vec() },
+            ],
+            ..req
+        };
+        assert!(node.handle_append_entries(&ok).unwrap().success);
+        assert_eq!((node.current_term, node.log.len()), (3, 2));
     }
 }

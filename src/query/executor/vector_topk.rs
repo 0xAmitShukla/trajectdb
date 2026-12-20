@@ -1,12 +1,18 @@
 //! SQL vector top-k over immutable segment and memtable snapshots.
 use super::*;
-use crate::storage::fulltext::{ExactBm25PartitionAccum, ParsedBm25Query, fuse_hybrid_rrf};
+use crate::storage::fulltext::{
+    ExactBm25PartitionAccum, ParsedBm25Query, compute_rrf_score, fuse_hybrid_rrf,
+};
 use crate::storage::ivf_vector::IvfVectorIndex;
 use crate::storage::merkle_dag::MerkleReadHandle;
 use std::collections::BinaryHeap;
 
 type Id = (TraceId, SpanId);
 type Position = (usize, usize);
+/// Fused hits in output order: position, RRF score, BM25 score.
+type Ranked = Vec<(Position, Option<f64>, Option<f64>)>;
+/// One filtered row's leg values: BM25 score and vector distance, each if present.
+type RowLegs = Option<(Option<f64>, Option<f64>)>;
 
 pub(super) fn plan(stmt: &SelectStmt) -> Option<HybridOrderSpec> {
     let spec = crate::query::planner::extract_hybrid_order_spec(stmt)?;
@@ -152,6 +158,482 @@ fn retain(
     Ok(())
 }
 
+/// Largest per-leg window the windowed `RRF(...)` path keeps. A query that needs a larger one
+/// fuses the full legs.
+const MAX_RRF_WINDOW: usize = 1 << 16;
+/// Budget charge per window entry: the ordered-map node, the ID index entry, growth slack and
+/// the entry's share of the final ranking.
+const RRF_WINDOW_ENTRY_BYTES: usize = 256;
+/// Budget charge per span the second read tracks: an ID and a value in a hash map, with growth.
+const RRF_COUNT_ENTRY_BYTES: usize = 96;
+/// Budget charge per window span whose rank in the other leg the second read looks up.
+const RRF_NEED_ENTRY_BYTES: usize = 64;
+
+/// Per-leg window size for [`RrfWindows`], computed from the parameters as
+/// [`compute_rrf_score`] clamps them: `ceil((w_b + w_v) / w_max * (rrf_k + k)) - rrf_k + 1`,
+/// and at least `k + 1` (81 for the defaults and `k = 10`). `None` when both weights are 0 or
+/// the window would exceed [`MAX_RRF_WINDOW`].
+fn rrf_window(k: usize, rrf_k: f64, bm25_weight: f64, vec_weight: f64) -> Option<usize> {
+    let weight = |w: f64| if w.is_finite() && w > 0.0 { w } else { 0.0 };
+    let (wb, wv) = (weight(bm25_weight), weight(vec_weight));
+    let w_max = wb.max(wv);
+    if w_max <= 0.0 {
+        return None;
+    }
+    let rrf_k = if rrf_k.is_finite() && rrf_k >= 0.0 {
+        rrf_k
+    } else {
+        crate::storage::fulltext::DEFAULT_RRF_K
+    };
+    let reach = ((wb + wv) / w_max * (rrf_k + k as f64)).ceil() - rrf_k + 1.0;
+    if !reach.is_finite() || reach > MAX_RRF_WINDOW as f64 {
+        return None;
+    }
+    let window = (reach as usize).max(k.saturating_add(1));
+    (window <= MAX_RRF_WINDOW).then_some(window)
+}
+
+/// Budget charge per stored row when `RRF(...)` fuses the full legs: a hit kept in each leg, as
+/// [`retain`] charges it, plus its share of the fusion maps.
+const RRF_FULL_ROW_BYTES: usize = 2 * (2 * std::mem::size_of::<Hit>() + 128 + 192);
+
+/// Whether fusing the full legs of `rows` stored rows could need more than half of the query
+/// memory left. Only then does `RRF(...)` keep windows ([`RrfWindows`]), which can read the rows
+/// a second time; below that, one read of the full legs fits the budget. `false` when the query
+/// has no memory budget.
+fn full_legs_may_exceed_budget(rows: usize, qctx: &QueryExecutionContext) -> bool {
+    if qctx.max_memory_bytes == 0 {
+        return false;
+    }
+    let left = qctx
+        .max_memory_bytes
+        .saturating_sub(qctx.used_bytes.load(AtomicOrdering::Relaxed));
+    rows.saturating_mul(RRF_FULL_ROW_BYTES) > left / 2
+}
+
+/// A leg's sort key, in the order [`fuse_hybrid_rrf`] ranks the leg: the value ascending (the
+/// negated BM25 score, or the vector distance), then the trace ID, then the span ID.
+#[derive(Clone, Copy)]
+struct LegKey {
+    value: f64,
+    id: Id,
+}
+
+impl Ord for LegKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.value
+            .total_cmp(&other.value)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+impl PartialOrd for LegKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for LegKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for LegKey {}
+
+/// The leg keys of one row: the negated BM25 score and the vector distance, each only if
+/// finite ([`fuse_hybrid_rrf`] drops non-finite values).
+fn leg_values(bm25: Option<f64>, dist: Option<f64>) -> (Option<f64>, Option<f64>) {
+    (
+        bm25.filter(|s| s.is_finite()).map(|s| -s),
+        dist.filter(|d| d.is_finite()),
+    )
+}
+
+/// The better (lower) of two leg keys of the same span.
+fn better(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) if y.total_cmp(&x).is_lt() => Some(y),
+        (Some(x), _) => Some(x),
+        (None, y) => y,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WindowEntry {
+    /// Position of the row that holds the span's best value in this leg.
+    pos: Position,
+    /// The best key in the other leg seen on rows of this span while it was in this window.
+    other: Option<f64>,
+}
+
+/// The best `cap` distinct spans of one leg, each with its best value, as
+/// [`fuse_hybrid_rrf`] keeps one value per span.
+struct LegWindow {
+    cap: usize,
+    best: std::collections::BTreeMap<LegKey, WindowEntry>,
+    values: HashMap<Id, f64>,
+    /// A span with a value in this leg is not in the window. Until this is set, the window
+    /// holds every span of the leg.
+    truncated: bool,
+    charged: usize,
+}
+
+impl LegWindow {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            best: std::collections::BTreeMap::new(),
+            values: HashMap::new(),
+            truncated: false,
+            charged: 0,
+        }
+    }
+
+    /// Offer one row's key in this leg. `other` is the row's key in the other leg.
+    fn offer(
+        &mut self,
+        id: Id,
+        value: f64,
+        pos: Position,
+        other: Option<f64>,
+        qctx: &QueryExecutionContext,
+    ) -> Result<()> {
+        let key = LegKey { value, id };
+        if let Some(&held) = self.values.get(&id) {
+            let old = LegKey { value: held, id };
+            if let Some(entry) = self.best.get_mut(&old) {
+                entry.other = better(entry.other, other);
+                if key < old {
+                    let moved = WindowEntry {
+                        pos,
+                        other: entry.other,
+                    };
+                    self.best.remove(&old);
+                    self.best.insert(key, moved);
+                    self.values.insert(id, value);
+                }
+            }
+            return Ok(());
+        }
+        if self.best.len() >= self.cap {
+            self.truncated = true;
+            let Some(worst) = self.best.last_key_value().map(|(k, _)| *k) else {
+                return Ok(());
+            };
+            if key >= worst {
+                return Ok(());
+            }
+            self.best.remove(&worst);
+            self.values.remove(&worst.id);
+        } else {
+            qctx.reserve_memory(RRF_WINDOW_ENTRY_BYTES)?;
+            self.charged += RRF_WINDOW_ENTRY_BYTES;
+        }
+        self.best.insert(key, WindowEntry { pos, other });
+        self.values.insert(id, value);
+        Ok(())
+    }
+
+    /// 1-based rank and value of every span in the window. The window holds the best `cap`
+    /// distinct spans of the leg, so these are their ranks in the whole leg.
+    fn ranks(&self) -> HashMap<Id, (usize, f64)> {
+        self.best
+            .keys()
+            .enumerate()
+            .map(|(i, key)| (key.id, (i + 1, key.value)))
+            .collect()
+    }
+}
+
+/// The second read for one leg: the exact rank in this leg of each span that is in the other
+/// leg's window but not in this one.
+struct LegCount {
+    /// Those spans, each with the key in this leg seen during the first read, if any.
+    need: HashMap<Id, Option<f64>>,
+    /// The largest key in `need`: a row at or past it ranks ahead of no span in `need`.
+    threshold: Option<LegKey>,
+    /// The best key of each span outside this leg's window that has a row before `threshold`.
+    ahead: HashMap<Id, f64>,
+    charged: usize,
+}
+
+impl LegCount {
+    fn new(this: &LegWindow, other: &LegWindow) -> Self {
+        let mut need = HashMap::new();
+        if this.truncated {
+            for (key, entry) in &other.best {
+                if !this.values.contains_key(&key.id) {
+                    need.insert(key.id, entry.other);
+                }
+            }
+        }
+        let threshold = need
+            .iter()
+            .filter_map(|(&id, &seen)| seen.map(|value| LegKey { value, id }))
+            .max();
+        Self {
+            need,
+            threshold,
+            ahead: HashMap::new(),
+            charged: 0,
+        }
+    }
+
+    /// Record one row's key in this leg. `false`: the row gives a span in `need` a value in this
+    /// leg that the first read did not see (another stored row with the same IDs), so the
+    /// windows cannot give its score.
+    fn record(
+        &mut self,
+        id: Id,
+        value: f64,
+        window: &LegWindow,
+        qctx: &QueryExecutionContext,
+    ) -> Result<bool> {
+        if matches!(self.need.get(&id), Some(None)) {
+            return Ok(false);
+        }
+        let key = LegKey { value, id };
+        if window.values.contains_key(&id) || self.threshold.is_none_or(|t| key >= t) {
+            return Ok(true);
+        }
+        match self.ahead.entry(id) {
+            std::collections::hash_map::Entry::Occupied(mut held) => {
+                if value.total_cmp(held.get()).is_lt() {
+                    *held.get_mut() = value;
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                qctx.reserve_memory(RRF_COUNT_ENTRY_BYTES)?;
+                self.charged += RRF_COUNT_ENTRY_BYTES;
+                slot.insert(value);
+            }
+        }
+        Ok(true)
+    }
+
+    /// 1-based rank and best key in this leg of each span in `need` that has a value in it:
+    /// one plus the spans in the window plus the distinct spans of `ahead` ranked before it.
+    /// Each span counts once however many rows it has.
+    fn ranks(&self, window: &LegWindow) -> HashMap<Id, (usize, f64)> {
+        let mut keys: Vec<LegKey> = self
+            .need
+            .iter()
+            .filter_map(|(&id, &seen)| {
+                let seen = seen?;
+                let value = match self.ahead.get(&id) {
+                    Some(&v) if v.total_cmp(&seen).is_lt() => v,
+                    _ => seen,
+                };
+                Some(LegKey { value, id })
+            })
+            .collect();
+        keys.sort_unstable();
+        // between[i]: spans of `ahead` ranked after keys[i - 1] and before keys[i].
+        let mut between = vec![0usize; keys.len() + 1];
+        for (&id, &value) in &self.ahead {
+            let key = LegKey { value, id };
+            between[keys.partition_point(|t| *t <= key)] += 1;
+        }
+        let mut before = window.best.len();
+        keys.iter()
+            .zip(&between)
+            .map(|(key, n)| {
+                before += n;
+                (key.id, (before + 1, key.value))
+            })
+            .collect()
+    }
+}
+
+/// Weighted reciprocal rank fusion of the BM25 leg and the vector leg, with the same result as
+/// [`fuse_hybrid_rrf`] over the full legs, while each leg keeps only its best `W` distinct spans
+/// ([`rrf_window`]).
+///
+/// A span outside both windows ranks past `W` in every leg it is in, so it scores at most
+/// `compute_rrf_score(W + 1, W + 1)`. That is below `w_max / (rrf_k + k)`, the lowest score of
+/// the heavier leg's top `k`, so only spans in a window can be in the top `k`. Each of those
+/// needs its exact rank in both legs. When a span is outside one leg's window and that leg has
+/// spans beyond its window, a second read of the same rows counts the distinct spans ranked
+/// ahead of it in that leg. Before it returns, [`RrfWindows::finish`] checks that the k-th score
+/// is above the outside bound.
+///
+/// Memory: the two windows, plus one entry per distinct span ranked between a window's last
+/// span and the lowest-ranked window span the second read looks up. That entry count grows with
+/// the number of spans: when the two legs rank spans in unrelated orders, a window span usually
+/// ranks near the end of the other leg, so the entries cover most of that leg. Counting rows
+/// instead of distinct spans would need only the windows, but a span stored in several rows
+/// would then count more than once.
+struct RrfWindows {
+    k: usize,
+    rrf_k: f64,
+    bm25_weight: f64,
+    vec_weight: f64,
+    bm25: LegWindow,
+    vector: LegWindow,
+    /// The second read, for the BM25 leg and the vector leg.
+    count: Option<(LegCount, LegCount)>,
+    /// Cleared when the second read finds a leg value the first read did not see.
+    consistent: bool,
+}
+
+impl RrfWindows {
+    /// `None` when [`rrf_window`] gives no window.
+    fn new(k: usize, rrf_k: f64, bm25_weight: f64, vec_weight: f64) -> Option<Self> {
+        let window = rrf_window(k, rrf_k, bm25_weight, vec_weight)?;
+        Some(Self {
+            k,
+            rrf_k,
+            bm25_weight,
+            vec_weight,
+            bm25: LegWindow::new(window),
+            vector: LegWindow::new(window),
+            count: None,
+            consistent: true,
+        })
+    }
+
+    /// First read: offer one filtered row to both windows.
+    fn observe(
+        &mut self,
+        id: Id,
+        pos: Position,
+        bm25: Option<f64>,
+        dist: Option<f64>,
+        qctx: &QueryExecutionContext,
+    ) -> Result<()> {
+        let (b, v) = leg_values(bm25, dist);
+        if let Some(v) = v {
+            self.vector.offer(id, v, pos, b, qctx)?;
+        }
+        if let Some(b) = b {
+            self.bm25.offer(id, b, pos, v, qctx)?;
+        }
+        Ok(())
+    }
+
+    /// Whether some span in one window is outside the other leg's window while that leg has
+    /// spans beyond its window. Only then is a rank, or the absence of a value, in that leg
+    /// unknown after the first read.
+    fn needs_count(&self) -> bool {
+        let outside = |this: &LegWindow, other: &LegWindow| {
+            this.truncated && other.values.keys().any(|id| !this.values.contains_key(id))
+        };
+        outside(&self.bm25, &self.vector) || outside(&self.vector, &self.bm25)
+    }
+
+    fn start_count(&mut self, qctx: &QueryExecutionContext) -> Result<()> {
+        let mut bm25 = LegCount::new(&self.bm25, &self.vector);
+        let mut vector = LegCount::new(&self.vector, &self.bm25);
+        bm25.charged = bm25.need.len().saturating_mul(RRF_NEED_ENTRY_BYTES);
+        vector.charged = vector.need.len().saturating_mul(RRF_NEED_ENTRY_BYTES);
+        qctx.reserve_memory(bm25.charged.saturating_add(vector.charged))?;
+        self.count = Some((bm25, vector));
+        Ok(())
+    }
+
+    /// Second read: the same filtered rows as the first read.
+    fn count(
+        &mut self,
+        id: Id,
+        bm25: Option<f64>,
+        dist: Option<f64>,
+        qctx: &QueryExecutionContext,
+    ) -> Result<()> {
+        if !self.consistent {
+            return Ok(());
+        }
+        let (b, v) = leg_values(bm25, dist);
+        let Some((bm25_count, vector_count)) = self.count.as_mut() else {
+            return Ok(());
+        };
+        if let Some(b) = b
+            && !bm25_count.record(id, b, &self.bm25, qctx)?
+        {
+            self.consistent = false;
+        }
+        if let Some(v) = v
+            && !vector_count.record(id, v, &self.vector, qctx)?
+        {
+            self.consistent = false;
+        }
+        Ok(())
+    }
+
+    fn charged(&self) -> usize {
+        let counted = self
+            .count
+            .as_ref()
+            .map_or(0, |(b, v)| b.charged.saturating_add(v.charged));
+        self.bm25
+            .charged
+            .saturating_add(self.vector.charged)
+            .saturating_add(counted)
+    }
+
+    /// The top `k` as (position, RRF score, BM25 score), in [`fuse_hybrid_rrf`] order, or `None`
+    /// when the windows cannot show the result is exact. Releases every charge either way.
+    fn finish(self, qctx: &QueryExecutionContext) -> Option<Ranked> {
+        let ranked = self.fuse();
+        qctx.release_memory(self.charged());
+        ranked
+    }
+
+    fn fuse(&self) -> Option<Ranked> {
+        if !self.consistent {
+            return None;
+        }
+        let (bm25_outside, vector_outside) = match &self.count {
+            Some((b, v)) => (b.ranks(&self.bm25), v.ranks(&self.vector)),
+            None => (HashMap::new(), HashMap::new()),
+        };
+        let (bm25_inside, vector_inside) = (self.bm25.ranks(), self.vector.ranks());
+        let mut seen = HashSet::new();
+        let mut fused = Vec::with_capacity(bm25_inside.len() + vector_inside.len());
+        // A span in both windows takes its row from the BM25 window.
+        for (key, entry) in self.bm25.best.iter().chain(self.vector.best.iter()) {
+            if !seen.insert(key.id) {
+                continue;
+            }
+            let bm25 = bm25_inside
+                .get(&key.id)
+                .or_else(|| bm25_outside.get(&key.id))
+                .copied();
+            let vector = vector_inside
+                .get(&key.id)
+                .or_else(|| vector_outside.get(&key.id))
+                .copied();
+            let score = compute_rrf_score(
+                bm25.map(|(rank, _)| rank),
+                vector.map(|(rank, _)| rank),
+                self.rrf_k,
+                self.bm25_weight,
+                self.vec_weight,
+            );
+            fused.push((score, key.id, entry.pos, bm25.map(|(_, value)| -value)));
+        }
+        fused.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        if self.bm25.truncated || self.vector.truncated {
+            // The highest score any span outside both windows can have, computed by the same
+            // float operations as its own score.
+            let outside = compute_rrf_score(
+                self.bm25.truncated.then_some(self.bm25.best.len() + 1),
+                self.vector.truncated.then_some(self.vector.best.len() + 1),
+                self.rrf_k,
+                self.bm25_weight,
+                self.vec_weight,
+            );
+            if fused.len() < self.k || fused[self.k - 1].0 <= outside {
+                return None;
+            }
+        }
+        fused.truncate(self.k);
+        Some(
+            fused
+                .into_iter()
+                .map(|(score, _, pos, bm25)| (pos, Some(score), bm25))
+                .collect(),
+        )
+    }
+}
+
 impl Snapshot {
     pub(super) fn capture(
         guard: &crate::engine::DbInner,
@@ -295,6 +777,13 @@ impl Snapshot {
         } else {
             Ok((*self.mem[pos.1]).clone())
         }
+    }
+
+    /// Rows a read can visit: every segment row, deleted or not, plus the memtable spans.
+    fn stored_rows(&self) -> usize {
+        self.segments.iter().fold(self.mem.len(), |rows, seg| {
+            rows.saturating_add(seg.zonemap.row_count as usize)
+        })
     }
 
     fn indexed_candidates(
@@ -451,61 +940,126 @@ impl Snapshot {
                 Ok(())
             })?;
         }
-        let cap = if parsed.is_some() {
-            // Keep all filtered leg hits (budgeted per Hit) so streaming RRF agrees
-            // bit-for-bit with generic rank_fusion across every corpus size.
-            usize::MAX
-        } else {
-            k
+        let need_row = !policies.is_empty() || stmt.where_clause.is_some();
+        // One visited row: `None` when it is not live, fails RLS or WHERE, or is skipped before
+        // the filter; otherwise its finite BM25 score (`RRF` only) and its vector distance.
+        let mut eval_row = |pos: Position, sp: &mut Span| -> Result<RowLegs> {
+            if !live(pos, &*sp) {
+                return Ok(None);
+            }
+            let dist = sp
+                .embedding
+                .as_deref()
+                .and_then(|e| exact_vector_distance(e, qvec, metric));
+            if parsed.is_none() && dist.is_none() && !nulls_first {
+                return Ok(None);
+            }
+            let bytes = if need_row || parsed.is_some() {
+                crate::engine::hydrate_span_with_handle(sp, &self.merkle)?
+            } else {
+                0
+            };
+            qctx.reserve_memory(bytes)?;
+            let pass = if need_row {
+                let row = filtered_row(&mut *sp);
+                let row_bytes = estimate_rowmap_bytes(&row);
+                qctx.reserve_memory(row_bytes)?;
+                let pass = row_satisfies_rls(&row, policies)
+                    && stmt
+                        .where_clause
+                        .as_ref()
+                        .is_none_or(|w| eval_bool(w, &row, ctx));
+                qctx.release_memory(row_bytes);
+                pass
+            } else {
+                true
+            };
+            if let Some(error) = ctx.take_eval_error() {
+                return Err(error);
+            }
+            let mut score = None;
+            if pass && let (Some(p), Some(corpus), Some(doc)) = (&parsed, &stats, &mut scratch) {
+                accumulate(p, doc, &*sp);
+                if let Some(hit) = doc.matches.pop() {
+                    score = Some(p.score_document(corpus, hit)).filter(|s| s.is_finite());
+                }
+                doc.prefix_dfs.clear();
+            }
+            qctx.release_memory(bytes);
+            Ok(pass.then_some((score, dist.map(f64::from))))
         };
-        let mut vectors = BinaryHeap::new();
-        let mut lexical = BinaryHeap::new();
-        let mut restrict =
-            if !nulls_first && stmt.where_clause.is_none() && policies.is_empty() && stmt.order_by.len() == 1 {
+        let mut windowed = None;
+        // `RRF` first keeps only a window of each leg ([`RrfWindows`]) and falls back to fusing
+        // the full legs when the windows cannot prove the result. Not while applying a replicated
+        // log entry, so an entry an older version applied applies the same way, and not with a
+        // volatile WHERE, which could pass different rows on the second read. Only when the full
+        // legs could need more than half of the memory left: otherwise one read of the full legs
+        // fits the budget and costs less than the windows' second read.
+        if parsed.is_some()
+            && !crate::engine::in_replicated_apply()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+            && !stmt
+                .where_clause
+                .as_ref()
+                .is_some_and(expr_contains_volatile_function)
+            && full_legs_may_exceed_budget(self.stored_rows(), qctx)
+            && let Some(mut fusion) =
+                RrfWindows::new(k, spec.rrf_k, spec.bm25_weight, spec.vec_weight)
+        {
+            let first = self.visit(Some(&hints), None, qctx, |pos, mut sp| {
+                let id = (sp.trace_id, sp.span_id);
+                if let Some((score, dist)) = eval_row(pos, &mut sp)? {
+                    fusion.observe(id, pos, score, dist, qctx)?;
+                }
+                Ok(())
+            })?;
+            if fusion.needs_count() {
+                fusion.start_count(qctx)?;
+                self.visit(Some(&hints), None, qctx, |pos, mut sp| {
+                    let id = (sp.trace_id, sp.span_id);
+                    if let Some((score, dist)) = eval_row(pos, &mut sp)? {
+                        fusion.count(id, score, dist, qctx)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            windowed = fusion.finish(qctx).map(|ranked| (ranked, first));
+            if windowed.is_some() {
+                qctx.exec_stats.note_rrf_window_answer();
+            }
+        }
+        let (ranked, scanned) = if let Some(found) = windowed {
+            found
+        } else {
+            let cap = if parsed.is_some() {
+                // Keep all filtered leg hits (budgeted per Hit) so streaming RRF agrees
+                // bit-for-bit with generic rank_fusion across every corpus size.
+                usize::MAX
+            } else {
+                k
+            };
+            let mut vectors = BinaryHeap::new();
+            let mut lexical = BinaryHeap::new();
+            let mut restrict = if !nulls_first
+                && stmt.where_clause.is_none()
+                && policies.is_empty()
+                && stmt.order_by.len() == 1
+            {
                 self.indexed_candidates(metric, qvec, k, qctx)?
             } else {
                 None
             };
-        let scanned = loop {
-            let scanned = self.visit(Some(&hints), restrict.as_ref(), qctx, |pos, mut sp| {
-                let id = (sp.trace_id, sp.span_id);
-                if restrict.as_ref().is_some_and(|ids| !ids.contains(&id)) || !live(pos, &sp) {
-                    return Ok(());
-                }
-                let dist = sp
-                    .embedding
-                    .as_deref()
-                    .and_then(|e| exact_vector_distance(e, qvec, metric));
-                if parsed.is_none() && dist.is_none() && !nulls_first {
-                    return Ok(());
-                }
-                let need_row = !policies.is_empty() || stmt.where_clause.is_some();
-                let bytes = if need_row || parsed.is_some() {
-                    crate::engine::hydrate_span_with_handle(&mut sp, &self.merkle)?
-                } else {
-                    0
-                };
-                qctx.reserve_memory(bytes)?;
-                let pass = if need_row {
-                    let row = filtered_row(&mut sp);
-                    let row_bytes = estimate_rowmap_bytes(&row);
-                    qctx.reserve_memory(row_bytes)?;
-                    let pass = row_satisfies_rls(&row, policies)
-                        && stmt
-                            .where_clause
-                            .as_ref()
-                            .is_none_or(|w| eval_bool(w, &row, ctx));
-                    qctx.release_memory(row_bytes);
-                    pass
-                } else {
-                    true
-                };
-                if let Some(error) = ctx.take_eval_error() {
-                    return Err(error);
-                }
-                if pass {
+            let scanned = loop {
+                let scanned = self.visit(Some(&hints), restrict.as_ref(), qctx, |pos, mut sp| {
+                    let id = (sp.trace_id, sp.span_id);
+                    if restrict.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                        return Ok(());
+                    }
+                    let Some((score, dist)) = eval_row(pos, &mut sp)? else {
+                        return Ok(());
+                    };
                     let rank_val = match dist {
-                        Some(v) => Some(v as f64),
+                        Some(v) => Some(v),
                         None if nulls_first && parsed.is_none() => Some(f64::NEG_INFINITY),
                         None => None,
                     };
@@ -527,69 +1081,64 @@ impl Snapshot {
                             qctx,
                         )?;
                     }
-                    if let (Some(p), Some(corpus), Some(doc)) = (&parsed, &stats, &mut scratch) {
-                        accumulate(p, doc, &sp);
-                        if let Some(hit) = doc.matches.pop() {
-                            let score = p.score_document(corpus, hit);
-                            if score.is_finite() {
-                                retain(
-                                    &mut lexical,
-                                    Hit {
-                                        value: -score,
-                                        id,
-                                        pos,
-                                        span_first: false,
-                                        raw_span_id: None,
-                                    },
-                                    cap,
-                                    qctx,
-                                )?;
-                            }
-                        }
-                        doc.prefix_dfs.clear();
+                    if let Some(score) = score {
+                        retain(
+                            &mut lexical,
+                            Hit {
+                                value: -score,
+                                id,
+                                pos,
+                                span_first: false,
+                                raw_span_id: None,
+                            },
+                            cap,
+                            qctx,
+                        )?;
                     }
+                    Ok(())
+                })?;
+                if restrict.is_none() || vectors.len() >= k {
+                    break scanned;
                 }
-                qctx.release_memory(bytes);
-                Ok(())
-            })?;
-            if restrict.is_none() || vectors.len() >= k {
-                break scanned;
-            }
-            qctx.release_memory(vectors.len() * (2 * std::mem::size_of::<Hit>() + 128));
-            vectors.clear();
-            restrict = None;
-        };
-        let mut ranked = Vec::new();
-        if parsed.is_some() {
-            qctx.reserve_memory((vectors.len() + lexical.len()).saturating_mul(192))?;
-            let positions: HashMap<_, _> = vectors
-                .iter()
-                .chain(lexical.iter())
-                .map(|h| (h.id, h.pos))
-                .collect();
-            let bm: Vec<_> = lexical
-                .into_iter()
-                .map(|h| (h.id.0, h.id.1, -h.value))
-                .collect();
-            let vec: Vec<_> = vectors
-                .into_iter()
-                .map(|h| (h.id.0, h.id.1, h.value as f32))
-                .collect();
-            for h in fuse_hybrid_rrf(&bm, &vec, k, spec.rrf_k, spec.bm25_weight, spec.vec_weight) {
-                ranked.push((
-                    positions[&(h.trace_id, h.span_id)],
-                    Some(h.rrf_score),
-                    h.bm25_score,
-                ));
-            }
-        } else {
-            ranked.extend(
-                vectors
-                    .into_sorted_vec()
+                qctx.release_memory(vectors.len() * (2 * std::mem::size_of::<Hit>() + 128));
+                vectors.clear();
+                restrict = None;
+            };
+            let mut ranked = Vec::new();
+            if parsed.is_some() {
+                qctx.reserve_memory((vectors.len() + lexical.len()).saturating_mul(192))?;
+                let positions: HashMap<_, _> = vectors
+                    .iter()
+                    .chain(lexical.iter())
+                    .map(|h| (h.id, h.pos))
+                    .collect();
+                let bm: Vec<_> = lexical
                     .into_iter()
-                    .map(|h| (h.pos, None, None)),
-            );
-        }
+                    .map(|h| (h.id.0, h.id.1, -h.value))
+                    .collect();
+                let vec: Vec<_> = vectors
+                    .into_iter()
+                    .map(|h| (h.id.0, h.id.1, h.value as f32))
+                    .collect();
+                for h in
+                    fuse_hybrid_rrf(&bm, &vec, k, spec.rrf_k, spec.bm25_weight, spec.vec_weight)
+                {
+                    ranked.push((
+                        positions[&(h.trace_id, h.span_id)],
+                        Some(h.rrf_score),
+                        h.bm25_score,
+                    ));
+                }
+            } else {
+                ranked.extend(
+                    vectors
+                        .into_sorted_vec()
+                        .into_iter()
+                        .map(|h| (h.pos, None, None)),
+                );
+            }
+            (ranked, scanned)
+        };
         let mut output = Vec::new();
         let mut rrf = HashMap::new();
         let mut bm = HashMap::new();
@@ -628,7 +1177,8 @@ impl Snapshot {
             extra.hybrid_bm25_scores = Some(Arc::new((column, query.clone(), bm)));
         }
         let fields = super::builtin_wildcard_columns("spans", extensions);
-        let (columns, projected) = execute_projection_with_source(stmt, &fields, output, ctx);
+        let (columns, projected) =
+            execute_projection_with_source(stmt, &fields, output, ctx, None)?;
         if let Some(error) = ctx.take_eval_error() {
             return Err(error);
         }
@@ -641,5 +1191,369 @@ impl Snapshot {
             text_output: None,
             extra_json: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod rrf_window_tests {
+    use super::*;
+
+    /// xorshift64*: reproducible corpora without a random-number dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Row {
+        id: Id,
+        bm25: Option<f64>,
+        dist: Option<f32>,
+    }
+
+    /// Span `n`. Trace IDs repeat every 7 spans, so ties on a value fall through to the span ID.
+    fn id(n: u64) -> Id {
+        (
+            TraceId(u128::from(n % 7).to_be_bytes()),
+            SpanId(n.to_be_bytes()),
+        )
+    }
+
+    /// (span, RRF score bits, BM25 score bits) of each fused hit.
+    type Fused = Vec<(Id, u64, Option<u64>)>;
+
+    fn full(rows: &[Row], k: usize, rrf_k: f64, wb: f64, wv: f64) -> Fused {
+        let bm: Vec<_> = rows
+            .iter()
+            .filter_map(|r| r.bm25.map(|s| (r.id.0, r.id.1, s)))
+            .collect();
+        let vec: Vec<_> = rows
+            .iter()
+            .filter_map(|r| r.dist.map(|d| (r.id.0, r.id.1, d)))
+            .collect();
+        fuse_hybrid_rrf(&bm, &vec, k, rrf_k, wb, wv)
+            .into_iter()
+            .map(|h| {
+                (
+                    (h.trace_id, h.span_id),
+                    h.rrf_score.to_bits(),
+                    h.bm25_score.map(f64::to_bits),
+                )
+            })
+            .collect()
+    }
+
+    /// Both reads over `rows` under `budget` bytes; `None` when the windows fall back.
+    fn windowed(
+        rows: &[Row],
+        k: usize,
+        rrf_k: f64,
+        wb: f64,
+        wv: f64,
+        budget: usize,
+    ) -> Option<Fused> {
+        let qctx = QueryExecutionContext::new(None, budget, None);
+        let mut fusion = RrfWindows::new(k, rrf_k, wb, wv)?;
+        for (i, r) in rows.iter().enumerate() {
+            fusion
+                .observe(r.id, (0, i), r.bm25, r.dist.map(f64::from), &qctx)
+                .unwrap();
+        }
+        if fusion.needs_count() {
+            fusion.start_count(&qctx).unwrap();
+            for r in rows {
+                fusion
+                    .count(r.id, r.bm25, r.dist.map(f64::from), &qctx)
+                    .unwrap();
+            }
+        }
+        let ranked = fusion.finish(&qctx);
+        assert_eq!(
+            qctx.used_bytes.load(AtomicOrdering::Relaxed),
+            0,
+            "every window charge is released"
+        );
+        ranked.map(|ranked| {
+            ranked
+                .into_iter()
+                .map(|(pos, score, bm25)| {
+                    (
+                        rows[pos.1].id,
+                        score.expect("an RRF score").to_bits(),
+                        bm25.map(f64::to_bits),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn window_size_follows_the_clamped_parameters() {
+        assert_eq!(rrf_window(10, 60.0, 1.0, 1.0), Some(81));
+        assert_eq!(rrf_window(10, 60.0, 0.0, 1.0), Some(11));
+        assert_eq!(rrf_window(10, 60.0, 2.0, 1.0), Some(46));
+        assert_eq!(rrf_window(1, 0.0, 1.0, 1.0), Some(3));
+        // Non-finite or negative parameters are clamped as `compute_rrf_score` clamps them.
+        assert_eq!(rrf_window(10, f64::NAN, 1.0, f64::INFINITY), Some(11));
+        assert_eq!(rrf_window(10, 60.0, 0.0, 0.0), None);
+        assert_eq!(rrf_window(10, 60.0, -1.0, f64::NAN), None);
+        assert_eq!(rrf_window(1 << 20, 60.0, 1.0, 1.0), None);
+    }
+
+    /// Random corpora with tied values, missing and non-finite leg values, zero weights and
+    /// repeated span IDs: whenever the windows answer, the answer is the full fusion bit for bit,
+    /// and with positive weights and distinct IDs they always answer.
+    #[test]
+    fn windows_match_full_fusion_on_random_corpora() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let weights = [0.0, 0.5, 1.0, 2.0];
+        let rrf_ks = [0.0, 1.0, 60.0];
+        let (mut answered, mut fell_back) = (0usize, 0usize);
+        for _ in 0..10_000 {
+            let n = rng.below(401) as usize;
+            let repeats = rng.below(4) == 0;
+            let mut rows: Vec<Row> = Vec::with_capacity(n);
+            for i in 0..n {
+                let span = if repeats && i > 0 && rng.below(5) == 0 {
+                    rows[rng.below(i as u64) as usize].id
+                } else {
+                    id(i as u64)
+                };
+                let bm25 = match rng.below(40) {
+                    0 => Some(f64::INFINITY),
+                    1..=9 => None,
+                    _ => Some(0.5 + rng.below(12) as f64 * 0.25),
+                };
+                let dist = match rng.below(40) {
+                    0 => Some(f32::NAN),
+                    1..=7 => None,
+                    _ => Some(rng.below(16) as f32 / 8.0),
+                };
+                rows.push(Row {
+                    id: span,
+                    bm25,
+                    dist,
+                });
+            }
+            let k = 1 + rng.below(100) as usize;
+            let rrf_k = rrf_ks[rng.below(3) as usize];
+            let wb = weights[rng.below(4) as usize];
+            let wv = weights[rng.below(4) as usize];
+            let want = full(&rows, k, rrf_k, wb, wv);
+            match windowed(&rows, k, rrf_k, wb, wv, 256 << 20) {
+                Some(got) => {
+                    answered += 1;
+                    assert_eq!(
+                        got, want,
+                        "n={n} k={k} rrf_k={rrf_k} wb={wb} wv={wv} repeats={repeats}"
+                    );
+                }
+                None => {
+                    fell_back += 1;
+                    assert!(
+                        wb <= 0.0 || wv <= 0.0 || repeats,
+                        "positive weights and distinct IDs must not fall back: \
+                         n={n} k={k} rrf_k={rrf_k} wb={wb} wv={wv}"
+                    );
+                }
+            }
+        }
+        assert!(answered > 7_000, "answered {answered}, fell back {fell_back}");
+    }
+
+    /// The BM25 leader ranks 151st by distance, behind 150 spans that each have two stored rows.
+    /// Its vector rank counts each of those spans once, as the full fusion does.
+    #[test]
+    fn repeated_rows_ahead_of_a_window_span_count_once() {
+        let mut rows = Vec::new();
+        for j in 0..150u64 {
+            for copy in 0..2u64 {
+                rows.push(Row {
+                    id: id(j),
+                    bm25: None,
+                    dist: Some((j * 2 + copy) as f32),
+                });
+            }
+        }
+        rows.push(Row {
+            id: id(1_000),
+            bm25: Some(10.0),
+            dist: Some(400.0),
+        });
+        for m in 0..100u64 {
+            rows.push(Row {
+                id: id(2_000 + m),
+                bm25: Some(1.0),
+                dist: None,
+            });
+        }
+        let got = windowed(&rows, 10, 60.0, 1.0, 1.0, 256 << 20).expect("windows answer");
+        assert_eq!(got, full(&rows, 10, 60.0, 1.0, 1.0));
+        assert_eq!(got[0].0, id(1_000));
+        let want = compute_rrf_score(Some(1), Some(151), 60.0, 1.0, 1.0);
+        assert_eq!(got[0].1, want.to_bits(), "vector rank 151, not 1 + 150 x 2 rows");
+    }
+
+    /// A span whose BM25 value is on a row the first read saw only before the span entered
+    /// the vector window: the windows cannot score it, so they fall back.
+    #[test]
+    fn a_leg_value_unseen_by_the_first_read_falls_back() {
+        let mut rows = vec![Row {
+            id: id(7),
+            bm25: Some(0.1),
+            dist: None,
+        }];
+        for m in 0..200u64 {
+            rows.push(Row {
+                id: id(100 + m),
+                bm25: Some(5.0 + m as f64),
+                dist: Some(50.0 + m as f32),
+            });
+        }
+        rows.push(Row {
+            id: id(7),
+            bm25: None,
+            dist: Some(0.0),
+        });
+        assert_eq!(windowed(&rows, 10, 60.0, 1.0, 1.0, 256 << 20), None);
+    }
+
+    /// With one zero weight and fewer than `k` spans in the other leg, zero-score spans fill
+    /// the top `k` in span ID order from outside the windows, so the windows fall back.
+    #[test]
+    fn zero_weight_leg_with_a_short_other_leg_falls_back() {
+        let mut rows: Vec<Row> = (0..50u64)
+            .map(|m| Row {
+                id: id(m),
+                bm25: Some(1.0 + m as f64),
+                dist: None,
+            })
+            .collect();
+        rows.push(Row {
+            id: id(500),
+            bm25: None,
+            dist: Some(0.5),
+        });
+        assert_eq!(windowed(&rows, 10, 60.0, 0.0, 1.0, 256 << 20), None);
+        assert_eq!(full(&rows, 10, 60.0, 0.0, 1.0).len(), 10);
+    }
+
+    /// When the legs agree, the windows hold everything the fusion needs: 100,000 spans fit in
+    /// a 64 KiB budget, where keeping every leg hit would need more than 50 MB.
+    #[test]
+    fn agreeing_legs_fuse_in_memory_independent_of_the_span_count() {
+        let n = 100_000u64;
+        let rows: Vec<Row> = (0..n)
+            .map(|i| Row {
+                id: id(i),
+                bm25: Some((n - i) as f64),
+                dist: Some(i as f32),
+            })
+            .collect();
+        let got = windowed(&rows, 10, 60.0, 1.0, 1.0, 64 << 10).expect("fits the budget");
+        assert_eq!(got, full(&rows, 10, 60.0, 1.0, 1.0));
+    }
+
+    /// When the legs rank spans in unrelated orders, the second read keeps one entry for each
+    /// distinct span outside a window that ranks ahead of the deepest window span it looks up in
+    /// that leg. That is most of a leg, so this memory grows with the span count. The expected
+    /// charge comes from independently sorted legs.
+    #[test]
+    fn second_read_holds_one_entry_per_span_ahead_of_the_deepest_lookup() {
+        let n = 3_000u64;
+        let rows: Vec<Row> = (0..n)
+            .map(|i| Row {
+                id: id(i),
+                bm25: Some(1.0 + (i % 3) as f64),
+                dist: Some(i as f32),
+            })
+            .collect();
+        let (k, rrf_k, wb, wv) = (10, 60.0, 1.0, 1.0);
+        let w = rrf_window(k, rrf_k, wb, wv).unwrap();
+        // Each leg's spans in rank order: the key ascending, then the span's IDs.
+        let rank_order = |key: fn(&Row) -> f64| -> Vec<Id> {
+            let mut leg: Vec<(f64, Id)> = rows.iter().map(|r| (key(r), r.id)).collect();
+            leg.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            leg.into_iter().map(|(_, id)| id).collect()
+        };
+        let lexical = rank_order(|r: &Row| -r.bm25.unwrap());
+        let vector = rank_order(|r: &Row| f64::from(r.dist.unwrap()));
+        // For one leg: the other window's spans outside this window are looked up, and each span
+        // from the end of this window up to the deepest of them takes one entry.
+        let entries = |this: &[Id], other: &[Id]| -> (usize, usize) {
+            let window: HashSet<Id> = this[..w].iter().copied().collect();
+            let lookups: Vec<usize> = other[..w]
+                .iter()
+                .filter(|id| !window.contains(*id))
+                .map(|id| this.iter().position(|x| x == id).unwrap())
+                .collect();
+            let deepest = lookups.iter().copied().max().unwrap_or(w);
+            (lookups.len(), deepest - w)
+        };
+        let (lexical_lookups, lexical_ahead) = entries(lexical.as_slice(), vector.as_slice());
+        let (vector_lookups, vector_ahead) = entries(vector.as_slice(), lexical.as_slice());
+        assert!(
+            lexical_ahead.max(vector_ahead) > n as usize / 2,
+            "unrelated orders: the entries cover most of a leg ({lexical_ahead}, {vector_ahead})"
+        );
+
+        let qctx = QueryExecutionContext::new(None, 256 << 20, None);
+        let mut fusion = RrfWindows::new(k, rrf_k, wb, wv).unwrap();
+        for (i, r) in rows.iter().enumerate() {
+            fusion
+                .observe(r.id, (0, i), r.bm25, r.dist.map(f64::from), &qctx)
+                .unwrap();
+        }
+        assert!(fusion.needs_count());
+        fusion.start_count(&qctx).unwrap();
+        for r in &rows {
+            fusion
+                .count(r.id, r.bm25, r.dist.map(f64::from), &qctx)
+                .unwrap();
+        }
+        let charged = fusion.charged();
+        assert_eq!(
+            charged,
+            2 * w * RRF_WINDOW_ENTRY_BYTES
+                + (lexical_lookups + vector_lookups) * RRF_NEED_ENTRY_BYTES
+                + (lexical_ahead + vector_ahead) * RRF_COUNT_ENTRY_BYTES
+        );
+        assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), charged);
+        assert!(
+            charged < n as usize * RRF_FULL_ROW_BYTES,
+            "still below fusing the full legs"
+        );
+        assert!(fusion.finish(&qctx).is_some(), "windows answer");
+        assert_eq!(qctx.used_bytes.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(
+            windowed(&rows, k, rrf_k, wb, wv, 256 << 20),
+            Some(full(&rows, k, rrf_k, wb, wv))
+        );
+    }
+
+    /// The windows are used only when fusing the full legs could need more than half of the
+    /// memory the query has left, counting what it already holds, and never without a budget.
+    #[test]
+    fn windows_only_when_the_full_legs_could_need_half_the_memory_left() {
+        let rows = 1_000;
+        let need = rows * RRF_FULL_ROW_BYTES;
+        let budget = |bytes: usize| QueryExecutionContext::new(None, bytes, None);
+        assert!(!full_legs_may_exceed_budget(rows, &budget(0)));
+        assert!(!full_legs_may_exceed_budget(rows, &budget(2 * need)));
+        assert!(full_legs_may_exceed_budget(rows, &budget(2 * need - 2)));
+        let qctx = budget(4 * need);
+        assert!(!full_legs_may_exceed_budget(rows, &qctx));
+        qctx.reserve_memory(2 * need + 2).unwrap();
+        assert!(full_legs_may_exceed_budget(rows, &qctx));
     }
 }

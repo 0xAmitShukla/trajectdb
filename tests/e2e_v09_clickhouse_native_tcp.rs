@@ -1233,10 +1233,13 @@ fn test_06_clickhouse_error_codes_60_62_497_516() {
 
 #[test]
 fn test_07_live_python_clickhouse_driver_uncompressed_lz4_insert_select_rbac() {
-    // Check if `uv` is available in PATH (skip cleanly ONLY if offline/unavailable).
+    // Without `uv` this panics under TDB_STRICT_SKIPS=1 (CI) and otherwise prints a skip line.
     let uv_check = Command::new("uv").arg("--version").output();
     if uv_check.is_err() || !uv_check.unwrap().status.success() {
-        eprintln!("SKIPPING live Python clickhouse_driver test: `uv` not found in PATH");
+        crate::require::require_or_skip(
+            crate::require::Capability::Uv,
+            "`uv` not found in PATH for the live Python clickhouse_driver test",
+        );
         return;
     }
 
@@ -1918,4 +1921,94 @@ fn test_13_round3_native_tls_handshake_and_custom_coordinator_handler() {
     assert_eq!(r.all_rows()[0][0], "coord:SELECT shard_health FROM cluster_info");
 
     coord_handle.stop();
+}
+
+/// A Native TCP INSERT whose LZ4-compressed data holds a non-UTF-8 `String` value gets exception
+/// 271 after the server has read the remaining data blocks. Nothing from that INSERT is stored,
+/// and the same connection runs the next queries.
+#[test]
+fn test_14_rejected_lz4_insert_keeps_the_session() {
+    let tdb = TempDb::open("reject_lz4_keep");
+    tdb.db
+        .query("CREATE TABLE lz4_keep (v String) ENGINE = MergeTree ORDER BY v")
+        .unwrap();
+    let handle = spawn_clickhouse_tcp_server("127.0.0.1:0", tdb.db.clone()).expect("spawn");
+    let (mut cli, _) =
+        TestChClient::connect(handle.addr(), 54460, "default", "default", "").unwrap();
+    let rev = cli.used_rev;
+    let corrupted = trajectdb::server::clickhouse_tcp::CH_ERR_CORRUPTED_DATA;
+    let string_block = |values: &[&[u8]]| {
+        let mut b = Vec::new();
+        write_test_block_header(&mut b, rev, 1, values.len());
+        write_test_col_meta(&mut b, rev, "v", "String");
+        for v in values {
+            write_varint(&mut b, v.len() as u64).unwrap();
+            b.extend_from_slice(v);
+        }
+        b
+    };
+    let count = |cli: &mut TestChClient| -> String {
+        let out = cli
+            .select("SELECT COUNT(*) FROM lz4_keep", true, &BTreeMap::new())
+            .expect("SELECT on the same connection after a rejected INSERT");
+        out.all_rows()[0][0].clone()
+    };
+
+    // 1. One block with a non-UTF-8 value, then the empty block.
+    let err = cli
+        .insert_raw_block("INSERT INTO lz4_keep (v) VALUES", true, |_cols, _rev| {
+            string_block(&[&b"\xff\xfe"[..], &b"ok"[..]])
+        })
+        .expect_err("a non-UTF-8 String value must be rejected");
+    assert_eq!(err.code, corrupted, "{err:?}");
+    assert!(err.message.contains("invalid UTF-8"), "{err:?}");
+    assert_eq!(count(&mut cli), "0");
+
+    // 2. A valid block, a non-UTF-8 block and a valid block, then the empty block. The server
+    //    answers every data block with ProfileEvents, then sends the exception; nothing is stored.
+    cli.send_query_packet("INSERT INTO lz4_keep (v) VALUES", true, &BTreeMap::new());
+    assert_eq!(read_varint(&mut cli.reader).unwrap(), 1, "expected the sample block");
+    let sample = read_data_block(&mut cli.reader, rev, true);
+    assert_eq!(sample.num_rows, 0);
+    let blocks = [
+        string_block(&[&b"good"[..]]),
+        string_block(&[&b"\xc3\x28"[..]]),
+        string_block(&[&b"fine"[..]]),
+        Vec::new(),
+    ];
+    for block in &blocks {
+        cli.send_raw_data_block(block, true);
+        if rev >= 54456 {
+            assert_eq!(read_varint(&mut cli.reader).unwrap(), 14, "expected ProfileEvents");
+            let _ = read_data_block(&mut cli.reader, rev, false);
+        }
+    }
+    let err = loop {
+        match read_varint(&mut cli.reader).unwrap() {
+            2 => break read_exception(&mut cli.reader),
+            3 => skip_progress(&mut cli.reader, rev),
+            14 => {
+                let _ = read_data_block(&mut cli.reader, rev, false);
+            }
+            other => panic!("unexpected packet {other} after a rejected INSERT"),
+        }
+    };
+    assert_eq!(err.code, corrupted, "{err:?}");
+    assert!(err.message.contains("invalid UTF-8"), "{err:?}");
+    assert_eq!(count(&mut cli), "0", "no block of a rejected INSERT may be stored");
+
+    // 3. The same session stores and reads back a valid compressed INSERT.
+    cli.insert_raw_block("INSERT INTO lz4_keep (v) VALUES", true, |_cols, _rev| {
+        string_block(&[&b"ok"[..]])
+    })
+    .expect("a valid INSERT after rejected INSERTs");
+    let back = cli
+        .select("SELECT v FROM lz4_keep", true, &BTreeMap::new())
+        .expect("SELECT v");
+    let back_rows = back.all_rows();
+    assert_eq!(back_rows.len(), 1, "{back_rows:?}");
+    assert_eq!(back_rows[0][0], "ok");
+    cli.ping();
+
+    handle.stop();
 }

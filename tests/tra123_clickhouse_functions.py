@@ -4,7 +4,7 @@
 tests/e2e_tra123_coordinator_clickhouse_funcs.rs runs it with the built binary. By hand:
 uv run --with clickhouse-driver python3 tests/tra123_clickhouse_functions.py path/to/trajectdb
 
-Text formats print Date results as epoch nanoseconds (docs/sql/functions-scalar.md), while
+Text formats print Date results as YYYY-MM-DD calendar dates (docs/sql/functions-scalar.md), and
 Native clients receive dates. The coordinator cases wrap merged aggregates, so no shard alone
 holds the answer.
 """
@@ -92,12 +92,12 @@ def exercise(ports, cases):
 SINGLE_NODE = [
     ("SELECT toYear(d), toMonth(d), toDayOfMonth(d), toDayOfWeek(d), toStartOfYear(d), "
      "toStartOfQuarter(d) FROM (SELECT toDate('2024-11-17') AS d)",
-     "2024\t11\t17\t7\t1704067200000000000\t1727740800000000000",
+     "2024\t11\t17\t7\t2024-01-01\t2024-10-01",
      [(2024, 11, 17, 7, date(2024, 1, 1), date(2024, 10, 1))]),
     ("SELECT round(exp(1), 6)", "2.718282", [(2.718282,)]),
     ("SELECT round(log(100), 6)", "4.60517", [(4.60517,)]),
     ("SELECT log2(8)", "3", [(3,)]),
-    ("SELECT dateAdd(day, 1, toDate('2024-11-17'))", "1731888000000000000", [(date(2024, 11, 18),)]),
+    ("SELECT dateAdd(day, 1, toDate('2024-11-17'))", "2024-11-18", [(date(2024, 11, 18),)]),
     ("SELECT toTypeName(1)", "UInt8", [("UInt8",)]),
 ]
 

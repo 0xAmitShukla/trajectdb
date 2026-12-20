@@ -378,9 +378,12 @@ fn older_writers_keep_their_scope_until_narrowed() {
 fn replicated_span_batches_enforce_forwarded_grants_and_preserve_direct_scope() {
     use std::sync::Arc;
     use std::time::Duration;
-    use trajectdb::cluster::multi_raft::{MultiRaftCmd, ShardRaftConfig, ShardRaftGroup};
+    use trajectdb::cluster::multi_raft::{
+        MultiRaftCmd, ReplicatedPrincipal, ShardRaftConfig, ShardRaftGroup,
+    };
     use trajectdb::cluster::raft::{AppendEntriesReq, RaftLogEntry};
     use trajectdb::codec::base64::base64_encode;
+    use trajectdb::server::routes::authenticate_http_request;
 
     let dir = DataDir::new();
     let db = Arc::new(dir.open());
@@ -396,20 +399,27 @@ fn replicated_span_batches_enforce_forwarded_grants_and_preserve_direct_scope() 
             .expect("propose").expect("single-node leader");
         group.wait_for_commit(idx, term, n, Duration::from_secs(2)).expect("apply")
     };
-    for (key, status, rows) in [("k_bi", 403, 0), ("k_w2", 201, 1)] {
-        let receipt = apply(MultiRaftCmd::ApplyLocalHttpWrite {
-            fencing_term: 0,
-            method: "POST".into(),
-            path: "/api/v1/spans".into(),
-            query: String::new(),
-            body_b64: base64_encode(SPAN.as_bytes()),
-            headers: Default::default(),
-            auth_token: Some(key.into()),
-            principal: None,
-        });
-        assert_eq!(receipt.http_status, Some(status));
-        count(&db, "admin_key", "spans", rows);
-    }
+    let span_post = |key: &str| MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 0,
+        method: "POST".into(),
+        path: "/api/v1/spans".into(),
+        query: String::new(),
+        body_b64: base64_encode(SPAN.as_bytes()),
+        headers: Default::default(),
+        auth_token: Some(key.into()),
+        principal: None,
+    };
+    // The leader checks the spans grant before proposing, so a caller without it is refused
+    // and nothing enters the log; a caller with the grant writes through the log.
+    let log_len = group.status().expect("status").log_len;
+    let err = group.propose_cmd_local(span_post("k_bi"), None)
+        .expect_err("a caller without WRITE on spans is refused before propose");
+    assert!(matches!(err, trajectdb::DbError::PermissionDenied(_)), "{err:?}");
+    assert_eq!(group.status().expect("status").log_len, log_len);
+    count(&db, "admin_key", "spans", 0);
+    let receipt = apply(span_post("k_w2"));
+    assert_eq!(receipt.http_status, Some(201));
+    count(&db, "admin_key", "spans", 1);
 
     // Direct coordinator proposals carry a pre-authorized scope, not a shard-local role.
     let mut span = trajectdb::Span::from_json(&json::parse(SPAN).expect("span JSON"))
@@ -445,6 +455,49 @@ fn replicated_span_batches_enforce_forwarded_grants_and_preserve_direct_scope() 
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].rls_tenant_scope(), Some("user_id=alice"));
     }
+
+    // Replicas still check the grant at apply. A leader of an earlier release proposed a
+    // forwarded write without checking it first, so a committed entry from a caller without
+    // WRITE on spans can reach a replica. A replica with the same roles refuses it there: it
+    // stores no span and halts on the entry instead of advancing past it.
+    let gated_dir = DataDir::new();
+    let gated = Arc::new(gated_dir.open());
+    setup(&gated);
+    sql(&gated, "admin_key", "GRANT WRITE ON custom_evals TO bi", 200);
+    let bi = authenticate_http_request(&db, &HttpRequest {
+        method: "POST".into(),
+        path: "/api/v1/spans".into(),
+        query: String::new(),
+        headers: HashMap::from([("authorization".to_string(), "Bearer k_bi".to_string())]),
+        body: SPAN.as_bytes().to_vec(),
+    }).unwrap_or_else(|_| panic!("k_bi authenticates"));
+    assert!(bi.can_write, "bi writes custom_evals, so only its missing grant on spans refuses it");
+    let unchecked = MultiRaftCmd::ApplyLocalHttpWrite {
+        fencing_term: 5,
+        method: "POST".into(),
+        path: "/api/v1/spans".into(),
+        query: String::new(),
+        body_b64: base64_encode(SPAN.as_bytes()),
+        headers: Default::default(),
+        auth_token: None,
+        principal: Some(ReplicatedPrincipal::from_principal(&bi)),
+    };
+    let gated_follower = ShardRaftGroup::open(ShardRaftConfig::new(
+        7, 2, "127.0.0.1:0", HashMap::from([(1, "127.0.0.1:1".into())]),
+        gated_dir.0.join("raft"), gated.clone(),
+    )).expect("open follower with the same roles");
+    let response = gated_follower.handle_append_entries(&AppendEntriesReq {
+        term: 5,
+        leader_id: 1,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: vec![RaftLogEntry { index: 1, term: 5, command: unchecked.to_bytes() }],
+        leader_commit: 1,
+    }).expect("append the unchecked write");
+    assert!(response.success);
+    assert_eq!(gated_follower.last_applied_index(), 0, "the follower must not advance past it");
+    assert!(gated.is_multi_raft_apply_halted());
+    count(&gated, "admin_key", "spans", 0);
 }
 
 #[test]

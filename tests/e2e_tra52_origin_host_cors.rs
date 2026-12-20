@@ -452,9 +452,79 @@ fn verify_no_auth_origin_and_host_defense(mode_label: &str, addr: &str, port: u1
         Some("*")
     );
 
+    // 10. Browser-write rule from the server's own origin: a same-origin `text/plain`
+    //     `CREATE TABLE` on `POST /` is refused, and the table is not created, while the same
+    //     statement as JSON succeeds (checked in step 9) and a same-origin `text/plain` read
+    //     passes (checked above).
+    verify_same_origin_text_plain_write_refused(
+        mode_label,
+        addr,
+        &default_host,
+        port,
+        "csrf_same_text",
+        false,
+    );
+    let (st, _, show_body) = raw_http(
+        addr,
+        "POST",
+        "/",
+        &default_host,
+        &[("Content-Type", "text/plain")],
+        "SHOW TABLES",
+    );
+    assert_eq!(st, 200, "{mode_label}: SHOW TABLES failed: {show_body}");
+    assert!(
+        !show_body.contains("csrf_same_text"),
+        "{mode_label}: same-origin text/plain CREATE must not create a table: {show_body}"
+    );
+
     let (st, _, ui_body) = raw_http(addr, "GET", "/ui", &default_host, &[], "");
     assert_eq!(st, 200, "{mode_label}: built-in UI GET /ui failed");
     assert!(!ui_body.is_empty());
+}
+
+/// A same-origin (`Origin: http://127.0.0.1:<port>`) `text/plain` `CREATE TABLE` on `POST /`
+/// carries no proof of intent beyond `Origin`, so it gets `403` from the browser-write rule.
+fn verify_same_origin_text_plain_write_refused(
+    label: &str,
+    addr: &str,
+    host: &str,
+    port: u16,
+    table: &str,
+    expect_no_acao: bool,
+) {
+    let (st, head, body) = raw_http(
+        addr,
+        "POST",
+        "/",
+        host,
+        &[
+            ("Origin", &format!("http://127.0.0.1:{port}")),
+            ("Content-Type", "text/plain"),
+        ],
+        &format!("CREATE TABLE {table} (id UInt64) ENGINE = MergeTree ORDER BY id"),
+    );
+    assert_eq!(
+        st, 403,
+        "{label}: same-origin text/plain CREATE TABLE on POST / must be 403, got {st}: {body}"
+    );
+    assert!(
+        body.contains("non-simple Content-Type"),
+        "{label}: same-origin text/plain CREATE must be refused by the browser-write rule: {body}"
+    );
+    // A standalone node in no-auth loopback mode echoes the exact serving same-origin on every
+    // validated response, including this 403; a coordinator echoes only allow-listed origins, so
+    // `expect_no_acao` is set for it. Either way the value is never `*` and never a foreign origin.
+    let own_origin = format!("http://127.0.0.1:{port}");
+    let acao = header_value(&head, "access-control-allow-origin");
+    if expect_no_acao {
+        assert!(acao.is_none(), "{label}: 403 must carry no ACAO, got {acao:?}");
+    } else {
+        assert!(
+            acao.is_none() || acao.as_deref() == Some(own_origin.as_str()),
+            "{label}: 403 may carry no ACAO or only the request's own origin {own_origin}, got {acao:?}"
+        );
+    }
 }
 
 #[test]
@@ -860,5 +930,110 @@ fn test_tra52_coordinator_enforces_origin_and_loopback_host() {
     assert_ne!(
         header_value(&head_ok, "access-control-allow-origin").as_deref(),
         Some("*")
+    );
+
+    // The coordinator applies the standalone browser-write rule: a same-origin `text/plain`
+    // `CREATE TABLE` on `POST /` gets 403 and reaches no shard.
+    verify_same_origin_text_plain_write_refused(
+        "coordinator",
+        &coord_addr,
+        &coord_addr,
+        coord_port,
+        "coord_same_text",
+        true,
+    );
+    let (st_show, _, show_body) = raw_http(
+        &shard_addr,
+        "POST",
+        "/",
+        &shard_addr,
+        &[("Content-Type", "text/plain")],
+        "SHOW TABLES",
+    );
+    assert_eq!(st_show, 200, "shard SHOW TABLES failed: {show_body}");
+    assert!(
+        !show_body.contains("coord_same_text"),
+        "coordinator same-origin text/plain CREATE must not reach a shard: {show_body}"
+    );
+
+    // A same-origin `text/plain` read-only statement on `POST /` passes the rule.
+    let (st_sel, _, body_sel) = raw_http(
+        &coord_addr,
+        "POST",
+        "/",
+        &coord_addr,
+        &[
+            ("Origin", &format!("http://127.0.0.1:{coord_port}")),
+            ("Content-Type", "text/plain"),
+        ],
+        "SELECT 1",
+    );
+    assert_eq!(
+        st_sel, 200,
+        "coordinator same-origin text/plain SELECT on POST / must pass: {body_sel}"
+    );
+
+    // The same write with a non-simple `Content-Type` or a custom header is not refused by the rule.
+    let (st_json, _, body_json) = raw_http(
+        &coord_addr,
+        "POST",
+        "/api/v1/query",
+        &coord_addr,
+        &[
+            ("Origin", &format!("http://127.0.0.1:{coord_port}")),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"query":"CREATE TABLE coord_same_json (id UInt64) ENGINE = MergeTree ORDER BY id"}"#,
+    );
+    assert!(
+        !body_json.contains("non-simple Content-Type"),
+        "coordinator same-origin JSON CREATE must not be refused by the browser-write rule, got {st_json}: {body_json}"
+    );
+    assert_eq!(
+        st_json, 200,
+        "coordinator same-origin JSON CREATE must succeed, got {st_json}: {body_json}"
+    );
+    let (st_show_json, _, show_json_body) = raw_http(
+        &shard_addr,
+        "POST",
+        "/",
+        &shard_addr,
+        &[("Content-Type", "text/plain")],
+        "SHOW TABLES",
+    );
+    assert_eq!(st_show_json, 200, "shard SHOW TABLES failed: {show_json_body}");
+    assert!(
+        show_json_body.contains("coord_same_json"),
+        "coordinator same-origin JSON CREATE must reach the shard: {show_json_body}"
+    );
+    let (st_xrw, _, body_xrw) = raw_http(
+        &coord_addr,
+        "POST",
+        "/",
+        &coord_addr,
+        &[
+            ("Origin", &format!("http://127.0.0.1:{coord_port}")),
+            ("Content-Type", "text/plain"),
+            ("X-Requested-With", "XMLHttpRequest"),
+        ],
+        "CREATE TABLE coord_same_xrw (id UInt64) ENGINE = MergeTree ORDER BY id",
+    );
+    assert!(
+        !body_xrw.contains("non-simple Content-Type"),
+        "coordinator same-origin write with X-Requested-With must not be refused by the browser-write rule, got {st_xrw}: {body_xrw}"
+    );
+
+    // `Sec-Fetch-Mode: no-cors` on a state-changing request is refused with or without `Origin`.
+    let (st_nc, _, body_nc) = raw_http(
+        &coord_addr,
+        "POST",
+        "/",
+        &coord_addr,
+        &[("Sec-Fetch-Mode", "no-cors"), ("Content-Type", "text/plain")],
+        "CREATE TABLE coord_no_cors (id UInt64) ENGINE = MergeTree ORDER BY id",
+    );
+    assert_eq!(
+        st_nc, 403,
+        "coordinator no-cors state-changing request must be 403, got {st_nc}: {body_nc}"
     );
 }

@@ -1213,7 +1213,7 @@ export class TrajectClient {
     return JSON.parse(r.data.toString("utf8"));
   }
 
-  // v1.11.0 Compliance POST, O(1) Rollup MVs, Streaming Sources & CDC Sinks, Geo-Residency & External Lakehouse
+  // v1.11.0 Compliance POST, Incremental Rollup MVs, Streaming Sources & CDC Sinks, Geo-Residency & External Lakehouse
 
   async verifyCompliance(): Promise<Record<string, unknown>> {
     const r = await this.requestRaw("GET", "/api/v1/security/compliance-report");

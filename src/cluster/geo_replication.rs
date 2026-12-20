@@ -49,6 +49,7 @@ use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::cluster::wan_outbound_log::WanOutboundLog;
 use crate::codec::base64::{hex_decode, hex_encode};
 use crate::codec::json::{self, JsonValue};
 use crate::codec::lz4;
@@ -116,6 +117,42 @@ const TWAN_WIRE_VERSION: u8 = 1;
 const TWAN_PREFIX_LEN: usize = 10; // magic(6) + body_len(4)
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Default cap on outbound log bytes retained for one peer (1 GiB). A peer further behind is
+/// marked as needing a full resync and stops holding log space.
+pub const DEFAULT_WAN_MAX_RETAINED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default cap on in-memory conflict-resolution entries. Span entries beyond it are evicted and
+/// re-read from the stamp stored on the span when needed again.
+pub const DEFAULT_MAX_CONFLICT_ENTRIES: usize = 1_000_000;
+
+thread_local! {
+    /// Nesting depth of [`WanFeedSuppressGuard`] on this thread.
+    static WAN_FEED_SUPPRESS_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `true` while this thread runs a write that must not be queued for WAN peers: the WAN
+/// stream applying a peer's batch or its own local write, or an internal shard import.
+pub(crate) fn wan_feed_suppressed() -> bool {
+    WAN_FEED_SUPPRESS_DEPTH.with(|d| d.get() > 0)
+}
+
+/// While alive, span writes on this thread are not queued for WAN peers (see
+/// [`wan_feed_suppressed`]). Without it, a record applied from a peer would be stamped again
+/// and shipped back to that peer.
+pub(crate) struct WanFeedSuppressGuard(());
+
+impl WanFeedSuppressGuard {
+    pub(crate) fn new() -> Self {
+        WAN_FEED_SUPPRESS_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self(())
+    }
+}
+
+impl Drop for WanFeedSuppressGuard {
+    fn drop(&mut self) {
+        WAN_FEED_SUPPRESS_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
 
 // ============================================================================
 // Atomic 0600 File Persistence & KMS-Sealed Envelope Helpers (`TGEO01`/`TWNC01`)
@@ -3194,6 +3231,126 @@ impl PeerCheckpoint {
     }
 }
 
+/// Maximum number of in-flight batch ranges accepted per outbound cursor when decoding.
+const MAX_OUTBOUND_INFLIGHT: usize = 1 << 20;
+
+/// Outbound log range covered by one batch that was built but not yet acknowledged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundInflightBatch {
+    pub batch_seq: u64,
+    /// First outbound log sequence covered (records stripped by residency included).
+    pub start_seq: u64,
+    /// Last outbound log sequence covered.
+    pub end_seq: u64,
+    /// Logical log offset just past `end_seq`.
+    pub end_offset: u64,
+}
+
+/// Durable position of one outbound peer in the outbound log, persisted in the `TWNC01`
+/// checkpoint under `outbound`. Earlier releases ignore that key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundCursor {
+    pub peer_region: RegionId,
+    /// Every log record up to and including this sequence was acknowledged by the peer or
+    /// stripped by residency (0 before the first one).
+    pub acked_seq: u64,
+    /// Logical log offset just past `acked_seq`.
+    pub acked_offset: u64,
+    /// Batch number the next new batch receives. Never reused for different content.
+    pub next_batch_seq: u64,
+    /// Built but unacknowledged batches, oldest first. After a restart each is rebuilt from the
+    /// same log range under the same batch number.
+    pub inflight: Vec<OutboundInflightBatch>,
+    /// Set when the peer fell beyond the retention cap or the log lost records it still
+    /// needed. Incremental shipping to it stops until the peer is rebuilt from a full copy.
+    pub needs_resync: bool,
+    pub resync_reason: Option<String>,
+}
+
+impl OutboundCursor {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "peer_region".into(),
+            JsonValue::String(self.peer_region.as_str().into()),
+        );
+        m.insert("acked_seq".into(), u64_to_json_int(self.acked_seq));
+        m.insert("acked_offset".into(), u64_to_json_int(self.acked_offset));
+        m.insert("next_batch_seq".into(), u64_to_json_int(self.next_batch_seq));
+        m.insert(
+            "inflight".into(),
+            JsonValue::Array(
+                self.inflight
+                    .iter()
+                    .map(|b| {
+                        let mut e = BTreeMap::new();
+                        e.insert("batch_seq".into(), u64_to_json_int(b.batch_seq));
+                        e.insert("start_seq".into(), u64_to_json_int(b.start_seq));
+                        e.insert("end_seq".into(), u64_to_json_int(b.end_seq));
+                        e.insert("end_offset".into(), u64_to_json_int(b.end_offset));
+                        JsonValue::Object(e)
+                    })
+                    .collect(),
+            ),
+        );
+        m.insert("needs_resync".into(), JsonValue::Bool(self.needs_resync));
+        if let Some(ref r) = self.resync_reason {
+            m.insert("resync_reason".into(), JsonValue::String(r.clone()));
+        }
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Result<Self> {
+        let field = |name: &str| -> Result<u64> {
+            v.get(name).and_then(|x| x.as_u64()).ok_or_else(|| {
+                DbError::Corruption(format!("TWNC01 outbound cursor missing {name}"))
+            })
+        };
+        let peer_region = RegionId::new(v.get("peer_region").and_then(|x| x.as_str()).ok_or_else(
+            || DbError::Corruption("TWNC01 outbound cursor missing peer_region".into()),
+        )?)?;
+        let mut inflight = Vec::new();
+        if let Some(arr) = v.get("inflight").and_then(|x| x.as_array()) {
+            if arr.len() > MAX_OUTBOUND_INFLIGHT {
+                return Err(DbError::Corruption(format!(
+                    "TWNC01 outbound cursor lists {} in-flight batches (limit {MAX_OUTBOUND_INFLIGHT})",
+                    arr.len()
+                )));
+            }
+            for item in arr {
+                let get = |name: &str| -> Result<u64> {
+                    item.get(name).and_then(|x| x.as_u64()).ok_or_else(|| {
+                        DbError::Corruption(format!(
+                            "TWNC01 outbound in-flight batch missing {name}"
+                        ))
+                    })
+                };
+                inflight.push(OutboundInflightBatch {
+                    batch_seq: get("batch_seq")?,
+                    start_seq: get("start_seq")?,
+                    end_seq: get("end_seq")?,
+                    end_offset: get("end_offset")?,
+                });
+            }
+        }
+        Ok(Self {
+            peer_region,
+            acked_seq: field("acked_seq")?,
+            acked_offset: field("acked_offset")?,
+            next_batch_seq: field("next_batch_seq")?.max(1),
+            inflight,
+            needs_resync: v
+                .get("needs_resync")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            resync_reason: v
+                .get("resync_reason")
+                .and_then(|x| x.as_str())
+                .map(str::to_string),
+        })
+    }
+}
+
 /// Durable KMS-encrypted per-peer WAN replication checkpoint store (`TWNC01`, `0600` perms).
 pub struct WanCheckpointStore {
     path: Option<PathBuf>,
@@ -3201,6 +3358,7 @@ pub struct WanCheckpointStore {
     peers: BTreeMap<RegionId, PeerCheckpoint>,
     vector_clock: RegionVectorClock,
     last_hlc: HlcTimestamp,
+    outbound: BTreeMap<RegionId, OutboundCursor>,
 }
 
 impl WanCheckpointStore {
@@ -3211,7 +3369,28 @@ impl WanCheckpointStore {
             peers: BTreeMap::new(),
             vector_clock: RegionVectorClock::new(),
             last_hlc: HlcTimestamp::default(),
+            outbound: BTreeMap::new(),
         }
+    }
+
+    /// Persisted outbound cursor for `peer`, if any.
+    pub fn outbound_cursor(&self, peer: &RegionId) -> Option<OutboundCursor> {
+        self.outbound.get(peer).cloned()
+    }
+
+    /// Every persisted outbound cursor.
+    pub fn outbound_cursors(&self) -> Vec<OutboundCursor> {
+        self.outbound.values().cloned().collect()
+    }
+
+    /// Persist `cursor`, replacing any earlier cursor for the same peer. In-memory state changes
+    /// only after the write succeeds.
+    pub fn put_outbound_cursor(&mut self, cursor: OutboundCursor) -> Result<()> {
+        let mut staged = self.outbound.clone();
+        staged.insert(cursor.peer_region.clone(), cursor);
+        self.save_snapshot_with(&self.peers, &self.vector_clock, self.last_hlc, &staged)?;
+        self.outbound = staged;
+        Ok(())
     }
 
     pub fn open(path: impl AsRef<Path>, key_ring: Option<KeyRing>) -> Result<Self> {
@@ -3252,12 +3431,20 @@ impl WanCheckpointStore {
                 .and_then(|x| x.as_u64())
                 .and_then(|v| u32::try_from(v).ok())
                 .unwrap_or(0);
+            let mut outbound = BTreeMap::new();
+            if let Some(arr) = root.get("outbound").and_then(|x| x.as_array()) {
+                for item in arr {
+                    let c = OutboundCursor::from_json(item)?;
+                    outbound.insert(c.peer_region.clone(), c);
+                }
+            }
             Ok(Self {
                 path: Some(p),
                 key_ring,
                 peers,
                 vector_clock,
                 last_hlc: HlcTimestamp::new(hlc_phys, hlc_log),
+                outbound,
             })
         } else {
             let store = Self {
@@ -3266,6 +3453,7 @@ impl WanCheckpointStore {
                 peers: BTreeMap::new(),
                 vector_clock: RegionVectorClock::new(),
                 last_hlc: HlcTimestamp::default(),
+                outbound: BTreeMap::new(),
             };
             store.save()?;
             Ok(store)
@@ -3372,6 +3560,16 @@ impl WanCheckpointStore {
         vector_clock: &RegionVectorClock,
         last_hlc: HlcTimestamp,
     ) -> Result<()> {
+        self.save_snapshot_with(peers, vector_clock, last_hlc, &self.outbound)
+    }
+
+    fn save_snapshot_with(
+        &self,
+        peers: &BTreeMap<RegionId, PeerCheckpoint>,
+        vector_clock: &RegionVectorClock,
+        last_hlc: HlcTimestamp,
+        outbound: &BTreeMap<RegionId, OutboundCursor>,
+    ) -> Result<()> {
         let Some(ref path) = self.path else {
             return Ok(());
         };
@@ -3381,6 +3579,12 @@ impl WanCheckpointStore {
             "peers".into(),
             JsonValue::Array(peers.values().map(|p| p.to_json()).collect()),
         );
+        if !outbound.is_empty() {
+            root.insert(
+                "outbound".into(),
+                JsonValue::Array(outbound.values().map(|c| c.to_json()).collect()),
+            );
+        }
         root.insert("vector_clock".into(), vector_clock.to_json());
         root.insert(
             "hlc_physical_ns".into(),
@@ -3423,6 +3627,13 @@ pub struct WanStreamConfig {
     pub checkpoint_key_ring: Option<KeyRing>,
     pub hmac_secret: Option<[u8; 32]>,
     pub require_hmac: bool,
+    /// Directory of the durable outbound log. When unset and `checkpoint_path` is set, the
+    /// log lives in `<checkpoint_path>.outbound`; with neither, the log is held in memory.
+    pub outbound_log_dir: Option<PathBuf>,
+    /// Per-peer cap on retained outbound log bytes (0 disables the cap).
+    pub max_retained_bytes: u64,
+    /// Cap on in-memory conflict-resolution entries.
+    pub max_conflict_entries: usize,
 }
 
 impl WanStreamConfig {
@@ -3436,7 +3647,28 @@ impl WanStreamConfig {
             checkpoint_key_ring: None,
             hmac_secret: None,
             require_hmac: false,
+            outbound_log_dir: None,
+            max_retained_bytes: DEFAULT_WAN_MAX_RETAINED_BYTES,
+            max_conflict_entries: DEFAULT_MAX_CONFLICT_ENTRIES,
         }
+    }
+
+    /// Keep the durable outbound log in `dir`.
+    pub fn with_outbound_log_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.outbound_log_dir = Some(dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// Cap the outbound log bytes retained for any one peer (0 disables the cap).
+    pub fn with_max_retained_bytes(mut self, bytes: u64) -> Self {
+        self.max_retained_bytes = bytes;
+        self
+    }
+
+    /// Cap the number of in-memory conflict-resolution entries (minimum 1).
+    pub fn with_max_conflict_entries(mut self, entries: usize) -> Self {
+        self.max_conflict_entries = entries.max(1);
+        self
     }
 
     pub fn with_compression(mut self, compression: WanCompression) -> Self {
@@ -3487,6 +3719,13 @@ pub struct RegionLagReport {
     pub high_water_acked_seq: u64,
     pub violations_blocked: u64,
     pub last_error: Option<String>,
+    /// Outbound log bytes written but not yet acknowledged by this peer.
+    pub lag_bytes: u64,
+    /// Outbound log bytes held for this peer.
+    pub retained_bytes: u64,
+    /// `streaming`, or `needs_resync` once incremental shipping to the peer has stopped.
+    pub state: &'static str,
+    pub resync_reason: Option<String>,
 }
 
 impl RegionLagReport {
@@ -3538,6 +3777,12 @@ impl RegionLagReport {
         if let Some(ref err) = self.last_error {
             m.insert("last_error".into(), JsonValue::String(err.clone()));
         }
+        m.insert("lag_bytes".into(), u64_to_json_int(self.lag_bytes));
+        m.insert("retained_bytes".into(), u64_to_json_int(self.retained_bytes));
+        m.insert("state".into(), JsonValue::String(self.state.into()));
+        if let Some(ref r) = self.resync_reason {
+            m.insert("resync_reason".into(), JsonValue::String(r.clone()));
+        }
         JsonValue::Object(m)
     }
 }
@@ -3558,9 +3803,19 @@ pub struct QueuedWanBatch {
 
 #[derive(Debug)]
 struct PeerOutboundState {
-    next_scan_idx: usize,
+    /// Next outbound log sequence to scan into a batch.
+    scan_seq: u64,
+    /// Logical log offset where `scan_seq` starts.
+    scan_offset: u64,
+    /// Every record up to this sequence was acknowledged or stripped (see [`OutboundCursor`]).
+    acked_seq: u64,
+    acked_offset: u64,
     next_batch_seq: u64,
     pending_queue: VecDeque<QueuedWanBatch>,
+    /// Log range of each entry of `pending_queue`, in the same order.
+    inflight: VecDeque<OutboundInflightBatch>,
+    needs_resync: bool,
+    resync_reason: Option<String>,
     batches_shipped: u64,
     records_shipped: u64,
     records_filtered_residency: u64,
@@ -3572,12 +3827,18 @@ struct PeerOutboundState {
     last_error: Option<String>,
 }
 
-impl Default for PeerOutboundState {
-    fn default() -> Self {
+impl PeerOutboundState {
+    fn starting_at(seq: u64, offset: u64) -> Self {
         Self {
-            next_scan_idx: 0,
+            scan_seq: seq,
+            scan_offset: offset,
+            acked_seq: seq.saturating_sub(1),
+            acked_offset: offset,
             next_batch_seq: 1,
             pending_queue: VecDeque::new(),
+            inflight: VecDeque::new(),
+            needs_resync: false,
+            resync_reason: None,
             batches_shipped: 0,
             records_shipped: 0,
             records_filtered_residency: 0,
@@ -3588,6 +3849,27 @@ impl Default for PeerOutboundState {
             violations_blocked: 0,
             last_error: None,
         }
+    }
+
+    fn cursor(&self, peer: &RegionId) -> OutboundCursor {
+        OutboundCursor {
+            peer_region: peer.clone(),
+            acked_seq: self.acked_seq,
+            acked_offset: self.acked_offset,
+            next_batch_seq: self.next_batch_seq,
+            inflight: self.inflight.iter().cloned().collect(),
+            needs_resync: self.needs_resync,
+            resync_reason: self.resync_reason.clone(),
+        }
+    }
+
+    /// Stop incremental shipping to this peer until it is rebuilt from a full copy.
+    fn mark_needs_resync(&mut self, reason: String) {
+        self.needs_resync = true;
+        self.last_error = Some(reason.clone());
+        self.resync_reason = Some(reason);
+        self.pending_queue.clear();
+        self.inflight.clear();
     }
 }
 
@@ -3601,32 +3883,148 @@ struct WanStreamState {
     hlc: HybridLogicalClock,
     vector_clock: RegionVectorClock,
     next_local_lsn: u64,
-    /// Local records not yet batched for every registered peer. Each peer's
-    /// `next_scan_idx` indexes into it; the prefix all peers have batched is dropped by
-    /// [`compact_outbound_log`]. Held in memory only (`TRA-85`).
-    outbound_log: Vec<WanWalRecord>,
+    /// Local records queued for peers. Each peer reads it from its own cursor. On disk when a
+    /// checkpoint path or log directory is configured, otherwise in memory.
+    log: WanOutboundLog,
     peers: BTreeMap<RegionId, PeerOutboundState>,
     conflict_table: HashMap<ConflictKey, ResolvedEntry>,
+    /// Span entries evicted from `conflict_table`; while non-zero a miss on a peer record
+    /// re-reads the stamp stored on the span.
+    conflict_evictions: u64,
+    /// Table size above which the next eviction scan runs while entries that are never evicted
+    /// hold it above the cap (0: scan whenever it is above the cap).
+    conflict_rescan_at: usize,
     table_rows: BTreeMap<(String, String, String), BTreeMap<String, JsonValue>>,
     conflict_stats: ConflictResolutionStats,
     checkpoints: WanCheckpointStore,
 }
 
-/// Drop the prefix of `outbound_log` that every registered peer has already scanned into its
-/// pending queue, and rebase each peer's `next_scan_idx` (`TRA-85`). Queued batches carry their
-/// own encoded frames, so retransmission never reads the dropped records. With no registered
-/// peer nothing is dropped, so a peer registered later still sees earlier explicit writes.
-fn compact_outbound_log(st: &mut WanStreamState) {
-    let Some(consumed) = st.peers.values().map(|p| p.next_scan_idx).min() else {
-        return;
-    };
-    let consumed = consumed.min(st.outbound_log.len());
-    if consumed == 0 {
-        return;
+/// Release outbound log records that no peer needs any more and enforce the per-peer retention
+/// cap. A durable log keeps each record until the peer acknowledged it, so it can be resent
+/// after a restart; an in-memory log keeps it only until the peer batched it, because the
+/// queued frame then holds the only copy that matters. A peer that would hold more than
+/// `max_retained_bytes` is marked as needing a full resync and stops holding log space. With
+/// no peer left to hold records, the log is trimmed to the cap.
+fn release_outbound_log(st: &mut WanStreamState, max_retained_bytes: u64) {
+    let durable = st.log.is_durable();
+    let end = st.log.end_offset();
+    let mut changed: Vec<RegionId> = Vec::new();
+    if max_retained_bytes > 0 {
+        for (peer, p) in st.peers.iter_mut() {
+            if p.needs_resync {
+                continue;
+            }
+            let floor = if durable { p.acked_offset } else { p.scan_offset };
+            let retained = end.saturating_sub(floor);
+            if retained > max_retained_bytes {
+                p.mark_needs_resync(format!(
+                    "peer is {retained} outbound bytes behind, above the {max_retained_bytes} byte retention cap; rebuild it from a full copy"
+                ));
+                changed.push(peer.clone());
+            }
+        }
     }
-    st.outbound_log.drain(..consumed);
+    for peer in changed {
+        let cursor = st.peers.get(&peer).map(|p| p.cursor(&peer));
+        if let Some(c) = cursor
+            && durable
+            && let Err(e) = st.checkpoints.put_outbound_cursor(c)
+        {
+            eprintln!("[trajectdb] WAN peer '{peer}' needs a full resync but the cursor could not be persisted: {e}");
+        }
+    }
+    let floor_seq = st
+        .peers
+        .values()
+        .filter(|p| !p.needs_resync)
+        .map(|p| if durable { p.acked_seq.saturating_add(1) } else { p.scan_seq })
+        .min();
+    let res = match floor_seq {
+        Some(seq) => st.log.truncate_before(seq),
+        None if !st.peers.is_empty() => {
+            let next = st.log.next_seq();
+            st.log.truncate_before(next)
+        }
+        None if max_retained_bytes > 0 => st.log.trim_to_bytes(max_retained_bytes),
+        None => Ok(()),
+    };
+    if let Err(e) = res {
+        eprintln!("[trajectdb] WAN outbound log release error: {e}");
+    }
+}
+
+/// Append the record of a local span write to the outbound log. When the write is already
+/// `committed` to the database, a failed append does not fail it: the change is stored and the
+/// caller keeps its LSN and clock, so the error is logged and reported on every peer instead.
+/// Otherwise the error is returned.
+fn append_local_record_after_commit(
+    st: &mut WanStreamState,
+    record: &WanWalRecord,
+    committed: bool,
+) -> Result<()> {
+    let Err(e) = st.log.append(std::slice::from_ref(record)) else {
+        return Ok(());
+    };
+    if !committed {
+        return Err(e);
+    }
+    let msg = format!(
+        "outbound record of a committed local write (LSN {}) could not be queued; the change may not reach this peer: {e}",
+        record.lsn
+    );
+    eprintln!("[trajectdb] WAN {msg}");
     for p in st.peers.values_mut() {
-        p.next_scan_idx = p.next_scan_idx.saturating_sub(consumed);
+        p.last_error = Some(msg.clone());
+    }
+    Ok(())
+}
+
+/// The stream state held across a TDE transition. Obtained from
+/// [`WanReplicationStream::begin_key_ring_install`]; nothing is queued or shipped while it lives.
+pub struct WanKeyRingInstall<'a> {
+    stream: &'a WanReplicationStream,
+    st: std::sync::MutexGuard<'a, WanStreamState>,
+}
+
+impl WanKeyRingInstall<'_> {
+    /// Seal a plaintext durable outbound log with `key_ring` (see
+    /// [`WanOutboundLog::install_key_ring`]) and move the peer cursors to the sealed offsets.
+    /// Does nothing when the log is in memory or already sealed.
+    pub fn install(&mut self, key_ring: &KeyRing) -> Result<()> {
+        let st = &mut *self.st;
+        let mut wanted: Vec<u64> = Vec::new();
+        for p in st.peers.values() {
+            wanted.push(p.acked_seq);
+            wanted.push(p.scan_seq.saturating_sub(1));
+            wanted.extend(p.inflight.iter().map(|b| b.end_seq));
+        }
+        let Some(moved) = st.log.install_key_ring(key_ring.clone(), &wanted)? else {
+            return Ok(());
+        };
+        for p in st.peers.values_mut() {
+            if let Some(&off) = moved.get(&p.acked_seq) {
+                p.acked_offset = off;
+            }
+            if let Some(&off) = moved.get(&p.scan_seq.saturating_sub(1)) {
+                p.scan_offset = off;
+            }
+            for b in p.inflight.iter_mut() {
+                if let Some(&off) = moved.get(&b.end_seq) {
+                    b.end_offset = off;
+                }
+            }
+        }
+        // The offsets only count bytes for the retention cap and lag reports, so a cursor that
+        // cannot be persisted now is corrected by the next acknowledgement.
+        let peers: Vec<RegionId> = st.peers.keys().cloned().collect();
+        for peer in peers {
+            if let Err(e) = self.stream.persist_outbound_cursor(st, &peer) {
+                eprintln!(
+                    "[trajectdb] WAN peer '{peer}': outbound cursor could not be persisted after the outbound log was sealed: {e}"
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3645,7 +4043,13 @@ pub struct WanReplicationStream {
     max_records_per_batch: usize,
     hmac_secret: Option<[u8; 32]>,
     require_hmac: bool,
+    max_retained_bytes: u64,
+    max_conflict_entries: usize,
     state: Mutex<WanStreamState>,
+    /// Committed local LWW changes waiting to be stamped, in commit order. Filled by the engine
+    /// while it holds its LWW import lock (which must not wait on `state`) and drained under
+    /// `state` by [`WanReplicationStream::flush_staged_local_spans`].
+    staged: Mutex<Vec<Span>>,
 }
 
 impl Drop for WanReplicationStream {
@@ -3671,10 +4075,60 @@ impl WanReplicationStream {
         let hmac_secret = config.hmac_secret;
         let require_hmac = config.require_hmac;
         let local_region = config.local_region.clone();
-        let initial_lsn = initial_vc.get(&local_region).saturating_add(1);
         let compression = config.compression;
         let max_pending_batches = config.max_pending_batches.max(1);
         let max_records_per_batch = config.max_records_per_batch.max(1);
+
+        let log_dir = config.outbound_log_dir.clone().or_else(|| {
+            config.checkpoint_path.as_ref().map(|p| {
+                let mut name = p.as_os_str().to_os_string();
+                name.push(".outbound");
+                PathBuf::from(name)
+            })
+        });
+        let log = match log_dir {
+            Some(dir) => {
+                // Queued records hold span payloads, so they are sealed whenever the checkpoint
+                // key ring or the database's TDE key ring is active.
+                let key_ring = match config.checkpoint_key_ring.clone() {
+                    Some(kr) => Some(kr),
+                    None => db.require_unlocked_tde_keyring()?,
+                };
+                // An empty directory continues the numbering above every persisted cursor.
+                let cursors = checkpoints.outbound_cursors();
+                let start_seq = cursors
+                    .iter()
+                    .map(|c| {
+                        c.inflight
+                            .iter()
+                            .map(|b| b.end_seq)
+                            .max()
+                            .unwrap_or(0)
+                            .max(c.acked_seq)
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let start_offset = cursors
+                    .iter()
+                    .map(|c| {
+                        c.inflight
+                            .iter()
+                            .map(|b| b.end_offset)
+                            .max()
+                            .unwrap_or(0)
+                            .max(c.acked_offset)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                WanOutboundLog::open_dir(&dir, key_ring, start_seq, start_offset)?
+            }
+            None => WanOutboundLog::in_memory(),
+        };
+        let initial_lsn = initial_vc
+            .get(&local_region)
+            .saturating_add(1)
+            .max(log.last_lsn().saturating_add(1));
 
         Ok(Self {
             local_region,
@@ -3685,6 +4139,8 @@ impl WanReplicationStream {
             max_records_per_batch,
             hmac_secret,
             require_hmac,
+            max_retained_bytes: config.max_retained_bytes,
+            max_conflict_entries: config.max_conflict_entries.max(1),
             state: Mutex::new(WanStreamState {
                 hlc: HybridLogicalClock {
                     physical_ns: persisted_hlc.physical_ns,
@@ -3692,13 +4148,16 @@ impl WanReplicationStream {
                 },
                 vector_clock: initial_vc,
                 next_local_lsn: initial_lsn,
-                outbound_log: Vec::new(),
+                log,
                 peers: BTreeMap::new(),
                 conflict_table: HashMap::new(),
+                conflict_evictions: 0,
+                conflict_rescan_at: 0,
                 table_rows: BTreeMap::new(),
                 conflict_stats: ConflictResolutionStats::default(),
                 checkpoints,
             }),
+            staged: Mutex::new(Vec::new()),
         })
     }
 
@@ -3708,14 +4167,59 @@ impl WanReplicationStream {
 
     /// Queue already-ingested local spans into the outbound WAN WAL stream without re-ingesting
     /// them into `self.db` (`TRA-85`). Per-peer residency egress filtering still runs on ship.
-    /// With no registered peer nothing is queued (returns 0); the outbound queue is in memory
-    /// only and is trimmed once every registered peer has batched a record.
+    /// With no registered peer nothing is queued (returns 0). A span carrying an LWW delete
+    /// marker is queued as a tombstone, so the peer deletes the row instead of storing it.
+    /// With a durable outbound log the records are synced to disk before this returns.
     pub fn enqueue_local_spans(&self, spans: &[Span]) -> Result<usize> {
         let mut st = self
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let mut queued = 0usize;
+        self.enqueue_local_spans_locked(&mut st, spans)
+    }
+
+    /// Hold committed local LWW changes (live versions and tombstones) for
+    /// [`Self::flush_staged_local_spans`]. Never waits on the stream state, so the engine can
+    /// call it while it holds its LWW import lock; the staging order is the commit order.
+    pub fn stage_local_spans(&self, spans: Vec<Span>) {
+        if spans.is_empty() {
+            return;
+        }
+        match self.staged.lock() {
+            Ok(mut q) => q.extend(spans),
+            Err(e) => e.into_inner().extend(spans),
+        }
+    }
+
+    /// Stamp and queue every staged local change in staging order. The staging queue is drained
+    /// while the stream state is held, so concurrent callers stamp changes in commit order.
+    pub fn flush_staged_local_spans(&self) -> Result<usize> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let staged = match self.staged.lock() {
+            Ok(mut q) => std::mem::take(&mut *q),
+            Err(e) => std::mem::take(&mut *e.into_inner()),
+        };
+        if staged.is_empty() {
+            return Ok(0);
+        }
+        self.enqueue_local_spans_locked(&mut st, &staged)
+    }
+
+    fn enqueue_local_spans_locked(&self, st: &mut WanStreamState, spans: &[Span]) -> Result<usize> {
+        // With no registered peer nothing would ever scan these records. The local
+        // LWW stamps are still recorded so incoming peer records keep resolving against these
+        // writes. A peer registered later does not receive spans ingested before it was
+        // registered.
+        let queue = !st.peers.is_empty();
+        let mut staged_hlc = st.hlc.clone();
+        let mut staged_vc = st.vector_clock.clone();
+        let mut next_lsn = st.next_local_lsn;
+        let mut staged_conflicts = HashMap::new();
+        let mut staged_stats = st.conflict_stats.clone();
+        let mut records: Vec<WanWalRecord> = Vec::new();
         for raw_span in spans {
             let Ok(tenant_id) = extract_canonical_span_tenant(raw_span) else {
                 continue;
@@ -3737,50 +4241,151 @@ impl WanReplicationStream {
             if span.start_ns == 0 {
                 span.start_ns = now_unix_nanos();
             }
-            let lsn = st.next_local_lsn;
-            let hlc_ts = st.hlc.tick();
-            st.vector_clock.observe(&self.local_region, lsn);
+            let lsn = next_lsn;
+            let hlc_ts = staged_hlc.tick();
+            staged_vc.observe(&self.local_region, lsn);
             let stamp = LwwStamp {
                 hlc_ts_ns: hlc_ts.physical_ns,
                 hlc_logical: hlc_ts.logical,
                 region_id: self.local_region.clone(),
                 lsn,
-                is_deleted: false,
+                // The receiver keeps or strips the delete marker from this flag, so a local
+                // tombstone must travel as one.
+                is_deleted: span.is_lww_deleted(),
             };
             apply_geo_attrs_to_span(&mut span, &stamp);
             let record = WanWalRecord {
                 lsn,
                 tenant_id,
-                stamp: stamp.clone(),
-                vector_clock: st.vector_clock.clone(),
+                stamp,
+                vector_clock: staged_vc.clone(),
                 op: WanRecordOp::SpanUpsert {
                     span: Box::new(span),
                 },
             };
-            let mut staged_conflicts = HashMap::new();
-            let mut staged_stats = st.conflict_stats.clone();
+            // No stored stamp is read back here: a fresh tick is above every stamp this node
+            // has observed (received stamps advance the clock), so it wins against any entry.
             let _ = resolve_and_prepare_span_staged(
                 &st.conflict_table,
                 &mut staged_conflicts,
                 &mut staged_stats,
                 &record,
             )?;
-            st.conflict_stats = staged_stats;
-            for (k, v) in staged_conflicts {
-                st.conflict_table.insert(k, v);
+            next_lsn = next_lsn.saturating_add(1);
+            if queue {
+                records.push(record);
             }
-            st.next_local_lsn = st.next_local_lsn.saturating_add(1);
-            // With no registered peer nothing would ever scan this record, so it would stay in
-            // memory for the life of the process (`TRA-85`). The local LWW stamp above is still
-            // recorded so incoming peer records keep resolving against this write. A peer
-            // registered later does not receive spans ingested before it was registered.
-            if st.peers.is_empty() {
+        }
+        if !records.is_empty() {
+            st.log.append(&records)?;
+        }
+        st.hlc = staged_hlc;
+        st.vector_clock = staged_vc;
+        st.next_local_lsn = next_lsn;
+        st.conflict_stats = staged_stats;
+        for (k, v) in staged_conflicts {
+            st.conflict_table.insert(k, v);
+        }
+        self.bound_conflict_table(st);
+        if !records.is_empty() {
+            release_outbound_log(st, self.max_retained_bytes);
+        }
+        Ok(records.len())
+    }
+
+    /// When span entries were evicted from the conflict table and `rec`'s key is missing,
+    /// re-read the winning stamp stored on the span (its `_geo_*` attributes) into `staged`.
+    fn hydrate_span_conflict_entry(
+        &self,
+        st: &WanStreamState,
+        staged: &mut HashMap<ConflictKey, ResolvedEntry>,
+        rec: &WanWalRecord,
+    ) {
+        if st.conflict_evictions == 0 {
+            return;
+        }
+        let key = rec.conflict_key();
+        if matches!(key, ConflictKey::TableRow { .. })
+            || staged.contains_key(&key)
+            || st.conflict_table.contains_key(&key)
+        {
+            return;
+        }
+        let trace_id = match &key {
+            ConflictKey::Span { trace_id, .. } => *trace_id,
+            ConflictKey::ScopedSpan { key: k, .. } => k.trace_id,
+            ConflictKey::TableRow { .. } => return,
+        };
+        let Ok(spans) = self.db.get_trace_spans(&trace_id) else {
+            return;
+        };
+        for sp in &spans {
+            let matches_key = match &key {
+                ConflictKey::Span { span_id, .. } => {
+                    sp.span_id == *span_id
+                        && sp.rls_tenant_scope().is_none()
+                        && sp.raw_span_id().is_none()
+                }
+                ConflictKey::ScopedSpan { key: k, .. } => sp.lww_key() == *k,
+                ConflictKey::TableRow { .. } => false,
+            };
+            if !matches_key {
                 continue;
             }
-            st.outbound_log.push(record);
-            queued += 1;
+            if let Some(stamp) = stored_span_stamp(sp) {
+                let local_db_version = sp
+                    .attributes
+                    .get("_version")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or_else(|| derive_durable_db_version(&stamp));
+                staged.insert(
+                    key,
+                    ResolvedEntry {
+                        stamp,
+                        local_db_version,
+                    },
+                );
+            }
+            return;
         }
-        Ok(queued)
+    }
+
+    /// Keep the conflict table within its cap by evicting the entries whose stamp can be read
+    /// back from storage: live spans applied from a peer, which are stored with their `_geo_*`
+    /// stamp. Table-row entries hold state that exists nowhere else, a local change queued from
+    /// the engine is stored without the stamp, and a deleted span is not returned by reads, so
+    /// those entries are never evicted and can keep the table above the cap.
+    fn bound_conflict_table(&self, st: &mut WanStreamState) {
+        let len = st.conflict_table.len();
+        if len <= self.max_conflict_entries || len <= st.conflict_rescan_at {
+            return;
+        }
+        let target = self.max_conflict_entries - self.max_conflict_entries / 10;
+        let excess = len.saturating_sub(target);
+        let local = &self.local_region;
+        let victims: Vec<ConflictKey> = st
+            .conflict_table
+            .iter()
+            .filter(|(k, e)| {
+                !matches!(k, ConflictKey::TableRow { .. })
+                    && !e.stamp.is_deleted
+                    && e.stamp.region_id != *local
+            })
+            .take(excess)
+            .map(|(k, _)| k.clone())
+            .collect();
+        st.conflict_evictions = st.conflict_evictions.saturating_add(victims.len() as u64);
+        for k in victims {
+            st.conflict_table.remove(&k);
+        }
+        // When kept entries hold the table above the cap, scan again only after it grew by a
+        // tenth, so the scan cost stays proportional to the growth.
+        let left = st.conflict_table.len();
+        st.conflict_rescan_at = if left > self.max_conflict_entries {
+            left.saturating_add(left / 10)
+        } else {
+            0
+        };
     }
 
     pub fn db(&self) -> &Arc<TrajectDb> {
@@ -3800,6 +4405,13 @@ impl WanReplicationStream {
     }
 
     /// Register a remote peer region for residency-filtered outbound WAN shipping.
+    ///
+    /// With a durable outbound log, a peer that has a persisted cursor resumes from it: its
+    /// unacknowledged batches are rebuilt from the same log ranges under the same batch numbers,
+    /// so a batch number never carries different records. A peer without a cursor starts at the
+    /// oldest retained record. A peer whose unacknowledged records are no longer in the log is
+    /// marked as needing a full resync. Any other failure to rebuild them (an I/O error, for
+    /// example) is returned and leaves the peer unregistered and its cursor unchanged.
     pub fn register_peer(&self, peer_region: RegionId) -> Result<()> {
         if peer_region == self.local_region {
             return Err(DbError::InvalidArgument(
@@ -3810,8 +4422,228 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        st.peers.entry(peer_region).or_default();
+        if st.peers.contains_key(&peer_region) {
+            return Ok(());
+        }
+        let durable = st.log.is_durable();
+        let persisted = if durable {
+            st.checkpoints.outbound_cursor(&peer_region)
+        } else {
+            None
+        };
+        let mut p = PeerOutboundState::starting_at(st.log.first_seq(), st.log.first_offset());
+        let mut dirty = false;
+        if let Some(c) = persisted {
+            p.next_batch_seq = c.next_batch_seq.max(1);
+            p.acked_seq = c.acked_seq;
+            p.acked_offset = c.acked_offset;
+            p.scan_seq = c.acked_seq.saturating_add(1);
+            p.scan_offset = c.acked_offset;
+            if c.needs_resync {
+                p.needs_resync = true;
+                p.resync_reason = c.resync_reason.clone();
+                p.last_error = c.resync_reason.clone();
+            } else if let Err(reason) = self.restore_inflight(&mut st, &mut p, &c)? {
+                p.mark_needs_resync(reason);
+                dirty = true;
+            }
+        }
+        if dirty
+            && let Err(e) = st.checkpoints.put_outbound_cursor(p.cursor(&peer_region))
+        {
+            eprintln!("[trajectdb] WAN peer '{peer_region}' needs a full resync but the cursor could not be persisted: {e}");
+        }
+        st.peers.insert(peer_region, p);
         Ok(())
+    }
+
+    /// Rebuild the unacknowledged batches of a persisted cursor. Returns `Ok(Err(reason))` when
+    /// the log provably no longer holds what the peer still needs (its range starts before the
+    /// oldest retained record, runs past the newest, or reads back short), and `Err` for any
+    /// other failure, which is no reason to give up on the peer.
+    fn restore_inflight(
+        &self,
+        st: &mut WanStreamState,
+        p: &mut PeerOutboundState,
+        c: &OutboundCursor,
+    ) -> Result<std::result::Result<(), String>> {
+        let (first, next) = (st.log.first_seq(), st.log.next_seq());
+        let resume = c.acked_seq.saturating_add(1);
+        if resume < first || resume > next {
+            return Ok(Err(format!(
+                "the outbound log holds sequences {first}..{next} but the peer resumes at {resume}; rebuild it from a full copy"
+            )));
+        }
+        let mut expected = resume;
+        for b in &c.inflight {
+            if b.start_seq != expected || b.end_seq < b.start_seq || b.end_seq >= next {
+                return Ok(Err(format!(
+                    "in-flight batch {} covers sequences {}..={} outside the outbound log; rebuild the peer from a full copy",
+                    b.batch_seq, b.start_seq, b.end_seq
+                )));
+            }
+            let count = usize::try_from(b.end_seq - b.start_seq + 1).unwrap_or(usize::MAX);
+            let entries = st.log.read_from(b.start_seq, count)?;
+            if entries.len() != count {
+                return Ok(Err(format!(
+                    "in-flight batch {} is incomplete in the outbound log",
+                    b.batch_seq
+                )));
+            }
+            // Not filtered here: peers can be registered before the residency policies are
+            // loaded. `revalidate_pending_head` strips every forbidden record right before the
+            // batch is sent. The scan bounds each range by all the records it covers, so the
+            // unfiltered batch fits one frame.
+            let records: Vec<WanWalRecord> = entries.into_iter().map(|e| e.record).collect();
+            let batch = self.encode_batch(&c.peer_region, b.batch_seq, &records, now_unix_nanos())?;
+            p.pending_queue.push_back(batch);
+            p.inflight.push_back(b.clone());
+            p.scan_seq = b.end_seq + 1;
+            p.scan_offset = b.end_offset;
+            expected = b.end_seq + 1;
+        }
+        p.next_batch_seq = p
+            .next_batch_seq
+            .max(c.inflight.iter().map(|b| b.batch_seq + 1).max().unwrap_or(1));
+        Ok(Ok(()))
+    }
+
+    fn replication_allowed(&self, tenant_id: &str, peer: &RegionId, transport_is_tls: bool) -> bool {
+        self.registry
+            .authorize_replicate_with_transport_inner(
+                tenant_id,
+                &self.local_region,
+                peer,
+                transport_is_tls,
+                false,
+            )
+            .is_ok()
+    }
+
+    /// Encode `records` (possibly none) as one `TWAN01` batch for `peer`.
+    fn encode_batch(
+        &self,
+        peer: &RegionId,
+        batch_seq: u64,
+        records: &[WanWalRecord],
+        created_ns: u64,
+    ) -> Result<QueuedWanBatch> {
+        let min_lsn = records.first().map(|r| r.lsn).unwrap_or(0);
+        let max_lsn = records.last().map(|r| r.lsn).unwrap_or(0);
+        let raw_payload = serialize_wal_batch_payload(records);
+        let meta = WanFrameMeta {
+            msg_type: WanFrameType::WalBatch,
+            source_region: self.local_region.clone(),
+            target_region: peer.clone(),
+            batch_seq,
+            min_lsn,
+            max_lsn,
+            timestamp_ns: created_ns,
+        };
+        let (wire_frame, raw_len, comp_len) = encode_wan_frame(
+            &meta,
+            &raw_payload,
+            self.compression,
+            self.hmac_secret.as_ref(),
+        )?;
+        Ok(QueuedWanBatch {
+            target_region: peer.clone(),
+            batch_seq,
+            min_lsn,
+            max_lsn,
+            created_ns,
+            record_count: records.len() as u64,
+            raw_bytes: raw_len as u64,
+            compressed_bytes: comp_len as u64,
+            wire_frame,
+        })
+    }
+
+    /// Persist `peer`'s outbound cursor when the outbound log is durable.
+    fn persist_outbound_cursor(&self, st: &mut WanStreamState, peer: &RegionId) -> Result<()> {
+        if !st.log.is_durable() {
+            return Ok(());
+        }
+        let Some(cursor) = st.peers.get(peer).map(|p| p.cursor(peer)) else {
+            return Ok(());
+        };
+        st.checkpoints.put_outbound_cursor(cursor)
+    }
+
+    /// The outbound cursor of `peer` as currently held in memory.
+    pub fn outbound_cursor(&self, peer: &RegionId) -> Result<Option<OutboundCursor>> {
+        let st = self
+            .state
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(st.peers.get(peer).map(|p| p.cursor(peer)))
+    }
+
+    /// Resume incremental shipping to `peer` from the current end of the outbound log. Call it
+    /// only after the peer was rebuilt from a full copy of the data it is authorized to hold:
+    /// records written before this call are never sent to it. Batch numbers keep increasing.
+    pub fn reset_peer_after_rebuild(&self, peer: &RegionId) -> Result<()> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let (next, end) = (st.log.next_seq(), st.log.end_offset());
+        let p = st
+            .peers
+            .get_mut(peer)
+            .ok_or_else(|| DbError::NotFound(format!("WAN peer '{peer}' not registered")))?;
+        p.needs_resync = false;
+        p.resync_reason = None;
+        p.last_error = None;
+        p.pending_queue.clear();
+        p.inflight.clear();
+        p.scan_seq = next;
+        p.scan_offset = end;
+        p.acked_seq = next.saturating_sub(1);
+        p.acked_offset = end;
+        self.persist_outbound_cursor(&mut st, peer)?;
+        release_outbound_log(&mut st, self.max_retained_bytes);
+        Ok(())
+    }
+
+    /// Hold the stream state across a TDE transition, so the outbound log is sealed in the same
+    /// step as the database's other stores and no record is queued in between. Take it before
+    /// any engine lock: the stream applies peer records through the engine while it holds this
+    /// state.
+    pub fn begin_key_ring_install(&self) -> Result<WanKeyRingInstall<'_>> {
+        let st = self
+            .state
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(WanKeyRingInstall { stream: self, st })
+    }
+
+    /// The reason `peer` needs a full resync, or `None` while it is streaming.
+    pub fn peer_resync_reason(&self, peer: &RegionId) -> Result<Option<String>> {
+        let st = self
+            .state
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok(st.peers.get(peer).and_then(|p| {
+            p.needs_resync.then(|| {
+                p.resync_reason
+                    .clone()
+                    .unwrap_or_else(|| "outbound records it needed are gone".to_string())
+            })
+        }))
+    }
+
+    /// `(oldest retained sequence, next sequence, retained bytes)` of the outbound log.
+    pub fn outbound_log_stats(&self) -> Result<(u64, u64, u64)> {
+        let st = self
+            .state
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        Ok((
+            st.log.first_seq(),
+            st.log.next_seq(),
+            st.log.retained_bytes(),
+        ))
     }
 
     /// Filter a slice of WAL records for `target_peer` using the residency registry.
@@ -3932,15 +4764,24 @@ impl WanReplicationStream {
         // Stage LWW resolution and commit to `st` ONLY AFTER `ingest_spans_lww` succeeds!
         let mut staged_conflicts = HashMap::new();
         let mut staged_stats = st.conflict_stats.clone();
+        // A fresh tick is above every stamp this node has observed, so only an explicit
+        // timestamp can lose to an evicted entry and needs the stamp stored on the span.
+        if explicit_hlc_ts_ns.is_some() {
+            self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, &record);
+        }
         let db_span = resolve_and_prepare_span_staged(
             &st.conflict_table,
             &mut staged_conflicts,
             &mut staged_stats,
             &record,
         )?;
+        let committed = db_span.is_some();
         if let Some(sp_to_ingest) = db_span {
+            // This record is queued below; the engine must not queue it a second time.
+            let _no_feed = WanFeedSuppressGuard::new();
             self.db.ingest_spans_lww(vec![sp_to_ingest])?;
         }
+        append_local_record_after_commit(&mut st, &record, committed)?;
         st.next_local_lsn = st.next_local_lsn.saturating_add(1);
         st.hlc = staged_hlc;
         st.vector_clock = staged_vc;
@@ -3948,7 +4789,8 @@ impl WanReplicationStream {
         for (k, v) in staged_conflicts {
             st.conflict_table.insert(k, v);
         }
-        st.outbound_log.push(record.clone());
+        self.bound_conflict_table(&mut st);
+        release_outbound_log(&mut st, self.max_retained_bytes);
         Ok((stamp, record))
     }
 
@@ -4004,14 +4846,22 @@ impl WanReplicationStream {
         };
         let mut staged_conflicts = HashMap::new();
         let mut staged_stats = st.conflict_stats.clone();
+        if explicit_hlc_ts_ns.is_some() {
+            self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, &record);
+        }
+        let mut committed = false;
         if let Some(tombstone) = resolve_and_prepare_span_staged(
             &st.conflict_table,
             &mut staged_conflicts,
             &mut staged_stats,
             &record,
         )? {
+            // This record is queued below; the engine must not queue it a second time.
+            let _no_feed = WanFeedSuppressGuard::new();
             self.db.ingest_spans_lww(vec![tombstone])?;
+            committed = true;
         }
+        append_local_record_after_commit(&mut st, &record, committed)?;
         st.next_local_lsn = st.next_local_lsn.saturating_add(1);
         st.hlc = staged_hlc;
         st.vector_clock = staged_vc;
@@ -4019,7 +4869,8 @@ impl WanReplicationStream {
         for (k, v) in staged_conflicts {
             st.conflict_table.insert(k, v);
         }
-        st.outbound_log.push(record.clone());
+        self.bound_conflict_table(&mut st);
+        release_outbound_log(&mut st, self.max_retained_bytes);
         Ok((stamp, record))
     }
 
@@ -4078,7 +4929,8 @@ impl WanReplicationStream {
             },
         };
         apply_table_row_record(&mut st, &record);
-        st.outbound_log.push(record.clone());
+        st.log.append(std::slice::from_ref(&record))?;
+        release_outbound_log(&mut st, self.max_retained_bytes);
         Ok((stamp, record))
     }
 
@@ -4135,7 +4987,8 @@ impl WanReplicationStream {
             },
         };
         apply_table_row_record(&mut st, &record);
-        st.outbound_log.push(record.clone());
+        st.log.append(std::slice::from_ref(&record))?;
+        release_outbound_log(&mut st, self.max_retained_bytes);
         Ok((stamp, record))
     }
 
@@ -4165,7 +5018,9 @@ impl WanReplicationStream {
     /// serialized payload size strictly below `MAX_WAN_FRAME_BYTES`, and enqueuing compressed
     /// `TWAN01` frames into the peer's bounded backpressure queue.
     ///
-    /// Returns the number of newly enqueued `TWAN01` batches.
+    /// Returns the number of newly enqueued `TWAN01` batches. A peer marked as needing a full
+    /// resync gets no new batches. With a durable outbound log, the log range of every new
+    /// batch is persisted before the batch can be sent.
     pub fn enqueue_batches_for_peer(
         &self,
         peer_region: &RegionId,
@@ -4175,21 +5030,36 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if !st.peers.contains_key(peer_region) {
+        let Some(p0) = st.peers.get(peer_region) else {
             return Err(DbError::NotFound(format!(
                 "WAN peer region '{peer_region}' is not registered"
             )));
+        };
+        if p0.needs_resync {
+            return Ok(0);
         }
+        // Restored if the new batch ranges cannot be persisted.
+        let before = (
+            p0.scan_seq,
+            p0.scan_offset,
+            p0.acked_seq,
+            p0.acked_offset,
+            p0.next_batch_seq,
+            p0.pending_queue.len(),
+            p0.inflight.len(),
+            p0.inflight.back().cloned(),
+        );
 
         let mut enqueued = 0usize;
         let mut any_violation_audit = false;
+        let mut cursor_dirty = false;
         let result: Result<usize> = (|| {
             loop {
-                let (scan_idx, pending_len) = {
+                let (scan_seq, scan_offset, pending_len) = {
                     let p = st.peers.get(peer_region).unwrap();
-                    (p.next_scan_idx, p.pending_queue.len())
+                    (p.scan_seq, p.scan_offset, p.pending_queue.len())
                 };
-                if scan_idx >= st.outbound_log.len() {
+                if scan_seq >= st.log.next_seq() {
                     break;
                 }
                 if pending_len >= self.max_pending_batches {
@@ -4199,100 +5069,107 @@ impl WanReplicationStream {
                     )));
                 }
 
+                let entries = st.log.read_from(scan_seq, self.max_records_per_batch)?;
+                if entries.is_empty() {
+                    break;
+                }
                 let mut batch_records = Vec::new();
                 let mut filtered_count = 0u64;
-                let mut approx_payload_bytes = 32usize;
-                let mut cursor = scan_idx;
-                while cursor < st.outbound_log.len()
-                    && batch_records.len() < self.max_records_per_batch
-                {
-                    let rec = &st.outbound_log[cursor];
-                    if self
-                        .registry
-                        .authorize_replicate_with_transport_inner(
-                            &rec.tenant_id,
-                            &self.local_region,
-                            peer_region,
-                            transport_is_tls,
-                            false,
-                        )
-                        .is_ok()
+                // Bytes of every record the window covers, stripped ones included: after a
+                // restart the window's range is rebuilt before the residency policies may be
+                // loaded (see `restore_inflight`), so the unfiltered range must fit one frame too.
+                let mut window_bytes = 32usize;
+                let mut next_seq = scan_seq;
+                let mut next_offset = scan_offset;
+                for entry in entries {
+                    let rec_est = entry.json_len.saturating_add(1);
+                    if next_seq > scan_seq
+                        && window_bytes.saturating_add(rec_est) > MAX_WAN_BATCH_RAW_PAYLOAD_BYTES
                     {
-                        let rec_est = rec.to_json().to_canonical_string().len().saturating_add(1);
-                        if !batch_records.is_empty()
-                            && approx_payload_bytes.saturating_add(rec_est)
-                                > MAX_WAN_BATCH_RAW_PAYLOAD_BYTES
-                        {
-                            // Stop before exceeding MAX_WAN_FRAME_BYTES; next batch picks up `rec`.
-                            break;
-                        }
-                        approx_payload_bytes = approx_payload_bytes.saturating_add(rec_est);
-                        batch_records.push(rec.clone());
+                        // Stop before exceeding MAX_WAN_FRAME_BYTES; next batch picks up `rec`.
+                        break;
+                    }
+                    window_bytes = window_bytes.saturating_add(rec_est);
+                    if self.replication_allowed(&entry.record.tenant_id, peer_region, transport_is_tls)
+                    {
+                        batch_records.push(entry.record);
                     } else {
                         filtered_count += 1;
                         any_violation_audit = true;
                     }
-                    cursor += 1;
+                    next_seq = entry.seq + 1;
+                    next_offset = entry.end_offset;
                 }
 
-                if batch_records.is_empty() {
-                    // All scanned records were sovereign-pinned and stripped; advance scan watermark
-                    // without emitting any frame (zero pinned bytes ever touch the wire!).
+                if batch_records.is_empty()
+                    && st.peers.get(peer_region).is_some_and(|p| p.inflight.is_empty())
+                {
+                    // All scanned records were sovereign-pinned and stripped and nothing is in
+                    // flight: advance and acknowledge the scan watermark without emitting any
+                    // frame (zero pinned bytes ever touch the wire!).
                     let p = st.peers.get_mut(peer_region).unwrap();
-                    p.next_scan_idx = cursor;
+                    p.scan_seq = next_seq;
+                    p.scan_offset = next_offset;
+                    p.acked_seq = next_seq - 1;
+                    p.acked_offset = next_offset;
                     p.records_filtered_residency = p
                         .records_filtered_residency
                         .saturating_add(filtered_count);
                     p.violations_blocked = p.violations_blocked.saturating_add(filtered_count);
+                    cursor_dirty = true;
                     continue;
                 }
-
+                // A stripped window behind an unacknowledged batch becomes an empty batch of its
+                // own (the peer accepts empty batches), so each in-flight range covers at most
+                // one scan window instead of growing for as long as the peer is unreachable.
                 let batch_seq = st.peers.get(peer_region).unwrap().next_batch_seq;
-                let min_lsn = batch_records.first().map(|r| r.lsn).unwrap_or(0);
-                let max_lsn = batch_records.last().map(|r| r.lsn).unwrap_or(0);
-                let created_ns = now_unix_nanos();
-                let raw_payload = serialize_wal_batch_payload(&batch_records);
-                let meta = WanFrameMeta {
-                    msg_type: WanFrameType::WalBatch,
-                    source_region: self.local_region.clone(),
-                    target_region: peer_region.clone(),
-                    batch_seq,
-                    min_lsn,
-                    max_lsn,
-                    timestamp_ns: created_ns,
-                };
-                let (wire_frame, raw_len, comp_len) = encode_wan_frame(
-                    &meta,
-                    &raw_payload,
-                    self.compression,
-                    self.hmac_secret.as_ref(),
-                )?;
+                let batch =
+                    self.encode_batch(peer_region, batch_seq, &batch_records, now_unix_nanos())?;
 
                 let p = st.peers.get_mut(peer_region).unwrap();
-                p.next_scan_idx = cursor;
+                p.scan_seq = next_seq;
+                p.scan_offset = next_offset;
                 p.next_batch_seq = p.next_batch_seq.saturating_add(1);
                 p.records_filtered_residency = p
                     .records_filtered_residency
                     .saturating_add(filtered_count);
                 p.violations_blocked = p.violations_blocked.saturating_add(filtered_count);
-                p.pending_queue.push_back(QueuedWanBatch {
-                    target_region: peer_region.clone(),
+                p.inflight.push_back(OutboundInflightBatch {
                     batch_seq,
-                    min_lsn,
-                    max_lsn,
-                    created_ns,
-                    record_count: batch_records.len() as u64,
-                    raw_bytes: raw_len as u64,
-                    compressed_bytes: comp_len as u64,
-                    wire_frame,
+                    start_seq: scan_seq,
+                    end_seq: next_seq - 1,
+                    end_offset: next_offset,
                 });
+                p.pending_queue.push_back(batch);
+                cursor_dirty = true;
                 enqueued += 1;
             }
             Ok(enqueued)
         })();
-        // Drop the outbound records every registered peer has already batched (`TRA-85`),
-        // including after a backpressure error, which can follow partial progress.
-        compact_outbound_log(&mut st);
+        // Persist the new batch ranges before any of them can be sent, including after a
+        // backpressure error, which can follow partial progress.
+        if cursor_dirty && let Err(e) = self.persist_outbound_cursor(&mut st, peer_region) {
+            let p = st.peers.get_mut(peer_region).unwrap();
+            let (scan_seq, scan_offset, acked_seq, acked_offset, next_batch, pending, inflight, back) =
+                before;
+            p.scan_seq = scan_seq;
+            p.scan_offset = scan_offset;
+            p.acked_seq = acked_seq;
+            p.acked_offset = acked_offset;
+            p.next_batch_seq = next_batch;
+            p.pending_queue.truncate(pending);
+            p.inflight.truncate(inflight);
+            if let (Some(b), Some(slot)) = (back, p.inflight.back_mut()) {
+                *slot = b;
+            }
+            p.last_error = Some(format!("outbound cursor could not be persisted: {e}"));
+            if any_violation_audit {
+                let _ = self.registry.save();
+            }
+            return Err(e);
+        }
+        // Release the outbound records no registered peer still needs.
+        release_outbound_log(&mut st, self.max_retained_bytes);
         if any_violation_audit {
             let _ = self.registry.save();
         }
@@ -4316,86 +5193,80 @@ impl WanReplicationStream {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut any_violation_audit = false;
         let out: Result<Option<QueuedWanBatch>> = (|| {
-            loop {
-                let Some(front) = st
-                    .peers
-                    .get(peer_region)
-                    .and_then(|p| p.pending_queue.front().cloned())
-                else {
-                    return Ok(None);
-                };
-                let (_hdr, raw_payload) = decode_wan_frame(
-                    &front.wire_frame,
-                    self.hmac_secret.as_ref(),
-                    self.require_hmac || self.hmac_secret.is_some(),
-                )?;
-                let records = deserialize_wal_batch_payload(&raw_payload)?;
-                let mut surviving = Vec::with_capacity(records.len());
-                let mut stripped = 0u64;
-                for rec in records {
-                    if self
-                        .registry
-                        .authorize_replicate_with_transport_inner(
-                            &rec.tenant_id,
-                            &self.local_region,
-                            peer_region,
-                            transport_is_tls,
-                            false,
-                        )
-                        .is_ok()
-                    {
-                        surviving.push(rec);
-                    } else {
-                        stripped += 1;
-                        any_violation_audit = true;
-                    }
+            let Some(front) = st
+                .peers
+                .get(peer_region)
+                .and_then(|p| p.pending_queue.front().cloned())
+            else {
+                return Ok(None);
+            };
+            let (_hdr, raw_payload) = decode_wan_frame(
+                &front.wire_frame,
+                self.hmac_secret.as_ref(),
+                self.require_hmac || self.hmac_secret.is_some(),
+            )?;
+            let records = deserialize_wal_batch_payload(&raw_payload)?;
+            let mut surviving = Vec::with_capacity(records.len());
+            let mut stripped = 0u64;
+            for rec in records {
+                if self
+                    .registry
+                    .authorize_replicate_with_transport_inner(
+                        &rec.tenant_id,
+                        &self.local_region,
+                        peer_region,
+                        transport_is_tls,
+                        false,
+                    )
+                    .is_ok()
+                {
+                    surviving.push(rec);
+                } else {
+                    stripped += 1;
+                    any_violation_audit = true;
                 }
-                if stripped == 0 {
-                    return Ok(Some(front));
-                }
-                let p = st.peers.get_mut(peer_region).unwrap();
-                p.records_filtered_residency =
-                    p.records_filtered_residency.saturating_add(stripped);
-                p.violations_blocked = p.violations_blocked.saturating_add(stripped);
-                if surviving.is_empty() {
-                    // Entire queued batch is now forbidden under updated policy -> drop without sending!
-                    p.pending_queue.pop_front();
-                    continue;
-                }
-                let min_lsn = surviving.first().map(|r| r.lsn).unwrap_or(front.min_lsn);
-                let max_lsn = surviving.last().map(|r| r.lsn).unwrap_or(front.max_lsn);
-                let new_raw = serialize_wal_batch_payload(&surviving);
-                let meta = WanFrameMeta {
-                    msg_type: WanFrameType::WalBatch,
-                    source_region: self.local_region.clone(),
-                    target_region: peer_region.clone(),
-                    batch_seq: front.batch_seq,
-                    min_lsn,
-                    max_lsn,
-                    timestamp_ns: front.created_ns,
-                };
-                let (wire_frame, raw_len, comp_len) = encode_wan_frame(
-                    &meta,
-                    &new_raw,
-                    self.compression,
-                    self.hmac_secret.as_ref(),
-                )?;
-                let updated = QueuedWanBatch {
-                    target_region: front.target_region,
-                    batch_seq: front.batch_seq,
-                    min_lsn,
-                    max_lsn,
-                    created_ns: front.created_ns,
-                    record_count: surviving.len() as u64,
-                    raw_bytes: raw_len as u64,
-                    compressed_bytes: comp_len as u64,
-                    wire_frame,
-                };
-                if let Some(slot) = p.pending_queue.front_mut() {
-                    *slot = updated.clone();
-                }
-                return Ok(Some(updated));
             }
+            if stripped == 0 {
+                return Ok(Some(front));
+            }
+            let p = st.peers.get_mut(peer_region).unwrap();
+            p.records_filtered_residency = p.records_filtered_residency.saturating_add(stripped);
+            p.violations_blocked = p.violations_blocked.saturating_add(stripped);
+            // A batch whose records are all forbidden now is still sent, empty: the peer must
+            // see every batch number, because a gap stalls its in-order checkpoint.
+            let min_lsn = surviving.first().map(|r| r.lsn).unwrap_or(front.min_lsn);
+            let max_lsn = surviving.last().map(|r| r.lsn).unwrap_or(front.max_lsn);
+            let new_raw = serialize_wal_batch_payload(&surviving);
+            let meta = WanFrameMeta {
+                msg_type: WanFrameType::WalBatch,
+                source_region: self.local_region.clone(),
+                target_region: peer_region.clone(),
+                batch_seq: front.batch_seq,
+                min_lsn,
+                max_lsn,
+                timestamp_ns: front.created_ns,
+            };
+            let (wire_frame, raw_len, comp_len) = encode_wan_frame(
+                &meta,
+                &new_raw,
+                self.compression,
+                self.hmac_secret.as_ref(),
+            )?;
+            let updated = QueuedWanBatch {
+                target_region: front.target_region,
+                batch_seq: front.batch_seq,
+                min_lsn,
+                max_lsn,
+                created_ns: front.created_ns,
+                record_count: surviving.len() as u64,
+                raw_bytes: raw_len as u64,
+                compressed_bytes: comp_len as u64,
+                wire_frame,
+            };
+            if let Some(slot) = p.pending_queue.front_mut() {
+                *slot = updated.clone();
+            }
+            Ok(Some(updated))
         })();
         if any_violation_audit {
             let _ = self.registry.save();
@@ -4430,22 +5301,83 @@ impl WanReplicationStream {
         let Some(p) = st.peers.get_mut(peer_region) else {
             return Ok(());
         };
-        if let Some(front) = p.pending_queue.front()
-            && front.batch_seq == batch_seq
-        {
-            let batch = p.pending_queue.pop_front().unwrap();
-            p.batches_shipped = p.batches_shipped.saturating_add(1);
-            p.records_shipped = p.records_shipped.saturating_add(batch.record_count);
-            p.bytes_raw = p.bytes_raw.saturating_add(batch.raw_bytes);
-            p.bytes_shipped_compressed = p
-                .bytes_shipped_compressed
-                .saturating_add(batch.compressed_bytes);
-            p.last_ack_ns = ack.ack_timestamp_ns.max(now_unix_nanos());
-            p.high_water_acked_seq = p.high_water_acked_seq.max(batch_seq);
-            p.violations_blocked = p.violations_blocked.saturating_add(ack.violations_blocked);
-            p.last_error = None;
+        let Some(front_seq) = p.pending_queue.front().map(|b| b.batch_seq) else {
+            return Ok(());
+        };
+        if front_seq != batch_seq {
+            return Ok(());
         }
+        if ack.duplicate && ack.high_water_seq >= p.next_batch_seq {
+            // The peer has applied batch numbers this stream has not issued yet, so the
+            // numbering restarted (for example after an upgrade from a release that did not
+            // persist it). Renumber the queued batches above the peer's high-water mark instead
+            // of dropping them as duplicates.
+            return self.renumber_pending(&mut st, peer_region, ack.high_water_seq + 1);
+        }
+        let batch = p.pending_queue.pop_front().unwrap();
+        p.batches_shipped = p.batches_shipped.saturating_add(1);
+        p.records_shipped = p.records_shipped.saturating_add(batch.record_count);
+        p.bytes_raw = p.bytes_raw.saturating_add(batch.raw_bytes);
+        p.bytes_shipped_compressed = p
+            .bytes_shipped_compressed
+            .saturating_add(batch.compressed_bytes);
+        p.last_ack_ns = ack.ack_timestamp_ns.max(now_unix_nanos());
+        p.high_water_acked_seq = p.high_water_acked_seq.max(batch_seq);
+        p.violations_blocked = p.violations_blocked.saturating_add(ack.violations_blocked);
+        p.last_error = None;
+        if let Some(range) = p.inflight.pop_front() {
+            p.acked_seq = range.end_seq;
+            p.acked_offset = range.end_offset;
+        }
+        if let Err(e) = self.persist_outbound_cursor(&mut st, peer_region) {
+            // The batch was delivered; after a restart it is resent and the peer ignores it as
+            // a duplicate.
+            if let Some(p) = st.peers.get_mut(peer_region) {
+                p.last_error = Some(format!("outbound cursor could not be persisted: {e}"));
+            }
+        }
+        release_outbound_log(&mut st, self.max_retained_bytes);
         Ok(())
+    }
+
+    /// Give every queued batch of `peer` a new number starting at `start`, keeping its records,
+    /// and persist the new numbering before any of them is sent again.
+    fn renumber_pending(&self, st: &mut WanStreamState, peer: &RegionId, start: u64) -> Result<()> {
+        let hmac_required = self.require_hmac || self.hmac_secret.is_some();
+        let p = st
+            .peers
+            .get_mut(peer)
+            .ok_or_else(|| DbError::NotFound(format!("WAN peer '{peer}' not registered")))?;
+        let mut seq = start;
+        for (i, slot) in p.pending_queue.iter_mut().enumerate() {
+            let (hdr, raw_payload) =
+                decode_wan_frame(&slot.wire_frame, self.hmac_secret.as_ref(), hmac_required)?;
+            let meta = WanFrameMeta {
+                msg_type: WanFrameType::WalBatch,
+                source_region: self.local_region.clone(),
+                target_region: peer.clone(),
+                batch_seq: seq,
+                min_lsn: hdr.min_lsn,
+                max_lsn: hdr.max_lsn,
+                timestamp_ns: slot.created_ns,
+            };
+            let (wire_frame, raw_len, comp_len) = encode_wan_frame(
+                &meta,
+                &raw_payload,
+                self.compression,
+                self.hmac_secret.as_ref(),
+            )?;
+            slot.batch_seq = seq;
+            slot.wire_frame = wire_frame;
+            slot.raw_bytes = raw_len as u64;
+            slot.compressed_bytes = comp_len as u64;
+            if let Some(range) = p.inflight.get_mut(i) {
+                range.batch_seq = seq;
+            }
+            seq += 1;
+        }
+        p.next_batch_seq = seq;
+        self.persist_outbound_cursor(st, peer)
     }
 
     /// Record a transient transport failure for a peer link (batch stays queued for retry).
@@ -4709,6 +5641,7 @@ impl WanReplicationStream {
                 let prev_lost = staged_stats.conflicts_lost;
                 match &rec.op {
                     WanRecordOp::SpanUpsert { .. } | WanRecordOp::SpanDelete { .. } => {
+                        self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, rec);
                         if let Some(sp) = resolve_and_prepare_span_staged(
                             &st.conflict_table,
                             &mut staged_conflicts,
@@ -4747,7 +5680,9 @@ impl WanReplicationStream {
         loop_res?;
 
         // 5. Commit all winning spans atomically into local `TrajectDb` BEFORE advancing checkpoint!
+        //    A peer's records are never queued for WAN shipping again (no echo back to the peer).
         if !spans_to_ingest.is_empty() {
+            let _no_feed = WanFeedSuppressGuard::new();
             self.db.ingest_spans_lww(spans_to_ingest)?;
         }
 
@@ -4778,6 +5713,7 @@ impl WanReplicationStream {
                 }
             }
         }
+        self.bound_conflict_table(&mut st);
 
         Ok(WanBatchAck {
             accepted: true,
@@ -4801,7 +5737,7 @@ impl WanReplicationStream {
         Ok(st
             .peers
             .get(peer_region)
-            .map(|p| build_lag_report(&self.local_region, peer_region, p)))
+            .map(|p| build_lag_report(&self.local_region, peer_region, p, &st.log)))
     }
 
     /// Return live RPO lag & compression telemetry for every registered outbound peer.
@@ -4813,7 +5749,7 @@ impl WanReplicationStream {
         Ok(st
             .peers
             .iter()
-            .map(|(peer, p)| build_lag_report(&self.local_region, peer, p))
+            .map(|(peer, p)| build_lag_report(&self.local_region, peer, p, &st.log))
             .collect())
     }
 
@@ -4858,7 +5794,18 @@ fn build_lag_report(
     source_region: &RegionId,
     peer_region: &RegionId,
     p: &PeerOutboundState,
+    log: &WanOutboundLog,
 ) -> RegionLagReport {
+    let end = log.end_offset();
+    let (lag_bytes, retained_bytes) = if p.needs_resync {
+        (end.saturating_sub(p.acked_offset), 0)
+    } else {
+        let floor = if log.is_durable() { p.acked_offset } else { p.scan_offset };
+        (
+            end.saturating_sub(p.acked_offset),
+            end.saturating_sub(floor.max(log.first_offset())),
+        )
+    };
     let now = now_unix_nanos();
     let lag_ms = match p.pending_queue.front() {
         Some(oldest) => now.saturating_sub(oldest.created_ns) / 1_000_000,
@@ -4884,7 +5831,32 @@ fn build_lag_report(
         high_water_acked_seq: p.high_water_acked_seq,
         violations_blocked: p.violations_blocked,
         last_error: p.last_error.clone(),
+        lag_bytes,
+        retained_bytes,
+        state: if p.needs_resync {
+            "needs_resync"
+        } else {
+            "streaming"
+        },
+        resync_reason: p.resync_reason.clone(),
     }
+}
+
+/// Read back the winning stamp that [`apply_geo_attrs_to_span`] stored on a span.
+fn stored_span_stamp(sp: &Span) -> Option<LwwStamp> {
+    let int = |key: &str| sp.attributes.get(key).and_then(|v| v.as_u64());
+    let region = sp
+        .attributes
+        .get(ATTR_GEO_ORIGIN_REGION)
+        .and_then(|v| v.as_str())
+        .and_then(|s| RegionId::new(s).ok())?;
+    Some(LwwStamp {
+        hlc_ts_ns: int(ATTR_GEO_HLC_TS_NS)?,
+        hlc_logical: u32::try_from(int(ATTR_GEO_HLC_LOGICAL)?).ok()?,
+        region_id: region,
+        lsn: int(ATTR_GEO_ORIGIN_LSN)?,
+        is_deleted: sp.is_lww_deleted(),
+    })
 }
 
 fn apply_geo_attrs_to_span(span: &mut Span, stamp: &LwwStamp) {
@@ -5731,6 +6703,16 @@ impl WanReplicationMesh {
         self.stream.enqueue_local_spans(spans)
     }
 
+    /// Hold committed local LWW changes for [`Self::flush_staged_local_spans`].
+    pub fn stage_local_spans(&self, spans: Vec<Span>) {
+        self.stream.stage_local_spans(spans);
+    }
+
+    /// Stamp and queue every staged local LWW change, in commit order.
+    pub fn flush_staged_local_spans(&self) -> Result<usize> {
+        self.stream.flush_staged_local_spans()
+    }
+
     /// Residency-fenced local span write with an explicit HLC timestamp (for deterministic tie tests).
     pub fn write_span_at_hlc(&self, span: Span, hlc_ts_ns: u64) -> Result<LwwStamp> {
         let (stamp, _) = self.stream.local_write_span(span, Some(hlc_ts_ns))?;
@@ -5888,7 +6870,17 @@ fn sync_peer_inner(
     route: &PeerRoute,
 ) -> Result<PeerSyncReport> {
     let is_tls = route.sender.is_tls();
-    let _ = stream.enqueue_batches_for_peer(peer_region, is_tls)?;
+    // A full queue still drains: send what is queued and batch the rest on a later pass.
+    // Returning here would leave a backlogged peer stuck forever.
+    match stream.enqueue_batches_for_peer(peer_region, is_tls) {
+        Ok(_) | Err(DbError::ResourceExhausted(_)) => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(reason) = stream.peer_resync_reason(peer_region)? {
+        return Err(DbError::Conflict(format!(
+            "WAN peer '{peer_region}' needs a full resync: {reason}"
+        )));
+    }
 
     if route.partitioned.load(AtomicOrdering::Acquire) {
         let msg = format!("WAN link to '{peer_region}' is partitioned");
@@ -6548,7 +7540,7 @@ fn collect_tables_from_ref(
     }
 }
 
-fn collect_tables_from_expr(
+pub(crate) fn collect_tables_from_expr(
     expr: &crate::query::ast::Expr,
     ctes: &HashSet<String>,
     out: &mut BTreeSet<String>,
@@ -6632,7 +7624,7 @@ fn collect_tables_from_expr(
     }
 }
 
-fn collect_referenced_tables_from_select(
+pub(crate) fn collect_referenced_tables_from_select(
     sel: &crate::query::ast::SelectStmt,
     outer_ctes: &HashSet<String>,
     out: &mut BTreeSet<String>,
@@ -7615,7 +8607,8 @@ mod tests {
                 })
                 .collect()
         };
-        let log_len = |s: &WanReplicationStream| s.state.lock().unwrap().outbound_log.len();
+        let log_len =
+            |s: &WanReplicationStream| s.state.lock().unwrap().log.retained_len() as usize;
 
         // 1. No registered peer: nothing would ever scan these records, so none are kept.
         assert_eq!(stream.enqueue_local_spans(&spans(3)).unwrap(), 0);
@@ -7658,6 +8651,807 @@ mod tests {
         }
 
         drop(stream);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn tra85_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_tra85_{label}_{}",
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn tra85_registry(us: &RegionId, eu: &RegionId) -> Arc<GeoResidencyRegistry> {
+        let registry = Arc::new(GeoResidencyRegistry::new());
+        registry
+            .upsert_policy(
+                GeoResidencyPolicy::active_active("tra85-tenant", us.clone(), vec![eu.clone()])
+                    .unwrap(),
+            )
+            .unwrap();
+        registry
+    }
+
+    fn tra85_span(version: i64, deleted: bool) -> Span {
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            "tenant_id".to_string(),
+            JsonValue::String("tra85-tenant".into()),
+        );
+        attrs.insert("_version".to_string(), JsonValue::Int(version));
+        if deleted {
+            attrs.insert("is_deleted".to_string(), JsonValue::Bool(true));
+        }
+        Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            start_ns: 1_750_000_000_000_000_000,
+            end_ns: 1_750_000_000_000_000_001,
+            attributes: attrs,
+            ..Span::default()
+        }
+    }
+
+    fn queued_records(stream: &WanReplicationStream, peer: &RegionId) -> Vec<WanWalRecord> {
+        let batch = stream.peek_pending_batch(peer).unwrap().expect("a queued batch");
+        let (_, payload) = decode_wan_frame(&batch.wire_frame, None, false).unwrap();
+        deserialize_wal_batch_payload(&payload).unwrap()
+    }
+
+    #[test]
+    fn tra85_local_tombstone_is_queued_as_a_tombstone() {
+        let dir = tra85_dir("tombstone");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir)).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let stream =
+            WanReplicationStream::new(db, tra85_registry(&us, &eu), WanStreamConfig::new(us))
+                .unwrap();
+        stream.register_peer(eu.clone()).unwrap();
+        assert_eq!(
+            stream
+                .enqueue_local_spans(&[tra85_span(1, false), tra85_span(2, true)])
+                .unwrap(),
+            2
+        );
+        assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+        let recs = queued_records(&stream, &eu);
+        assert_eq!(recs.len(), 2);
+        assert!(!recs[0].stamp.is_deleted);
+        assert!(
+            recs[1].stamp.is_deleted,
+            "the receiver strips the delete marker unless the stamp says deleted"
+        );
+        drop(stream);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tra85_durable_log_rebuilds_unacknowledged_batches_after_restart() {
+        let dir = tra85_dir("durable");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let cp = dir.join("wan.twnc");
+        let cfg = || WanStreamConfig::new(us.clone()).with_checkpoint(&cp, None);
+        let reg = tra85_registry(&us, &eu);
+
+        let first_frame;
+        {
+            let stream = WanReplicationStream::new(Arc::clone(&db), Arc::clone(&reg), cfg()).unwrap();
+            stream.register_peer(eu.clone()).unwrap();
+            stream
+                .enqueue_local_spans(&[tra85_span(1, false), tra85_span(1, false), tra85_span(1, false)])
+                .unwrap();
+            assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+            first_frame = queued_records(&stream, &eu);
+            assert_eq!(stream.peek_pending_batch(&eu).unwrap().unwrap().batch_seq, 1);
+            // Dropped without an acknowledgement, as in a crash.
+        }
+
+        let stream = WanReplicationStream::new(Arc::clone(&db), Arc::clone(&reg), cfg()).unwrap();
+        stream.register_peer(eu.clone()).unwrap();
+        let head = stream
+            .peek_pending_batch(&eu)
+            .unwrap()
+            .expect("the unacknowledged batch must survive the restart");
+        assert_eq!(head.batch_seq, 1, "a batch keeps its number across a restart");
+        let rebuilt = queued_records(&stream, &eu);
+        assert_eq!(rebuilt.len(), first_frame.len());
+        for (a, b) in rebuilt.iter().zip(first_frame.iter()) {
+            assert_eq!(a.stamp, b.stamp, "a batch number never carries different records");
+        }
+
+        // New records go into a new batch number.
+        stream.enqueue_local_spans(&[tra85_span(1, false)]).unwrap();
+        assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+        let cursor = stream.outbound_cursor(&eu).unwrap().unwrap();
+        assert_eq!(cursor.next_batch_seq, 3);
+        assert_eq!(cursor.inflight.len(), 2);
+
+        // Acknowledging both releases the log and survives another restart.
+        for _ in 0..2 {
+            let b = stream.peek_pending_batch(&eu).unwrap().unwrap();
+            let ack = WanBatchAck {
+                accepted: true,
+                duplicate: false,
+                batch_seq: b.batch_seq,
+                applied_records: b.record_count,
+                conflicts_resolved: 0,
+                violations_blocked: 0,
+                high_water_seq: b.batch_seq,
+                ack_timestamp_ns: now_unix_nanos(),
+                error: None,
+            };
+            stream.ack_pending_batch(&eu, b.batch_seq, &ack).unwrap();
+        }
+        let (first, next, _) = stream.outbound_log_stats().unwrap();
+        assert_eq!(next, 5);
+        assert!(first >= 1);
+        drop(stream);
+        let stream = WanReplicationStream::new(Arc::clone(&db), Arc::clone(&reg), cfg()).unwrap();
+        stream.register_peer(eu.clone()).unwrap();
+        assert!(stream.peek_pending_batch(&eu).unwrap().is_none());
+        assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 0);
+        let cursor = stream.outbound_cursor(&eu).unwrap().unwrap();
+        assert_eq!(cursor.acked_seq, 4);
+        assert_eq!(cursor.next_batch_seq, 3);
+        drop(stream);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tra85_lost_outbound_records_mark_the_peer_for_resync() {
+        let dir = tra85_dir("lost");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let cp = dir.join("wan.twnc");
+        let reg = tra85_registry(&us, &eu);
+        {
+            let stream = WanReplicationStream::new(
+                Arc::clone(&db),
+                Arc::clone(&reg),
+                WanStreamConfig::new(us.clone()).with_checkpoint(&cp, None),
+            )
+            .unwrap();
+            stream.register_peer(eu.clone()).unwrap();
+            stream.enqueue_local_spans(&[tra85_span(1, false)]).unwrap();
+            assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+        }
+        let mut log_dir = cp.as_os_str().to_os_string();
+        log_dir.push(".outbound");
+        fs::remove_dir_all(PathBuf::from(log_dir)).unwrap();
+        let stream = WanReplicationStream::new(
+            Arc::clone(&db),
+            Arc::clone(&reg),
+            WanStreamConfig::new(us.clone()).with_checkpoint(&cp, None),
+        )
+        .unwrap();
+        stream.register_peer(eu.clone()).unwrap();
+        assert!(stream.peer_resync_reason(&eu).unwrap().is_some());
+        assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 0);
+        let report = stream.lag_report(&eu).unwrap().unwrap();
+        assert_eq!(report.state, "needs_resync");
+        drop(stream);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tra85_retention_cap_marks_a_lagging_peer_and_releases_its_records() {
+        let dir = tra85_dir("cap");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir)).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let stream = WanReplicationStream::new(
+            db,
+            tra85_registry(&us, &eu),
+            WanStreamConfig::new(us).with_max_retained_bytes(1),
+        )
+        .unwrap();
+        stream.register_peer(eu.clone()).unwrap();
+        stream.enqueue_local_spans(&[tra85_span(1, false)]).unwrap();
+        let report = stream.lag_report(&eu).unwrap().unwrap();
+        assert_eq!(report.state, "needs_resync");
+        assert!(report.resync_reason.is_some());
+        assert_eq!(report.retained_bytes, 0);
+        assert!(report.lag_bytes > 1);
+        let (first, next, retained) = stream.outbound_log_stats().unwrap();
+        assert_eq!((first, retained), (next, 0), "the lagging peer holds no log space");
+        assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 0);
+
+        // After a rebuild the peer streams again from the end of the log.
+        stream.reset_peer_after_rebuild(&eu).unwrap();
+        assert_eq!(stream.lag_report(&eu).unwrap().unwrap().state, "streaming");
+        assert!(stream.peer_resync_reason(&eu).unwrap().is_none());
+        drop(stream);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tra85_duplicate_ack_above_the_numbering_renumbers_instead_of_dropping() {
+        let dir = tra85_dir("renumber");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir)).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let stream =
+            WanReplicationStream::new(db, tra85_registry(&us, &eu), WanStreamConfig::new(us))
+                .unwrap();
+        stream.register_peer(eu.clone()).unwrap();
+        stream.enqueue_local_spans(&[tra85_span(1, false)]).unwrap();
+        assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+        let before = queued_records(&stream, &eu);
+        // The peer already applied batches 1..=50 from an earlier run of this region.
+        let ack = WanBatchAck {
+            accepted: true,
+            duplicate: true,
+            batch_seq: 1,
+            applied_records: 0,
+            conflicts_resolved: 0,
+            violations_blocked: 0,
+            high_water_seq: 50,
+            ack_timestamp_ns: now_unix_nanos(),
+            error: None,
+        };
+        stream.ack_pending_batch(&eu, 1, &ack).unwrap();
+        let head = stream
+            .peek_pending_batch(&eu)
+            .unwrap()
+            .expect("the batch must not be dropped as a duplicate");
+        assert_eq!(head.batch_seq, 51);
+        let after = queued_records(&stream, &eu);
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after[0].stamp, before[0].stamp);
+        let (hdr, _) = decode_wan_frame(&head.wire_frame, None, false).unwrap();
+        assert_eq!(hdr.batch_seq, 51);
+        drop(stream);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tra85_versioned_writes_feed_the_mesh_without_echo() {
+        let dir = tra85_dir("lww_feed");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir)).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let mesh = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db),
+                tra85_registry(&us, &eu),
+                WanStreamConfig::new(us.clone()),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        // Never contacted: the test only inspects what is queued.
+        mesh.add_peer(eu.clone(), "127.0.0.1:9", WanAuthConfig::default())
+            .unwrap();
+        db.attach_wan_mesh(Arc::clone(&mesh)).unwrap();
+        // Records ever appended to the outbound log (sequences start at 1).
+        let count = || mesh.stream().outbound_log_stats().unwrap().1 - 1;
+
+        let live = tra85_span(1, false);
+        db.ingest_spans_lww(vec![live.clone()]).unwrap();
+        assert_eq!(count(), 1, "a versioned live write must be queued for peers");
+        let mut tomb = live.clone();
+        tomb.attributes.insert("_version".into(), JsonValue::Int(2));
+        tomb.attributes.insert("is_deleted".into(), JsonValue::Bool(true));
+        db.ingest_spans_lww(vec![tomb]).unwrap();
+        assert_eq!(count(), 2, "a winning tombstone must be queued for peers");
+        // A stale version loses locally and is not queued.
+        db.ingest_spans_lww(vec![live.clone()]).unwrap();
+        assert_eq!(count(), 2);
+        // Internal shard imports are not queued again.
+        db.ingest_spans_dedup(vec![tra85_span(1, false)]).unwrap();
+        assert_eq!(count(), 2);
+
+        assert_eq!(mesh.stream().enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+        let recs = queued_records(mesh.stream(), &eu);
+        assert_eq!(recs.len(), 2);
+        assert!(!recs[0].stamp.is_deleted);
+        assert!(recs[1].stamp.is_deleted);
+
+        // A record applied from the peer is not queued back to it.
+        let now = now_unix_nanos();
+        let mut peer_span = tra85_span(1, false);
+        peer_span.name = "from_eu".into();
+        let rec = WanWalRecord {
+            lsn: 1,
+            tenant_id: "tra85-tenant".into(),
+            stamp: LwwStamp {
+                hlc_ts_ns: now.saturating_sub(1_000_000_000),
+                hlc_logical: 0,
+                region_id: eu.clone(),
+                lsn: 1,
+                is_deleted: false,
+            },
+            vector_clock: RegionVectorClock::new(),
+            op: WanRecordOp::SpanUpsert {
+                span: Box::new(peer_span),
+            },
+        };
+        let meta = WanFrameMeta {
+            msg_type: WanFrameType::WalBatch,
+            source_region: eu.clone(),
+            target_region: us.clone(),
+            batch_seq: 1,
+            min_lsn: 1,
+            max_lsn: 1,
+            timestamp_ns: now,
+        };
+        let (wire, _, _) = encode_wan_frame(
+            &meta,
+            &serialize_wal_batch_payload(&[rec]),
+            WanCompression::None,
+            None,
+        )
+        .unwrap();
+        let ack = mesh.stream().apply_incoming_frame(&wire, true).unwrap();
+        assert_eq!(ack.applied_records, 1);
+        assert_eq!(count(), 2, "a peer's record must not be shipped back to it");
+
+        drop(mesh);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn peer_frame(
+        source: &RegionId,
+        target: &RegionId,
+        batch_seq: u64,
+        recs: &[WanWalRecord],
+    ) -> Vec<u8> {
+        let meta = WanFrameMeta {
+            msg_type: WanFrameType::WalBatch,
+            source_region: source.clone(),
+            target_region: target.clone(),
+            batch_seq,
+            min_lsn: recs.first().map(|r| r.lsn).unwrap_or(0),
+            max_lsn: recs.last().map(|r| r.lsn).unwrap_or(0),
+            timestamp_ns: now_unix_nanos(),
+        };
+        encode_wan_frame(
+            &meta,
+            &serialize_wal_batch_payload(recs),
+            WanCompression::None,
+            None,
+        )
+        .unwrap()
+        .0
+    }
+
+    /// A record from `peer` that upserts `span` (or deletes it, when it carries `is_deleted`).
+    fn peer_upsert(peer: &RegionId, lsn: u64, hlc_ts_ns: u64, span: Span) -> WanWalRecord {
+        let is_deleted = span.is_lww_deleted();
+        WanWalRecord {
+            lsn,
+            tenant_id: "tra85-tenant".into(),
+            stamp: LwwStamp {
+                hlc_ts_ns,
+                hlc_logical: 0,
+                region_id: peer.clone(),
+                lsn,
+                is_deleted,
+            },
+            vector_clock: RegionVectorClock::new(),
+            op: WanRecordOp::SpanUpsert {
+                span: Box::new(span),
+            },
+        }
+    }
+
+    fn wan_mesh_for(
+        db: &Arc<TrajectDb>,
+        us: &RegionId,
+        eu: &RegionId,
+        cfg: WanStreamConfig,
+    ) -> Arc<WanReplicationMesh> {
+        let mesh = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(db),
+                tra85_registry(us, eu),
+                cfg,
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        // Never contacted: the tests only inspect what is queued.
+        mesh.add_peer(eu.clone(), "127.0.0.1:9", WanAuthConfig::default())
+            .unwrap();
+        db.attach_wan_mesh(Arc::clone(&mesh)).unwrap();
+        mesh
+    }
+
+    #[test]
+    fn wan_outbound_log_is_sealed_when_tde_is_enabled_at_runtime() {
+        let dir = tra85_dir("tde_upgrade");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let cp = dir.join("wan.twnc");
+        let cfg = || WanStreamConfig::new(us.clone()).with_checkpoint(&cp, None);
+        let mesh = wan_mesh_for(&db, &us, &eu, cfg());
+        let mut log_dir = cp.as_os_str().to_os_string();
+        log_dir.push(".outbound");
+        let log_dir = PathBuf::from(log_dir);
+        let on_disk = |marker: &str| -> bool {
+            fs::read_dir(&log_dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("twol"))
+                .any(|p| {
+                    fs::read(&p)
+                        .unwrap()
+                        .windows(marker.len())
+                        .any(|w| w == marker.as_bytes())
+                })
+        };
+        let named = |name: &str| {
+            let mut sp = tra85_span(1, false);
+            sp.name = name.into();
+            sp
+        };
+
+        mesh.stream()
+            .enqueue_local_spans(&[named("queued-before-tde-7f3a")])
+            .unwrap();
+        assert!(on_disk("queued-before-tde-7f3a"), "the log starts in plaintext");
+        db.rotate_encryption_key(1, [0x42u8; 32]).unwrap();
+        assert!(
+            !on_disk("queued-before-tde-7f3a"),
+            "records queued before TDE was enabled must be sealed"
+        );
+        mesh.stream()
+            .enqueue_local_spans(&[named("queued-after-tde-9c1d")])
+            .unwrap();
+        assert!(!on_disk("queued-after-tde-9c1d"), "later records must be sealed");
+        assert_eq!(mesh.stream().enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+        assert_eq!(queued_records(mesh.stream(), &eu).len(), 2);
+
+        // A restart opens the sealed log under the database key ring and rebuilds the batch.
+        let restarted = WanReplicationStream::new(
+            Arc::clone(&db),
+            tra85_registry(&us, &eu),
+            cfg(),
+        )
+        .unwrap();
+        restarted.register_peer(eu.clone()).unwrap();
+        let names: Vec<String> = queued_records(&restarted, &eu)
+            .into_iter()
+            .filter_map(|r| match r.op {
+                WanRecordOp::SpanUpsert { span } => Some(span.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["queued-before-tde-7f3a", "queued-after-tde-9c1d"]);
+        drop(restarted);
+        drop(mesh);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const LWW_FEED_FAIL_CHILD_DIR_ENV: &str = "TDB_WAN_LWW_FEED_FAIL_CHILD_DIR";
+
+    /// Child process of [`committed_lww_versions_are_queued_when_a_later_step_fails`]. Run
+    /// directly by the test harness, it does nothing.
+    #[test]
+    fn lww_feed_fail_child() {
+        let Some(dir) = std::env::var_os(LWW_FEED_FAIL_CHILD_DIR_ENV) else {
+            return;
+        };
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(PathBuf::from(dir))).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let mesh = wan_mesh_for(&db, &us, &eu, WanStreamConfig::new(us.clone()));
+        let count = || mesh.stream().outbound_log_stats().unwrap().1 - 1;
+        // v1 reaches a flushed segment without being queued (shard imports are not queued).
+        let v1 = tra85_span(1, false);
+        db.ingest_spans_dedup(vec![v1.clone()]).unwrap();
+        db.flush().unwrap();
+        assert_eq!(count(), 0);
+        // v2 is committed, then the removal of v1's segment row fails once.
+        let mut v2 = v1.clone();
+        v2.attributes.insert("_version".into(), JsonValue::Int(2));
+        v2.name = "v2".into();
+        assert!(
+            db.ingest_spans_lww(vec![v2]).is_err(),
+            "the injected delete failure is returned"
+        );
+        assert_eq!(count(), 1, "the committed version must still be queued for peers");
+        assert_eq!(mesh.stream().enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+        let recs = queued_records(mesh.stream(), &eu);
+        assert_eq!(recs.len(), 1);
+        match &recs[0].op {
+            WanRecordOp::SpanUpsert { span } => assert_eq!(span.name, "v2"),
+            other => panic!("expected the v2 upsert, got {other:?}"),
+        }
+        drop(mesh);
+        drop(db);
+    }
+
+    /// A versioned write whose new version is committed but whose cleanup of the older copy
+    /// fails returns the error, and the committed version still reaches the outbound log. A
+    /// retry of the same version is skipped as a duplicate, so it would never be queued.
+    #[test]
+    fn committed_lww_versions_are_queued_when_a_later_step_fails() {
+        let dir = tra85_dir("lww_feed_fail");
+        let exact = match module_path!().split_once("::") {
+            Some((_, module)) => format!("{module}::lww_feed_fail_child"),
+            None => "lww_feed_fail_child".to_string(),
+        };
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+            .env(LWW_FEED_FAIL_CHILD_DIR_ENV, &dir)
+            .env(crate::fault_hooks::FAIL_ONCE_AT_ENV, "lww_segment_delete")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success()
+                && stderr.contains("fail point 'lww_segment_delete' reached")
+                && stdout.contains("1 passed"),
+            "the child must reach the fail point and pass; status {:?}, stdout: {stdout}, stderr: {stderr}",
+            out.status
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Seeded runs of interleaved local changes and peer records (upserts and deletes): a stream
+    /// whose conflict table holds 2 entries converges to the same rows as one that never evicts.
+    #[test]
+    fn evicting_conflict_entries_does_not_change_the_converged_rows() {
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        for seed in 1..=12u64 {
+            let dirs = [tra85_dir("evict_small"), tra85_dir("evict_unbounded")];
+            let setups: Vec<(Arc<TrajectDb>, WanReplicationStream)> = dirs
+                .iter()
+                .zip([2usize, usize::MAX])
+                .map(|(dir, cap)| {
+                    let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir)).unwrap());
+                    let cfg = WanStreamConfig::new(us.clone()).with_max_conflict_entries(cap);
+                    let stream =
+                        WanReplicationStream::new(Arc::clone(&db), tra85_registry(&us, &eu), cfg)
+                            .unwrap();
+                    (db, stream)
+                })
+                .collect();
+            let keys: Vec<(TraceId, SpanId)> = (0..6)
+                .map(|_| (TraceId::new_random(), SpanId::new_random()))
+                .collect();
+            let base = now_unix_nanos();
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut peer_batch = 0u64;
+            for i in 0..80u64 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let (trace_id, span_id) = keys[(rng % keys.len() as u64) as usize];
+                let mut span = tra85_span(1, false);
+                span.trace_id = trace_id;
+                span.span_id = span_id;
+                span.name = format!("op-{i}");
+                if (rng >> 16) % 5 == 0 {
+                    span.attributes
+                        .insert("is_deleted".into(), JsonValue::Bool(true));
+                }
+                if (rng >> 8) % 4 == 0 {
+                    // A local change queued from the engine: storage keeps no stamp for it.
+                    for (_, stream) in &setups {
+                        stream
+                            .enqueue_local_spans(std::slice::from_ref(&span))
+                            .unwrap();
+                    }
+                    continue;
+                }
+                // A peer record older than every local change, or newer than everything so far.
+                let hlc_ts_ns = if (rng >> 8) % 4 == 1 {
+                    base - 10_000_000_000 + i * 1_000
+                } else {
+                    base + 30_000_000_000 + i * 1_000_000
+                };
+                peer_batch += 1;
+                let rec = peer_upsert(&eu, peer_batch, hlc_ts_ns, span);
+                let wire = peer_frame(&eu, &us, peer_batch, &[rec]);
+                for (_, stream) in &setups {
+                    stream.apply_incoming_frame(&wire, true).unwrap();
+                }
+            }
+            let rows = |db: &Arc<TrajectDb>| -> Vec<Option<String>> {
+                keys.iter()
+                    .map(|(t, s)| {
+                        db.get_trace_spans(t)
+                            .unwrap()
+                            .into_iter()
+                            .find(|sp| sp.span_id == *s)
+                            .map(|sp| sp.name)
+                    })
+                    .collect()
+            };
+            assert_eq!(rows(&setups[0].0), rows(&setups[1].0), "seed {seed}");
+            drop(setups);
+            for dir in dirs {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stripped_window_behind_an_unacknowledged_batch_gets_its_own_batch() {
+        let dir = tra85_dir("stripped_window");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let reg = tra85_registry(&us, &eu);
+        reg.upsert_policy(
+            GeoResidencyPolicy::strict_pinned("pinned-tenant", us.clone(), vec![us.clone()])
+                .unwrap(),
+        )
+        .unwrap();
+        let cp = dir.join("wan.twnc");
+        let cfg = || WanStreamConfig::new(us.clone()).with_checkpoint(&cp, None);
+        let pinned = || {
+            let mut sp = tra85_span(1, false);
+            sp.attributes.insert(
+                "tenant_id".into(),
+                JsonValue::String("pinned-tenant".into()),
+            );
+            sp
+        };
+        {
+            let stream =
+                WanReplicationStream::new(Arc::clone(&db), Arc::clone(&reg), cfg()).unwrap();
+            stream.register_peer(eu.clone()).unwrap();
+            stream.enqueue_local_spans(&[tra85_span(1, false)]).unwrap();
+            assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+            // While batch 1 is unacknowledged, each window of the pinned tenant's records gets
+            // a batch of its own instead of lengthening batch 1.
+            for _ in 0..3 {
+                stream.enqueue_local_spans(&[pinned()]).unwrap();
+                assert_eq!(stream.enqueue_batches_for_peer(&eu, true).unwrap(), 1);
+            }
+            let cursor = stream.outbound_cursor(&eu).unwrap().unwrap();
+            assert_eq!(cursor.inflight.len(), 4);
+            assert!(cursor.inflight.iter().all(|b| b.start_seq == b.end_seq));
+            let st = stream.state.lock().unwrap();
+            let counts: Vec<u64> = st.peers[&eu]
+                .pending_queue
+                .iter()
+                .map(|b| b.record_count)
+                .collect();
+            assert_eq!(counts, vec![1, 0, 0, 0], "no pinned record enters a batch");
+        }
+        // After a restart each range is rebuilt on its own, under its own number.
+        let stream = WanReplicationStream::new(Arc::clone(&db), Arc::clone(&reg), cfg()).unwrap();
+        stream.register_peer(eu.clone()).unwrap();
+        assert!(stream.peer_resync_reason(&eu).unwrap().is_none());
+        let cursor = stream.outbound_cursor(&eu).unwrap().unwrap();
+        assert_eq!(cursor.inflight.len(), 4);
+        assert!(cursor.inflight.iter().all(|b| b.start_seq == b.end_seq));
+        drop(stream);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_committed_local_write_succeeds_when_its_outbound_append_fails() {
+        let dir = tra85_dir("append_fail");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(dir.join("db"))).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let log_dir = dir.join("outbound");
+        let stream = WanReplicationStream::new(
+            Arc::clone(&db),
+            tra85_registry(&us, &eu),
+            WanStreamConfig::new(us.clone()).with_outbound_log_dir(&log_dir),
+        )
+        .unwrap();
+        stream.register_peer(eu.clone()).unwrap();
+        let (first, _) = stream.local_write_span(tra85_span(1, false), None).unwrap();
+        // The active segment disappears, so every later append fails.
+        fs::remove_dir_all(&log_dir).unwrap();
+        let sp = tra85_span(1, false);
+        let (stamp, _) = stream
+            .local_write_span(sp.clone(), None)
+            .expect("the span is stored locally, so the write succeeds");
+        assert!(
+            db.get_trace_spans(&sp.trace_id)
+                .unwrap()
+                .iter()
+                .any(|s| s.span_id == sp.span_id)
+        );
+        let report = stream.lag_report(&eu).unwrap().unwrap();
+        assert!(report.last_error.is_some(), "the queueing failure is reported");
+        // The LSN and clock moved past the stored write: the next write gets a new LSN.
+        let (next, _) = stream.local_write_span(tra85_span(1, false), None).unwrap();
+        assert!(stamp.lsn > first.lsn && next.lsn > stamp.lsn);
+        assert!(next > stamp);
+        drop(stream);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A stateless append, a peer batch and a span delete run side by side. The append queues
+    /// its spans for peers only after it released the view gate that the peer apply (which
+    /// holds the stream state) and the delete also take, so all three finish. The interleaving
+    /// is timing-dependent: a run that passes does not prove the lock order, but an inversion
+    /// can hang it, and the watchdog then fails the test instead of hanging it.
+    #[test]
+    fn stateless_append_peer_apply_and_span_delete_finish_side_by_side() {
+        let dir = tra85_dir("stateless_race");
+        let store: Arc<dyn crate::storage::object_store::ObjectStore> =
+            Arc::new(crate::storage::object_store::InMemoryObjectStore::new());
+        let db = Arc::new(
+            TrajectDb::open_stateless_s3(
+                store,
+                crate::storage::stateless_ingest::StatelessS3Config::new("wan-race", &dir),
+                None,
+            )
+            .unwrap(),
+        );
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let mesh = wan_mesh_for(&db, &us, &eu, WanStreamConfig::new(us.clone()));
+        const ROUNDS: u64 = 40;
+        let (tx, rx) = mpsc::channel::<&'static str>();
+        let mut workers = Vec::new();
+        {
+            let (db, tx) = (Arc::clone(&db), tx.clone());
+            workers.push(thread::spawn(move || {
+                for _ in 0..ROUNDS {
+                    db.ingest_spans(vec![tra85_span(1, false)]).unwrap();
+                }
+                let _ = tx.send("stateless append");
+            }));
+        }
+        {
+            let (stream, tx) = (Arc::clone(mesh.stream()), tx.clone());
+            let (us, eu) = (us.clone(), eu.clone());
+            workers.push(thread::spawn(move || {
+                for seq in 1..=ROUNDS {
+                    let ts = now_unix_nanos().saturating_sub(1_000_000_000);
+                    let rec = peer_upsert(&eu, seq, ts, tra85_span(1, false));
+                    stream
+                        .apply_incoming_frame(&peer_frame(&eu, &us, seq, &[rec]), true)
+                        .unwrap();
+                }
+                let _ = tx.send("peer apply");
+            }));
+        }
+        {
+            let (db, tx) = (Arc::clone(&db), tx.clone());
+            workers.push(thread::spawn(move || {
+                for _ in 0..ROUNDS {
+                    db.query("DELETE FROM spans WHERE user_id = 'erased-user'")
+                        .unwrap();
+                }
+                let _ = tx.send("span delete");
+            }));
+        }
+        drop(tx);
+        for _ in 0..workers.len() {
+            assert!(
+                rx.recv_timeout(Duration::from_secs(120)).is_ok(),
+                "a writer failed or did not finish within 120 s (lock-order deadlock between the WAN stream and the engine?)"
+            );
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(
+            mesh.stream().outbound_log_stats().unwrap().1 - 1,
+            ROUNDS,
+            "every stateless append is queued for the peer, and no peer record is queued back"
+        );
+        drop(mesh);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }

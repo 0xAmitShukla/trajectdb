@@ -15,8 +15,8 @@ use trajectdb::model::eval::{EvalScore, ScoreSource};
 use trajectdb::model::ids::{SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::storage::custom_tables::{
-    check_owner_access, is_reserved_table_name, CustomColDef, CustomColType, CustomRow,
-    CustomTableEngine, CustomTableSchema, CustomTableStore,
+    check_owner_access, is_reserved_table_name, CompactionOptions, CustomColDef, CustomColType,
+    CustomRow, CustomTableEngine, CustomTableSchema, CustomTableStore,
 };
 use trajectdb::storage::dictionaries::{
     DictKey, DictValue, DictionaryAttrDef, DictionaryAttrType, DictionaryDef, DictionaryLayout,
@@ -923,11 +923,33 @@ fn test_custom_tables_replacing_mergetree_lww_tombstones_delete_compact_and_cras
             .unwrap();
         assert_eq!(tr3.get("name").and_then(|v| v.as_str()), Some("v30-second"));
 
-        // 2. Compact table: merges WAL + purges duplicates & tombstones!
+        // 2. Compact table: merges WAL + purges superseded versions. As in ClickHouse, the
+        // winning delete row of "tr-2" is kept so a late lower version cannot revive the key;
+        // FINAL still hides it.
         let report = store.compact_table("tracer_trace").unwrap();
         assert_eq!(report.rows_before, 7);
+        assert_eq!(report.rows_after, 3);
+        assert_eq!(report.tombstones_purged, 0);
+        assert_eq!(report.delete_rows_kept, 1);
+        assert_eq!(report.delete_rows_purged, 0);
+        assert_eq!(report.versions_collapsed, 4);
+        assert_eq!(store.scan_rows("tracer_trace", false).unwrap().len(), 3);
+        assert_eq!(store.scan_rows("tracer_trace", true).unwrap().len(), 2);
+        // A late lower-version live row for the deleted key stays hidden under FINAL.
+        store
+            .insert_rows("tracer_trace", vec![make_trace_row("tr-2", "v40-late", 40, 0)])
+            .unwrap();
+        assert_eq!(store.scan_rows("tracer_trace", true).unwrap().len(), 2);
+
+        // `OPTIMIZE ... FINAL CLEANUP` drops the delete row and every version beneath it.
+        let report = store
+            .compact_table_with("tracer_trace", CompactionOptions::for_current_context(true))
+            .unwrap();
+        assert_eq!(report.rows_before, 4);
         assert_eq!(report.rows_after, 2);
         assert_eq!(report.tombstones_purged, 1);
+        assert_eq!(report.delete_rows_purged, 1);
+        assert_eq!(report.delete_rows_kept, 0);
         assert_eq!(store.scan_rows("tracer_trace", false).unwrap().len(), 2);
 
         // 3. ALTER TABLE DELETE WHERE on custom table (must delete all versions of matching key!)

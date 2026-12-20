@@ -218,7 +218,7 @@ fn test_rl_bitemporal_memory_robotics_and_bitrot_scrubber() {
     assert_eq!(db.query("SELECT * FROM rl_signals").unwrap().rows.len(), 7);
 
     // =========================================================================
-    // 2. BI-TEMPORAL 4-TIER COGNITIVE AGENT MEMORY (TIME-TRAVEL RECALL AS OF!)
+    // 2. BI-TEMPORAL SIX-TIER COGNITIVE AGENT MEMORY (TIME-TRAVEL RECALL AS OF)
     // =========================================================================
     let mem_v1 = MemoryRecord {
         memory_id: "mem_editor_v1".into(),
