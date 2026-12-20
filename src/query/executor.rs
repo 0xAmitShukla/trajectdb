@@ -4914,14 +4914,16 @@ pub(crate) fn execute_statement_inner(
                     crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
                 ) && let Some(ref scope) = dict_access
                 {
+                    let ob_ctx = DictPrecheckCtx {
+                        scope,
+                        mode: DictPrecheckMode::SelectUpfront,
+                        dialect: crate::query::lexer::SqlDialect::Standard,
+                        depth: 0,
+                        pending_prepared: None,
+                    };
                     for ob in &order_by {
                         if let Some(ref e) = ob.expr {
-                            authorize_expr_dict_reads_with_mode(
-                                db,
-                                e,
-                                scope,
-                                DictPrecheckMode::SelectUpfront,
-                            )?;
+                            authorize_expr_dict_reads_with_ctx(db, e, &ob_ctx)?;
                         }
                     }
                 }
