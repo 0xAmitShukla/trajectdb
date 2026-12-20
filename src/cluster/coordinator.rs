@@ -31898,9 +31898,20 @@ fn handle_cluster_rebalance(
         );
     }
 
+    // Polling-only external Raft mode (`--raft-endpoints` without an embedded Raft control
+    // plane) cannot safely run live rebalance until duplicate rows left across shards are fixed;
+    // refuse with HTTP 400 before touching any shard or migration state (matches v1.12.0).
+    if !state.raft_http_endpoints.is_empty() && state.control_plane.is_none() {
+        return HttpResponse::error_json(
+            400,
+            "live rebalance is disabled in polling-only Raft mode; run rebalance on a coordinator with an embedded Raft control plane so all sibling coordinators converge atomically",
+        );
+    }
+
     // TRA-66: Refuse live rebalance when multiple coordinators run WITHOUT a Raft control plane
     // (sibling coordinators cannot converge atomically; pruning sources would cause silent data loss).
-    // External Raft StatefulSet mode (`--raft-endpoints`) IS supported via `POST /propose`.
+    // External Raft StatefulSet mode (`--raft-endpoints` without embedded `control_plane`) is
+    // refused above with HTTP 400.
     if state.control_plane.is_none()
         && state.raft_http_endpoints.is_empty()
         && state.coordinator_replicas > 1
@@ -38456,6 +38467,100 @@ mod tests {
         let aborted = handle_cluster_rebalance_abort(st, &[]);
         assert_eq!(aborted.status, 200);
         assert!(matches!(phase_of(st), Some(RebalancePhase::Aborted(_))));
+        drop(coord);
+    }
+
+    /// Polling-only external-Raft mode (`--raft-endpoints` without an embedded Raft control
+    /// plane) must refuse live rebalance with HTTP 400 before touching any shard, proposal
+    /// endpoint, or migration state (matching v1.12.0).
+    #[test]
+    fn test_rebalance_refused_in_external_raft_mode() {
+        let (src_addr, src_seen) = spawn_recording_json_http("{}".to_string());
+        let (target_addr, target_seen) = spawn_recording_json_http("{}".to_string());
+        let (raft_addr, raft_seen) = spawn_recording_json_http(format!(
+            r#"{{"epoch":1,"shards":{{"0":["http://{src_addr}"]}},"metadata":{{}}}}"#
+        ));
+        let ring = parse_shard_spec(&format!("0=http://{src_addr}")).unwrap();
+        let mut cfg = CoordinatorConfig::new("127.0.0.1:0");
+        cfg.raft_http_endpoints = vec![format!("http://{raft_addr}")];
+        cfg.shard_connect_timeout_ms = 200;
+        let coord = spawn_coordinator_with_config(ring.clone(), cfg).unwrap();
+        let st: &CoordinatorState = coord.state();
+
+        let fwd_hdrs = vec![("x-test-caller".to_string(), "1".to_string())];
+        for prune_source in [true, false] {
+            let req = HttpRequest {
+                method: "POST".into(),
+                path: "/api/v1/cluster/rebalance".into(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: format!(
+                    r#"{{"shard_id":3,"endpoints":["http://{target_addr}"],"prune_source":{prune_source}}}"#
+                )
+                .into_bytes(),
+            };
+            let resp = handle_cluster_rebalance(st, &req, &fwd_hdrs);
+            assert_eq!(resp.status, 400, "prune_source={prune_source}");
+            let body = String::from_utf8_lossy(&resp.body);
+            assert!(
+                body.contains("live rebalance is disabled in polling-only Raft mode"),
+                "unexpected 400 body: {body}"
+            );
+        }
+
+        // Also refuse resuming an in-flight post-cutover migration via the HTTP handler.
+        // Hold the roll-forward latch so the background worker leaves this synthetic migration alone.
+        st.roll_forward_in_progress.store(true, Ordering::Release);
+        let mut target_ring = ring;
+        target_ring.add_shard(3, vec![format!("http://{target_addr}")]);
+        let mut m = ActiveMigration::new(3, vec![format!("http://{target_addr}")], target_ring);
+        m.phase = RebalancePhase::Pruning;
+        *st.active_migration.write().unwrap() = Some(m);
+        let resume_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/cluster/rebalance".into(),
+            query: String::new(),
+            headers: HashMap::new(),
+            body: format!(r#"{{"shard_id":3,"endpoints":["http://{target_addr}"]}}"#).into_bytes(),
+        };
+        let resume_resp = handle_cluster_rebalance(st, &resume_req, &fwd_hdrs);
+        *st.active_migration.write().unwrap() = None;
+        st.roll_forward_in_progress.store(false, Ordering::Release);
+        assert_eq!(resume_resp.status, 400);
+        let resume_body = String::from_utf8_lossy(&resume_resp.body);
+        assert!(
+            resume_body.contains("live rebalance is disabled in polling-only Raft mode"),
+            "unexpected resume 400 body: {resume_body}"
+        );
+
+        assert!(st.roll_forward_hdrs.read().unwrap().is_empty());
+        assert_eq!(
+            st.ring
+                .read()
+                .unwrap()
+                .all_shards()
+                .iter()
+                .map(|s| s.shard_id)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert!(
+            !src_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains("/api/v1/internal/shard/")),
+            "refused rebalance must not call source shard rebalance endpoints"
+        );
+        assert!(target_seen.lock().unwrap().is_empty());
+        assert!(
+            !raft_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.starts_with("POST /propose")),
+            "refused rebalance must not propose to Raft"
+        );
         drop(coord);
     }
 

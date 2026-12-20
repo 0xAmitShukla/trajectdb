@@ -220,6 +220,7 @@ fn ingest_n_spans(addr: &str, n: u64, prefix: &str) {
 }
 
 #[test]
+#[ignore = "external-Raft live rebalance temporarily disabled with HTTP 400 (matches v1.12.0) until duplicate rows are fixed"]
 fn test_tra66_1_external_raft_endpoints_rebalance_converges_and_survives_restart() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let dir = make_temp_dir("ext_raft");
@@ -675,6 +676,105 @@ fn test_tra66_4_raft_control_plane_with_multi_raft_shards_refuses_rebalance() {
 
     drop(_coord);
     drop(_s0);
+    drop(_raft);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_external_raft_endpoints_rebalance_returns_400_without_modifying_ring() {
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("ext_raft_refuse_400");
+
+    let raft_rpc_addr = format!("127.0.0.1:{}", free_port());
+    let raft_http_addr = format!("127.0.0.1:{}", free_port());
+    let _raft = ChildGuard(
+        Command::new(bin)
+            .args([
+                "raft",
+                "--id",
+                "1",
+                "--bind",
+                &raft_rpc_addr,
+                "--health-bind",
+                &raft_http_addr,
+                "--data",
+                dir.join("raft1").to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn raft"),
+    );
+    wait_ready(&raft_http_addr, "/readyz", Duration::from_secs(15));
+
+    let mut shard_guards = Vec::new();
+    let mut shard_urls = Vec::new();
+    for s in 0..2 {
+        let addr = format!("127.0.0.1:{}", free_port());
+        shard_guards.push(ChildGuard(
+            Command::new(bin)
+                .args([
+                    "serve",
+                    "--bind",
+                    &addr,
+                    "--data",
+                    dir.join(format!("shard_{s}")).to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn shard"),
+        ));
+        wait_ready(&addr, "/health", Duration::from_secs(15));
+        shard_urls.push(format!("http://{addr}"));
+    }
+
+    let coord_addr = format!("127.0.0.1:{}", free_port());
+    let raft_ep_url = format!("http://{raft_http_addr}");
+    let mut _coord = ChildGuard(
+        Command::new(bin)
+            .args([
+                "coordinator",
+                "--bind",
+                &coord_addr,
+                "--shards",
+                &shard_urls[0],
+                "--raft-endpoints",
+                &raft_ep_url,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn coordinator"),
+    );
+    wait_ready(&coord_addr, "/health", Duration::from_secs(15));
+    assert_own_coordinator(&mut _coord, &coord_addr, &shard_urls);
+
+    ingest_n_spans(&coord_addr, 10, "ext_raft_refuse");
+    assert_eq!(query_span_count(&coord_addr), 10);
+
+    let rebal_body = format!(r#"{{"shard_id":3,"endpoints":["{}"]}}"#, shard_urls[1]);
+    let (st, body) = http_request(&coord_addr, "POST", "/api/v1/cluster/rebalance", &rebal_body);
+    assert_eq!(
+        st, 400,
+        "external-Raft rebalance must return HTTP 400 (got {st}: {body})"
+    );
+    assert!(
+        body.contains("live rebalance is disabled in polling-only Raft mode"),
+        "expected polling-only Raft refusal message, got: {body}"
+    );
+    assert!(
+        !topology_has_shard(&coord_addr, 3),
+        "refused rebalance must not register shard 3"
+    );
+    assert_eq!(
+        query_span_count(&coord_addr),
+        10,
+        "refused rebalance must leave span count unchanged"
+    );
+
+    drop(_coord);
+    drop(shard_guards);
     drop(_raft);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1206,6 +1306,7 @@ fn shard_local_span_count(addr: &str) -> u64 {
 /// the retained source exclusions it reads from the Raft catalog. Both coordinators must count
 /// each span exactly once after the rebalance, and again after both restart with identical flags.
 #[test]
+#[ignore = "external-Raft live rebalance temporarily disabled with HTTP 400 (matches v1.12.0) until duplicate rows are fixed"]
 fn test_tra66_8_external_raft_prune_source_false_counts_once_on_siblings_and_after_restart() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let dir = make_temp_dir("ext_raft_keep_sources");
@@ -1857,6 +1958,7 @@ fn tls_get(addr: &str, tls: &TlsClientConfig, path: &str) -> Result<(u16, String
 /// `RegisterShard` through that mTLS `/propose`, the sibling converges through mTLS `/topology`,
 /// both survive a restart with exact counts, and a client without a certificate is not served.
 #[test]
+#[ignore = "external-Raft live rebalance temporarily disabled with HTTP 400 (matches v1.12.0) until duplicate rows are fixed"]
 fn test_tra66_10_external_raft_mtls_propose_commits_and_siblings_converge() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let dir = make_temp_dir("ext_raft_mtls");
