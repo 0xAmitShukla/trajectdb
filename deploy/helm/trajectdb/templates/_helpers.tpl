@@ -158,14 +158,16 @@ true
 {{- define "trajectdb.validateMeshTls" -}}
 {{- if .Values.tls.enabled -}}
 {{- $perPod := eq (include "trajectdb.meshTlsPerPod" .) "true" -}}
+{{- $meshTls := .Values.meshTls | default dict -}}
+{{- $csi := $meshTls.csi | default dict -}}
 {{- $useCsi := false -}}
-{{- if and $perPod .Values.meshTls .Values.meshTls.csi (hasKey .Values.meshTls.csi "enabled") (not (kindIs "invalid" .Values.meshTls.csi.enabled)) -}}
-{{- $useCsi = .Values.meshTls.csi.enabled -}}
+{{- if and $perPod (hasKey $csi "enabled") (not (kindIs "invalid" $csi.enabled)) -}}
+{{- $useCsi = $csi.enabled -}}
 {{- end -}}
-{{- $shardSecret := trim (default "" (and .Values.meshTls .Values.meshTls.existingSecret)) -}}
-{{- $coordSecret := trim (default "" (and .Values.meshTls .Values.meshTls.coordinatorSecret)) -}}
-{{- $readersSecret := trim (default "" (and .Values.meshTls .Values.meshTls.readersSecret)) -}}
-{{- $backupSecret := trim (default "" (and .Values.meshTls .Values.meshTls.backupVerifySecret)) -}}
+{{- $shardSecret := trim (default "" $meshTls.existingSecret) -}}
+{{- $coordSecret := trim (default "" $meshTls.coordinatorSecret) -}}
+{{- $readersSecret := trim (default "" $meshTls.readersSecret) -}}
+{{- $backupSecret := trim (default "" $meshTls.backupVerifySecret) -}}
 {{- if and (not $useCsi) (empty $shardSecret) -}}
 {{- fail "tls.enabled=true without meshTls.csi.enabled=true requires a non-empty meshTls.existingSecret" -}}
 {{- end -}}

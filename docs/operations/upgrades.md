@@ -113,7 +113,7 @@ In v1.12.0, the Helm chart defined only `meshTls.existingSecret` (`trajectdb-mes
 On `helm upgrade`:
 
 - **With `--reuse-values` from v1.12.0 (`multiRaft.enabled=false`).** Because `meshTls.perPodCerts` and the role Secrets are unset in v1.12.0 release values, the chart keeps `perPodCerts=false` and falls back to `meshTls.existingSecret` for shards, coordinators, readers and backup verification.
-- **Without `--reuse-values` (live Secret check).** When `tls.enabled=true` and `meshTls.csi.enabled=false`, the chart checks the live cluster during `helm upgrade` and aborts before mutating workloads if `meshTls.existingSecret` holds `tls.crt`/`tls.key` without `<release>-shard-0.crt` and `<release>-shard-0.key` (while `meshTls.perPodCerts=true`), or if an enabled dedicated role Secret is missing. Note that `helm template` and `--dry-run=client` do not query the cluster; run `helm upgrade --dry-run=server` (or `helm diff`) to exercise this guard before applying.
+- **Without `--reuse-values` (live Secret check).** When `tls.enabled=true` and `meshTls.csi.enabled=false`, the chart checks the live cluster during `helm upgrade` and aborts before mutating workloads if `meshTls.existingSecret` holds `tls.crt`/`tls.key` without `<release>-shard-0.crt` and `<release>-shard-0.key` (while `meshTls.perPodCerts=true`), or if an enabled dedicated role Secret is missing. Note that `helm template` and `--dry-run=client` do not query the cluster; run `helm upgrade --dry-run=server` to exercise this guard before applying.
 - **Staying on the v1.12.0 shared leaf (`multiRaft.enabled=false` only).** Pass:
 
 <!-- illustrative -->
