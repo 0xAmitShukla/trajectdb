@@ -20452,7 +20452,7 @@ mod tests {
                                     write_test_pg_msg(
                                         &mut s,
                                         b'd',
-                                        &test_pg_xlog(0x1130, 0x1140, &[b'E']),
+                                        &test_pg_xlog(0x1130, 0x1140, b"E"),
                                     );
                                     // Wait until Relation(2001) checked live catalog while uncommitted.
                                     let wait_start = Instant::now();
@@ -20565,6 +20565,15 @@ mod tests {
                                     write_test_pg_msg(&mut s, b'd', &test_pg_keepalive(0x1350, true));
                                     std::thread::sleep(Duration::from_millis(150));
                                     write_test_pg_msg(&mut s, b'c', &[]);
+                                    let _ = s.flush();
+                                    let _ = s.shutdown(std::net::Shutdown::Write);
+                                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                                    let mut drain = [0u8; 256];
+                                    while let Ok(n) = s.read(&mut drain) {
+                                        if n == 0 {
+                                            break;
+                                        }
+                                    }
                                     break;
                                 } else if sql.starts_with("LOCK TABLE ") {
                                     if sql.contains("s_stream") && cur_phase < 1 {
@@ -21012,7 +21021,7 @@ mod tests {
                                     write_test_pg_msg(
                                         &mut s,
                                         b'd',
-                                        &test_pg_xlog(0x2150, 0x2160, &[b'E']),
+                                        &test_pg_xlog(0x2150, 0x2160, b"E"),
                                     );
                                     let wait_start = Instant::now();
                                     while checks_w.load(Ordering::Acquire) < 2
@@ -21029,6 +21038,15 @@ mod tests {
                                     write_test_pg_msg(&mut s, b'd', &test_pg_keepalive(0x2180, true));
                                     std::thread::sleep(Duration::from_millis(150));
                                     write_test_pg_msg(&mut s, b'c', &[]);
+                                    let _ = s.flush();
+                                    let _ = s.shutdown(std::net::Shutdown::Write);
+                                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                                    let mut drain = [0u8; 256];
+                                    while let Ok(n) = s.read(&mut drain) {
+                                        if n == 0 {
+                                            break;
+                                        }
+                                    }
                                     break;
                                 } else if sql.starts_with("LOCK TABLE ") {
                                     if !is_committed {
