@@ -309,6 +309,7 @@ The following [constructor expressions](https://github.com/future-agi/trajectdb/
 | `--oidc-write-roles` | value | `TRAJECTDB_OIDC_WRITE_ROLES` | Unset |
 | `--pg-bind` | value | `TRAJECTDB_PG_BIND` | Unset |
 | `--pg-max-conns` | value | `TRAJECTDB_PG_MAX_CONNS` | 256 connections |
+| `--raft-peer-token` | value | `TRAJECTDB_RAFT_PEER_TOKEN` | Unset |
 | `--rate-limit-rps` | value | `TRAJECTDB_RATE_LIMIT_RPS` | Off |
 | `--region-id` | value | `TRAJECTDB_REGION_ID` | Unset |
 | `--run-crypto-post` | switch | `TRAJECTDB_RUN_CRYPTO_POST` | Off |

@@ -1633,6 +1633,7 @@ fn print_reader_usage() {
            --lake-local-root DIR                Allow Parquet/Iceberg reads under DIR (repeatable, TRAJECTDB_LAKE_LOCAL_ROOTS)\n\
            --lake-mount BUCKET[=URI]            Mount s3://B or gs://B at its provider, an http(s):// endpoint or a file:/// directory (repeatable, TRAJECTDB_LAKE_MOUNTS)\n\
            --node-id ID                         Reader pod/node identifier (env: TRAJECTDB_NODE_ID / POD_NAME)\n\
+           --raft-peer-token TOKEN              Shared secret for internal coordinator-to-reader auth (env: TRAJECTDB_RAFT_PEER_TOKEN)\n\
            --bind HOST:PORT                     HTTP/ClickHouse read bind address (env: TRAJECTDB_BIND)\n\
            --health-bind HOST:PORT              Plaintext /healthz,/readyz,/metrics probe bind (env: TRAJECTDB_HEALTH_BIND)\n\
            --clickhouse-tcp-port PORT           ClickHouse Native TCP protocol port, 0=disabled (env: TRAJECTDB_CLICKHOUSE_TCP_PORT)\n\
@@ -4348,6 +4349,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     http_cfg.prebound_health = early_health.clone();
     http_cfg.workers = workers;
     http_cfg.tls = tls.clone();
+    http_cfg.internal_peer_token = mr_peer_token.clone();
     http_cfg.cors_allow_origins = cors_allow_origins;
     http_cfg.rate_limit_rps = parsed
         .val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS")
@@ -4812,6 +4814,7 @@ fn cmd_reader(args: &[String]) -> Result<()> {
             "--block-cache-bytes",
             "--manifest-poll-ms",
             "--sync-interval-secs",
+            "--raft-peer-token",
             "--max-query-ms",
             "--max-query-memory-mb",
             "--rate-limit-rps",
@@ -5241,6 +5244,19 @@ fn cmd_reader(args: &[String]) -> Result<()> {
     http_cfg.health_bind_addr = None;
     http_cfg.workers = workers;
     http_cfg.tls = tls.clone();
+    http_cfg.internal_peer_token =
+        match parsed.val_or_env("--raft-peer-token", "TRAJECTDB_RAFT_PEER_TOKEN") {
+            Some(raw) => {
+                if raw.contains('\r') || raw.contains('\n') {
+                    return Err(DbError::InvalidArgument(
+                        "invalid --raft-peer-token / TRAJECTDB_RAFT_PEER_TOKEN: CR/LF control characters are forbidden".into(),
+                    ));
+                }
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() { None } else { Some(trimmed) }
+            }
+            None => None,
+        };
     http_cfg.cors_allow_origins = cors_allow_origins;
     http_cfg.rate_limit_rps = parsed
         .val_or_env("--rate-limit-rps", "TRAJECTDB_RATE_LIMIT_RPS")
@@ -5798,24 +5814,25 @@ fn cmd_coordinator(args: &[String]) -> Result<()> {
         );
         cfg.state_dir = Some(fallback);
     }
+    let coord_peer_token =
+        match parsed.val_or_env("--raft-peer-token", "TRAJECTDB_RAFT_PEER_TOKEN") {
+            Some(raw) => {
+                if raw.contains('\r') || raw.contains('\n') {
+                    return Err(DbError::InvalidArgument(
+                        "invalid --raft-peer-token / TRAJECTDB_RAFT_PEER_TOKEN: CR/LF control characters are forbidden".into(),
+                    ));
+                }
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() { None } else { Some(trimmed) }
+            }
+            None => None,
+        };
+    cfg.internal_peer_token = coord_peer_token.clone();
     if let Some(mr_map) = multi_raft_shards {
         let mr_sni = parsed
             .val_or_env("--multi-raft-sni", "TRAJECTDB_MULTI_RAFT_SNI")
             .or_else(|| parsed.val_or_env("--raft-sni", "TRAJECTDB_RAFT_SNI"))
             .unwrap_or_else(|| "localhost".into());
-        let coord_peer_token =
-            match parsed.val_or_env("--raft-peer-token", "TRAJECTDB_RAFT_PEER_TOKEN") {
-                Some(raw) => {
-                    if raw.contains('\r') || raw.contains('\n') {
-                        return Err(DbError::InvalidArgument(
-                            "invalid --raft-peer-token / TRAJECTDB_RAFT_PEER_TOKEN: CR/LF control characters are forbidden".into(),
-                        ));
-                    }
-                    let trimmed = raw.trim().to_string();
-                    if trimmed.is_empty() { None } else { Some(trimmed) }
-                }
-                None => None,
-            };
         let mut router = ShardLeaderRouter::with_replicas(mr_map, shard_tls.clone(), mr_sni);
         if let Some(tok) = coord_peer_token {
             router = router.with_peer_auth_token(Some(tok));

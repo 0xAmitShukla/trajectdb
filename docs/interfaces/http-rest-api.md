@@ -341,6 +341,7 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `DELETE` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs` | Write |
 | `POST` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs` | Write |
 | `DELETE` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs/{name}` | Write |
+| `POST` | `/api/v1/internal/dremel/query` | Read |
 | `GET` | `/api/v1/internal/shard/export` | Admin |
 | `GET` | `/api/v1/internal/shard/export_scores` | Superuser, or Admin without row-level security policies |
 | `POST` | `/api/v1/internal/shard/import` | Admin |
@@ -594,6 +595,7 @@ Experiment diff and Pareto read the scores tagged with experiments. Score files 
 | `GET` / `POST` | `/api/v1/internal/shard/{export,export_scores,import,prune_traces}` | Admin (`export_scores`: superuser, or an admin role that no row-level security policy binds) | Internal live shard rebalancing endpoints used by the Coordinator. `export_scores` returns every live score in its lossless replication form and is not filtered by row-level security. |
 | `POST` | `/api/v1/internal/shard/route_fence` | Admin | Raise the shard's [routing fence](../operations/scale-out.md#rebalance) to `{"min_route_epoch": E, "wait_ms": W}`. Requests stamped with an older `x-trajectdb-topology-epoch`, other than known reads, are then refused with HTTP 409 and error class `stale_route`. Returns `min_route_epoch` and `drained`. Not supported on Multi-Raft replicas or on stateless or read-only stores (HTTP 501). |
 | `POST` | `/api/v1/internal/shuffle` | Any valid role (RLS) | Internal distributed Arrow IPC shuffle endpoint (`table_scan`, `entity_accumulators`, `trace_entity_lookup`). |
+| `POST` | `/api/v1/internal/dremel/query` | Cluster peer (`--raft-peer-token`) or loopback/mTLS Admin, with caller RLS | Internal read-only Coordinator-to-Shard Dremel leaf SQL endpoint used for cross-shard `*Merge` partial state reduction (`__MV_STATE_MERGE__`). Multi-host clusters must configure `--raft-peer-token` (`TRAJECTDB_RAFT_PEER_TOKEN`) on coordinators, shards, and readers; without a token, non-admin callers and unauthenticated non-loopback peers are refused with HTTP 403. Refused on external coordinator listeners. |
 
 ### Coordinator epoch fence {#coordinator-epoch-fence}
 

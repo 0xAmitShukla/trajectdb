@@ -32,6 +32,8 @@ mod e2e_cluster_bench_node_metrics;
 #[cfg(feature = "full")]
 #[path = "e2e_cluster_bench_require_uncached.rs"]
 mod e2e_cluster_bench_require_uncached;
+#[path = "e2e_coordinator_distributed_agg_merge.rs"]
+mod e2e_coordinator_distributed_agg_merge;
 #[path = "e2e_mixed_version_matrix.rs"]
 mod e2e_mixed_version_matrix;
 #[path = "e2e_tra100_multiraft_auth_before_decompression.rs"]
