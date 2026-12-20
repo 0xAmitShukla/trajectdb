@@ -159,6 +159,8 @@ mod exact_rank_selection;
 mod flat_boolean_filters;
 #[path = "function_inventory.rs"]
 mod function_inventory;
+#[path = "group_by_attr_agg_memory_budget.rs"]
+mod group_by_attr_agg_memory_budget;
 #[path = "postgres_clickhouse_sql.rs"]
 mod postgres_clickhouse_sql;
 #[path = "query_atql.rs"]

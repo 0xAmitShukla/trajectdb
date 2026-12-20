@@ -75546,6 +75546,8 @@ enum VecAggAcc {
     Max(f64),
     MinInt(Option<i64>),
     MaxInt(Option<i64>),
+    MinJson(Option<Box<JsonValue>>),
+    MaxJson(Option<Box<JsonValue>>),
     Hll(Box<crate::cluster::hll::HllSketch>),
     ExactSet(Box<HashSet<TypedGroupKey>>),
     Quantile(Box<HybridQuantile>),
@@ -75566,6 +75568,8 @@ impl VecAggAcc {
             Self::Max(_) => "Max",
             Self::MinInt(_) => "MinInt",
             Self::MaxInt(_) => "MaxInt",
+            Self::MinJson(_) => "MinJson",
+            Self::MaxJson(_) => "MaxJson",
             Self::Hll(_) => "Hll",
             Self::ExactSet(_) => "ExactSet",
             Self::Quantile(_) => "Quantile",
@@ -75574,6 +75578,144 @@ impl VecAggAcc {
             Self::AnyVal(_) => "AnyVal",
             Self::AnyPayload(_) => "AnyPayload",
         }
+    }
+}
+
+#[inline]
+fn update_json_extremum(slot: &mut Option<Box<JsonValue>>, cand: JsonValue, is_max: bool) {
+    if matches!(cand, JsonValue::Null) {
+        return;
+    }
+    if let Some(cur) = slot.as_deref_mut() {
+        let ord = compare_json_total(&cand, cur);
+        let replace = if is_max {
+            ord == Ordering::Greater
+        } else {
+            ord == Ordering::Less
+        };
+        if replace {
+            *cur = cand;
+        }
+    } else {
+        *slot = Some(Box::new(cand));
+    }
+}
+
+#[inline]
+fn update_i64_extremum(slot: &mut Option<Box<JsonValue>>, cand: i64, is_max: bool) {
+    if let Some(cur) = slot.as_deref_mut() {
+        if let JsonValue::Int(cur_i) = cur {
+            if if is_max { cand > *cur_i } else { cand < *cur_i } {
+                *cur_i = cand;
+            }
+        } else {
+            let ord = compare_json_total(&JsonValue::Int(cand), cur);
+            let replace = if is_max {
+                ord == Ordering::Greater
+            } else {
+                ord == Ordering::Less
+            };
+            if replace {
+                *cur = JsonValue::Int(cand);
+            }
+        }
+    } else {
+        *slot = Some(Box::new(JsonValue::Int(cand)));
+    }
+}
+
+#[inline]
+fn update_f64_extremum(slot: &mut Option<Box<JsonValue>>, cand: f64, is_max: bool) {
+    if let Some(cur) = slot.as_deref_mut() {
+        if let JsonValue::Float(cur_f) = cur {
+            let ord = norm_f64(cand).total_cmp(&norm_f64(*cur_f));
+            let replace = if is_max {
+                ord == Ordering::Greater
+            } else {
+                ord == Ordering::Less
+            };
+            if replace {
+                *cur_f = cand;
+            }
+        } else {
+            let ord = compare_json_total(&JsonValue::Float(cand), cur);
+            let replace = if is_max {
+                ord == Ordering::Greater
+            } else {
+                ord == Ordering::Less
+            };
+            if replace {
+                *cur = JsonValue::Float(cand);
+            }
+        }
+    } else {
+        *slot = Some(Box::new(JsonValue::Float(cand)));
+    }
+}
+
+#[inline]
+fn merge_json_extremum(dst: &mut Option<Box<JsonValue>>, src: Box<JsonValue>, is_max: bool) {
+    if matches!(*src, JsonValue::Null) {
+        return;
+    }
+    if let Some(cur) = dst.as_deref() {
+        let ord = compare_json_total(&src, cur);
+        let replace = if is_max {
+            ord == Ordering::Greater
+        } else {
+            ord == Ordering::Less
+        };
+        if replace {
+            *dst = Some(src);
+        }
+    } else {
+        *dst = Some(src);
+    }
+}
+
+#[inline(always)]
+fn lookup_attr_cursor(
+    row_ids: &[u32],
+    cursor: &std::cell::Cell<usize>,
+    i: usize,
+) -> Option<usize> {
+    let target = i as u32;
+    let mut c = cursor.get();
+    let len = row_ids.len();
+    if c < len {
+        if row_ids[c] > target {
+            if c > 0 && row_ids[c - 1] >= target {
+                match row_ids.binary_search(&target) {
+                    Ok(pos) => {
+                        cursor.set(pos);
+                        Some(pos)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            while c < len && row_ids[c] < target {
+                c += 1;
+            }
+            cursor.set(c);
+            if c < len && row_ids[c] == target {
+                Some(c)
+            } else {
+                None
+            }
+        }
+    } else if len > 0 && target <= row_ids[len - 1] {
+        match row_ids.binary_search(&target) {
+            Ok(pos) => {
+                cursor.set(pos);
+                Some(pos)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
     }
 }
 
@@ -75623,6 +75765,12 @@ fn merge_vec_agg_accs<L>(
                     *dm = Some(sm);
                 }
             }
+            (Acc::MinJson(dm), Acc::MinJson(Some(sm))) => {
+                merge_json_extremum(dm, sm, false);
+            }
+            (Acc::MaxJson(dm), Acc::MaxJson(Some(sm))) => {
+                merge_json_extremum(dm, sm, true);
+            }
             (Acc::Hll(dh), Acc::Hll(sh)) => dh.merge(&sh),
             (Acc::ExactSet(ds), Acc::ExactSet(ss)) => {
                 ds.extend(*ss);
@@ -75643,6 +75791,8 @@ fn merge_vec_agg_accs<L>(
             }
             (Acc::MinInt(_), Acc::MinInt(None))
             | (Acc::MaxInt(_), Acc::MaxInt(None))
+            | (Acc::MinJson(_), Acc::MinJson(None))
+            | (Acc::MaxJson(_), Acc::MaxJson(None))
             | (Acc::SharedQuantile(_), Acc::SharedQuantile(_))
             | (Acc::AnyVal(_), Acc::AnyVal(None))
             | (Acc::AnyVal(_), Acc::AnyVal(Some(_)))
@@ -76420,16 +76570,17 @@ fn try_vectorized_span_aggregation(
                 }
                 "MIN" => {
                     let ns = parse_num_src(args.first()?, needed_attrs, col_mask)?;
-                    // Attributes may hold exact Int64 (> 2^53), strings, or mixed types;
-                    // route them to the type-preserving row path so MIN matches input type.
-                    if matches!(ns, NumSrc::Attr(_) | NumSrc::AttrSq(_)) {
+                    // Squared attribute expressions stay on the row path for exact arithmetic;
+                    // plain attributes use type-preserving MinJson accumulators so memory stays
+                    // bounded by the number of groups.
+                    if matches!(ns, NumSrc::AttrSq(_)) {
                         return None;
                     }
                     Some(LeafAggSpec::Min(ns))
                 }
                 "MAX" => {
                     let ns = parse_num_src(args.first()?, needed_attrs, col_mask)?;
-                    if matches!(ns, NumSrc::Attr(_) | NumSrc::AttrSq(_)) {
+                    if matches!(ns, NumSrc::AttrSq(_)) {
                         return None;
                     }
                     Some(LeafAggSpec::Max(ns))
@@ -77007,6 +77158,8 @@ fn try_vectorized_span_aggregation(
                     LeafAggSpec::Max(NumSrc::Core(c)) if is_vec_core_int_col(c) => {
                         Acc::MaxInt(None)
                     }
+                    LeafAggSpec::Min(NumSrc::Attr(_)) => Acc::MinJson(None),
+                    LeafAggSpec::Max(NumSrc::Attr(_)) => Acc::MaxJson(None),
                     LeafAggSpec::Min(_) => Acc::Min(f64::INFINITY),
                     LeafAggSpec::Max(_) => Acc::Max(f64::NEG_INFINITY),
                     LeafAggSpec::Quantile(_, _, false, _) | LeafAggSpec::Quantiles(_, _, false, _) => {
@@ -77508,6 +77661,16 @@ fn try_vectorized_span_aggregation(
                         *m = Some(v);
                     }
                 }
+                (Acc::MinJson(slot), LeafAggSpec::Min(NumSrc::Attr(k))) => {
+                    if let Some(v) = shredded.get(k).and_then(|c| c.get_row(i as u32)) {
+                        update_json_extremum(slot, v, false);
+                    }
+                }
+                (Acc::MaxJson(slot), LeafAggSpec::Max(NumSrc::Attr(k))) => {
+                    if let Some(v) = shredded.get(k).and_then(|c| c.get_row(i as u32)) {
+                        update_json_extremum(slot, v, true);
+                    }
+                }
                 (
                     Acc::Quantile(q),
                     LeafAggSpec::PercentileDisc(NumSrc::Core(c), _, _),
@@ -77701,6 +77864,8 @@ fn try_vectorized_span_aggregation(
                 Acc::Max(m) => SpillAcc::Max(m),
                 Acc::MinInt(m) => SpillAcc::MinJson(m.map(JsonValue::Int)),
                 Acc::MaxInt(m) => SpillAcc::MaxJson(m.map(JsonValue::Int)),
+                Acc::MinJson(m) => SpillAcc::MinJson(m.map(|b| *b)),
+                Acc::MaxJson(m) => SpillAcc::MaxJson(m.map(|b| *b)),
                 Acc::Hll(h) => SpillAcc::Hll(*h),
                 Acc::Quantile(q) => match *q {
                     HybridQuantile::ExactUnbounded(vals) => SpillAcc::ExactSamples(vals),
@@ -77749,32 +77914,26 @@ fn try_vectorized_span_aggregation(
                         Acc::Welford(Box::new(WelfordAcc { count, mean, m2 }))
                     }
                     SpillAcc::AnyVal(v, _) => Acc::AnyVal(v.map(Box::new)),
-                    SpillAcc::MinJson(v) => {
-                        if matches!(
-                            leaves[li],
-                            LeafAggSpec::Min(NumSrc::Core(ref c)) if is_vec_core_int_col(c)
-                        ) {
+                    SpillAcc::MinJson(v) => match &leaves[li] {
+                        LeafAggSpec::Min(NumSrc::Core(c)) if is_vec_core_int_col(c) => {
                             Acc::MinInt(v.and_then(|j| match j {
                                 JsonValue::Int(n) => Some(n),
                                 _ => None,
                             }))
-                        } else {
-                            Acc::Min(v.and_then(|j| j.as_f64()).unwrap_or(f64::INFINITY))
                         }
-                    }
-                    SpillAcc::MaxJson(v) => {
-                        if matches!(
-                            leaves[li],
-                            LeafAggSpec::Max(NumSrc::Core(ref c)) if is_vec_core_int_col(c)
-                        ) {
+                        LeafAggSpec::Min(NumSrc::Attr(_)) => Acc::MinJson(v.map(Box::new)),
+                        _ => Acc::Min(v.and_then(|j| j.as_f64()).unwrap_or(f64::INFINITY)),
+                    },
+                    SpillAcc::MaxJson(v) => match &leaves[li] {
+                        LeafAggSpec::Max(NumSrc::Core(c)) if is_vec_core_int_col(c) => {
                             Acc::MaxInt(v.and_then(|j| match j {
                                 JsonValue::Int(n) => Some(n),
                                 _ => None,
                             }))
-                        } else {
-                            Acc::Max(v.and_then(|j| j.as_f64()).unwrap_or(f64::NEG_INFINITY))
                         }
-                    }
+                        LeafAggSpec::Max(NumSrc::Attr(_)) => Acc::MaxJson(v.map(Box::new)),
+                        _ => Acc::Max(v.and_then(|j| j.as_f64()).unwrap_or(f64::NEG_INFINITY)),
+                    },
                 }
             })
             .collect()
@@ -78914,6 +79073,41 @@ fn try_vectorized_span_aggregation(
                     _ => None,
                 }
             }
+
+            #[inline(always)]
+            fn update_attr_extremum(
+                &self,
+                i: usize,
+                slot: &mut Option<Box<JsonValue>>,
+                is_max: bool,
+            ) {
+                match self {
+                    Self::AttrFloats {
+                        row_ids,
+                        vals,
+                        cursor,
+                    } => {
+                        if let Some(pos) = lookup_attr_cursor(row_ids, cursor, i) {
+                            update_f64_extremum(slot, vals[pos], is_max);
+                        }
+                    }
+                    Self::AttrInts {
+                        row_ids,
+                        vals,
+                        cursor,
+                    } => {
+                        if let Some(pos) = lookup_attr_cursor(row_ids, cursor, i) {
+                            update_i64_extremum(slot, vals[pos], is_max);
+                        }
+                    }
+                    Self::AttrOther(col) => {
+                        if let Some(v) = col.and_then(|c| c.get_row(i as u32)) {
+                            update_json_extremum(slot, v, is_max);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
 
         enum SegLeafBinding<'a> {
@@ -79122,6 +79316,12 @@ fn try_vectorized_span_aggregation(
                         {
                             *m = Some(v);
                         }
+                    }
+                    (Acc::MinJson(slot), LeafAggSpec::Min(_), SegLeafBinding::Num(nb, false)) => {
+                        nb.update_attr_extremum(i, slot, false);
+                    }
+                    (Acc::MaxJson(slot), LeafAggSpec::Max(_), SegLeafBinding::Num(nb, false)) => {
+                        nb.update_attr_extremum(i, slot, true);
                     }
                     (
                         Acc::Quantile(q),
@@ -84729,6 +84929,16 @@ fn try_vectorized_span_aggregation(
                         *m = Some(v);
                     }
                 }
+                (Acc::MinJson(slot), LeafAggSpec::Min(NumSrc::Attr(k))) => {
+                    if let Some(v) = get_span_attr(sp, k) {
+                        update_json_extremum(slot, v, false);
+                    }
+                }
+                (Acc::MaxJson(slot), LeafAggSpec::Max(NumSrc::Attr(k))) => {
+                    if let Some(v) = get_span_attr(sp, k) {
+                        update_json_extremum(slot, v, true);
+                    }
+                }
                 (
                     Acc::Quantile(q),
                     LeafAggSpec::PercentileDisc(NumSrc::Core(c), _, _),
@@ -84938,6 +85148,9 @@ fn try_vectorized_span_aggregation(
                     }
                     (Acc::MinInt(m), _) | (Acc::MaxInt(m), _) => {
                         m.map(JsonValue::Int).unwrap_or(JsonValue::Null)
+                    }
+                    (Acc::MinJson(v), _) | (Acc::MaxJson(v), _) => {
+                        v.as_deref().cloned().unwrap_or(JsonValue::Null)
                     }
                     (Acc::Hll(h), LeafAggSpec::ApproxUniq(_)) => {
                         JsonValue::Int(h.estimate() as i64)
@@ -85221,6 +85434,9 @@ fn try_vectorized_span_aggregation(
                 (Acc::MinInt(m), _) | (Acc::MaxInt(m), _) => {
                     m.map(JsonValue::Int).unwrap_or(JsonValue::Null)
                 }
+                (Acc::MinJson(v), _) | (Acc::MaxJson(v), _) => {
+                    v.as_deref().cloned().unwrap_or(JsonValue::Null)
+                }
                 (Acc::Hll(h), LeafAggSpec::ApproxUniq(_)) => JsonValue::Int(h.estimate() as i64),
                 (Acc::Hll(h), LeafAggSpec::HllSketch(_)) => JsonValue::String(h.to_wire_b64()),
                 (Acc::ExactSet(set), LeafAggSpec::UniqExact(_) | LeafAggSpec::UniqExactIf(_, _)) => {
@@ -85392,6 +85608,9 @@ fn try_vectorized_span_aggregation(
                 }
                 (Acc::MinInt(m), _) | (Acc::MaxInt(m), _) => {
                     m.map(JsonValue::Int).unwrap_or(JsonValue::Null)
+                }
+                (Acc::MinJson(v), _) | (Acc::MaxJson(v), _) => {
+                    v.as_deref().cloned().unwrap_or(JsonValue::Null)
                 }
                 (Acc::Hll(h), LeafAggSpec::ApproxUniq(_)) => {
                     JsonValue::Int(h.estimate() as i64)
