@@ -159,7 +159,9 @@ use crate::storage::merkle_dag::{
 };
 use crate::storage::object_store::ObjectStore;
 use crate::storage::relations::{
-    ColumnDef, ColumnStat, SecondaryIndexDef, TransactionState, UserTable,
+    ColumnDef, ColumnStat, PkKey, SecondaryIndexDef, StagedTableOverlay,
+    TransactionState, TxDeleteEntry, TxDelta, TxRowKey, TxUpdateEntry, UserTable,
+    UserTableDeltaOp, UserTableWalRecord,
 };
 use crate::storage::scrubber::{scrub_directory_with_keyring_cancellable, ScrubReport};
 use crate::storage::stateless_ingest::{StatelessS3Config, StatelessS3ServerEngine};
@@ -1514,6 +1516,9 @@ pub(crate) struct DbInner {
     pub query_log: Mutex<VecDeque<QueryLogEntry>>,
     pub active_txs: HashMap<String, TransactionState>,
     pub next_tx_id: u64,
+    /// Buffered replicated transactional `UserTableDelta` operations keyed by `tx_id`
+    /// until their matching `CommitTx` (or `RollbackTx`) arrives.
+    pub pending_replicated_user_txs: HashMap<u64, Vec<(u64, UserTableWalRecord)>>,
     pub prepared_stmts: HashMap<String, String>,
     pub table_stats: HashMap<String, Vec<ColumnStat>>,
     pub event_bus: EventBus,
@@ -4643,6 +4648,9 @@ impl TrajectDb {
         // already on disk unless that checkpoint failed. A read-only open never writes dedup
         // state.
         let alert_dedup_replay = !read_only && streaming_alerts.has_active_rules();
+        let mut pending_user_tx_deltas: HashMap<u64, Vec<(u64, UserTableWalRecord)>> =
+            HashMap::new();
+        let mut max_seen_user_tx_id: u64 = 0;
         let mut wal_entries = wal_entries.into_iter();
         while let Some(entry) = wal_entries.next() {
             match entry.record_type {
@@ -5003,14 +5011,50 @@ impl TrajectDb {
                 }
                 WalRecordType::UserTablePut => {
                     let tbl = UserTable::decode_bin(&entry.payload)?;
-                    eval_lsm.put_user_table(&tbl)?;
+                    eval_lsm.put_user_table_at_lsn(&tbl, entry.lsn, true)?;
                 }
                 WalRecordType::UserTableDrop => {
                     if entry.payload.len() >= 8 {
                         let ver = u64::from_le_bytes(entry.payload[0..8].try_into().unwrap());
                         let name = std::str::from_utf8(&entry.payload[8..])
                             .map_err(|e| DbError::Corruption(e.to_string()))?;
-                        eval_lsm.delete_user_table(name, ver)?;
+                        eval_lsm.delete_user_table_at_lsn(name, ver, entry.lsn, true)?;
+                    }
+                }
+                WalRecordType::UserTableDelta => {
+                    let rec = UserTableWalRecord::decode_bin(&entry.payload)?;
+                    max_seen_user_tx_id = max_seen_user_tx_id.max(rec.tx_id);
+                    if rec.tx_id == 0 {
+                        eval_lsm.apply_user_table_delta(
+                            &rec.op,
+                            rec.updated_ns,
+                            entry.lsn,
+                            true,
+                        )?;
+                    } else {
+                        match rec.op {
+                            UserTableDeltaOp::CommitTx => {
+                                if let Some(ops) = pending_user_tx_deltas.remove(&rec.tx_id) {
+                                    for (op_lsn, op_rec) in ops {
+                                        eval_lsm.apply_user_table_delta(
+                                            &op_rec.op,
+                                            op_rec.updated_ns,
+                                            op_lsn,
+                                            true,
+                                        )?;
+                                    }
+                                }
+                            }
+                            UserTableDeltaOp::RollbackTx => {
+                                pending_user_tx_deltas.remove(&rec.tx_id);
+                            }
+                            _ => {
+                                pending_user_tx_deltas
+                                    .entry(rec.tx_id)
+                                    .or_default()
+                                    .push((entry.lsn, rec));
+                            }
+                        }
                     }
                 }
                 WalRecordType::SecondaryIndex => {
@@ -5550,6 +5594,10 @@ impl TrajectDb {
             }
         };
         let bus_hwm_path = (!config.read_only).then_some(cdc_hwm_path);
+        let initial_next_tx_id = max_seen_user_tx_id
+            .max(wal.last_lsn())
+            .saturating_add(1)
+            .max(1);
         let inner_arc = Arc::new(RwLock::new(DbInner {
             wal_purges: Mutex::default(),
             cold_store: effective_cold_store,
@@ -5588,7 +5636,8 @@ impl TrajectDb {
                 query_cache: Mutex::new(HashMap::new()),
                 query_log: Mutex::new(VecDeque::with_capacity(256)),
                 active_txs: HashMap::new(),
-                next_tx_id: 1,
+                next_tx_id: initial_next_tx_id,
+                pending_replicated_user_txs: HashMap::new(),
                 prepared_stmts: HashMap::new(),
                 table_stats: HashMap::new(),
             event_bus: EventBus::with_persistence(2048, cdc_hwm, bus_hwm_path),
@@ -15750,7 +15799,7 @@ impl TrajectDb {
                 .inner
                 .read()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if db.eval_lsm.get_user_table(&low_name)?.is_some() {
+            if db.eval_lsm.user_table_exists(&low_name)? {
                 return Err(DbError::InvalidArgument(format!(
                     "cannot create materialized view '{name}': name conflicts with an existing user table"
                 )));
@@ -15826,7 +15875,7 @@ impl TrajectDb {
             .inner
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if db.eval_lsm.get_user_table(&low_name)?.is_some() {
+        if db.eval_lsm.user_table_exists(&low_name)? {
             return Err(DbError::InvalidArgument(format!(
                 "cannot create view '{name}': name conflicts with an existing user table"
             )));
@@ -17581,19 +17630,19 @@ impl TrajectDb {
         let Ok(db) = self.inner.read() else {
             return Vec::new();
         };
+        db.eval_lsm.all_user_table_schemas().unwrap_or_default()
+    }
+
+    /// O(1) schema-only lookup for a single relational user table (never clones rows).
+    pub fn get_user_table_schema(&self, name: &str) -> Option<Vec<(String, String)>> {
+        let Ok(db) = self.inner.read() else {
+            return None;
+        };
         db.eval_lsm
-            .all_user_tables()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|t| {
-                let cols = t
-                    .columns
-                    .into_iter()
-                    .map(|c| (c.name, c.col_type))
-                    .collect();
-                (t.name, cols)
-            })
-            .collect()
+            .get_user_table_columns(name)
+            .ok()
+            .flatten()
+            .map(|cols| cols.into_iter().map(|c| (c.name, c.col_type)).collect())
     }
 
     pub fn audit_logger(&self) -> &Arc<AuditLogger> {
@@ -18366,7 +18415,7 @@ impl TrajectDb {
         let mut db = self.inner.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let tx = db.active_txs.get_mut(session_id)
             .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
-        if !tx.staged_tables.is_empty() {
+        if tx.has_writes() {
             return Err(DbError::InvalidArgument(
                 "SET TRANSACTION READ ONLY must precede the first write".into(),
             ));
@@ -18501,7 +18550,7 @@ impl TrajectDb {
             return Ok(0);
         };
         let prev_read_only = tx.read_only;
-        if !tx.staged_tables.is_empty() && (self.read_only || prev_read_only) {
+        if tx.has_writes() && (self.read_only || prev_read_only) {
             return Err(DbError::PermissionDenied(if self.read_only {
                 "read-only replica: writes are not permitted".into()
             } else {
@@ -18509,33 +18558,530 @@ impl TrajectDb {
             }));
         }
         let mut committed = 0usize;
-        for (name, maybe_tbl) in tx.staged_tables {
-            match maybe_tbl {
-                Some(tbl) => {
-                    if db.eval_lsm.get_materialized_view(&name)?.is_some()
-                        || is_builtin_table_name(&name)
-                    {
-                        return Err(DbError::InvalidArgument(format!(
-                            "cannot commit table '{name}': conflicts with an existing materialized view or built-in table"
-                        )));
+        if tx.has_writes() {
+            let mut touched_tables: HashSet<String> = HashSet::new();
+            let mut created_tables: HashMap<String, Vec<ColumnDef>> = HashMap::new();
+            let mut dropped_tables: HashSet<String> = HashSet::new();
+            let mut truncated_tables: HashSet<String> = HashSet::new();
+            let mut next_rowid_map: HashMap<String, u64> = HashMap::new();
+            let mut added_pks: HashMap<String, HashMap<String, HashMap<PkKey, usize>>> =
+                HashMap::new();
+            let mut removed_pks: HashMap<String, HashMap<String, HashMap<PkKey, usize>>> =
+                HashMap::new();
+            let mut tx_row_pks: HashMap<(String, TxRowKey), Vec<(String, PkKey)>> =
+                HashMap::new();
+            let mut table_live_len: HashMap<String, usize> = HashMap::new();
+            let mut table_deleted_orig: HashMap<String, Vec<usize>> = HashMap::new();
+            let mut table_staged_pos: HashMap<String, HashMap<u64, usize>> = HashMap::new();
+            let mut table_ambiguous_rids: HashMap<String, HashSet<i64>> = HashMap::new();
+            let mut table_seen_rids: HashMap<String, HashSet<i64>> = HashMap::new();
+            let mut finalized: Vec<UserTableDeltaOp> = Vec::with_capacity(tx.deltas.len());
+
+            let collect_pks = |pk_cols: &[String], row: &BTreeMap<String, JsonValue>| {
+                let mut out = Vec::with_capacity(pk_cols.len());
+                for pk in pk_cols {
+                    let val = row.get(pk).unwrap_or(&JsonValue::Null);
+                    if let Some(key) = PkKey::from_json(val) {
+                        out.push((pk.clone(), key));
                     }
-                    db.wal.append(WalRecordType::UserTablePut, &tbl.encode_bin())?;
-                    db.eval_lsm.put_user_table(&tbl)?;
-                    committed += 1;
                 }
-                None => {
-                    let ver = now_unix_nanos();
-                    let mut p = Vec::with_capacity(8 + name.len());
-                    p.extend_from_slice(&ver.to_le_bytes());
-                    p.extend_from_slice(name.as_bytes());
-                    db.wal.append(WalRecordType::UserTableDrop, &p)?;
-                    db.eval_lsm.delete_user_table(&name, ver)?;
-                    committed += 1;
+                out
+            };
+
+            let dec_added = |added: &mut HashMap<String, HashMap<String, HashMap<PkKey, usize>>>,
+                             table: &str,
+                             pks: &[(String, PkKey)]| {
+                if let Some(tm) = added.get_mut(table) {
+                    for (col, key) in pks {
+                        if let Some(cm) = tm.get_mut(col)
+                            && let Some(cnt) = cm.get_mut(key)
+                        {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                    }
+                }
+            };
+
+            let inc_map = |map: &mut HashMap<String, HashMap<String, HashMap<PkKey, usize>>>,
+                           table: &str,
+                           pks: &[(String, PkKey)]| {
+                let tm = map.entry(table.to_string()).or_default();
+                for (col, key) in pks {
+                    *tm.entry(col.clone()).or_default().entry(key.clone()).or_insert(0) += 1;
+                }
+            };
+
+            let cur_pos_for_orig = |deleted_orig: &[usize], orig_idx: usize| -> usize {
+                orig_idx.saturating_sub(deleted_orig.iter().filter(|&&d| d < orig_idx).count())
+            };
+
+            for delta in tx.deltas {
+                match delta {
+                    TxDelta::CreateTable {
+                        table,
+                        columns,
+                        created_ns,
+                    } => {
+                        if db.eval_lsm.get_materialized_view(&table)?.is_some()
+                            || is_builtin_table_name(&table)
+                        {
+                            return Err(DbError::InvalidArgument(format!(
+                                "cannot commit table '{table}': conflicts with an existing materialized view or built-in table"
+                            )));
+                        }
+                        touched_tables.insert(table.clone());
+                        dropped_tables.remove(&table);
+                        truncated_tables.remove(&table);
+                        created_tables.insert(table.clone(), columns.clone());
+                        next_rowid_map.insert(table.clone(), 1);
+                        added_pks.remove(&table);
+                        removed_pks.remove(&table);
+                        tx_row_pks.retain(|(t, _), _| t != &table);
+                        table_live_len.insert(table.clone(), 0);
+                        table_deleted_orig.remove(&table);
+                        table_staged_pos.remove(&table);
+                        table_ambiguous_rids.remove(&table);
+                        table_seen_rids.remove(&table);
+                        finalized.push(UserTableDeltaOp::CreateTable {
+                            table,
+                            columns,
+                            created_ns,
+                        });
+                    }
+                    TxDelta::DropTable { table } => {
+                        touched_tables.insert(table.clone());
+                        created_tables.remove(&table);
+                        dropped_tables.insert(table.clone());
+                        truncated_tables.remove(&table);
+                        next_rowid_map.remove(&table);
+                        added_pks.remove(&table);
+                        removed_pks.remove(&table);
+                        tx_row_pks.retain(|(t, _), _| t != &table);
+                        table_live_len.remove(&table);
+                        table_deleted_orig.remove(&table);
+                        table_staged_pos.remove(&table);
+                        table_ambiguous_rids.remove(&table);
+                        table_seen_rids.remove(&table);
+                        finalized.push(UserTableDeltaOp::DropTable { table });
+                    }
+                    TxDelta::AlterAddColumn { table, column } => {
+                        touched_tables.insert(table.clone());
+                        if let Some(cols) = created_tables.get_mut(&table)
+                            && !cols.iter().any(|c| c.name == column.name)
+                        {
+                            cols.push(column.clone());
+                        }
+                        finalized.push(UserTableDeltaOp::AlterAddColumn { table, column });
+                    }
+                    TxDelta::TruncateTable { table } => {
+                        touched_tables.insert(table.clone());
+                        truncated_tables.insert(table.clone());
+                        added_pks.remove(&table);
+                        removed_pks.remove(&table);
+                        tx_row_pks.retain(|(t, _), _| t != &table);
+                        table_live_len.insert(table.clone(), 0);
+                        table_deleted_orig.remove(&table);
+                        table_staged_pos.remove(&table);
+                        table_ambiguous_rids.remove(&table);
+                        table_seen_rids.remove(&table);
+                        finalized.push(UserTableDeltaOp::TruncateTable { table });
+                    }
+                    TxDelta::InsertRows {
+                        table,
+                        rows: staged_rows,
+                        next_rowid: staged_next_rowid,
+                    } => {
+                        touched_tables.insert(table.clone());
+                        let uses_committed = !created_tables.contains_key(&table)
+                            && !dropped_tables.contains(&table);
+                        if uses_committed {
+                            if db.eval_lsm.ensure_user_table_cached(&table)?.is_none() {
+                                return Err(DbError::NotFound(format!(
+                                    "table '{table}' not found"
+                                )));
+                            }
+                        } else if dropped_tables.contains(&table) {
+                            return Err(DbError::NotFound(format!("table '{table}' not found")));
+                        }
+                        let committed = if uses_committed {
+                            db.eval_lsm.get_cached_live_user_table(&table)
+                        } else {
+                            None
+                        };
+                        let pk_cols: Vec<String> = created_tables
+                            .get(&table)
+                            .map(|cols| {
+                                cols.iter()
+                                    .filter(|c| c.primary_key)
+                                    .map(|c| c.name.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| committed.map(|c| c.pk_cols()).unwrap_or_default());
+                        let ignore_committed =
+                            !uses_committed || truncated_tables.contains(&table);
+                        let live_len = table_live_len.entry(table.clone()).or_insert_with(|| {
+                            if ignore_committed {
+                                0
+                            } else {
+                                committed.map_or(0, |c| c.table.rows.len())
+                            }
+                        });
+                        let mut cur_next = *next_rowid_map.entry(table.clone()).or_insert_with(|| {
+                            committed.map_or(1, |c| c.table.next_rowid).max(1)
+                        });
+                        cur_next = cur_next.max(staged_next_rowid);
+                        let mut out_rows = Vec::with_capacity(staged_rows.len());
+                        for (local_id, row) in staged_rows {
+                            // Never remap `_rowid`: auto-assigned rowids were reserved at stage
+                            // time and explicit `_rowid` values must append verbatim.
+                            if let Some(rid) = row.get("_rowid").and_then(|v| v.as_i64()) {
+                                let exists_in_committed = !ignore_committed
+                                    && committed.is_some_and(|c| c.rowid_index.contains_key(&rid));
+                                let exists_in_tx = !table_seen_rids
+                                    .entry(table.clone())
+                                    .or_default()
+                                    .insert(rid);
+                                if exists_in_committed || exists_in_tx {
+                                    table_ambiguous_rids
+                                        .entry(table.clone())
+                                        .or_default()
+                                        .insert(rid);
+                                }
+                                if rid >= 0 {
+                                    cur_next = cur_next.max((rid as u64).saturating_add(1));
+                                }
+                            }
+                            if !pk_cols.is_empty() {
+                                for pk in &pk_cols {
+                                    let val = row.get(pk).unwrap_or(&JsonValue::Null);
+                                    if let Some(pk_key) = PkKey::from_json(val) {
+                                        let base = if ignore_committed {
+                                            0
+                                        } else {
+                                            committed.map_or(0, |c| c.pk_count(pk, &pk_key))
+                                        };
+                                        let rem = removed_pks
+                                            .get(&table)
+                                            .and_then(|tm| tm.get(pk))
+                                            .and_then(|cm| cm.get(&pk_key))
+                                            .copied()
+                                            .unwrap_or(0);
+                                        let add = added_pks
+                                            .get(&table)
+                                            .and_then(|tm| tm.get(pk))
+                                            .and_then(|cm| cm.get(&pk_key))
+                                            .copied()
+                                            .unwrap_or(0);
+                                        if base.saturating_sub(rem).saturating_add(add) > 0 {
+                                            return Err(DbError::InvalidArgument(format!(
+                                                "UNIQUE / PRIMARY KEY constraint violated on '{table}.{pk}' = {}",
+                                                val.to_canonical_string()
+                                            )));
+                                        }
+                                    }
+                                }
+                                let pks = collect_pks(&pk_cols, &row);
+                                inc_map(&mut added_pks, &table, &pks);
+                                tx_row_pks.insert((table.clone(), TxRowKey::Staged(local_id)), pks);
+                            }
+                            table_staged_pos
+                                .entry(table.clone())
+                                .or_default()
+                                .insert(local_id, *live_len);
+                            *live_len += 1;
+                            out_rows.push(row);
+                        }
+                        next_rowid_map.insert(table.clone(), cur_next);
+                        finalized.push(UserTableDeltaOp::InsertRows {
+                            table,
+                            rows: out_rows,
+                            next_rowid: cur_next,
+                        });
+                    }
+                    TxDelta::UpdateRows { table, rows } => {
+                        touched_tables.insert(table.clone());
+                        let uses_committed = !created_tables.contains_key(&table)
+                            && !dropped_tables.contains(&table);
+                        if uses_committed {
+                            let _ = db.eval_lsm.ensure_user_table_cached(&table)?;
+                        }
+                        let committed = if uses_committed {
+                            db.eval_lsm.get_cached_live_user_table(&table)
+                        } else {
+                            None
+                        };
+                        let pk_cols: Vec<String> = created_tables
+                            .get(&table)
+                            .map(|cols| {
+                                cols.iter()
+                                    .filter(|c| c.primary_key)
+                                    .map(|c| c.name.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| committed.map(|c| c.pk_cols()).unwrap_or_default());
+                        let ignore_committed =
+                            !uses_committed || truncated_tables.contains(&table);
+                        let deleted_orig = table_deleted_orig
+                            .get(&table)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let mut out_rows: Vec<(i64, BTreeMap<String, JsonValue>)> =
+                            Vec::with_capacity(rows.len());
+                        let mut out_positions: Vec<usize> = Vec::with_capacity(rows.len());
+                        let mut need_positions = false;
+                        for upd in rows {
+                            let resolved_pos: Option<usize> = match upd.target {
+                                TxRowKey::Staged(local_id) => {
+                                    need_positions = true;
+                                    table_staged_pos
+                                        .get(&table)
+                                        .and_then(|m| m.get(&local_id).copied())
+                                }
+                                TxRowKey::CommittedPos(orig_idx) => {
+                                    need_positions = true;
+                                    Some(cur_pos_for_orig(deleted_orig, orig_idx))
+                                }
+                                TxRowKey::CommittedRowid(rid) => {
+                                    let is_ambig = table_ambiguous_rids
+                                        .get(&table)
+                                        .is_some_and(|s| s.contains(&rid))
+                                        || committed.is_some_and(|c| c.rowid_is_ambiguous(rid));
+                                    if is_ambig {
+                                        need_positions = true;
+                                    }
+                                    committed
+                                        .and_then(|c| c.rowid_unique(rid))
+                                        .map(|orig_idx| cur_pos_for_orig(deleted_orig, orig_idx))
+                                }
+                            };
+                            if let Some(new_rid) = upd.row.get("_rowid").and_then(|v| v.as_i64())
+                                && new_rid != upd.orig_rid
+                            {
+                                let exists_in_committed = !ignore_committed
+                                    && committed
+                                        .is_some_and(|c| c.rowid_index.contains_key(&new_rid));
+                                let exists_in_tx = !table_seen_rids
+                                    .entry(table.clone())
+                                    .or_default()
+                                    .insert(new_rid);
+                                if exists_in_committed || exists_in_tx {
+                                    table_ambiguous_rids
+                                        .entry(table.clone())
+                                        .or_default()
+                                        .insert(new_rid);
+                                }
+                            }
+                            if !pk_cols.is_empty() {
+                                let new_pks = collect_pks(&pk_cols, &upd.row);
+                                if let Some(prev_pks) =
+                                    tx_row_pks.get(&(table.clone(), upd.target)).cloned()
+                                {
+                                    if prev_pks != new_pks {
+                                        dec_added(&mut added_pks, &table, &prev_pks);
+                                        inc_map(&mut added_pks, &table, &new_pks);
+                                        tx_row_pks.insert((table.clone(), upd.target), new_pks);
+                                    }
+                                } else {
+                                    if !ignore_committed {
+                                        let orig_row = match upd.target {
+                                            TxRowKey::CommittedRowid(rid) => committed
+                                                .and_then(|c| c.rowid_unique(rid))
+                                                .and_then(|i| {
+                                                    committed.and_then(|c| c.table.rows.get(i))
+                                                }),
+                                            TxRowKey::CommittedPos(i) => {
+                                                committed.and_then(|c| c.table.rows.get(i))
+                                            }
+                                            TxRowKey::Staged(_) => None,
+                                        };
+                                        if let Some(orig) = orig_row {
+                                            let orig_pks = collect_pks(&pk_cols, orig);
+                                            inc_map(&mut removed_pks, &table, &orig_pks);
+                                        }
+                                    }
+                                    inc_map(&mut added_pks, &table, &new_pks);
+                                    tx_row_pks.insert((table.clone(), upd.target), new_pks);
+                                }
+                            }
+                            if let Some(p) = resolved_pos {
+                                out_positions.push(p);
+                            }
+                            out_rows.push((upd.orig_rid, upd.row));
+                        }
+                        let positions = if need_positions && out_positions.len() == out_rows.len() {
+                            Some(out_positions)
+                        } else {
+                            None
+                        };
+                        finalized.push(UserTableDeltaOp::UpdateRows {
+                            table,
+                            rows: out_rows,
+                            positions,
+                        });
+                    }
+                    TxDelta::DeleteRows { table, rows } => {
+                        touched_tables.insert(table.clone());
+                        let uses_committed = !created_tables.contains_key(&table)
+                            && !dropped_tables.contains(&table);
+                        if uses_committed {
+                            let _ = db.eval_lsm.ensure_user_table_cached(&table)?;
+                        }
+                        let committed = if uses_committed {
+                            db.eval_lsm.get_cached_live_user_table(&table)
+                        } else {
+                            None
+                        };
+                        let pk_cols: Vec<String> = created_tables
+                            .get(&table)
+                            .map(|cols| {
+                                cols.iter()
+                                    .filter(|c| c.primary_key)
+                                    .map(|c| c.name.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| committed.map(|c| c.pk_cols()).unwrap_or_default());
+                        let ignore_committed =
+                            !uses_committed || truncated_tables.contains(&table);
+                        let deleted_orig_slice = table_deleted_orig
+                            .get(&table)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let mut out_rowids: Vec<i64> = Vec::with_capacity(rows.len());
+                        let mut out_positions: Vec<usize> = Vec::with_capacity(rows.len());
+                        let mut new_deleted_orig: Vec<usize> = Vec::new();
+                        let mut need_positions = false;
+                        for del in rows {
+                            let resolved_pos: Option<usize> = match del.target {
+                                TxRowKey::Staged(local_id) => {
+                                    need_positions = true;
+                                    table_staged_pos
+                                        .get(&table)
+                                        .and_then(|m| m.get(&local_id).copied())
+                                }
+                                TxRowKey::CommittedPos(orig_idx) => {
+                                    need_positions = true;
+                                    new_deleted_orig.push(orig_idx);
+                                    Some(cur_pos_for_orig(deleted_orig_slice, orig_idx))
+                                }
+                                TxRowKey::CommittedRowid(rid) => {
+                                    let is_ambig = table_ambiguous_rids
+                                        .get(&table)
+                                        .is_some_and(|s| s.contains(&rid))
+                                        || committed.is_some_and(|c| c.rowid_is_ambiguous(rid));
+                                    if is_ambig {
+                                        need_positions = true;
+                                    }
+                                    committed.and_then(|c| c.rowid_unique(rid)).map(|orig_idx| {
+                                        new_deleted_orig.push(orig_idx);
+                                        cur_pos_for_orig(deleted_orig_slice, orig_idx)
+                                    })
+                                }
+                            };
+                            if !pk_cols.is_empty() {
+                                if let Some(prev_pks) =
+                                    tx_row_pks.remove(&(table.clone(), del.target))
+                                {
+                                    dec_added(&mut added_pks, &table, &prev_pks);
+                                } else if !ignore_committed {
+                                    let orig_row = match del.target {
+                                        TxRowKey::CommittedRowid(rid) => committed
+                                            .and_then(|c| c.rowid_unique(rid))
+                                            .and_then(|i| {
+                                                committed.and_then(|c| c.table.rows.get(i))
+                                            }),
+                                        TxRowKey::CommittedPos(i) => {
+                                            committed.and_then(|c| c.table.rows.get(i))
+                                        }
+                                        TxRowKey::Staged(_) => None,
+                                    };
+                                    if let Some(orig) = orig_row {
+                                        let orig_pks = collect_pks(&pk_cols, orig);
+                                        inc_map(&mut removed_pks, &table, &orig_pks);
+                                    }
+                                }
+                            }
+                            if let Some(p) = resolved_pos {
+                                out_positions.push(p);
+                            }
+                            out_rowids.push(del.orig_rid);
+                        }
+                        if !out_positions.is_empty() {
+                            let mut sorted_del = out_positions.clone();
+                            sorted_del.sort_unstable();
+                            sorted_del.dedup();
+                            if let Some(staged) = table_staged_pos.get_mut(&table) {
+                                staged.retain(|_, cur_p| sorted_del.binary_search(cur_p).is_err());
+                                for cur_p in staged.values_mut() {
+                                    *cur_p = cur_p.saturating_sub(
+                                        sorted_del.partition_point(|&d| d < *cur_p),
+                                    );
+                                }
+                            }
+                            if let Some(live_len) = table_live_len.get_mut(&table) {
+                                *live_len = live_len.saturating_sub(sorted_del.len());
+                            }
+                        }
+                        if !new_deleted_orig.is_empty() {
+                            table_deleted_orig
+                                .entry(table.clone())
+                                .or_default()
+                                .extend(new_deleted_orig);
+                        }
+                        let positions =
+                            if need_positions && out_positions.len() == out_rowids.len() {
+                                Some(out_positions)
+                            } else {
+                                None
+                            };
+                        finalized.push(UserTableDeltaOp::DeleteRows {
+                            table,
+                            rowids: out_rowids,
+                            positions,
+                        });
+                    }
                 }
             }
-        }
-        if committed > 0 {
-            db.wal.sync()?;
+
+            if !finalized.is_empty() {
+                let mut table_vers: HashMap<String, u64> = HashMap::new();
+                let mut ops_with_vers: Vec<(UserTableDeltaOp, u64)> =
+                    Vec::with_capacity(finalized.len());
+                let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(finalized.len() + 1);
+                let mut max_ver = now_unix_nanos();
+                for op in finalized {
+                    let ver = if let Some(tname) = op.table_name() {
+                        let base = if let Some(&prev) = table_vers.get(tname) {
+                            now_unix_nanos().max(prev.saturating_add(1))
+                        } else {
+                            db.eval_lsm.next_user_table_version(tname)?
+                        };
+                        table_vers.insert(tname.to_string(), base);
+                        base
+                    } else {
+                        now_unix_nanos().max(max_ver.saturating_add(1))
+                    };
+                    max_ver = max_ver.max(ver);
+                    payloads.push(UserTableWalRecord::new(tx.tx_id, ver, op.clone()).encode_bin());
+                    ops_with_vers.push((op, ver));
+                }
+                let commit_ver = now_unix_nanos().max(max_ver.saturating_add(1));
+                payloads.push(
+                    UserTableWalRecord::new(tx.tx_id, commit_ver, UserTableDeltaOp::CommitTx)
+                        .encode_bin(),
+                );
+                let (min_lsn, _max_lsn) =
+                    db.wal.append_batch(WalRecordType::UserTableDelta, &payloads)?;
+                db.wal.sync()?;
+                for (idx, (op, ver)) in ops_with_vers.into_iter().enumerate() {
+                    db.eval_lsm.apply_user_table_delta(
+                        &op,
+                        ver,
+                        min_lsn + idx as u64,
+                        false,
+                    )?;
+                }
+                committed = touched_tables.len();
+            }
         }
         if and_chain {
             let tx_id = db.next_tx_id;
@@ -18572,17 +19118,31 @@ impl TrajectDb {
                 "cannot create table '{name}': name conflicts with an existing materialized view"
             )));
         }
-        let tbl = UserTable::new(key.clone(), columns);
         if let Some(tx) = db.active_txs.get_mut(session_id) {
             if tx.read_only {
                 return Err(DbError::PermissionDenied(
                     "cannot execute write statement in a read-only transaction".into(),
                 ));
             }
-            tx.staged_tables.insert(key, Some(tbl));
+            let tbl = UserTable::new(key.clone(), columns.clone());
+            let created_ns = tbl.created_ns;
+            tx.overlays
+                .insert(key.clone(), StagedTableOverlay::new_created(tbl));
+            tx.deltas.push(TxDelta::CreateTable {
+                table: key,
+                columns,
+                created_ns,
+            });
         } else {
-            db.wal.append(WalRecordType::UserTablePut, &tbl.encode_bin())?;
-            db.eval_lsm.put_user_table(&tbl)?;
+            let ver = db.eval_lsm.next_user_table_version(&key)?;
+            let op = UserTableDeltaOp::CreateTable {
+                table: key,
+                columns,
+                created_ns: ver,
+            };
+            let rec = UserTableWalRecord::new(0, ver, op.clone());
+            let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
+            db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -18599,16 +19159,62 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let key = name.to_ascii_lowercase();
-        let mut tbl = load_effective_table_in(&db, session_id, &key)?
-            .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
-        if !tbl.columns.iter().any(|c| c.name == col.name) {
-            for r in &mut tbl.rows {
-                r.entry(col.name.clone()).or_insert(JsonValue::Null);
+        if db.active_txs.contains_key(session_id) {
+            if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
+                return Err(DbError::PermissionDenied(
+                    "cannot execute write statement in a read-only transaction".into(),
+                ));
             }
-            tbl.columns.push(col);
-            tbl.updated_ns = now_unix_nanos();
+            let need_committed = db
+                .active_txs
+                .get(session_id)
+                .and_then(|tx| tx.overlays.get(&key))
+                .is_none_or(|ov| ov.created_or_dropped.is_none());
+            let committed_cols = if need_committed {
+                db.eval_lsm.get_user_table_columns(&key)?
+            } else {
+                None
+            };
+            let tx = db
+                .active_txs
+                .get_mut(session_id)
+                .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+            if let Some(ov) = tx.overlays.get(&key) {
+                if ov.is_dropped() {
+                    return Err(DbError::NotFound(format!("table '{name}' not found")));
+                }
+            } else if committed_cols.is_none() {
+                return Err(DbError::NotFound(format!("table '{name}' not found")));
+            }
+            let ov = tx
+                .overlays
+                .entry(key.clone())
+                .or_insert_with(StagedTableOverlay::new_for_existing);
+            if ov.stage_alter_add_column(committed_cols.as_deref(), col.clone())? {
+                tx.deltas.push(TxDelta::AlterAddColumn {
+                    table: key,
+                    column: col,
+                });
+            }
+        } else {
+            let needs_add = {
+                let live = db
+                    .eval_lsm
+                    .ensure_user_table_cached(&key)?
+                    .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+                !live.table.columns.iter().any(|c| c.name == col.name)
+            };
+            if needs_add {
+                let ver = db.eval_lsm.next_user_table_version(&key)?;
+                let op = UserTableDeltaOp::AlterAddColumn {
+                    table: key,
+                    column: col,
+                };
+                let rec = UserTableWalRecord::new(0, ver, op.clone());
+                let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
+                db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+            }
         }
-        save_effective_table_in(&mut db, session_id, key, tbl)?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -18630,14 +19236,15 @@ impl TrajectDb {
                     "cannot execute write statement in a read-only transaction".into(),
                 ));
             }
-            tx.staged_tables.insert(key, None);
+            tx.overlays
+                .insert(key.clone(), StagedTableOverlay::new_dropped());
+            tx.deltas.push(TxDelta::DropTable { table: key });
         } else {
-            let ver = now_unix_nanos();
-            let mut p = Vec::with_capacity(8 + key.len());
-            p.extend_from_slice(&ver.to_le_bytes());
-            p.extend_from_slice(key.as_bytes());
-            db.wal.append(WalRecordType::UserTableDrop, &p)?;
-            db.eval_lsm.delete_user_table(&key, ver)?;
+            let ver = db.eval_lsm.next_user_table_version(&key)?;
+            let op = UserTableDeltaOp::DropTable { table: key };
+            let rec = UserTableWalRecord::new(0, ver, op.clone());
+            let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
+            db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -18667,15 +19274,366 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let key = name.to_ascii_lowercase();
-        let mut tbl = load_effective_table_in(&db, session_id, &key)?
-            .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
         let count = rows.len();
-        for r in rows {
-            tbl.validate_and_insert(r)?;
+        if db.active_txs.contains_key(session_id) {
+            if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
+                return Err(DbError::PermissionDenied(
+                    "cannot execute write statement in a read-only transaction".into(),
+                ));
+            }
+            let need_committed = db
+                .active_txs
+                .get(session_id)
+                .and_then(|tx| tx.overlays.get(&key))
+                .is_none_or(|ov| ov.created_or_dropped.is_none());
+            if need_committed {
+                let _ = db.eval_lsm.ensure_user_table_cached(&key)?;
+            }
+            let reserve_next = {
+                let DbInner {
+                    ref mut active_txs,
+                    ref eval_lsm,
+                    ..
+                } = *db;
+                let tx = active_txs
+                    .get_mut(session_id)
+                    .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+                let committed = if need_committed {
+                    eval_lsm.get_cached_live_user_table(&key)
+                } else {
+                    None
+                };
+                if let Some(ov) = tx.overlays.get(&key) {
+                    if ov.is_dropped() {
+                        return Err(DbError::NotFound(format!("table '{name}' not found")));
+                    }
+                } else if committed.is_none() {
+                    return Err(DbError::NotFound(format!("table '{name}' not found")));
+                }
+                if !rows.is_empty() {
+                    let ov = tx
+                        .overlays
+                        .entry(key.clone())
+                        .or_insert_with(StagedTableOverlay::new_for_existing);
+                    let (prepared, next_rowid) = ov.stage_insert(committed, name, rows)?;
+                    tx.deltas.push(TxDelta::InsertRows {
+                        table: key.clone(),
+                        rows: prepared,
+                        next_rowid,
+                    });
+                    Some(next_rowid)
+                } else {
+                    None
+                }
+            };
+            if need_committed
+                && let Some(next_rowid) = reserve_next
+            {
+                db.eval_lsm.reserve_user_table_next_rowid(&key, next_rowid);
+            }
+        } else {
+            let (prepared, next_rowid) = {
+                let live = db
+                    .eval_lsm
+                    .ensure_user_table_cached(&key)?
+                    .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+                if rows.is_empty() {
+                    (Vec::new(), live.table.next_rowid)
+                } else {
+                    live.prepare_insert_batch(rows)?
+                }
+            };
+            if !prepared.is_empty() {
+                let ver = db.eval_lsm.next_user_table_version(&key)?;
+                let op = UserTableDeltaOp::InsertRows {
+                    table: key,
+                    rows: prepared,
+                    next_rowid,
+                };
+                let rec = UserTableWalRecord::new(0, ver, op.clone());
+                let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
+                db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+            }
         }
-        save_effective_table_in(&mut db, session_id, key, tbl)?;
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(count)
+    }
+
+    pub(crate) fn truncate_user_table_in(&self, session_id: &str, name: &str) -> Result<usize> {
+        self.ensure_writable()?;
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let key = name.to_ascii_lowercase();
+        let count = if db.active_txs.contains_key(session_id) {
+            if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
+                return Err(DbError::PermissionDenied(
+                    "cannot execute write statement in a read-only transaction".into(),
+                ));
+            }
+            let effective = load_effective_table_in(&db, session_id, &key)?
+                .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+            let n = effective.rows.len();
+            let tx = db
+                .active_txs
+                .get_mut(session_id)
+                .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+            let ov = tx
+                .overlays
+                .entry(key.clone())
+                .or_insert_with(StagedTableOverlay::new_for_existing);
+            ov.stage_truncate();
+            tx.deltas.push(TxDelta::TruncateTable { table: key });
+            n
+        } else {
+            let n = {
+                let live = db
+                    .eval_lsm
+                    .ensure_user_table_cached(&key)?
+                    .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+                live.table.rows.len()
+            };
+            let ver = db.eval_lsm.next_user_table_version(&key)?;
+            let op = UserTableDeltaOp::TruncateTable { table: key };
+            let rec = UserTableWalRecord::new(0, ver, op.clone());
+            let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
+            db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+            n
+        };
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
+        Ok(count)
+    }
+
+    /// O(affected_rows) WAL row-delta `UPDATE` without cloning unmodified rows in autocommit.
+    pub(crate) fn update_user_table_in<S, P, F>(
+        &self,
+        session_id: &str,
+        name: &str,
+        prepare: P,
+        mut update_row: F,
+    ) -> Result<usize>
+    where
+        P: FnOnce(&[ColumnDef]) -> Result<S>,
+        F: FnMut(&S, &BTreeMap<String, JsonValue>) -> Result<Option<BTreeMap<String, JsonValue>>>,
+    {
+        self.ensure_writable()?;
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let key = name.to_ascii_lowercase();
+        let affected = if db.active_txs.contains_key(session_id) {
+            if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
+                return Err(DbError::PermissionDenied(
+                    "cannot execute write statement in a read-only transaction".into(),
+                ));
+            }
+            let (effective, row_keys) = load_effective_table_with_keys_in(&mut db, session_id, &key)?
+                .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+            let state = prepare(&effective.columns)?;
+            let mut updates: Vec<TxUpdateEntry> = Vec::new();
+            for (idx, row) in effective.rows.iter().enumerate() {
+                if let Some(mut next_row) = update_row(&state, row)? {
+                    let orig_rid = row.get("_rowid").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if !next_row.contains_key("_rowid") {
+                        next_row.insert("_rowid".into(), JsonValue::Int(orig_rid));
+                    }
+                    updates.push(TxUpdateEntry {
+                        target: row_keys[idx],
+                        orig_rid,
+                        row: next_row,
+                    });
+                }
+            }
+            let count = updates.len();
+            if !updates.is_empty() {
+                let need_committed = db
+                    .active_txs
+                    .get(session_id)
+                    .and_then(|tx| tx.overlays.get(&key))
+                    .is_none_or(|ov| ov.created_or_dropped.is_none());
+                if need_committed {
+                    let _ = db.eval_lsm.ensure_user_table_cached(&key)?;
+                }
+                let DbInner {
+                    ref mut active_txs,
+                    ref eval_lsm,
+                    ..
+                } = *db;
+                let committed = if need_committed {
+                    eval_lsm.get_cached_live_user_table(&key)
+                } else {
+                    None
+                };
+                let tx = active_txs
+                    .get_mut(session_id)
+                    .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+                let ov = tx
+                    .overlays
+                    .entry(key.clone())
+                    .or_insert_with(StagedTableOverlay::new_for_existing);
+                ov.stage_update(committed, &updates);
+                tx.deltas.push(TxDelta::UpdateRows {
+                    table: key,
+                    rows: updates,
+                });
+            }
+            count
+        } else {
+            let (updates, positions) = {
+                let live = db
+                    .eval_lsm
+                    .ensure_user_table_cached(&key)?
+                    .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+                let state = prepare(&live.table.columns)?;
+                let mut updates: Vec<(i64, BTreeMap<String, JsonValue>)> = Vec::new();
+                let mut positions: Vec<usize> = Vec::new();
+                let mut need_positions = false;
+                for (idx, row) in live.table.rows.iter().enumerate() {
+                    if let Some(mut next_row) = update_row(&state, row)? {
+                        let rid_opt = row.get("_rowid").and_then(|v| v.as_i64());
+                        let rid = rid_opt.unwrap_or(0);
+                        if rid_opt.is_none() || live.rowid_is_ambiguous(rid) {
+                            need_positions = true;
+                        }
+                        if !next_row.contains_key("_rowid") {
+                            next_row.insert("_rowid".into(), JsonValue::Int(rid));
+                        }
+                        positions.push(idx);
+                        updates.push((rid, next_row));
+                    }
+                }
+                (updates, need_positions.then_some(positions))
+            };
+            let count = updates.len();
+            if !updates.is_empty() {
+                let ver = db.eval_lsm.next_user_table_version(&key)?;
+                let op = UserTableDeltaOp::UpdateRows {
+                    table: key,
+                    rows: updates,
+                    positions,
+                };
+                let rec = UserTableWalRecord::new(0, ver, op.clone());
+                let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
+                db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+            }
+            count
+        };
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
+        Ok(affected)
+    }
+
+    /// O(affected_rows) WAL row-delta `DELETE` without cloning unmodified rows in autocommit.
+    pub(crate) fn delete_from_user_table_in<S, P, F>(
+        &self,
+        session_id: &str,
+        name: &str,
+        prepare: P,
+        mut should_delete: F,
+    ) -> Result<usize>
+    where
+        P: FnOnce(&[ColumnDef]) -> Result<S>,
+        F: FnMut(&S, &BTreeMap<String, JsonValue>) -> Result<bool>,
+    {
+        self.ensure_writable()?;
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let key = name.to_ascii_lowercase();
+        let affected = if db.active_txs.contains_key(session_id) {
+            if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
+                return Err(DbError::PermissionDenied(
+                    "cannot execute write statement in a read-only transaction".into(),
+                ));
+            }
+            let (effective, row_keys) = load_effective_table_with_keys_in(&mut db, session_id, &key)?
+                .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+            let state = prepare(&effective.columns)?;
+            let mut deletes: Vec<TxDeleteEntry> = Vec::new();
+            for (idx, row) in effective.rows.iter().enumerate() {
+                if should_delete(&state, row)? {
+                    let orig_rid = row.get("_rowid").and_then(|v| v.as_i64()).unwrap_or(0);
+                    deletes.push(TxDeleteEntry {
+                        target: row_keys[idx],
+                        orig_rid,
+                    });
+                }
+            }
+            let count = deletes.len();
+            if !deletes.is_empty() {
+                let need_committed = db
+                    .active_txs
+                    .get(session_id)
+                    .and_then(|tx| tx.overlays.get(&key))
+                    .is_none_or(|ov| ov.created_or_dropped.is_none());
+                if need_committed {
+                    let _ = db.eval_lsm.ensure_user_table_cached(&key)?;
+                }
+                let DbInner {
+                    ref mut active_txs,
+                    ref eval_lsm,
+                    ..
+                } = *db;
+                let committed = if need_committed {
+                    eval_lsm.get_cached_live_user_table(&key)
+                } else {
+                    None
+                };
+                let tx = active_txs
+                    .get_mut(session_id)
+                    .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+                let ov = tx
+                    .overlays
+                    .entry(key.clone())
+                    .or_insert_with(StagedTableOverlay::new_for_existing);
+                ov.stage_delete(committed, &deletes);
+                tx.deltas.push(TxDelta::DeleteRows {
+                    table: key,
+                    rows: deletes,
+                });
+            }
+            count
+        } else {
+            let (rowids, positions) = {
+                let live = db
+                    .eval_lsm
+                    .ensure_user_table_cached(&key)?
+                    .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+                let state = prepare(&live.table.columns)?;
+                let mut rowids: Vec<i64> = Vec::new();
+                let mut positions: Vec<usize> = Vec::new();
+                let mut need_positions = false;
+                for (idx, row) in live.table.rows.iter().enumerate() {
+                    if should_delete(&state, row)? {
+                        let rid_opt = row.get("_rowid").and_then(|v| v.as_i64());
+                        let rid = rid_opt.unwrap_or(0);
+                        if rid_opt.is_none() || live.rowid_is_ambiguous(rid) {
+                            need_positions = true;
+                        }
+                        positions.push(idx);
+                        rowids.push(rid);
+                    }
+                }
+                (rowids, need_positions.then_some(positions))
+            };
+            let count = rowids.len();
+            if !rowids.is_empty() {
+                let ver = db.eval_lsm.next_user_table_version(&key)?;
+                let op = UserTableDeltaOp::DeleteRows {
+                    table: key,
+                    rowids,
+                    positions,
+                };
+                let rec = UserTableWalRecord::new(0, ver, op.clone());
+                let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
+                db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+            }
+            count
+        };
+        db.data_generation.fetch_add(1, Ordering::Relaxed);
+        Ok(affected)
     }
 
     pub fn mutate_user_table<F>(&self, name: &str, f: F) -> Result<usize>
@@ -18695,11 +19653,193 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let key = name.to_ascii_lowercase();
-        let mut tbl = load_effective_table_in(&db, session_id, &key)?
+        let before = load_effective_table_in(&db, session_id, &key)?
             .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
-        let affected = f(&mut tbl)?;
-        tbl.updated_ns = now_unix_nanos();
-        save_effective_table_in(&mut db, session_id, key, tbl)?;
+        let mut after = before.clone();
+        let affected = f(&mut after)?;
+        // Compute minimal O(delta) operations by diffing schema and `_rowid` rows.
+        let mut ops: Vec<UserTableDeltaOp> = Vec::new();
+        for col in &after.columns {
+            if !before.columns.iter().any(|c| c.name == col.name) {
+                ops.push(UserTableDeltaOp::AlterAddColumn {
+                    table: key.clone(),
+                    column: col.clone(),
+                });
+            }
+        }
+        if !before.rows.is_empty() && after.rows.is_empty() {
+            ops.push(UserTableDeltaOp::TruncateTable { table: key.clone() });
+        } else {
+            let mut before_by_rid: HashMap<i64, &BTreeMap<String, JsonValue>> =
+                HashMap::with_capacity(before.rows.len());
+            for row in &before.rows {
+                if let Some(rid) = row.get("_rowid").and_then(|v| v.as_i64()) {
+                    before_by_rid.insert(rid, row);
+                }
+            }
+            let mut seen_rids: HashSet<i64> = HashSet::with_capacity(after.rows.len());
+            let mut updated_rows: Vec<(i64, BTreeMap<String, JsonValue>)> = Vec::new();
+            let mut inserted_rows: Vec<BTreeMap<String, JsonValue>> = Vec::new();
+            let mut next_rid = after.next_rowid.max(before.next_rowid).max(1);
+            for mut row in after.rows {
+                let rid = match row.get("_rowid").and_then(|v| v.as_i64()) {
+                    Some(r) => r,
+                    None => {
+                        let r = next_rid as i64;
+                        next_rid = next_rid.saturating_add(1);
+                        row.insert("_rowid".into(), JsonValue::Int(r));
+                        r
+                    }
+                };
+                seen_rids.insert(rid);
+                if let Some(&old) = before_by_rid.get(&rid) {
+                    if old != &row {
+                        updated_rows.push((rid, row));
+                    }
+                } else {
+                    if rid >= 0 {
+                        next_rid = next_rid.max((rid as u64).saturating_add(1));
+                    }
+                    inserted_rows.push(row);
+                }
+            }
+            let deleted_rowids: Vec<i64> = before
+                .rows
+                .iter()
+                .filter_map(|r| r.get("_rowid").and_then(|v| v.as_i64()))
+                .filter(|rid| !seen_rids.contains(rid))
+                .collect();
+            if !deleted_rowids.is_empty() {
+                ops.push(UserTableDeltaOp::DeleteRows {
+                    table: key.clone(),
+                    rowids: deleted_rowids,
+                    positions: None,
+                });
+            }
+            if !updated_rows.is_empty() {
+                ops.push(UserTableDeltaOp::UpdateRows {
+                    table: key.clone(),
+                    rows: updated_rows,
+                    positions: None,
+                });
+            }
+            if !inserted_rows.is_empty() {
+                ops.push(UserTableDeltaOp::InsertRows {
+                    table: key.clone(),
+                    rows: inserted_rows,
+                    next_rowid: next_rid,
+                });
+            }
+        }
+        if !ops.is_empty() {
+            if db.active_txs.contains_key(session_id) {
+                if db.active_txs.get(session_id).is_some_and(|tx| tx.read_only) {
+                    return Err(DbError::PermissionDenied(
+                        "cannot execute write statement in a read-only transaction".into(),
+                    ));
+                }
+                let need_committed = db
+                    .active_txs
+                    .get(session_id)
+                    .and_then(|tx| tx.overlays.get(&key))
+                    .is_none_or(|ov| ov.created_or_dropped.is_none());
+                if need_committed {
+                    let _ = db.eval_lsm.ensure_user_table_cached(&key)?;
+                }
+                let reserve_next = {
+                    let DbInner {
+                        ref mut active_txs,
+                        ref eval_lsm,
+                        ..
+                    } = *db;
+                    let committed = if need_committed {
+                        eval_lsm.get_cached_live_user_table(&key)
+                    } else {
+                        None
+                    };
+                    let tx = active_txs
+                        .get_mut(session_id)
+                        .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+                    let ov = tx
+                        .overlays
+                        .entry(key.clone())
+                        .or_insert_with(StagedTableOverlay::new_for_existing);
+                    let mut reserve_next: Option<u64> = None;
+                    for op in ops {
+                        match op {
+                            UserTableDeltaOp::AlterAddColumn { table, column } => {
+                                let _ = ov.stage_alter_add_column(
+                                    committed.map(|c| c.table.columns.as_slice()),
+                                    column.clone(),
+                                )?;
+                                tx.deltas.push(TxDelta::AlterAddColumn { table, column });
+                            }
+                            UserTableDeltaOp::TruncateTable { table } => {
+                                ov.stage_truncate();
+                                tx.deltas.push(TxDelta::TruncateTable { table });
+                            }
+                            UserTableDeltaOp::DeleteRows { table, rowids, .. } => {
+                                let entries: Vec<TxDeleteEntry> = rowids
+                                    .into_iter()
+                                    .map(|rid| TxDeleteEntry {
+                                        target: TxRowKey::CommittedRowid(rid),
+                                        orig_rid: rid,
+                                    })
+                                    .collect();
+                                ov.stage_delete(committed, &entries);
+                                tx.deltas.push(TxDelta::DeleteRows {
+                                    table,
+                                    rows: entries,
+                                });
+                            }
+                            UserTableDeltaOp::UpdateRows { table, rows, .. } => {
+                                let entries: Vec<TxUpdateEntry> = rows
+                                    .into_iter()
+                                    .map(|(rid, row)| TxUpdateEntry {
+                                        target: TxRowKey::CommittedRowid(rid),
+                                        orig_rid: rid,
+                                        row,
+                                    })
+                                    .collect();
+                                ov.stage_update(committed, &entries);
+                                tx.deltas.push(TxDelta::UpdateRows {
+                                    table,
+                                    rows: entries,
+                                });
+                            }
+                            UserTableDeltaOp::InsertRows { table, rows, .. } => {
+                                let (staged, next_rid) = ov.stage_insert(committed, name, rows)?;
+                                reserve_next =
+                                    Some(reserve_next.map_or(next_rid, |p| p.max(next_rid)));
+                                tx.deltas.push(TxDelta::InsertRows {
+                                    table,
+                                    rows: staged,
+                                    next_rowid: next_rid,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    reserve_next
+                };
+                if need_committed && let Some(next_rid) = reserve_next {
+                    db.eval_lsm.reserve_user_table_next_rowid(&key, next_rid);
+                }
+            } else {
+                let mut prev_ver = db.eval_lsm.next_user_table_version(&key)?;
+                for (i, op) in ops.into_iter().enumerate() {
+                    let ver = if i == 0 {
+                        prev_ver
+                    } else {
+                        prev_ver = now_unix_nanos().max(prev_ver.saturating_add(1));
+                        prev_ver
+                    };
+                    let rec = UserTableWalRecord::new(0, ver, op.clone());
+                    let lsn = db.wal.append(WalRecordType::UserTableDelta, &rec.encode_bin())?;
+                    db.eval_lsm.apply_user_table_delta(&op, ver, lsn, false)?;
+                }
+            }
+        }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
         Ok(affected)
     }
@@ -18720,10 +19860,11 @@ impl TrajectDb {
             .map(|t| (t.name.to_ascii_lowercase(), t))
             .collect();
         if let Some(tx) = db.active_txs.get(session_id) {
-            for (k, v) in &tx.staged_tables {
-                match v {
+            for (k, ov) in &tx.overlays {
+                let committed = map.get(k);
+                match ov.materialize_over(committed) {
                     Some(t) => {
-                        map.insert(k.clone(), t.clone());
+                        map.insert(k.clone(), t);
                     }
                     None => {
                         map.remove(k);
@@ -19917,8 +21058,49 @@ impl TrajectDb {
                 }
                 WalRecordType::UserTablePut => {
                     if let Ok(t) = UserTable::decode_bin(&entry.payload) {
-                        db.wal.append(WalRecordType::UserTablePut, &entry.payload)?;
-                        db.eval_lsm.put_user_table(&t)?;
+                        let local_lsn = db.wal.append(WalRecordType::UserTablePut, &entry.payload)?;
+                        db.eval_lsm.put_user_table_at_lsn(&t, local_lsn, false)?;
+                        applied += 1;
+                    }
+                }
+                WalRecordType::UserTableDelta => {
+                    if let Ok(rec) = UserTableWalRecord::decode_bin(&entry.payload) {
+                        let local_lsn =
+                            db.wal.append(WalRecordType::UserTableDelta, &entry.payload)?;
+                        if rec.tx_id == 0 {
+                            db.eval_lsm.apply_user_table_delta(
+                                &rec.op,
+                                rec.updated_ns,
+                                local_lsn,
+                                false,
+                            )?;
+                        } else {
+                            match rec.op {
+                                UserTableDeltaOp::CommitTx => {
+                                    if let Some(ops) =
+                                        db.pending_replicated_user_txs.remove(&rec.tx_id)
+                                    {
+                                        for (op_lsn, op_rec) in ops {
+                                            db.eval_lsm.apply_user_table_delta(
+                                                &op_rec.op,
+                                                op_rec.updated_ns,
+                                                op_lsn,
+                                                false,
+                                            )?;
+                                        }
+                                    }
+                                }
+                                UserTableDeltaOp::RollbackTx => {
+                                    db.pending_replicated_user_txs.remove(&rec.tx_id);
+                                }
+                                _ => {
+                                    db.pending_replicated_user_txs
+                                        .entry(rec.tx_id)
+                                        .or_default()
+                                        .push((local_lsn, rec));
+                                }
+                            }
+                        }
                         applied += 1;
                     }
                 }
@@ -20028,8 +21210,10 @@ impl TrajectDb {
                     if entry.payload.len() >= 8 {
                         let ver = u64::from_le_bytes(entry.payload[0..8].try_into().unwrap());
                         if let Ok(name) = std::str::from_utf8(&entry.payload[8..]) {
-                            db.wal.append(WalRecordType::UserTableDrop, &entry.payload)?;
-                            db.eval_lsm.delete_user_table(name, ver)?;
+                            let local_lsn =
+                                db.wal.append(WalRecordType::UserTableDrop, &entry.payload)?;
+                            db.eval_lsm
+                                .delete_user_table_at_lsn(name, ver, local_lsn, false)?;
                             applied += 1;
                         }
                     }
@@ -26033,7 +27217,9 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?
             .valid = false;
-        db.eval_lsm.import_snapshot_keys(raw, seen)?;
+        let local_wal_lsn = db.wal.last_lsn();
+        db.eval_lsm
+            .import_snapshot_keys_at_lsn(raw, seen, local_wal_lsn)?;
         db.merkle.invalidate_visibility();
         db.data_generation.fetch_add(1, Ordering::Release);
         self.rebuild_auth_cache_locked(&db);
@@ -29416,36 +30602,96 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
     Ok(std::str::from_utf8(raw).ok().map(|target| GdprWal { target, floor, keys: None }))
 }
 
+pub(crate) fn load_effective_table_with_keys_in(
+    db: &mut DbInner,
+    session_id: &str,
+    key: &str,
+) -> Result<Option<(UserTable, Vec<TxRowKey>)>> {
+    if let Some(ov) = db
+        .active_txs
+        .get(session_id)
+        .and_then(|tx| tx.overlays.get(key))
+    {
+        if ov.is_dropped() {
+            return Ok(None);
+        }
+        if ov.created_or_dropped.is_some() {
+            return Ok(ov.materialize_over_with_keys(None));
+        }
+        let _ = db.eval_lsm.ensure_user_table_cached(key)?;
+        let committed = db.eval_lsm.get_cached_live_user_table(key);
+        let ov = &db.active_txs[session_id].overlays[key];
+        return Ok(ov.materialize_over_with_keys(committed));
+    }
+    let Some(live) = db.eval_lsm.ensure_user_table_cached(key)? else {
+        return Ok(None);
+    };
+    let keys = live
+        .table
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| match row.get("_rowid").and_then(|v| v.as_i64()) {
+            Some(rid) if live.rowid_unique(rid).is_some() => TxRowKey::CommittedRowid(rid),
+            _ => TxRowKey::CommittedPos(idx),
+        })
+        .collect();
+    Ok(Some((live.table.clone(), keys)))
+}
+
 pub(crate) fn load_effective_table_in(
     db: &DbInner,
     session_id: &str,
     key: &str,
 ) -> Result<Option<UserTable>> {
     if let Some(tx) = db.active_txs.get(session_id)
-        && let Some(staged) = tx.staged_tables.get(key) {
-            return Ok(staged.clone());
+        && let Some(ov) = tx.overlays.get(key)
+    {
+        if ov.is_dropped() {
+            return Ok(None);
         }
+        if ov.created_or_dropped.is_some() {
+            return Ok(ov.materialize_over(None));
+        }
+        let committed = db.eval_lsm.get_user_table(key)?;
+        return Ok(ov.materialize_over(committed.as_ref()));
+    }
     db.eval_lsm.get_user_table(key)
 }
 
-fn save_effective_table_in(
-    db: &mut DbInner,
+/// O(1) schema lookup for relational user tables (avoids cloning rows during `INSERT` / `DESCRIBE`).
+pub(crate) fn load_effective_table_columns_in(
+    db: &DbInner,
     session_id: &str,
-    key: String,
-    tbl: UserTable,
-) -> Result<()> {
-    if let Some(tx) = db.active_txs.get_mut(session_id) {
-        if tx.read_only {
-            return Err(DbError::PermissionDenied(
-                "cannot execute write statement in a read-only transaction".into(),
-            ));
+    key: &str,
+) -> Result<Option<Vec<ColumnDef>>> {
+    if let Some(tx) = db.active_txs.get(session_id)
+        && let Some(ov) = tx.overlays.get(key)
+    {
+        if ov.is_dropped() {
+            return Ok(None);
         }
-        tx.staged_tables.insert(key, Some(tbl));
-    } else {
-        db.wal.append(WalRecordType::UserTablePut, &tbl.encode_bin())?;
-        db.eval_lsm.put_user_table(&tbl)?;
+        if ov.created_or_dropped.is_some() {
+            return Ok(ov.effective_columns(None));
+        }
+        let committed_cols = db.eval_lsm.get_user_table_columns(key)?;
+        return Ok(ov.effective_columns(committed_cols.as_deref()));
     }
-    Ok(())
+    db.eval_lsm.get_user_table_columns(key)
+}
+
+/// O(1) existence check for relational user tables (avoids cloning rows).
+pub(crate) fn effective_table_exists_in(
+    db: &DbInner,
+    session_id: &str,
+    key: &str,
+) -> Result<bool> {
+    if let Some(tx) = db.active_txs.get(session_id)
+        && let Some(ov) = tx.overlays.get(key)
+    {
+        return Ok(!ov.is_dropped());
+    }
+    db.eval_lsm.user_table_exists(key)
 }
 
 #[inline]
@@ -45758,5 +47004,328 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_replay_discards_uncommitted_rolled_back_and_torn_user_table_delta_txs() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rel_wal_delta_uncommitted_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let mut cfg = DbConfig::new(&dir);
+            cfg.wal_sync_mode = SyncMode::Always;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.query("CREATE TABLE accounts (id INT PRIMARY KEY, name TEXT NOT NULL, bal INT)")
+                .unwrap();
+            db.query(
+                "INSERT INTO accounts (id, name, bal) VALUES (1, 'alice', 100), (2, 'bob', 200)",
+            )
+            .unwrap();
+        }
+
+        // Inject raw WAL-level uncommitted tx, rolled-back tx, and torn tail after partial tx.
+        {
+            let (mut wal, _, _) =
+                WriteAheadLog::open(dir.join("wal"), 64 * 1024 * 1024, SyncMode::Always).unwrap();
+
+            let mut ghost_row = BTreeMap::new();
+            ghost_row.insert("id".into(), JsonValue::Int(99));
+            ghost_row.insert("name".into(), JsonValue::String("ghost".into()));
+            ghost_row.insert("bal".into(), JsonValue::Int(999));
+            ghost_row.insert("_rowid".into(), JsonValue::Int(99));
+
+            let uncomm_ins = UserTableWalRecord::new(
+                99_999,
+                10_000_000_001,
+                UserTableDeltaOp::InsertRows {
+                    table: "accounts".into(),
+                    rows: vec![ghost_row],
+                    next_rowid: 100,
+                },
+            );
+            let uncomm_del = UserTableWalRecord::new(
+                99_999,
+                10_000_000_002,
+                UserTableDeltaOp::DeleteRows {
+                    table: "accounts".into(),
+                    rowids: vec![1],
+                    positions: None,
+                },
+            );
+            wal.append(WalRecordType::UserTableDelta, &uncomm_ins.encode_bin())
+                .unwrap();
+            wal.append(WalRecordType::UserTableDelta, &uncomm_del.encode_bin())
+                .unwrap();
+
+            let mut rb_row = BTreeMap::new();
+            rb_row.insert("id".into(), JsonValue::Int(98));
+            rb_row.insert("name".into(), JsonValue::String("rolled_back".into()));
+            rb_row.insert("bal".into(), JsonValue::Int(888));
+            rb_row.insert("_rowid".into(), JsonValue::Int(98));
+            let rb_ins = UserTableWalRecord::new(
+                99_998,
+                10_000_000_003,
+                UserTableDeltaOp::InsertRows {
+                    table: "accounts".into(),
+                    rows: vec![rb_row],
+                    next_rowid: 99,
+                },
+            );
+            let rb_end =
+                UserTableWalRecord::new(99_998, 10_000_000_004, UserTableDeltaOp::RollbackTx);
+            wal.append(WalRecordType::UserTableDelta, &rb_ins.encode_bin())
+                .unwrap();
+            wal.append(WalRecordType::UserTableDelta, &rb_end.encode_bin())
+                .unwrap();
+
+            let mut torn_row = BTreeMap::new();
+            torn_row.insert("id".into(), JsonValue::Int(97));
+            torn_row.insert("name".into(), JsonValue::String("torn".into()));
+            torn_row.insert("bal".into(), JsonValue::Int(777));
+            torn_row.insert("_rowid".into(), JsonValue::Int(97));
+            let torn_ins = UserTableWalRecord::new(
+                99_997,
+                10_000_000_005,
+                UserTableDeltaOp::InsertRows {
+                    table: "accounts".into(),
+                    rows: vec![torn_row],
+                    next_rowid: 98,
+                },
+            );
+            wal.append(WalRecordType::UserTableDelta, &torn_ins.encode_bin())
+                .unwrap();
+            wal.sync().unwrap();
+        }
+
+        let mut segs: Vec<PathBuf> = fs::read_dir(dir.join("wal"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("log"))
+            .collect();
+        segs.sort();
+        let seg_path = segs.pop().unwrap();
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&seg_path)
+                .unwrap();
+            std::io::Write::write_all(
+                &mut f,
+                &[0x40, 0x00, 0x00, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x25, 0x7B],
+            )
+            .unwrap();
+        }
+
+        {
+            let db = TrajectDb::open_path(&dir).unwrap();
+            assert_eq!(db.stats().unwrap().recovery.truncated_corrupt_tail_bytes, 10);
+            let res = db
+                .query("SELECT id, name, bal FROM accounts ORDER BY id")
+                .unwrap();
+            assert_eq!(res.rows.len(), 2);
+            assert_eq!(res.rows[0][0].as_i64(), Some(1));
+            assert_eq!(res.rows[1][0].as_i64(), Some(2));
+
+            let new_tx_id = db.begin_tx_in("post_crash").unwrap();
+            assert!(
+                new_tx_id > 99_999,
+                "next_tx_id must exceed previously seen WAL tx_ids (got {new_tx_id})"
+            );
+            db.query_in_session(
+                "INSERT INTO accounts (id, name, bal) VALUES (3, 'after_crash', 300)",
+                None,
+                "post_crash",
+            )
+            .unwrap();
+            db.query_in_session("COMMIT", None, "post_crash").unwrap();
+        }
+
+        let db2 = TrajectDb::open_path(&dir).unwrap();
+        let res2 = db2
+            .query("SELECT id, name FROM accounts ORDER BY id")
+            .unwrap();
+        assert_eq!(res2.rows.len(), 3);
+        assert_eq!(res2.rows[2][1].as_str(), Some("after_crash"));
+        drop(db2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_replay_mixed_legacy_user_table_put_and_delta_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rel_wal_mixed_legacy_delta_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let (mut wal, _, _) =
+                WriteAheadLog::open(dir.join("wal"), 64 * 1024 * 1024, SyncMode::Always).unwrap();
+            let cols = vec![
+                ColumnDef {
+                    name: "id".into(),
+                    col_type: "INT".into(),
+                    primary_key: true,
+                    not_null: true,
+                },
+                ColumnDef {
+                    name: "v".into(),
+                    col_type: "TEXT".into(),
+                    primary_key: false,
+                    not_null: false,
+                },
+            ];
+            let mut legacy = UserTable::new("legacy_tbl".into(), cols.clone());
+            for (id, v) in [(1, "v1"), (2, "v2"), (3, "v3")] {
+                let mut r = BTreeMap::new();
+                r.insert("id".into(), JsonValue::Int(id));
+                r.insert("v".into(), JsonValue::String(v.into()));
+                legacy.validate_and_insert(r).unwrap();
+            }
+            let old_tbl = UserTable::new("old_tbl".into(), cols);
+            wal.append(WalRecordType::UserTablePut, &legacy.encode_bin())
+                .unwrap();
+            wal.append(WalRecordType::UserTablePut, &old_tbl.encode_bin())
+                .unwrap();
+            let drop_ver = legacy.updated_ns.saturating_add(10);
+            let mut drop_payload = Vec::with_capacity(8 + "old_tbl".len());
+            drop_payload.extend_from_slice(&drop_ver.to_le_bytes());
+            drop_payload.extend_from_slice(b"old_tbl");
+            wal.append(WalRecordType::UserTableDrop, &drop_payload)
+                .unwrap();
+
+            let base_ts = drop_ver.saturating_add(10);
+            let mut r4 = BTreeMap::new();
+            r4.insert("id".into(), JsonValue::Int(4));
+            r4.insert("v".into(), JsonValue::String("v4".into()));
+            r4.insert("_rowid".into(), JsonValue::Int(4));
+            wal.append(
+                WalRecordType::UserTableDelta,
+                &UserTableWalRecord::new(
+                    0,
+                    base_ts + 1,
+                    UserTableDeltaOp::InsertRows {
+                        table: "legacy_tbl".into(),
+                        rows: vec![r4],
+                        next_rowid: 5,
+                    },
+                )
+                .encode_bin(),
+            )
+            .unwrap();
+            let mut upd2 = BTreeMap::new();
+            upd2.insert("id".into(), JsonValue::Int(2));
+            upd2.insert("v".into(), JsonValue::String("updated_v2".into()));
+            upd2.insert("_rowid".into(), JsonValue::Int(2));
+            wal.append(
+                WalRecordType::UserTableDelta,
+                &UserTableWalRecord::new(
+                    0,
+                    base_ts + 2,
+                    UserTableDeltaOp::UpdateRows {
+                        table: "legacy_tbl".into(),
+                        rows: vec![(2, upd2)],
+                        positions: None,
+                    },
+                )
+                .encode_bin(),
+            )
+            .unwrap();
+            wal.append(
+                WalRecordType::UserTableDelta,
+                &UserTableWalRecord::new(
+                    0,
+                    base_ts + 3,
+                    UserTableDeltaOp::DeleteRows {
+                        table: "legacy_tbl".into(),
+                        rowids: vec![1],
+                        positions: None,
+                    },
+                )
+                .encode_bin(),
+            )
+            .unwrap();
+            wal.append(
+                WalRecordType::UserTableDelta,
+                &UserTableWalRecord::new(
+                    0,
+                    base_ts + 4,
+                    UserTableDeltaOp::AlterAddColumn {
+                        table: "legacy_tbl".into(),
+                        column: ColumnDef {
+                            name: "tag".into(),
+                            col_type: "TEXT".into(),
+                            primary_key: false,
+                            not_null: false,
+                        },
+                    },
+                )
+                .encode_bin(),
+            )
+            .unwrap();
+            wal.sync().unwrap();
+        }
+
+        let db = TrajectDb::open_path(&dir).unwrap();
+        let tables = db.list_user_tables().unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].name, "legacy_tbl");
+        let res = db
+            .query("SELECT id, v, tag FROM legacy_tbl ORDER BY id")
+            .unwrap();
+        assert_eq!(res.rows.len(), 3);
+        assert_eq!(res.rows[0][0].as_i64(), Some(2));
+        assert_eq!(res.rows[0][1].as_str(), Some("updated_v2"));
+        assert_eq!(res.rows[0][2], JsonValue::Null);
+        assert_eq!(res.rows[1][0].as_i64(), Some(3));
+        assert_eq!(res.rows[2][0].as_i64(), Some(4));
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_install_blocks_pre_install_local_wal_replay_on_restart() {
+        let dir_a = std::env::temp_dir().join(format!(
+            "tdb_snap_lsn_gate_a_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let dir_b = std::env::temp_dir().join(format!(
+            "tdb_snap_lsn_gate_b_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+
+        let snap_json = {
+            let db_b = TrajectDb::open_path(&dir_b).unwrap();
+            db_b.query("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+            db_b.query("INSERT INTO t (id) VALUES (100)").unwrap();
+            db_b.flush().unwrap();
+            db_b.export_keyed_tables_json()
+                .unwrap()
+                .expect("snapshot payload")
+        };
+
+        {
+            let db_a = TrajectDb::open_path(&dir_a).unwrap();
+            db_a.query("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+            db_a.query("INSERT INTO t (id) VALUES (1), (2), (3)").unwrap();
+            db_a.import_keyed_tables_json(&snap_json).unwrap();
+            // Drop without flush to verify restart does not replay pre-install local WAL over t.
+        }
+
+        let db_a2 = TrajectDb::open_path(&dir_a).unwrap();
+        let res = db_a2.query("SELECT id FROM t ORDER BY id").unwrap();
+        let ids: Vec<i64> = res.rows.iter().filter_map(|r| r[0].as_i64()).collect();
+        assert_eq!(ids, vec![100]);
+        drop(db_a2);
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

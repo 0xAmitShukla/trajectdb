@@ -30,7 +30,9 @@ use crate::storage::backup::MaterializedView;
 use crate::storage::bloom::BloomFilter;
 use crate::storage::compactor::ManifestEvalSstEntry;
 use crate::storage::object_store::ObjectStore;
-use crate::storage::relations::{SecondaryIndexDef, UserTable};
+use crate::storage::relations::{
+    ColumnDef, LiveUserTable, SecondaryIndexDef, UserTable, UserTableDeltaOp,
+};
 use crate::streaming::TriggerDef;
 
 const TSST_MAGIC: &[u8; 4] = b"TSST";
@@ -1539,6 +1541,16 @@ impl EvalLsmLinkedSnapshot {
     }
 }
 
+enum LiveUserTableState {
+    Live(LiveUserTable),
+    Deleted(u64),
+}
+
+struct CachedUserTable {
+    state: LiveUserTableState,
+    dirty: bool,
+}
+
 pub struct EvalLsmStore {
     dir: PathBuf,
     /// Set on stores that back a Multi-Raft group. A lagging peer can still hold a deleted key
@@ -1551,6 +1563,10 @@ pub struct EvalLsmStore {
     next_sst_id: u64,
     /// O(1) cache of appended chunk counts per `track_id` to eliminate O(N^2) MediaTrack rewrites.
     media_chunk_counts: HashMap<String, u32>,
+    /// Live in-memory relational `UserTable` overlay so row-delta mutations never deserialize or
+    /// re-encode whole tables on every statement; whole-table snapshots materialize on flush/export.
+    /// Ordered by lowercase table name so paged keyed-snapshot scans stay strictly bounded.
+    user_tables: BTreeMap<String, CachedUserTable>,
     key_ring: Option<KeyRing>,
     /// Pending remote SSTs recorded in LSM_MANIFEST before an ObjectStore is attached.
     pending_remote: Vec<ManifestEvalSstEntry>,
@@ -1681,6 +1697,7 @@ impl EvalLsmStore {
             ssts,
             next_sst_id,
             media_chunk_counts: HashMap::new(),
+            user_tables: BTreeMap::new(),
             key_ring,
             pending_remote,
             tde_retired_remote: Vec::new(),
@@ -2297,6 +2314,7 @@ impl EvalLsmStore {
     }
 
     pub(crate) fn flush_inner(&mut self, auto_compact: bool) -> Result<bool> {
+        self.materialize_dirty_user_tables_to_memtable();
         if self.memtable.is_empty() {
             return Ok(false);
         }
@@ -2361,7 +2379,8 @@ impl EvalLsmStore {
         let keep_tombstones = self.retain_raft_tombstones
             || local_count != self.ssts.len()
             || !self.pending_remote.is_empty()
-            || !self.memtable.is_empty();
+            || !self.memtable.is_empty()
+            || self.has_dirty_user_tables();
         local.sort_unstable_by(|a, b| a.min_key.cmp(&b.min_key));
         let mut runs: Vec<Vec<SstMeta>> = Vec::new();
         let mut selected = Vec::new();
@@ -2664,7 +2683,13 @@ impl EvalLsmStore {
         };
         let after = |k: &str| start_after.is_none_or(|a| k > a);
 
-        for sst in &self.ssts {
+        // Visit SSTs ordered by `min_key` so the earliest overlapping SST establishes the tightest
+        // `bound` first and later SSTs with `min_key > bound` are skipped with zero I/O.
+        let mut sst_order: Vec<usize> = (0..self.ssts.len()).collect();
+        sst_order.sort_by(|&a, &b| self.ssts[a].min_key.cmp(&self.ssts[b].min_key));
+        let mut merged_bytes = 0usize;
+        for sst_idx in sst_order {
+            let sst = &self.ssts[sst_idx];
             if !sst.max_key.is_empty() && sst.max_key.as_str() < full_prefix {
                 continue;
             }
@@ -2676,6 +2701,26 @@ impl EvalLsmStore {
             }
             if !sst.max_key.is_empty() && !after(sst.max_key.as_str()) {
                 continue;
+            }
+            if let Some(ref b) = bound
+                && !sst.min_key.is_empty()
+                && sst.min_key.as_str() > b.as_str()
+            {
+                continue;
+            }
+            // If we already buffered >= max_source_bytes and this SST starts strictly past our
+            // highest buffered key, it cannot override any buffered key and we already have a full
+            // page — cut at the highest buffered key and stop scanning later SSTs!
+            if merged_bytes >= max_source_bytes
+                && !sst.min_key.is_empty()
+                && let Some((last_k, _)) = merged.last_key_value()
+                && sst.min_key.as_str() > last_k.as_str()
+            {
+                let cut_k = last_k.clone();
+                if bound.as_ref().is_none_or(|b| cut_k < *b) {
+                    bound = Some(cut_k);
+                }
+                break;
             }
             let mut taken = 0usize;
             let mut bytes = 0usize;
@@ -2694,12 +2739,23 @@ impl EvalLsmStore {
                     if !after(k.as_str()) {
                         return Ok(true);
                     }
+                    if let Some(ref b) = bound
+                        && k.as_str() > b.as_str()
+                    {
+                        return Ok(false);
+                    }
                     if taken >= max_keys || bytes >= max_source_bytes {
+                        #[cfg(test)]
+                        add_snapshot_scan_bytes_read(k.len() + entry.payload.len());
                         cut = true;
                         return Ok(false);
                     }
                     taken += 1;
-                    bytes = bytes.saturating_add(k.len() + entry.payload.len());
+                    let entry_bytes = k.len() + entry.payload.len();
+                    bytes = bytes.saturating_add(entry_bytes);
+                    merged_bytes = merged_bytes.saturating_add(entry_bytes);
+                    #[cfg(test)]
+                    add_snapshot_scan_bytes_read(entry_bytes);
                     last = Some(k.clone());
                     merge(&mut merged, k, entry);
                     Ok(true)
@@ -2725,10 +2781,14 @@ impl EvalLsmStore {
                 break;
             }
             if taken >= max_keys || bytes >= max_source_bytes {
+                #[cfg(test)]
+                add_snapshot_scan_bytes_read(k.len() + entry.payload.len());
                 cut = true;
                 break;
             }
             bytes = bytes.saturating_add(k.len() + entry.payload.len());
+            #[cfg(test)]
+            add_snapshot_scan_bytes_read(k.len() + entry.payload.len());
             last = Some(k.clone());
             merge(&mut merged, k.clone(), entry.clone());
         }
@@ -2750,6 +2810,15 @@ impl EvalLsmStore {
         if page.len() > max_keys {
             page.truncate(max_keys);
             more = true;
+        }
+        let mut page_bytes = 0usize;
+        for (i, (k, entry)) in page.iter().enumerate() {
+            if i > 0 && page_bytes >= max_source_bytes {
+                page.truncate(i);
+                more = true;
+                break;
+            }
+            page_bytes = page_bytes.saturating_add(k.len() + entry.payload.len());
         }
         Ok((page, more))
     }
@@ -4416,35 +4485,517 @@ impl EvalLsmStore {
         self.delete_raw(LsmNamespace::Checkpoint, lsm_key, version_ns)
     }
 
+    #[inline]
+    fn has_dirty_user_tables(&self) -> bool {
+        self.user_tables.values().any(|c| c.dirty)
+    }
+
+    #[inline]
+    fn dirty_user_table_count(&self) -> usize {
+        self.user_tables.values().filter(|c| c.dirty).count()
+    }
+
+    fn materialize_dirty_user_tables_to_memtable(&mut self) {
+        for (name, entry) in self.user_tables.iter_mut() {
+            if !entry.dirty {
+                continue;
+            }
+            let ck = Self::composite_key(LsmNamespace::UserTable, name);
+            match &entry.state {
+                LiveUserTableState::Live(live) => {
+                    let payload = live.table.encode_bin();
+                    let version_ns = live.table.updated_ns;
+                    let should_insert = match self.memtable.get(&ck) {
+                        Some(existing) => version_ns >= existing.version_ns,
+                        None => true,
+                    };
+                    if should_insert {
+                        self.memtable_bytes += ck.len() + payload.len() + 16;
+                        self.memtable.insert(
+                            ck,
+                            LsmEntry {
+                                version_ns,
+                                deleted: false,
+                                payload,
+                            },
+                        );
+                    }
+                }
+                LiveUserTableState::Deleted(version_ns) => {
+                    let version_ns = *version_ns;
+                    let should_insert = match self.memtable.get(&ck) {
+                        Some(existing) => version_ns >= existing.version_ns,
+                        None => true,
+                    };
+                    if should_insert {
+                        self.memtable_bytes += ck.len() + 16;
+                        self.memtable.insert(
+                            ck,
+                            LsmEntry {
+                                version_ns,
+                                deleted: true,
+                                payload: Vec::new(),
+                            },
+                        );
+                    }
+                }
+            }
+            entry.dirty = false;
+        }
+    }
+
+    fn load_user_table_into_cache(&mut self, low: &str) -> Result<()> {
+        if self.user_tables.contains_key(low) {
+            return Ok(());
+        }
+        if let Some(entry) = self.get_exact_revision(LsmNamespace::UserTable, low)? {
+            let state = if entry.deleted {
+                LiveUserTableState::Deleted(entry.version_ns)
+            } else {
+                let tbl = UserTable::decode_bin(&entry.payload)?;
+                LiveUserTableState::Live(LiveUserTable::from_user_table(tbl))
+            };
+            self.user_tables.insert(
+                low.to_string(),
+                CachedUserTable {
+                    state,
+                    dirty: false,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Return a shared reference to an already-cached live user table (zero cloning).
+    pub(crate) fn get_cached_live_user_table(&self, name: &str) -> Option<&LiveUserTable> {
+        let low = name.to_ascii_lowercase();
+        match self.user_tables.get(&low) {
+            Some(CachedUserTable {
+                state: LiveUserTableState::Live(live),
+                ..
+            }) => Some(live),
+            _ => None,
+        }
+    }
+
+    /// Ensure table `name` is loaded into the in-memory live cache and return a shared reference.
+    pub(crate) fn ensure_user_table_cached(&mut self, name: &str) -> Result<Option<&LiveUserTable>> {
+        let low = name.to_ascii_lowercase();
+        self.load_user_table_into_cache(&low)?;
+        Ok(match self.user_tables.get(&low) {
+            Some(CachedUserTable {
+                state: LiveUserTableState::Live(live),
+                ..
+            }) => Some(live),
+            _ => None,
+        })
+    }
+
+    /// Reserve `next_rowid` on a cached live table without marking it dirty (so uncommitted
+    /// transactional inserts never collide with concurrent autocommit inserts).
+    pub(crate) fn reserve_user_table_next_rowid(&mut self, name: &str, new_next_rowid: u64) {
+        let low = name.to_ascii_lowercase();
+        if let Some(CachedUserTable {
+            state: LiveUserTableState::Live(live),
+            ..
+        }) = self.user_tables.get_mut(&low)
+        {
+            live.table.next_rowid = live.table.next_rowid.max(new_next_rowid);
+        }
+    }
+
+    /// Strictly monotonic timestamp version for table `name` so create/mutate/drop/recreate
+    /// events always order cleanly across SST checkpoints and WAL replay.
+    pub(crate) fn next_user_table_version(&mut self, name: &str) -> Result<u64> {
+        let low = name.to_ascii_lowercase();
+        self.load_user_table_into_cache(&low)?;
+        let prev = match self.user_tables.get(&low) {
+            Some(CachedUserTable {
+                state: LiveUserTableState::Live(live),
+                ..
+            }) => live.table.updated_ns,
+            Some(CachedUserTable {
+                state: LiveUserTableState::Deleted(ver),
+                ..
+            }) => *ver,
+            None => 0,
+        };
+        Ok(crate::model::ids::now_unix_nanos().max(prev.saturating_add(1)))
+    }
+
     pub fn put_user_table(&mut self, tbl: &UserTable) -> Result<()> {
-        self.put_raw(
-            LsmNamespace::UserTable,
-            &tbl.name.to_ascii_lowercase(),
-            tbl.updated_ns,
-            tbl.encode_bin(),
-        )
+        self.put_user_table_at_lsn(tbl, tbl.last_wal_lsn, false)
+    }
+
+    pub(crate) fn put_user_table_at_lsn(
+        &mut self,
+        tbl: &UserTable,
+        wal_lsn: u64,
+        respect_lsn_gate: bool,
+    ) -> Result<()> {
+        let low = tbl.name.to_ascii_lowercase();
+        self.load_user_table_into_cache(&low)?;
+        if respect_lsn_gate
+            && let Some(existing) = self.user_tables.get(&low)
+        {
+            match &existing.state {
+                LiveUserTableState::Live(live) => {
+                    if wal_lsn > 0
+                        && live.table.last_wal_lsn > 0
+                        && wal_lsn <= live.table.last_wal_lsn
+                    {
+                        return Ok(());
+                    }
+                    if wal_lsn == 0 && tbl.updated_ns < live.table.updated_ns {
+                        return Ok(());
+                    }
+                }
+                LiveUserTableState::Deleted(del_ver) => {
+                    if tbl.updated_ns < *del_ver {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let mut owned = tbl.clone();
+        owned.name = low.clone();
+        if wal_lsn > 0 {
+            owned.last_wal_lsn = wal_lsn;
+        }
+        self.user_tables.insert(
+            low,
+            CachedUserTable {
+                state: LiveUserTableState::Live(LiveUserTable::from_user_table(owned)),
+                dirty: true,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn delete_user_table(&mut self, name: &str, version_ns: u64) -> Result<()> {
+        self.delete_user_table_at_lsn(name, version_ns, 0, false)
+    }
+
+    pub(crate) fn delete_user_table_at_lsn(
+        &mut self,
+        name: &str,
+        version_ns: u64,
+        wal_lsn: u64,
+        respect_lsn_gate: bool,
+    ) -> Result<()> {
+        let low = name.to_ascii_lowercase();
+        self.load_user_table_into_cache(&low)?;
+        if respect_lsn_gate
+            && let Some(existing) = self.user_tables.get(&low)
+        {
+            match &existing.state {
+                LiveUserTableState::Live(live) => {
+                    if wal_lsn > 0
+                        && live.table.last_wal_lsn > 0
+                        && wal_lsn <= live.table.last_wal_lsn
+                    {
+                        return Ok(());
+                    }
+                    if version_ns < live.table.updated_ns {
+                        return Ok(());
+                    }
+                }
+                LiveUserTableState::Deleted(del_ver) => {
+                    if version_ns <= *del_ver {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let eff_ver = match self.user_tables.get(&low) {
+            Some(CachedUserTable {
+                state: LiveUserTableState::Live(live),
+                ..
+            }) => version_ns.max(live.table.updated_ns),
+            Some(CachedUserTable {
+                state: LiveUserTableState::Deleted(del_ver),
+                ..
+            }) => version_ns.max(*del_ver),
+            None => version_ns,
+        };
+        self.user_tables.insert(
+            low,
+            CachedUserTable {
+                state: LiveUserTableState::Deleted(eff_ver),
+                dirty: true,
+            },
+        );
+        Ok(())
+    }
+
+    /// Apply a single O(1) relational-table delta directly to the live in-memory overlay without
+    /// serializing the whole table; whole-table snapshots are written to SSTs on flush/checkpoint.
+    pub(crate) fn apply_user_table_delta(
+        &mut self,
+        op: &UserTableDeltaOp,
+        updated_ns: u64,
+        wal_lsn: u64,
+        respect_lsn_gate: bool,
+    ) -> Result<bool> {
+        match op {
+            UserTableDeltaOp::CreateTable {
+                table,
+                columns,
+                created_ns,
+            } => {
+                let low = table.to_ascii_lowercase();
+                self.load_user_table_into_cache(&low)?;
+                if respect_lsn_gate
+                    && let Some(existing) = self.user_tables.get(&low)
+                {
+                    match &existing.state {
+                        LiveUserTableState::Live(live) => {
+                            if wal_lsn > 0
+                                && live.table.last_wal_lsn > 0
+                                && wal_lsn <= live.table.last_wal_lsn
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        LiveUserTableState::Deleted(del_ver) => {
+                            if updated_ns <= *del_ver {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                let tbl = UserTable {
+                    name: low.clone(),
+                    columns: columns.clone(),
+                    rows: Vec::new(),
+                    next_rowid: 1,
+                    created_ns: *created_ns,
+                    updated_ns,
+                    last_wal_lsn: wal_lsn,
+                };
+                self.user_tables.insert(
+                    low,
+                    CachedUserTable {
+                        state: LiveUserTableState::Live(LiveUserTable::from_user_table(tbl)),
+                        dirty: true,
+                    },
+                );
+                Ok(true)
+            }
+            UserTableDeltaOp::DropTable { table } => {
+                self.delete_user_table_at_lsn(table, updated_ns, wal_lsn, respect_lsn_gate)?;
+                Ok(true)
+            }
+            UserTableDeltaOp::AlterAddColumn { table, column } => {
+                let low = table.to_ascii_lowercase();
+                self.load_user_table_into_cache(&low)?;
+                let Some(entry) = self.user_tables.get_mut(&low) else {
+                    return Ok(false);
+                };
+                let LiveUserTableState::Live(live) = &mut entry.state else {
+                    return Ok(false);
+                };
+                if respect_lsn_gate
+                    && wal_lsn > 0
+                    && live.table.last_wal_lsn > 0
+                    && wal_lsn <= live.table.last_wal_lsn
+                {
+                    return Ok(false);
+                }
+                live.apply_alter_add_column(column.clone(), updated_ns, wal_lsn);
+                entry.dirty = true;
+                Ok(true)
+            }
+            UserTableDeltaOp::TruncateTable { table } => {
+                let low = table.to_ascii_lowercase();
+                self.load_user_table_into_cache(&low)?;
+                let Some(entry) = self.user_tables.get_mut(&low) else {
+                    return Ok(false);
+                };
+                let LiveUserTableState::Live(live) = &mut entry.state else {
+                    return Ok(false);
+                };
+                if respect_lsn_gate
+                    && wal_lsn > 0
+                    && live.table.last_wal_lsn > 0
+                    && wal_lsn <= live.table.last_wal_lsn
+                {
+                    return Ok(false);
+                }
+                live.apply_truncate(updated_ns, wal_lsn);
+                entry.dirty = true;
+                Ok(true)
+            }
+            UserTableDeltaOp::InsertRows {
+                table,
+                rows,
+                next_rowid,
+            } => {
+                let low = table.to_ascii_lowercase();
+                self.load_user_table_into_cache(&low)?;
+                let Some(entry) = self.user_tables.get_mut(&low) else {
+                    return Ok(false);
+                };
+                let LiveUserTableState::Live(live) = &mut entry.state else {
+                    return Ok(false);
+                };
+                if respect_lsn_gate
+                    && wal_lsn > 0
+                    && live.table.last_wal_lsn > 0
+                    && wal_lsn <= live.table.last_wal_lsn
+                {
+                    return Ok(false);
+                }
+                live.apply_insert_rows(rows.clone(), *next_rowid, updated_ns, wal_lsn);
+                entry.dirty = true;
+                Ok(true)
+            }
+            UserTableDeltaOp::UpdateRows {
+                table,
+                rows,
+                positions,
+            } => {
+                let low = table.to_ascii_lowercase();
+                self.load_user_table_into_cache(&low)?;
+                let Some(entry) = self.user_tables.get_mut(&low) else {
+                    return Ok(false);
+                };
+                let LiveUserTableState::Live(live) = &mut entry.state else {
+                    return Ok(false);
+                };
+                if respect_lsn_gate
+                    && wal_lsn > 0
+                    && live.table.last_wal_lsn > 0
+                    && wal_lsn <= live.table.last_wal_lsn
+                {
+                    return Ok(false);
+                }
+                live.apply_update_rows(rows.clone(), positions.as_deref(), updated_ns, wal_lsn);
+                entry.dirty = true;
+                Ok(true)
+            }
+            UserTableDeltaOp::DeleteRows {
+                table,
+                rowids,
+                positions,
+            } => {
+                let low = table.to_ascii_lowercase();
+                self.load_user_table_into_cache(&low)?;
+                let Some(entry) = self.user_tables.get_mut(&low) else {
+                    return Ok(false);
+                };
+                let LiveUserTableState::Live(live) = &mut entry.state else {
+                    return Ok(false);
+                };
+                if respect_lsn_gate
+                    && wal_lsn > 0
+                    && live.table.last_wal_lsn > 0
+                    && wal_lsn <= live.table.last_wal_lsn
+                {
+                    return Ok(false);
+                }
+                live.apply_delete_rows(rowids, positions.as_deref(), updated_ns, wal_lsn);
+                entry.dirty = true;
+                Ok(true)
+            }
+            UserTableDeltaOp::CommitTx | UserTableDeltaOp::RollbackTx => Ok(false),
+        }
     }
 
     pub fn get_user_table(&self, name: &str) -> Result<Option<UserTable>> {
-        match self.get_exact(LsmNamespace::UserTable, &name.to_ascii_lowercase())? {
+        let low = name.to_ascii_lowercase();
+        if let Some(cached) = self.user_tables.get(&low) {
+            return Ok(match &cached.state {
+                LiveUserTableState::Live(live) => Some(live.table.clone()),
+                LiveUserTableState::Deleted(_) => None,
+            });
+        }
+        match self.get_exact(LsmNamespace::UserTable, &low)? {
             Some(b) => Ok(Some(UserTable::decode_bin(&b)?)),
             None => Ok(None),
         }
     }
 
-    pub fn all_user_tables(&self) -> Result<Vec<UserTable>> {
-        let rows = self.scan_prefix(LsmNamespace::UserTable, "")?;
-        rows.into_iter()
-            .map(|(_, b)| UserTable::decode_bin(&b))
-            .collect()
+    /// O(1) schema lookup when cached (avoids cloning rows during `INSERT` / `DESCRIBE` / planning).
+    pub(crate) fn get_user_table_columns(&self, name: &str) -> Result<Option<Vec<ColumnDef>>> {
+        let low = name.to_ascii_lowercase();
+        if let Some(cached) = self.user_tables.get(&low) {
+            return Ok(match &cached.state {
+                LiveUserTableState::Live(live) => Some(live.table.columns.clone()),
+                LiveUserTableState::Deleted(_) => None,
+            });
+        }
+        Ok(self.get_user_table(&low)?.map(|t| t.columns))
     }
 
-    pub fn delete_user_table(&mut self, name: &str, version_ns: u64) -> Result<()> {
-        self.delete_raw(
-            LsmNamespace::UserTable,
-            &name.to_ascii_lowercase(),
-            version_ns,
-        )
+    /// O(1) existence check when cached (avoids decoding/cloning rows).
+    pub(crate) fn user_table_exists(&self, name: &str) -> Result<bool> {
+        let low = name.to_ascii_lowercase();
+        if let Some(cached) = self.user_tables.get(&low) {
+            return Ok(matches!(cached.state, LiveUserTableState::Live(_)));
+        }
+        Ok(self.get_exact(LsmNamespace::UserTable, &low)?.is_some())
+    }
+
+    /// O(1) row-count lookup when cached (avoids cloning rows during CBO cardinality estimation).
+    pub(crate) fn user_table_row_count(&self, name: &str) -> Result<Option<usize>> {
+        let low = name.to_ascii_lowercase();
+        if let Some(cached) = self.user_tables.get(&low) {
+            return Ok(match &cached.state {
+                LiveUserTableState::Live(live) => Some(live.table.rows.len()),
+                LiveUserTableState::Deleted(_) => None,
+            });
+        }
+        Ok(self.get_user_table(&low)?.map(|t| t.rows.len()))
+    }
+
+    pub fn all_user_tables(&self) -> Result<Vec<UserTable>> {
+        let mut by_name: BTreeMap<String, UserTable> = BTreeMap::new();
+        let rows = self.scan_prefix(LsmNamespace::UserTable, "")?;
+        for (k, b) in rows {
+            let low = k.to_ascii_lowercase();
+            if self.user_tables.contains_key(&low) {
+                continue;
+            }
+            by_name.insert(low, UserTable::decode_bin(&b)?);
+        }
+        for (low, cached) in &self.user_tables {
+            if let LiveUserTableState::Live(live) = &cached.state {
+                by_name.insert(low.clone(), live.table.clone());
+            }
+        }
+        Ok(by_name.into_values().collect())
+    }
+
+    /// Schema-only listing of all live user tables (never clones rows of cached tables).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn all_user_table_schemas(&self) -> Result<Vec<(String, Vec<(String, String)>)>> {
+        let mut by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let rows = self.scan_prefix(LsmNamespace::UserTable, "")?;
+        for (k, b) in rows {
+            let low = k.to_ascii_lowercase();
+            if self.user_tables.contains_key(&low) {
+                continue;
+            }
+            let t = UserTable::decode_bin(&b)?;
+            by_name.insert(
+                low,
+                t.columns.into_iter().map(|c| (c.name, c.col_type)).collect(),
+            );
+        }
+        for (low, cached) in &self.user_tables {
+            if let LiveUserTableState::Live(live) = &cached.state {
+                by_name.insert(
+                    low.clone(),
+                    live.table
+                        .columns
+                        .iter()
+                        .map(|c| (c.name.clone(), c.col_type.clone()))
+                        .collect(),
+                );
+            }
+        }
+        Ok(by_name.into_iter().collect())
     }
 
     pub fn put_secondary_index(&mut self, idx: &SecondaryIndexDef) -> Result<()> {
@@ -4887,6 +5438,32 @@ impl EvalLsmStore {
     pub fn export_keyed_tables_json(&self) -> Result<Option<String>> {
         let mut entries: Vec<JsonValue> = Vec::new();
         for &ns in Self::KEYED_SNAPSHOT_NAMESPACES {
+            if ns == LsmNamespace::UserTable {
+                let mut cursor: Option<String> = None;
+                loop {
+                    let (rows, next) = self.scan_keyed_snapshot_namespace_page(
+                        ns,
+                        cursor.as_deref(),
+                        KEYED_SNAPSHOT_PAGE_KEYS,
+                        KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+                    )?;
+                    for row in rows {
+                        let Some(payload) = row.payload else {
+                            continue;
+                        };
+                        entries.push(JsonValue::Array(vec![
+                            JsonValue::Int(ns as u8 as i64),
+                            JsonValue::String(row.key),
+                            JsonValue::String(crate::codec::base64::base64_encode(&payload)),
+                        ]));
+                    }
+                    match next {
+                        Some(n) => cursor = Some(n),
+                        None => break,
+                    }
+                }
+                continue;
+            }
             for (key, payload) in self.scan_prefix(ns, "")? {
                 entries.push(JsonValue::Array(vec![
                     JsonValue::Int(ns as u8 as i64),
@@ -4939,6 +5516,109 @@ impl EvalLsmStore {
         max_source_bytes: usize,
     ) -> Result<KeyedSnapshotPage> {
         let prefix = Self::composite_key(ns, "");
+        if ns == LsmNamespace::UserTable {
+            let max_keys = max_keys.max(1);
+            let max_source_bytes = max_source_bytes.max(1);
+            let (disk_page, disk_more) =
+                self.merged_prefix_page(&prefix, start_after, max_keys, max_source_bytes)?;
+            let disk_bound = if disk_more {
+                disk_page.last().map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            let range_lower = match start_after {
+                Some(a) => match a.strip_prefix(&prefix) {
+                    Some(rest) => std::ops::Bound::Excluded(rest),
+                    None if a < prefix.as_str() => std::ops::Bound::Unbounded,
+                    None => return Ok((Vec::new(), None)),
+                },
+                None => std::ops::Bound::Unbounded,
+            };
+            let mut dirty_page: Vec<(String, LsmEntry)> = Vec::new();
+            let mut dirty_taken = 0usize;
+            let mut dirty_bytes = 0usize;
+            let mut dirty_last: Option<String> = None;
+            let mut dirty_cut = false;
+            for (low, cached) in self
+                .user_tables
+                .range::<str, _>((range_lower, std::ops::Bound::Unbounded))
+            {
+                if !cached.dirty {
+                    continue;
+                }
+                let ck = Self::composite_key(LsmNamespace::UserTable, low);
+                if let Some(ref b) = disk_bound
+                    && ck.as_str() > b.as_str()
+                {
+                    dirty_cut = true;
+                    break;
+                }
+                if dirty_taken >= max_keys || dirty_bytes >= max_source_bytes {
+                    dirty_cut = true;
+                    break;
+                }
+                let entry = match &cached.state {
+                    LiveUserTableState::Live(live) => LsmEntry {
+                        version_ns: live.table.updated_ns,
+                        deleted: false,
+                        payload: live.table.encode_bin_for_snapshot(),
+                    },
+                    LiveUserTableState::Deleted(ver) => LsmEntry {
+                        version_ns: *ver,
+                        deleted: true,
+                        payload: Vec::new(),
+                    },
+                };
+                dirty_taken += 1;
+                dirty_bytes = dirty_bytes.saturating_add(ck.len() + entry.payload.len());
+                dirty_last = Some(ck.clone());
+                dirty_page.push((ck, entry));
+            }
+            let dirty_bound = if dirty_cut { dirty_last } else { None };
+            let bound = match (disk_bound, dirty_bound) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let mut merged: BTreeMap<String, LsmEntry> = disk_page.into_iter().collect();
+            for (k, e) in dirty_page {
+                merged.insert(k, e);
+            }
+            let mut more = bound.is_some();
+            let mut page: Vec<(String, LsmEntry)> = match &bound {
+                Some(b) => merged
+                    .into_iter()
+                    .take_while(|(k, _)| k.as_str() <= b.as_str())
+                    .collect(),
+                None => merged.into_iter().collect(),
+            };
+            if page.len() > max_keys {
+                page.truncate(max_keys);
+                more = true;
+            }
+            let mut page_bytes = 0usize;
+            for (i, (k, entry)) in page.iter().enumerate() {
+                if i > 0 && page_bytes >= max_source_bytes {
+                    page.truncate(i);
+                    more = true;
+                    break;
+                }
+                page_bytes = page_bytes.saturating_add(k.len() + entry.payload.len());
+            }
+            let next = if more {
+                page.last().map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            let rows = page
+                .into_iter()
+                .map(|(k, e)| KeyedSnapshotRow {
+                    key: k.strip_prefix(&prefix).unwrap_or(&k).to_string(),
+                    version_ns: e.version_ns,
+                    payload: (!e.deleted).then_some(e.payload),
+                })
+                .collect();
+            return Ok((rows, next));
+        }
         let (page, more) =
             self.merged_prefix_page(&prefix, start_after, max_keys, max_source_bytes)?;
         let next = if more {
@@ -4969,6 +5649,24 @@ impl EvalLsmStore {
         ns: LsmNamespace,
     ) -> Result<Vec<KeyedSnapshotRow>> {
         let prefix = Self::composite_key(ns, "");
+        if ns == LsmNamespace::UserTable {
+            let mut out = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let (rows, next) = self.scan_keyed_snapshot_namespace_page(
+                    ns,
+                    cursor.as_deref(),
+                    KEYED_SNAPSHOT_PAGE_KEYS,
+                    KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+                )?;
+                out.extend(rows);
+                match next {
+                    Some(n) => cursor = Some(n),
+                    None => break,
+                }
+            }
+            return Ok(out);
+        }
         Ok(self
             .merged_prefix(prefix.clone(), None)?
             .into_iter()
@@ -5071,7 +5769,16 @@ impl EvalLsmStore {
     pub(crate) fn import_snapshot_keys(
         &mut self,
         raw: &str,
+        seen: Option<&mut HashSet<String>>,
+    ) -> Result<()> {
+        self.import_snapshot_keys_at_lsn(raw, seen, 0)
+    }
+
+    pub(crate) fn import_snapshot_keys_at_lsn(
+        &mut self,
+        raw: &str,
         mut seen: Option<&mut HashSet<String>>,
+        local_wal_lsn: u64,
     ) -> Result<()> {
         let v = json::parse(raw)?;
         let arr = v
@@ -5149,6 +5856,8 @@ impl EvalLsmStore {
                             self.delete_raw(ns, key, version)?;
                             if ns == LsmNamespace::MediaTrack {
                                 self.media_chunk_counts.remove(key);
+                            } else if ns == LsmNamespace::UserTable {
+                                self.user_tables.remove(&key.to_ascii_lowercase());
                             }
                         }
                     }
@@ -5166,6 +5875,23 @@ impl EvalLsmStore {
                 // later CDC sequence numbers ordered (`TRA-201`).
                 let sc = EvalScore::decode_bin(&payload)?;
                 self.put_raw(ns, key, sc.version_ns, payload)?;
+            } else if ns == LsmNamespace::UserTable {
+                // Replace any leader-side local WAL LSN with this follower's current local WAL
+                // LSN so pre-install WAL frames cannot replay over the imported snapshot image.
+                let mut tbl = UserTable::decode_bin(&payload)?;
+                let version = match leader_version {
+                    Some(version) => self.snapshot_import_version(ns, key, version)?,
+                    None => now_ns,
+                };
+                tbl.updated_ns = tbl.updated_ns.max(version);
+                tbl.last_wal_lsn = local_wal_lsn;
+                let encoded = if local_wal_lsn > 0 {
+                    tbl.encode_bin()
+                } else {
+                    tbl.encode_bin_for_snapshot()
+                };
+                self.put_raw(ns, key, version, encoded)?;
+                self.user_tables.remove(&key.to_ascii_lowercase());
             } else {
                 let version = match leader_version {
                     Some(version) => self.snapshot_import_version(ns, key, version)?,
@@ -5247,7 +5973,7 @@ impl EvalLsmStore {
     }
 
     pub fn memtable_len(&self) -> usize {
-        self.memtable.len()
+        self.memtable.len() + self.dirty_user_table_count()
     }
 
     fn commit_manifest(&self) -> Result<()> {
@@ -12200,4 +12926,92 @@ mod tests {
         drop(lsm);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn keyed_snapshot_user_table_pages_stay_bounded() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_snapshot_ut_bounded_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut lsm = EvalLsmStore::open(dir.join("eval_lsm"), 4 * 1024 * 1024).unwrap();
+        let n_tables = 20usize;
+        let payload_len = 3 * 1024 * 1024usize;
+        let big_str = "x".repeat(payload_len);
+        let mut total_ns_bytes = 0u64;
+        for i in 0..n_tables {
+            let name = format!("ut_{i:02}");
+            let mut tbl = UserTable::new(
+                name.clone(),
+                vec![ColumnDef {
+                    name: "v".into(),
+                    col_type: "TEXT".into(),
+                    primary_key: false,
+                    not_null: false,
+                }],
+            );
+            tbl.rows
+                .push(BTreeMap::from([("v".into(), JsonValue::String(big_str.clone()))]));
+            let encoded = tbl.encode_bin_for_snapshot();
+            total_ns_bytes += encoded.len() as u64;
+            lsm.put_raw(LsmNamespace::UserTable, &name, 1000 + i as u64, encoded)
+                .unwrap();
+        }
+        lsm.flush().unwrap();
+
+        reset_snapshot_scan_bytes_read();
+        let mut chunks = 0usize;
+        let mut cursor = None;
+        let mut seen = Vec::new();
+        loop {
+            let (rows, next) = lsm
+                .scan_keyed_snapshot_namespace_page(
+                    LsmNamespace::UserTable,
+                    cursor.as_deref(),
+                    KEYED_SNAPSHOT_PAGE_KEYS,
+                    KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+                )
+                .unwrap();
+            chunks += 1;
+            for r in rows {
+                seen.push(r.key);
+            }
+            match next {
+                Some(n) => cursor = Some(n),
+                None => break,
+            }
+        }
+        let read_bytes = get_snapshot_scan_bytes_read();
+        assert_eq!(seen.len(), n_tables);
+        assert!(chunks >= n_tables, "expected paging across 3 MiB tables, got {chunks} pages");
+        assert!(
+            read_bytes <= total_ns_bytes * 2 + (payload_len as u64 * 2),
+            "keyed snapshot read amplified: read_bytes={read_bytes}, total_ns_bytes={total_ns_bytes}, ratio={:.2}x",
+            read_bytes as f64 / total_ns_bytes as f64
+        );
+
+        drop(lsm);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SNAPSHOT_SCAN_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_snapshot_scan_bytes_read() {
+    SNAPSHOT_SCAN_BYTES_READ.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn get_snapshot_scan_bytes_read() -> u64 {
+    SNAPSHOT_SCAN_BYTES_READ.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn add_snapshot_scan_bytes_read(n: usize) {
+    SNAPSHOT_SCAN_BYTES_READ.with(|c| c.set(c.get().saturating_add(n as u64)));
 }
