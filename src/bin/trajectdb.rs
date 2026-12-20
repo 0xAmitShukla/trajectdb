@@ -2922,6 +2922,7 @@ fn handle_coordinator_pg_session(
 
     // Handle at most one optional SSLRequest before StartupMessage (`[RT2-P1-14]`)
     let mut startup_params: HashMap<String, String> = HashMap::new();
+    let mut startup_gucs: Vec<(String, String)> = Vec::new();
     let mut negotiated_tls = false;
     let mut ssl_requests_seen = 0u8;
     let startup_deadline = Instant::now() + Duration::from_secs(30);
@@ -3019,6 +3020,7 @@ fn handle_coordinator_pg_session(
         while idx + 1 < parts.len() && !parts[idx].is_empty() {
             let k = String::from_utf8_lossy(parts[idx]).to_string();
             let v = String::from_utf8_lossy(parts[idx + 1]).to_string();
+            startup_gucs.push((k.clone(), v.clone()));
             startup_params.insert(k, v);
             idx += 2;
         }
@@ -3032,12 +3034,7 @@ fn handle_coordinator_pg_session(
         handler.authenticate(None).ok()
     };
     let principal = match initial_auth {
-        Some(p) => {
-            if pg_write_msg(&mut stream, b'R', &0u32.to_be_bytes()).is_err() {
-                return;
-            }
-            p
-        }
+        Some(p) => p,
         None => {
             // Request cleartext password (API key or OIDC JWT) when --pg-require-password is set
             // or unauthenticated startup auth failed.
@@ -3110,12 +3107,7 @@ fn handle_coordinator_pg_session(
                 user.as_deref()
             };
             match handler.authenticate(candidate) {
-                Ok(p) => {
-                    if pg_write_msg(&mut stream, b'R', &0u32.to_be_bytes()).is_err() {
-                        return;
-                    }
-                    p
-                }
+                Ok(p) => p,
                 Err(_) => {
                     let _ = pg_write_error(&mut stream, "28P01", "authentication failed");
                     let _ = stream.flush();
@@ -3125,7 +3117,15 @@ fn handle_coordinator_pg_session(
         }
     };
 
-    if pg_write_param_status(&mut stream, "server_version", "16.0 (TrajectDB Coordinator)").is_err()
+    if let Err(msg) = trajectdb::server::pgwire::validate_pg_startup_client_encoding(&startup_gucs)
+    {
+        let _ = pg_write_error(&mut stream, "22023", msg);
+        let _ = stream.flush();
+        return;
+    }
+
+    if pg_write_msg(&mut stream, b'R', &0u32.to_be_bytes()).is_err()
+        || pg_write_param_status(&mut stream, "server_version", "16.0 (TrajectDB Coordinator)").is_err()
         || pg_write_param_status(&mut stream, "client_encoding", "UTF8").is_err()
         || pg_write_param_status(&mut stream, "TimeZone", "UTC").is_err()
         || pg_write_param_status(&mut stream, "standard_conforming_strings", "on").is_err()
