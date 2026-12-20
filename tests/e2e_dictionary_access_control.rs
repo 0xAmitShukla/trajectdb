@@ -2743,3 +2743,72 @@ fn insert_into_unauthorized_dictionary_colliding_with_legacy_table_is_refused() 
     assert_eq!(dict_has.rows[0][0], JsonValue::Int(0));
     assert_eq!(dict_has.rows[0][1], JsonValue::Int(0));
 }
+
+#[test]
+fn single_node_migration_allows_authorized_dynamic_dict_and_refuses_denied_prepare() {
+    let tdb = TempDb::open("single_node_mig_dynamic_dict");
+    seed_core_fixture(&tdb.db);
+
+    tdb.db
+        .query(
+            "CREATE DICTIONARY pub_dict (id UInt64, v String DEFAULT '') \
+             PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'public_info')) LIFETIME(0) LAYOUT(HASHED())",
+        )
+        .unwrap();
+    tdb.db
+        .query("CREATE TABLE mig_target (id UInt64, v String) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+    tdb.db
+        .create_role(RoleDef {
+            role_name: "mig_admin_dyn".into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin: true,
+            allowed_tables: HashSet::from(["public_info".into(), "mig_target".into()]),
+            api_key: Some("k-dict-acl-mig-dyn-9081".into()),
+            created_ns: 0,
+        })
+        .unwrap();
+
+    let http = spawn_server(tdb.db.clone(), "127.0.0.1:0", 4).expect("spawn http");
+
+    // Single-node level-2 migration with an authorized dynamic dictionary name succeeds.
+    let ok_body = r#"{"version":"v_dyn_ok","sql":"INSERT INTO mig_target VALUES (1, dictGet(concat('pub_','dict'),'v',toUInt64(1)))"}"#;
+    let (st_ok, body_ok) = http_req(
+        &http.addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-API-Key", "k-dict-acl-mig-dyn-9081"),
+        ],
+        ok_body,
+    );
+    assert_eq!(st_ok, 200, "authorized dynamic dict in single-node migration must succeed: {body_ok}");
+
+    // Single-node migration with PREPARE + EXECUTE referencing an unauthorized dictionary is
+    // refused upfront before applying any statement.
+    let denied_prep = r#"{"version":"v_prep_denied","sql":"INSERT INTO mig_target VALUES (2, 'should_not_land'); PREPARE p_mig_denied AS INSERT INTO mig_target VALUES (3, dictGet('payroll_dict','salary',toUInt64(1))); EXECUTE p_mig_denied"}"#;
+    let (st_den, body_den) = http_req(
+        &http.addr,
+        "POST",
+        "/api/v1/admin/migrations/record",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-API-Key", "k-dict-acl-mig-dyn-9081"),
+        ],
+        denied_prep,
+    );
+    assert_eq!(
+        st_den, 403,
+        "unauthorized PREPARE in migration must return 403: {body_den}"
+    );
+
+    let rows = tdb
+        .db
+        .query("SELECT id, v FROM mig_target ORDER BY id")
+        .unwrap();
+    assert_eq!(rows.rows.len(), 1, "unexpected rows: {:?}", rows.rows);
+    assert_eq!(rows.rows[0][0], JsonValue::Int(1));
+    assert_eq!(rows.rows[0][1], JsonValue::String("pub_1".into()));
+}

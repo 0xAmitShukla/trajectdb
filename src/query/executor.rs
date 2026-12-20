@@ -12791,25 +12791,80 @@ fn is_dict_lookup_function(name: &str) -> bool {
 }
 
 #[derive(Clone, Copy)]
-enum DictPrecheckMode {
+pub(crate) enum DictPrecheckMode {
     SelectUpfront,
     ReplicatedWrite { require_no_row_policies: bool },
 }
 
-fn authorize_expr_dict_reads_with_mode(
+const MAX_DICT_PRECHECK_DEPTH: usize = 8;
+const PREPARED_PARAM_STR_SENTINEL: &str = "__trajectdb_prepared_param__";
+
+struct DictPrecheckCtx<'a> {
+    scope: &'a DictReadScope,
+    mode: DictPrecheckMode,
+    dialect: crate::query::lexer::SqlDialect,
+    depth: usize,
+    pending_prepared: Option<&'a HashMap<String, Option<String>>>,
+}
+
+impl<'a> DictPrecheckCtx<'a> {
+    fn nested(&self, dialect: crate::query::lexer::SqlDialect) -> Result<Self> {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_DICT_PRECHECK_DEPTH {
+            return Err(DbError::PermissionDenied(format!(
+                "permission denied for role '{}': dictionary pre-check recursion depth exceeded",
+                self.scope.role_name
+            )));
+        }
+        Ok(Self {
+            scope: self.scope,
+            mode: self.mode,
+            dialect,
+            depth: next_depth,
+            pending_prepared: self.pending_prepared,
+        })
+    }
+}
+
+fn max_prepared_placeholder_index(template: &str) -> usize {
+    let bytes = template.as_bytes();
+    let mut max_idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if let Ok(idx) = template[start..end].parse::<usize>()
+                && idx <= 1024
+            {
+                max_idx = max_idx.max(idx);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    max_idx
+}
+
+fn authorize_expr_dict_reads_with_ctx(
     db: &TrajectDb,
     expr: &Expr,
-    scope: &DictReadScope,
-    mode: DictPrecheckMode,
+    ctx: &DictPrecheckCtx<'_>,
 ) -> Result<()> {
     match expr {
         Expr::Function { name, args } => {
             if is_dict_lookup_function(name) {
-                match mode {
+                match ctx.mode {
                     DictPrecheckMode::SelectUpfront => {
-                        if let Some(Expr::Literal(Literal::Str(dict_name))) = args.first() {
+                        if let Some(Expr::Literal(Literal::Str(dict_name))) = args.first()
+                            && dict_name != PREPARED_PARAM_STR_SENTINEL
+                        {
                             db.dictionaries()
-                                .authorize_dictionary_read(dict_name, scope)?;
+                                .authorize_dictionary_read(dict_name, ctx.scope)?;
                         }
                     }
                     DictPrecheckMode::ReplicatedWrite {
@@ -12818,20 +12873,26 @@ fn authorize_expr_dict_reads_with_mode(
                         let Some(Expr::Literal(Literal::Str(dict_name))) = args.first() else {
                             return Err(DbError::PermissionDenied(format!(
                                 "permission denied for role '{}': non-literal dictionary name is not permitted in replicated DML",
-                                scope.role_name
+                                ctx.scope.role_name
                             )));
                         };
+                        if dict_name == PREPARED_PARAM_STR_SENTINEL {
+                            return Err(DbError::PermissionDenied(format!(
+                                "permission denied for role '{}': parameterized dictionary name is not permitted in replicated DML",
+                                ctx.scope.role_name
+                            )));
+                        }
                         db.dictionaries()
                             .authorize_dictionary_read_for_replicated_write(
                                 dict_name,
-                                scope,
+                                ctx.scope,
                                 require_no_row_policies,
                             )?;
                     }
                 }
             }
             for arg in args {
-                authorize_expr_dict_reads_with_mode(db, arg, scope, mode)?;
+                authorize_expr_dict_reads_with_ctx(db, arg, ctx)?;
             }
         }
         Expr::Lambda { body, .. }
@@ -12842,7 +12903,7 @@ fn authorize_expr_dict_reads_with_mode(
         | Expr::InList { expr: body, .. }
         | Expr::NotInList { expr: body, .. }
         | Expr::IsNull { expr: body, .. } => {
-            authorize_expr_dict_reads_with_mode(db, body, scope, mode)?;
+            authorize_expr_dict_reads_with_ctx(db, body, ctx)?;
         }
         Expr::Window {
             args,
@@ -12851,33 +12912,33 @@ fn authorize_expr_dict_reads_with_mode(
             ..
         } => {
             for arg in args {
-                authorize_expr_dict_reads_with_mode(db, arg, scope, mode)?;
+                authorize_expr_dict_reads_with_ctx(db, arg, ctx)?;
             }
             for pe in partition_by_exprs {
-                authorize_expr_dict_reads_with_mode(db, pe, scope, mode)?;
+                authorize_expr_dict_reads_with_ctx(db, pe, ctx)?;
             }
             for ob in order_by {
                 if let Some(ref e) = ob.expr {
-                    authorize_expr_dict_reads_with_mode(db, e, scope, mode)?;
+                    authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
                 }
             }
         }
         Expr::InSubquery { expr: inner, subquery }
         | Expr::NotInSubquery { expr: inner, subquery } => {
-            authorize_expr_dict_reads_with_mode(db, inner, scope, mode)?;
-            authorize_select_dict_reads_with_mode(db, subquery, scope, mode)?;
+            authorize_expr_dict_reads_with_ctx(db, inner, ctx)?;
+            authorize_select_dict_reads_with_ctx(db, subquery, ctx)?;
         }
         Expr::Exists(subquery) | Expr::ScalarSubquery(subquery) => {
-            authorize_select_dict_reads_with_mode(db, subquery, scope, mode)?;
+            authorize_select_dict_reads_with_ctx(db, subquery, ctx)?;
         }
         Expr::Binary { left, right, .. } => {
-            authorize_expr_dict_reads_with_mode(db, left, scope, mode)?;
-            authorize_expr_dict_reads_with_mode(db, right, scope, mode)?;
+            authorize_expr_dict_reads_with_ctx(db, left, ctx)?;
+            authorize_expr_dict_reads_with_ctx(db, right, ctx)?;
         }
         Expr::Between { expr: e, low, high, .. } => {
-            authorize_expr_dict_reads_with_mode(db, e, scope, mode)?;
-            authorize_expr_dict_reads_with_mode(db, low, scope, mode)?;
-            authorize_expr_dict_reads_with_mode(db, high, scope, mode)?;
+            authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+            authorize_expr_dict_reads_with_ctx(db, low, ctx)?;
+            authorize_expr_dict_reads_with_ctx(db, high, ctx)?;
         }
         Expr::Case {
             operand,
@@ -12885,14 +12946,14 @@ fn authorize_expr_dict_reads_with_mode(
             else_expr,
         } => {
             if let Some(op) = operand {
-                authorize_expr_dict_reads_with_mode(db, op, scope, mode)?;
+                authorize_expr_dict_reads_with_ctx(db, op, ctx)?;
             }
             for (cond, val) in branches {
-                authorize_expr_dict_reads_with_mode(db, cond, scope, mode)?;
-                authorize_expr_dict_reads_with_mode(db, val, scope, mode)?;
+                authorize_expr_dict_reads_with_ctx(db, cond, ctx)?;
+                authorize_expr_dict_reads_with_ctx(db, val, ctx)?;
             }
             if let Some(el) = else_expr {
-                authorize_expr_dict_reads_with_mode(db, el, scope, mode)?;
+                authorize_expr_dict_reads_with_ctx(db, el, ctx)?;
             }
         }
         Expr::Literal(_)
@@ -12916,73 +12977,192 @@ fn authorize_select_dict_reads(
     ) {
         return Ok(());
     }
-    authorize_select_dict_reads_with_mode(db, stmt, scope, DictPrecheckMode::SelectUpfront)
+    let ctx = DictPrecheckCtx {
+        scope,
+        mode: DictPrecheckMode::SelectUpfront,
+        dialect: crate::query::lexer::SqlDialect::Standard,
+        depth: 0,
+        pending_prepared: None,
+    };
+    authorize_select_dict_reads_with_ctx(db, stmt, &ctx)
 }
 
-fn authorize_select_dict_reads_with_mode(
+fn pre_check_live_view_dict_reads(
+    db: &TrajectDb,
+    view_name: &str,
+    ctx: &DictPrecheckCtx<'_>,
+) -> Result<()> {
+    let bare = match view_name.split_once('.') {
+        Some((database, object)) if database.eq_ignore_ascii_case("default") => object,
+        _ => view_name,
+    };
+    let raw_sql = {
+        let guard = db
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        guard
+            .eval_lsm
+            .get_materialized_view(bare)?
+            .or_else(|| {
+                guard
+                    .eval_lsm
+                    .get_materialized_view(&bare.to_ascii_lowercase())
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|mv| mv.query_sql.strip_prefix(LIVE_VIEW_PREFIX).map(str::to_string))
+    };
+    let Some(raw_sql) = raw_sql else {
+        return Ok(());
+    };
+    let (parsed, is_ch) = parse_view_sql_with_dialect(&raw_sql)?;
+    let view_dialect = if is_ch {
+        crate::query::lexer::SqlDialect::ClickHouse
+    } else {
+        crate::query::lexer::SqlDialect::Standard
+    };
+    let child = ctx.nested(view_dialect)?;
+    pre_check_statement_dict_reads_inner(db, &parsed, &child)
+}
+
+fn authorize_select_dict_reads_with_ctx(
     db: &TrajectDb,
     stmt: &SelectStmt,
-    scope: &DictReadScope,
-    mode: DictPrecheckMode,
+    ctx: &DictPrecheckCtx<'_>,
 ) -> Result<()> {
+    let mut cte_names: HashSet<String> = HashSet::new();
     for cte in &stmt.ctes {
-        authorize_select_dict_reads_with_mode(db, &cte.query, scope, mode)?;
+        cte_names.insert(cte.name.to_ascii_lowercase());
+        authorize_select_dict_reads_with_ctx(db, &cte.query, ctx)?;
     }
-    if let TableRef::Subquery(sub) = &stmt.from {
-        authorize_select_dict_reads_with_mode(db, sub, scope, mode)?;
+    match &stmt.from {
+        TableRef::Subquery(sub) => {
+            authorize_select_dict_reads_with_ctx(db, sub, ctx)?;
+        }
+        TableRef::MaterializedView(name)
+            if matches!(ctx.mode, DictPrecheckMode::ReplicatedWrite { .. })
+                && !cte_names.contains(&name.to_ascii_lowercase()) =>
+        {
+            pre_check_live_view_dict_reads(db, name, ctx)?;
+        }
+        _ => {}
     }
     for jc in &stmt.joins {
-        if let TableRef::Subquery(sub) = &jc.table {
-            authorize_select_dict_reads_with_mode(db, sub, scope, mode)?;
+        match &jc.table {
+            TableRef::Subquery(sub) => {
+                authorize_select_dict_reads_with_ctx(db, sub, ctx)?;
+            }
+            TableRef::MaterializedView(name)
+                if matches!(ctx.mode, DictPrecheckMode::ReplicatedWrite { .. })
+                    && !cte_names.contains(&name.to_ascii_lowercase()) =>
+            {
+                pre_check_live_view_dict_reads(db, name, ctx)?;
+            }
+            _ => {}
         }
         if let Some(ref on_e) = jc.on {
-            authorize_expr_dict_reads_with_mode(db, on_e, scope, mode)?;
+            authorize_expr_dict_reads_with_ctx(db, on_e, ctx)?;
         }
     }
+    for aj in &stmt.array_joins {
+        authorize_expr_dict_reads_with_ctx(db, &aj.expr, ctx)?;
+    }
     if let Some(ref w) = stmt.where_clause {
-        authorize_expr_dict_reads_with_mode(db, w, scope, mode)?;
+        authorize_expr_dict_reads_with_ctx(db, w, ctx)?;
     }
     if let Some(ref h) = stmt.having {
-        authorize_expr_dict_reads_with_mode(db, h, scope, mode)?;
+        authorize_expr_dict_reads_with_ctx(db, h, ctx)?;
     }
     for p in &stmt.projections {
         if let SelectItem::Expr { expr, .. } = p {
-            authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
         }
     }
     for ge in &stmt.group_by_exprs {
-        authorize_expr_dict_reads_with_mode(db, ge, scope, mode)?;
+        authorize_expr_dict_reads_with_ctx(db, ge, ctx)?;
     }
     for ob in &stmt.order_by {
         if let Some(ref e) = ob.expr {
-            authorize_expr_dict_reads_with_mode(db, e, scope, mode)?;
+            authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
         }
     }
     if let Some((_, ref lb_exprs)) = stmt.limit_by {
         for le in lb_exprs {
-            authorize_expr_dict_reads_with_mode(db, le, scope, mode)?;
+            authorize_expr_dict_reads_with_ctx(db, le, ctx)?;
         }
     }
     for (_, branch) in &stmt.set_ops {
-        authorize_select_dict_reads_with_mode(db, branch, scope, mode)?;
+        authorize_select_dict_reads_with_ctx(db, branch, ctx)?;
     }
     Ok(())
 }
 
 /// Pre-authorize every dictionary lookup inside a SQL statement on the Multi-Raft leader before
-/// proposing to the Raft log, preventing unauthorized or missing dictionary references from
-/// entering consensus and halting followers.
-pub(crate) fn pre_check_statement_dict_reads(
+/// proposing to the Raft log, ensuring view bodies parsed in the ClickHouse dialect are re-parsed
+/// with the same dialect when inspecting nested expressions.
+pub(crate) fn pre_check_statement_dict_reads_with_dialect(
     db: &TrajectDb,
     stmt: &Statement,
     active_role: Option<&str>,
     require_no_row_policies: bool,
+    dialect: crate::query::lexer::SqlDialect,
 ) -> Result<()> {
-    let mode = DictPrecheckMode::ReplicatedWrite {
-        require_no_row_policies,
-    };
+    pre_check_statement_dict_reads_with_mode(
+        db,
+        stmt,
+        active_role,
+        DictPrecheckMode::ReplicatedWrite {
+            require_no_row_policies,
+        },
+        dialect,
+        None,
+    )
+}
+
+/// Pre-authorize a sequential batch of SQL statements (such as a migration script), tracking
+/// `PREPARE` and `DEALLOCATE` statements declared earlier in the same batch so subsequent
+/// `EXECUTE` statements resolve against the exact template they will run.
+pub(crate) fn pre_check_statements_dict_reads_batch(
+    db: &TrajectDb,
+    stmts: &[Statement],
+    active_role: Option<&str>,
+    mode: DictPrecheckMode,
+    dialect: crate::query::lexer::SqlDialect,
+) -> Result<()> {
+    let mut pending_prepared: HashMap<String, Option<String>> = HashMap::new();
+    for stmt in stmts {
+        pre_check_statement_dict_reads_with_mode(
+            db,
+            stmt,
+            active_role,
+            mode,
+            dialect,
+            Some(&pending_prepared),
+        )?;
+        match stmt {
+            Statement::PrepareStmt { name, sql_template } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), Some(sql_template.clone()));
+            }
+            Statement::DeallocatePrepared { name } => {
+                pending_prepared.insert(name.to_ascii_lowercase(), None);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn pre_check_statement_dict_reads_with_mode(
+    db: &TrajectDb,
+    stmt: &Statement,
+    active_role: Option<&str>,
+    mode: DictPrecheckMode,
+    dialect: crate::query::lexer::SqlDialect,
+    pending_prepared: Option<&HashMap<String, Option<String>>>,
+) -> Result<()> {
     if let Statement::RefreshMaterializedView { name } = stmt {
-        return pre_check_refresh_mv_dict_reads(db, name, mode);
+        return pre_check_refresh_mv_dict_reads(db, name, mode, 0);
     }
     let caller = resolve_caller_identity(db, active_role)?;
     if caller.is_superuser {
@@ -12991,14 +13171,31 @@ pub(crate) fn pre_check_statement_dict_reads(
     let Some(scope) = db.dict_read_scope(active_role, caller.tenant_scope)? else {
         return Ok(());
     };
-    pre_check_statement_dict_reads_inner(db, stmt, &scope, mode)
+    let ctx = DictPrecheckCtx {
+        scope: &scope,
+        mode,
+        dialect,
+        depth: 0,
+        pending_prepared,
+    };
+    pre_check_statement_dict_reads_inner(db, stmt, &ctx)
 }
 
 fn pre_check_refresh_mv_dict_reads(
     db: &TrajectDb,
     name: &str,
     mode: DictPrecheckMode,
+    depth: usize,
 ) -> Result<()> {
+    if depth > MAX_DICT_PRECHECK_DEPTH {
+        return Err(DbError::PermissionDenied(
+            "permission denied: dictionary pre-check recursion depth exceeded".into(),
+        ));
+    }
+    let bare = match name.split_once('.') {
+        Some((database, object)) if database.eq_ignore_ascii_case("default") => object,
+        _ => name,
+    };
     let existing = {
         let guard = db
             .inner
@@ -13006,11 +13203,11 @@ fn pre_check_refresh_mv_dict_reads(
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         guard
             .eval_lsm
-            .get_materialized_view(name)?
+            .get_materialized_view(bare)?
             .or_else(|| {
                 guard
                     .eval_lsm
-                    .get_materialized_view(&name.to_ascii_lowercase())
+                    .get_materialized_view(&bare.to_ascii_lowercase())
                     .ok()
                     .flatten()
             })
@@ -13029,26 +13226,52 @@ fn pre_check_refresh_mv_dict_reads(
     let Some(owner_scope) = db.dict_read_scope(Some(owner_role), owner_caller.tenant_scope)? else {
         return Ok(());
     };
-    let (parsed, _) = parse_view_sql_with_dialect(&mv.query_sql)?;
-    pre_check_statement_dict_reads_inner(db, &parsed, &owner_scope, mode)
+    let body = mv
+        .query_sql
+        .strip_prefix(LIVE_VIEW_PREFIX)
+        .unwrap_or(&mv.query_sql);
+    let (parsed, is_ch) = parse_view_sql_with_dialect(body)?;
+    let mv_dialect = if is_ch {
+        crate::query::lexer::SqlDialect::ClickHouse
+    } else {
+        crate::query::lexer::SqlDialect::Standard
+    };
+    let child_ctx = DictPrecheckCtx {
+        scope: &owner_scope,
+        mode,
+        dialect: mv_dialect,
+        depth: depth + 1,
+        pending_prepared: None,
+    };
+    pre_check_statement_dict_reads_inner(db, &parsed, &child_ctx)
 }
 
 fn pre_check_statement_dict_reads_inner(
     db: &TrajectDb,
     stmt: &Statement,
-    scope: &DictReadScope,
-    mode: DictPrecheckMode,
+    ctx: &DictPrecheckCtx<'_>,
 ) -> Result<()> {
     match stmt {
-        Statement::Select(s) => authorize_select_dict_reads_with_mode(db, s, scope, mode),
-        Statement::SetOp { left, right, .. } => {
-            pre_check_statement_dict_reads_inner(db, left, scope, mode)?;
-            pre_check_statement_dict_reads_inner(db, right, scope, mode)
+        Statement::Select(s) => authorize_select_dict_reads_with_ctx(db, s, ctx),
+        Statement::SetOp {
+            left,
+            right,
+            order_by,
+            ..
+        } => {
+            pre_check_statement_dict_reads_inner(db, left, ctx)?;
+            pre_check_statement_dict_reads_inner(db, right, ctx)?;
+            for ob in order_by {
+                if let Some(ref e) = ob.expr {
+                    authorize_expr_dict_reads_with_ctx(db, e, ctx)?;
+                }
+            }
+            Ok(())
         }
         Statement::InsertInto { values, .. } => {
             for row in values {
                 for expr in row {
-                    authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+                    authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
                 }
             }
             Ok(())
@@ -13059,17 +13282,17 @@ fn pre_check_statement_dict_reads_inner(
             ..
         } => {
             for (_, expr) in assignments {
-                authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+                authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
             }
             if let Some(w) = where_clause {
-                authorize_expr_dict_reads_with_mode(db, w, scope, mode)?;
+                authorize_expr_dict_reads_with_ctx(db, w, ctx)?;
             }
             Ok(())
         }
         Statement::DeleteFrom { where_clause, .. }
         | Statement::PromoteDataset { where_clause, .. } => {
             if let Some(w) = where_clause {
-                authorize_expr_dict_reads_with_mode(db, w, scope, mode)?;
+                authorize_expr_dict_reads_with_ctx(db, w, ctx)?;
             }
             Ok(())
         }
@@ -13081,12 +13304,12 @@ fn pre_check_statement_dict_reads_inner(
                         where_clause,
                     } => {
                         for (_, expr) in assignments {
-                            authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+                            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
                         }
-                        authorize_expr_dict_reads_with_mode(db, where_clause, scope, mode)?;
+                        authorize_expr_dict_reads_with_ctx(db, where_clause, ctx)?;
                     }
                     AlterTableAction::DeleteWhere { where_clause } => {
-                        authorize_expr_dict_reads_with_mode(db, where_clause, scope, mode)?;
+                        authorize_expr_dict_reads_with_ctx(db, where_clause, ctx)?;
                     }
                     AlterTableAction::AddColumn { column, .. } => {
                         for expr in column
@@ -13095,7 +13318,7 @@ fn pre_check_statement_dict_reads_inner(
                             .chain(column.materialized_expr.iter())
                             .chain(column.alias_expr.iter())
                         {
-                            authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+                            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
                         }
                     }
                     AlterTableAction::ModifyColumn {
@@ -13109,7 +13332,7 @@ fn pre_check_statement_dict_reads_inner(
                             .chain(materialized_expr.iter())
                             .chain(alias_expr.iter())
                         {
-                            authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+                            authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
                         }
                     }
                     _ => {}
@@ -13125,26 +13348,92 @@ fn pre_check_statement_dict_reads_inner(
                     .chain(col.materialized_expr.iter())
                     .chain(col.alias_expr.iter())
                 {
-                    authorize_expr_dict_reads_with_mode(db, expr, scope, mode)?;
+                    authorize_expr_dict_reads_with_ctx(db, expr, ctx)?;
                 }
             }
             Ok(())
         }
         Statement::CreateClickHouseMv { select, .. } => {
-            authorize_select_dict_reads_with_mode(db, select, scope, mode)
+            authorize_select_dict_reads_with_ctx(db, select, ctx)
         }
         Statement::CreateView { query_sql, .. }
         | Statement::CreateMaterializedView { query_sql, .. } => {
-            let (inner, _) = parse_view_sql_with_dialect(query_sql)?;
-            pre_check_statement_dict_reads_inner(db, &inner, scope, mode)
+            let (clean, has_ch_prefix) = strip_view_dialect_prefix(query_sql);
+            let view_dialect = if has_ch_prefix {
+                crate::query::lexer::SqlDialect::ClickHouse
+            } else {
+                ctx.dialect
+            };
+            let inner = crate::query::parser::parse_query_with_dialect(clean, view_dialect)?;
+            let child = ctx.nested(view_dialect)?;
+            pre_check_statement_dict_reads_inner(db, &inner, &child)
         }
         Statement::RefreshMaterializedView { name } => {
-            pre_check_refresh_mv_dict_reads(db, name, mode)
+            pre_check_refresh_mv_dict_reads(db, name, ctx.mode, ctx.depth + 1)
+        }
+        Statement::PrepareStmt { sql_template, .. } => {
+            let max_idx = max_prepared_placeholder_index(sql_template);
+            let parsed = if max_idx == 0 {
+                crate::query::parser::parse_query_with_dialect(
+                    sql_template,
+                    crate::query::lexer::SqlDialect::Standard,
+                )?
+            } else {
+                let num_params = vec!["0".to_string(); max_idx];
+                let probe_num = crate::security::bind_prepared_params(sql_template, &num_params)?;
+                match crate::query::parser::parse_query_with_dialect(
+                    &probe_num,
+                    crate::query::lexer::SqlDialect::Standard,
+                ) {
+                    Ok(parsed_stmt) => parsed_stmt,
+                    Err(first_err) => {
+                        let str_params = vec![PREPARED_PARAM_STR_SENTINEL.to_string(); max_idx];
+                        let probe_str =
+                            crate::security::bind_prepared_params(sql_template, &str_params)?;
+                        crate::query::parser::parse_query_with_dialect(
+                            &probe_str,
+                            crate::query::lexer::SqlDialect::Standard,
+                        )
+                        .map_err(|_| first_err)?
+                    }
+                }
+            };
+            let child = ctx.nested(crate::query::lexer::SqlDialect::Standard)?;
+            pre_check_statement_dict_reads_inner(db, &parsed, &child)
+        }
+        Statement::ExecutePrepared { name, params } => {
+            let key_name = name.to_ascii_lowercase();
+            let template = match ctx.pending_prepared.and_then(|m| m.get(&key_name)) {
+                Some(Some(t)) => t.clone(),
+                Some(None) => {
+                    return Err(DbError::NotFound(format!(
+                        "prepared statement '{name}' not found"
+                    )));
+                }
+                None => db
+                    .get_prepared_statement(Some(&ctx.scope.role_name), name)?
+                    .ok_or_else(|| {
+                        DbError::NotFound(format!("prepared statement '{name}' not found"))
+                    })?,
+            };
+            let bound_sql = crate::security::bind_prepared_params(&template, params)?;
+            let bound_stmt = crate::query::parser::parse_query_with_dialect(
+                &bound_sql,
+                crate::query::lexer::SqlDialect::Standard,
+            )?;
+            let child = ctx.nested(crate::query::lexer::SqlDialect::Standard)?;
+            pre_check_statement_dict_reads_inner(db, &bound_stmt, &child)
+        }
+        Statement::CopyTo { table, .. }
+            if matches!(ctx.mode, DictPrecheckMode::ReplicatedWrite { .. }) =>
+        {
+            pre_check_live_view_dict_reads(db, table, ctx)
         }
         Statement::Explain(inner)
         | Statement::ExplainAnalyze(inner)
         | Statement::ExplainEstimate(inner) => {
-            pre_check_statement_dict_reads_inner(db, inner, scope, mode)
+            let child = ctx.nested(ctx.dialect)?;
+            pre_check_statement_dict_reads_inner(db, inner, &child)
         }
         _ => Ok(()),
     }

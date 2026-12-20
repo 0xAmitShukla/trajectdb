@@ -9259,7 +9259,11 @@ impl ShardRaftGroup {
                             added_traces: Vec::new(),
                             removed_trace: None,
                             apply_error: None,
-                            http_response: None,
+                            http_response: if is_locally_proposed {
+                                Some((resp.status, resp.body))
+                            } else {
+                                None
+                            },
                             idempotency_replayed: false,
                         });
                     }
@@ -10049,7 +10053,13 @@ impl ShardRaftGroup {
                     )));
                 }
             }
-            if !trimmed_sql.is_empty() {
+            let ch_prepared = if is_clickhouse_sql {
+                crate::server::routes::clickhouse_http_request_sql(req).and_then(|(_, prep)| prep)
+            } else {
+                None
+            };
+            let sql_to_parse = ch_prepared.as_deref().unwrap_or(trimmed_sql).trim();
+            if !sql_to_parse.is_empty() {
                 let dialect = if is_clickhouse_sql
                     || req
                         .headers
@@ -10061,7 +10071,7 @@ impl ShardRaftGroup {
                     crate::query::lexer::SqlDialect::Standard
                 };
                 if let Ok(stmt) =
-                    crate::query::parser::parse_query_with_dialect(trimmed_sql, dialect)
+                    crate::query::parser::parse_query_with_dialect(sql_to_parse, dialect)
                 {
                     if !crate::query::executor::is_read_only_sql_stmt(&stmt) {
                         if req_read_only {
@@ -10092,9 +10102,10 @@ impl ShardRaftGroup {
                         Some(principal.is_admin || principal.is_superuser),
                         principal_tenant,
                         explicit_db.as_deref(),
+                        dialect,
                     )?;
                 } else if !principal.can_write
-                    && !crate::query::executor::is_read_only_sql_allow_parse_err(trimmed_sql)
+                    && !crate::query::executor::is_read_only_sql_allow_parse_err(sql_to_parse)
                 {
                     return Err(DbError::PermissionDenied(
                         "forbidden: role lacks write privileges".into(),
@@ -10115,10 +10126,54 @@ impl ShardRaftGroup {
             return Ok(());
         }
 
+        // MCP `trajectdb_query_sql` executes SQL through the local request handler; pre-check
+        // dictionary lookups on the leader before proposing.
+        if method == "POST"
+            && path == "/mcp"
+            && let Ok(body_text) = std::str::from_utf8(&req.body)
+            && let Ok(body_json) = json::parse(body_text)
+            && body_json.get("method").and_then(|v| v.as_str()) == Some("tools/call")
+        {
+            let params = body_json.get("params");
+            let tool = params.and_then(|p| p.get("name")).and_then(|v| v.as_str());
+            if tool == Some("trajectdb_query_sql")
+                && let Some(sql) = params
+                    .and_then(|p| p.get("arguments"))
+                    .and_then(|a| a.get("query").or_else(|| a.get("sql")))
+                    .and_then(|v| v.as_str())
+            {
+                let trimmed = sql.trim();
+                if !trimmed.is_empty() {
+                    let dialect = if req
+                        .headers
+                        .get("x-trajectdb-sql-dialect")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("clickhouse"))
+                    {
+                        crate::query::lexer::SqlDialect::ClickHouse
+                    } else {
+                        crate::query::lexer::SqlDialect::Standard
+                    };
+                    if let Ok(stmt) =
+                        crate::query::parser::parse_query_with_dialect(trimmed, dialect)
+                    {
+                        let require_no_row_policies = self.apply_level()
+                            < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
+                        crate::query::executor::pre_check_statement_dict_reads_with_dialect(
+                            &self.db,
+                            &stmt,
+                            principal.resolved_role.as_deref(),
+                            require_no_row_policies,
+                            dialect,
+                        )?;
+                    }
+                }
+            }
+        }
+
         // Migration endpoints execute statements via replicated apply, which takes the legacy
-        // dictionary path below `LEVEL_DICTIONARY_READ_ACCESS_CONTROL`. Pre-check every SQL
-        // statement here on the leader before proposing so unauthorized dictionary reads never
-        // enter the Raft log.
+        // dictionary path below `LEVEL_DICTIONARY_READ_ACCESS_CONTROL`. Split multi-statement
+        // `sql` scripts the same way the handler does and refuse unparseable statements or
+        // unauthorized dictionary reads on the leader before proposing.
         if method == "POST"
             && matches!(
                 path,
@@ -10127,27 +10182,66 @@ impl ShardRaftGroup {
             && let Ok(body_text) = std::str::from_utf8(&req.body)
             && let Ok(body_json) = json::parse(body_text)
         {
-            let require_no_row_policies = self.apply_level()
-                < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
-            let listed = ["statements", "down", "inverse_sqls"]
-                .into_iter()
-                .filter_map(|key| body_json.get(key).and_then(|v| v.as_array()))
-                .flatten()
-                .filter_map(|v| v.as_str());
-            for sql in body_json
-                .get("sql")
-                .and_then(|v| v.as_str())
-                .into_iter()
-                .chain(listed)
-            {
-                if let Ok(stmt) = crate::query::parser::parse_query(sql) {
-                    crate::query::executor::pre_check_statement_dict_reads(
-                        &self.db,
-                        &stmt,
-                        principal.resolved_role.as_deref(),
-                        require_no_row_policies,
-                    )?;
+            let already_applied = path == "/api/v1/admin/migrations/record"
+                && body_json
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|ver| matches!(self.db.migrations().get_applied(ver), Ok(Some(_))))
+                && self.leader_ready_for_catalog_check()?;
+            if !already_applied {
+                let require_no_row_policies = self.apply_level()
+                    < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
+                let mut sql_pieces: Vec<String> = Vec::new();
+                if path == "/api/v1/admin/migrations/record" {
+                    if let Some(arr) = body_json.get("statements").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                let t = s.trim();
+                                if !t.is_empty() {
+                                    sql_pieces.push(t.to_string());
+                                }
+                            }
+                        }
+                    } else if let Some(sql) = body_json.get("sql").and_then(|v| v.as_str()) {
+                        sql_pieces.extend(crate::storage::migrations::split_sql_statements(sql));
+                    }
+                    if let Some(down_arr) = body_json.get("down").and_then(|v| v.as_array()) {
+                        for item in down_arr {
+                            if let Some(s) = item.as_str() {
+                                let t = s.trim();
+                                if !t.is_empty() {
+                                    sql_pieces.push(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(inv_arr) =
+                    body_json.get("inverse_sqls").and_then(|v| v.as_array())
+                {
+                    for item in inv_arr {
+                        if let Some(s) = item.as_str() {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                sql_pieces.push(t.to_string());
+                            }
+                        }
+                    }
                 }
+                let mut parsed_stmts = Vec::with_capacity(sql_pieces.len());
+                for sql in &sql_pieces {
+                    parsed_stmts.push(crate::query::parser::parse_query(sql)?);
+                }
+                crate::query::executor::pre_check_statements_dict_reads_batch(
+                    &self.db,
+                    &parsed_stmts,
+                    principal.resolved_role.as_deref(),
+                    crate::query::executor::DictPrecheckMode::ReplicatedWrite {
+                        require_no_row_policies,
+                    },
+                    crate::query::lexer::SqlDialect::Standard,
+                )?;
             }
         }
 
@@ -10353,6 +10447,7 @@ impl ShardRaftGroup {
         principal_is_admin: Option<bool>,
         principal_tenant: Option<&str>,
         active_database: Option<&str>,
+        dialect: crate::query::lexer::SqlDialect,
     ) -> Result<()> {
         use crate::query::ast::{AlterTableAction, Statement};
         let (is_admin, tenant_scope) = match (principal_is_admin, active_role) {
@@ -10721,11 +10816,12 @@ impl ShardRaftGroup {
         // row-policy-scoped dictionaries so level-1 legacy apply cannot bypass row policies.
         let require_no_row_policies =
             self.apply_level() < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL;
-        crate::query::executor::pre_check_statement_dict_reads(
+        crate::query::executor::pre_check_statement_dict_reads_with_dialect(
             &self.db,
             stmt,
             active_role,
             require_no_row_policies,
+            dialect,
         )?;
         Ok(())
     }
@@ -10996,6 +11092,7 @@ impl ShardRaftGroup {
                     None,
                     None,
                     None,
+                    crate::query::lexer::SqlDialect::Standard,
                 )?;
                 // TRA-308: refuse undecodable Array/Tuple/Map string literals before proposing.
                 crate::query::executor::pre_check_container_text(&self.db, &stmt)?;
@@ -39633,6 +39730,429 @@ mod routed_replication_tests {
             "CREATE TABLE t_def_single (id UInt64, d Int64 DEFAULT DATE_TRUNC('fortnight', toDateTime('2024-01-01 00:00:00'))) ENGINE = MergeTree() ORDER BY id",
         )
         .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_node_leader_precheck_ch_views_multi_stmt_migrations_and_prepared() {
+        let dir = temp_dir("three_node_dict_precheck_edge");
+        let mut dbs = Vec::new();
+        for nid in 1..=3u64 {
+            let mut cfg = DbConfig::new(dir.join(format!("db_{nid}")));
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            dbs.push(Arc::new(TrajectDb::open(cfg).unwrap()));
+        }
+        let mut nodes = Vec::new();
+        for nid in 1..=3u64 {
+            let mut ncfg =
+                MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("node_{nid}")));
+            ncfg.heartbeat_ms = 30;
+            ncfg.election_timeout_ms = 180;
+            nodes.push(MultiRaftClusterNode::spawn(ncfg).unwrap());
+        }
+        let mut groups = Vec::new();
+        for (n, db) in nodes.iter().zip(&dbs) {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|p| p.node_id() != n.node_id())
+                .map(|p| (p.node_id(), p.addr().to_string()))
+                .collect();
+            groups.push(n.add_shard(0, peers, db.clone(), None).unwrap());
+        }
+
+        let wait_leader = || -> usize {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(Instant::now() < deadline, "3-node cluster elected no leader");
+                if let Some(i) = groups
+                    .iter()
+                    .position(|g| g.status().is_ok_and(|s| s.role == RaftRole::Leader))
+                {
+                    return i;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let commit_cmd = |cmd: MultiRaftCmd| -> u64 {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(Instant::now() < deadline, "timed out committing command");
+                let l = wait_leader();
+                match groups[l].propose_cmd_local(cmd.clone(), None) {
+                    Ok(Ok((idx, term, _))) => {
+                        if groups[l]
+                            .wait_for_commit(idx, term, 0, Duration::from_secs(10))
+                            .is_ok()
+                        {
+                            return idx;
+                        }
+                    }
+                    Ok(Err(_)) => thread::sleep(Duration::from_millis(25)),
+                    Err(DbError::Unavailable { .. })
+                    | Err(DbError::Timeout(_))
+                    | Err(DbError::ResourceExhausted(_)) => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => panic!("unexpected propose error: {e:?}"),
+                }
+            }
+        };
+
+        let wait_all_applied = |target_idx: u64| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline, "followers did not catch up to {target_idx}");
+                if groups
+                    .iter()
+                    .all(|g| g.status().is_ok_and(|s| s.last_applied >= target_idx))
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let mut last_idx = 0u64;
+        for sql in [
+            "CREATE ROLE writer WRITE API_KEY 'k-3n-ch-writer'",
+            "CREATE TABLE payroll (emp_id UInt64, salary String) ENGINE = MergeTree() ORDER BY emp_id",
+            "INSERT INTO payroll VALUES (1, 'secret_250k')",
+            "CREATE TABLE pub_tbl (id UInt64, v String) ENGINE = MergeTree() ORDER BY id",
+            "GRANT SELECT ON pub_tbl TO writer",
+            "CREATE DICTIONARY payroll_dict (emp_id UInt64, salary String DEFAULT '') \
+             PRIMARY KEY emp_id SOURCE(CLICKHOUSE(TABLE 'payroll')) LIFETIME(0) LAYOUT(HASHED())",
+        ] {
+            last_idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: sql.to_string(),
+                caller_role: None,
+            });
+        }
+        for db in &dbs {
+            db.create_role(crate::security::RoleDef {
+                role_name: "can_admin_mig".into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin: true,
+                allowed_tables: HashSet::from(["pub_tbl".into()]),
+                api_key: Some("k-3n-ch-canadmin".into()),
+                created_ns: 0,
+            })
+            .unwrap();
+        }
+        wait_all_applied(last_idx);
+
+        // 1. ClickHouse-dialect CREATE VIEW and CREATE MATERIALIZED VIEW with backslash-escaped
+        //    string literals must be parsed with ClickHouse dialect on the leader and succeed for
+        //    non-superusers (both ClickHouse HTTP `POST /` and REST `POST /api/v1/query` with
+        //    `X-TrajectDB-SQL-Dialect: clickhouse`).
+        let ch_view_idx = commit_cmd(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br"CREATE VIEW v_ch_ok AS SELECT id, 'it\'s ok' AS tag FROM pub_tbl",
+            ),
+            headers: BTreeMap::from([("x-api-key".to_string(), "k-3n-ch-writer".to_string())]),
+            auth_token: Some("k-3n-ch-writer".into()),
+            principal: None,
+        });
+        wait_all_applied(ch_view_idx);
+
+        let ch_mv_idx = commit_cmd(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/query".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(
+                br#"{"query":"CREATE MATERIALIZED VIEW mv_ch_ok AS SELECT id, 'it\\'s mv' AS tag FROM pub_tbl"}"#,
+            ),
+            headers: BTreeMap::from([
+                ("x-api-key".to_string(), "k-3n-ch-writer".to_string()),
+                ("x-trajectdb-sql-dialect".to_string(), "clickhouse".to_string()),
+            ]),
+            auth_token: Some("k-3n-ch-writer".into()),
+            principal: None,
+        });
+        wait_all_applied(ch_mv_idx);
+
+        // ClickHouse-dialect view referencing an unauthorized dictionary (including with trailing
+        // `FORMAT` clause on `POST /`) must be refused on the leader with PermissionDenied.
+        {
+            let l = wait_leader();
+            let denied_ch_view = groups[l].propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(
+                        br"CREATE VIEW v_ch_denied AS SELECT id, dictGet('payroll_dict','salary',toUInt64(1)) AS s FROM pub_tbl WHERE v = 'it\'s' FORMAT TabSeparated",
+                    ),
+                    headers: BTreeMap::from([(
+                        "x-api-key".to_string(),
+                        "k-3n-ch-writer".to_string(),
+                    )]),
+                    auth_token: Some("k-3n-ch-writer".into()),
+                    principal: None,
+                },
+                None,
+            );
+            assert!(
+                matches!(denied_ch_view, Err(DbError::PermissionDenied(_))),
+                "ClickHouse view referencing denied dict must be refused on leader, got {denied_ch_view:?}"
+            );
+        }
+
+        // 2. Multi-statement migration `sql` script: leader must split statements and refuse
+        //    unauthorized dictionary reads and unparseable statements before proposing.
+        {
+            let l = wait_leader();
+            let multi_sql_denied = r#"{"version":"v998_multi_sql","sql":"SELECT 1; INSERT INTO pub_tbl VALUES (99, dictGet('payroll_dict','salary',toUInt64(1)))"}"#;
+            let res = groups[l].propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(multi_sql_denied.as_bytes()),
+                    headers: BTreeMap::from([(
+                        "x-api-key".to_string(),
+                        "k-3n-ch-canadmin".to_string(),
+                    )]),
+                    auth_token: Some("k-3n-ch-canadmin".into()),
+                    principal: None,
+                },
+                None,
+            );
+            assert!(
+                matches!(res, Err(DbError::PermissionDenied(_))),
+                "multi-statement migration sql referencing denied dict must be refused, got {res:?}"
+            );
+
+            let multi_sql_bad_syntax =
+                r#"{"version":"v997_bad_sql","sql":"SELECT 1; NOT VALID SQL SYNTAX"}"#;
+            let parse_res = groups[l].propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(multi_sql_bad_syntax.as_bytes()),
+                    headers: BTreeMap::from([(
+                        "x-api-key".to_string(),
+                        "k-3n-ch-canadmin".to_string(),
+                    )]),
+                    auth_token: Some("k-3n-ch-canadmin".into()),
+                    principal: None,
+                },
+                None,
+            );
+            assert!(
+                matches!(parse_res, Err(DbError::QueryParse(_))),
+                "unparseable migration sql must be refused on leader, got {parse_res:?}"
+            );
+
+            let mig_prep_denied = r#"{"version":"v996_prep_mig","sql":"PREPARE m_denied AS INSERT INTO pub_tbl VALUES (98, dictGet('payroll_dict','salary',toUInt64(1))); EXECUTE m_denied"}"#;
+            let prep_mig_res = groups[l].propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/admin/migrations/record".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(mig_prep_denied.as_bytes()),
+                    headers: BTreeMap::from([(
+                        "x-api-key".to_string(),
+                        "k-3n-ch-canadmin".to_string(),
+                    )]),
+                    auth_token: Some("k-3n-ch-canadmin".into()),
+                    principal: None,
+                },
+                None,
+            );
+            assert!(
+                matches!(prep_mig_res, Err(DbError::PermissionDenied(_))),
+                "migration PREPARE/EXECUTE referencing denied dict must be refused, got {prep_mig_res:?}"
+            );
+        }
+
+        // Valid multi-statement migration with PREPARE + EXECUTE commits and replicates cleanly.
+        let valid_mig = r#"{"version":"v100_valid_prep_mig","sql":"PREPARE m_ok AS INSERT INTO pub_tbl VALUES ($1, $2); EXECUTE m_ok (41, 'mig_prep_ok')"}"#;
+        let mig_ok_idx = commit_cmd(MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: "/api/v1/admin/migrations/record".into(),
+            query: String::new(),
+            body_b64: crate::codec::base64::base64_encode(valid_mig.as_bytes()),
+            headers: BTreeMap::from([("x-api-key".to_string(), "k-3n-ch-canadmin".to_string())]),
+            auth_token: Some("k-3n-ch-canadmin".into()),
+            principal: None,
+        });
+        wait_all_applied(mig_ok_idx);
+
+        // 3. PREPARE and EXECUTE pre-checks (direct denied dict, parameterized dict name,
+        //    and EXECUTE after grant revocation).
+        for bad_prepare in [
+            "PREPARE p_denied AS INSERT INTO pub_tbl VALUES (50, dictGet('payroll_dict','salary',toUInt64(1)))",
+            "PREPARE p_param_dict AS INSERT INTO pub_tbl VALUES ($1, dictGet($2,'salary',toUInt64(1)))",
+        ] {
+            let l = wait_leader();
+            let ddl_res = groups[l].propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: bad_prepare.to_string(),
+                    caller_role: Some("writer".into()),
+                },
+                None,
+            );
+            assert!(
+                matches!(ddl_res, Err(DbError::PermissionDenied(_))),
+                "ExecuteDdl `{bad_prepare}` must be refused, got {ddl_res:?}"
+            );
+            let http_body = format!(r#"{{"query":"{bad_prepare}"}}"#);
+            let http_res = groups[l].propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/api/v1/query".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(http_body.as_bytes()),
+                    headers: BTreeMap::from([(
+                        "x-api-key".to_string(),
+                        "k-3n-ch-writer".to_string(),
+                    )]),
+                    auth_token: Some("k-3n-ch-writer".into()),
+                    principal: None,
+                },
+                None,
+            );
+            assert!(
+                matches!(http_res, Err(DbError::PermissionDenied(_))),
+                "ApplyLocalHttpWrite `{bad_prepare}` must be refused, got {http_res:?}"
+            );
+        }
+
+        // Grant SELECT ON payroll -> PREPARE + live view + MV succeed -> REVOKE -> EXECUTE,
+        // qualified `REFRESH MATERIALIZED VIEW default.<mv>`, and DML reading live view are all
+        // refused on the leader.
+        let idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "GRANT SELECT ON payroll TO writer".into(),
+            caller_role: None,
+        });
+        wait_all_applied(idx);
+        let idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "PREPARE p_revoked AS INSERT INTO pub_tbl VALUES (51, dictGet('payroll_dict','salary',toUInt64(1)))".into(),
+            caller_role: Some("writer".into()),
+        });
+        wait_all_applied(idx);
+        let idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "CREATE VIEW v_live_pay AS SELECT dictGet('payroll_dict','salary',toUInt64(1)) AS s".into(),
+            caller_role: Some("writer".into()),
+        });
+        wait_all_applied(idx);
+        let idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "CREATE MATERIALIZED VIEW mv_qual_guard AS SELECT id, dictGet('payroll_dict','salary',id) AS s FROM pub_tbl".into(),
+            caller_role: Some("writer".into()),
+        });
+        wait_all_applied(idx);
+        let idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "REVOKE SELECT ON payroll FROM writer".into(),
+            caller_role: None,
+        });
+        wait_all_applied(idx);
+
+        for revoked_sql in [
+            "EXECUTE p_revoked",
+            "REFRESH MATERIALIZED VIEW default.mv_qual_guard",
+            "INSERT INTO pub_tbl VALUES (53, (SELECT s FROM v_live_pay LIMIT 1))",
+        ] {
+            let l = wait_leader();
+            let res = groups[l].propose_cmd_local(
+                MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 0,
+                    sql: revoked_sql.to_string(),
+                    caller_role: Some("writer".into()),
+                },
+                None,
+            );
+            assert!(
+                matches!(res, Err(DbError::PermissionDenied(_))),
+                "ExecuteDdl `{revoked_sql}` after revoke must be refused, got {res:?}"
+            );
+        }
+
+        // MCP `trajectdb_query_sql` referencing an unauthorized dictionary must also be refused.
+        {
+            let l = wait_leader();
+            let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"trajectdb_query_sql","arguments":{"query":"INSERT INTO pub_tbl VALUES (54, dictGet('payroll_dict','salary',toUInt64(1)))"}}}"#;
+            let mcp_res = groups[l].propose_cmd_local(
+                MultiRaftCmd::ApplyLocalHttpWrite {
+                    fencing_term: 0,
+                    method: "POST".into(),
+                    path: "/mcp".into(),
+                    query: String::new(),
+                    body_b64: crate::codec::base64::base64_encode(mcp_body.as_bytes()),
+                    headers: BTreeMap::from([(
+                        "x-api-key".to_string(),
+                        "k-3n-ch-writer".to_string(),
+                    )]),
+                    auth_token: Some("k-3n-ch-writer".into()),
+                    principal: None,
+                },
+                None,
+            );
+            assert!(
+                matches!(mcp_res, Err(DbError::PermissionDenied(_))),
+                "MCP trajectdb_query_sql referencing denied dict must be refused, got {mcp_res:?}"
+            );
+        }
+
+        // Legitimate parameterized PREPARE + EXECUTE commits and replicates cleanly.
+        let idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "PREPARE p_legit AS INSERT INTO pub_tbl VALUES ($1, $2)".into(),
+            caller_role: Some("writer".into()),
+        });
+        wait_all_applied(idx);
+        let final_idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "EXECUTE p_legit (52, 'prep_legit_ok')".into(),
+            caller_role: Some("writer".into()),
+        });
+        wait_all_applied(final_idx);
+
+        for (i, (g, db)) in groups.iter().zip(&dbs).enumerate() {
+            let st = g.status().unwrap();
+            assert!(
+                st.last_apply_error.is_none(),
+                "replica {i} halted unexpectedly: {:?}",
+                st.last_apply_error
+            );
+            assert!(!db.is_multi_raft_apply_halted(), "replica {i} reported halted");
+            let q = db.query("SELECT id, v FROM pub_tbl ORDER BY id").unwrap();
+            assert_eq!(q.rows.len(), 2, "replica {i} rows: {:?}", q.rows);
+            assert_eq!(q.rows[0][0], JsonValue::Int(41));
+            assert_eq!(q.rows[0][1], JsonValue::String("mig_prep_ok".into()));
+            assert_eq!(q.rows[1][0], JsonValue::Int(52));
+            assert_eq!(q.rows[1][1], JsonValue::String("prep_legit_ok".into()));
+            let vq = db.query("SELECT tag FROM v_ch_ok LIMIT 1").unwrap();
+            assert_eq!(vq.rows.len(), 1, "replica {i} v_ch_ok rows: {:?}", vq.rows);
+            assert_eq!(vq.rows[0][0], JsonValue::String("it's ok".into()));
+        }
+
+        for n in &nodes {
+            n.stop();
+        }
+        drop(groups);
+        drop(dbs);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -19445,6 +19445,19 @@ impl TrajectDb {
         Ok(())
     }
 
+    pub(crate) fn get_prepared_statement(
+        &self,
+        role: Option<&str>,
+        name: &str,
+    ) -> Result<Option<String>> {
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let key = Self::prepared_stmt_key(role, name);
+        Ok(db.prepared_stmts.get(&key).cloned())
+    }
+
     pub fn execute_prepared(&self, name: &str, params: &[String]) -> Result<QueryResult> {
         self.execute_prepared_as_role_in_session(name, params, None, DEFAULT_TX_SESSION)
     }
