@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::error::DbError;
+use trajectdb::model::eval::{EvalScore, ScoreSource};
 use trajectdb::model::ids::{SpanId, TraceId, now_unix_nanos};
 use trajectdb::model::span::Span;
 use trajectdb::storage::compactor::{ManifestCatalog, StatelessCompactor};
@@ -50,6 +51,7 @@ impl Drop for TempDir {
 struct TogglePutFailStore {
     inner: InMemoryObjectStore,
     fail_puts: AtomicBool,
+    deleted_tseg_count: AtomicU64,
 }
 
 impl TogglePutFailStore {
@@ -57,11 +59,16 @@ impl TogglePutFailStore {
         Self {
             inner: InMemoryObjectStore::new(),
             fail_puts: AtomicBool::new(false),
+            deleted_tseg_count: AtomicU64::new(0),
         }
     }
 
     fn set_fail_puts(&self, fail: bool) {
         self.fail_puts.store(fail, Ordering::SeqCst);
+    }
+
+    fn deleted_tseg_count(&self) -> u64 {
+        self.deleted_tseg_count.load(Ordering::Relaxed)
     }
 }
 
@@ -97,6 +104,9 @@ impl ObjectStore for TogglePutFailStore {
         self.inner.exists(key)
     }
     fn delete(&self, key: &str) -> trajectdb::Result<()> {
+        if key.ends_with(".tseg") && self.inner.exists(key).unwrap_or(false) {
+            self.deleted_tseg_count.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.delete(key)
     }
     fn list(&self, prefix: &str) -> trajectdb::Result<Vec<String>> {
@@ -351,4 +361,361 @@ fn live_object_store_primary_refresh_preserves_unpublished_local_segments() {
     // Retry flush now that object store accepts PUTs; local segment must publish cleanly once.
     writer.flush().expect("publish previously failed local segment");
     assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM spans"), 6);
+}
+
+#[test]
+fn writer_flush_reconciles_compactor_epoch_without_waiting_for_tailer() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "primary-refresh/flush-overtake";
+    let writer_dir = TempDir::new("overtake-writer");
+    let comp_dir = TempDir::new("overtake-comp");
+    let base_ns = now_unix_nanos().saturating_sub(10_000_000_000);
+
+    // Very long poll interval so the background tailer cannot fire during this test;
+    // the writer flush itself must reconcile external compaction commits.
+    let mut cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    let writer = TrajectDb::open(cfg).expect("open writer");
+
+    for batch in 1..=3 {
+        writer
+            .ingest_spans(make_spans(batch, 3, base_ns))
+            .expect("ingest initial batch");
+        writer.flush().expect("flush initial batch");
+    }
+
+    let compactor = StatelessCompactor::new(
+        "compactor-overtake",
+        Arc::clone(&store),
+        prefix,
+        comp_dir.path(),
+        None,
+    )
+    .expect("create compactor");
+    let rep1 = compactor
+        .compact_once(8, 100_000)
+        .expect("compact_once 1");
+    assert!(rep1.committed);
+    assert_eq!(rep1.retired_keys.len(), 3);
+
+    // Writer ingests and flushes BEFORE the tailer ticks, overtaking the compactor's epoch.
+    writer
+        .ingest_spans(make_spans(4, 2, base_ns))
+        .expect("ingest batch 4");
+    writer.flush().expect("flush batch 4 overtaking compactor");
+
+    // Immediately GC retired segments; writer must already have swapped them out.
+    let deleted1 = compactor.gc_retired_segments(0).expect("gc retired 1");
+    assert_eq!(deleted1.len(), 3);
+    for key in &rep1.retired_keys {
+        assert!(!store.exists(key).expect("check deleted key"));
+    }
+
+    let full1 = writer
+        .query("SELECT span_id, trace_id, name FROM spans")
+        .expect("post-gc select after flush overtake must not 404");
+    assert_eq!(full1.rows.len(), 11);
+    for (batch, idx) in [(1, 0), (2, 1), (3, 2), (4, 1)] {
+        let tid = trace_hex(batch, idx);
+        let q = format!("SELECT span_id, trace_id, name FROM spans WHERE trace_id = '{tid}'");
+        let res = writer.query(&q).expect("trace_id lookup after flush overtake");
+        assert_eq!(res.rows.len(), 1, "missing trace_id '{tid}'");
+    }
+
+    // Sibling path: custom-table-only flush (`needs_ct_publish = true`, no new span segments)
+    // overtaking a compactor commit must also reconcile remote segments.
+    writer
+        .query("CREATE TABLE flush_ct (id Int64, label String) ENGINE = MergeTree ORDER BY id")
+        .expect("create custom table");
+    writer
+        .query("INSERT INTO flush_ct VALUES (1, 'first')")
+        .expect("insert ct row 1");
+    writer
+        .ingest_spans(make_spans(5, 2, base_ns))
+        .expect("ingest batch 5");
+    writer.flush().expect("flush batch 5 with custom table");
+
+    let rep2 = compactor
+        .compact_once(8, 100_000)
+        .expect("compact_once 2");
+    assert!(rep2.committed);
+    assert!(rep2.retired_keys.len() >= 2);
+
+    // Only modify the custom table (zero new spans) and flush so Phase 2d CAS overtakes compaction.
+    writer
+        .query("INSERT INTO flush_ct VALUES (2, 'second')")
+        .expect("insert ct row 2");
+    writer
+        .flush()
+        .expect("custom-table flush overtaking compactor");
+
+    let deleted2 = compactor.gc_retired_segments(0).expect("gc retired 2");
+    assert_eq!(deleted2.len(), rep2.retired_keys.len());
+    for key in &rep2.retired_keys {
+        assert!(!store.exists(key).expect("check deleted key round 2"));
+    }
+
+    let full2 = writer
+        .query("SELECT span_id, trace_id, name FROM spans")
+        .expect("post-gc select after custom-table flush overtake must not 404");
+    assert_eq!(full2.rows.len(), 13);
+    for (batch, idx) in [(1, 0), (4, 0), (5, 1)] {
+        let tid = trace_hex(batch, idx);
+        let q = format!("SELECT span_id, trace_id, name FROM spans WHERE trace_id = '{tid}'");
+        let res = writer.query(&q).expect("trace_id lookup round 2");
+        assert_eq!(res.rows.len(), 1, "missing trace_id '{tid}' round 2");
+    }
+    assert_eq!(count_rows(&writer, "SELECT COUNT(*) FROM flush_ct"), 2);
+}
+
+#[test]
+fn compactor_daemon_continuous_ingest_two_grace_periods_zero_404() {
+    let counted_store = Arc::new(TogglePutFailStore::new());
+    let store: Arc<dyn ObjectStore> = counted_store.clone();
+    let prefix = "primary-refresh/daemon-continuous";
+    let writer_dir = TempDir::new("daemon-writer");
+    let comp_dir = TempDir::new("daemon-comp");
+    let base_ns = now_unix_nanos().saturating_sub(10_000_000_000);
+
+    let mut cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(80);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    let writer = TrajectDb::open(cfg).expect("open writer");
+
+    let compactor = Arc::new(
+        StatelessCompactor::new(
+            "compactor-daemon",
+            Arc::clone(&store),
+            prefix,
+            comp_dir.path(),
+            None,
+        )
+        .expect("create compactor"),
+    );
+    let grace_period = Duration::from_millis(250);
+    let daemon = compactor.spawn_daemon(
+        Duration::from_millis(40),
+        grace_period.as_nanos() as u64,
+        8,
+        8,
+        100_000,
+    );
+
+    let started = Instant::now();
+    let min_duration = grace_period * 3;
+    let max_duration = Duration::from_secs(10);
+    let mut batch: u64 = 0;
+    let mut expected_rows: usize = 0;
+
+    while (started.elapsed() < min_duration || counted_store.deleted_tseg_count() < 2)
+        && started.elapsed() < max_duration
+    {
+        batch += 1;
+        writer
+            .ingest_spans(make_spans(batch, 2, base_ns))
+            .expect("continuous ingest");
+        expected_rows += 2;
+        writer.flush().expect("continuous flush");
+
+        let full = writer
+            .query("SELECT span_id, trace_id, name FROM spans")
+            .expect("full select during continuous ingest and daemon gc");
+        assert_eq!(
+            full.rows.len(),
+            expected_rows,
+            "row count mismatch at batch {batch}"
+        );
+
+        // Verify both earliest and most recent traces remain point-queryable.
+        for (check_batch, idx) in [(1, 0), (batch, 1)] {
+            let tid = trace_hex(check_batch, idx);
+            let q = format!("SELECT span_id, trace_id, name FROM spans WHERE trace_id = '{tid}'");
+            let res = writer
+                .query(&q)
+                .expect("trace_id select during continuous ingest and daemon gc");
+            assert_eq!(res.rows.len(), 1, "missing trace_id '{tid}' at batch {batch}");
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+
+    assert!(
+        started.elapsed() >= grace_period * 2,
+        "continuous ingest loop must span at least two grace periods"
+    );
+    assert!(
+        counted_store.deleted_tseg_count() >= 2,
+        "compactor daemon must GC retired .tseg objects during continuous ingest (deleted={})",
+        counted_store.deleted_tseg_count()
+    );
+
+    daemon.join();
+
+    // Post-daemon verification across early, middle, and final batches.
+    let final_full = writer
+        .query("SELECT span_id, trace_id, name FROM spans")
+        .expect("final post-daemon full select");
+    assert_eq!(final_full.rows.len(), expected_rows);
+    for check_batch in [1, (batch / 2).max(1), batch] {
+        let tid = trace_hex(check_batch, 0);
+        let q = format!("SELECT span_id, trace_id, name FROM spans WHERE trace_id = '{tid}'");
+        let res = writer.query(&q).expect("final post-daemon trace_id select");
+        assert_eq!(res.rows.len(), 1, "missing final trace_id '{tid}'");
+    }
+}
+
+#[test]
+fn writable_refresh_object_store_manifest_unmounts_retired_eval_ssts_after_tailer_tick() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+    let prefix = "primary-refresh/writable-eval-unmount";
+    let writer_dir = TempDir::new("eval-writer");
+    let reader_dir = TempDir::new("eval-reader");
+
+    let mut wcfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(500);
+    wcfg.cold_store = Some(Arc::clone(&store));
+    wcfg.object_store_primary = true;
+    wcfg.object_store_prefix = prefix.to_string();
+    let writer = TrajectDb::open(wcfg).expect("open writer");
+
+    let now = now_unix_nanos();
+    writer
+        .put_score(EvalScore {
+            score_id: "sc-unmount-1".to_string(),
+            trace_id: TraceId::new_random(),
+            span_id: None,
+            name: "accuracy".to_string(),
+            value_num: Some(0.95),
+            value_bool: None,
+            value_cat: None,
+            source: ScoreSource::LlmJudge,
+            evaluator_version: "v1".to_string(),
+            rationale: "refresh-test".to_string(),
+            experiment_id: String::new(),
+            dataset_item_id: String::new(),
+            created_ns: now,
+            version_ns: now,
+        })
+        .expect("put_score");
+    writer.flush().expect("flush score");
+
+    // Open a writable primary handle with a fast background tailer poll interval so the tailer
+    // advances `reader_manifest_epoch` before the explicit `refresh_object_store_manifest()` call.
+    let mut rcfg = DbConfig::new(reader_dir.path()).with_manifest_poll_interval_ms(20);
+    rcfg.cold_store = Some(Arc::clone(&store));
+    rcfg.object_store_primary = true;
+    rcfg.object_store_prefix = prefix.to_string();
+    let reader = TrajectDb::open(rcfg).expect("open writable reader");
+    assert_eq!(count_rows(&reader, "SELECT COUNT(*) FROM scores"), 1);
+
+    let catalog = ManifestCatalog::new(Arc::clone(&store), prefix);
+    let mut latest = catalog
+        .load_latest()
+        .expect("load latest")
+        .expect("manifest exists");
+    latest.epoch += 1;
+    latest.eval_ssts.clear();
+    assert!(catalog.try_commit(&latest).expect("commit cleared eval_ssts"));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reader.reader_manifest_epoch() < latest.epoch && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        reader.reader_manifest_epoch() >= latest.epoch,
+        "primary tailer should advance reader_manifest_epoch"
+    );
+
+    // Explicit public refresh must still synchronize eval_ssts on writable nodes even after the
+    // background tailer already mounted the epoch's columnar segments.
+    reader
+        .refresh_object_store_manifest()
+        .expect("refresh_object_store_manifest");
+    assert_eq!(
+        count_rows(&reader, "SELECT COUNT(*) FROM scores"),
+        0,
+        "refresh_object_store_manifest must unmount retired remote eval SSTs on writable nodes"
+    );
+    assert!(
+        !reader
+            .refresh_object_store_manifest_nonblocking()
+            .expect("idempotent refresh"),
+        "subsequent refresh at same epoch must be a no-op"
+    );
+}
+
+#[test]
+fn encrypted_live_primary_refresh_handles_colliding_local_filename() {
+    let inner_store = Arc::new(TogglePutFailStore::new());
+    let store: Arc<dyn ObjectStore> = inner_store.clone();
+    let prefix = "primary-refresh/encrypted-collision";
+    let writer_dir = TempDir::new("enc-writer");
+    let comp_dir = TempDir::new("enc-comp");
+    let master_key = [0x5Au8; 32];
+    let base_ns = now_unix_nanos().saturating_sub(10_000_000_000);
+
+    let mut cfg = DbConfig::new(writer_dir.path()).with_manifest_poll_interval_ms(60_000);
+    cfg.cold_store = Some(Arc::clone(&store));
+    cfg.object_store_primary = true;
+    cfg.object_store_prefix = prefix.to_string();
+    cfg.encryption_key = Some(master_key);
+    let writer = TrajectDb::open(cfg).expect("open encrypted writer");
+
+    for batch in 1..=2 {
+        writer
+            .ingest_spans(make_spans(batch, 2, base_ns))
+            .expect("ingest encrypted batch");
+        writer.flush().expect("flush encrypted batch");
+    }
+
+    // Create a local unpublished encrypted segment at the same numeric segment_id the compactor
+    // will allocate next.
+    writer
+        .ingest_spans(make_spans(3, 2, base_ns))
+        .expect("ingest local encrypted batch");
+    inner_store.set_fail_puts(true);
+    assert!(writer.flush().is_err());
+    inner_store.set_fail_puts(false);
+
+    let compactor = StatelessCompactor::new(
+        "compactor-enc",
+        Arc::clone(&store),
+        prefix,
+        comp_dir.path(),
+        Some(master_key),
+    )
+    .expect("create encrypted compactor");
+    let rep = compactor
+        .compact_once(8, 100_000)
+        .expect("compact encrypted segments");
+    assert!(rep.committed);
+    let output_key = rep.output_key.clone().expect("compactor output_key");
+    let deleted = compactor.gc_retired_segments(0).expect("gc retired");
+    assert_eq!(deleted.len(), 2);
+
+    // Pre-create a colliding file at the remote key's basename in `segments/` so
+    // `remote_placeholder_path` must take its hashed fallback while preserving the `seg_<id>_`
+    // prefix for AEAD segment-ID AAD inference.
+    let key_base = output_key
+        .rsplit('/')
+        .next()
+        .expect("remote output basename");
+    fs::write(writer_dir.path().join("segments").join(key_base), b"occupant")
+        .expect("create colliding placeholder file");
+
+    writer
+        .refresh_object_store_manifest()
+        .expect("refresh encrypted manifest with placeholder collision");
+
+    let full = writer
+        .query("SELECT span_id, trace_id, name FROM spans")
+        .expect("query encrypted compacted and local spans");
+    assert_eq!(full.rows.len(), 6);
+    for (batch, idx) in [(1, 0), (2, 1), (3, 0), (3, 1)] {
+        let tid = trace_hex(batch, idx);
+        let q = format!("SELECT span_id, trace_id, name FROM spans WHERE trace_id = '{tid}'");
+        let res = writer.query(&q).expect("encrypted trace_id query");
+        assert_eq!(res.rows.len(), 1, "missing encrypted trace_id '{tid}'");
+    }
 }

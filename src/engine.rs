@@ -3228,6 +3228,9 @@ pub struct TrajectDb {
     raft_checkpoint: Arc<OnceLock<RaftCheckpointState>>,
     /// Latest mounted remote `ObjectStoreManifest` epoch (0 when local-only or empty).
     reader_manifest_epoch: Arc<AtomicU64>,
+    /// Highest manifest epoch for which full manifest state (columnar segments, remote Eval
+    /// LSM SSTs, and remote custom tables) has been synchronized.
+    full_refresh_manifest_epoch: Arc<AtomicU64>,
     /// `created_ns` timestamp of the latest mounted remote `ObjectStoreManifest` (for lag metric).
     reader_manifest_created_ns: Arc<AtomicU64>,
     /// Total failed remote manifest refresh attempts (exposed via Prometheus).
@@ -3380,6 +3383,12 @@ type OpenedManifestRemote = (
     Vec<Arc<ColumnarSegment>>,
 );
 
+type OpenedManifestRemoteWithSkipped = (
+    Option<Arc<crate::storage::catalog_v3::CatalogV3>>,
+    Vec<Arc<ColumnarSegment>>,
+    HashSet<String>,
+);
+
 fn open_manifest_remote_segments_and_catalog(
     store: &Arc<dyn ObjectStore>,
     manifest: &crate::storage::compactor::ObjectStoreManifest,
@@ -3387,6 +3396,25 @@ fn open_manifest_remote_segments_and_catalog(
     key_ring: &Option<KeyRing>,
     existing_remote: &HashMap<String, Arc<ColumnarSegment>>,
 ) -> Result<OpenedManifestRemote> {
+    let (cat, segs, _) = open_manifest_remote_segments_and_catalog_excluding(
+        store,
+        manifest,
+        seg_dir,
+        key_ring,
+        existing_remote,
+        None,
+    )?;
+    Ok((cat, segs))
+}
+
+fn open_manifest_remote_segments_and_catalog_excluding(
+    store: &Arc<dyn ObjectStore>,
+    manifest: &crate::storage::compactor::ObjectStoreManifest,
+    seg_dir: &Path,
+    key_ring: &Option<KeyRing>,
+    existing_remote: &HashMap<String, Arc<ColumnarSegment>>,
+    skip_keys: Option<&HashSet<String>>,
+) -> Result<OpenedManifestRemoteWithSkipped> {
     let new_catalog_v3 = if let Some(ref cat_root_key) = manifest.catalog_v3_root_key {
         Some(Arc::new(crate::storage::catalog_v3::CatalogV3::open(
             store.clone(),
@@ -3401,9 +3429,12 @@ fn open_manifest_remote_segments_and_catalog(
     let all_manifest_segs = manifest.all_segments(store.as_ref())?;
     let mut mounted_remote: Vec<Option<Arc<ColumnarSegment>>> =
         vec![None; all_manifest_segs.len()];
+    let mut skipped_present: HashSet<String> = HashSet::new();
     let mut to_fetch: Vec<(usize, &crate::storage::compactor::ManifestSegmentEntry)> = Vec::new();
     for (i, entry) in all_manifest_segs.iter().enumerate() {
-        if let Some(reuse) = existing_remote.get(&entry.object_key) {
+        if skip_keys.is_some_and(|sk| sk.contains(&entry.object_key)) {
+            skipped_present.insert(entry.object_key.clone());
+        } else if let Some(reuse) = existing_remote.get(&entry.object_key) {
             mounted_remote[i] = Some(Arc::clone(reuse));
         } else {
             to_fetch.push((i, entry));
@@ -3432,7 +3463,11 @@ fn open_manifest_remote_segments_and_catalog(
             mounted_remote[idx] = Some(seg);
         }
     }
-    Ok((new_catalog_v3, mounted_remote.into_iter().flatten().collect()))
+    Ok((
+        new_catalog_v3,
+        mounted_remote.into_iter().flatten().collect(),
+        skipped_present,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6092,6 +6127,7 @@ impl TrajectDb {
             None
         };
         let reader_manifest_epoch = Arc::new(AtomicU64::new(initial_manifest_epoch));
+        let full_refresh_manifest_epoch = Arc::new(AtomicU64::new(initial_manifest_epoch));
         let reader_manifest_created_ns = Arc::new(AtomicU64::new(initial_manifest_created_ns));
         let reader_refresh_errors_total = Arc::new(AtomicU64::new(0));
         let manifest_refresh_lock = Arc::new(Mutex::new(()));
@@ -6207,6 +6243,7 @@ impl TrajectDb {
             multi_raft_apply_halted: Arc::new(AtomicBool::new(false)),
             raft_checkpoint: Arc::new(raft_checkpoint),
             reader_manifest_epoch,
+            full_refresh_manifest_epoch,
             reader_manifest_created_ns,
             reader_refresh_errors_total,
             vector_index_fallback_total: Arc::new(AtomicU64::new(0)),
@@ -9823,7 +9860,7 @@ impl TrajectDb {
         };
 
         let res = (|| -> Result<bool> {
-            let current_epoch = self.reader_manifest_epoch.load(Ordering::Acquire);
+            let current_epoch = self.full_refresh_manifest_epoch.load(Ordering::Acquire);
             let catalog = crate::storage::compactor::ManifestCatalog::new(store.clone(), &prefix)
                 .with_key_ring(key_ring.clone());
             let previous = self.raft_checkpoint.get().filter(|_| self.read_only);
@@ -9863,26 +9900,17 @@ impl TrajectDb {
             // 1d. Detect Eval LSM `.tsst` changes and prepare/validate ALL remote Eval SST handles
             //     completely off-lock BEFORE acquiring `self.inner.write()` so Phase 2 commits
             //     atomically with zero split-brain or stale `query_cache`!
-            //     On writable `object_store_primary` shards, `eval_lsm` is writer-owned and the
-            //     remote compactor preserves `eval_ssts` unchanged.
-            let new_eval_keys: HashSet<String> = if self.read_only {
-                manifest
-                    .eval_ssts
-                    .iter()
-                    .map(|e| e.object_key.clone())
-                    .collect()
-            } else {
-                HashSet::new()
-            };
-            let prev_eval_keys = if self.read_only {
-                self.last_mounted_eval_keys
-                    .lock()
-                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-                    .clone()
-            } else {
-                HashSet::new()
-            };
-            let eval_ssts_changed = self.read_only && prev_eval_keys != new_eval_keys;
+            let new_eval_keys: HashSet<String> = manifest
+                .eval_ssts
+                .iter()
+                .map(|e| e.object_key.clone())
+                .collect();
+            let prev_eval_keys = self
+                .last_mounted_eval_keys
+                .lock()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+                .clone();
+            let eval_ssts_changed = prev_eval_keys != new_eval_keys;
             let mut staged_ro_eval_lsm: Option<EvalLsmStore> = None;
             if eval_ssts_changed {
                 let new_evals: Vec<&crate::storage::compactor::ManifestEvalSstEntry> = manifest
@@ -9935,10 +9963,9 @@ impl TrajectDb {
             } else {
                 format!("{clean_prefix}/custom_tables/_latest")
             };
-            let should_refresh_ct = self.read_only
-                && (manifest.custom_tables_manifest_key.is_some()
-                    || self.custom_tables.mounted_epoch() > 0
-                    || store.exists(&latest_ct_key).unwrap_or(false));
+            let should_refresh_ct = manifest.custom_tables_manifest_key.is_some()
+                || self.custom_tables.mounted_epoch() > 0
+                || (self.read_only && store.exists(&latest_ct_key).unwrap_or(false));
             let staged_custom_tables = if should_refresh_ct {
                 self.custom_tables.prepare_remote_refresh(
                     &store,
@@ -9954,7 +9981,7 @@ impl TrajectDb {
                 .inner
                 .write()
                 .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if manifest.epoch <= self.reader_manifest_epoch.load(Ordering::Acquire) {
+            if manifest.epoch <= self.full_refresh_manifest_epoch.load(Ordering::Acquire) {
                 return Ok(false);
             }
             // For writable nodes where `eval_lsm` may have local memtable/SSTs, execute
@@ -10030,7 +10057,9 @@ impl TrajectDb {
                 state.rejected.store(false, Ordering::Release);
             }
             self.reader_manifest_epoch
-                .store(manifest.epoch, Ordering::Release);
+                .fetch_max(manifest.epoch, Ordering::AcqRel);
+            self.full_refresh_manifest_epoch
+                .fetch_max(manifest.epoch, Ordering::AcqRel);
             self.reader_manifest_created_ns
                 .store(manifest.created_ns, Ordering::Release);
             db.data_generation.fetch_add(1, Ordering::Relaxed);
@@ -25012,6 +25041,12 @@ impl TrajectDb {
         let sst_entries: Vec<crate::storage::compactor::ManifestEvalSstEntry> =
             uploaded_ssts.iter().map(|(e, _)| e.clone()).collect();
 
+        // Capture the currently mounted manifest epoch while holding `s3_publish_lock` so we
+        // can detect if an external compactor or writer committed a manifest before our CAS
+        // base. If so, we reconcile the compacted remote segment set instead of advancing
+        // `reader_manifest_epoch` past unmounted external commits.
+        let mounted_epoch = self.reader_manifest_epoch.load(Ordering::Acquire);
+
         // 2c. Upload local `.tseg` + `.tidx` in parallel & commit S3 CAS manifest off-lock!
         // Read before listing the tables: every custom-table change this counts is visible in
         // the list below (`TRA-392`).
@@ -25023,7 +25058,7 @@ impl TrajectDb {
             .unwrap_or(false);
         let mut plan = ctx.columnar_plan;
         plan.raft_publish = checkpoint.map(|cp| (cp, has_custom_tables));
-        let uploaded_columnar = match plan.upload_and_commit_cas(&ctx.writer_id, &sst_entries) {
+        let mut uploaded_columnar = match plan.upload_and_commit_cas(&ctx.writer_id, &sst_entries) {
             Ok(u) => u,
             Err(e) => {
                 if let Ok(mut db) = self.inner.write() {
@@ -25036,6 +25071,13 @@ impl TrajectDb {
                 return Err(e);
             }
         };
+        let col_manifest = uploaded_columnar.committed_manifest.take();
+        let col_committed_epoch = col_manifest.as_ref().map(|m| m.epoch).unwrap_or(0);
+        let mut external_manifest_advanced = col_manifest
+            .as_ref()
+            .is_some_and(|m| m.parent_epoch != mounted_epoch);
+        let mut final_manifest: Option<crate::storage::compactor::ObjectStoreManifest> =
+            col_manifest;
 
         // 2d. Publish custom tables (`.ctseg` + `.pgm` + manifest) off-lock and atomically
         //     record `custom_tables_manifest_key` in `ObjectStoreManifest` via CAS!
@@ -25050,6 +25092,11 @@ impl TrajectDb {
                 .is_some_and(|m| m.custom_tables_manifest_key.is_some())
         };
         if needs_ct_publish {
+            let expected_ct_parent = if col_committed_epoch > 0 {
+                col_committed_epoch
+            } else {
+                mounted_epoch
+            };
             let mut committed_ct = false;
             for _attempt in 0..16 {
                 let base = manifest_catalog
@@ -25097,10 +25144,10 @@ impl TrajectDb {
                         next.epoch,
                         &ct_manifest_key,
                     );
-                    self.reader_manifest_epoch
-                        .store(next.epoch, Ordering::Release);
-                    self.reader_manifest_created_ns
-                        .store(next.created_ns, Ordering::Release);
+                    if next.parent_epoch != expected_ct_parent {
+                        external_manifest_advanced = true;
+                    }
+                    final_manifest = Some(next);
                     committed_ct = true;
                     break;
                 }
@@ -25122,13 +25169,66 @@ impl TrajectDb {
             // before the listing is published (`TRA-392`).
             self.custom_tables
                 .mark_published_generation(ct_writes_before_list);
-            if uploaded_columnar.epoch > 0 {
-                self.reader_manifest_epoch
-                    .store(uploaded_columnar.epoch, Ordering::Release);
-                self.reader_manifest_created_ns
-                    .store(now_unix_nanos(), Ordering::Release);
-            }
         }
+
+        // If our CAS built on top of an external manifest commit (such as external compaction),
+        // prepare the newly added remote segments off-lock now so Phase 3 swaps out retired keys
+        // atomically before advancing `reader_manifest_epoch`. If off-lock open fails transiently,
+        // `reader_manifest_epoch` stays at `mounted_epoch` so the background tailer retries.
+        let uploaded_key_paths = uploaded_columnar.uploaded_key_paths();
+        let prepared_reconcile = if external_manifest_advanced
+            && let Some(ref manifest) = final_manifest
+        {
+            let snap = self.inner.read().ok().map(|db| {
+                let seg_dir = db.columnar.dir().to_path_buf();
+                let key_ring = db.columnar.key_ring_clone();
+                let mut existing_remote: HashMap<String, Arc<ColumnarSegment>> = HashMap::new();
+                for seg in &db.columnar.segments {
+                    if let Some(ref rk) = seg.remote_key {
+                        existing_remote.insert(rk.clone(), Arc::clone(seg));
+                    }
+                }
+                let mh = db.merkle.read_handle();
+                let has_rm = mh.has_remote_store();
+                (seg_dir, key_ring, existing_remote, mh, has_rm)
+            });
+            if let Some((seg_dir, key_ring, existing_remote, merkle_handle, has_remote_merkle)) =
+                snap
+            {
+                if has_remote_merkle {
+                    merkle_handle.spawn_remote_pack_dir_prewarm();
+                }
+                let uploaded_keys: HashSet<String> = uploaded_key_paths
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                match open_manifest_remote_segments_and_catalog_excluding(
+                    &ctx.store,
+                    manifest,
+                    &seg_dir,
+                    &key_ring,
+                    &existing_remote,
+                    Some(&uploaded_keys),
+                ) {
+                    Ok((new_catalog_v3, opened_remote_segs, skipped_present)) => Some((
+                        new_catalog_v3,
+                        opened_remote_segs,
+                        skipped_present,
+                        has_remote_merkle,
+                    )),
+                    Err(e) => {
+                        eprintln!(
+                            "[trajectdb] off-lock manifest reconcile after flush deferred to tailer: {e}"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // Every span at or below `ctx.target_lsn` was evaluated for alerts before phase 1 took
         // the flush gate, so its alert LWW dedup record is in memory: move it to disk before
@@ -25150,9 +25250,87 @@ impl TrajectDb {
             db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
         }
-        if let Err(e) = db.eval_lsm.mark_ssts_published(&uploaded_ssts, ctx.store) {
+        if let Err(e) = db
+            .eval_lsm
+            .mark_ssts_published(&uploaded_ssts, ctx.store.clone())
+        {
             db.flush_errors_total.fetch_add(1, Ordering::Relaxed);
             return Err(e);
+        }
+        if !uploaded_ssts.is_empty()
+            && let Ok(mut guard) = self.last_mounted_eval_keys.lock()
+        {
+            for (entry, _) in &uploaded_ssts {
+                guard.insert(entry.object_key.clone());
+            }
+        }
+        if !external_manifest_advanced {
+            if let Some(ref manifest) = final_manifest {
+                self.reader_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.full_refresh_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.reader_manifest_created_ns
+                    .store(manifest.created_ns, Ordering::Release);
+            }
+        } else if let (
+            Some(manifest),
+            Some((new_catalog_v3, mut new_remote_segs, skipped_present, has_remote_merkle)),
+        ) = (final_manifest, prepared_reconcile)
+        {
+            let mut all_uploaded_accounted = true;
+            for (obj_key, orig_path) in &uploaded_key_paths {
+                if !skipped_present.contains(obj_key) {
+                    continue;
+                }
+                if let Some(seg) = db
+                    .columnar
+                    .segments
+                    .iter()
+                    .find(|s| s.remote_key.as_deref() == Some(obj_key.as_str()))
+                {
+                    new_remote_segs.push(Arc::clone(seg));
+                } else if db
+                    .columnar
+                    .segments
+                    .iter()
+                    .any(|s| s.remote_key.is_none() && s.path == *orig_path)
+                {
+                    // Concurrent soft-delete kept the local segment; `swap_remote_segments`
+                    // preserves all unpublished local segments intact.
+                } else {
+                    all_uploaded_accounted = false;
+                    break;
+                }
+            }
+            if all_uploaded_accounted {
+                if !has_remote_merkle {
+                    db.merkle.attach_remote_store(ctx.store.clone(), &ctx.prefix);
+                    db.merkle.spawn_remote_pack_dir_prewarm();
+                }
+                let mounted_new = db.columnar.swap_remote_segments(
+                    new_remote_segs,
+                    manifest.next_segment_id,
+                    manifest.flushed_lsn,
+                );
+                if mounted_new
+                    && (db.memtable_has_lww_attrs()
+                        || !db.lww_tombstones.is_empty()
+                        || store_may_hold_lww_rows(&db.columnar))
+                {
+                    set_lww_dedup_needed_durable(&db);
+                }
+                db.catalog_v3 = new_catalog_v3;
+                db.merkle.invalidate_visibility();
+                self.reader_manifest_epoch
+                    .fetch_max(manifest.epoch, Ordering::AcqRel);
+                self.reader_manifest_created_ns
+                    .store(manifest.created_ns, Ordering::Release);
+                db.data_generation.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut qc) = db.query_cache.lock() {
+                    qc.clear();
+                }
+            }
         }
         // Keep the WAL while rollups hold batches the saved snapshot lacks, as local mode does:
         // open-time replay feeds them back into the rollups (`TRA-282`).

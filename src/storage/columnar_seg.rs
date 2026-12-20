@@ -6001,6 +6001,7 @@ impl OffLockColumnarPublishPlan {
         if no_uploads && !matches!(self.raft_publish, Some((_, false))) {
             return Ok(UploadedColumnarPublish {
                 has_custom_tables: false,
+                committed_manifest: None,
                 store: self.store,
                 next_id: self.next_id,
                 epoch: 0,
@@ -6030,12 +6031,16 @@ impl OffLockColumnarPublishPlan {
             }
         };
 
+        let has_custom_tables = committed.custom_tables_manifest_key.is_some();
+        let epoch = if no_uploads { 0 } else { committed.epoch };
+        let committed_manifest = if no_uploads { None } else { Some(committed) };
         Ok(UploadedColumnarPublish {
-            has_custom_tables: committed.custom_tables_manifest_key.is_some(),
+            has_custom_tables,
+            committed_manifest,
             store: self.store,
             next_id: self.next_id,
             // A checkpoint-only CAS needs no local MANIFEST rewrite or fsync.
-            epoch: if no_uploads { 0 } else { committed.epoch },
+            epoch,
             uploaded: self.staged,
             fully_deleted_paths: self.fully_deleted_paths,
         })
@@ -6045,11 +6050,22 @@ impl OffLockColumnarPublishPlan {
 /// Phase 2 receipt handed back to `ColumnarStore::commit_offlock_publish` under a brief write lock.
 pub struct UploadedColumnarPublish {
     pub(crate) has_custom_tables: bool,
+    pub(crate) committed_manifest: Option<crate::storage::compactor::ObjectStoreManifest>,
     store: Arc<dyn ObjectStore>,
     next_id: u64,
     pub epoch: u64,
     uploaded: Vec<StagedLocalUpload>,
     fully_deleted_paths: Vec<PathBuf>,
+}
+
+impl UploadedColumnarPublish {
+    /// Object keys and original local paths of all local segments uploaded in this publish batch.
+    pub(crate) fn uploaded_key_paths(&self) -> Vec<(String, PathBuf)> {
+        self.uploaded
+            .iter()
+            .map(|u| (u.entry.object_key.clone(), u.orig_path.clone()))
+            .collect()
+    }
 }
 
 mod hot_merge;
@@ -9526,7 +9542,8 @@ impl ColumnarStore {
         self.next_segment_id = self.next_segment_id.max(sid.saturating_add(1));
     }
 
-    /// Derive a collision-free local placeholder path for a remote object-store segment.
+    /// Derive a collision-free local placeholder path for a remote object-store segment while
+    /// preserving the `seg_<id>_` prefix required for AEAD segment-ID inference.
     /// Prefers the nonce-bearing basename of `object_key` so a remote segment created by an
     /// external compactor at the same numeric `segment_id` as a local unpublished `.tseg` never
     /// collides with that local file on `self.path.exists()`, `.tdv`, or drop-unlink checks.
@@ -9536,12 +9553,15 @@ impl ColumnarStore {
         object_key: &str,
     ) -> PathBuf {
         let key_base = object_key.rsplit('/').next().unwrap_or(filename);
-        let candidate = if !key_base.is_empty()
+        let expected_id = infer_seg_id_from_path(Path::new(filename));
+        let key_base_usable = !key_base.is_empty()
             && key_base.ends_with(".tseg")
             && !key_base.contains(['/', '\\'])
             && key_base != "."
             && key_base != ".."
-        {
+            && (expected_id.is_none()
+                || infer_seg_id_from_path(Path::new(key_base)) == expected_id);
+        let candidate = if key_base_usable {
             dir.join(key_base)
         } else {
             dir.join(filename)
@@ -9550,7 +9570,7 @@ impl ColumnarStore {
             let digest = crate::crypto::blake3::hash(object_key.as_bytes());
             let hex = crate::codec::base64::hex_encode(&digest[..8]);
             let stem = filename.strip_suffix(".tseg").unwrap_or(filename);
-            dir.join(format!("remote_{hex}_{stem}.tseg"))
+            dir.join(format!("{stem}_remote_{hex}.tseg"))
         } else {
             candidate
         }
@@ -9611,8 +9631,10 @@ impl ColumnarStore {
             if !before_keys.contains(&(seg.zonemap.segment_id, seg.path.clone(), seg.remote_key.clone()))
             {
                 mounted_new = true;
-                self.record_catalog_insert(&seg.zonemap);
-                catalog_dirty = true;
+                if !local_hot_ids.contains(&seg.zonemap.segment_id) {
+                    self.record_catalog_insert(&seg.zonemap);
+                    catalog_dirty = true;
+                }
             }
         }
         if catalog_dirty && let Some(ref cat) = self.lazy_catalog {
