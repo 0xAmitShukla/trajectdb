@@ -1168,14 +1168,26 @@ fn wide_sum_order_by_window_setop_outer_and_cast_alias() {
         .unwrap();
     db.query("INSERT INTO cast_t VALUES (5), (10)").unwrap();
 
-    // 1. Window ORDER BY (direct agg expression and alias).
-    // Uses 19-digit 9500000000000000000 vs 20-digit 10000000000000000006 so `compare_json_total`
-    // would rank 'mid' first instead of 'huge'.
+    // 1. Window ORDER BY (direct agg expression and alias, for both plain sum and sum(DISTINCT)).
+    // Uses 19-digit 9500000000000000000 vs 20-digit 10000000000000000006 (and plain sum 14250...
+    // vs 15000... / separate non-duplicate table) so `compare_json_total` would misorder them.
+    db.query("CREATE TABLE wr_plain (g String, h UInt64) ENGINE = MergeTree ORDER BY g")
+        .unwrap();
+    db.query(&format!(
+        "INSERT INTO wr_plain VALUES \
+         ('mid', {mid_lo}), ('mid', {mid_hi}), \
+         ('huge', {big_lo}), ('huge', {big_hi})"
+    ))
+    .unwrap();
     for win_sql in [
         "SELECT wl.g, sum(DISTINCT wr.h) AS s, rank() OVER (ORDER BY sum(DISTINCT wr.h) DESC) AS rk \
          FROM wl INNER JOIN wr ON wl.g = wr.g GROUP BY wl.g ORDER BY rk ASC",
         "SELECT wl.g, sum(DISTINCT wr.h) AS s, rank() OVER (ORDER BY s DESC) AS rk \
          FROM wl INNER JOIN wr ON wl.g = wr.g GROUP BY wl.g ORDER BY rk ASC",
+        "SELECT wl.g, sum(wr_plain.h) AS s, rank() OVER (ORDER BY sum(wr_plain.h) DESC) AS rk \
+         FROM wl INNER JOIN wr_plain ON wl.g = wr_plain.g GROUP BY wl.g ORDER BY rk ASC",
+        "SELECT wl.g, sum(wr_plain.h) AS s, rank() OVER (ORDER BY s DESC) AS rk \
+         FROM wl INNER JOIN wr_plain ON wl.g = wr_plain.g GROUP BY wl.g ORDER BY rk ASC",
     ] {
         let win_res = db.query(win_sql).unwrap();
         assert_eq!(win_res.rows.len(), 2, "{win_sql}");
@@ -1198,18 +1210,22 @@ fn wide_sum_order_by_window_setop_outer_and_cast_alias() {
         assert_eq!(dist_res.rows[0][1], JsonValue::String(big.to_string()), "{distinct_sql}");
     }
 
-    // 2. Set-operation ORDER BY (both wide sums, Float64 vs wide sum, literal int vs wide sum, and CAST AS String).
-    let setop_res = db
-        .query(
-            "SELECT wl.g, sum(DISTINCT wr.h) AS s FROM wl INNER JOIN wr ON wl.g = wr.g WHERE wl.g = 'mid' GROUP BY wl.g \
-             UNION ALL \
-             SELECT wl.g, sum(DISTINCT wr.h) AS s FROM wl INNER JOIN wr ON wl.g = wr.g WHERE wl.g = 'huge' GROUP BY wl.g \
-             ORDER BY s DESC LIMIT 1",
-        )
-        .unwrap();
-    assert_eq!(setop_res.rows.len(), 1);
-    assert_eq!(setop_res.rows[0][0], JsonValue::String("huge".into()));
-    assert_eq!(setop_res.rows[0][1], JsonValue::String(big.to_string()));
+    // 2. Set-operation ORDER BY (both wide sums for plain sum and sum(DISTINCT), Float64 vs wide sum, literal int vs wide sum, and CAST AS String).
+    for setop_sql in [
+        "SELECT wl.g, sum(DISTINCT wr.h) AS s FROM wl INNER JOIN wr ON wl.g = wr.g WHERE wl.g = 'mid' GROUP BY wl.g \
+         UNION ALL \
+         SELECT wl.g, sum(DISTINCT wr.h) AS s FROM wl INNER JOIN wr ON wl.g = wr.g WHERE wl.g = 'huge' GROUP BY wl.g \
+         ORDER BY s DESC LIMIT 1",
+        "SELECT wl.g, sum(wr_plain.h) AS s FROM wl INNER JOIN wr_plain ON wl.g = wr_plain.g WHERE wl.g = 'mid' GROUP BY wl.g \
+         UNION ALL \
+         SELECT wl.g, sum(wr_plain.h) AS s FROM wl INNER JOIN wr_plain ON wl.g = wr_plain.g WHERE wl.g = 'huge' GROUP BY wl.g \
+         ORDER BY s DESC LIMIT 1",
+    ] {
+        let setop_res = db.query(setop_sql).unwrap();
+        assert_eq!(setop_res.rows.len(), 1, "{setop_sql}");
+        assert_eq!(setop_res.rows[0][0], JsonValue::String("huge".into()), "{setop_sql}");
+        assert_eq!(setop_res.rows[0][1], JsonValue::String(big.to_string()), "{setop_sql}");
+    }
 
     for setop_flt_sql in [
         "SELECT 'flt' AS g, 1.5e19 AS s \
@@ -1254,11 +1270,14 @@ fn wide_sum_order_by_window_setop_outer_and_cast_alias() {
     assert_eq!(setop_cast_str.rows[0][0], JsonValue::String("5".into()));
     assert_eq!(setop_cast_str.rows[1][0], JsonValue::String("10".into()));
 
-    // 3. Outer query over subquery (by name and by ordinal) and over CTE.
+    // 3. Outer query over subquery (by name and by ordinal) and over CTE, for both sum(DISTINCT) and plain sum.
     for outer_sql in [
         "SELECT * FROM (SELECT wl.g, sum(DISTINCT wr.h) AS s FROM wl INNER JOIN wr ON wl.g = wr.g GROUP BY wl.g) sub ORDER BY s DESC LIMIT 1",
         "SELECT * FROM (SELECT wl.g, sum(DISTINCT wr.h) AS s FROM wl INNER JOIN wr ON wl.g = wr.g GROUP BY wl.g) sub ORDER BY 2 DESC LIMIT 1",
         "WITH agg AS (SELECT wl.g, sum(DISTINCT wr.h) AS s FROM wl INNER JOIN wr ON wl.g = wr.g GROUP BY wl.g) SELECT * FROM agg ORDER BY s DESC LIMIT 1",
+        "SELECT * FROM (SELECT wl.g, sum(wr_plain.h) AS s FROM wl INNER JOIN wr_plain ON wl.g = wr_plain.g GROUP BY wl.g) sub ORDER BY s DESC LIMIT 1",
+        "SELECT * FROM (SELECT wl.g, sum(wr_plain.h) AS s FROM wl INNER JOIN wr_plain ON wl.g = wr_plain.g GROUP BY wl.g) sub ORDER BY 2 DESC LIMIT 1",
+        "WITH agg AS (SELECT wl.g, sum(wr_plain.h) AS s FROM wl INNER JOIN wr_plain ON wl.g = wr_plain.g GROUP BY wl.g) SELECT * FROM agg ORDER BY s DESC LIMIT 1",
     ] {
         let out_res = db.query(outer_sql).unwrap();
         assert_eq!(out_res.rows.len(), 1, "{outer_sql}");
@@ -1394,6 +1413,9 @@ fn apply_level_1_preserves_default_ordering_and_subquery_types() {
     jrows.push(jr2);
     db.custom_tables().insert_rows("l1_join_r", jrows).unwrap();
 
+    // Single-threaded execution is sufficient here because `compare_json_ordered` is unchanged
+    // dev code and every apply-level-gated flag is computed on the calling thread before any
+    // worker-pool morsel execution.
     {
         let _lvl = trajectdb::cluster::apply_level::ApplyLevelScope::enter(1);
 
@@ -1421,6 +1443,17 @@ fn apply_level_1_preserves_default_ordering_and_subquery_types() {
             .unwrap();
         assert_eq!(
             j_res.rows[0][0],
+            JsonValue::String("10000000000000000006".into())
+        );
+
+        // 3b. Wrapped expression over UInt64 JOIN column also keeps `compare_json_total` at level 1.
+        let j_wrap_res = db
+            .query(
+                "SELECT COALESCE(l1_join_r.u, 0) AS cu FROM l1_join_l INNER JOIN l1_join_r ON l1_join_l.k = l1_join_r.k ORDER BY cu ASC LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(
+            j_wrap_res.rows[0][0],
             JsonValue::String("10000000000000000006".into())
         );
 
@@ -1454,7 +1487,280 @@ fn apply_level_1_preserves_default_ordering_and_subquery_types() {
             )
             .unwrap();
         assert_eq!(j_res.rows[0][0], JsonValue::Int(5));
+
+        let j_wrap_res = db
+            .query(
+                "SELECT COALESCE(l1_join_r.u, 0) AS cu FROM l1_join_l INNER JOIN l1_join_r ON l1_join_l.k = l1_join_r.k ORDER BY cu ASC LIMIT 1",
+            )
+            .unwrap();
+        assert_eq!(j_wrap_res.rows[0][0], JsonValue::Int(5));
     }
+
+    drop(db);
+}
+
+#[test]
+fn wide_sum_setop_uninferred_branches_and_wrapped_expr_order_by() {
+    let dir = make_temp_dir("join_wide_setop_wrapped");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE TABLE wl2 (g String) ENGINE = MergeTree ORDER BY g")
+        .unwrap();
+    db.query("INSERT INTO wl2 VALUES ('mid'), ('huge'), ('none')")
+        .unwrap();
+    db.query("CREATE TABLE wr2 (g String, h UInt64) ENGINE = MergeTree ORDER BY g")
+        .unwrap();
+    let mid_lo = 4_749_999_999_999_999_999u64;
+    let mid_hi = 4_750_000_000_000_000_001u64;
+    let mid = u128::from(mid_lo) + u128::from(mid_hi); // 9_500_000_000_000_000_000 (19 digits)
+    let big_lo = 5_000_000_000_000_000_002u64;
+    let big_hi = 5_000_000_000_000_000_004u64;
+    let big = u128::from(big_lo) + u128::from(big_hi); // 10_000_000_000_000_000_006 (20 digits)
+    db.query(&format!(
+        "INSERT INTO wr2 VALUES \
+         ('mid', {mid_lo}), ('mid', {mid_hi}), \
+         ('huge', {big_lo}), ('huge', {big_hi})"
+    ))
+    .unwrap();
+    db.query("CREATE TABLE flt_t (g String, f Float64) ENGINE = MergeTree ORDER BY g")
+        .unwrap();
+    db.query("INSERT INTO flt_t VALUES ('flt', 1.4e19), ('flt', 1.6e19)")
+        .unwrap();
+    db.query("CREATE TABLE int_t (g String, n Int64) ENGINE = MergeTree ORDER BY g")
+        .unwrap();
+    db.query("INSERT INTO int_t VALUES ('arith', 5)").unwrap();
+    db.query("CREATE TABLE str_t (id Int64, code String) ENGINE = MergeTree ORDER BY id")
+        .unwrap();
+    db.query("INSERT INTO str_t VALUES (1, '10'), (2, '9')")
+        .unwrap();
+
+    // 1. Set-op mixing `length(g)` (Int(3)) with wide JOIN sum ("10000000000000000006"):
+    //    text order compares "3" > "1..." and returns 'mid'; numeric order returns 'huge'.
+    for sql in [
+        "SELECT g, length(g) AS s FROM wl2 WHERE g = 'mid' \
+         UNION ALL \
+         SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'huge' GROUP BY wl2.g \
+         ORDER BY s DESC LIMIT 1",
+        "SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'huge' GROUP BY wl2.g \
+         UNION ALL \
+         SELECT g, length(g) AS s FROM wl2 WHERE g = 'mid' \
+         ORDER BY s DESC LIMIT 1",
+        "SELECT g, length(g) AS a FROM wl2 WHERE g = 'mid' \
+         UNION ALL \
+         SELECT wl2.g, sum(wr2.h) AS b FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'huge' GROUP BY wl2.g \
+         ORDER BY a DESC LIMIT 1",
+        "SELECT g, n + 1 AS s FROM int_t \
+         UNION ALL \
+         SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'huge' GROUP BY wl2.g \
+         ORDER BY s DESC LIMIT 1",
+        "SELECT 'nil' AS g, NULL AS s \
+         UNION ALL \
+         SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g GROUP BY wl2.g \
+         ORDER BY s DESC LIMIT 1",
+    ] {
+        let res = db.query(sql).unwrap();
+        assert_eq!(res.rows.len(), 1, "{sql}");
+        assert_eq!(res.rows[0][0], JsonValue::String("huge".into()), "{sql}");
+        assert_eq!(res.rows[0][1], JsonValue::String(big.to_string()), "{sql}");
+    }
+
+    // 2. Set-op mixing `avg(f)` / arithmetic float (1.5e19) with wide JOIN sum (9.5e18):
+    //    text order compares "95..." > "1.5..." and returns 'mid'; numeric order returns 'flt'.
+    for sql in [
+        "SELECT g, avg(f) AS s FROM flt_t GROUP BY g \
+         UNION ALL \
+         SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'mid' GROUP BY wl2.g \
+         ORDER BY s DESC LIMIT 1",
+        "SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'mid' GROUP BY wl2.g \
+         UNION ALL \
+         SELECT g, avg(f) AS s FROM flt_t GROUP BY g \
+         ORDER BY s DESC LIMIT 1",
+        "SELECT g, avg(f) + 0.0 AS s FROM flt_t GROUP BY g \
+         UNION ALL \
+         SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'mid' GROUP BY wl2.g \
+         ORDER BY s DESC LIMIT 1",
+    ] {
+        let res = db.query(sql).unwrap();
+        assert_eq!(res.rows.len(), 1, "{sql}");
+        assert_eq!(res.rows[0][0], JsonValue::String("flt".into()), "{sql}");
+        assert_eq!(res.rows[0][1], JsonValue::Float(1.5e19), "{sql}");
+    }
+
+    // 3. Dynamically typed function (`JSONExtract`) whose static type is unknown:
+    //    numeric runtime values merge with wide sum; String runtime values preserve text order.
+    let dyn_int = db
+        .query(
+            "SELECT 'dyn' AS g, JSONExtract('{\"v\": 5}', 'v', 'Int64') AS s \
+             UNION ALL \
+             SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'huge' GROUP BY wl2.g \
+             ORDER BY s DESC LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(dyn_int.rows[0][0], JsonValue::String("huge".into()));
+    assert_eq!(dyn_int.rows[0][1], JsonValue::String(big.to_string()));
+
+    let dyn_flt = db
+        .query(
+            "SELECT 'dynf' AS g, JSONExtract('{\"v\": 1.5e19}', 'v', 'Float64') AS s \
+             UNION ALL \
+             SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'mid' GROUP BY wl2.g \
+             ORDER BY s DESC LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(dyn_flt.rows[0][0], JsonValue::String("dynf".into()));
+    assert_eq!(dyn_flt.rows[0][1], JsonValue::Float(1.5e19));
+
+    let nested_dyn = db
+        .query(
+            "(SELECT 'dyn' AS g, JSONExtract('{\"v\": 5}', 'v', 'Int64') AS s \
+              UNION ALL \
+              SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'mid' GROUP BY wl2.g) \
+             UNION ALL \
+             SELECT 'flt' AS g, 1.5e19 AS s \
+             ORDER BY s DESC LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(nested_dyn.rows[0][0], JsonValue::String("flt".into()));
+    assert_eq!(nested_dyn.rows[0][1], JsonValue::Float(1.5e19));
+
+    let dyn_str = db
+        .query(
+            "SELECT 'dyns' AS g, JSONExtract('{\"v\": \"9\"}', 'v', 'String') AS s \
+             UNION ALL \
+             SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'huge' GROUP BY wl2.g \
+             ORDER BY s DESC LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(dyn_str.rows[0][0], JsonValue::String("dyns".into()));
+    assert_eq!(dyn_str.rows[0][1], JsonValue::String("9".into()));
+
+    // 4. Derived-table subqueries and CTEs containing `UNION ALL` propagate merged sort types.
+    for sql in [
+        "SELECT * FROM (\
+             SELECT g, length(g) AS s FROM wl2 WHERE g = 'mid' \
+             UNION ALL \
+             SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'huge' GROUP BY wl2.g\
+         ) sub ORDER BY s DESC LIMIT 1",
+        "WITH u AS (\
+             SELECT g, length(g) AS s FROM wl2 WHERE g = 'mid' \
+             UNION ALL \
+             SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'huge' GROUP BY wl2.g\
+         ) SELECT * FROM u ORDER BY s DESC LIMIT 1",
+        "WITH u AS (\
+             SELECT 'dyn' AS g, JSONExtract('{\"v\": 5}', 'v', 'Int64') AS s \
+             UNION ALL \
+             SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'huge' GROUP BY wl2.g\
+         ) SELECT * FROM u ORDER BY s DESC LIMIT 1",
+    ] {
+        let res = db.query(sql).unwrap();
+        assert_eq!(res.rows.len(), 1, "{sql}");
+        assert_eq!(res.rows[0][0], JsonValue::String("huge".into()), "{sql}");
+        assert_eq!(res.rows[0][1], JsonValue::String(big.to_string()), "{sql}");
+    }
+
+    let sub_avg = db
+        .query(
+            "SELECT * FROM (\
+                 SELECT g, avg(f) AS s FROM flt_t GROUP BY g \
+                 UNION ALL \
+                 SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'mid' GROUP BY wl2.g\
+             ) sub ORDER BY s DESC LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(sub_avg.rows[0][0], JsonValue::String("flt".into()));
+    assert_eq!(sub_avg.rows[0][1], JsonValue::Float(1.5e19));
+
+    // 5. Wrapped expressions in SELECT / ORDER BY / Window ORDER BY:
+    //    `COALESCE`, `IFNULL`, `NULLIF`, `IF`, `CASE`, `multiIf`, dynamic `COALESCE`, `GREATEST`/`LEAST`.
+    for sql in [
+        "SELECT wl2.g, COALESCE(sum(wr2.h), 5) AS s FROM wl2 LEFT JOIN wr2 ON wl2.g = wr2.g GROUP BY wl2.g ORDER BY s DESC LIMIT 1",
+        "SELECT wl2.g, IFNULL(sum(wr2.h), 5) AS s FROM wl2 LEFT JOIN wr2 ON wl2.g = wr2.g GROUP BY wl2.g ORDER BY s DESC LIMIT 1",
+        "SELECT wl2.g, NULLIF(sum(wr2.h), 0) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g GROUP BY wl2.g ORDER BY s DESC LIMIT 1",
+        "SELECT wl2.g, IF(wl2.g = 'huge', sum(wr2.h), 5) AS s FROM wl2 LEFT JOIN wr2 ON wl2.g = wr2.g GROUP BY wl2.g ORDER BY s DESC LIMIT 1",
+        "SELECT wl2.g, IF(wl2.g = 'huge', sum(wr2.h), length(wl2.g)) AS s FROM wl2 LEFT JOIN wr2 ON wl2.g = wr2.g GROUP BY wl2.g ORDER BY s DESC LIMIT 1",
+        "SELECT wl2.g, CASE WHEN wl2.g = 'huge' THEN sum(wr2.h) ELSE 5 END AS s FROM wl2 LEFT JOIN wr2 ON wl2.g = wr2.g GROUP BY wl2.g ORDER BY s DESC LIMIT 1",
+        "SELECT wl2.g, multiIf(wl2.g = 'huge', sum(wr2.h), wl2.g = 'mid', length(wl2.g), 5) AS s FROM wl2 LEFT JOIN wr2 ON wl2.g = wr2.g GROUP BY wl2.g ORDER BY s DESC LIMIT 1",
+        "SELECT wl2.g, COALESCE(sum(wr2.h), JSONExtract('{\"v\": 5}', 'v', 'Int64')) AS s FROM wl2 LEFT JOIN wr2 ON wl2.g = wr2.g GROUP BY wl2.g ORDER BY s DESC LIMIT 1",
+        "SELECT * FROM (SELECT wl2.g, sum(wr2.h) AS s FROM wl2 LEFT JOIN wr2 ON wl2.g = wr2.g GROUP BY wl2.g) sub ORDER BY COALESCE(s, 5) DESC LIMIT 1",
+    ] {
+        let res = db.query(sql).unwrap();
+        assert_eq!(res.rows.len(), 1, "{sql}");
+        assert_eq!(res.rows[0][0], JsonValue::String("huge".into()), "{sql}");
+        assert_eq!(res.rows[0][1], JsonValue::String(big.to_string()), "{sql}");
+    }
+
+    let coal_flt = db
+        .query(
+            "SELECT wl2.g, COALESCE(sum(wr2.h), 1.5e19) AS s FROM wl2 LEFT JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g IN ('mid', 'none') GROUP BY wl2.g ORDER BY s DESC LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(coal_flt.rows[0][0], JsonValue::String("none".into()));
+    assert_eq!(coal_flt.rows[0][1], JsonValue::Float(1.5e19));
+
+    let setop_coal_flt = db
+        .query(
+            "SELECT 'flt' AS g, 1.5e19 AS s \
+             UNION ALL \
+             SELECT wl2.g, sum(wr2.h) AS s FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'mid' GROUP BY wl2.g \
+             ORDER BY COALESCE(s, 0) DESC LIMIT 1",
+        )
+        .unwrap();
+    assert_eq!(setop_coal_flt.rows[0][0], JsonValue::String("flt".into()));
+    assert_eq!(setop_coal_flt.rows[0][1], JsonValue::Float(1.5e19));
+
+    let gl_res = db
+        .query(
+            "SELECT wl2.g, GREATEST(sum(wr2.h), 5) AS gt, LEAST(sum(wr2.h), 5) AS lt \
+             FROM wl2 INNER JOIN wr2 ON wl2.g = wr2.g WHERE wl2.g = 'huge' GROUP BY wl2.g",
+        )
+        .unwrap();
+    assert_eq!(gl_res.rows[0][1], JsonValue::String(big.to_string()));
+    assert_eq!(gl_res.rows[0][2], JsonValue::Int(5));
+
+    let win_wrap = db
+        .query(
+            "SELECT wl2.g, COALESCE(sum(wr2.h), 5) AS s, rank() OVER (ORDER BY COALESCE(sum(wr2.h), 5) DESC) AS rk \
+             FROM wl2 LEFT JOIN wr2 ON wl2.g = wr2.g GROUP BY wl2.g ORDER BY rk ASC",
+        )
+        .unwrap();
+    assert_eq!(win_wrap.rows.len(), 3);
+    assert_eq!(win_wrap.rows[0][0], JsonValue::String("huge".into()));
+    assert_eq!(win_wrap.rows[0][1], JsonValue::String(big.to_string()));
+    assert_eq!(win_wrap.rows[1][0], JsonValue::String("mid".into()));
+    assert_eq!(win_wrap.rows[1][1], JsonValue::String(mid.to_string()));
+    assert_eq!(win_wrap.rows[2][0], JsonValue::String("none".into()));
+    assert_eq!(win_wrap.rows[2][1], JsonValue::Int(5));
+
+    // 6. Controls: wrapped String expressions keep lexicographic ordering ("9" > "10"),
+    //    and non-wide Int/String or Int/Float set-ops keep `compare_json_total` ordering.
+    let str_coal = db
+        .query("SELECT id, COALESCE(code, '0') AS c FROM str_t ORDER BY c DESC")
+        .unwrap();
+    assert_eq!(str_coal.rows[0][1], JsonValue::String("9".into()));
+    assert_eq!(str_coal.rows[1][1], JsonValue::String("10".into()));
+
+    let str_case = db
+        .query("SELECT id, CASE WHEN id = 1 THEN '10' ELSE '9' END AS c FROM str_t ORDER BY c DESC")
+        .unwrap();
+    assert_eq!(str_case.rows[0][1], JsonValue::String("9".into()));
+    assert_eq!(str_case.rows[1][1], JsonValue::String("10".into()));
+
+    let non_wide_cnt = db
+        .query(
+            "SELECT 'a_int' AS g, 9007199254740993 AS v \
+             UNION ALL \
+             SELECT 'b_flt' AS g, 9007199254740992.0 AS v \
+             UNION ALL \
+             SELECT 'c_cnt' AS g, count() AS v FROM wl2 \
+             ORDER BY v ASC",
+        )
+        .unwrap();
+    assert_eq!(non_wide_cnt.rows.len(), 3);
+    assert_eq!(non_wide_cnt.rows[0][0], JsonValue::String("c_cnt".into()));
+    assert_eq!(non_wide_cnt.rows[1][0], JsonValue::String("a_int".into()));
+    assert_eq!(non_wide_cnt.rows[2][0], JsonValue::String("b_flt".into()));
 
     drop(db);
 }
