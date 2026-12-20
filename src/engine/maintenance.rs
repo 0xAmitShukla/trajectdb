@@ -401,6 +401,7 @@ impl TrajectDb {
             // a vector under their ID in HNSW.
             let carried_delta = std::mem::take(&mut indexes.ivf_delta);
             let carried_vectors = std::mem::take(&mut indexes.ivf_delta_vectors);
+            let mut ivf_delta_tenants = std::mem::take(&mut indexes.ivf_delta_tenants);
             let (ivf_delta, ivf_delta_vectors) = super::ivf_delta::retain_after_rebuild(
                 carried_delta,
                 carried_vectors,
@@ -410,6 +411,7 @@ impl TrajectDb {
                 &rebuilt.vector,
                 false,
             );
+            super::ivf_delta::prune_tenants(&mut ivf_delta_tenants, &ivf_delta);
             let old = std::mem::replace(
                 &mut *indexes,
                 SecondaryIndexes {
@@ -421,6 +423,7 @@ impl TrajectDb {
                     sketches_current: true,
                     ivf_delta,
                     ivf_delta_vectors,
+                    ivf_delta_tenants,
                     dirty: true,
                 },
             );
