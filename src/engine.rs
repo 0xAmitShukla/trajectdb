@@ -16997,6 +16997,8 @@ impl TrajectDb {
         // advances past WAL records and deleted rows NEVER resurrect on restart, without touching
         // any pre-existing `.tseg` files!
         let merkle_handle = db.merkle.read_handle();
+        let need_hydrate_for_where = where_clause
+            .is_some_and(crate::query::executor::span_where_needs_payload_hydration);
         let mut mem_has_match = false;
         for sp in db.snapshot_all_memtable() {
             if !rls_policies.is_empty() && !span_matches_rls_policies(&sp, rls_policies) {
@@ -17005,13 +17007,22 @@ impl TrajectDb {
             let matched = match where_clause {
                 None => true,
                 Some(wc) => {
-                    let mut tmp = (*sp).clone();
-                    let _ = hydrate_span_with_handle(&mut tmp, &merkle_handle);
-                    crate::query::executor::eval_where_on_span_with_ctx_checked(
-                        wc,
-                        &tmp,
-                        eval_ctx,
-                    )?
+                    if need_hydrate_for_where {
+                        let mut tmp = (*sp).clone();
+                        let _ = hydrate_span_with_handle(&mut tmp, &merkle_handle)
+                            .map_err(map_span_hydration_error)?;
+                        crate::query::executor::eval_where_on_span_with_ctx_checked(
+                            wc,
+                            &tmp,
+                            eval_ctx,
+                        )?
+                    } else {
+                        crate::query::executor::eval_where_on_span_with_ctx_checked(
+                            wc,
+                            &sp,
+                            eval_ctx,
+                        )?
+                    }
                 }
             };
             if matched {
@@ -17150,13 +17161,18 @@ impl TrajectDb {
                                 return Ok(());
                             }
                             if let Some(wc) = where_clause {
-                                let hydrated = hydrate_span_with_handle(&mut sp, &mh);
+                                let hydrated = if need_hydrate_for_where {
+                                    hydrate_span_with_handle(&mut sp, &mh)
+                                        .map_err(map_span_hydration_error)?
+                                } else {
+                                    0
+                                };
                                 if !crate::query::executor::eval_where_on_span_with_ctx_checked(
                                     wc, &sp, eval_ctx,
                                 )? {
                                     if cold {
                                         // Never rewrite hydrated attributes over stored refs.
-                                        kept.push(if matches!(hydrated, Ok(0)) {
+                                        kept.push(if hydrated == 0 {
                                             sp
                                         } else {
                                             Span::decode_bin(row)?
@@ -22803,6 +22819,8 @@ impl TrajectDb {
         }
         let raw_spans = self.scan_spans_bounded(&filter)?;
 
+        let where_needs_payload = where_clause
+            .is_some_and(crate::query::executor::span_where_needs_payload_hydration);
         let mut filtered: Vec<Span> = Vec::new();
         for mut s in raw_spans {
             if let Some(ex) = exclude
@@ -22821,12 +22839,25 @@ impl TrajectDb {
             if !span_rls_policies.is_empty() && !span_matches_rls_policies(&s, &span_rls_policies) {
                 continue;
             }
-            // Hydrate Merkle payloads lock-free before WHERE / text sketch!
-            let _ = hydrate_span_with_handle(&mut s, &merkle_handle);
-            if let Some(wc) = where_clause
-                && !crate::query::executor::eval_where_on_span_with_dialect_checked(wc, &s, false)?
-            {
-                continue;
+            if let Some(wc) = where_clause {
+                if where_needs_payload {
+                    // Hydrate Merkle payloads lock-free before payload WHERE / text sketch.
+                    let _ = hydrate_span_with_handle(&mut s, &merkle_handle)
+                        .map_err(map_span_hydration_error)?;
+                }
+                if !crate::query::executor::eval_where_on_span_with_dialect_checked(wc, &s, false)?
+                {
+                    continue;
+                }
+                if !where_needs_payload {
+                    // Hydrate surviving spans for clustering text sketches.
+                    let _ = hydrate_span_with_handle(&mut s, &merkle_handle)
+                        .map_err(map_span_hydration_error)?;
+                }
+            } else {
+                // Hydrate surviving spans for clustering text sketches.
+                let _ = hydrate_span_with_handle(&mut s, &merkle_handle)
+                    .map_err(map_span_hydration_error)?;
             }
             filtered.push(s);
         }
@@ -40254,6 +40285,15 @@ pub(crate) fn hydrate_span_with_handle(
 pub(crate) fn hydrate_span_inner(span: &mut Span, merkle: &MerkleDagStore) -> Result<()> {
     let _ = hydrate_span_with_handle(span, &merkle.read_handle())?;
     Ok(())
+}
+
+/// Normalize span payload hydration failures into a sanitized storage-layer error so
+/// missing or corrupt Merkle chunks never surface as client `NotFound`/404 errors,
+/// never leak internal chunk hashes or paths to clients, and always halt Multi-Raft
+/// apply instead of advancing `applied_index`.
+fn map_span_hydration_error(err: DbError) -> DbError {
+    eprintln!("[trajectdb] span payload hydration failed: {err}");
+    DbError::Storage("span payload could not be read from storage".to_string())
 }
 
 /// Returns `true` ONLY when `sp` was indexed into `fulltext` completely without cap skips,
