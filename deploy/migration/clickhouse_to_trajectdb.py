@@ -118,26 +118,83 @@ def table_kind(table_name: str) -> str:
     return "custom"
 
 
+def _normalize_iso_datetime_str(s: str) -> Tuple[str, str, int]:
+    """Split an ISO-8601 / ClickHouse datetime string into `(base_part, tz_suffix, frac_ns)`.
+
+    Accepts `Z`/`z`, `±HH:MM`, `±HHMM`, and `±HH` offsets, space or `T`/`t` separators, and
+    fractional seconds up to nanosecond precision with pure integer arithmetic.
+    """
+    iso = s
+    if len(iso) > 10 and iso[10] in (" ", "t"):
+        iso = iso[:10] + "T" + iso[11:]
+    if iso.endswith("Z") or iso.endswith("z"):
+        iso = iso[:-1]
+        tz_suffix = "+00:00"
+    elif "T" in iso:
+        m_tz = re.search(r"([+-]\d{2}(?::?\d{2})?)$", iso)
+        if m_tz:
+            raw_tz = m_tz.group(1)
+            iso = iso[: m_tz.start()]
+            if len(raw_tz) == 3:
+                tz_suffix = f"{raw_tz}:00"
+            elif len(raw_tz) == 5:
+                tz_suffix = f"{raw_tz[:3]}:{raw_tz[3:]}"
+            else:
+                tz_suffix = raw_tz
+        else:
+            tz_suffix = "+00:00"
+    else:
+        tz_suffix = "+00:00"
+
+    frac_ns = 0
+    if "." in iso:
+        base_part, frac_part = iso.split(".", 1)
+        if not frac_part or not re.fullmatch(r"[0-9]+", frac_part):
+            raise ValueError(f"invalid fractional seconds in timestamp: {s!r}")
+        frac_ns = int((frac_part + "000000000")[:9])
+    else:
+        base_part = iso
+    return base_part, tz_suffix, frac_ns
+
+
+def format_ns_to_utc_ch_timestamp(ns: int) -> str:
+    """Format Unix nanoseconds as ClickHouse UTC `DateTime64(9)` text (`YYYY-MM-DD HH:MM:SS.fffffffff`)."""
+    whole_secs, sub_ns = divmod(max(0, int(ns)), 1_000_000_000)
+    dt_utc = EPOCH_UTC + dt.timedelta(seconds=whole_secs)
+    return f"{dt_utc.strftime('%Y-%m-%d %H:%M:%S')}.{sub_ns:09d}"
+
+
 def parse_iso_utc(raw: str) -> dt.datetime:
     """Parse an ISO-8601 / ClickHouse UTC timestamp into an aware UTC datetime."""
     s = raw.strip()
     if not s:
         raise ValueError("empty timestamp")
-    iso = s.replace(" ", "T")
-    if iso.endswith("Z") or iso.endswith("z"):
-        iso = iso[:-1] + "+00:00"
-    parsed = dt.datetime.fromisoformat(iso)
+    base_part, tz_suffix, frac_ns = _normalize_iso_datetime_str(s)
+    if "T" in base_part:
+        parsed = dt.datetime.fromisoformat(base_part + tz_suffix)
+    else:
+        parsed = dt.datetime.fromisoformat(base_part).replace(tzinfo=dt.timezone.utc)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.astimezone(dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc).replace(microsecond=frac_ns // 1_000)
 
 
 def compute_effective_cutoff_ts(cutoff_ts: str, overlap_secs: int = 0) -> str:
-    """Return effective upper watermark `cutoff_ts + overlap_secs` as ClickHouse DateTime64(6, 'UTC')."""
+    """Return effective upper watermark `cutoff_ts + overlap_secs` as ClickHouse UTC DateTime64 text."""
     if not cutoff_ts or not cutoff_ts.strip():
         return ""
-    parsed = parse_iso_utc(cutoff_ts)
-    eff = parsed + dt.timedelta(seconds=max(0, int(overlap_secs)))
+    s = cutoff_ts.strip()
+    base_part, tz_suffix, frac_ns = _normalize_iso_datetime_str(s)
+    if "T" in base_part:
+        parsed = dt.datetime.fromisoformat(base_part + tz_suffix)
+    else:
+        parsed = dt.datetime.fromisoformat(base_part).replace(tzinfo=dt.timezone.utc)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    eff = parsed.astimezone(dt.timezone.utc) + dt.timedelta(seconds=max(0, int(overlap_secs)))
+    if frac_ns % 1_000:
+        return f"{eff.strftime('%Y-%m-%d %H:%M:%S')}.{frac_ns:09d}"
+    eff = eff.replace(microsecond=frac_ns // 1_000)
     return eff.strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
@@ -154,7 +211,12 @@ def cutoff_predicate_for_table(
         return ""
     validate_sql_ident(ts_col, "cutoff timestamp column")
     ts_lit = escape_sql_literal(effective_cutoff_ts)
-    return f"`{ts_col}` <= toDateTime64('{ts_lit}', 6, 'UTC')"
+    prec = (
+        9
+        if ("." in effective_cutoff_ts and len(effective_cutoff_ts.split(".", 1)[1]) > 6)
+        else 6
+    )
+    return f"`{ts_col}` <= toDateTime64('{ts_lit}', {prec}, 'UTC')"
 
 
 def tdb_cutoff_predicate_for_table(
@@ -374,30 +436,13 @@ def parse_timestamp_to_ns(val: Any) -> Optional[int]:
         ip, fp = s.split(".", 1)
         return _scale_decimal_epoch_to_ns(ip, fp)
 
-    # ISO-8601 / ClickHouse DateTime64: "YYYY-MM-DD HH:MM:SS[.fffffffff][Z|+00:00]"
-    iso = s.replace(" ", "T")
-    if iso.endswith("Z") or iso.endswith("z"):
-        iso = iso[:-1]
-        tz_suffix = "+00:00"
-    else:
-        m_tz = re.search(r"([+-]\d{2}:?\d{2})$", iso)
-        if m_tz:
-            tz_suffix = m_tz.group(1)
-            iso = iso[: m_tz.start()]
-        else:
-            tz_suffix = "+00:00"
-
-    frac_ns = 0
-    if "." in iso:
-        base_part, frac_part = iso.split(".", 1)
-        digits = re.sub(r"[^0-9]", "", frac_part)
-        if digits:
-            frac_ns = int((digits + "000000000")[:9])
-    else:
-        base_part = iso
-
+    # ISO-8601 / ClickHouse DateTime64: "YYYY-MM-DD[ T]HH:MM:SS[.fffffffff][Z|+05:30|+0530|+05]"
     try:
-        parsed = dt.datetime.fromisoformat(base_part + tz_suffix)
+        base_part, tz_suffix, frac_ns = _normalize_iso_datetime_str(s)
+        if "T" in base_part:
+            parsed = dt.datetime.fromisoformat(base_part + tz_suffix)
+        else:
+            parsed = dt.datetime.fromisoformat(base_part).replace(tzinfo=dt.timezone.utc)
     except ValueError:
         return None
     if parsed.tzinfo is None:
@@ -1179,7 +1224,8 @@ class ClickHouseClient:
         bounded_sql = (
             f"{clean_sql} "
             f"SETTINGS max_execution_time={self.max_execution_time}, "
-            f"max_bytes_to_read={self.max_bytes_per_query} "
+            f"max_bytes_to_read={self.max_bytes_per_query}, "
+            f"date_time_output_format='iso' "
             f"FORMAT JSONEachRow"
         )
         qs = urllib.parse.urlencode(
@@ -1188,6 +1234,8 @@ class ClickHouseClient:
                 "readonly": "1",
                 "max_execution_time": str(self.max_execution_time),
                 "max_bytes_to_read": str(self.max_bytes_per_query),
+                "session_timezone": "UTC",
+                "date_time_output_format": "iso",
             }
         )
         url = f"{self.base_url}/?{qs}"
@@ -1394,9 +1442,17 @@ class ClickHouseClient:
         offset_clause = ""
         if kind == "spans":
             if last_ts or last_id:
-                ts_lit = escape_sql_literal(last_ts)
+                parsed_ns = parse_timestamp_to_ns(last_ts) if last_ts else None
                 id_lit = escape_sql_literal(last_id)
-                predicates.append(f"(start_time, id) > ('{ts_lit}', '{id_lit}')")
+                if parsed_ns is not None:
+                    utc_ts_lit = escape_sql_literal(format_ns_to_utc_ch_timestamp(parsed_ns))
+                    ts_expr = f"toDateTime64('{utc_ts_lit}', 9, 'UTC')"
+                    predicates.append(
+                        f"(start_time > {ts_expr} OR (start_time = {ts_expr} AND id > '{id_lit}'))"
+                    )
+                else:
+                    ts_lit = escape_sql_literal(last_ts)
+                    predicates.append(f"(start_time, id) > ('{ts_lit}', '{id_lit}')")
             order_clause = "ORDER BY start_time ASC, id ASC"
         elif kind in ("scores", "annotations"):
             if last_id:
@@ -2429,9 +2485,48 @@ def run_shadow_diff(
             "trajectdb": tdb_by_model,
         }
 
-        # 5. Sample point lookups by span_id
+        # 5. Sample point lookups by span_id (including exact epoch ns verification)
+        ch_span_cols = set(ch.get_table_columns(span_tbl))
+        if ch_span_cols:
+            if "start_ns" in ch_span_cols:
+                start_ns_expr = "start_ns AS start_ns"
+            elif "start_time" in ch_span_cols:
+                start_ns_expr = "toUnixTimestamp64Nano(toDateTime64(start_time, 9)) AS start_ns"
+            elif "start_time_unix_nano" in ch_span_cols:
+                start_ns_expr = "start_time_unix_nano AS start_ns"
+            elif "timestamp" in ch_span_cols:
+                start_ns_expr = "toUnixTimestamp64Nano(toDateTime64(timestamp, 9)) AS start_ns"
+            else:
+                start_ns_expr = ""
+
+            if "end_ns" in ch_span_cols:
+                end_ns_expr = "end_ns AS end_ns"
+            elif "end_time" in ch_span_cols:
+                end_ns_expr = "toUnixTimestamp64Nano(toDateTime64(end_time, 9)) AS end_ns"
+            elif "end_time_unix_nano" in ch_span_cols:
+                end_ns_expr = "end_time_unix_nano AS end_ns"
+            else:
+                end_ns_expr = ""
+        else:
+            start_ns_expr = "toUnixTimestamp64Nano(toDateTime64(start_time, 9)) AS start_ns"
+            end_ns_expr = ""
+
+        ch_sample_select = [
+            "id",
+            "trace_id",
+            "model",
+            "status",
+            "cost",
+            "prompt_tokens",
+            "completion_tokens",
+        ]
+        if start_ns_expr:
+            ch_sample_select.append(start_ns_expr)
+        if end_ns_expr:
+            ch_sample_select.append(end_ns_expr)
+
         ch_samples = ch.query_json_each_row(
-            f"SELECT id, trace_id, model, status, cost, prompt_tokens, completion_tokens "
+            f"SELECT {', '.join(ch_sample_select)} "
             f"FROM `{span_tbl}` FINAL{span_where} ORDER BY start_time ASC, id ASC LIMIT {max(1, int(sample_size))}"
         )
         matched = 0
@@ -2443,7 +2538,8 @@ def run_shadow_diff(
             tid = canonical_hex_id(srow.get("trace_id"), 32)
             sid_lit = escape_tdb_sql_literal(sid)
             found = tdb.query_sql(
-                f"SELECT span_id, trace_id, model, status, cost_usd, input_tokens, output_tokens "
+                f"SELECT span_id, trace_id, model, status, cost_usd, input_tokens, output_tokens, "
+                f"start_ns, end_ns "
                 f"FROM spans WHERE span_id = '{sid_lit}'"
             )
             if len(found) == 0:
@@ -2480,6 +2576,16 @@ def run_shadow_diff(
                 srow.get("cost_usd") if srow.get("cost_usd") is not None else srow.get("cost"),
                 0.0,
             )
+            ch_start_ns = parse_timestamp_to_ns(srow.get("start_ns"))
+            tdb_start_ns = parse_timestamp_to_ns(tr.get("start_ns"))
+            start_ns_mismatch = ch_start_ns is not None and tdb_start_ns != ch_start_ns
+
+            ch_end_ns = parse_timestamp_to_ns(srow.get("end_ns"))
+            if ch_end_ns is not None and ch_start_ns is not None and ch_end_ns < ch_start_ns:
+                ch_end_ns = ch_start_ns
+            tdb_end_ns = parse_timestamp_to_ns(tr.get("end_ns"))
+            end_ns_mismatch = ch_end_ns is not None and tdb_end_ns != ch_end_ns
+
             tdb_tid = canonical_hex_id(tr.get("trace_id"), 32)
             if (
                 tdb_tid != tid
@@ -2488,21 +2594,28 @@ def run_shadow_diff(
                 or to_int(tr.get("input_tokens"), 0) != ch_in
                 or to_int(tr.get("output_tokens"), 0) != ch_out
                 or not floats_close(to_number(tr.get("cost_usd"), 0.0), ch_cost, float_tolerance)
+                or start_ns_mismatch
+                or end_ns_mismatch
             ):
                 mismatches += 1
+                ch_expected: Dict[str, Any] = {
+                    "trace_id": tid,
+                    "model": str(srow.get("model") or ""),
+                    "status": ch_status,
+                    "input_tokens": ch_in,
+                    "output_tokens": ch_out,
+                    "cost_usd": ch_cost,
+                }
+                if ch_start_ns is not None:
+                    ch_expected["start_ns"] = ch_start_ns
+                if ch_end_ns is not None:
+                    ch_expected["end_ns"] = ch_end_ns
                 diffs.append(
                     {
                         "check": "sample_point_lookup",
                         "span_id": sid,
                         "issue": "field_mismatch",
-                        "clickhouse": {
-                            "trace_id": tid,
-                            "model": str(srow.get("model") or ""),
-                            "status": ch_status,
-                            "input_tokens": ch_in,
-                            "output_tokens": ch_out,
-                            "cost_usd": ch_cost,
-                        },
+                        "clickhouse": ch_expected,
                         "trajectdb": tr,
                     }
                 )
