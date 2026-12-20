@@ -448,6 +448,13 @@ fn test_fix3_low_cardinality_single_get_and_exact_groupby() {
     let qres_ref = writer
         .query(
             "SELECT SeverityText, count() AS cnt FROM otel_logs_ref \
+             WHERE hasAllTokens(Body, ['needle']) AND ServiceName = 'cart' \
+             GROUP BY SeverityText ORDER BY cnt DESC",
+        )
+        .unwrap();
+    let qres_ht_ref = writer
+        .query(
+            "SELECT SeverityText, count() AS cnt FROM otel_logs_ref \
              WHERE hasToken(Body, 'needle') AND ServiceName = 'cart' \
              GROUP BY SeverityText ORDER BY cnt DESC",
         )
@@ -486,6 +493,7 @@ fn test_fix3_low_cardinality_single_get_and_exact_groupby() {
     let expected_1d = to_1d_map(&q1d_ref.rows);
     let expected_2d = to_2d_map(&q2d_ref.rows);
     let expected_res = to_1d_map(&qres_ref.rows);
+    let expected_res_ht = to_1d_map(&qres_ht_ref.rows);
     assert!(
         expected_1d.contains_key(&None),
         "test corpus must exercise NULL SeverityText group"
@@ -568,7 +576,7 @@ fn test_fix3_low_cardinality_single_get_and_exact_groupby() {
         let res = db
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_logs \
-                 WHERE hasToken(Body, 'needle') AND ServiceName = 'cart' \
+                 WHERE hasAllTokens(Body, ['needle']) AND ServiceName = 'cart' \
                  GROUP BY SeverityText ORDER BY cnt DESC",
             )
             .unwrap();
@@ -594,6 +602,51 @@ fn test_fix3_low_cardinality_single_get_and_exact_groupby() {
             );
             assert_eq!(col_range_io(&io, seg_key, body_off, body_len), (0, 0));
         }
+    }
+
+    // 1d. Restored `hasToken(Body, 'needle') AND ServiceName = 'cart'`: exact-case parity with
+    //     bounded `Body` reads for residual verification; LowCardinality columns stay <= 1 GET.
+    {
+        let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
+        let res = db
+            .query(
+                "SELECT SeverityText, count() AS cnt FROM otel_logs \
+                 WHERE hasToken(Body, 'needle') AND ServiceName = 'cart' \
+                 GROUP BY SeverityText ORDER BY cnt DESC",
+            )
+            .unwrap();
+        let io = counting.snapshot();
+        assert_eq!(
+            to_1d_map(&res.rows),
+            expected_res_ht,
+            "residual-filtered GROUP BY (hasToken) mismatch"
+        );
+        let mut total_body_gets = 0u64;
+        for (seg_key, cols) in &seg_maps {
+            let (sev_off, sev_len) = cols["SeverityText"];
+            let (svc_off, svc_len) = cols["ServiceName"];
+            let (body_off, body_len) = cols["Body"];
+            let (sev_gets, _) = col_range_io(&io, seg_key, sev_off, sev_len);
+            let (svc_gets, _) = col_range_io(&io, seg_key, svc_off, svc_len);
+            let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
+            total_body_gets += body_gets;
+            assert!(
+                sev_gets <= 1,
+                "LowCardinality SeverityText (hasToken) must take <= 1 GET on {seg_key}, got {sev_gets}"
+            );
+            assert!(
+                svc_gets <= 1,
+                "LowCardinality ServiceName (hasToken) must take <= 1 GET on {seg_key}, got {svc_gets}"
+            );
+            assert!(
+                body_bytes <= body_len,
+                "Body read for hasToken residual must stay bounded on {seg_key}: {body_bytes} / {body_len} B"
+            );
+        }
+        assert!(
+            total_body_gets > 0,
+            "hasToken residual recheck must read Body tiles"
+        );
     }
 }
 
@@ -1500,7 +1553,7 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                     "SELECT count(DISTINCT a.TraceId) \
                      FROM otel_join_sparse a JOIN otel_join_sparse b ON a.TraceId = b.TraceId \
                      WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
-                     AND hasToken(a.Body, 'failed') AND b.ServiceName = 'payment'",
+                     AND hasAllTokens(a.Body, ['failed']) AND b.ServiceName = 'payment'",
                 )
                 .unwrap();
             let io = counting.snapshot();
@@ -1535,7 +1588,7 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                     "SELECT count(DISTINCT a.TraceId) \
                      FROM otel_join_full a JOIN otel_join_full b ON a.TraceId = b.TraceId \
                      WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
-                     AND hasToken(a.Body, 'failed') AND b.ServiceName = 'payment'",
+                     AND hasAllTokens(a.Body, ['failed']) AND b.ServiceName = 'payment'",
                 )
                 .unwrap();
             let io = counting.snapshot();
@@ -1558,6 +1611,85 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                     "Single-pass TraceId must read exactly 1× block size on {seg_key}"
                 );
             }
+        }
+
+        // B1b. Restored sparse self-join with case-sensitive `hasToken(a.Body, 'failed')`.
+        {
+            let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
+            let res = db
+                .query(
+                    "SELECT count(DISTINCT a.TraceId) \
+                     FROM otel_join_sparse a JOIN otel_join_sparse b ON a.TraceId = b.TraceId \
+                     WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
+                     AND hasToken(a.Body, 'failed') AND b.ServiceName = 'payment'",
+                )
+                .unwrap();
+            let io = counting.snapshot();
+            assert_eq!(res.rows[0][0].as_i64(), Some(expected_sparse_cnt));
+            let mut total_body_gets = 0u64;
+            for (seg_key, cols) in &sparse_maps {
+                let (tid_off, tid_len) = cols["TraceId"];
+                let (body_off, body_len) = cols["Body"];
+                let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
+                total_body_gets += body_gets;
+                assert!(
+                    body_bytes <= body_len,
+                    "Sparse self-join hasToken Body read must stay bounded on {seg_key}"
+                );
+                let (tid_gets, tid_bytes) = col_range_io(&io, seg_key, tid_off, tid_len);
+                assert!(
+                    tid_gets <= 2,
+                    "Sparse single-pass TraceId (hasToken) must take <= 2 GETs on {seg_key}, got {tid_gets}"
+                );
+                assert!(
+                    tid_bytes < tid_len / 2,
+                    "Sparse tile pruning (hasToken) must read < 50% of TraceId ({} B) on {seg_key}, read {tid_bytes} B",
+                    tid_len / 2
+                );
+            }
+            assert!(
+                total_body_gets > 0,
+                "Sparse self-join hasToken must read Body tiles for exact-case recheck"
+            );
+        }
+
+        // B2b. Restored full-segment self-join with case-sensitive `hasToken(a.Body, 'failed')`.
+        {
+            let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
+            let res = db
+                .query(
+                    "SELECT count(DISTINCT a.TraceId) \
+                     FROM otel_join_full a JOIN otel_join_full b ON a.TraceId = b.TraceId \
+                     WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
+                     AND hasToken(a.Body, 'failed') AND b.ServiceName = 'payment'",
+                )
+                .unwrap();
+            let io = counting.snapshot();
+            assert_eq!(res.rows[0][0].as_i64(), Some(expected_full_cnt));
+            let mut total_body_gets = 0u64;
+            for (seg_key, cols) in &full_maps {
+                let (tid_off, tid_len) = cols["TraceId"];
+                let (body_off, body_len) = cols["Body"];
+                let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
+                total_body_gets += body_gets;
+                assert!(
+                    body_bytes <= body_len,
+                    "Full self-join hasToken Body read must stay bounded on {seg_key}"
+                );
+                let (tid_gets, tid_bytes) = col_range_io(&io, seg_key, tid_off, tid_len);
+                assert_eq!(
+                    tid_gets, 1,
+                    "Full-segment self-join (hasToken) must read TraceId EXACTLY ONCE on {seg_key}, got {tid_gets}"
+                );
+                assert_eq!(
+                    tid_bytes, tid_len,
+                    "Single-pass TraceId (hasToken) must read exactly 1× block size on {seg_key}"
+                );
+            }
+            assert!(
+                total_body_gets > 0,
+                "Full self-join hasToken must read Body tiles for exact-case recheck"
+            );
         }
     }
 }
@@ -1728,7 +1860,7 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
         &writer
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_inv3_ref \
-                 WHERE hasToken(Body, 'charge') \
+                 WHERE hasAllTokens(Body, ['charge']) \
                  GROUP BY SeverityText ORDER BY cnt DESC",
             )
             .unwrap()
@@ -1755,6 +1887,26 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
             .rows,
     );
     let exp_single_q55 = to_1d_map(
+        &writer
+            .query(
+                "SELECT SeverityText, count() AS cnt FROM otel_inv3_single_ref \
+                 WHERE hasAllTokens(Body, ['charge']) \
+                 GROUP BY SeverityText ORDER BY cnt DESC",
+            )
+            .unwrap()
+            .rows,
+    );
+    let exp_q55_ht = to_1d_map(
+        &writer
+            .query(
+                "SELECT SeverityText, count() AS cnt FROM otel_inv3_ref \
+                 WHERE hasToken(Body, 'charge') \
+                 GROUP BY SeverityText ORDER BY cnt DESC",
+            )
+            .unwrap()
+            .rows,
+    );
+    let exp_single_q55_ht = to_1d_map(
         &writer
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_inv3_single_ref \
@@ -1795,7 +1947,7 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
         let res = db
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_inv3 \
-                 WHERE hasToken(Body, 'charge') \
+                 WHERE hasAllTokens(Body, ['charge']) \
                  GROUP BY SeverityText ORDER BY cnt DESC",
             )
             .unwrap();
@@ -1823,7 +1975,7 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
         let res = db
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_inv3_single \
-                 WHERE hasToken(Body, 'charge') \
+                 WHERE hasAllTokens(Body, ['charge']) \
                  GROUP BY SeverityText ORDER BY cnt DESC",
             )
             .unwrap();
@@ -1840,6 +1992,51 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
             "Invention #3 single-seg Q55 MUST execute with 0 GETs (got {io:?})"
         );
         assert_eq!(total_bytes, 0);
+    }
+
+    // 1c. Restored Q55 (multi-seg) with case-sensitive `hasToken(Body, 'charge')`: exact parity
+    //     and bounded > 0 `.ctseg` GETs for residual recheck.
+    {
+        let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
+        let res = db
+            .query(
+                "SELECT SeverityText, count() AS cnt FROM otel_inv3 \
+                 WHERE hasToken(Body, 'charge') \
+                 GROUP BY SeverityText ORDER BY cnt DESC",
+            )
+            .unwrap();
+        let io = counting.snapshot();
+        assert_eq!(
+            to_1d_map(&res.rows),
+            exp_q55_ht,
+            "Invention #3 Q55 (hasToken) faceted GROUP BY mismatch"
+        );
+        assert!(
+            io.ctseg_gets > 0 && io.ctseg_bytes > 0,
+            "Invention #3 Q55 (hasToken) must scan Body tiles for exact-case recheck, got {io:?}"
+        );
+    }
+
+    // 1d. Restored Q55 (single-seg) with case-sensitive `hasToken(Body, 'charge')`.
+    {
+        let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
+        let res = db
+            .query(
+                "SELECT SeverityText, count() AS cnt FROM otel_inv3_single \
+                 WHERE hasToken(Body, 'charge') \
+                 GROUP BY SeverityText ORDER BY cnt DESC",
+            )
+            .unwrap();
+        let io = counting.snapshot();
+        assert_eq!(
+            to_1d_map(&res.rows),
+            exp_single_q55_ht,
+            "Invention #3 single-segment Q55 (hasToken) mismatch"
+        );
+        assert!(
+            io.ctseg_gets > 0 && io.ctseg_bytes > 0,
+            "Invention #3 single-seg Q55 (hasToken) must scan Body tiles for exact-case recheck, got {io:?}"
+        );
     }
 
     // 2. Mined 2-term hot bigram (`matchPhrase(Body, 'place order') GROUP BY ScopeName`):
@@ -2082,7 +2279,7 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
     let exp_q31 = writer
         .query(
             "SELECT count() FROM otel_v3_ref \
-             WHERE ServiceName = 'frontend' AND hasToken(Body, 'failed') \
+             WHERE ServiceName = 'frontend' AND hasAllTokens(Body, ['failed']) \
              AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:59:59'",
         )
         .unwrap()
@@ -2090,6 +2287,26 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
         .as_i64()
         .unwrap();
     let exp_q66 = to_1d_map(
+        &writer
+            .query(
+                "SELECT SeverityText, count() AS cnt FROM otel_v3_ref \
+                 WHERE ServiceName = 'frontend' AND hasAllTokens(Body, ['failed']) \
+                 GROUP BY SeverityText ORDER BY cnt DESC",
+            )
+            .unwrap()
+            .rows,
+    );
+    let exp_q31_ht = writer
+        .query(
+            "SELECT count() FROM otel_v3_ref \
+             WHERE ServiceName = 'frontend' AND hasToken(Body, 'failed') \
+             AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:59:59'",
+        )
+        .unwrap()
+        .rows[0][0]
+        .as_i64()
+        .unwrap();
+    let exp_q66_ht = to_1d_map(
         &writer
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_v3_ref \
@@ -2142,7 +2359,7 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
         let res = db
             .query(
                 "SELECT count() FROM otel_v3 \
-                 WHERE ServiceName = 'frontend' AND hasToken(Body, 'failed') \
+                 WHERE ServiceName = 'frontend' AND hasAllTokens(Body, ['failed']) \
                  AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:59:59'",
             )
             .unwrap();
@@ -2167,7 +2384,7 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
         let res = db
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_v3 \
-                 WHERE ServiceName = 'frontend' AND hasToken(Body, 'failed') \
+                 WHERE ServiceName = 'frontend' AND hasAllTokens(Body, ['failed']) \
                  GROUP BY SeverityText ORDER BY cnt DESC",
             )
             .unwrap();
@@ -2180,6 +2397,50 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
         assert_eq!(
             io.ctseg_bytes, 0,
             "V3 Q66 MUST read 0 .ctseg bytes, got {io:?}"
+        );
+    }
+
+    // 2b. Restored V3 Q31 with case-sensitive `hasToken(Body, 'failed')`: exact count and > 0 `.ctseg` GETs.
+    {
+        let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
+        let res = db
+            .query(
+                "SELECT count() FROM otel_v3 \
+                 WHERE ServiceName = 'frontend' AND hasToken(Body, 'failed') \
+                 AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:59:59'",
+            )
+            .unwrap();
+        let io = counting.snapshot();
+        assert_eq!(
+            res.rows[0][0].as_i64(),
+            Some(exp_q31_ht),
+            "Q31 (hasToken) count mismatch"
+        );
+        assert!(
+            io.ctseg_gets > 0 && io.ctseg_bytes > 0,
+            "V3 Q31 (hasToken) must scan Body tiles for exact-case recheck, got {io:?}"
+        );
+    }
+
+    // 2c. Restored V3 Q66 with case-sensitive `hasToken(Body, 'failed')`: exact parity and > 0 `.ctseg` GETs.
+    {
+        let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
+        let res = db
+            .query(
+                "SELECT SeverityText, count() AS cnt FROM otel_v3 \
+                 WHERE ServiceName = 'frontend' AND hasToken(Body, 'failed') \
+                 GROUP BY SeverityText ORDER BY cnt DESC",
+            )
+            .unwrap();
+        let io = counting.snapshot();
+        assert_eq!(
+            to_1d_map(&res.rows),
+            exp_q66_ht,
+            "Q66 (hasToken) GROUP BY mismatch"
+        );
+        assert!(
+            io.ctseg_gets > 0 && io.ctseg_bytes > 0,
+            "V3 Q66 (hasToken) must scan Body tiles for exact-case recheck, got {io:?}"
         );
     }
 

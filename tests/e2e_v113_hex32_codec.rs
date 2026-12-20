@@ -1396,7 +1396,7 @@ fn hex32_remote_counting_object_store_sparse_self_join_q84() {
                 "SELECT count(DISTINCT a.TraceId) \
                  FROM otel_sj a JOIN otel_sj b ON a.TraceId = b.TraceId \
                  WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
-                 AND hasToken(a.Body, 'failed') AND b.ServiceName = 'payment'",
+                 AND hasAllTokens(a.Body, ['failed']) AND b.ServiceName = 'payment'",
             )
             .unwrap();
         let io = counting.snapshot();
@@ -1425,6 +1425,47 @@ fn hex32_remote_counting_object_store_sparse_self_join_q84() {
                 (tid_bytes as f64 / tid_len as f64) * 100.0
             );
         }
+    }
+
+    // 1b. Restored cold remote Q84 with case-sensitive `hasToken(a.Body, 'failed')`: exact count,
+    //     TraceId stays sparse, and Body is read (bounded) for exact-case residual verification.
+    {
+        let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
+        let res = db
+            .query(
+                "SELECT count(DISTINCT a.TraceId) \
+                 FROM otel_sj a JOIN otel_sj b ON a.TraceId = b.TraceId \
+                 WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
+                 AND hasToken(a.Body, 'failed') AND b.ServiceName = 'payment'",
+            )
+            .unwrap();
+        let io = counting.snapshot();
+        assert_eq!(res.rows[0][0].as_i64(), Some(expected_cnt));
+        let mut total_body_gets = 0u64;
+        for (seg_key, cols) in &sj_col_maps {
+            let (tid_off, tid_len) = cols["TraceId"];
+            let (body_off, body_len) = cols["Body"];
+            let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
+            total_body_gets += body_gets;
+            assert!(
+                body_bytes <= body_len,
+                "Self-join hasToken Body read must stay bounded on {seg_key}: {body_bytes} / {body_len} B"
+            );
+            let (tid_gets, tid_bytes) = col_range_io(&io, seg_key, tid_off, tid_len);
+            assert!(
+                tid_gets <= 2,
+                "Sparse COL_ENC_HEX32_TILED self-join (hasToken) must take <= 2 GETs on {seg_key}, got {tid_gets}"
+            );
+            assert!(
+                tid_bytes < tid_len / 2,
+                "Sparse COL_ENC_HEX32_TILED per-tile Range-GET (hasToken) must read < 50% of TraceId ({} B) on {seg_key}, read {tid_bytes} B (full={tid_len} B)",
+                tid_len / 2
+            );
+        }
+        assert!(
+            total_body_gets > 0,
+            "Self-join hasToken must read Body tiles for exact-case residual verification"
+        );
     }
 
     // 2. Cold remote self-join WITHOUT `a.TraceId != ''` (must include `""` -> 501!)

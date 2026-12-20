@@ -1347,11 +1347,30 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             | "STARTS_WITH" | "STARTSWITH" | "ENDS_WITH" | "ENDSWITH" | "MAPCONTAINS_COLUMN"
             | "JSONHAS" | "SEARCH_TEXT" | "TEXT_SEARCH" | "ANY_ATTR_CONTAINS"
             | "SEARCH_ALL_ATTRS" | "PHRASE_SEARCH" | "FUZZY_SEARCH" | "ST_DWITHIN"
-            | "ST_WITHIN_BBOX" | "ST_BBOX_INTERSECTS" | "HASTOKEN" | "HASALLTOKENS"
+            | "ST_WITHIN_BBOX" | "ST_BBOX_INTERSECTS" | "HASALLTOKENS"
             | "HASANYTOKENS" | "MATCHPHRASE" | "MATCHPROXIMITY" => Some("Bool".into()),
+            "HASTOKEN" => {
+                if crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_HASTOKEN_CASE_SENSITIVE,
+                ) {
+                    Some("Bool".into())
+                } else {
+                    Some("UInt8".into())
+                }
+            }
+            "HASTOKENCASEINSENSITIVE" => {
+                if crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_HASTOKEN_CASE_SENSITIVE,
+                ) {
+                    None
+                } else {
+                    Some("UInt8".into())
+                }
+            }
             "MATCH" | "REGEXP_LIKE" | "LIKE" | "ILIKE" | "NOTLIKE" | "NOTILIKE"
             | "__LIKE_ESCAPE__" | "__ILIKE_ESCAPE__" | "__NOT_LIKE_ESCAPE__"
-            | "__NOT_ILIKE_ESCAPE__" | "TOHOUR" | "TOMINUTE" | "TOSECOND" | "TOQUARTER" => {
+            | "__NOT_ILIKE_ESCAPE__"
+            | "TOHOUR" | "TOMINUTE" | "TOSECOND" | "TOQUARTER" => {
                 Some("UInt8".into())
             }
             "DAMERAULEVENSHTEINDISTANCE" => Some("UInt64".into()),
@@ -11057,6 +11076,8 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::Flush => {
             db.flush()?;
+            db.mv_catalog().flush()?;
+            db.custom_tables().flush_all()?;
             Ok(QueryResult {
                 columns: vec!["status".into()],
                 rows: vec![vec![JsonValue::String("FLUSHED".into())]],
@@ -14662,10 +14683,37 @@ fn extract_ct_text_pred(
             let JsonValue::String(tok) = extract_ct_literal_json(&args[1])? else {
                 return None;
             };
+            let case_sensitive = !crate::cluster::apply_level::replicated_apply_below(
+                crate::cluster::apply_level::LEVEL_HASTOKEN_CASE_SENSITIVE,
+            );
+            let pred = if case_sensitive {
+                CtTextPred::TermExact(tok)
+            } else {
+                CtTextPred::Term(tok.to_lowercase())
+            };
             Some((
                 CtColPred::Text {
                     col,
-                    pred: CtTextPred::Term(tok.to_lowercase()),
+                    pred,
+                    negated,
+                },
+                is_declared,
+            ))
+        }
+        "HASTOKENCASEINSENSITIVE"
+            if args.len() == 2
+                && !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_HASTOKEN_CASE_SENSITIVE,
+                ) =>
+        {
+            let (col, is_declared) = resolve_custom_str_pred_col(&args[0], from_alias, schema)?;
+            let JsonValue::String(tok) = extract_ct_literal_json(&args[1])? else {
+                return None;
+            };
+            Some((
+                CtColPred::Text {
+                    col,
+                    pred: CtTextPred::TermAsciiCi(tok),
                     negated,
                 },
                 is_declared,
@@ -17357,6 +17405,7 @@ fn inspect_expr_for_fast_path(
                     | "PHRASE_SEARCH"
                     | "FUZZY_SEARCH"
                     | "HASTOKEN"
+                    | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
                     | "HASANYTOKENS"
                     | "MATCHPHRASE"
@@ -40060,11 +40109,44 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                     return JsonValue::Null;
                 }
                 let text = format_cell(&av);
-                let tok = format_cell(&bv).to_lowercase();
-                JsonValue::Bool(crate::storage::custom_tables::ascii_alnum_has_token_bytes(
-                    text.as_bytes(),
-                    tok.as_bytes(),
-                ))
+                let case_sensitive = !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_HASTOKEN_CASE_SENSITIVE,
+                );
+                if case_sensitive {
+                    let tok = format_cell(&bv);
+                    JsonValue::Bool(crate::storage::custom_tables::has_token_exact_bytes(
+                        text.as_bytes(),
+                        tok.as_bytes(),
+                    ))
+                } else {
+                    let tok = format_cell(&bv).to_lowercase();
+                    JsonValue::Bool(crate::storage::custom_tables::ascii_alnum_has_token_bytes(
+                        text.as_bytes(),
+                        tok.as_bytes(),
+                    ))
+                }
+            }
+            "HASTOKENCASEINSENSITIVE"
+                if !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_HASTOKEN_CASE_SENSITIVE,
+                ) =>
+            {
+                if args.len() < 2 {
+                    return JsonValue::Bool(false);
+                }
+                let av = eval_expr(&args[0], row, ctx);
+                let bv = eval_expr(&args[1], row, ctx);
+                if matches!(av, JsonValue::Null) || matches!(bv, JsonValue::Null) {
+                    return JsonValue::Null;
+                }
+                let text = format_cell(&av);
+                let tok = format_cell(&bv);
+                JsonValue::Bool(
+                    crate::storage::custom_tables::has_token_case_insensitive_bytes(
+                        text.as_bytes(),
+                        tok.as_bytes(),
+                    ),
+                )
             }
             "HASALLTOKENS" => {
                 if args.len() < 2 {
@@ -43244,6 +43326,11 @@ fn coerce_dict_get_result(func_name: &str, raw: JsonValue) -> JsonValue {
 }
 
 fn is_known_scalar_function(name: &str) -> bool {
+    if name == "HASTOKENCASEINSENSITIVE" {
+        return !crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_HASTOKEN_CASE_SENSITIVE,
+        );
+    }
     matches!(
         name,
         "LOWER"
@@ -87046,6 +87133,7 @@ fn collect_entity_expr_info(
                     | "PHRASE_SEARCH"
                     | "FUZZY_SEARCH"
                     | "HASTOKEN"
+                    | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
                     | "HASANYTOKENS"
                     | "MATCHPHRASE"
@@ -88951,6 +89039,7 @@ fn expr_needs_payload_hydration(expr: &Expr) -> bool {
                     | "PHRASE_SEARCH"
                     | "FUZZY_SEARCH"
                     | "HASTOKEN"
+                    | "HASTOKENCASEINSENSITIVE"
                     | "HASALLTOKENS"
                     | "HASANYTOKENS"
                     | "MATCHPHRASE"
@@ -102605,6 +102694,175 @@ mod tests {
         });
         let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
         assert_eq!(matches(), earlier, "a migration statement outside Raft");
+    }
+
+    #[test]
+    fn hastoken_case_sensitivity_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_HASTOKEN_CASE_SENSITIVE};
+        let dir = test_temp_dir("apply_level_hastoken");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query(
+            "CREATE TABLE ht_lvl (
+                id Int64,
+                Body String,
+                INDEX idx_body(Body) TYPE text(tokenizer = 'splitByNonAlpha')
+            ) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("INSERT INTO ht_lvl VALUES (1, 'Error in segment'), (2, 'error in segment')")
+            .unwrap();
+        db.custom_tables().flush_table("ht_lvl").unwrap();
+        db.query("INSERT INTO ht_lvl VALUES (3, 'ERROR in memtable'), (4, 'error in memtable')")
+            .unwrap();
+
+        let eval_direct = || {
+            let scalar = db
+                .query("SELECT hasToken('Error foo', 'error')")
+                .unwrap()
+                .rows[0][0]
+                .clone();
+            let tbl_cnt = db
+                .query("SELECT count() FROM ht_lvl WHERE hasToken(Body, 'error')")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            let ci_ok = db
+                .query("SELECT hasTokenCaseInsensitive('Error foo', 'error')")
+                .is_ok();
+            (scalar, tbl_cnt, ci_ok)
+        };
+
+        assert_eq!(eval_direct(), (JsonValue::Bool(false), 2, true));
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            assert_eq!(
+                eval_direct(),
+                (JsonValue::Bool(true), 4, false),
+                "unstamped Multi-Raft entry keeps legacy case-insensitive hasToken and rejects hasTokenCaseInsensitive"
+            );
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE - 1);
+                assert_eq!(
+                    eval_direct(),
+                    (JsonValue::Bool(true), 4, false),
+                    "entry below adopting level keeps legacy case-insensitive hasToken and rejects hasTokenCaseInsensitive"
+                );
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE);
+                assert_eq!(
+                    eval_direct(),
+                    (JsonValue::Bool(false), 2, true),
+                    "entry at adopting level evaluates hasToken case-sensitively and accepts hasTokenCaseInsensitive"
+                );
+            }
+        });
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                eval_direct(),
+                (JsonValue::Bool(true), 4, false),
+                "migration statement outside Raft keeps legacy case-insensitive hasToken and rejects hasTokenCaseInsensitive"
+            );
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hastoken_type_name_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_HASTOKEN_CASE_SENSITIVE};
+        let dir = test_temp_dir("apply_level_hastoken_type");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let type_names = || {
+            let row = db
+                .query(
+                    "SELECT toTypeName(hasToken('a b','a')), toTypeName(NOT hasToken('a b','a'))",
+                )
+                .unwrap()
+                .rows
+                .into_iter()
+                .next()
+                .unwrap();
+            (row[0].clone(), row[1].clone())
+        };
+
+        // (1) Outside any replicated entry: UInt8 for hasToken, NOT hasToken, hasTokenCaseInsensitive.
+        let direct_all = db
+            .query(
+                "SELECT toTypeName(hasToken('a b','a')), \
+                 toTypeName(NOT hasToken('a b','a')), \
+                 toTypeName(hasTokenCaseInsensitive('A b','a'))",
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(
+            direct_all[0],
+            vec![
+                JsonValue::String("UInt8".into()),
+                JsonValue::String("UInt8".into()),
+                JsonValue::String("UInt8".into()),
+            ]
+        );
+
+        let bool_pair = (
+            JsonValue::String("Bool".into()),
+            JsonValue::String("Bool".into()),
+        );
+        let u8_pair = (
+            JsonValue::String("UInt8".into()),
+            JsonValue::String("UInt8".into()),
+        );
+
+        // (2) Unstamped Multi-Raft entry and entry below adopting level keep Bool.
+        // (3) Entry at adopting level returns UInt8.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            assert_eq!(
+                type_names(),
+                bool_pair,
+                "unstamped Multi-Raft entry keeps Bool for toTypeName(hasToken(...)) and NOT hasToken(...)"
+            );
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE - 1);
+                assert_eq!(
+                    type_names(),
+                    bool_pair,
+                    "entry below adopting level keeps Bool for toTypeName(hasToken(...)) and NOT hasToken(...)"
+                );
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE);
+                assert_eq!(
+                    type_names(),
+                    u8_pair,
+                    "entry at adopting level returns UInt8 for toTypeName(hasToken(...)) and NOT hasToken(...)"
+                );
+                assert_eq!(
+                    db.query("SELECT toTypeName(hasTokenCaseInsensitive('A b','a'))")
+                        .unwrap()
+                        .rows[0][0],
+                    JsonValue::String("UInt8".into()),
+                );
+            }
+        });
+
+        // (4) Migration statement outside Raft keeps Bool.
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                type_names(),
+                bool_pair,
+                "migration statement outside Raft keeps Bool for toTypeName(hasToken(...)) and NOT hasToken(...)"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Inside a Multi-Raft entry, the numeric index of an `IN (subquery)` set for a declared DML

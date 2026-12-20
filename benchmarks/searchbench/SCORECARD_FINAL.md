@@ -32,7 +32,7 @@ Measured by `tests/e2e_v113_ctidx_cold_object_store_bench.rs` (`bench_1m_92_quer
 - **Per-Mount Metadata Read (Header + Footer + Tier-0 Vocab + Minute-Runs):**
   - **9 GETs / 43.85 KiB** (`44,902 B`) per cold mount (`ctseg`: 4 GETs / `1.28 KiB`, `ctidx`: 3 GETs / `40.43 KiB`, manifest/`_latest`: 2 GETs / `2.14 KiB`; avg mount time = `10.16 ms`).
 - **Zero-Body & Zero-Timestamp Proofs on Real 1M Corpus:**
-  - **Q01** (`hasToken(Body, 'error')`): **0 `.ctseg` GETs (0 B)** and **0 `.ctidx` posting GETs (0 B)** — answered in `0.88 ms` directly from mount-time Tier-0 exact `df` (`101,481`).
+  - **Q01** (`hasToken(Body, 'error')`, measured before `hasToken` became case-sensitive): **0 `.ctseg` GETs (0 B)** and **0 `.ctidx` posting GETs (0 B)** — answered in `0.88 ms` directly from mount-time Tier-0 exact `df` (`101,481`). After `hasToken` switched to exact-case byte-tokenized matching, `hasAllTokens(Body, ['error'])` keeps the 0-GET Tier-0 fast path while `hasToken(Body, 'error')` uses `.ctidx` as a candidate pre-filter and reads candidate `Body` tiles from `.ctseg` for residual exact-case verification.
   - **5/57 queries hit 0 `ObjectStore` GETs total** (`Q01`, `Q02`, `Q16`, `Q21`, `Q30`).
   - **31/32 Count queries (`Q01–Q30`, `Q32`) hit 0 `.ctseg` GETs** (`Q31` read `435 B` for `ServiceName`).
   - **ALL 5 minute-rollup Group-By queries (`Q61–Q65`) hit 0 `.ctseg` GETs (`0 B` of `Timestamp`, `0 B` of `Body`)** — e.g., `Q61` read just `1` `.ctidx` GET (`12.59 KiB`) in `0.11 ms`!
