@@ -1320,6 +1320,8 @@ pub struct CoordinatorState {
     dual_writes_total: AtomicU64,
     warm_query_latency: LockFreeLatencyHistogram,
     cold_query_latency: LockFreeLatencyHistogram,
+    /// Bounded in-memory ClickHouse HTTP session `readonly` state (`?session_id=...`).
+    ch_http_sessions: crate::server::ch_http_format::ClickHouseHttpSessionStore,
 }
 
 const COORD_QUERY_CACHE_MAX_ENTRIES: usize = 256;
@@ -3354,6 +3356,7 @@ pub fn spawn_coordinator_with_config(
         dual_writes_total: AtomicU64::new(0),
         warm_query_latency: LockFreeLatencyHistogram::new(),
         cold_query_latency: LockFreeLatencyHistogram::new(),
+        ch_http_sessions: crate::server::ch_http_format::ClickHouseHttpSessionStore::default(),
     });
     if state.readers_headless_dns.is_some() {
         let _ = state.refresh_readers_from_dns();
@@ -6061,6 +6064,7 @@ fn extract_fwd_headers(req: &HttpRequest) -> Vec<(String, String)> {
         "x-clickhouse-key",
         "x-clickhouse-user",
         "x-clickhouse-database",
+        "x-clickhouse-readonly",
         "idempotency-key",
         "content-type",
         "x-trajectdb-trace-id",
@@ -6110,16 +6114,11 @@ fn derive_shard_headers(fwd_hdrs: &[(String, String)], shard_id: u32) -> Vec<(St
 }
 
 fn coord_request_is_read_only(req: &HttpRequest) -> bool {
-    req.headers
-        .get("x-trajectdb-read-only")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    crate::server::ch_http_format::request_clickhouse_readonly_mode(req).is_active()
 }
 
 fn fwd_hdrs_is_read_only(fwd_hdrs: &[(String, String)]) -> bool {
-    fwd_hdrs.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("x-trajectdb-read-only")
-            && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-    })
+    crate::server::ch_http_format::fwd_hdrs_clickhouse_readonly_mode(fwd_hdrs).is_active()
 }
 
 fn is_sql_readonly_statement(stmt: &crate::query::ast::Statement) -> bool {
@@ -6292,9 +6291,12 @@ fn is_write_request(req: &HttpRequest) -> bool {
 
 fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResponse {
     let mut fwd_hdrs = extract_fwd_headers(req);
-    // Fanout rebuilds the request path, so carry the validated URL database as a header.
+    // Fanout rebuilds the request path, so carry the validated URL database and ClickHouse
+    // `readonly` setting as headers for shard-level defense-in-depth.
     if matches!(req.path.as_str(), "/" | "/api/v1/query")
-        && (!req.query.is_empty() || req.headers.contains_key("x-clickhouse-database"))
+        && (!req.query.is_empty()
+            || req.headers.contains_key("x-clickhouse-database")
+            || req.headers.contains_key("x-clickhouse-readonly"))
     {
         match crate::server::routes::resolve_clickhouse_http_database(req) {
             Ok((database, true)) => {
@@ -6303,6 +6305,31 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
             }
             Ok(_) => {}
             Err(msg) => return HttpResponse::error_json(400, &msg),
+        }
+        match crate::server::ch_http_format::parse_request_clickhouse_readonly(req) {
+            Ok(req_ro) => {
+                if let Some(ro_val) = req_ro.mode.as_header_value() {
+                    fwd_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-clickhouse-readonly"));
+                    fwd_hdrs.push(("x-clickhouse-readonly".into(), ro_val.into()));
+                    if !fwd_hdrs
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-read-only"))
+                    {
+                        fwd_hdrs.push(("x-trajectdb-read-only".into(), "1".into()));
+                    }
+                }
+            }
+            Err(msg) => {
+                if req.path == "/" {
+                    return coord_clickhouse_error(
+                        400,
+                        crate::server::clickhouse_tcp::CH_ERR_BAD_ARGUMENTS,
+                        &msg,
+                        "TabSeparated",
+                    );
+                }
+                return HttpResponse::error_json(400, &msg);
+            }
         }
     }
     if !state.admin_api_key_hashes.is_empty() && state.check_coord_admin_auth(req) {
@@ -6380,7 +6407,9 @@ fn dispatch_coordinator(state: &CoordinatorState, req: &HttpRequest) -> HttpResp
         let is_sql_route = is_ro_sql_or_export_post
             || (req.method == "GET"
                 && (req.path == "/api/v1/query" || (req.path == "/" && !req.query.is_empty())));
-        if is_sql_route && sql_request_is_mutating(req) {
+        // ClickHouse HTTP `/` enforces `readonly=1` / `readonly=2`, `SET`, inline `SETTINGS`,
+        // and session settings inside `scatter_gather_clickhouse` with ClickHouse error code 164.
+        if req.path != "/" && is_sql_route && sql_request_is_mutating(req) {
             return HttpResponse::error_json(
                 403,
                 "read-only request: only read-only SQL statements are permitted",
@@ -13316,10 +13345,7 @@ fn execute_scatter_gather_sql_depth_cancellable(
     state.scatter_queries.fetch_add(1, Ordering::Relaxed);
     let sql_dialect = sql_dialect_from_headers(fwd_hdrs);
     let parsed_stmt = crate::query::parser::parse_query_with_dialect(sql_text, sql_dialect).ok();
-    let req_read_only = fwd_hdrs.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("x-trajectdb-read-only")
-            && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-    });
+    let req_read_only = fwd_hdrs_is_read_only(fwd_hdrs);
     if req_read_only && !sql_text.trim().is_empty() {
         let allowed = match parsed_stmt.as_ref() {
             Some(stmt) => crate::query::executor::is_read_only_sql_stmt(stmt),
@@ -15680,9 +15706,11 @@ fn route_clickhouse_jsoneachrow_insert(
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
     if coord_request_is_read_only(req) || fwd_hdrs_is_read_only(fwd_hdrs) {
-        return HttpResponse::error_json(
+        return coord_clickhouse_error(
             403,
-            "read-only request: ClickHouse INSERT statements are not permitted",
+            crate::server::clickhouse_tcp::CH_ERR_READONLY,
+            "Cannot execute INSERT query in read-only mode (READONLY)",
+            "JSONEachRow",
         );
     }
     let raw_target_clean = header_part[12..]
@@ -16571,16 +16599,106 @@ fn route_clickhouse_jsoneachrow_insert(
 /// ClickHouse-compatible HTTP SQL interface across the distributed cluster (`GET /?query=...` or `POST /`).
 /// Supports both streaming `INSERT INTO <table> FORMAT JSONEachRow` shard routing (spans & scores)
 /// AND distributed scatter-gather `SELECT ...` queries across all shards!
+fn coord_clickhouse_error(
+    status: u16,
+    code: i32,
+    msg: &str,
+    format_name: &str,
+) -> HttpResponse {
+    let body = if msg.starts_with("Code: ") {
+        if msg.ends_with('\n') {
+            msg.to_string()
+        } else {
+            format!("{msg}\n")
+        }
+    } else {
+        format!("Code: {code}. DB::Exception: {msg}\n")
+    };
+    HttpResponse::bytes(status, "text/plain; charset=utf-8", body.into_bytes())
+        .with_header("X-ClickHouse-Exception-Code", code.to_string())
+        .with_header("X-ClickHouse-Format", format_name)
+}
+
 fn scatter_gather_clickhouse(
     state: &CoordinatorState,
     req: &HttpRequest,
     fwd_hdrs: &[(String, String)],
 ) -> HttpResponse {
-    let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
+    use crate::server::ch_http_format::{
+        apply_inline_settings_readonly, check_clickhouse_readonly_sql,
+        parse_clickhouse_set_statement, parse_request_clickhouse_readonly,
+        resolve_clickhouse_session_key, resolve_effective_readonly, ClickHouseReadOnlyMode,
+        ParsedClickHouseSet,
+    };
+    use crate::server::clickhouse_tcp::{
+        CH_ERR_ACCESS_DENIED, CH_ERR_BAD_ARGUMENTS, CH_ERR_READONLY,
+    };
 
-    // Fast-path: ClickHouse `INSERT INTO <table> ... FORMAT JSONEachRow`
+    let q_param = parse_query_param(&req.query, "query").unwrap_or_default();
+    let default_format = parse_query_param(&req.query, "default_format")
+        .or_else(|| req.headers.get("x-clickhouse-format").cloned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "TabSeparated".into());
+    let default_fmt_canon =
+        crate::server::ch_http_format::canonical_clickhouse_format_name(&default_format)
+            .unwrap_or("TabSeparated");
+
+    let req_ro = match parse_request_clickhouse_readonly(req) {
+        Ok(r) => r,
+        Err(msg) => {
+            return coord_clickhouse_error(400, CH_ERR_BAD_ARGUMENTS, &msg, default_fmt_canon);
+        }
+    };
+    let actor_key = CoordinatorState::extract_coord_auth_token(req)
+        .map(|tok| crate::codec::base64::hex_encode(&blake3::hash(tok.as_bytes())))
+        .unwrap_or_else(|| "anonymous".to_string());
+    let ch_session_key = resolve_clickhouse_session_key(req, &actor_key);
+    let session_ro = ch_session_key
+        .as_deref()
+        .map(|k| state.ch_http_sessions.get_readonly(k))
+        .unwrap_or(ClickHouseReadOnlyMode::Off);
+    let mut effective_ro = match resolve_effective_readonly(req_ro, session_ro) {
+        Ok(mode) => mode,
+        Err(msg) => {
+            return coord_clickhouse_error(403, CH_ERR_READONLY, msg, default_fmt_canon);
+        }
+    };
+    let mut is_clickhouse_readonly = req_ro.explicit_readonly_setting || session_ro.is_active();
+
+    // Fast-path: ClickHouse `INSERT INTO <table> ... FORMAT Native | JSONEachRow`
     // (supports `?query=INSERT INTO ... FORMAT JSONEachRow` + NDJSON body, multi-line body, OR inline body!)
     if req.method == "POST" {
+        if let Some((ins_fmt, inline_ro)) =
+            crate::server::routes::clickhouse_http_insert_readonly_info(&q_param, &req.body)
+        {
+            if let Some(raw_ro) = inline_ro {
+                match ClickHouseReadOnlyMode::parse_value(&raw_ro) {
+                    Ok(m) => {
+                        if m.is_active() {
+                            is_clickhouse_readonly = true;
+                        }
+                        effective_ro = effective_ro.strictest(m);
+                    }
+                    Err(msg) => {
+                        return coord_clickhouse_error(400, CH_ERR_BAD_ARGUMENTS, &msg, ins_fmt);
+                    }
+                }
+            }
+            if effective_ro.is_active() {
+                let (code, msg) = if is_clickhouse_readonly {
+                    (
+                        CH_ERR_READONLY,
+                        "Cannot execute INSERT query in read-only mode (READONLY)",
+                    )
+                } else {
+                    (
+                        CH_ERR_ACCESS_DENIED,
+                        "read-only request: write and DDL statements are not permitted",
+                    )
+                };
+                return coord_clickhouse_error(403, code, msg, ins_fmt);
+            }
+        }
         let body_str = match std::str::from_utf8(&req.body) {
             Ok(s) => s,
             Err(_) => {
@@ -16609,6 +16727,20 @@ fn scatter_gather_clickhouse(
                     b"Code: 516. DB::Exception: Authentication failed: valid API key required\n"
                         .to_vec(),
                 );
+            }
+            if effective_ro.is_active() {
+                let (code, msg) = if is_clickhouse_readonly {
+                    (
+                        CH_ERR_READONLY,
+                        "Cannot execute INSERT query in read-only mode (READONLY)",
+                    )
+                } else {
+                    (
+                        CH_ERR_ACCESS_DENIED,
+                        "read-only request: write and DDL statements are not permitted",
+                    )
+                };
+                return coord_clickhouse_error(403, code, msg, "JSONEachRow");
             }
             // The coordinator routes these rows without a span write's `lww_scope`, so refuse
             // one instead of storing the rows without it.
@@ -16656,13 +16788,11 @@ fn scatter_gather_clickhouse(
             }
         }
     }
-    let mut format = parse_query_param(&req.query, "default_format")
-        .or_else(|| req.headers.get("x-clickhouse-format").cloned())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "TabSeparated".into());
+    let mut format = default_format;
 
-    // Strip optional trailing `FORMAT <fmt>` ClickHouse clause BEFORE substituting parameter values!
-    let (stripped_sql, trailing_fmt) = strip_trailing_clickhouse_format(&sql);
+    // Strip optional trailing `FORMAT <fmt>` / `SETTINGS ...` ClickHouse clause BEFORE substituting parameter values!
+    let (stripped_sql, trailing_fmt, trailing_settings) =
+        crate::server::routes::strip_trailing_clickhouse_format_and_settings(&sql);
     sql = stripped_sql;
     if let Some(tf) = trailing_fmt {
         format = tf;
@@ -16678,6 +16808,157 @@ fn scatter_gather_clickhouse(
             )
             .with_header("X-ClickHouse-Format", "TabSeparated");
     };
+
+    if sql.trim().is_empty() {
+        return HttpResponse::error_json(400, "empty ClickHouse HTTP query");
+    }
+
+    if trailing_settings
+        .iter()
+        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+    {
+        is_clickhouse_readonly = true;
+    }
+    effective_ro = match apply_inline_settings_readonly(effective_ro, &trailing_settings) {
+        Ok(mode) => mode,
+        Err((status, code, msg)) => {
+            let eff_code = if status == 403 && !is_clickhouse_readonly {
+                CH_ERR_ACCESS_DENIED
+            } else {
+                code
+            };
+            return coord_clickhouse_error(status, eff_code, &msg, canon_fmt);
+        }
+    };
+
+    let ro_code = if is_clickhouse_readonly {
+        CH_ERR_READONLY
+    } else {
+        CH_ERR_ACCESS_DENIED
+    };
+
+    match parse_clickhouse_set_statement(&sql) {
+        ParsedClickHouseSet::NotSet => {}
+        ParsedClickHouseSet::TrajectDbSet | ParsedClickHouseSet::MalformedOrMulti => {
+            if effective_ro.is_active() {
+                let msg = if is_clickhouse_readonly {
+                    "Cannot modify settings in read-only mode (READONLY)"
+                } else {
+                    "read-only request: write and DDL statements are not permitted"
+                };
+                return coord_clickhouse_error(403, ro_code, msg, canon_fmt);
+            }
+            if req.method == "GET" {
+                return coord_clickhouse_error(
+                    405,
+                    CH_ERR_ACCESS_DENIED,
+                    "HTTP GET queries are read-only; use HTTP POST for state-changing SQL statements",
+                    canon_fmt,
+                );
+            }
+        }
+        ParsedClickHouseSet::Settings(assignments) => {
+            if !state.check_coord_auth(req) {
+                return HttpResponse::bytes(
+                    401,
+                    "text/plain; charset=utf-8",
+                    b"Code: 516. DB::Exception: Authentication failed: valid API key required\n"
+                        .to_vec(),
+                );
+            }
+            if req.method == "GET" {
+                if effective_ro.is_active() {
+                    let msg = if is_clickhouse_readonly {
+                        "Cannot modify settings in read-only mode (READONLY)"
+                    } else {
+                        "read-only request: write and DDL statements are not permitted"
+                    };
+                    return coord_clickhouse_error(403, ro_code, msg, canon_fmt);
+                }
+                return coord_clickhouse_error(
+                    405,
+                    CH_ERR_ACCESS_DENIED,
+                    "HTTP GET queries are read-only; use HTTP POST for state-changing SQL statements",
+                    canon_fmt,
+                );
+            }
+            match effective_ro {
+                ClickHouseReadOnlyMode::Strict => {
+                    let msg = if is_clickhouse_readonly {
+                        "Cannot modify settings in read-only mode (READONLY)"
+                    } else {
+                        "read-only request: write and DDL statements are not permitted"
+                    };
+                    return coord_clickhouse_error(403, ro_code, msg, canon_fmt);
+                }
+                ClickHouseReadOnlyMode::AllowSettings => {
+                    if assignments
+                        .iter()
+                        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+                    {
+                        return coord_clickhouse_error(
+                            403,
+                            CH_ERR_READONLY,
+                            "Cannot modify 'readonly' setting in read-only mode (READONLY)",
+                            canon_fmt,
+                        );
+                    }
+                    return HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new())
+                        .with_header("X-ClickHouse-Format", canon_fmt);
+                }
+                ClickHouseReadOnlyMode::Off => {
+                    // Under `readonly=0`, only intercept explicit `SET readonly = ...` statements
+                    // (which latch onto `?session_id=`); leave other `SET` statements to the SQL parser.
+                    if assignments
+                        .iter()
+                        .any(|a| a.key.eq_ignore_ascii_case("readonly"))
+                    {
+                        let mut new_ro = ClickHouseReadOnlyMode::Off;
+                        for a in &assignments {
+                            if a.key.eq_ignore_ascii_case("readonly") {
+                                match ClickHouseReadOnlyMode::parse_value(&a.value) {
+                                    Ok(m) => new_ro = new_ro.strictest(m),
+                                    Err(msg) => {
+                                        return coord_clickhouse_error(
+                                            400,
+                                            CH_ERR_BAD_ARGUMENTS,
+                                            &msg,
+                                            canon_fmt,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if new_ro.is_active()
+                            && let Some(ref sk) = ch_session_key
+                        {
+                            state.ch_http_sessions.record_readonly(sk, new_ro);
+                        }
+                        return HttpResponse::bytes(200, "text/plain; charset=utf-8", Vec::new())
+                            .with_header("X-ClickHouse-Format", canon_fmt);
+                    }
+                }
+            }
+        }
+    }
+
+    if effective_ro.is_active() {
+        if let Err(msg) = check_clickhouse_readonly_sql(&sql) {
+            let eff_msg = if is_clickhouse_readonly {
+                msg
+            } else {
+                "read-only request: write and DDL statements are not permitted"
+            };
+            return coord_clickhouse_error(403, ro_code, eff_msg, canon_fmt);
+        }
+    } else if req.method == "GET" && check_clickhouse_readonly_sql(&sql).is_err() {
+        return coord_clickhouse_error(
+            405,
+            CH_ERR_ACCESS_DENIED,
+            "HTTP GET queries are read-only; use HTTP POST for state-changing SQL statements",
+            canon_fmt,
+        );
+    }
 
     // Substitute ClickHouse HTTP `?param_<name>=<val>` into `{name:Type}` and `%(name)s` safely!
     let ch_params = extract_clickhouse_query_params(&req.query);
@@ -16697,12 +16978,43 @@ fn scatter_gather_clickhouse(
         return HttpResponse::error_json(400, "empty ClickHouse HTTP query");
     }
 
+    if effective_ro.is_active()
+        && let Err(msg) = check_clickhouse_readonly_sql(&sql)
+    {
+        let eff_msg = if is_clickhouse_readonly {
+            msg
+        } else {
+            "read-only request: write and DDL statements are not permitted"
+        };
+        return coord_clickhouse_error(403, ro_code, eff_msg, canon_fmt);
+    } else if !effective_ro.is_active()
+        && req.method == "GET"
+        && check_clickhouse_readonly_sql(&sql).is_err()
+    {
+        return coord_clickhouse_error(
+            405,
+            CH_ERR_ACCESS_DENIED,
+            "HTTP GET queries are read-only; use HTTP POST for state-changing SQL statements",
+            canon_fmt,
+        );
+    }
+
     let mut ch_fwd_hdrs = fwd_hdrs.to_vec();
     if !ch_fwd_hdrs
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-sql-dialect"))
     {
         ch_fwd_hdrs.push(("X-TrajectDB-Sql-Dialect".into(), "clickhouse".into()));
+    }
+    if let Some(ro_val) = effective_ro.as_header_value() {
+        ch_fwd_hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("x-clickhouse-readonly"));
+        ch_fwd_hdrs.push(("x-clickhouse-readonly".into(), ro_val.into()));
+        if !ch_fwd_hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-trajectdb-read-only"))
+        {
+            ch_fwd_hdrs.push(("x-trajectdb-read-only".into(), "1".into()));
+        }
     }
     let fwd_hdrs = &ch_fwd_hdrs;
 
@@ -16732,6 +17044,9 @@ fn scatter_gather_clickhouse(
 
     let merged = match execute_scatter_gather_sql(state, &sql, None, fwd_hdrs) {
         Ok(m) => m,
+        Err((403, msg)) if effective_ro.is_active() => {
+            return coord_clickhouse_error(403, ro_code, &msg, canon_fmt);
+        }
         Err((code, msg)) => {
             return HttpResponse::bytes(
                 code,
@@ -35192,33 +35507,7 @@ fn substitute_clickhouse_params(
 }
 
 fn strip_trailing_clickhouse_format(sql: &str) -> (String, Option<String>) {
-    let trimmed = sql.trim_end().trim_end_matches(';').trim_end();
-    let bytes = trimmed.as_bytes();
-    let mut end = bytes.len();
-    while end > 0 && !bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    let fmt_token = &trimmed[end..];
-    if fmt_token.is_empty()
-        || !fmt_token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return (sql.to_string(), None);
-    }
-    let before_fmt = trimmed[..end].trim_end();
-    let mut kw_start = before_fmt.len();
-    let bf_bytes = before_fmt.as_bytes();
-    while kw_start > 0 && !bf_bytes[kw_start - 1].is_ascii_whitespace() {
-        kw_start -= 1;
-    }
-    if before_fmt[kw_start..].eq_ignore_ascii_case("FORMAT") && kw_start > 0 {
-        return (
-            before_fmt[..kw_start].trim_end().to_string(),
-            Some(fmt_token.to_string()),
-        );
-    }
-    (sql.to_string(), None)
+    crate::server::routes::strip_trailing_clickhouse_format(sql)
 }
 
 #[cfg(test)]

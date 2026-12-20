@@ -3283,6 +3283,8 @@ pub struct TrajectDb {
     manifest_refresh_lock: Arc<Mutex<()>>,
     /// Minimum routing epoch for coordinator-stamped writes during live rebalancing.
     route_fence: Arc<crate::server::route_fence::RouteFence>,
+    /// Bounded in-memory ClickHouse HTTP session `readonly` state (`?session_id=...`).
+    ch_http_sessions: Arc<crate::server::ch_http_format::ClickHouseHttpSessionStore>,
     storage_root: PathBuf,
     /// The local data directory whose neighbours `doctor` and `/metrics` scan for legacy
     /// restore directories. `None` when the node has no local data directory (stateless S3
@@ -6033,6 +6035,9 @@ impl TrajectDb {
                         .any(|d| storage_root.starts_with(d)))
                 .then(|| storage_root.join(crate::server::route_fence::ROUTE_FENCE_FILE)),
             )),
+            ch_http_sessions: Arc::new(
+                crate::server::ch_http_format::ClickHouseHttpSessionStore::default(),
+            ),
             storage_root,
             legacy_scan_dir,
             mv_watermark_path,
@@ -9391,6 +9396,13 @@ impl TrajectDb {
     /// Minimum routing epoch for coordinator-stamped writes during live rebalancing.
     pub(crate) fn route_fence(&self) -> &Arc<crate::server::route_fence::RouteFence> {
         &self.route_fence
+    }
+
+    /// Bounded in-memory ClickHouse HTTP session `readonly` state.
+    pub(crate) fn ch_http_sessions(
+        &self,
+    ) -> &crate::server::ch_http_format::ClickHouseHttpSessionStore {
+        &self.ch_http_sessions
     }
 
     /// Record whether Multi-Raft state-machine apply is halted on this node (`TRA-325`).
