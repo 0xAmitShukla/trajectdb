@@ -2964,6 +2964,13 @@ fn wildcard_group_by_column_order_and_derived_wildcard_wire_types() {
     .unwrap();
     db.query("INSERT INTO t_gb VALUES (42, 'alice', [300, 400])")
         .unwrap();
+    db.query(
+        "CREATE TABLE t_arith (id Int32, a Int32, b UInt8, f Float64, n Nullable(Int64)) \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO t_arith VALUES (1, 10, 4, 2.5, 4), (2, 10, 0, 2.5, NULL)")
+        .unwrap();
     let http_srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
     let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db).unwrap();
     let tcp_addr = tcp_srv.addr();
@@ -3175,6 +3182,81 @@ fn wildcard_group_by_column_order_and_derived_wildcard_wire_types() {
     assert_eq!(
         h_es_d,
         vec![JsonValue::Array(vec![JsonValue::String("alice".into())])]
+    );
+
+    // 6. Modulo and division over non-nullable columns keep non-nullable wire/toTypeName types
+    // unless a literal zero divisor or nullable operand is present, while runtime /0 and %0
+    // inside containers still promote wire element types to preserve NULL values.
+    let q_arith_nz = "SELECT a % b AS m, a / b AS d, f % 2.0 AS fm, a % -7 AS mn, \
+                      toTypeName(a % b), toTypeName(a / b) FROM t_arith WHERE id = 1";
+    let t_anz = native_tcp_query(tcp_addr, q_arith_nz).unwrap();
+    let expected_anz_types = ["Int64", "Float64", "Float64", "Int64", "String", "String"];
+    assert_eq!(
+        t_anz.columns.iter().map(|(_, ty)| ty.as_str()).collect::<Vec<_>>(),
+        expected_anz_types,
+        "non-nullable % and / Native header types"
+    );
+    assert_eq!(
+        t_anz.rows,
+        vec![vec![
+            NativeVal::Int(2),
+            NativeVal::Float(2.5),
+            NativeVal::Float(0.5),
+            NativeVal::Int(3),
+            NativeVal::Str("Int64".into()),
+            NativeVal::Str("Float64".into()),
+        ]],
+        "non-nullable % and / Native values and toTypeName"
+    );
+    let (h_anz_t, _) = http_json_compact(&http_addr, q_arith_nz);
+    assert_eq!(h_anz_t, expected_anz_types, "non-nullable % and / HTTP header types");
+
+    let q_arith_empty = "SELECT a % b AS m, a / b AS d, a % n AS mn, a / n AS dn \
+                         FROM t_arith WHERE id = 999";
+    let t_ae = native_tcp_query(tcp_addr, q_arith_empty).unwrap();
+    let expected_ae_types = ["Int64", "Float64", "Nullable(Int64)", "Nullable(Float64)"];
+    assert_eq!(
+        t_ae.columns.iter().map(|(_, ty)| ty.as_str()).collect::<Vec<_>>(),
+        expected_ae_types,
+        "0-row % and / Native header types"
+    );
+    let (h_ae_t, _) = http_json_compact(&http_addr, q_arith_empty);
+    assert_eq!(h_ae_t, expected_ae_types, "0-row % and / HTTP header types");
+
+    let q_arith_container_nz =
+        "SELECT [a % b] AS ma, tuple(a / b, 1) AS dt FROM t_arith WHERE id = 1";
+    let t_ac_nz = native_tcp_query(tcp_addr, q_arith_container_nz).unwrap();
+    assert_eq!(
+        t_ac_nz.columns,
+        vec![
+            ("ma".to_string(), "Array(Int64)".to_string()),
+            ("dt".to_string(), "Tuple(Float64, UInt8)".to_string()),
+        ]
+    );
+    assert_eq!(
+        t_ac_nz.rows,
+        vec![vec![
+            NativeVal::Arr(vec![NativeVal::Int(2)]),
+            NativeVal::Tuple(vec![NativeVal::Float(2.5), NativeVal::UInt(1)]),
+        ]]
+    );
+
+    let q_arith_container_z =
+        "SELECT [a % b] AS ma, tuple(a / b, 1) AS dt FROM t_arith WHERE id = 2";
+    let t_ac_z = native_tcp_query(tcp_addr, q_arith_container_z).unwrap();
+    assert_eq!(
+        t_ac_z.columns,
+        vec![
+            ("ma".to_string(), "Array(Nullable(Int64))".to_string()),
+            ("dt".to_string(), "Tuple(Nullable(Float64), UInt8)".to_string()),
+        ]
+    );
+    assert_eq!(
+        t_ac_z.rows,
+        vec![vec![
+            NativeVal::Arr(vec![NativeVal::Null]),
+            NativeVal::Tuple(vec![NativeVal::Null, NativeVal::UInt(1)]),
+        ]]
     );
 
     tcp_srv.stop();

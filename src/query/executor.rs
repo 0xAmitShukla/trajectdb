@@ -1795,6 +1795,14 @@ fn extract_int_literal(expr: &Expr) -> Option<i64> {
     }
 }
 
+fn is_zero_literal(mut expr: &Expr) -> bool {
+    while let Expr::UnaryNeg(inner) = expr {
+        expr = inner;
+    }
+    matches!(expr, Expr::Literal(Literal::Int(0)))
+        || matches!(expr, Expr::Literal(Literal::Float(v)) if *v == 0.0)
+}
+
 fn wrap_nullable_ch_type(ty: String) -> String {
     let t = ty.trim();
     if let Some(lc_inner) = strip_ch_type_wrapper(t, "LowCardinality") {
@@ -2622,10 +2630,9 @@ fn infer_expr_ch_type_depth(
                 let rt = infer_expr_ch_type_depth(right, column_type, depth + 1, mode);
                 let l_null_lit = matches!(left.as_ref(), Expr::Literal(Literal::Null));
                 let r_null_lit = matches!(right.as_ref(), Expr::Literal(Literal::Null));
-                let mod_may_div_zero = matches!(op, BinOp::Mod)
-                    && !matches!(right.as_ref(), Expr::Literal(Literal::Int(v)) if *v != 0);
+                let mod_div_zero = matches!(op, BinOp::Mod) && is_zero_literal(right);
                 let any_null = !legacy_mode
-                    && (mod_may_div_zero
+                    && (mod_div_zero
                         || l_null_lit
                         || r_null_lit
                         || ch_type_opt_is_nullable(left, lt.as_deref(), mode.unknown_is_nullable())
@@ -2677,11 +2684,10 @@ fn infer_expr_ch_type_depth(
                 if legacy_mode {
                     Some("Float64".into())
                 } else {
-                    // Division by zero yields NULL at runtime, so Div is nullable whenever the
-                    // divisor is not a known non-zero literal or either operand is nullable/untyped.
-                    let div_may_zero = !matches!(right.as_ref(), Expr::Literal(Literal::Int(v)) if *v != 0)
-                        && !matches!(right.as_ref(), Expr::Literal(Literal::Float(v)) if *v != 0.0);
-                    let any_null = div_may_zero
+                    // Explicit division by a zero literal always yields NULL at runtime; otherwise
+                    // Div is nullable only when either operand is nullable (or untyped in Hints).
+                    let div_zero = is_zero_literal(right);
+                    let any_null = div_zero
                         || expr_is_nullable_ch_type(left, column_type, depth + 1, mode)
                         || expr_is_nullable_ch_type(right, column_type, depth + 1, mode);
                     Some(if any_null { "Nullable(Float64)" } else { "Float64" }.into())

@@ -3113,27 +3113,129 @@ fn resolve_column_ch_type(
         };
     }
     if let Some(parsed_hint) = hint_str.and_then(parse_ch_schema_hint_type) {
-        let has_null = !rows.is_empty()
-            && rows
-                .iter()
-                .any(|r| matches!(r.get(col_idx), None | Some(JsonValue::Null)));
-        if has_null {
-            return match parsed_hint {
-                ChType::Nullable(_) | ChType::Array(_) | ChType::Map(_, _) | ChType::Tuple(_) => {
-                    parsed_hint
-                }
-                ChType::LowCardinality(ref inner) if matches!(inner.as_ref(), ChType::Nullable(_)) => {
-                    parsed_hint
-                }
-                ChType::LowCardinality(inner) => {
-                    ChType::LowCardinality(Box::new(ChType::Nullable(inner)))
-                }
-                other => ChType::Nullable(Box::new(other)),
-            };
+        if !rows.is_empty() {
+            return promote_ch_type_for_column(parsed_hint, rows, col_idx);
         }
         return parsed_hint;
     }
     infer_clickhouse_type(name, rows, col_idx)
+}
+
+fn promote_ch_type_for_column(ty: ChType, rows: &[Vec<JsonValue>], col_idx: usize) -> ChType {
+    match ty {
+        ChType::Nullable(_) | ChType::Map(_, _) => ty,
+        ChType::LowCardinality(inner) => {
+            if matches!(inner.as_ref(), ChType::Nullable(_)) {
+                return ChType::LowCardinality(inner);
+            }
+            let has_null = rows
+                .iter()
+                .any(|r| matches!(r.get(col_idx), None | Some(JsonValue::Null)));
+            if has_null {
+                ChType::LowCardinality(Box::new(ChType::Nullable(inner)))
+            } else {
+                ChType::LowCardinality(inner)
+            }
+        }
+        ChType::Array(_) | ChType::Tuple(_) => {
+            let col_vals: Vec<&JsonValue> = rows
+                .iter()
+                .map(|r| r.get(col_idx).unwrap_or(&JsonValue::Null))
+                .collect();
+            promote_ch_type_for_values(ty, &col_vals, 0)
+        }
+        other => {
+            let has_null = rows
+                .iter()
+                .any(|r| matches!(r.get(col_idx), None | Some(JsonValue::Null)));
+            if has_null {
+                ChType::Nullable(Box::new(other))
+            } else {
+                other
+            }
+        }
+    }
+}
+
+fn promote_ch_type_for_values(ty: ChType, vals: &[&JsonValue], depth: usize) -> ChType {
+    if vals.is_empty() || depth >= MAX_TYPE_NESTING_DEPTH {
+        return ty;
+    }
+    match ty {
+        ChType::Nullable(_) | ChType::Map(_, _) => ty,
+        ChType::LowCardinality(inner) => {
+            if matches!(inner.as_ref(), ChType::Nullable(_)) {
+                return ChType::LowCardinality(inner);
+            }
+            if vals.iter().copied().any(|v| matches!(v, JsonValue::Null)) {
+                ChType::LowCardinality(Box::new(ChType::Nullable(inner)))
+            } else {
+                ChType::LowCardinality(inner)
+            }
+        }
+        ChType::Array(inner) => {
+            if matches!(inner.as_ref(), ChType::Nullable(_))
+                || matches!(
+                    inner.as_ref(),
+                    ChType::LowCardinality(u) if matches!(u.as_ref(), ChType::Nullable(_))
+                )
+            {
+                return ChType::Array(inner);
+            }
+            let mut elem_refs: Vec<&JsonValue> = Vec::new();
+            for &v in vals {
+                if let JsonValue::Array(arr) = v {
+                    elem_refs.extend(arr.iter());
+                }
+            }
+            if elem_refs.is_empty() {
+                ChType::Array(inner)
+            } else {
+                ChType::Array(Box::new(promote_ch_type_for_values(
+                    *inner,
+                    &elem_refs,
+                    depth + 1,
+                )))
+            }
+        }
+        ChType::Tuple(elems) => {
+            let promoted = elems
+                .into_iter()
+                .enumerate()
+                .map(|(fi, elem_ty)| {
+                    if matches!(elem_ty, ChType::Nullable(_))
+                        || matches!(
+                            &elem_ty,
+                            ChType::LowCardinality(u) if matches!(u.as_ref(), ChType::Nullable(_))
+                        )
+                    {
+                        return elem_ty;
+                    }
+                    let mut field_refs: Vec<&JsonValue> = Vec::new();
+                    for &v in vals {
+                        if let JsonValue::Array(tup) = v
+                            && let Some(ev) = tup.get(fi)
+                        {
+                            field_refs.push(ev);
+                        }
+                    }
+                    if field_refs.is_empty() {
+                        elem_ty
+                    } else {
+                        promote_ch_type_for_values(elem_ty, &field_refs, depth + 1)
+                    }
+                })
+                .collect();
+            ChType::Tuple(promoted)
+        }
+        other => {
+            if vals.iter().copied().any(|v| matches!(v, JsonValue::Null)) {
+                ChType::Nullable(Box::new(other))
+            } else {
+                other
+            }
+        }
+    }
 }
 
 fn parse_ch_schema_hint_type(spec: &str) -> Option<ChType> {
