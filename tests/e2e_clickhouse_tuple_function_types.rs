@@ -2126,7 +2126,7 @@ fn nullable_scalar_funcs_coalesce_named_tuple_keywords_and_late_null_sampling() 
 
 #[test]
 fn untyped_nullable_args_union_float_int_array_and_deep_nested_tostartofyear() {
-    let g = DirGuard(temp_dir("r6_untyped_union_nest"));
+    let g = DirGuard(temp_dir("untyped_union_nest"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
     let http_srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
     let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db).unwrap();
@@ -2191,8 +2191,8 @@ fn untyped_nullable_args_union_float_int_array_and_deep_nested_tostartofyear() {
 }
 
 #[test]
-fn r8_null_lit_union_nullable_array_and_http_bool_formats() {
-    let g = DirGuard(temp_dir("r8_fixes"));
+fn null_lit_union_nullable_array_and_http_bool_formats() {
+    let g = DirGuard(temp_dir("null_lit_union_bool_fmt"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
     let http_srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
     let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db).unwrap();
@@ -2369,7 +2369,7 @@ fn r8_null_lit_union_nullable_array_and_http_bool_formats() {
 }
 
 #[test]
-fn r9_wildcard_union_untyped_ops_and_coordinator_bool_formats() {
+fn wildcard_union_untyped_ops_and_coordinator_bool_formats() {
     use trajectdb::cluster::coordinator::{
         spawn_coordinator_with_config, CoordinatorConfig, parse_shard_spec,
     };
@@ -2377,7 +2377,7 @@ fn r9_wildcard_union_untyped_ops_and_coordinator_bool_formats() {
         spawn_clickhouse_tcp_server_with_handler, ClickHouseTcpConfig,
     };
 
-    let g = DirGuard(temp_dir("r9_fixes"));
+    let g = DirGuard(temp_dir("wildcard_union_coord_fmt"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
     db.query("CREATE TABLE t_wc (a Array(Int64)) ENGINE = MergeTree ORDER BY tuple()")
         .unwrap();
@@ -2621,14 +2621,14 @@ fn r9_wildcard_union_untyped_ops_and_coordinator_bool_formats() {
 }
 
 #[test]
-fn r10_linear_chains_cte_union_scoping_and_totypename_nullability() {
+fn linear_chains_cte_union_scoping_and_totypename_nullability() {
     use std::time::Instant;
 
-    let g = DirGuard(temp_dir("r10_fixes"));
+    let g = DirGuard(temp_dir("linear_chains_cte_totypename"));
     let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
-    db.query("CREATE TABLE t_b2 (id Int64, a Array(Int64)) ENGINE = MergeTree ORDER BY id")
+    db.query("CREATE TABLE t_cte_scope (id Int64, a Array(Int64)) ENGINE = MergeTree ORDER BY id")
         .unwrap();
-    db.query("INSERT INTO t_b2 VALUES (1, [300, 400])").unwrap();
+    db.query("INSERT INTO t_cte_scope VALUES (1, [300, 400])").unwrap();
     let http_srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
     let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db).unwrap();
     let tcp_addr = tcp_srv.addr();
@@ -2657,8 +2657,8 @@ fn r10_linear_chains_cte_union_scoping_and_totypename_nullability() {
         }
     };
 
-    // B1: 60-term +, *, - chains and 60-deep NOT chain must stay linear and complete within 5s
-    // over both Native TCP and HTTP JSONCompact, with toTypeName matching dev ('Int64').
+    // 60-term +, *, - chains and 60-deep NOT chain must stay linear and complete within 5s
+    // over both Native TCP and HTTP JSONCompact.
     let sum_60 = vec!["1"; 60].join(" + ");
     let mul_60 = vec!["1"; 60].join(" * ");
     let sub_60 = format!("100 - {}", vec!["1"; 59].join(" - "));
@@ -2728,7 +2728,7 @@ fn r10_linear_chains_cte_union_scoping_and_totypename_nullability() {
     let t0 = Instant::now();
     let t_ttn = native_tcp_query(tcp_addr, &q_ttn_60).unwrap();
     assert!(t0.elapsed() < Duration::from_secs(5), "toTypeName sum_60 Native took {:?}", t0.elapsed());
-    // Constant folding reduces the pure literal sum to `Literal::Int(60)`, matching dev (`UInt8`).
+    // Constant folding reduces the pure literal sum to `Literal::Int(60)` (`UInt8`).
     assert_eq!(t_ttn.rows, vec![vec![NativeVal::Str("UInt8".into())]]);
     let h0 = Instant::now();
     let (_, hd_ttn) = http_json_compact(&http_addr, &q_ttn_60);
@@ -2749,7 +2749,7 @@ fn r10_linear_chains_cte_union_scoping_and_totypename_nullability() {
         (col_mul_60.as_str(), 1i64, "col_mul_60"),
         (col_sub_60.as_str(), 41i64, "col_sub_60"),
     ] {
-        let sql = format!("SELECT {expr} AS v FROM t_b2");
+        let sql = format!("SELECT {expr} AS v FROM t_cte_scope");
         let t0 = Instant::now();
         let t = native_tcp_query(tcp_addr, &sql).unwrap();
         assert!(t0.elapsed() < Duration::from_secs(5), "{label} Native took {:?}", t0.elapsed());
@@ -2773,7 +2773,7 @@ fn r10_linear_chains_cte_union_scoping_and_totypename_nullability() {
         );
     }
 
-    let q_col_not_60 = format!("SELECT {col_not_60} AS v FROM t_b2");
+    let q_col_not_60 = format!("SELECT {col_not_60} AS v FROM t_cte_scope");
     let t0 = Instant::now();
     let t_cn = native_tcp_query(tcp_addr, &q_col_not_60).unwrap();
     assert!(t0.elapsed() < Duration::from_secs(5), "col_not_60 Native took {:?}", t0.elapsed());
@@ -2796,7 +2796,7 @@ fn r10_linear_chains_cte_union_scoping_and_totypename_nullability() {
         "col_not_60 HTTP value: {hd_cn:?}"
     );
 
-    let q_col_ttn_60 = format!("SELECT toTypeName({col_sum_60}) AS t FROM t_b2");
+    let q_col_ttn_60 = format!("SELECT toTypeName({col_sum_60}) AS t FROM t_cte_scope");
     let t0 = Instant::now();
     let t_cttn = native_tcp_query(tcp_addr, &q_col_ttn_60).unwrap();
     assert!(t0.elapsed() < Duration::from_secs(5), "toTypeName col_sum_60 Native took {:?}", t0.elapsed());
@@ -2809,59 +2809,372 @@ fn r10_linear_chains_cte_union_scoping_and_totypename_nullability() {
         vec![JsonValue::Array(vec![JsonValue::String("Int64".into())])]
     );
 
-    // B2: Top-level left-side CTE must not shadow a physical table in the right side of UNION ALL.
-    let q_b2 = "WITH t_b2 AS (SELECT [0] AS a) SELECT a FROM t_b2 UNION ALL SELECT a FROM t_b2";
-    let t_b2 = native_tcp_query(tcp_addr, q_b2).unwrap();
-    assert_ne!(t_b2.columns[0].1, "Array(UInt8)", "B2 Native type must widen");
+    // Top-level left-side CTE must not shadow a physical table in the right side of UNION ALL.
+    let q_cte_union =
+        "WITH t_cte_scope AS (SELECT [0] AS a) SELECT a FROM t_cte_scope UNION ALL SELECT a FROM t_cte_scope";
+    let t_cte_union = native_tcp_query(tcp_addr, q_cte_union).unwrap();
+    assert_ne!(
+        t_cte_union.columns[0].1,
+        "Array(UInt8)",
+        "CTE UNION Native type must widen"
+    );
     assert!(
-        t_b2.rows.len() == 2
-            && t_b2.rows.iter().any(|r| arr_ints(&r[0]).as_deref() == Some(&[0][..]))
-            && t_b2
+        t_cte_union.rows.len() == 2
+            && t_cte_union
+                .rows
+                .iter()
+                .any(|r| arr_ints(&r[0]).as_deref() == Some(&[0][..]))
+            && t_cte_union
                 .rows
                 .iter()
                 .any(|r| arr_ints(&r[0]).as_deref() == Some(&[300, 400][..])),
-        "B2 Native must preserve {{[0], [300, 400]}} (col={}): {:?}",
-        t_b2.columns[0].1,
-        t_b2.rows
+        "CTE UNION Native must preserve {{[0], [300, 400]}} (col={}): {:?}",
+        t_cte_union.columns[0].1,
+        t_cte_union.rows
     );
-    let (h_b2_t, h_b2_d) = http_json_compact(&http_addr, q_b2);
-    assert_ne!(h_b2_t[0], "Array(UInt8)", "B2 HTTP meta type must not be Array(UInt8)");
+    let (h_cte_t, h_cte_d) = http_json_compact(&http_addr, q_cte_union);
+    assert_ne!(
+        h_cte_t[0], "Array(UInt8)",
+        "CTE UNION HTTP meta type must not be Array(UInt8)"
+    );
     assert!(
-        h_b2_d.len() == 2
-            && h_b2_d
+        h_cte_d.len() == 2
+            && h_cte_d
                 .iter()
                 .any(|r| r.as_array().and_then(|a| a.first()).and_then(json_arr_ints).as_deref() == Some(&[0][..]))
-            && h_b2_d
+            && h_cte_d
                 .iter()
                 .any(|r| r.as_array().and_then(|a| a.first()).and_then(json_arr_ints).as_deref() == Some(&[300, 400][..])),
-        "B2 HTTP must preserve {{[0], [300, 400]}} (types={h_b2_t:?}): {h_b2_d:?}"
+        "CTE UNION HTTP must preserve {{[0], [300, 400]}} (types={h_cte_t:?}): {h_cte_d:?}"
     );
 
-    // B3: toTypeName over untyped subquery arguments must not report Nullable(...) and must match
-    // the column header type of the same expression.
-    let q_b3 =
+    // toTypeName over untyped subquery arguments (both top-level and inside containers) must not
+    // report speculative Nullable(...) and must match column header types.
+    let q_ttn =
         "SELECT lower(x), toTypeName(lower(x)), toTypeName(length(x)) FROM (SELECT 'a' AS x)";
-    let t_b3 = native_tcp_query(tcp_addr, q_b3).unwrap();
-    assert_eq!(t_b3.columns[0].1, "String", "B3 Native lower(x) header");
+    let t_ttn_sub = native_tcp_query(tcp_addr, q_ttn).unwrap();
+    assert_eq!(t_ttn_sub.columns[0].1, "String", "Native lower(x) header");
     assert_eq!(
-        t_b3.rows,
+        t_ttn_sub.rows,
         vec![vec![
             NativeVal::Str("a".into()),
             NativeVal::Str("String".into()),
             NativeVal::Str("UInt64".into()),
         ]],
-        "B3 Native toTypeName values"
+        "Native toTypeName values"
     );
-    let (h_b3_t, h_b3_d) = http_json_compact(&http_addr, q_b3);
-    assert_eq!(h_b3_t[0], "String", "B3 HTTP lower(x) header");
+    let (h_ttn_t, h_ttn_d) = http_json_compact(&http_addr, q_ttn);
+    assert_eq!(h_ttn_t[0], "String", "HTTP lower(x) header");
     assert_eq!(
-        h_b3_d,
+        h_ttn_d,
         vec![JsonValue::Array(vec![
             JsonValue::String("a".into()),
             JsonValue::String("String".into()),
             JsonValue::String("UInt64".into()),
         ])],
-        "B3 HTTP toTypeName values"
+        "HTTP toTypeName values"
+    );
+
+    let q_ttn_containers = "SELECT \
+        [lower(x)] AS arr_v, \
+        tuple(lower(x)) AS tup_v, \
+        arrayMap(y -> lower(x), [1, 2]) AS map_v, \
+        toTypeName([lower(x)]) AS t_arr, \
+        toTypeName(tuple(lower(x))) AS t_tup, \
+        toTypeName(arrayMap(y -> lower(x), [1, 2])) AS t_map, \
+        toTypeName([tuple(lower(x), length(x))]) AS t_nested, \
+        toTypeName(tupleConcat(tuple(lower(x)), tuple(length(x)))) AS t_tconcat, \
+        toTypeName(arrayZip([lower(x)], [length(x)])) AS t_zip, \
+        toTypeName([lower(x), NULL]) AS t_arr_null \
+        FROM (SELECT 'a' AS x)";
+    let t_tc = native_tcp_query(tcp_addr, q_ttn_containers).unwrap();
+    assert_eq!(t_tc.columns[0].1, "Array(String)", "Native [lower(x)] header");
+    assert_eq!(t_tc.columns[1].1, "Tuple(String)", "Native tuple(lower(x)) header");
+    assert_eq!(t_tc.columns[2].1, "Array(String)", "Native arrayMap header");
+    let expected_container_types = vec![
+        "Array(String)",
+        "Tuple(String)",
+        "Array(String)",
+        "Array(Tuple(String, UInt64))",
+        "Tuple(String, UInt64)",
+        "Array(Tuple(String, UInt64))",
+        "Array(Nullable(String))",
+    ];
+    let got_tc_native: Vec<&str> = t_tc.rows[0][3..]
+        .iter()
+        .map(|v| match v {
+            NativeVal::Str(s) => s.as_str(),
+            other => panic!("expected String toTypeName result, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        got_tc_native, expected_container_types,
+        "Native container toTypeName values"
+    );
+    let (h_tc_t, h_tc_d) = http_json_compact(&http_addr, q_ttn_containers);
+    assert_eq!(h_tc_t[0], "Array(String)", "HTTP [lower(x)] header");
+    assert_eq!(h_tc_t[1], "Tuple(String)", "HTTP tuple(lower(x)) header");
+    assert_eq!(h_tc_t[2], "Array(String)", "HTTP arrayMap header");
+    let got_tc_http: Vec<&str> = h_tc_d[0].as_array().unwrap()[3..]
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        got_tc_http, expected_container_types,
+        "HTTP container toTypeName values"
+    );
+
+    let q_ttn_ops_in_arr = "SELECT \
+        toTypeName([NOT b]), \
+        toTypeName([s || 'y']), \
+        toTypeName([n / 2]) \
+        FROM (SELECT true AS b, 'a' AS s, 4 AS n)";
+    let t_ops = native_tcp_query(tcp_addr, q_ttn_ops_in_arr).unwrap();
+    assert_eq!(
+        t_ops.rows,
+        vec![vec![
+            NativeVal::Str("Array(Bool)".into()),
+            NativeVal::Str("Array(String)".into()),
+            NativeVal::Str("Array(Float64)".into()),
+        ]],
+        "Native ops-in-array toTypeName"
+    );
+    let (_, h_ops_d) = http_json_compact(&http_addr, q_ttn_ops_in_arr);
+    assert_eq!(
+        h_ops_d,
+        vec![JsonValue::Array(vec![
+            JsonValue::String("Array(Bool)".into()),
+            JsonValue::String("Array(String)".into()),
+            JsonValue::String("Array(Float64)".into()),
+        ])],
+        "HTTP ops-in-array toTypeName"
+    );
+
+    tcp_srv.stop();
+    http_srv.stop();
+}
+
+#[test]
+fn wildcard_group_by_column_order_and_derived_wildcard_wire_types() {
+    let g = DirGuard(temp_dir("wildcard_group_by_types"));
+    let db = TrajectDb::open(DbConfig::new(&g.0)).unwrap();
+    db.query(
+        "CREATE TABLE t_gb (id Int64, name String, arr Array(Int64)) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query("INSERT INTO t_gb VALUES (42, 'alice', [300, 400])")
+        .unwrap();
+    let http_srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+    let tcp_srv = spawn_clickhouse_tcp_server("127.0.0.1:0", db).unwrap();
+    let tcp_addr = tcp_srv.addr();
+    let http_addr = http_srv.addr.clone();
+
+    let arr_ints = |v: &NativeVal| -> Option<Vec<i128>> {
+        match v {
+            NativeVal::Arr(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        NativeVal::Int(i) => out.push(i128::from(*i)),
+                        NativeVal::UInt(u) => out.push(i128::from(*u)),
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    };
+    let json_arr_ints = |v: &JsonValue| -> Option<Vec<i64>> {
+        match v {
+            JsonValue::Array(items) => items.iter().map(|i| i.as_i64()).collect(),
+            _ => None,
+        }
+    };
+
+    // 1. SELECT * ... GROUP BY emits columns in GROUP BY order, not table schema order.
+    // Header types and wire values must match the emitted columns rather than swapping types.
+    for (sql, label) in [
+        ("SELECT * FROM t_gb GROUP BY name, id", "table_group_by_swapped"),
+        (
+            "SELECT * FROM (SELECT id, name FROM t_gb) GROUP BY name, id",
+            "subquery_group_by_swapped",
+        ),
+    ] {
+        let t = native_tcp_query(tcp_addr, sql).unwrap();
+        assert_eq!(
+            t.columns,
+            vec![
+                ("name".to_string(), "String".to_string()),
+                ("id".to_string(), "Int64".to_string()),
+            ],
+            "{label} Native columns"
+        );
+        assert_eq!(
+            t.rows,
+            vec![vec![NativeVal::Str("alice".into()), NativeVal::Int(42)]],
+            "{label} Native rows"
+        );
+        let (ht, hd) = http_json_compact(&http_addr, sql);
+        assert_eq!(ht, vec!["String", "Int64"], "{label} HTTP types");
+        assert_eq!(
+            hd,
+            vec![JsonValue::Array(vec![
+                JsonValue::String("alice".into()),
+                JsonValue::Int(42),
+            ])],
+            "{label} HTTP rows"
+        );
+    }
+
+    // 2. Three-column reversed GROUP BY and SELECT *, count() AS cnt.
+    let q_gb3 = "SELECT * FROM t_gb GROUP BY arr, name, id";
+    let t_gb3 = native_tcp_query(tcp_addr, q_gb3).unwrap();
+    assert_eq!(
+        t_gb3.columns,
+        vec![
+            ("arr".to_string(), "Array(Int64)".to_string()),
+            ("name".to_string(), "String".to_string()),
+            ("id".to_string(), "Int64".to_string()),
+        ],
+        "3-col GROUP BY Native columns"
+    );
+    assert_eq!(
+        arr_ints(&t_gb3.rows[0][0]).as_deref(),
+        Some(&[300, 400][..]),
+        "3-col GROUP BY Native arr"
+    );
+    assert_eq!(t_gb3.rows[0][1], NativeVal::Str("alice".into()));
+    assert_eq!(t_gb3.rows[0][2], NativeVal::Int(42));
+    let (h_gb3_t, h_gb3_d) = http_json_compact(&http_addr, q_gb3);
+    assert_eq!(h_gb3_t, vec!["Array(Int64)", "String", "Int64"]);
+    assert_eq!(
+        h_gb3_d[0].as_array().and_then(|a| a.first()).and_then(json_arr_ints).as_deref(),
+        Some(&[300, 400][..])
+    );
+
+    let q_gb_cnt = "SELECT *, count() AS cnt FROM t_gb GROUP BY name, id";
+    let t_cnt = native_tcp_query(tcp_addr, q_gb_cnt).unwrap();
+    assert_eq!(
+        t_cnt.columns,
+        vec![
+            ("name".to_string(), "String".to_string()),
+            ("id".to_string(), "Int64".to_string()),
+            ("cnt".to_string(), "UInt64".to_string()),
+        ],
+        "SELECT *, count() Native columns"
+    );
+    assert_eq!(
+        t_cnt.rows,
+        vec![vec![
+            NativeVal::Str("alice".into()),
+            NativeVal::Int(42),
+            NativeVal::UInt(1),
+        ]]
+    );
+    let (h_cnt_t, _) = http_json_compact(&http_addr, q_gb_cnt);
+    assert_eq!(h_cnt_t, vec!["String", "Int64", "UInt64"]);
+
+    // 3. UNION with a SELECT * ... GROUP BY branch must not pair source-schema positions.
+    let q_gb_union = "SELECT * FROM t_gb GROUP BY name, id UNION ALL SELECT 'bob', 99";
+    let t_gu = native_tcp_query(tcp_addr, q_gb_union).unwrap();
+    assert_eq!(t_gu.columns[0].1, "String", "GROUP BY UNION col 0 Native type");
+    assert_eq!(t_gu.columns[1].1, "Int64", "GROUP BY UNION col 1 Native type");
+    assert!(
+        t_gu.rows.len() == 2
+            && t_gu
+                .rows
+                .iter()
+                .any(|r| r == &vec![NativeVal::Str("alice".into()), NativeVal::Int(42)])
+            && t_gu
+                .rows
+                .iter()
+                .any(|r| r == &vec![NativeVal::Str("bob".into()), NativeVal::Int(99)]),
+        "GROUP BY UNION Native rows: {:?}",
+        t_gu.rows
+    );
+    let (h_gu_t, h_gu_d) = http_json_compact(&http_addr, q_gb_union);
+    assert_eq!(h_gu_t, vec!["String", "Int64"], "GROUP BY UNION HTTP types");
+    assert_eq!(h_gu_d.len(), 2);
+
+    let q_gb_arr_union = "SELECT [0] AS a UNION ALL SELECT * FROM t_gb GROUP BY arr";
+    let t_gau = native_tcp_query(tcp_addr, q_gb_arr_union).unwrap();
+    assert_ne!(
+        t_gau.columns[0].1, "Array(UInt8)",
+        "GROUP BY arr UNION Native type must widen"
+    );
+    assert!(
+        t_gau.rows.len() == 2
+            && t_gau
+                .rows
+                .iter()
+                .any(|r| arr_ints(&r[0]).as_deref() == Some(&[0][..]))
+            && t_gau
+                .rows
+                .iter()
+                .any(|r| arr_ints(&r[0]).as_deref() == Some(&[300, 400][..])),
+        "GROUP BY arr UNION Native rows (col={}): {:?}",
+        t_gau.columns[0].1,
+        t_gau.rows
+    );
+    let (h_gau_t, h_gau_d) = http_json_compact(&http_addr, q_gb_arr_union);
+    assert_ne!(h_gau_t[0], "Array(UInt8)", "GROUP BY arr UNION HTTP type");
+    assert!(
+        h_gau_d.len() == 2
+            && h_gau_d
+                .iter()
+                .any(|r| r.as_array().and_then(|a| a.first()).and_then(json_arr_ints).as_deref() == Some(&[300, 400][..])),
+        "GROUP BY arr UNION HTTP rows: {h_gau_d:?}"
+    );
+
+    // 4. Duplicate output names in a wildcard UNION must not apply col 1's narrower type to col 0.
+    let q_dup_wc =
+        "SELECT [0] AS x, [0] AS x UNION ALL SELECT * FROM (SELECT [300, 400] AS a, [1] AS b)";
+    let t_dup = native_tcp_query(tcp_addr, q_dup_wc).unwrap();
+    assert!(
+        t_dup.rows.len() == 2
+            && t_dup.rows.iter().any(|r| {
+                arr_ints(&r[0]).as_deref() == Some(&[300, 400][..])
+                    && arr_ints(&r[1]).as_deref() == Some(&[1][..])
+            }),
+        "duplicate-name wildcard UNION Native must preserve ([300, 400], [1]) (cols={:?}): {:?}",
+        t_dup.columns,
+        t_dup.rows
+    );
+    let (h_dup_t, h_dup_d) = http_json_compact(&http_addr, q_dup_wc);
+    assert!(
+        h_dup_d.len() == 2
+            && h_dup_d.iter().any(|r| {
+                r.as_array().is_some_and(|a| {
+                    a.first().and_then(json_arr_ints).as_deref() == Some(&[300, 400][..])
+                        && a.get(1).and_then(json_arr_ints).as_deref() == Some(&[1][..])
+                })
+            }),
+        "duplicate-name wildcard UNION HTTP must preserve ([300, 400], [1]) (types={h_dup_t:?}): {h_dup_d:?}"
+    );
+
+    // 5. Direct queries with qualified wildcard or * EXCEPT over a derived subquery preserve the
+    // derived subquery's projected column set over Native TCP and HTTP.
+    let q_qual_sub = "SELECT s.* FROM (SELECT name FROM t_gb) AS s";
+    let t_qs = native_tcp_query(tcp_addr, q_qual_sub).unwrap();
+    assert_eq!(t_qs.columns, vec![("name".to_string(), "String".to_string())]);
+    assert_eq!(t_qs.rows, vec![vec![NativeVal::Str("alice".into())]]);
+    let (h_qs_t, h_qs_d) = http_json_compact(&http_addr, q_qual_sub);
+    assert_eq!(h_qs_t, vec!["String"]);
+    assert_eq!(
+        h_qs_d,
+        vec![JsonValue::Array(vec![JsonValue::String("alice".into())])]
+    );
+
+    let q_exc_sub = "SELECT * EXCEPT(arr) FROM (SELECT name, arr FROM t_gb) AS s";
+    let t_es = native_tcp_query(tcp_addr, q_exc_sub).unwrap();
+    assert_eq!(t_es.columns, vec![("name".to_string(), "String".to_string())]);
+    assert_eq!(t_es.rows, vec![vec![NativeVal::Str("alice".into())]]);
+    let (h_es_t, h_es_d) = http_json_compact(&http_addr, q_exc_sub);
+    assert_eq!(h_es_t, vec!["String"]);
+    assert_eq!(
+        h_es_d,
+        vec![JsonValue::Array(vec![JsonValue::String("alice".into())])]
     );
 
     tcp_srv.stop();

@@ -1868,6 +1868,7 @@ fn infer_ch_element_expr_type(
     expr: &Expr,
     column_type: &dyn Fn(&str) -> Option<String>,
     depth: usize,
+    mode: InferMode,
 ) -> Option<String> {
     if depth >= MAX_EXPR_INFER_DEPTH {
         return None;
@@ -1878,7 +1879,7 @@ fn infer_ch_element_expr_type(
     if matches!(expr, Expr::Literal(Literal::Null)) {
         return Some("Nullable(Nothing)".into());
     }
-    infer_expr_ch_type_depth(expr, column_type, depth, InferMode::Hints)
+    infer_expr_ch_type_depth(expr, column_type, depth, mode)
 }
 
 fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>) -> Option<String> {
@@ -2218,7 +2219,7 @@ fn infer_expr_ch_type_depth(
                 let mut inferred_elems: Vec<(Option<i64>, String)> = Vec::with_capacity(args.len());
                 for arg in args {
                     let lit_i = extract_int_literal(arg);
-                    let ty = infer_ch_element_expr_type(arg, column_type, depth + 1)?;
+                    let ty = infer_ch_element_expr_type(arg, column_type, depth + 1, mode)?;
                     inferred_elems.push((lit_i, ty));
                 }
                 let has_signed = inferred_elems
@@ -2242,7 +2243,7 @@ fn infer_expr_ch_type_depth(
                 }
                 let mut elems = Vec::with_capacity(args.len());
                 for arg in args {
-                    elems.push(infer_ch_element_expr_type(arg, column_type, depth + 1)?);
+                    elems.push(infer_ch_element_expr_type(arg, column_type, depth + 1, mode)?);
                 }
                 Some(format!("Tuple({})", elems.join(", ")))
             }
@@ -2399,7 +2400,7 @@ fn infer_expr_ch_type_depth(
                     }
                     column_type(c)
                 };
-                let body_ty = infer_ch_element_expr_type(body, &lambda_col_type, depth + 1)?;
+                let body_ty = infer_ch_element_expr_type(body, &lambda_col_type, depth + 1, mode)?;
                 let norm = normalize_ch_type_str_depth(&body_ty, 0)?;
                 Some(format!("Array({norm})"))
             }
@@ -3038,10 +3039,19 @@ fn merge_set_op_hints(mut base: SqlColumnTypeHints, other: SqlColumnTypeHints) -
     base.tuple_positional = merged_tup_pos;
     base.tuple_by_name.clear();
     base.computed_cols.clear();
+    let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(base.positional.len());
+    for (name, _, _) in &base.positional {
+        *name_counts.entry(name.to_ascii_lowercase()).or_insert(0) += 1;
+    }
     for (idx, (name, ty_opt, is_computed)) in base.positional.iter().enumerate() {
         let low = name.to_ascii_lowercase();
         if *is_computed {
             base.computed_cols.insert(low.clone());
+        }
+        // Omit duplicate output names from by-name maps so wildcard fallback never applies one
+        // duplicate column's narrower type to another position.
+        if name_counts.get(&low).copied().unwrap_or(0) > 1 {
+            continue;
         }
         if let Some(ty) = ty_opt {
             base.expr_types.insert(name.clone(), ty.clone());
@@ -3323,40 +3333,68 @@ fn extract_select_column_type_hints(
         None
     };
 
+    let has_agg = !sel.group_by.is_empty()
+        || !sel.group_by_exprs.is_empty()
+        || sel.having.is_some()
+        || sel.projections.iter().any(|p| match p {
+            SelectItem::Expr { expr, .. } => expr_contains_agg(expr),
+            _ => false,
+        });
+
     out.table_hint = table_hint.clone();
     for proj in &sel.projections {
         match proj {
             SelectItem::Wildcard => {
                 let base_pos = out.positional.len();
-                if let Some(u) = source.unresolved_wildcard_from {
-                    out.has_wildcard = true;
-                    out.record_unresolved_wildcard(base_pos + u);
-                }
-                if !sel.joins.is_empty() || !sel.array_joins.is_empty() {
-                    out.has_wildcard = true;
+                out.has_wildcard = true;
+                if has_agg {
+                    // Aggregation expands `*` in `GROUP BY` order rather than source schema order,
+                    // so positional pairing cannot trust source order.
                     out.record_unresolved_wildcard(base_pos);
-                }
-                for (col_idx, (k, v_opt, is_comp)) in source_ordered.iter().enumerate() {
-                    let pos_idx = base_pos + col_idx;
-                    out.positional.push((k.clone(), v_opt.clone(), *is_comp));
-                    if *is_comp {
-                        out.computed_cols.insert(k.to_ascii_lowercase());
+                    for (k, _, is_comp) in source_ordered.iter() {
+                        if *is_comp {
+                            out.computed_cols.insert(k.to_ascii_lowercase());
+                        }
                     }
-                    if source.null_lit_positional.contains(&col_idx) {
-                        out.null_lit_positional.insert(pos_idx);
+                } else {
+                    if !sel.joins.is_empty() || !sel.array_joins.is_empty() {
+                        out.record_unresolved_wildcard(base_pos);
                     }
-                    if let Some(az) = source.array_zip_positional.get(&col_idx) {
-                        out.array_zip_positional.insert(pos_idx, az.clone());
+                    for (col_idx, (k, v_opt, is_comp)) in source_ordered.iter().enumerate() {
+                        if source.unresolved_wildcard_from == Some(col_idx) {
+                            out.record_unresolved_wildcard(out.positional.len());
+                        }
+                        if out.positional.iter().any(|(existing, _, _)| existing == k) {
+                            continue;
+                        }
+                        let pos_idx = out.positional.len();
+                        out.positional.push((k.clone(), v_opt.clone(), *is_comp));
+                        if *is_comp {
+                            out.computed_cols.insert(k.to_ascii_lowercase());
+                        }
+                        if source.null_lit_positional.contains(&col_idx) {
+                            out.null_lit_positional.insert(pos_idx);
+                        }
+                        if let Some(az) = source.array_zip_positional.get(&col_idx) {
+                            out.array_zip_positional.insert(pos_idx, az.clone());
+                        }
+                        if let Some(tup) = source.tuple_positional.get(&col_idx) {
+                            out.tuple_positional.insert(pos_idx, tup.clone());
+                        }
                     }
-                    if let Some(tup) = source.tuple_positional.get(&col_idx) {
-                        out.tuple_positional.insert(pos_idx, tup.clone());
+                    if let Some(u) = source.unresolved_wildcard_from
+                        && u >= source_ordered.len()
+                    {
+                        out.record_unresolved_wildcard(out.positional.len());
                     }
                 }
                 for (k, v) in source_map.iter() {
-                    out.expr_types.insert(k.clone(), v.clone());
+                    out.expr_types.entry(k.clone()).or_insert_with(|| v.clone());
                 }
                 for (k, v) in source_az_map.iter() {
-                    out.array_zip_by_name.insert(k.clone(), v.clone());
+                    out.array_zip_by_name
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
                 }
                 for (k, v) in &join_az_map {
                     out.array_zip_by_name
@@ -3364,7 +3402,9 @@ fn extract_select_column_type_hints(
                         .or_insert_with(|| v.clone());
                 }
                 for (k, v) in source_tup_map.iter() {
-                    out.tuple_by_name.insert(k.clone(), v.clone());
+                    out.tuple_by_name
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
                 }
                 for (k, v) in &join_tup_map {
                     out.tuple_by_name
@@ -23020,6 +23060,7 @@ fn expr_references_any_bare_col_in(expr: &Expr, names: &HashSet<String>) -> bool
 /// flat `SelectStmt` whenever `inner` is a pure projection/filter/join (no GROUP BY, aggregates,
 /// DISTINCT, LIMIT/OFFSET, HAVING, window functions, set ops, CTEs, or derived column aliases).
 fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
+    let legacy_apply = crate::storage::custom_tables::ct_int_expr_legacy();
     if !stmt.joins.is_empty()
         || !stmt.array_joins.is_empty()
         || !stmt.from_column_aliases.is_empty()
@@ -23029,7 +23070,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
         || !stmt.ctes.is_empty()
         || stmt.projections.iter().any(|p| match p {
             SelectItem::Wildcard => true,
-            SelectItem::Expr { expr, .. } => is_wildcard_expr(expr),
+            SelectItem::Expr { expr, .. } => !legacy_apply && is_wildcard_expr(expr),
         })
     {
         return false;
@@ -23081,7 +23122,7 @@ fn try_merge_derived_from_subquery(stmt: &mut SelectStmt) -> bool {
         let SelectItem::Expr { expr, alias } = p else {
             return false;
         };
-        if is_wildcard_expr(expr)
+        if (!legacy_apply && is_wildcard_expr(expr))
             || expr_contains_agg(expr)
             || expr_contains_subquery_or_volatile(expr)
         {
@@ -108906,6 +108947,176 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derived_subquery_wildcard_merge_keeps_legacy_under_replicated_apply() {
+        let dir = test_temp_dir("derived_subquery_wc_legacy");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE TABLE src_wc (id Int64, a Int64, b Int64) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO src_wc VALUES (1, 10, 20)").unwrap();
+        db.query(
+            "CREATE TABLE dst_wc_legacy (id Int64, a Int64, b Int64) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+
+        let q_qual = "SELECT s.* FROM (SELECT a FROM src_wc) AS s";
+        let q_except = "SELECT * EXCEPT(b) FROM (SELECT a, b FROM src_wc) AS s";
+        let q_inner_except = "SELECT b FROM (SELECT * EXCEPT(b) FROM src_wc) AS s";
+
+        // Direct queries keep the derived subquery intact for qualified and EXCEPT wildcards.
+        let direct_qual = db.query(q_qual).unwrap();
+        assert_eq!(direct_qual.columns, vec!["a"]);
+        assert_eq!(direct_qual.rows, vec![vec![JsonValue::Int(10)]]);
+
+        let direct_except = db.query(q_except).unwrap();
+        assert_eq!(direct_except.columns, vec!["a"]);
+        assert_eq!(direct_except.rows, vec![vec![JsonValue::Int(10)]]);
+
+        let direct_inner_except = db.query(q_inner_except).unwrap();
+        assert_eq!(direct_inner_except.columns, vec!["b"]);
+        assert_eq!(direct_inner_except.rows, vec![vec![JsonValue::Null]]);
+
+        // Under replicated apply and on scoped worker threads, keep the earlier merge behavior
+        // so replayed INSERT ... SELECT statements never diverge across mixed-version replicas.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            let replay_qual = db.query(q_qual).unwrap();
+            assert_eq!(replay_qual.columns, vec!["id", "a", "b"]);
+            assert_eq!(
+                replay_qual.rows,
+                vec![vec![
+                    JsonValue::Int(1),
+                    JsonValue::Int(10),
+                    JsonValue::Int(20),
+                ]]
+            );
+            let replay_except = db.query(q_except).unwrap();
+            assert_eq!(replay_except.columns, vec!["id", "a"]);
+            assert_eq!(
+                replay_except.rows,
+                vec![vec![JsonValue::Int(1), JsonValue::Int(10)]]
+            );
+            let replay_inner_except = db.query(q_inner_except).unwrap();
+            assert_eq!(replay_inner_except.columns, vec!["b"]);
+            assert_eq!(replay_inner_except.rows, vec![vec![JsonValue::Int(20)]]);
+            db.query("INSERT INTO dst_wc_legacy SELECT s.* FROM (SELECT a FROM src_wc) AS s")
+                .unwrap();
+        }
+
+        let worker_qual = crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
+            db.query(q_qual).unwrap()
+        });
+        assert_eq!(worker_qual.columns, vec!["id", "a", "b"]);
+
+        let stored = db
+            .query("SELECT id, a, b FROM dst_wc_legacy ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            stored.rows,
+            vec![vec![
+                JsonValue::Int(1),
+                JsonValue::Int(10),
+                JsonValue::Int(20),
+            ]]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn totypename_container_inference_avoids_speculative_nullable() {
+        let lower_x = Expr::Function {
+            name: "LOWER".into(),
+            args: vec![Expr::Column("x".into())],
+        };
+        let arr_expr = Expr::Function {
+            name: "ARRAY".into(),
+            args: vec![lower_x.clone()],
+        };
+        let tup_expr = Expr::Function {
+            name: "TUPLE".into(),
+            args: vec![lower_x.clone()],
+        };
+        let map_expr = Expr::Function {
+            name: "ARRAYMAP".into(),
+            args: vec![
+                Expr::Lambda {
+                    params: vec!["y".into()],
+                    body: Box::new(lower_x.clone()),
+                },
+                Expr::Function {
+                    name: "ARRAY".into(),
+                    args: vec![Expr::Literal(Literal::Int(1))],
+                },
+            ],
+        };
+        let arr_with_null = Expr::Function {
+            name: "ARRAY".into(),
+            args: vec![lower_x, Expr::Literal(Literal::Null)],
+        };
+
+        // TypeName mode (and coordinator merged_type_name) must not wrap untyped arguments
+        // inside containers in Nullable(...), while explicit NULL elements stay Nullable(...).
+        assert_eq!(
+            infer_expr_ch_type_for_name(&arr_expr, &|_| None).as_deref(),
+            Some("Array(String)")
+        );
+        assert_eq!(
+            infer_expr_ch_type_for_name(&tup_expr, &|_| None).as_deref(),
+            Some("Tuple(String)")
+        );
+        assert_eq!(
+            infer_expr_ch_type_for_name(&map_expr, &|_| None).as_deref(),
+            Some("Array(String)")
+        );
+        assert_eq!(
+            infer_expr_ch_type_for_name(&arr_with_null, &|_| None).as_deref(),
+            Some("Array(Nullable(String))")
+        );
+        assert_eq!(
+            merged_type_name(Some(&arr_expr), &JsonValue::Array(vec![])),
+            "Array(String)"
+        );
+        assert_eq!(
+            merged_type_name(Some(&tup_expr), &JsonValue::Array(vec![])),
+            "Tuple(String)"
+        );
+        assert_eq!(
+            merged_type_name(Some(&map_expr), &JsonValue::Array(vec![])),
+            "Array(String)"
+        );
+
+        // Hints mode still stays conservative for untyped container elements.
+        assert_eq!(
+            infer_expr_ch_type(&arr_expr, &|_| None).as_deref(),
+            Some("Array(Nullable(String))")
+        );
+        assert_eq!(
+            infer_expr_ch_type(&tup_expr, &|_| None).as_deref(),
+            Some("Tuple(Nullable(String))")
+        );
+        assert_eq!(
+            infer_expr_ch_type(&map_expr, &|_| None).as_deref(),
+            Some("Array(Nullable(String))")
+        );
+
+        // Under replicated apply, coordinator merged_type_name keeps legacy Array(Dynamic).
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                merged_type_name(Some(&arr_expr), &JsonValue::Array(vec![])),
+                "Array(Dynamic)"
+            );
+            assert_eq!(
+                merged_type_name(Some(&tup_expr), &JsonValue::Array(vec![])),
+                "Array(Dynamic)"
+            );
+        }
     }
 }
 #[cfg(test)]
