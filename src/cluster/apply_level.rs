@@ -28,7 +28,7 @@
 //! | Level | Meaning |
 //! |-------|---------|
 //! | 1 | The apply semantics of this release. Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`). |
-//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
+//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), memory-budgeted untruncated `range()` evaluation ([`LEVEL_RANGE_UNTRUNCATED`]), and halting Multi-Raft apply on `DbError::QueryCancelled` / HTTP 499 `cancelled` ([`LEVEL_QUERY_CANCELLED_HALTS_APPLY`]). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -113,6 +113,22 @@ pub const LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP: u32 = 2;
 /// before the entry instead of recording a client error and skipping the committed rows.
 pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
 
+/// First level at which Multi-Raft apply uses memory-budgeted untruncated `range()` evaluation
+/// instead of the legacy silent 100,000-element truncation. Below it, replicated apply preserves
+/// the 100,000-element cap so mixed-version replicas write identical rows.
+pub const LEVEL_RANGE_UNTRUNCATED: u32 = 2;
+
+/// First level at which Multi-Raft apply (direct and local HTTP write) halts on
+/// `DbError::QueryCancelled` / HTTP 499 / `X-TrajectDB-Error-Class: cancelled` instead of
+/// recording a `QueryExec` / client error and advancing. Below it, replicated apply keeps the
+/// legacy advancing behavior.
+pub const LEVEL_QUERY_CANCELLED_HALTS_APPLY: u32 = 2;
+
+/// First level at which Multi-Raft apply refuses to merge derived subqueries or trigger scalar
+/// fast-paths when a SELECT contains a row-multiplying function (`arrayJoin`, `unnest`, etc.).
+/// Below it, replicated apply preserves the earlier planner behaviour for mixed-version parity.
+pub const LEVEL_ARRAY_JOIN_DERIVED_NO_MERGE: u32 = 2;
+
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
 /// or inverse fails with a deterministic error (an HTTP 5xx reply tagged `deterministic_client`)
 /// and advances on every replica, as for any other recorded client error. The client gets the
@@ -136,6 +152,59 @@ pub const APPLY_LEVEL_STATE_FILE: &str = "apply_level.state";
 
 std::thread_local! {
     static CURRENT_APPLY_LEVEL: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Worker-side flag forwarding only `range()` level-1 truncation onto scoped morsel workers
+    /// so no unrelated apply-level gate on worker threads changes at level 1.
+    static WORKER_LEGACY_RANGE_TRUNCATE: Cell<bool> = const { Cell::new(false) };
+    /// Worker-side flag forwarding only "skip eval memory budget during replicated apply" onto
+    /// scoped morsel workers so node-local `max_query_memory_bytes` never diverges replicas.
+    static WORKER_SKIP_EVAL_BUDGET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Returns `true` when `range()` must apply its legacy 100,000-element truncation (either on the
+/// applying thread below [`LEVEL_RANGE_UNTRUNCATED`], or on a scoped worker-pool thread executing
+/// a task for such a caller).
+pub(crate) fn legacy_range_truncate_active() -> bool {
+    if replicated_apply_below(LEVEL_RANGE_UNTRUNCATED) {
+        return true;
+    }
+    WORKER_LEGACY_RANGE_TRUNCATE.with(Cell::get)
+}
+
+/// Run `f` with this worker thread's [`legacy_range_truncate_active`] flag set to `legacy`,
+/// restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_legacy_range_truncate<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_RANGE_TRUNCATE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(WORKER_LEGACY_RANGE_TRUNCATE.with(|c| c.replace(legacy)));
+    f()
+}
+
+/// Returns `true` when eval memory budget checks must be skipped because this thread (or its
+/// scoped worker-pool caller) is applying a replicated Multi-Raft log entry.
+pub(crate) fn skip_eval_budget_active() -> bool {
+    if crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+    {
+        return true;
+    }
+    WORKER_SKIP_EVAL_BUDGET.with(Cell::get)
+}
+
+/// Run `f` with this worker thread's [`skip_eval_budget_active`] flag set to `skip`,
+/// restoring the previous value afterwards (also on unwind).
+pub(crate) fn with_worker_skip_eval_budget<R>(skip: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_SKIP_EVAL_BUDGET.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(WORKER_SKIP_EVAL_BUDGET.with(|c| c.replace(skip)));
+    f()
 }
 
 /// RAII scope that sets the apply level of the entry being applied on this thread. Dropping it

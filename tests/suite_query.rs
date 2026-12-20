@@ -6,6 +6,8 @@ mod clickhouse_native;
 #[path = "support/require.rs"]
 mod require;
 
+#[path = "e2e_query_limits_cancel_and_arrayjoin_count.rs"]
+mod e2e_query_limits_cancel_and_arrayjoin_count;
 #[path = "e2e_tra07_clickhouse_native_utf8.rs"]
 mod e2e_tra07_clickhouse_native_utf8;
 #[path = "e2e_tra08_correlated_subquery_errors.rs"]
