@@ -21946,6 +21946,7 @@ mod tests {
                 expire_after_secs: None,
                 keep_eval_scores_forever: true,
                 created_ns: old_ns,
+                rules: Vec::new(),
             })?;
             let moved = db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
             assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
@@ -22367,6 +22368,7 @@ mod tests {
                     expire_after_secs: None,
                     keep_eval_scores_forever: true,
                     created_ns: old_ns,
+                    rules: Vec::new(),
                 })?;
                 let moved = db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
                 assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));

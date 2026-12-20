@@ -543,6 +543,7 @@ fn seed_detached_cold_cluster(
                 expire_after_secs: None,
                 keep_eval_scores_forever: true,
                 created_ns: old_ns,
+                rules: Vec::new(),
             })
             .expect("set retention policy");
             let moved = db
