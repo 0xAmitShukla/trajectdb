@@ -8320,6 +8320,15 @@ impl ColumnarStore {
         &mut self,
         target_rows: usize,
     ) -> Result<HotCompactionReport> {
+        Ok(self
+            .compact_tenant_partitioned_with_reclaim(target_rows)?
+            .0)
+    }
+
+    pub(crate) fn compact_tenant_partitioned_with_reclaim(
+        &mut self,
+        target_rows: usize,
+    ) -> Result<(HotCompactionReport, Vec<crate::model::ids::Hash256>)> {
         let target_rows = target_rows.clamp(16_384, 524_288);
         let dedicated_thresh = (target_rows / 8).clamp(8_192, 32_768);
 
@@ -8331,7 +8340,7 @@ impl ColumnarStore {
             .map(|(idx, _)| idx)
             .collect();
         if hot_indices.is_empty() {
-            return Ok(HotCompactionReport::default());
+            return Ok((HotCompactionReport::default(), Vec::new()));
         }
         hot_indices.sort_by_key(|&idx| self.segments[idx].zonemap.segment_id);
         // Keep winning tombstones when a cold remote segment is left out of this pass, or a
@@ -8527,6 +8536,7 @@ impl ColumnarStore {
         let mut scope_group: HashMap<String, usize> = HashMap::new();
         let mut scope_split_across_groups = false;
 
+        let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
         let build_res: Result<()> = (|| {
             for (group_idx, group_pids) in groups.iter().enumerate() {
                 // Coalesce `(seg_idx -> sorted row_ids)` across all projects in this group!
@@ -8570,10 +8580,17 @@ impl ColumnarStore {
                             match merged.get_mut(&k) {
                                 Some((ev, edel, erank, esp)) => {
                                     if lww_winner_replaces(*ev, *edel, *erank, v, del, rank) {
+                                        let replaced = std::mem::replace(esp, sp);
+                                        superseded_refs.extend(
+                                            crate::storage::merkle_dag::span_merkle_refs(&replaced),
+                                        );
                                         *ev = v;
                                         *edel = del;
                                         *erank = rank;
-                                        *esp = sp;
+                                    } else {
+                                        superseded_refs.extend(
+                                            crate::storage::merkle_dag::span_merkle_refs(&sp),
+                                        );
                                     }
                                 }
                                 None => {
@@ -8601,6 +8618,9 @@ impl ColumnarStore {
                     .into_values()
                     .filter_map(|(_, del, _, sp)| {
                         if del {
+                            superseded_refs.extend(
+                                crate::storage::merkle_dag::span_merkle_refs(&sp),
+                            );
                             if retain_tombstones {
                                 Some(sp.compact_tombstone_copy())
                             } else {
@@ -8784,10 +8804,13 @@ impl ColumnarStore {
         self.next_segment_id = next_id;
         let fully_reconciled =
             !retain_tombstones && self.pending_cold.is_empty() && !scope_split_across_groups;
-        Ok(HotCompactionReport {
-            compacted: compacted_count,
-            fully_reconciled,
-        })
+        Ok((
+            HotCompactionReport {
+                compacted: compacted_count,
+                fully_reconciled,
+            },
+            superseded_refs,
+        ))
     }
 
     pub fn total_disk_bytes(&self) -> u64 {

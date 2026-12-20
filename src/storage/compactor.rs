@@ -2979,6 +2979,7 @@ pub struct PlannedTenantRepack {
     pub max_lsn: u64,
     pub rows_repacked: usize,
     pub tenant_pure_segments_created: usize,
+    pub(crate) superseded_refs: Vec<crate::model::ids::Hash256>,
 }
 
 impl PlannedTenantRepack {
@@ -3304,6 +3305,24 @@ pub fn compact_local_tenant_partitioned_unpinned<F>(
 where
     F: Fn(u64) -> bool,
 {
+    Ok(compact_local_tenant_partitioned_unpinned_with_reclaim(
+        columnar,
+        merkle_handle,
+        target_rows,
+        is_pinned,
+    )?
+    .0)
+}
+
+pub(crate) fn compact_local_tenant_partitioned_unpinned_with_reclaim<F>(
+    columnar: &mut ColumnarStore,
+    merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+    target_rows: usize,
+    is_pinned: F,
+) -> Result<(usize, Vec<crate::model::ids::Hash256>)>
+where
+    F: Fn(u64) -> bool,
+{
     let snapshot = columnar.snapshot_segments();
     // Detached pending cold segments may hold older versions of keys tombstoned locally;
     // inflate `total_segs` so `build_tenant_repack_offlock` keeps `retain_tombstones == true`.
@@ -3314,7 +3333,7 @@ where
         .cloned()
         .collect();
     if unpinned.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     unpinned.sort_by_key(|s| s.zonemap.segment_id);
     let cfg = AutoTenantCompactorConfig::default()
@@ -3323,7 +3342,7 @@ where
         .with_max_segments_per_cycle(unpinned.len().max(1));
     let out_dir = columnar.dir().to_path_buf();
     let key_ring = columnar.key_ring_clone();
-    let Some(plan) = build_tenant_repack_offlock(
+    let Some(mut plan) = build_tenant_repack_offlock(
         &unpinned,
         total_segs,
         &out_dir,
@@ -3333,15 +3352,16 @@ where
         || Ok(columnar.reserve_offlock_flush_slot()),
     )?
     else {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     };
     let in_cnt = plan.replaced_segments.len();
+    let superseded_refs = std::mem::take(&mut plan.superseded_refs);
     drop(unpinned);
     drop(snapshot);
     if plan.commit_to_columnar_store_with_pin_check(columnar, is_pinned)? {
-        Ok(in_cnt)
+        Ok((in_cnt, superseded_refs))
     } else {
-        Ok(0)
+        Ok((0, Vec::new()))
     }
 }
 
@@ -3605,6 +3625,7 @@ where
     let mut rows_repacked = 0usize;
     let mut tenant_pure_segments_created = 0usize;
 
+    let mut superseded_refs: Vec<crate::model::ids::Hash256> = Vec::new();
     let build_res: Result<()> = (|| {
         // P1-4: Global cross-group LWW reconciliation across ALL selected segments BEFORE
         // partitioning into tenant groups, so a tombstone in group `""` (or a migrated tenant)
@@ -3688,15 +3709,25 @@ where
                         if let Some(&(gv, gdel, _)) = global_lww.get(&k)
                             && (gv > v || (gv == v && gdel && !del))
                         {
+                            superseded_refs.extend(
+                                crate::storage::merkle_dag::span_merkle_refs(&sp),
+                            );
                             continue;
                         }
                         match merged.get_mut(&k) {
                             Some((ev, edel, erank, esp)) => {
                                 if lww_winner_replaces(*ev, *edel, *erank, v, del, rank) {
+                                    let replaced = std::mem::replace(esp, sp);
+                                    superseded_refs.extend(
+                                        crate::storage::merkle_dag::span_merkle_refs(&replaced),
+                                    );
                                     *ev = v;
                                     *edel = del;
                                     *erank = rank;
-                                    *esp = sp;
+                                } else {
+                                    superseded_refs.extend(
+                                        crate::storage::merkle_dag::span_merkle_refs(&sp),
+                                    );
                                 }
                             }
                             None => {
@@ -3711,6 +3742,9 @@ where
                 .into_values()
                 .filter_map(|(_, del, _, sp)| {
                     if del {
+                        superseded_refs.extend(
+                            crate::storage::merkle_dag::span_merkle_refs(&sp),
+                        );
                         if retain_tombstones {
                             Some(sp.compact_tombstone_copy())
                         } else {
@@ -3830,6 +3864,7 @@ where
         max_lsn,
         rows_repacked,
         tenant_pure_segments_created,
+        superseded_refs,
     }))
 }
 

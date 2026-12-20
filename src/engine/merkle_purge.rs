@@ -105,6 +105,97 @@ fn mark_eval_roots_from_snapshot(
     Ok(())
 }
 
+fn mark_wal_entries(roots: &mut MerkleRoots, entries: &[WalEntry]) -> Result<()> {
+    for entry in entries {
+        match entry.record_type {
+            WalRecordType::Span => {
+                if let Ok(sp) = Span::decode_bin(&entry.payload) {
+                    mark_span(roots, &sp)?;
+                }
+            }
+            WalRecordType::Checkpoint => {
+                if let Ok(cp) = crate::model::eval::ReplayCheckpoint::decode_bin(&entry.payload) {
+                    mark_checkpoint(roots, &cp);
+                }
+            }
+            WalRecordType::SensorFrame => {
+                if let Ok(frame) = SensorFrame::decode_bin(&entry.payload) {
+                    roots.chunks.extend(frame.modal_blob_refs.into_values());
+                }
+            }
+            WalRecordType::MediaAsset => {
+                if let Ok(asset) = MediaAsset::decode_bin(&entry.payload) {
+                    roots.chunks.insert(asset.blob_hash);
+                }
+            }
+            WalRecordType::MediaTrack => {
+                if let Ok(track) = MediaTrack::decode_bin(&entry.payload) {
+                    mark_track(roots, &track);
+                }
+            }
+            WalRecordType::MediaChunk => {
+                if let Some((_, chunk)) = decode_media_chunk_wal(&entry.payload) {
+                    roots.chunks.insert(chunk.blob_hash);
+                    roots.chunks.extend(chunk.keyframe_hash);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn mark_snapshot_dir_roots(
+    dir: &Path,
+    key_ring: Option<&KeyRing>,
+    roots: &mut MerkleRoots,
+) -> Result<()> {
+    let seg_dir = dir.join("segments");
+    if seg_dir.is_dir() {
+        let entries = match fs::read_dir(&seg_dir) {
+            Ok(it) => it,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut segs = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("tseg") {
+                continue;
+            }
+            match ColumnarSegment::open_with_keyring(&path, key_ring.cloned()) {
+                Ok(seg) => segs.push(Arc::new(seg)),
+                Err(DbError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        mark_segments(roots, segs)?;
+    }
+    let eval_dir = dir.join("eval_lsm");
+    if eval_dir.join("LSM_MANIFEST").is_file() {
+        match EvalLsmStore::open_with_keyring(&eval_dir, 64 * 1024 * 1024, key_ring.cloned()) {
+            Ok(lsm) => {
+                let snap = lsm.snapshot_linked_text_reader();
+                mark_eval_roots_from_snapshot(&snap, roots)?;
+            }
+            Err(DbError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if dir.join("wal").is_dir() || dir.join("wal_archive").is_dir() {
+        let wal_snap = crate::storage::wal::snapshot_wal_segments(dir)?;
+        crate::storage::wal::visit_wal_segment_snapshot(dir, &wal_snap, key_ring, |entries| {
+            mark_wal_entries(roots, &entries)
+        })?;
+    }
+    Ok(())
+}
+
 impl DbInner {
     // A tape may be offline for the entire lifetime of a purge. Persist the
     // expanded closure before unlinking its segment, including retention offloads.
@@ -635,19 +726,101 @@ impl TrajectDb {
         }
     }
 
+    /// Run the one-time legacy orphan upload scan on first writable open of a pre-upgrade store.
+    /// Captures only chunks unreferenced by any live span, eval row, compaction edge, WAL/archive
+    /// entry, `pitr_base/`, local backup, tape inventory, `media_acl.json`, `standalone.refs`,
+    /// or edge-owner journal. Defers (without writing `legacy_uploads.migrated`) while cold
+    /// segments, remote Eval SSTs, or tape inventories are incomplete.
+    pub(super) fn run_legacy_upload_migration_if_needed(&self) -> Result<()> {
+        if self.storage_root.join("legacy_uploads.migrated").try_exists()? {
+            return Ok(());
+        }
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if db.merkle.record_legacy_uploads_if_empty()? {
+            return Ok(());
+        }
+        if db.columnar.has_pending_cold() || db.eval_lsm.has_pending_remote_ssts() {
+            return Ok(());
+        }
+        let mut known_roots = MerkleRoots::default();
+        if !db.mark_tapes(&mut known_roots)? {
+            return Ok(());
+        }
+        db.wal.sync()?;
+        let data_dir = db.config.data_dir.clone();
+        let key_ring = db.config.resolved_key_ring();
+        let memtable_spans = db.snapshot_all_memtable();
+        let eval_snap = db.eval_lsm.snapshot_linked_text_reader();
+        let segments = db.columnar.snapshot_segments();
+        let wal_snapshot = crate::storage::wal::snapshot_wal_segments(&data_dir)?;
+        let acl_hashes = self.media_acl.all_registered_hashes()?;
+        for sp in &memtable_spans {
+            mark_span(&mut known_roots, sp)?;
+        }
+        mark_eval_roots_from_snapshot(&eval_snap, &mut known_roots)?;
+        mark_segments(&mut known_roots, segments)?;
+        crate::storage::wal::visit_wal_segment_snapshot(
+            &data_dir,
+            &wal_snapshot,
+            key_ring.as_ref(),
+            |entries| mark_wal_entries(&mut known_roots, &entries),
+        )?;
+        let pitr_base = data_dir.join("pitr_base");
+        if pitr_base.is_dir() {
+            mark_snapshot_dir_roots(&pitr_base, key_ring.as_ref(), &mut known_roots)?;
+        }
+        let backups_dir = data_dir.join("backups");
+        if backups_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&backups_dir)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.join("BACKUP_MANIFEST.json").is_file() {
+                    mark_snapshot_dir_roots(&p, key_ring.as_ref(), &mut known_roots)?;
+                }
+            }
+        }
+        db.merkle
+            .migrate_legacy_uploads_if_needed(known_roots, &acl_hashes)
+    }
+
     pub(super) fn reclaim_payloads(&self) -> Result<&'static str> {
         let _repack = self.repack_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let (plan, mut roots, memtable_spans, eval_snap, segments) = {
+        let (
+            mut plan,
+            mut roots,
+            memtable_spans,
+            eval_snap,
+            segments,
+            snap_generation,
+            snap_wal_lsn,
+            snap_acl_gen,
+            snap_seg_ids,
+            data_dir,
+            key_ring,
+            wal_snapshot,
+            acl_hashes,
+            legacy_uploads,
+        ) = {
             let _publish = self.s3_publish_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
             let (_gate, mut db) = self.quiesce_bg_flush_and_lock_write()?;
             // TRA-19: VACUUM's writability check ran before this lock; every latch setter runs
             // under it, so re-check before `prepare_repack` syncs through the store's handles.
             self.ensure_writable()?;
-            if !db.merkle.purge_pending() {
+            if !db.merkle.needs_reclaim() {
                 return Ok("not_needed");
             }
             if let Some(reason) = self.reclaim_blocker(&db) {
                 return Ok(reason);
+            }
+            let has_reclaim = db.merkle.reclaim_pending();
+            let data_dir = db.config.data_dir.clone();
+            if has_reclaim && !data_dir.join("legacy_uploads.migrated").try_exists()? {
+                // Never run a routine LWW sweep before legacy orphan migration completes.
+                return Ok("deferred_changed");
             }
             let mut roots = MerkleRoots::default();
             if !db.mark_tapes(&mut roots)? {
@@ -655,28 +828,219 @@ impl TrajectDb {
                 // Never infer that its payloads are disposable or restore its rows.
                 return Ok("deferred_tape");
             }
+            let key_ring = db.config.resolved_key_ring();
+            let (wal_snapshot, acl_hashes, legacy_uploads) = if has_reclaim {
+                db.wal.sync()?;
+                let wal_snap = crate::storage::wal::snapshot_wal_segments(&data_dir)?;
+                let acls = self.media_acl.all_registered_hashes()?;
+                let legacy = db.merkle.legacy_uploads().clone();
+                (wal_snap, acls, legacy)
+            } else {
+                (Vec::new(), HashSet::new(), HashSet::new())
+            };
             let memtable_spans = db.snapshot_all_memtable();
             let eval_snap = db.eval_lsm.snapshot_linked_text_reader();
             let segments = db.columnar.snapshot_segments();
+            let snap_seg_ids: HashSet<u64> = segments
+                .iter()
+                .map(|s| s.zonemap.segment_id)
+                .collect();
+            let snap_generation = db.data_generation.load(Ordering::Acquire);
+            let snap_wal_lsn = db.wal.last_lsn();
+            let snap_acl_gen = self.media_acl.generation();
             let plan = db.merkle.prepare_repack(&mut roots)?;
-            (plan, roots, memtable_spans, eval_snap, segments)
+            (
+                plan,
+                roots,
+                memtable_spans,
+                eval_snap,
+                segments,
+                snap_generation,
+                snap_wal_lsn,
+                snap_acl_gen,
+                snap_seg_ids,
+                data_dir,
+                key_ring,
+                wal_snapshot,
+                acl_hashes,
+                legacy_uploads,
+            )
         };
         // Test barrier once the inputs are captured and every lock is released.
         #[cfg(test)]
         self.pause_maintenance("reclaim");
-        // No DB, publication, or memtable lock during eval-LSM, memtable, segment scans, or repack staging/build.
-        let build_res = (|| -> Result<()> {
+        // No DB, publication, or memtable lock during eval-LSM, memtable, segment, WAL/PITR scans, or repack build.
+        let build_res = (|| -> Result<bool> {
             for sp in &memtable_spans {
                 mark_span(&mut roots, sp)?;
             }
             mark_eval_roots_from_snapshot(&eval_snap, &mut roots)?;
             mark_segments(&mut roots, segments)?;
-            plan.build(roots)
+            let mut permanent_upload_roots = MerkleRoots::default();
+            let mut transient_retention_roots = MerkleRoots::default();
+            if plan.has_reclaim_roots() {
+                permanent_upload_roots.chunks.extend(acl_hashes);
+                permanent_upload_roots.chunks.extend(legacy_uploads);
+                crate::storage::wal::visit_wal_segment_snapshot(
+                    &data_dir,
+                    &wal_snapshot,
+                    key_ring.as_ref(),
+                    |entries| mark_wal_entries(&mut transient_retention_roots, &entries),
+                )?;
+                let pitr_base = data_dir.join("pitr_base");
+                if pitr_base.is_dir() {
+                    mark_snapshot_dir_roots(
+                        &pitr_base,
+                        key_ring.as_ref(),
+                        &mut transient_retention_roots,
+                    )?;
+                }
+                let backups_dir = data_dir.join("backups");
+                if backups_dir.is_dir()
+                    && let Ok(entries) = fs::read_dir(&backups_dir)
+                {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() && p.join("BACKUP_MANIFEST.json").is_file() {
+                            mark_snapshot_dir_roots(
+                                &p,
+                                key_ring.as_ref(),
+                                &mut transient_retention_roots,
+                            )?;
+                        }
+                    }
+                }
+            }
+            plan.build_with_retention(roots, permanent_upload_roots, transient_retention_roots)
         })();
-        if let Err(e) = build_res {
-            // Preserve the original error even if cleanup must wait for recovery.
-            let _ = plan.discard();
-            return Err(e);
+        let repacked = match build_res {
+            Ok(repacked) => repacked,
+            Err(e) => {
+                // Preserve the original error even if cleanup must wait for recovery.
+                let _ = plan.discard();
+                return Err(e);
+            }
+        };
+        if !repacked {
+            return Ok("not_needed");
+        }
+        // Guard that clears `reclaim_watch` on any early exit before publication replaces `db.merkle`.
+        struct ReclaimWatchGuard<'a> {
+            db: &'a TrajectDb,
+            armed: bool,
+        }
+        impl Drop for ReclaimWatchGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed
+                    && let Ok(mut db) = self.db.inner.write()
+                {
+                    db.merkle.clear_reclaim_watch();
+                }
+            }
+        }
+        let mut watch_guard = ReclaimWatchGuard {
+            db: self,
+            armed: false,
+        };
+        let mut mid_acl_gen = snap_acl_gen;
+        let mut offlock_extra: HashSet<Hash256> = HashSet::new();
+        if plan.has_reclaim_roots() && !plan.dropped_reclaim_set().is_empty() {
+            // Brief lock: install `reclaim_watch` for the exact dropped set and grab only O(1)
+            // snapshot handles (`eval_lsm` Arc clone + new-segment Arc clones + WAL LSN).
+            // All delta scans run completely OFF-LOCK below.
+            let mid_opt = {
+                let mut db = self.inner.write().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                if let Err(e) = self.ensure_writable() {
+                    let _ = plan.discard();
+                    return Err(e);
+                }
+                if self.reclaim_blocker(&db).is_some() || !db.merkle.repack_current(&plan)? {
+                    plan.discard()?;
+                    return Ok("deferred_changed");
+                }
+                let watch = Arc::new(plan.dropped_reclaim_set().clone());
+                db.merkle.set_reclaim_watch(watch);
+                watch_guard.armed = true;
+                let cur_wal_lsn = db.wal.last_lsn();
+                let cur_acl_gen = self.media_acl.generation();
+                let cur_gen = db.data_generation.load(Ordering::Acquire);
+                mid_acl_gen = cur_acl_gen;
+                if cur_gen != snap_generation
+                    || cur_wal_lsn != snap_wal_lsn
+                    || cur_acl_gen != snap_acl_gen
+                {
+                    if cur_wal_lsn != snap_wal_lsn
+                        && let Err(e) = db.wal.sync()
+                    {
+                        let _ = plan.discard();
+                        return Err(e);
+                    }
+                    let eval_now = db.eval_lsm.snapshot_linked_text_reader();
+                    let new_segs: Vec<_> = db
+                        .columnar
+                        .segments
+                        .iter()
+                        .filter(|s| !snap_seg_ids.contains(&s.zonemap.segment_id))
+                        .cloned()
+                        .collect();
+                    Some((cur_wal_lsn, cur_acl_gen, eval_now, new_segs))
+                } else {
+                    None
+                }
+            };
+            if let Some((mid_wal_lsn, cur_acl_gen, mid_eval_snap, mid_new_segs)) = mid_opt {
+                #[cfg(test)]
+                self.pause_maintenance("reclaim_delta");
+                let delta_res = (|| -> Result<Option<HashSet<Hash256>>> {
+                    let mut delta = MerkleRoots::default();
+                    if !mid_new_segs.is_empty() {
+                        mark_segments(&mut delta, mid_new_segs)?;
+                    }
+                    mark_eval_roots_from_snapshot(&mid_eval_snap, &mut delta)?;
+                    if mid_wal_lsn > snap_wal_lsn {
+                        let mut saw_min = u64::MAX;
+                        let mut saw_max = 0u64;
+                        crate::storage::wal::visit_wal_segments_above(
+                            &data_dir,
+                            snap_wal_lsn,
+                            u64::MAX,
+                            key_ring.as_ref(),
+                            |entries| {
+                                let slice_buf: Vec<_> = entries
+                                    .into_iter()
+                                    .filter(|e| e.lsn > snap_wal_lsn && e.lsn <= mid_wal_lsn)
+                                    .collect();
+                                if let (Some(first), Some(last)) =
+                                    (slice_buf.first(), slice_buf.last())
+                                {
+                                    saw_min = saw_min.min(first.lsn);
+                                    saw_max = saw_max.max(last.lsn);
+                                }
+                                mark_wal_entries(&mut delta, &slice_buf)
+                            },
+                        )?;
+                        if saw_min > snap_wal_lsn.saturating_add(1) || saw_max < mid_wal_lsn {
+                            // Archive rotated across the off-lock build window; defer safely.
+                            return Ok(None);
+                        }
+                    }
+                    if cur_acl_gen != snap_acl_gen {
+                        delta.chunks.extend(self.media_acl.all_registered_hashes()?);
+                    }
+                    Ok(Some(plan.expand_dropped_reclaim_intersect(delta)?))
+                })();
+                match delta_res {
+                    Ok(Some(rescued)) => offlock_extra = rescued,
+                    Ok(None) => {
+                        plan.discard()?;
+                        return Ok("deferred_changed");
+                    }
+                    Err(e) => {
+                        let _ = plan.discard();
+                        return Err(e);
+                    }
+                }
+            }
         }
         self.active_ingest_writers.fetch_or(DRAINING, Ordering::AcqRel);
         let _drain = WriterDrain(&self.active_ingest_writers);
@@ -704,7 +1068,10 @@ impl TrajectDb {
                 let _ = plan.discard();
                 return Err(e);
             }
-            if self.reclaim_blocker(&db).is_some() || !db.merkle.repack_current(&plan)? {
+            if self.reclaim_blocker(&db).is_some()
+                || !db.merkle.repack_current(&plan)?
+                || (plan.has_reclaim_roots() && self.media_acl.generation() != mid_acl_gen)
+            {
                 plan.discard()?;
                 return Ok("deferred_changed");
             }
@@ -714,7 +1081,24 @@ impl TrajectDb {
                 && self.active_ingest_writers.load(Ordering::Acquire) == DRAINING
                 && !db.merkle.repack_readers_active()
             {
-                let result = db.merkle.publish_repack(plan, &self.forced_read_only);
+                // Zero eval-LSM, segment, memtable, WAL, or ACL scans under the write lock:
+                // only combine the off-lock intersection with any O(1) `reclaim_watch` hits.
+                let mut rescued = std::mem::take(&mut offlock_extra);
+                if let Some(late) = db.merkle.take_reclaim_rescued_roots() {
+                    rescued.extend(late.chunks);
+                }
+                let extra_roots = (!rescued.is_empty()).then_some(MerkleRoots {
+                    chunks: rescued,
+                    ..Default::default()
+                });
+                let result = db.merkle.publish_repack_with_extra(
+                    plan,
+                    extra_roots,
+                    &self.forced_read_only,
+                );
+                if result.is_ok() {
+                    watch_guard.armed = false;
+                }
                 let handle = db.merkle.read_handle();
                 db.columnar.set_merkle_handle(handle);
                 result?;
@@ -803,6 +1187,182 @@ mod tests {
             assert_eq!(db.read_multimodal_blob(output).unwrap(), b"alice only");
             assert!(needs_scan());
         }
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vacuum_publish_rescues_concurrent_writes_off_lock_via_reclaim_watch() {
+        let dir = std::env::temp_dir().join(format!("reclaim_watch_{}", SpanId::new_random()));
+        let mut cfg = DbConfig::new(&dir);
+        cfg.auto_sketch_embeddings = false;
+        let db = Arc::new(TrajectDb::open(cfg).unwrap());
+
+        // Seed eval LSM with media assets so any lock-held eval scan would scale with them.
+        for i in 0..32u64 {
+            let payload = format!("eval-asset-payload-{i}");
+            let blob_hash = db.intern_multimodal_blob(payload.as_bytes()).unwrap();
+            let asset = MediaAsset {
+                asset_id: format!("eval_asset_{i}"),
+                trace_id: TraceId::new_random(),
+                span_id: Some(SpanId::new_random()),
+                user_id: "asset_owner".into(),
+                step_index: 0,
+                timestamp_ns: 1_700_000_000_000_000_000 + i,
+                modality: crate::multimodal::MediaModality::Screenshot,
+                mime_type: "application/octet-stream".into(),
+                blob_hash,
+                byte_len: payload.len() as u64,
+                width: None,
+                height: None,
+                duration_ms: None,
+                sample_rate_hz: None,
+                fps: None,
+                codec: "raw".into(),
+                transcript: String::new(),
+                caption: String::new(),
+                storage_tier: "HOT".into(),
+                attributes: BTreeMap::new(),
+            };
+            db.inner.write().unwrap().eval_lsm.put_media_asset(&asset).unwrap();
+        }
+
+        let tid_x = TraceId::new_random();
+        let sid_x = SpanId::new_random();
+        let tid_y = TraceId::new_random();
+        let sid_y = SpanId::new_random();
+        let v1_out = "shared-v1-output-to-be-reused-during-vacuum-build-and-watch".to_string();
+        let v1_watch = "v1-output-to-be-reused-during-watch-phase-after-mid-lock".to_string();
+        let v1_x = Span {
+            trace_id: tid_x,
+            span_id: sid_x,
+            name: "x_v1".into(),
+            input_messages: vec![ChatMessage::new("assistant", "x-v1-unshared-suffix-to-reclaim")],
+            output_text: v1_out.clone(),
+            attributes: [("_version".into(), JsonValue::Int(1))].into(),
+            start_ns: 1_700_000_000_000_000_100,
+            end_ns: 1_700_000_000_000_000_200,
+            ..Span::default()
+        };
+        let v1_y = Span {
+            trace_id: tid_y,
+            span_id: sid_y,
+            name: "y_v1".into(),
+            input_messages: vec![ChatMessage::new("assistant", "y-v1-unshared-suffix-to-reclaim")],
+            output_text: v1_watch.clone(),
+            attributes: [("_version".into(), JsonValue::Int(1))].into(),
+            start_ns: 1_700_000_000_000_000_150,
+            end_ns: 1_700_000_000_000_000_250,
+            ..Span::default()
+        };
+        let v2_x = Span {
+            trace_id: tid_x,
+            span_id: sid_x,
+            name: "x_v2".into(),
+            input_messages: vec![ChatMessage::new("user", "x-v2-completely-new-message")],
+            output_text: "x-v2-completely-new-output".into(),
+            attributes: [("_version".into(), JsonValue::Int(2))].into(),
+            start_ns: 1_700_000_000_000_000_300,
+            end_ns: 1_700_000_000_000_000_400,
+            ..Span::default()
+        };
+        let v2_y = Span {
+            trace_id: tid_y,
+            span_id: sid_y,
+            name: "y_v2".into(),
+            input_messages: vec![ChatMessage::new("user", "y-v2-completely-new-message")],
+            output_text: "y-v2-completely-new-output".into(),
+            attributes: [("_version".into(), JsonValue::Int(2))].into(),
+            start_ns: 1_700_000_000_000_000_350,
+            end_ns: 1_700_000_000_000_000_450,
+            ..Span::default()
+        };
+
+        db.ingest_spans_lww(vec![v1_x, v1_y]).unwrap();
+        let v1_head = db.get_trace_spans(&tid_x).unwrap()[0].context_dag_head.unwrap();
+        db.flush().unwrap();
+        db.ingest_spans_lww(vec![v2_x.clone(), v2_y]).unwrap();
+        db.flush().unwrap();
+        db.query("OPTIMIZE TABLE spans").unwrap();
+
+        // Roll archived WAL segments so v1 becomes eligible for reclamation.
+        let archive = dir.join("wal_archive");
+        if archive.is_dir() {
+            let mut logs: Vec<PathBuf> = fs::read_dir(&archive)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("wal_") && n.ends_with(".log"))
+                })
+                .collect();
+            logs.sort();
+            for old in &logs[..logs.len().saturating_sub(1)] {
+                fs::remove_file(old).unwrap();
+            }
+        }
+        let pitr_base = dir.join("pitr_base");
+        if pitr_base.is_dir() {
+            fs::remove_dir_all(&pitr_base).unwrap();
+        }
+
+        let (entered_build, release_build) = db.maintenance_hook("reclaim");
+        let (entered_delta, release_delta) = db.maintenance_hook("reclaim_delta");
+        let db_bg = Arc::clone(&db);
+        let vac_thread = std::thread::spawn(move || db_bg.vacuum());
+
+        // 1. During off-lock build, ingest a span reusing `v1_out` (caught by off-lock delta scan).
+        entered_build
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let tid_delta = TraceId::new_random();
+        db.ingest_span(Span {
+            trace_id: tid_delta,
+            span_id: SpanId::new_random(),
+            name: "delta_reuse".into(),
+            output_text: v1_out.clone(),
+            ..Span::default()
+        })
+        .unwrap();
+        release_build.send(()).unwrap();
+
+        // 2. While `reclaim_watch` is armed (after mid lock), ingest a span reusing `v1_watch`
+        //    (caught in O(1) by `reclaim_watch` without any lock-held eval/segment/WAL scan).
+        entered_delta
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(db.inner.read().unwrap().merkle.reclaim_watch().is_some());
+        let tid_watch = TraceId::new_random();
+        db.ingest_span(Span {
+            trace_id: tid_watch,
+            span_id: SpanId::new_random(),
+            name: "watch_reuse".into(),
+            output_text: v1_watch.clone(),
+            ..Span::default()
+        })
+        .unwrap();
+        release_delta.send(()).unwrap();
+
+        let vac = vac_thread.join().unwrap().unwrap();
+        assert_eq!(
+            vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+        assert!(db.inner.read().unwrap().merkle.reclaim_watch().is_none());
+        assert!(db.reconstruct_messages(v1_head).is_err());
+        assert_eq!(
+            db.get_trace_spans_hydrated(&tid_x).unwrap()[0].output_text,
+            v2_x.output_text
+        );
+        assert_eq!(
+            db.get_trace_spans_hydrated(&tid_delta).unwrap()[0].output_text,
+            v1_out
+        );
+        assert_eq!(
+            db.get_trace_spans_hydrated(&tid_watch).unwrap()[0].output_text,
+            v1_watch
+        );
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }

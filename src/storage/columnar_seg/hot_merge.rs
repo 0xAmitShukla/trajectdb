@@ -21,6 +21,7 @@ pub(crate) struct HotMergeOutput {
     pub inputs: Vec<Arc<ColumnarSegment>>,
     pub segments: Vec<ColumnarSegment>,
     pub reclaimed_from: HashMap<u64, u64>,
+    pub superseded_refs: Vec<crate::model::ids::Hash256>,
 }
 
 impl Drop for HotMergeOutput {
@@ -135,6 +136,7 @@ impl HotMergePlan {
                 .collect(),
             segments: Vec::new(),
             reclaimed_from: HashMap::new(),
+            superseded_refs: Vec::new(),
         };
         let write = |out: &mut HotMergeOutput, spans: &[Span], min_lsn, max_lsn| -> Result<u64> {
             let id = self.first_id + out.segments.len() as u64;
@@ -178,7 +180,14 @@ impl HotMergePlan {
                         std::collections::hash_map::Entry::Occupied(mut o) => {
                             let (cur_ver, cur_del, cur_rank, _) = o.get();
                             if lww_winner_replaces(*cur_ver, *cur_del, *cur_rank, ver, del, rank) {
-                                o.insert((ver, del, rank, sp));
+                                let (_, _, _, replaced) = o.insert((ver, del, rank, sp));
+                                output.superseded_refs.extend(
+                                    crate::storage::merkle_dag::span_merkle_refs(&replaced),
+                                );
+                            } else {
+                                output.superseded_refs.extend(
+                                    crate::storage::merkle_dag::span_merkle_refs(&sp),
+                                );
                             }
                         }
                     }
@@ -191,6 +200,9 @@ impl HotMergePlan {
                 .into_values()
                 .filter_map(|(_, del, _, sp)| {
                     if del {
+                        output.superseded_refs.extend(
+                            crate::storage::merkle_dag::span_merkle_refs(&sp),
+                        );
                         if retain_tombstones {
                             Some(sp.compact_tombstone_copy())
                         } else {

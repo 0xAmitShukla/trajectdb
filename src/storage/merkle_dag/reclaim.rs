@@ -8,11 +8,54 @@ use crate::storage::custom_tables::atomic_write_bytes;
 const PENDING: &str = "purge.pending";
 const STANDALONE: &str = "standalone.refs";
 const REPACKED: &str = "repacked";
+/// Sibling journals stored next to `chunks/` (outside the Merkle directory, like
+/// `edge_chunk_owners.refs` and tape inventories) so earlier builds ignore them on rollback.
+const RECLAIM_PENDING: &str = "lww_reclaim.pending";
+const LWW_REPACKED: &str = "lww_reclaim.repacked";
+const LWW_DROPPED: &str = "lww_reclaim.dropped";
+const LWW_SEAL: &str = "lww_reclaim.seal";
+const LEGACY_UPLOADS: &str = "legacy_uploads.refs";
+const LEGACY_UPLOADS_MIGRATED: &str = "legacy_uploads.migrated";
+#[cfg(unix)]
+const LWW_SEAL_LEN: usize = 36;
 
 fn known_chunk_file(name: &str) -> bool {
     matches!(name, "dag_nodes.log" | "compaction_edges.log" | PENDING | STANDALONE | REPACKED)
         || name.strip_prefix("pack_").and_then(|s| s.split_once('.'))
             .is_some_and(|(id, ext)| id.parse::<u32>().is_ok() && matches!(ext, "pak" | "idx" | "idx.tmp"))
+}
+
+/// Extract all Merkle chunk, DAG head, and FastCDC attribute manifest root hashes referenced by `sp`.
+pub(crate) fn span_merkle_refs(sp: &crate::model::span::Span) -> Vec<Hash256> {
+    let mut out = Vec::new();
+    for h in [
+        sp.context_dag_head,
+        sp.output_blob_ref,
+        sp.tool_args_ref,
+        sp.tool_result_ref,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if h != Hash256::ZERO {
+            out.push(h);
+        }
+    }
+    for value in sp.attributes.values() {
+        let Some(s) = value.as_str() else { continue };
+        let Some(hex) = s
+            .strip_prefix(crate::engine::ATTR_CDC_STR_PREFIX)
+            .or_else(|| s.strip_prefix(crate::engine::ATTR_CDC_JSON_PREFIX))
+        else {
+            continue;
+        };
+        if let Ok(h) = Hash256::from_hex(hex.trim())
+            && h != Hash256::ZERO
+        {
+            out.push(h);
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -23,6 +66,21 @@ pub(super) struct ReclaimState {
     erased: HashSet<Hash256>,
     shared: Option<HashSet<Hash256>>,
     revision: u64,
+    // Root hashes of superseded LWW span versions awaiting routine VACUUM reclamation.
+    // Unlike `pending` / `erased`, these are NEVER hidden from reads or PITR/WAL-pull
+    // while still referenced by retained WAL, `wal_archive`, `pitr_base`, backups, or ACLs.
+    reclaim_pending: HashSet<Hash256>,
+    new_reclaim_pending: Vec<u8>,
+    // Exact candidate set dropped by an in-flight off-lock routine LWW repack. Installed
+    // briefly between the off-lock delta scan and publication so concurrent writes that
+    // reuse a dropped hash are rescued in O(1) without scanning eval-LSM under the write lock.
+    reclaim_watch: Option<Arc<HashSet<Hash256>>>,
+    reclaim_rescued: HashSet<Hash256>,
+    // Pre-existing unreferenced ("orphan") independent uploads captured on first writable open
+    // of an older store. Stored outside `chunks/` so routine LWW sweeps never delete them even
+    // if a later span deduplicates against the same bytes, while explicit GDPR erasures stay
+    // unaffected.
+    legacy_uploads: HashSet<Hash256>,
     standalone: HashSet<Hash256>,
     new_pins: Vec<u8>,
     // Chunks pushed through edge sync by an attributed user: one record per
@@ -176,6 +234,8 @@ impl ReclaimState {
         Ok(Self {
             erased: pending.clone(),
             pending: Arc::new(pending),
+            reclaim_pending: read_pins(&dir.with_file_name(RECLAIM_PENDING), repair_pins)?,
+            legacy_uploads: read_pins(&dir.with_file_name(LEGACY_UPLOADS), repair_pins)?,
             standalone: read_pins(&dir.join(STANDALONE), repair_pins)?,
             edge_refs,
             edge_owned,
@@ -251,6 +311,98 @@ fn mark_manifest(raw: &[u8], marked: &mut HashSet<Hash256>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn write_lww_dropped_seal(chunks_dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dropped_path = chunks_dir.with_file_name(LWW_DROPPED);
+    let seal_path = chunks_dir.with_file_name(LWW_SEAL);
+    if !dropped_path.try_exists()? {
+        if seal_path.try_exists()? {
+            fs::remove_file(&seal_path)?;
+        }
+        return Ok(());
+    }
+    let c = fs::metadata(chunks_dir)?;
+    let d = fs::metadata(&dropped_path)?;
+    let mut rec = [0u8; LWW_SEAL_LEN];
+    rec[0..8].copy_from_slice(&c.dev().to_le_bytes());
+    rec[8..16].copy_from_slice(&c.ino().to_le_bytes());
+    rec[16..24].copy_from_slice(&d.dev().to_le_bytes());
+    rec[24..32].copy_from_slice(&d.ino().to_le_bytes());
+    let crc = crc32c(&rec[..32]);
+    rec[32..36].copy_from_slice(&crc.to_le_bytes());
+    atomic_write_bytes(&seal_path, &rec)
+}
+
+#[cfg(not(unix))]
+fn write_lww_dropped_seal(_chunks_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Returns `true` when `lww_reclaim.dropped` (if present) is trusted to reflect only routine
+/// LWW drops since the last repack on this release.
+///
+/// On Unix, detects an in-place replacement of `chunks/` by an earlier build (which leaves
+/// `lww_reclaim.dropped` at its original `(dev, ino)` while replacing `chunks/` with a new
+/// `(dev, ino)`). A full copy of the data directory (`cp -r` / `rsync` / `RESTORE PITR`)
+/// assigns new `(dev, ino)` to both `chunks/` and `lww_reclaim.dropped` and remains trusted.
+#[cfg(unix)]
+fn lww_dropped_seal_valid(chunks_dir: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let dropped_path = chunks_dir.with_file_name(LWW_DROPPED);
+    if !dropped_path.try_exists()? {
+        return Ok(true);
+    }
+    let seal_path = chunks_dir.with_file_name(LWW_SEAL);
+    let raw = match fs::read(&seal_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if raw.len() != LWW_SEAL_LEN || crc32c(&raw[..32]).to_le_bytes() != raw[32..36] {
+        return Ok(false);
+    }
+    let seal_c_dev = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let seal_c_ino = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let seal_d_dev = u64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let seal_d_ino = u64::from_le_bytes(raw[24..32].try_into().unwrap());
+    let c = match fs::metadata(chunks_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let d = fs::metadata(&dropped_path)?;
+    if c.dev() == seal_c_dev && c.ino() == seal_c_ino {
+        return Ok(d.dev() == seal_d_dev && d.ino() == seal_d_ino);
+    }
+    Ok(d.dev() != seal_d_dev || d.ino() != seal_d_ino)
+}
+
+#[cfg(not(unix))]
+fn lww_dropped_seal_valid(_chunks_dir: &Path) -> Result<bool> {
+    Ok(true)
+}
+
+fn write_lww_dropped_set(chunks_dir: &Path, hashes: &HashSet<Hash256>) -> Result<()> {
+    let dropped_path = chunks_dir.with_file_name(LWW_DROPPED);
+    let seal_path = chunks_dir.with_file_name(LWW_SEAL);
+    if hashes.is_empty() {
+        if dropped_path.try_exists()? {
+            fs::remove_file(&dropped_path)?;
+        }
+        if seal_path.try_exists()? {
+            fs::remove_file(&seal_path)?;
+        }
+        if let Some(parent) = dropped_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::storage::kernel_io::sync_dir(parent)?;
+        }
+        return Ok(());
+    }
+    let bytes: Vec<u8> = hashes.iter().copied().flat_map(hash_record).collect();
+    atomic_write_bytes(&dropped_path, &bytes)?;
+    write_lww_dropped_seal(chunks_dir)
+}
+
 impl MerkleDagStore {
     /// Standalone API calls have no parent row. Record the independent reference
     /// even on a dedup hit against a span or asset. Never called by span ingest.
@@ -265,27 +417,322 @@ impl MerkleDagStore {
         Ok(())
     }
 
+    /// Record root hashes of superseded LWW span versions for routine VACUUM reclamation.
+    /// Does not hide payloads from reads, PITR, or lagging WAL-pull followers.
+    pub(crate) fn queue_reclaim_hashes(
+        &mut self,
+        hashes: impl IntoIterator<Item = Hash256>,
+    ) -> Result<()> {
+        for hash in hashes {
+            if hash == Hash256::ZERO {
+                continue;
+            }
+            if self.reclaim.reclaim_pending.insert(hash) {
+                self.reclaim
+                    .new_reclaim_pending
+                    .extend_from_slice(&hash_record(hash));
+            }
+        }
+        if self.reclaim.new_reclaim_pending.len() >= 36 * 1024 {
+            self.flush_pins()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn flush_pins(&mut self) -> Result<()> {
-        if self.reclaim.new_pins.is_empty() {
+        let standalone_path = self.dir.join(STANDALONE);
+        Self::append_pin_records_path(&standalone_path, &mut self.reclaim.new_pins)?;
+        let reclaim_path = self.dir.with_file_name(RECLAIM_PENDING);
+        Self::append_pin_records_path(&reclaim_path, &mut self.reclaim.new_reclaim_pending)
+    }
+
+    fn append_pin_records_path(path: &Path, buf: &mut Vec<u8>) -> Result<()> {
+        if buf.is_empty() {
             return Ok(());
         }
-        let path = self.dir.join(STANDALONE);
         let mut f = OpenOptions::new().create(true).append(true).open(path)?;
         let disk_len = f.metadata()?.len();
         let len = disk_len - disk_len % 36;
         if len != disk_len {
             f.set_len(len)?;
         }
-        if let Err(e) = f.write_all(&self.reclaim.new_pins) {
+        if let Err(e) = f.write_all(buf) {
             f.set_len(len)?;
             return Err(e.into());
         }
         f.sync_data()?;
-        if len == 0 {
-            crate::storage::kernel_io::sync_dir(&self.dir)?;
+        if len == 0
+            && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            crate::storage::kernel_io::sync_dir(parent)?;
         }
-        self.reclaim.new_pins.clear();
+        buf.clear();
         Ok(())
+    }
+
+    /// Fast path on writable open: if this store holds no chunks yet, write
+    /// `legacy_uploads.migrated` immediately without scanning WAL/segments.
+    pub(crate) fn record_legacy_uploads_if_empty(&mut self) -> Result<bool> {
+        let marker = self.dir.with_file_name(LEGACY_UPLOADS_MIGRATED);
+        if marker.try_exists()? {
+            return Ok(true);
+        }
+        if self.stats.unique_chunks == 0 && self.active_pack_len == 0 && self.active_pack_id == 0 {
+            atomic_write_bytes(&marker, b"1")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Capture pre-existing unreferenced ("orphan") chunks in an older store into the sibling
+    /// `legacy_uploads.refs` journal once on first writable open so routine LWW sweeps never
+    /// delete true independent legacy uploads, while still allowing pre-upgrade span payloads
+    /// to be reclaimed once superseded and compacted.
+    pub(crate) fn migrate_legacy_uploads_if_needed(
+        &mut self,
+        mut known_roots: MerkleRoots,
+        media_acl_hashes: &HashSet<Hash256>,
+    ) -> Result<()> {
+        let marker = self.dir.with_file_name(LEGACY_UPLOADS_MIGRATED);
+        if marker.try_exists()? {
+            return Ok(());
+        }
+        if self.record_legacy_uploads_if_empty()? {
+            return Ok(());
+        }
+        self.sync_local_only()?;
+        self.mark_store_roots(&mut known_roots)?;
+        known_roots.chunks.extend(media_acl_hashes.iter().copied());
+        let handle = self.read_handle();
+        let mut known_live = known_roots.expand_with(&handle)?;
+        // Also expand any FastCDC manifest or FD01 delta base reachable from known roots
+        // so live dependency frames are never misclassified as orphan independent uploads.
+        let mut queue: Vec<Hash256> = known_live.iter().copied().collect();
+        while let Some(hash) = queue.pop() {
+            if let Some(raw) = handle.read_blob_optional(hash)? {
+                let mut deps = HashSet::new();
+                LocalRepack::protect_dependencies(hash, &raw, &mut deps)?;
+                for dep in deps {
+                    if dep != Hash256::ZERO && known_live.insert(dep) {
+                        queue.push(dep);
+                    }
+                }
+            }
+        }
+        let mut legacy_buf = Vec::new();
+        for id in list_pack_ids(&self.dir)? {
+            let path = pack_path(&self.dir, id);
+            let len = fs::metadata(&path)?.len();
+            if len == 0 {
+                continue;
+            }
+            let file = File::open(&path)?;
+            let mut blocks = Vec::new();
+            let mut chunks = Vec::new();
+            read_raw_pack_records(file.take(len), &mut blocks, &mut chunks)?;
+            for block in blocks {
+                for (hash, _, _) in block.toc_entries {
+                    if !known_live.contains(&hash)
+                        && !self.reclaim.pending.contains(&hash)
+                        && self.reclaim.legacy_uploads.insert(hash)
+                    {
+                        legacy_buf.extend_from_slice(&hash_record(hash));
+                    }
+                }
+            }
+            for (hash, _) in chunks {
+                if !known_live.contains(&hash)
+                    && !self.reclaim.pending.contains(&hash)
+                    && self.reclaim.legacy_uploads.insert(hash)
+                {
+                    legacy_buf.extend_from_slice(&hash_record(hash));
+                }
+            }
+        }
+        if !legacy_buf.is_empty() {
+            let legacy_path = self.dir.with_file_name(LEGACY_UPLOADS);
+            Self::append_pin_records_path(&legacy_path, &mut legacy_buf)?;
+        }
+        atomic_write_bytes(&marker, b"1")?;
+        Ok(())
+    }
+
+    pub(crate) fn legacy_uploads(&self) -> &HashSet<Hash256> {
+        &self.reclaim.legacy_uploads
+    }
+
+    pub(crate) fn lww_repacked(&self) -> Result<bool> {
+        Ok(self.dir.with_file_name(LWW_REPACKED).try_exists()?)
+    }
+
+    /// Remove `lww_reclaim.dropped` on writable open if its seal shows `chunks/` was replaced
+    /// in place by an earlier build that did not maintain the journal (fail closed).
+    pub(crate) fn invalidate_lww_dropped_if_unsealed(chunks_dir: &Path) -> Result<()> {
+        let dropped_path = chunks_dir.with_file_name(LWW_DROPPED);
+        if dropped_path.try_exists()? && !lww_dropped_seal_valid(chunks_dir)? {
+            let seal_path = chunks_dir.with_file_name(LWW_SEAL);
+            fs::remove_file(&dropped_path)?;
+            if seal_path.try_exists()? {
+                fs::remove_file(&seal_path)?;
+            }
+            if let Some(parent) = dropped_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                crate::storage::kernel_io::sync_dir(parent)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy routine LWW reclamation and legacy-upload journals from `src` to a staged PITR
+    /// directory and refresh `lww_reclaim.seal` for `stage/chunks`. Drops `lww_reclaim.dropped`
+    /// if the source journal is unsealed (fail closed).
+    pub(crate) fn stage_lww_reclaim_journals(src: &Path, stage: &Path) -> Result<()> {
+        for name in [LWW_REPACKED, LEGACY_UPLOADS, LEGACY_UPLOADS_MIGRATED] {
+            let from = src.join(name);
+            let to = stage.join(name);
+            if from.try_exists()? {
+                fs::copy(&from, &to)?;
+                crate::storage::kernel_io::open_file_for_sync(&to)?.sync_all()?;
+            } else if to.try_exists()? {
+                fs::remove_file(&to)?;
+            }
+        }
+        let src_dropped = src.join(LWW_DROPPED);
+        let stage_dropped = stage.join(LWW_DROPPED);
+        let stage_seal = stage.join(LWW_SEAL);
+        if src_dropped.try_exists()? && lww_dropped_seal_valid(&src.join("chunks"))? {
+            fs::copy(&src_dropped, &stage_dropped)?;
+            crate::storage::kernel_io::open_file_for_sync(&stage_dropped)?.sync_all()?;
+            write_lww_dropped_seal(&stage.join("chunks"))?;
+        } else {
+            if stage_dropped.try_exists()? {
+                fs::remove_file(&stage_dropped)?;
+            }
+            if stage_seal.try_exists()? {
+                fs::remove_file(&stage_seal)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Load `(allowed_lww_dropped, purge_pending)` for `BASE` backup PITR. Only hashes dropped
+    /// by routine LWW reclamation on this release (and not in `chunks/purge.pending`) may be
+    /// merged from a base backup. Returns an empty allowlist if the journal is absent or unsealed.
+    pub(crate) fn load_lww_dropped_hashes(
+        chunks_dir: &Path,
+    ) -> Result<(HashSet<Hash256>, HashSet<Hash256>)> {
+        let purge_pending = read_hashes(&chunks_dir.join(PENDING))?;
+        let dropped_path = chunks_dir.with_file_name(LWW_DROPPED);
+        if !dropped_path.try_exists()? || !lww_dropped_seal_valid(chunks_dir)? {
+            return Ok((HashSet::new(), purge_pending));
+        }
+        let mut allowed = read_pins(&dropped_path, false)?;
+        allowed.retain(|h| !purge_pending.contains(h));
+        Ok((allowed, purge_pending))
+    }
+
+    /// Merge any chunks and DAG nodes present in `other_dir` that are missing from this store.
+    /// Used by purge-free tape restore when live packs were repacked by routine LWW reclamation.
+    pub(crate) fn merge_missing_from(&mut self, other_dir: &Path) -> Result<usize> {
+        self.merge_missing_from_allowlist(other_dir, None, &HashSet::new())
+    }
+
+    /// Merge chunks and DAG nodes present in `other_dir` that are missing from this store,
+    /// restricted to `allowed` (when `Some`) and never merging anything in `excluded`.
+    /// Used by base-backup PITR so only routine LWW-reclaimed hashes recorded in
+    /// `lww_reclaim.dropped` can be restored from the backup.
+    pub(crate) fn merge_missing_from_allowlist(
+        &mut self,
+        other_dir: &Path,
+        allowed: Option<&HashSet<Hash256>>,
+        excluded: &HashSet<Hash256>,
+    ) -> Result<usize> {
+        if !other_dir.is_dir() {
+            return Ok(0);
+        }
+        let may_merge = |h: &Hash256| {
+            !excluded.contains(h) && allowed.is_none_or(|allow| allow.contains(h))
+        };
+        let other = Self::open_with_pin_recovery(
+            other_dir,
+            self.key_ring.clone(),
+            self.max_ram_index_entries,
+            false,
+        )?;
+        let other_handle = other.read_handle();
+        let mut added = 0usize;
+        self.begin_solid_batch();
+        for id in list_pack_ids(other_dir)? {
+            let path = pack_path(other_dir, id);
+            let len = fs::metadata(&path)?.len();
+            if len == 0 {
+                continue;
+            }
+            let file = File::open(&path)?;
+            let mut blocks = Vec::new();
+            let mut chunks = Vec::new();
+            read_raw_pack_records(file.take(len), &mut blocks, &mut chunks)?;
+            for block in blocks {
+                for (hash, _, _) in block.toc_entries {
+                    if !may_merge(&hash) {
+                        continue;
+                    }
+                    if !self.contains_chunk(&hash)? {
+                        let raw = other_handle.read_blob(hash)?;
+                        self.copy_repacked_chunk(hash, &raw)?;
+                        added += 1;
+                    }
+                }
+            }
+            for (hash, record) in chunks {
+                if !may_merge(&hash) {
+                    continue;
+                }
+                if !self.contains_chunk(&hash)? {
+                    let raw = other_handle.decode_remote_chunk_record(hash, &record)?;
+                    self.copy_repacked_chunk(hash, &raw)?;
+                    added += 1;
+                }
+            }
+        }
+        self.end_solid_batch()?;
+        let dag_path = other_dir.join("dag_nodes.log");
+        if dag_path.is_file() {
+            let dag_len = fs::metadata(&dag_path)?.len();
+            if dag_len.checked_rem(109) != Some(0) {
+                return Err(DbError::Corruption("truncated DAG log during merge".into()));
+            }
+            let file = File::open(&dag_path)?;
+            let mut reader = std::io::BufReader::new(file);
+            let mut rec = [0u8; 109];
+            let mut batch = Vec::new();
+            for _ in 0..dag_len / 109 {
+                reader.read_exact(&mut rec)?;
+                let node = decode_remote_dag_record_any(&rec)?;
+                if !may_merge(&node.node_hash)
+                    || excluded.contains(&node.chunk_hash)
+                    || (allowed.is_some() && !self.contains_chunk(&node.chunk_hash)?)
+                {
+                    continue;
+                }
+                if !self.contains_node(&node.node_hash)? {
+                    batch.push(node);
+                    added += 1;
+                    if batch.len() == 8192 {
+                        self.commit_prepared_dag_nodes(std::mem::take(&mut batch))?;
+                        self.flush_local_batch(false)?;
+                    }
+                }
+            }
+            self.commit_prepared_dag_nodes(batch)?;
+        }
+        if added > 0 {
+            if self.disk_index_entries() > 0 {
+                self.spill_ram_index_to_disk()?;
+            } else {
+                self.flush_local_batch(true)?;
+            }
+        }
+        Ok(added)
     }
 
     /// Digest that identifies a user in the edge-sync ownership journal, so the
@@ -504,6 +951,14 @@ impl MerkleDagStore {
         !self.reclaim.pending.is_empty()
     }
 
+    pub(crate) fn reclaim_pending(&self) -> bool {
+        !self.reclaim.reclaim_pending.is_empty()
+    }
+
+    pub(crate) fn needs_reclaim(&self) -> bool {
+        self.purge_pending() || self.reclaim_pending()
+    }
+
     fn purge_candidate(&self, hash: &Hash256) -> bool {
         self.reclaim.pending.contains(hash)
             && !self.reclaim.standalone.contains(hash)
@@ -538,6 +993,36 @@ impl MerkleDagStore {
 
     pub(crate) fn reference_payload(&mut self, hash: &Hash256) {
         self.reclaim.erased.remove(hash);
+        if let Some(watch) = &self.reclaim.reclaim_watch
+            && watch.contains(hash)
+        {
+            self.reclaim.reclaim_rescued.insert(*hash);
+        }
+    }
+
+    pub(crate) fn set_reclaim_watch(&mut self, watch: Arc<HashSet<Hash256>>) {
+        self.reclaim.reclaim_rescued.clear();
+        self.reclaim.reclaim_watch = (!watch.is_empty()).then_some(watch);
+    }
+
+    pub(crate) fn clear_reclaim_watch(&mut self) {
+        self.reclaim.reclaim_watch = None;
+        self.reclaim.reclaim_rescued.clear();
+    }
+
+    pub(crate) fn reclaim_watch(&self) -> Option<Arc<HashSet<Hash256>>> {
+        self.reclaim.reclaim_watch.as_ref().map(Arc::clone)
+    }
+
+    pub(crate) fn take_reclaim_rescued_roots(&mut self) -> Option<MerkleRoots> {
+        if self.reclaim.reclaim_rescued.is_empty() {
+            return None;
+        }
+        let rescued = std::mem::take(&mut self.reclaim.reclaim_rescued);
+        Some(MerkleRoots {
+            chunks: rescued,
+            ..Default::default()
+        })
     }
 
     pub(crate) fn has_erased_payloads(&self) -> bool {
@@ -639,6 +1124,20 @@ impl MerkleDagStore {
             let bytes: Vec<u8> = hashes.iter().copied().flat_map(hash_record).collect();
             atomic_write_bytes(&self.dir.join(PENDING), &bytes)?;
             self.reclaim.pending = Arc::new(hashes);
+        }
+        // Any hash entering GDPR erasure must never remain eligible for BASE backup merge.
+        let dropped_path = self.dir.with_file_name(LWW_DROPPED);
+        if dropped_path.try_exists()? {
+            if !lww_dropped_seal_valid(&self.dir)? {
+                write_lww_dropped_set(&self.dir, &HashSet::new())?;
+            } else {
+                let mut allowed = read_pins(&dropped_path, true)?;
+                let before = allowed.len();
+                allowed.retain(|h| !self.reclaim.pending.contains(h));
+                if allowed.len() != before {
+                    write_lww_dropped_set(&self.dir, &allowed)?;
+                }
+            }
         }
         if !remove.is_empty() {
             // Even a trace with only opaque compaction hashes can retire a log
@@ -742,11 +1241,43 @@ pub(crate) struct LocalRepack {
     erased_count: usize,
     active_kid: Option<u32>,
     candidates: HashSet<Hash256>,
+    reclaim_roots: HashSet<Hash256>,
+    // GDPR purge hashes omitted during this sweep (removed from `lww_reclaim.dropped`).
+    dropped_purge: HashSet<Hash256>,
+    // Non-GDPR hashes omitted during routine LWW reclamation (disjoint from `candidates`).
+    dropped_reclaim: HashSet<Hash256>,
+    // Superseded LWW hashes still pinned by transient WAL/archive/pitr_base/backup retention.
+    retained_reclaim: HashSet<Hash256>,
+    has_purge_pending: bool,
     max_ram: usize,
     profile: CompressionProfile,
 }
 
 impl LocalRepack {
+    pub(crate) fn has_reclaim_roots(&self) -> bool {
+        !self.reclaim_roots.is_empty()
+    }
+
+    pub(crate) fn dropped_reclaim_set(&self) -> &HashSet<Hash256> {
+        &self.dropped_reclaim
+    }
+
+    /// Expand `roots` off-lock using the repack snapshot handle and return only the hashes
+    /// that overlap `dropped_reclaim`, so the publish write lock never expands unrelated roots.
+    pub(crate) fn expand_dropped_reclaim_intersect(
+        &self,
+        roots: MerkleRoots,
+    ) -> Result<HashSet<Hash256>> {
+        if self.dropped_reclaim.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let expanded = roots.expand_with(&self.handle)?;
+        Ok(expanded
+            .into_iter()
+            .filter(|h| self.dropped_reclaim.contains(h))
+            .collect())
+    }
+
     fn visit_dag(&self, mut visit: impl FnMut(DagNode) -> Result<()>) -> Result<()> {
         if self.dag_len.checked_rem(109) != Some(0) {
             return Err(DbError::Corruption("truncated DAG log during reclaim".into()));
@@ -763,6 +1294,48 @@ impl LocalRepack {
 
     fn purge_candidate(&self, hash: &Hash256) -> bool {
         self.candidates.contains(hash)
+    }
+
+    fn expand_reclaim_roots(&self) -> Result<HashSet<Hash256>> {
+        let mut expanded = HashSet::new();
+        let mut visited_dag = HashSet::new();
+        for &root in &self.reclaim_roots {
+            if root == Hash256::ZERO || self.purge_candidate(&root) {
+                continue;
+            }
+            if let Some(first_node) = self.handle.resolve_dag_node(root)? {
+                let mut cur = Some((root, first_node));
+                while let Some((h, node)) = cur {
+                    if !visited_dag.insert(h) {
+                        break;
+                    }
+                    if !self.purge_candidate(&h) {
+                        expanded.insert(h);
+                    }
+                    if node.chunk_hash != Hash256::ZERO && !self.purge_candidate(&node.chunk_hash) {
+                        expanded.insert(node.chunk_hash);
+                    }
+                    cur = match node.parent_hash {
+                        Some(p) => self.handle.resolve_dag_node(p)?.map(|n| (p, n)),
+                        None => None,
+                    };
+                }
+            } else if self.handle.contains_chunk_fast(&root)? {
+                expanded.insert(root);
+                if let Some(raw) = self.handle.read_blob_optional(root)?
+                    && raw.starts_with(FASTCDC_MANIFEST_MAGIC)
+                {
+                    let mut deps = HashSet::new();
+                    Self::protect_dependencies(root, &raw, &mut deps)?;
+                    for dep in deps {
+                        if dep != Hash256::ZERO && !self.purge_candidate(&dep) {
+                            expanded.insert(dep);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(expanded)
     }
 
     fn protect_dependencies(hash: Hash256, raw: &[u8], live: &mut HashSet<Hash256>) -> Result<()> {
@@ -784,11 +1357,104 @@ impl LocalRepack {
         Ok(())
     }
 
-    pub(crate) fn build(&self, roots: MerkleRoots) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn build(&mut self, roots: MerkleRoots) -> Result<bool> {
+        self.build_with_retention(roots, MerkleRoots::default(), MerkleRoots::default())
+    }
+
+    pub(crate) fn build_with_retention(
+        &mut self,
+        roots: MerkleRoots,
+        permanent_upload_roots: MerkleRoots,
+        transient_retention_roots: MerkleRoots,
+    ) -> Result<bool> {
+        self.dropped_reclaim.clear();
+        self.retained_reclaim.clear();
         let handle = &self.handle;
         let dir = &handle.dir;
         let work = dir.with_file_name(".chunks-repack");
         let dest = work.join("new");
+        let mut live = roots.expand_with(handle)?;
+        // Erased hashes a live root still reaches are exactly the ones a
+        // visibility scan reports as shared. Only the rest need the journal.
+        let visible: HashSet<Hash256> = live
+            .iter()
+            .copied()
+            .filter(|h| self.purge_candidate(h))
+            .collect();
+        let mut permanent_live = if self.reclaim_roots.is_empty() {
+            HashSet::new()
+        } else {
+            permanent_upload_roots.expand_with(handle)?
+        };
+        let mut retention_live = if self.reclaim_roots.is_empty() {
+            HashSet::new()
+        } else {
+            transient_retention_roots.expand_with(handle)?
+        };
+        let reclaim_candidates = self.expand_reclaim_roots()?;
+        // Retained nodes can share a parent or message with an erased or superseded chain.
+        // Nodes kept solely by upload/retention roots extend only `permanent_live`/`retention_live`,
+        // never weakening GDPR erasure of `purge_candidate` hashes.
+        self.visit_dag(|node| {
+            let is_purge = self.purge_candidate(&node.node_hash);
+            let is_reclaim = reclaim_candidates.contains(&node.node_hash);
+            let kept_live = (!is_purge && !is_reclaim) || live.contains(&node.node_hash);
+            let kept_perm = !kept_live && is_reclaim && permanent_live.contains(&node.node_hash);
+            let kept_retention =
+                !kept_live && !kept_perm && is_reclaim && retention_live.contains(&node.node_hash);
+            if kept_live {
+                if self.purge_candidate(&node.chunk_hash)
+                    || reclaim_candidates.contains(&node.chunk_hash)
+                {
+                    live.insert(node.chunk_hash);
+                }
+                let mut parent = node.parent_hash;
+                while let Some(h) = parent {
+                    let parent_is_cand =
+                        self.purge_candidate(&h) || reclaim_candidates.contains(&h);
+                    if !parent_is_cand || !live.insert(h) {
+                        break;
+                    }
+                    let Some(p) = handle.get_dag_node(h)? else {
+                        return Err(DbError::Corruption("missing shared DAG prefix".into()));
+                    };
+                    live.insert(p.chunk_hash);
+                    parent = p.parent_hash;
+                }
+            } else if kept_perm || kept_retention {
+                let target_set = if kept_perm {
+                    &mut permanent_live
+                } else {
+                    &mut retention_live
+                };
+                if reclaim_candidates.contains(&node.chunk_hash) {
+                    target_set.insert(node.chunk_hash);
+                }
+                let mut parent = node.parent_hash;
+                while let Some(h) = parent {
+                    if !reclaim_candidates.contains(&h) || !target_set.insert(h) {
+                        break;
+                    }
+                    let Some(p) = handle.get_dag_node(h)? else {
+                        return Err(DbError::Corruption("missing shared DAG prefix".into()));
+                    };
+                    if reclaim_candidates.contains(&p.chunk_hash) {
+                        target_set.insert(p.chunk_hash);
+                    }
+                    parent = p.parent_hash;
+                }
+            }
+            Ok(())
+        })?;
+        // When there is no pending erasure journal and every superseded LWW candidate is still
+        // pinned by live data, legacy/ACL uploads, or WAL/PITR retention, skip staging a repack.
+        let any_reclaim_droppable = reclaim_candidates.iter().any(|h| {
+            !live.contains(h) && !permanent_live.contains(h) && !retention_live.contains(h)
+        });
+        if !self.has_purge_pending && !any_reclaim_droppable {
+            return Ok(false);
+        }
         if dir.is_symlink() {
             return Err(DbError::Storage(
                 "cannot replace symlinked Merkle directory".into(),
@@ -833,7 +1499,12 @@ impl LocalRepack {
         let work_dir = crate::storage::kernel_io::DirSync::open(&work)?;
         work_dir.sync_all()?;
         fs::create_dir(&dest)?;
-        File::create(dest.join(REPACKED))?.sync_all()?;
+        // Only write the GDPR repack marker when a purge journal is being swept or was
+        // already set by an earlier purge; routine LWW sweeps record `lww_reclaim.repacked`
+        // outside `chunks/` so both offloaded and non-offloaded tape restores merge safely.
+        if self.has_purge_pending || dir.join(REPACKED).try_exists()? {
+            File::create(dest.join(REPACKED))?.sync_all()?;
+        }
         for name in ["compaction_edges.log", STANDALONE] {
             let src = dir.join(name);
             if src.try_exists()? {
@@ -841,36 +1512,21 @@ impl LocalRepack {
                 crate::storage::kernel_io::open_file_for_sync(dest.join(name))?.sync_all()?;
             }
         }
-        let mut live = roots.expand_with(handle)?;
-        live.retain(|h| self.purge_candidate(h));
-        // Erased hashes a live root still reaches are exactly the ones a
-        // visibility scan reports as shared. Only the rest need the journal.
-        let visible = live.clone();
         let mut out = MerkleDagStore::open_with_max_ram_index_entries(
             &dest, handle.key_ring.clone(), self.max_ram,
         )?.with_profile(self.profile);
-        // Retained nodes can share a parent or message with an erased chain.
-        self.visit_dag(|node| {
-            if !self.purge_candidate(&node.node_hash) {
-                if self.purge_candidate(&node.chunk_hash) {
-                    live.insert(node.chunk_hash);
-                }
-                let mut parent = node.parent_hash;
-                while let Some(h) = parent {
-                    if !self.purge_candidate(&h) || !live.insert(h) {
-                        break;
-                    }
-                    let Some(p) = handle.get_dag_node(h)? else {
-                        return Err(DbError::Corruption("missing shared DAG prefix".into()));
-                    };
-                    live.insert(p.chunk_hash);
-                    parent = p.parent_hash;
-                }
-            }
-            Ok(())
-        })?;
         let mut deferred = HashSet::new();
         out.begin_solid_batch();
+        let should_drop = |hash: &Hash256,
+                           live: &HashSet<Hash256>,
+                           permanent_live: &HashSet<Hash256>,
+                           retention_live: &HashSet<Hash256>| {
+            (self.purge_candidate(hash) && !live.contains(hash))
+                || (reclaim_candidates.contains(hash)
+                    && !live.contains(hash)
+                    && !permanent_live.contains(hash)
+                    && !retention_live.contains(hash))
+        };
         // Validate one bounded pack at a time. A partial parse must never be
         // published: the upload reader deliberately tolerates a torn tail.
         for &(id, len) in &self.packs {
@@ -886,11 +1542,13 @@ impl LocalRepack {
             for block in blocks {
                 // Re-encode encrypted stores through the current key ring; a
                 // block may predate an upgrade or key rotation.
-                let mixed = handle.key_ring.is_some() || block.toc_entries.iter().any(|(h, _, _)| {
-                    self.purge_candidate(h) && !live.contains(h)
-                });
+                let mixed = handle.key_ring.is_some()
+                    || block
+                        .toc_entries
+                        .iter()
+                        .any(|(h, _, _)| should_drop(h, &live, &permanent_live, &retention_live));
                 for &(hash, _, size) in &block.toc_entries {
-                    if self.purge_candidate(&hash) && !live.contains(&hash) {
+                    if should_drop(&hash, &live, &permanent_live, &retention_live) {
                         deferred.insert(hash);
                         continue;
                     }
@@ -904,7 +1562,20 @@ impl LocalRepack {
                         || size as usize >= IMAGE_DELTA_ENVELOPE_HEADER_LEN
                     {
                         let raw = handle.read_blob(hash)?;
-                        Self::protect_dependencies(hash, &raw, &mut live)?;
+                        let perm_only = reclaim_candidates.contains(&hash)
+                            && !live.contains(&hash)
+                            && permanent_live.contains(&hash);
+                        let retention_only = reclaim_candidates.contains(&hash)
+                            && !live.contains(&hash)
+                            && !perm_only
+                            && retention_live.contains(&hash);
+                        if perm_only {
+                            Self::protect_dependencies(hash, &raw, &mut permanent_live)?;
+                        } else if retention_only {
+                            Self::protect_dependencies(hash, &raw, &mut retention_live)?;
+                        } else {
+                            Self::protect_dependencies(hash, &raw, &mut live)?;
+                        }
                         if mixed && !out.contains_chunk(&hash)? {
                             out.copy_repacked_chunk(hash, &raw)?;
                         }
@@ -920,30 +1591,71 @@ impl LocalRepack {
                 }
             }
             for (hash, record) in chunks {
-                if self.purge_candidate(&hash) && !live.contains(&hash) {
+                if should_drop(&hash, &live, &permanent_live, &retention_live) {
                     deferred.insert(hash);
                     continue;
                 }
                 let raw = handle.decode_remote_chunk_record(hash, &record)?;
-                Self::protect_dependencies(hash, &raw, &mut live)?;
-                let compressed = match &handle.key_ring {
-                    Some(ring) => ring.decrypt(&hash.0, &record[44..])?,
-                    None => record[44..].to_vec(),
-                };
-                out.write_chunk_compressed(hash, &raw, compressed)?;
+                let perm_only = reclaim_candidates.contains(&hash)
+                    && !live.contains(&hash)
+                    && permanent_live.contains(&hash);
+                let retention_only = reclaim_candidates.contains(&hash)
+                    && !live.contains(&hash)
+                    && !perm_only
+                    && retention_live.contains(&hash);
+                if perm_only {
+                    Self::protect_dependencies(hash, &raw, &mut permanent_live)?;
+                } else if retention_only {
+                    Self::protect_dependencies(hash, &raw, &mut retention_live)?;
+                } else {
+                    Self::protect_dependencies(hash, &raw, &mut live)?;
+                }
+                if !out.contains_chunk(&hash)? {
+                    let compressed = match &handle.key_ring {
+                        Some(ring) => ring.decrypt(&hash.0, &record[44..])?,
+                        None => record[44..].to_vec(),
+                    };
+                    out.write_chunk_compressed(hash, &raw, compressed)?;
+                }
             }
         }
         // A rescued delta or manifest can make another deferred candidate
         // live, which in turn needs its own base. Queue each newly live
         // candidate exactly once, independent of pack order and chain depth.
-        // Every dependency joins `live` so the journal below keeps it hidden.
-        let mut rescue: Vec<Hash256> = deferred.intersection(&live).copied().collect();
+        // Dependencies of live roots join `live` so the purge journal below keeps
+        // erased bases hidden; dependencies of upload/retention-only chunks stay in their tier.
+        let mut rescue: Vec<Hash256> = deferred
+            .iter()
+            .copied()
+            .filter(|h| !should_drop(h, &live, &permanent_live, &retention_live))
+            .collect();
+        let mut rescued = HashSet::new();
         while let Some(hash) = rescue.pop() {
+            if !rescued.insert(hash) {
+                continue;
+            }
             let raw = handle.read_blob(hash)?;
             let mut deps = HashSet::new();
             Self::protect_dependencies(hash, &raw, &mut deps)?;
+            let perm_only = reclaim_candidates.contains(&hash)
+                && !live.contains(&hash)
+                && permanent_live.contains(&hash);
+            let retention_only = reclaim_candidates.contains(&hash)
+                && !live.contains(&hash)
+                && !perm_only
+                && retention_live.contains(&hash);
             for child in deps {
-                if live.insert(child) && deferred.contains(&child) {
+                let inserted = if perm_only {
+                    permanent_live.insert(child)
+                } else if retention_only {
+                    retention_live.insert(child)
+                } else {
+                    live.insert(child)
+                };
+                if inserted
+                    && deferred.contains(&child)
+                    && !should_drop(&child, &live, &permanent_live, &retention_live)
+                {
                     rescue.push(child);
                 }
             }
@@ -953,18 +1665,52 @@ impl LocalRepack {
         }
         out.end_solid_batch()?;
         let mut batch = Vec::new();
+        let mut dropped_nodes = HashSet::new();
         self.visit_dag(|node| {
-            if !self.purge_candidate(&node.node_hash) || live.contains(&node.node_hash) {
+            if !should_drop(&node.node_hash, &live, &permanent_live, &retention_live) {
                 batch.push(node);
                 if batch.len() == 8192 {
                     out.commit_prepared_dag_nodes(std::mem::take(&mut batch))?;
                     out.flush_local_batch(false)?;
                 }
+            } else {
+                dropped_nodes.insert(node.node_hash);
             }
             Ok(())
         })?;
         out.commit_prepared_dag_nodes(batch)?;
-        out.spill_ram_index_to_disk()?;
+        let mut dropped_reclaim = HashSet::new();
+        let mut dropped_purge = HashSet::new();
+        for h in deferred {
+            if should_drop(&h, &live, &permanent_live, &retention_live) {
+                if self.purge_candidate(&h) {
+                    dropped_purge.insert(h);
+                } else {
+                    dropped_reclaim.insert(h);
+                }
+            }
+        }
+        for h in dropped_nodes {
+            if self.purge_candidate(&h) {
+                dropped_purge.insert(h);
+            } else {
+                dropped_reclaim.insert(h);
+            }
+        }
+        let has_dropped_reclaim = !dropped_reclaim.is_empty();
+        if !self.has_purge_pending && !has_dropped_reclaim {
+            drop(out);
+            MerkleDagStore::recover_repack(dir)?;
+            return Ok(false);
+        }
+        // Only spill the RAM index to `merkle_idx/` if live entries actually
+        // exceeded `max_ram_index_entries` during the repack; otherwise flushing
+        // local pack/DAG files avoids inflating `chunks/` with an unneeded disk index.
+        if out.disk_index_entries() > 0 {
+            out.spill_ram_index_to_disk()?;
+        } else {
+            out.flush_local_batch(true)?;
+        }
         drop(out);
         // The purge journal is not copied into the new generation. Rebuild it
         // from the erased hashes whose bytes stay behind only as a dependency
@@ -980,19 +1726,45 @@ impl LocalRepack {
         if !retained.is_empty() {
             atomic_write_bytes(&dest.join(PENDING), &retained)?;
         }
+        // Keep only those superseded LWW candidates pinned solely by transient
+        // WAL / wal_archive / pitr_base / local backup retention (not permanent ACL/legacy
+        // uploads) so a later VACUUM sweeps them once WAL/PITR retention rotates out.
+        let retained_reclaim: HashSet<Hash256> = reclaim_candidates
+            .iter()
+            .copied()
+            .filter(|h| {
+                !self.purge_candidate(h)
+                    && !live.contains(h)
+                    && !permanent_live.contains(h)
+                    && retention_live.contains(h)
+            })
+            .collect();
         crate::storage::kernel_io::sync_dir(dest)?;
-        Ok(())
+        self.dropped_purge = dropped_purge;
+        self.dropped_reclaim = dropped_reclaim;
+        self.retained_reclaim = retained_reclaim;
+        Ok(true)
     }
 
     // The snapshot prefix is immutable. While writers are quiescent, carry
     // forward just the appended records and any snapshot addresses they reuse.
-    fn catch_up(&self, store: &mut MerkleDagStore) -> Result<()> {
+    fn catch_up(
+        &mut self,
+        store: &mut MerkleDagStore,
+        extra_roots: Option<MerkleRoots>,
+    ) -> Result<()> {
         store.sync_local_only()?;
+        let extra_live = match extra_roots {
+            Some(roots) => roots.expand_with(&self.handle)?,
+            None => HashSet::new(),
+        };
         let &(first, offset) = self.packs.last()
             .ok_or_else(|| DbError::Corruption("missing active pack at snapshot".into()))?;
         let dag_len = store.dag_log.metadata()?.len();
         if (first, offset) == (store.active_pack_id, store.active_pack_len)
-            && dag_len == self.dag_len && self.erased_count == store.reclaim.erased.len()
+            && dag_len == self.dag_len
+            && self.erased_count == store.reclaim.erased.len()
+            && extra_live.is_empty()
         {
             return Ok(());
         }
@@ -1000,7 +1772,19 @@ impl LocalRepack {
         let mut out = MerkleDagStore::open_with_max_ram_index_entries(
             &dest, self.handle.key_ring.clone(), self.max_ram,
         )?.with_profile(self.profile);
-        let mut needed: HashSet<_> = self.candidates.difference(&store.reclaim.erased).copied().collect();
+        // Re-referenced GDPR purge candidates are tracked strictly via `store.reclaim.erased`;
+        // `extra_live` (concurrent table/WAL/ACL roots) rescues ONLY omitted routine LWW drops
+        // and never resurrects a GDPR-erased purge candidate.
+        let mut needed: HashSet<_> = self
+            .candidates
+            .difference(&store.reclaim.erased)
+            .copied()
+            .collect();
+        for h in extra_live {
+            if self.dropped_reclaim.contains(&h) {
+                needed.insert(h);
+            }
+        }
         out.begin_solid_batch();
         for id in first..=store.active_pack_id {
             let mut file = File::open(pack_path(&store.dir, id))?;
@@ -1017,7 +1801,10 @@ impl LocalRepack {
             }
             for block in blocks {
                 for &(hash, _, size) in &block.toc_entries {
-                    if size % 32 == 16 || self.handle.key_ring.is_some() {
+                    if size % 32 == 16
+                        || size as usize >= IMAGE_DELTA_ENVELOPE_HEADER_LEN
+                        || self.handle.key_ring.is_some()
+                    {
                         let raw = self.handle.read_blob(hash)?;
                         Self::protect_dependencies(hash, &raw, &mut needed)?;
                         if self.handle.key_ring.is_some() {
@@ -1056,13 +1843,17 @@ impl LocalRepack {
         let mut visited = HashSet::new();
         while !needed.is_empty() {
             for h in std::mem::take(&mut needed) {
-                if !self.purge_candidate(&h) || !visited.insert(h) {
+                let was_omitted =
+                    self.dropped_reclaim.contains(&h) || self.purge_candidate(&h);
+                if !was_omitted || !visited.insert(h) {
                     continue;
                 }
                 if let Some(node) = self.handle.get_dag_node(h)? {
-                    needed.extend(node.parent_hash);
-                    needed.insert(node.chunk_hash);
-                    nodes.push(node);
+                    if !out.contains_node(&h)? {
+                        needed.extend(node.parent_hash);
+                        needed.insert(node.chunk_hash);
+                        nodes.push(node);
+                    }
                 } else if !out.contains_chunk(&h)? {
                     let raw = self.handle.read_blob(h)?;
                     Self::protect_dependencies(h, &raw, &mut needed)?;
@@ -1070,9 +1861,17 @@ impl LocalRepack {
                 }
             }
         }
+        for h in visited {
+            self.dropped_purge.remove(&h);
+            self.dropped_reclaim.remove(&h);
+        }
         out.end_solid_batch()?;
         out.commit_prepared_dag_nodes(nodes)?;
-        out.spill_ram_index_to_disk()?;
+        if out.disk_index_entries() > 0 {
+            out.spill_ram_index_to_disk()?;
+        } else {
+            out.flush_local_batch(true)?;
+        }
         crate::storage::kernel_io::sync_dir(dest)?;
         Ok(())
     }
@@ -1103,6 +1902,11 @@ impl MerkleDagStore {
             erased_count: self.reclaim.erased.len(),
             active_kid: self.key_ring.as_ref().map(KeyRing::active_kid).transpose()?,
             candidates: self.reclaim.erased.iter().filter(|h| self.purge_candidate(h)).copied().collect(),
+            reclaim_roots: self.reclaim.reclaim_pending.clone(),
+            dropped_purge: HashSet::new(),
+            dropped_reclaim: HashSet::new(),
+            retained_reclaim: HashSet::new(),
+            has_purge_pending: self.purge_pending(),
             max_ram: self.max_ram_index_entries,
             profile: self.compression_profile,
         })
@@ -1125,8 +1929,18 @@ impl MerkleDagStore {
         Arc::strong_count(&self.index) > 3
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_repack(&mut self, plan: LocalRepack, read_only: &AtomicBool) -> Result<()> {
-        plan.catch_up(self)?;
+        self.publish_repack_with_extra(plan, None, read_only)
+    }
+
+    pub(crate) fn publish_repack_with_extra(
+        &mut self,
+        mut plan: LocalRepack,
+        extra_roots: Option<MerkleRoots>,
+        read_only: &AtomicBool,
+    ) -> Result<()> {
+        plan.catch_up(self, extra_roots)?;
         let dir = self.dir.clone();
         let work = dir.with_file_name(".chunks-repack");
         let next = work.join("new");
@@ -1135,7 +1949,43 @@ impl MerkleDagStore {
         let work_dir = crate::storage::kernel_io::DirSync::open(&work)?;
         let cache_bytes = self.index.read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?.max_solid_cache_bytes;
+        let mark_lww_repacked = !plan.dropped_reclaim.is_empty();
+        let dropped_reclaim = std::mem::take(&mut plan.dropped_reclaim);
+        let dropped_purge = std::mem::take(&mut plan.dropped_purge);
+        let mut next_reclaim = plan.retained_reclaim.clone();
+        next_reclaim.extend(
+            self.reclaim
+                .reclaim_pending
+                .difference(&plan.reclaim_roots)
+                .copied(),
+        );
         drop(plan);
+        let seal_valid_before_rename = lww_dropped_seal_valid(&dir)?;
+        let dropped_path = dir.with_file_name(LWW_DROPPED);
+        let had_dropped_before = dropped_path.try_exists()?;
+        let mut next_lww_dropped = if had_dropped_before && seal_valid_before_rename {
+            read_pins(&dropped_path, true)?
+        } else {
+            HashSet::new()
+        };
+        let next_purge_pending = read_hashes(&next.join(PENDING))?;
+        if !dropped_purge.is_empty() {
+            next_lww_dropped.retain(|h| !dropped_purge.contains(h));
+        }
+        if !next_purge_pending.is_empty() {
+            next_lww_dropped.retain(|h| !next_purge_pending.contains(h));
+        }
+        for h in dropped_reclaim {
+            if !dropped_purge.contains(&h) && !next_purge_pending.contains(&h) {
+                next_lww_dropped.insert(h);
+            }
+        }
+        if mark_lww_repacked {
+            let lww_marker = dir.with_file_name(LWW_REPACKED);
+            if !lww_marker.try_exists()? {
+                atomic_write_bytes(&lww_marker, b"1")?;
+            }
+        }
         work_dir.sync_all()?;
         parent.sync_all()?;
         #[cfg(not(windows))]
@@ -1146,6 +1996,18 @@ impl MerkleDagStore {
             work_dir.sync_all()?;
             parent.sync_all()?;
             fs::rename(&next, &dir)?;
+            if had_dropped_before || !next_lww_dropped.is_empty() {
+                write_lww_dropped_set(&dir, &next_lww_dropped)?;
+            }
+            let reclaim_path = dir.with_file_name(RECLAIM_PENDING);
+            if next_reclaim.is_empty() {
+                if reclaim_path.try_exists()? {
+                    fs::remove_file(&reclaim_path)?;
+                }
+            } else {
+                let bytes: Vec<u8> = next_reclaim.into_iter().flat_map(hash_record).collect();
+                atomic_write_bytes(&reclaim_path, &bytes)?;
+            }
             parent.sync_all()?;
             Ok(Self::open_with_max_ram_index_entries(
                 &dir, self.key_ring.clone(), self.max_ram_index_entries,
@@ -1264,7 +2126,7 @@ mod tests {
                 .queue_purge(deleted, &HashSet::new(), HashMap::new(), HashMap::new())
                 .unwrap();
             let mut live = MerkleRoots::default();
-            let plan = store.prepare_repack(&mut live).unwrap();
+            let mut plan = store.prepare_repack(&mut live).unwrap();
             plan.build(live).unwrap();
 
             // Interleave actual writes deterministically between build and publication.
@@ -1308,7 +2170,7 @@ mod tests {
             .unwrap();
         let mut live = MerkleRoots::default();
         live.chunks.extend([frame.media_hash, shared]);
-        let plan = store.prepare_repack(&mut live).unwrap();
+        let mut plan = store.prepare_repack(&mut live).unwrap();
         plan.build(live).unwrap();
         assert!(store.repack_current(&plan).unwrap());
         store.publish_repack(plan, &AtomicBool::new(false)).unwrap();
@@ -1340,7 +2202,7 @@ mod tests {
             .unwrap();
         let mut live = MerkleRoots::default();
         live.chunks.insert(shared);
-        let plan = store.prepare_repack(&mut live).unwrap();
+        let mut plan = store.prepare_repack(&mut live).unwrap();
         plan.build(live).unwrap();
         assert!(store.repack_current(&plan).unwrap());
         store.publish_repack(plan, &AtomicBool::new(false)).unwrap();

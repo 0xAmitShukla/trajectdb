@@ -41,7 +41,7 @@ use crate::storage::object_store::{
 };
 
 mod reclaim;
-pub(crate) use reclaim::MerkleRoots;
+pub(crate) use reclaim::{span_merkle_refs, MerkleRoots};
 
 pub const DEFAULT_MAX_RAM_INDEX_ENTRIES: usize = 262_144;
 const DEFAULT_DISK_INDEX_CACHE_BYTES: usize = 8 * 1024 * 1024;
