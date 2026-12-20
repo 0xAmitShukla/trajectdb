@@ -29,7 +29,7 @@ use crate::storage::attr_store::{
     DecodedAttrColumn, ShreddedAttrBlock, DEFAULT_MAX_DYNAMIC_PATHS,
 };
 use crate::storage::bloom::BloomFilter;
-use crate::storage::deletion_vec::{tdv_path_for_segment, DeletionVector};
+use crate::storage::deletion_vec::{DeletionVector, staged_tdv_path_for_segment, tdv_path_for_segment};
 use crate::storage::disk_index::LazySegmentCatalog;
 use crate::storage::fst_index::{
     intersect_sorted_u32, tidx_key_for_segment_key, tidx_path_for_segment, FstQueryScope,
@@ -572,6 +572,10 @@ impl Drop for SegmentDropGuard {
             let tdv = tdv_path_for_segment(&self.path);
             if tdv.exists() {
                 let _ = fs::remove_file(&tdv);
+            }
+            let staged_tdv = staged_tdv_path_for_segment(&self.path);
+            if staged_tdv.exists() {
+                let _ = fs::remove_file(&staged_tdv);
             }
             let tidx = tidx_path_for_segment(&self.path);
             if tidx.exists() {
@@ -1651,6 +1655,10 @@ pub struct ColumnarSegment {
     /// Optional local row mask loaded from `<seg_path>.tdv`. The engine first scans
     /// candidate segments under its exclusive write lock to identify rows to mask.
     pub deletion_vec: Option<Arc<DeletionVector>>,
+    /// Monotonic in-memory revision incremented on non-LWW `.tdv` mutations (explicit
+    /// SQL/GDPR deletes, range deletes, reloads) so off-lock compactors abort and retry
+    /// for those deletes while carrying forward concurrent LWW supersession `.tdv` deltas.
+    non_lww_tdv_revision: u64,
     /// Optional Row-ID-aligned FST + 128-row Block-Bitpacked Inverted Index loaded from `.tidx`
     /// (`None` for legacy `.tseg` segments without a `.tidx` sidecar or AEAD-encrypted segments).
     pub fst_index: Option<Arc<SegmentFstIndex>>,
@@ -1696,6 +1704,10 @@ impl ColumnarSegment {
             guard_key,
             unlink_on_drop: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn non_lww_tdv_revision(&self) -> u64 {
+        self.non_lww_tdv_revision
     }
 
     pub(crate) fn mark_unlink_on_drop(&self) {
@@ -1891,6 +1903,35 @@ impl ColumnarSegment {
         )
     }
 
+    /// Lock-free segment writer that also returns `order`, where `order[out_row]` is the
+    /// index in `spans_in` written at physical row `out_row` of the resulting `.tseg`.
+    /// Honors an explicit [`CompressionProfile`] like [`Self::write_with_options_handle_profile`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_with_options_handle_returning_order(
+        dir: &Path,
+        segment_id: u64,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans_in: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        allow_mmap: bool,
+        profile: CompressionProfile,
+    ) -> Result<(Self, Vec<usize>)> {
+        Self::write_with_options_handle_ext_with_order(
+            dir,
+            segment_id,
+            min_lsn,
+            max_lsn,
+            spans_in,
+            key_ring,
+            merkle_handle,
+            allow_mmap,
+            true,
+            profile,
+        )
+    }
+
     /// Lock-free segment writer with explicit [`CompressionProfile`] control.
     #[allow(clippy::too_many_arguments)]
     pub fn write_with_options_handle_profile(
@@ -1931,6 +1972,34 @@ impl ColumnarSegment {
         build_fst: bool,
         profile: CompressionProfile,
     ) -> Result<Self> {
+        Self::write_with_options_handle_ext_with_order(
+            dir,
+            segment_id,
+            min_lsn,
+            max_lsn,
+            spans_in,
+            key_ring,
+            merkle_handle,
+            allow_mmap,
+            build_fst,
+            profile,
+        )
+        .map(|(seg, _)| seg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_with_options_handle_ext_with_order(
+        dir: &Path,
+        segment_id: u64,
+        min_lsn: u64,
+        max_lsn: u64,
+        spans_in: &[Span],
+        key_ring: Option<KeyRing>,
+        merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+        allow_mmap: bool,
+        build_fst: bool,
+        profile: CompressionProfile,
+    ) -> Result<(Self, Vec<usize>)> {
         if spans_in.is_empty() {
             return Err(DbError::InvalidArgument("cannot write empty segment".into()));
         }
@@ -1982,8 +2051,10 @@ impl ColumnarSegment {
                 })
                 .or_insert(tt);
         }
-        let mut sorted: Vec<&Span> = spans_in.iter().collect();
-        sorted.sort_by(|a, b| {
+        let mut order: Vec<usize> = (0..spans_in.len()).collect();
+        order.sort_by(|&ia, &ib| {
+            let a = &spans_in[ia];
+            let b = &spans_in[ib];
             let ta = trace_tenant
                 .get(&a.trace_id)
                 .copied()
@@ -1997,6 +2068,7 @@ impl ColumnarSegment {
                 .then_with(|| a.start_ns.cmp(&b.start_ns))
                 .then_with(|| a.span_id.cmp(&b.span_id))
         });
+        let sorted: Vec<&Span> = order.iter().map(|&i| &spans_in[i]).collect();
 
         let n = sorted.len();
         // Adaptive Bloom sizing: collect unique keys FIRST so low-cardinality columns (`tools`,
@@ -2822,6 +2894,8 @@ impl ColumnarSegment {
             f.sync_data()?;
         }
         let drop_guard = Self::new_drop_guard(&final_path);
+        remove_file_ignoring_not_found(&tdv_path_for_segment(&final_path))?;
+        remove_file_ignoring_not_found(&staged_tdv_path_for_segment(&final_path))?;
         fs::rename(&tmp_path, &final_path)?;
         crate::storage::kernel_io::sync_dir(dir)?;
 
@@ -2887,7 +2961,7 @@ impl ColumnarSegment {
             user_hashes: init_users.into_iter().collect(),
             conversation_hashes: init_convs.into_iter().collect(),
         });
-        Ok(Self {
+        let seg = Self {
             path: final_path,
             zonemap,
             file_size_bytes,
@@ -2904,12 +2978,14 @@ impl ColumnarSegment {
             drop_guard,
             key_ring,
             deletion_vec: None,
+            non_lww_tdv_revision: 0,
             fst_index,
             attr_catalog_cache: Arc::new(std::sync::OnceLock::new()),
             sa02_dir: sa02_dir_arc,
             granule_marks_cache: gm_cache,
             cardinality_cache: Arc::new(RwLock::new(Some(init_cardinality))),
-        })
+        };
+        Ok((seg, order))
     }
 
     /// Parse footer section directory & zonemap from raw footer + zonemap slices.
@@ -3073,6 +3149,7 @@ impl ColumnarSegment {
             drop_guard,
             key_ring,
             deletion_vec,
+            non_lww_tdv_revision: 0,
             fst_index,
             attr_catalog_cache: Arc::new(std::sync::OnceLock::new()),
             sa02_dir: None,
@@ -3292,6 +3369,7 @@ impl ColumnarSegment {
             drop_guard,
             key_ring,
             deletion_vec,
+            non_lww_tdv_revision: 0,
             fst_index,
             attr_catalog_cache: Arc::new(std::sync::OnceLock::new()),
             sa02_dir: None,
@@ -3605,6 +3683,7 @@ impl ColumnarSegment {
             drop_guard,
             key_ring,
             deletion_vec,
+            non_lww_tdv_revision: 0,
             fst_index,
             attr_catalog_cache: Arc::new(std::sync::OnceLock::new()),
             sa02_dir,
@@ -3882,6 +3961,60 @@ impl ColumnarSegment {
     /// Atomically mark `rows` as soft-deleted in `<seg_path>.tdv` WITHOUT modifying or rewriting
     /// the immutable `.tseg` file! Returns the count of newly deleted rows.
     pub fn mark_deleted_rows(&mut self, rows: &[u32]) -> Result<u64> {
+        self.mark_deleted_rows_inner(rows, false)
+    }
+
+    /// Atomically mark LWW-superseded `rows` in `<seg_path>.tdv` without bumping
+    /// `non_lww_tdv_revision`, allowing concurrent off-lock compactions to carry forward
+    /// the resulting delta mask onto newly built output segments.
+    pub(crate) fn mark_lww_superseded_rows(&mut self, rows: &[u32]) -> Result<u64> {
+        self.mark_deleted_rows_inner(rows, true)
+    }
+
+    /// Stage LWW-superseded `rows` for an unpublished compaction output segment under
+    /// `<seg_path>.tdv.staged` (leaving `<seg_path>.tdv` untouched until `MANIFEST` commits)
+    /// and update `self.deletion_vec` in memory.
+    pub(crate) fn stage_lww_superseded_rows(&mut self, rows: &[u32]) -> Result<u64> {
+        let total = self.zonemap.row_count;
+        for &r in rows {
+            if r >= total {
+                return Err(DbError::InvalidArgument(format!(
+                    "row index {r} out of bounds for segment {} (row_count={total})",
+                    self.zonemap.segment_id
+                )));
+            }
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut dv = match &self.deletion_vec {
+            Some(existing) => (**existing).clone(),
+            None => DeletionVector::new(self.zonemap.segment_id),
+        };
+        dv.seg_id = self.zonemap.segment_id;
+        let before = dv.cardinality();
+        for &r in rows {
+            dv.bitmap.insert(r);
+        }
+        let after = dv.cardinality();
+        let newly_deleted = after.saturating_sub(before);
+        let staged_path = staged_tdv_path_for_segment(&self.path);
+        if newly_deleted > 0 || !staged_path.exists() {
+            let (seg_len, seg_fp) = segment_incarnation_fingerprint(&self.path)?
+                .ok_or_else(|| DbError::Storage(format!("missing staged segment {:?}", self.path)))?;
+            dv.revision = dv.revision.saturating_add(1);
+            dv.bitmap.run_optimize();
+            dv.save_staged_atomic(&staged_path, seg_len, seg_fp)?;
+        }
+        self.deletion_vec = Some(Arc::new(dv));
+        Ok(newly_deleted)
+    }
+
+    fn mark_deleted_rows_inner(
+        &mut self,
+        rows: &[u32],
+        is_lww_supersession: bool,
+    ) -> Result<u64> {
         let total = self.zonemap.row_count;
         for &r in rows {
             if r >= total {
@@ -3897,16 +4030,8 @@ impl ColumnarSegment {
         let tdv_path = self.tdv_path();
         let mut dv = match &self.deletion_vec {
             Some(existing) => (**existing).clone(),
-            None => match DeletionVector::load_optional(&tdv_path)? {
-                Some(existing) => {
-                    if existing.seg_id != 0 && existing.seg_id != self.zonemap.segment_id {
-                        return Err(DbError::Corruption(format!(
-                            "TDV1 seg_id mismatch for {:?}: file has {}, expected {}",
-                            self.path, existing.seg_id, self.zonemap.segment_id
-                        )));
-                    }
-                    existing
-                }
+            None => match load_segment_deletion_vec(&self.path, self.zonemap.segment_id)? {
+                Some(existing) => (*existing).clone(),
                 None => DeletionVector::new(self.zonemap.segment_id),
             },
         };
@@ -3921,6 +4046,15 @@ impl ColumnarSegment {
             dv.revision = dv.revision.saturating_add(1);
             dv.bitmap.run_optimize();
             dv.save_atomic(&tdv_path)?;
+            let staged_path = staged_tdv_path_for_segment(&self.path);
+            if staged_path.exists()
+                && crate::fault_hooks::fail_point("hot_merge_tdv_remove_staged").is_ok()
+            {
+                let _ = fs::remove_file(&staged_path);
+            }
+        }
+        if newly_deleted > 0 && !is_lww_supersession {
+            self.non_lww_tdv_revision = self.non_lww_tdv_revision.saturating_add(1);
         }
         self.deletion_vec = Some(Arc::new(dv));
         Ok(newly_deleted)
@@ -3946,8 +4080,8 @@ impl ColumnarSegment {
         let tdv_path = self.tdv_path();
         let mut dv = match &self.deletion_vec {
             Some(existing) => (**existing).clone(),
-            None => match DeletionVector::load_optional(&tdv_path)? {
-                Some(existing) => existing,
+            None => match load_segment_deletion_vec(&self.path, self.zonemap.segment_id)? {
+                Some(existing) => (*existing).clone(),
                 None => DeletionVector::new(self.zonemap.segment_id),
             },
         };
@@ -3960,6 +4094,15 @@ impl ColumnarSegment {
             dv.revision = dv.revision.saturating_add(1);
             dv.bitmap.run_optimize();
             dv.save_atomic(&tdv_path)?;
+            let staged_path = staged_tdv_path_for_segment(&self.path);
+            if staged_path.exists()
+                && crate::fault_hooks::fail_point("hot_merge_tdv_remove_staged").is_ok()
+            {
+                let _ = fs::remove_file(&staged_path);
+            }
+        }
+        if newly_deleted > 0 {
+            self.non_lww_tdv_revision = self.non_lww_tdv_revision.saturating_add(1);
         }
         self.deletion_vec = Some(Arc::new(dv));
         Ok(newly_deleted)
@@ -3968,6 +4111,7 @@ impl ColumnarSegment {
     /// Reload `<seg_path>.tdv` from disk (picks up external/compactor `.tdv` updates).
     pub fn reload_deletion_vec(&mut self) -> Result<()> {
         self.deletion_vec = load_segment_deletion_vec(&self.path, self.zonemap.segment_id)?;
+        self.non_lww_tdv_revision = self.non_lww_tdv_revision.saturating_add(1);
         Ok(())
     }
 
@@ -6651,6 +6795,50 @@ impl ColumnarStore {
             None
         };
 
+        if !read_only {
+            let mut manifest_seg_fnames: std::collections::HashSet<&str> = local_seg_fnames
+                .iter()
+                .map(String::as_str)
+                .collect();
+            for (local_placeholder, _, _) in &pending_cold {
+                manifest_seg_fnames.insert(local_placeholder.as_str());
+            }
+            let mut dir_mutated = false;
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Some(seg_fname) = name.strip_suffix(".tdv.staged") {
+                    if manifest_seg_fnames.contains(seg_fname) {
+                        let seg_path = dir.join(seg_fname);
+                        let final_tdv = dir.join(format!("{seg_fname}.tdv"));
+                        if promote_or_union_staged_tdv(&seg_path, &path, &final_tdv)? {
+                            dir_mutated = true;
+                        }
+                    } else {
+                        remove_file_ignoring_not_found(&path)?;
+                        dir_mutated = true;
+                    }
+                } else if let Some(seg_fname) = name.strip_suffix(".tdv") {
+                    if !manifest_seg_fnames.contains(seg_fname) {
+                        remove_file_ignoring_not_found(&path)?;
+                        dir_mutated = true;
+                    }
+                } else if name.contains(".tdv.tmp.") || name.contains(".tdv.staged.tmp.") {
+                    remove_file_ignoring_not_found(&path)?;
+                    dir_mutated = true;
+                }
+            }
+            if dir_mutated {
+                let _ = crate::storage::kernel_io::sync_dir(&dir);
+            }
+        }
+
         // Enforce `max_mmap_segments` during startup: map ONLY the newest `max_mmap_segments`
         // segments; older segments open with ZERO `mmap` mappings and serve reads via `pread`!
         let total_local = local_seg_fnames.len();
@@ -8449,6 +8637,10 @@ impl ColumnarStore {
             if tdv.exists() {
                 let _ = fs::remove_file(&tdv);
             }
+            let staged_tdv = staged_tdv_path_for_segment(&local_path);
+            if staged_tdv.exists() {
+                let _ = fs::remove_file(&staged_tdv);
+            }
             let tidx = tidx_path_for_segment(&local_path);
             if tidx.exists() {
                 let _ = fs::remove_file(&tidx);
@@ -8499,9 +8691,36 @@ impl ColumnarStore {
         for seg in &new_arcs {
             staged_refs.push(seg.as_ref());
         }
+        crate::fault_hooks::crash_point("hot_merge_after_tdv_before_manifest");
         if let Err(e) = self.commit_manifest_refs(&staged_refs, next_id) {
             self.flushed_lsn = orig_flushed_lsn;
             return Err(e);
+        }
+        crate::fault_hooks::crash_point("hot_merge_after_manifest_before_tdv_activate");
+        let mut activated_tdv = false;
+        for seg in &new_arcs {
+            let staged_tdv = staged_tdv_path_for_segment(&seg.path);
+            if staged_tdv.exists() {
+                let final_tdv = tdv_path_for_segment(&seg.path);
+                let activate_res = crate::fault_hooks::fail_point("hot_merge_tdv_activate_rename")
+                    .and_then(|()| promote_or_union_staged_tdv(&seg.path, &staged_tdv, &final_tdv));
+                match activate_res {
+                    Ok(mutated) => {
+                        if mutated {
+                            activated_tdv = true;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[trajectdb] warning: failed to activate staged .tdv {:?} -> {:?}: {e}",
+                            staged_tdv, final_tdv
+                        );
+                    }
+                }
+            }
+        }
+        if activated_tdv {
+            let _ = crate::storage::kernel_io::sync_dir(&self.dir);
         }
 
         let final_cap = staged_refs.len();
@@ -9295,8 +9514,31 @@ impl ColumnarStore {
         Arc::make_mut(&mut self.segments[pos]).mark_deleted_rows(rows)
     }
 
+    /// Apply LWW-superseded row masks to a local segment's `.tdv` sidecar without bumping
+    /// its non-LWW delete revision, so concurrent off-lock compactions can carry forward
+    /// those delta masks onto newly built output segments instead of aborting.
+    pub(crate) fn soft_delete_lww_superseded_rows_in_segment(
+        &mut self,
+        segment_id: u64,
+        rows: &[u32],
+    ) -> Result<u64> {
+        let Some(pos) = self
+            .segments
+            .iter()
+            .position(|s| s.zonemap.segment_id == segment_id)
+        else {
+            return Ok(0);
+        };
+        Arc::make_mut(&mut self.segments[pos]).mark_lww_superseded_rows(rows)
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_segment_id(&self) -> u64 {
+        self.next_segment_id
     }
 
     pub fn has_pending_cold(&self) -> bool {
@@ -10311,26 +10553,134 @@ fn load_deferred_gdpr_ledger(
     }
 }
 
+fn remove_file_ignoring_not_found(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Compute a fast incarnation fingerprint `(file_len, blake3)` for a local `.tseg` file
+/// covering its exact length and full contents (or first + last 64 KiB for large files,
+/// which always includes the segment header, zonemap, section table, and trailing CRC32C).
+pub(crate) fn segment_incarnation_fingerprint(seg_path: &Path) -> Result<Option<(u64, [u8; 32])>> {
+    const EDGE_BYTES: usize = 64 * 1024;
+    let mut f = match File::open(seg_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let len = f.metadata()?.len();
+    let mut hasher = crate::crypto::blake3::Blake3Hasher::new();
+    hasher.update(&len.to_le_bytes());
+    if len <= (EDGE_BYTES as u64) * 2 {
+        let mut buf = Vec::with_capacity(len as usize);
+        f.read_to_end(&mut buf)?;
+        hasher.update(&buf);
+    } else {
+        let mut head = vec![0u8; EDGE_BYTES];
+        f.read_exact(&mut head)?;
+        hasher.update(&head);
+        f.seek(SeekFrom::End(-(EDGE_BYTES as i64)))?;
+        let mut tail = vec![0u8; EDGE_BYTES];
+        f.read_exact(&mut tail)?;
+        hasher.update(&tail);
+    }
+    Ok(Some((len, hasher.finalize())))
+}
+
+/// Promote or union an incarnation-bound `.tdv.staged` wrapper onto `<seg>.tdv` (pure `TDV1`).
+/// If `.tdv.staged` belongs to a prior incarnation of `seg_path` (fingerprint mismatch),
+/// unlink the stale staged file without applying it to `final_tdv`.
+fn promote_or_union_staged_tdv(
+    seg_path: &Path,
+    staged_path: &Path,
+    final_tdv: &Path,
+) -> Result<bool> {
+    let Some((staged, expected_len, expected_fp)) =
+        DeletionVector::load_staged_optional(staged_path)?
+    else {
+        return Ok(false);
+    };
+    if segment_incarnation_fingerprint(seg_path)? != Some((expected_len, expected_fp)) {
+        // Stale `.tdv.staged` from an earlier incarnation of this segment ID (e.g. rollback
+        // across versions before ID reuse): discard without touching the live segment.
+        remove_file_ignoring_not_found(staged_path)?;
+        return Ok(true);
+    }
+    match DeletionVector::load_optional(final_tdv)? {
+        None => {
+            staged.save_atomic(final_tdv)?;
+            remove_file_ignoring_not_found(staged_path)?;
+        }
+        Some(mut existing) => {
+            if existing.seg_id != 0 && staged.seg_id != 0 && existing.seg_id != staged.seg_id {
+                return Err(DbError::Corruption(format!(
+                    "TDV1 seg_id mismatch merging {:?} into {:?}: staged {}, existing {}",
+                    staged_path, final_tdv, staged.seg_id, existing.seg_id
+                )));
+            }
+            if existing.seg_id == 0 {
+                existing.seg_id = staged.seg_id;
+            }
+            existing.union_with(&staged);
+            existing.revision = existing.revision.max(staged.revision).saturating_add(1);
+            existing.bitmap.run_optimize();
+            existing.save_atomic(final_tdv)?;
+            remove_file_ignoring_not_found(staged_path)?;
+        }
+    }
+    Ok(true)
+}
+
 fn load_segment_deletion_vec(
     seg_path: &Path,
     expected_seg_id: u64,
 ) -> Result<Option<Arc<DeletionVector>>> {
     let tdv_path = tdv_path_for_segment(seg_path);
-    match DeletionVector::load_optional(&tdv_path)? {
-        Some(dv) => {
-            if dv.seg_id != 0 && dv.seg_id != expected_seg_id {
-                return Err(DbError::Corruption(format!(
-                    "TDV1 seg_id mismatch for {:?}: file has {}, expected {}",
-                    seg_path, dv.seg_id, expected_seg_id
-                )));
-            }
-            if dv.is_empty() {
-                Ok(None)
+    let staged_path = staged_tdv_path_for_segment(seg_path);
+    // Read `.tdv.staged` FIRST, then `.tdv` SECOND so a concurrent promotion
+    // (write `.tdv` -> unlink `.tdv.staged`) can never fall between the two reads.
+    let staged_opt = match DeletionVector::load_staged_optional(&staged_path)? {
+        Some((dv, expected_len, expected_fp)) => {
+            if segment_incarnation_fingerprint(seg_path)? == Some((expected_len, expected_fp)) {
+                Some(dv)
             } else {
-                Ok(Some(Arc::new(dv)))
+                None
             }
         }
-        None => Ok(None),
+        None => None,
+    };
+    let main_opt = DeletionVector::load_optional(&tdv_path)?;
+    let check_seg_id = |dv: &DeletionVector| -> Result<()> {
+        if dv.seg_id != 0 && dv.seg_id != expected_seg_id {
+            return Err(DbError::Corruption(format!(
+                "TDV1 seg_id mismatch for {:?}: file has {}, expected {}",
+                seg_path, dv.seg_id, expected_seg_id
+            )));
+        }
+        Ok(())
+    };
+    if let Some(ref dv) = main_opt {
+        check_seg_id(dv)?;
+    }
+    if let Some(ref dv) = staged_opt {
+        check_seg_id(dv)?;
+    }
+    let loaded = match (main_opt, staged_opt) {
+        (Some(mut main_dv), Some(staged_dv)) => {
+            main_dv.union_with(&staged_dv);
+            main_dv.revision = main_dv.revision.max(staged_dv.revision);
+            Some(main_dv)
+        }
+        (Some(main_dv), None) => Some(main_dv),
+        (None, Some(staged_dv)) => Some(staged_dv),
+        (None, None) => None,
+    };
+    match loaded {
+        Some(dv) if !dv.is_empty() => Ok(Some(Arc::new(dv))),
+        _ => Ok(None),
     }
 }
 

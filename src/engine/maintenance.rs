@@ -62,14 +62,23 @@ impl TrajectDb {
                 && db.flushing_span_memtable.is_empty()
                 && generation == db.data_generation.load(Ordering::Acquire);
             if barriers_conflict
-                || !output.inputs_current(&db.columnar, |id| pins.contains_key(&id))
-                || (report.fully_reconciled && !full_still_valid)
+                || (report.fully_reconciled && output.dropped_tombstones > 0 && !full_still_valid)
             {
-                // This candidate may have dropped a winning tombstone. A
-                // retry always retains it, even if a concurrent write flushed.
+                // Either an Iceberg watermark barrier now splits a batch, or this
+                // candidate dropped a winning tombstone while concurrent writes or
+                // flushes landed. Retry with tombstone retention on.
                 allow_reconcile = false;
                 continue;
             }
+            let Some(had_delta_tdv) =
+                output.prepare_commit(&db.columnar, |id| pins.contains_key(&id))?
+            else {
+                // An input segment was retired, pinned, offloaded, or mutated by
+                // a non-LWW delete. Retry on the fresh catalog snapshot.
+                allow_reconcile = false;
+                continue;
+            };
+            let reconciled = report.fully_reconciled && full_still_valid && !had_delta_tdv;
 
             let tier_updates: Vec<_> = output
                 .segments
@@ -116,7 +125,7 @@ impl TrajectDb {
                     rec.tier = tier;
                 }
             }
-            clear_lww_dedup_if_fully_reconciled(&db, report.fully_reconciled && full_still_valid);
+            clear_lww_dedup_if_fully_reconciled(&db, reconciled);
             db.data_generation.fetch_add(1, Ordering::Release);
             db.tier_manager.save()?;
             return Ok(report.compacted);

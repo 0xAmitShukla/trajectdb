@@ -5855,10 +5855,22 @@ impl TrajectDb {
                                 branches_strong.is_segment_pinned(sid)
                             })?
                         {
+                            // Commit may drop outputs whose rows were all LWW-superseded by
+                            // concurrent writes; publish tier records only for live outputs.
+                            let live_ids: HashSet<u64> = guard
+                                .columnar
+                                .segments
+                                .iter()
+                                .map(|s| s.zonemap.segment_id)
+                                .collect();
+                            let published_metas: Vec<_> = new_tier_metas
+                                .into_iter()
+                                .filter(|meta| live_ids.contains(&meta.0))
+                                .collect();
                             // Carry `.tivf` coverage over to the repacked outputs (`TRA-79`). Lock
                             // order matches the other callers: `inner.write()` -> `indexes.write()`.
                             let new_ids: Vec<u64> =
-                                new_tier_metas.iter().map(|meta| meta.0).collect();
+                                published_metas.iter().map(|meta| meta.0).collect();
                             propagate_ivf_coverage_across_compaction(
                                 &guard,
                                 &replaced_ids,
@@ -5867,8 +5879,10 @@ impl TrajectDb {
                             for old_id in replaced_ids {
                                 guard.tier_manager.records.remove(&old_id);
                             }
+                            output_segments_created = published_metas.len().min(out_cnt);
+                            tenant_pure_segments_created = pure_cnt.min(output_segments_created);
                             for (sid, fname, min_ns, max_ns, size_bytes, row_count) in
-                                new_tier_metas
+                                published_metas
                             {
                                 guard.tier_manager.register_hot_segment(
                                     sid, fname, min_ns, max_ns, size_bytes, row_count,
@@ -5876,8 +5890,6 @@ impl TrajectDb {
                             }
                             let _ = guard.tier_manager.save();
                             segments_repacked = in_cnt;
-                            output_segments_created = out_cnt;
-                            tenant_pure_segments_created = pure_cnt;
                             rows_repacked = repacked;
                             guard.data_generation.fetch_add(1, Ordering::Relaxed);
                         }
@@ -28003,7 +28015,7 @@ impl TrajectDb {
                     }
                     Ok(()) => db
                         .columnar
-                        .soft_delete_rows_in_segment(seg_id, &rows)
+                        .soft_delete_lww_superseded_rows_in_segment(seg_id, &rows)
                         .map(|newly| newly > 0),
                 };
                 match tdv_res {

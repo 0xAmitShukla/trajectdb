@@ -18,6 +18,8 @@ mod custom_table_recovery_fail_closed;
 mod e2e_backup_tape_and_query_regressions;
 #[path = "e2e_object_store_timed_publisher.rs"]
 mod e2e_object_store_timed_publisher;
+#[path = "e2e_optimize_spans_under_lww_updates.rs"]
+mod e2e_optimize_spans_under_lww_updates;
 #[path = "e2e_remote_ctseg_mount_round_trips.rs"]
 mod e2e_remote_ctseg_mount_round_trips;
 #[path = "e2e_remote_ctseg_refresh_parallel.rs"]
