@@ -1365,6 +1365,12 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
             "SUM" | "SUM_IF" | "SUMIF" | "SUMORNULL" | "SUMORNULLIF" | "SUMIFORNULL"
             | "SUMKAHAN" | "SUMKAHANIF" | "SUMARRAY" | "SUMMERGE" => {
                 match args.first().and_then(|a| infer_expr_ch_type(a, column_type)) {
+                    Some(ref t) if unsigned_int_bits(t).is_some_and(|b| b >= 128) => {
+                        Some(unwrap_ch_type_wrappers(t).0.to_string())
+                    }
+                    Some(ref t) if signed_int_bits(t).is_some_and(|b| b >= 128) => {
+                        Some(unwrap_ch_type_wrappers(t).0.to_string())
+                    }
                     Some(ref t) if is_unsigned_int_ch_type(t) => Some("UInt64".into()),
                     Some(ref t) if is_signed_int_ch_type(t) => Some("Int64".into()),
                     _ => Some("Float64".into()),
@@ -1445,6 +1451,7 @@ fn infer_expr_ch_type(expr: &Expr, column_type: &dyn Fn(&str) -> Option<String>)
                 Some("String".into())
             }
             "MIN" | "MAX" | "MINIF" | "MIN_IF" | "MAXIF" | "MAX_IF" | "MINORNULL" | "MAXORNULL"
+            | "MINORNULLIF" | "MINIFORNULL" | "MAXORNULLIF" | "MAXIFORNULL"
             | "MINMERGE" | "MAXMERGE" | "ARGMAX" | "ARG_MAX" | "ARGMIN" | "ARG_MIN" | "ARGMAXIF"
             | "ARG_MAX_IF" | "ARGMINIF" | "ARG_MIN_IF" | "ARGMAXMERGE" | "ARGMINMERGE" | "ANY"
             | "ANYLAST" | "ANY_LAST" | "ANYHEAVY" | "ANYIF" | "ANY_IF" | "ANYLASTIF"
@@ -1778,6 +1785,15 @@ fn extract_select_column_type_hints(
         };
 
     // Also index columns from JOINed tables so qualified/unqualified source column references work.
+    let mut qual_map: HashMap<String, String> = HashMap::new();
+    if let Some(from_qual) = sel.from_alias.as_deref().or(table_hint.as_deref()) {
+        let qlow = from_qual.to_ascii_lowercase();
+        for (k, v) in &source_map {
+            qual_map
+                .entry(format!("{qlow}.{}", k.to_ascii_lowercase()))
+                .or_insert_with(|| v.clone());
+        }
+    }
     let mut join_map: HashMap<String, String> = HashMap::new();
     for j in &sel.joins {
         if let TableRef::Subquery(ref sub) = j.table {
@@ -1788,17 +1804,34 @@ fn extract_select_column_type_hints(
                 outer_ctes,
                 depth + 1,
             );
+            let jqual = j.alias.as_deref().map(str::to_ascii_lowercase);
             for (k, v) in jh.expr_types {
+                if let Some(ref jq) = jqual {
+                    qual_map
+                        .entry(format!("{jq}.{}", k.to_ascii_lowercase()))
+                        .or_insert_with(|| v.clone());
+                }
                 join_map.entry(k).or_insert(v);
             }
         } else if let Some(jtbl) = resolve_physical_table_name(j.table_raw_name.as_deref(), &j.table) {
+            let jqual = j
+                .alias
+                .as_deref()
+                .unwrap_or(&jtbl)
+                .to_ascii_lowercase();
             if let Some((_, cmap)) = cte_map.get(&jtbl.to_ascii_lowercase()) {
                 for (k, v) in cmap {
+                    qual_map
+                        .entry(format!("{jqual}.{}", k.to_ascii_lowercase()))
+                        .or_insert_with(|| v.clone());
                     join_map.entry(k.clone()).or_insert_with(|| v.clone());
                 }
             } else {
                 let (_, jcols) = lookup_table_schema_columns(db, schema_override, &jtbl);
                 for (k, v) in jcols {
+                    qual_map
+                        .entry(format!("{jqual}.{}", k.to_ascii_lowercase()))
+                        .or_insert_with(|| v.clone());
                     join_map.entry(k).or_insert(v);
                 }
             }
@@ -1806,6 +1839,12 @@ fn extract_select_column_type_hints(
     }
 
     let source_col_ty = |c: &str| -> Option<String> {
+        if let Some((al, bare)) = c.split_once('.') {
+            let key = format!("{}.{}", al.to_ascii_lowercase(), bare.to_ascii_lowercase());
+            if let Some(ty) = qual_map.get(&key) {
+                return Some(ty.clone());
+            }
+        }
         let bare = c.rsplit('.').next().unwrap_or(c);
         let low = bare.to_ascii_lowercase();
         if let Some(ty) = source_map.get(bare).or_else(|| source_map.get(&low)) {
@@ -4819,8 +4858,20 @@ pub(crate) fn execute_statement_inner(
             limit,
             offset,
         } => {
+            let l_branch = if !order_by.is_empty() && !join_exact_int_agg_legacy() {
+                infer_setop_branch_types(db, &left, 0)
+            } else {
+                (Vec::new(), HashMap::new())
+            };
+            let r_branch = if !order_by.is_empty() && !join_exact_int_agg_legacy() {
+                infer_setop_branch_types(db, &right, 0)
+            } else {
+                (Vec::new(), HashMap::new())
+            };
             let lres = execute_statement_inner(db, *left, active_role, session_id, qctx, BindMode::Bound)?;
             let rres = execute_statement_inner(db, *right, active_role, session_id, qctx, BindMode::Bound)?;
+            let lcols = lres.columns.clone();
+            let rcols = rres.columns.clone();
             let cols = if !lres.columns.is_empty() {
                 lres.columns
             } else {
@@ -4876,13 +4927,80 @@ pub(crate) fn execute_statement_inner(
                         validate_constant_regexes_in_expr(e)?;
                     }
                 }
-                let eval_ctx = EvalContext {
+                let (col_wide_flags, merged_col_types) = if join_exact_int_agg_legacy() {
+                    (vec![None; cols.len()], HashMap::new())
+                } else {
+                    let mut flags = Vec::with_capacity(cols.len());
+                    let mut cmap = HashMap::new();
+                    for (i, cname) in cols.iter().enumerate() {
+                        let lt = l_branch
+                            .0
+                            .get(i)
+                            .and_then(Option::as_ref)
+                            .or_else(|| {
+                                lcols
+                                    .get(i)
+                                    .and_then(|c| l_branch.1.get(&c.to_ascii_lowercase()))
+                            });
+                        let rt = r_branch
+                            .0
+                            .get(i)
+                            .and_then(Option::as_ref)
+                            .or_else(|| {
+                                rcols
+                                    .get(i)
+                                    .and_then(|c| r_branch.1.get(&c.to_ascii_lowercase()))
+                            });
+                        let merged = merge_setop_col_type(lt, rt);
+                        let wide = match merged.as_ref() {
+                            Some(SetOpMergedType::WideInt(
+                                CustomColType::UInt64 | CustomColType::UInt128,
+                            )) => Some(true),
+                            Some(
+                                SetOpMergedType::WideInt(CustomColType::Int128)
+                                | SetOpMergedType::WideFloat,
+                            ) => Some(false),
+                            _ => None,
+                        };
+                        if let Some(SetOpMergedType::WideInt(ty)) = merged {
+                            cmap.insert(cname.to_ascii_lowercase(), ty);
+                        }
+                        flags.push(wide);
+                    }
+                    (flags, cmap)
+                };
+                let mut eval_ctx = EvalContext {
                     dictionaries: Some(Arc::clone(db.dictionaries())),
                     db: Some(db.clone()),
                     active_role: active_role.map(str::to_string),
                     normalize_otel_trace_id: false,
                     ..EvalContext::default()
                 };
+                if !merged_col_types.is_empty() {
+                    eval_ctx.bind_subscript_types_map(&merged_col_types, None);
+                }
+                let ob_wide_flags: Vec<Option<bool>> = order_by
+                    .iter()
+                    .map(|ob| {
+                        if join_exact_int_agg_legacy() {
+                            return None;
+                        }
+                        if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
+                            && *ord >= 1
+                        {
+                            return col_wide_flags.get((*ord - 1) as usize).copied().flatten();
+                        }
+                        if let Some(pos) = cols
+                            .iter()
+                            .position(|c| c == &ob.column || c.eq_ignore_ascii_case(&ob.column))
+                        {
+                            return col_wide_flags.get(pos).copied().flatten();
+                        }
+                        ob.expr
+                            .as_ref()
+                            .and_then(|e| expr_wide_int_sort_unsigned(e, &eval_ctx))
+                    })
+                    .collect();
                 let eval_setop_ob = |ob: &OrderByItem, row: &[JsonValue]| -> JsonValue {
                     if let Some(Expr::Literal(Literal::Int(ord))) = &ob.expr
                         && *ord >= 1
@@ -4918,8 +5036,16 @@ pub(crate) fn execute_statement_inner(
                     keyed.push((keys, r));
                 }
                 keyed.sort_by(|(ka, _), (kb, _)| {
-                    for ((va, vb), ob) in ka.iter().zip(kb.iter()).zip(order_by.iter()) {
-                        let ord = compare_json_ordered(va, vb, ob.desc, ob.nulls_first);
+                    for (((va, vb), ob), &wide_unsigned) in
+                        ka.iter().zip(kb.iter()).zip(order_by.iter()).zip(&ob_wide_flags)
+                    {
+                        let ord = compare_json_ordered_maybe_wide(
+                            va,
+                            vb,
+                            ob.desc,
+                            ob.nulls_first,
+                            wide_unsigned,
+                        );
                         if ord != Ordering::Equal {
                             return ord;
                         }
@@ -17698,12 +17824,14 @@ fn infer_select_subscript_types(
                         }
                         continue;
                     }
+                    let out_name = alias
+                        .clone()
+                        .unwrap_or_else(|| default_expr_name(expr))
+                        .to_ascii_lowercase();
                     if let Some(ty) = resolve_subscript_expr_type(expr, &tmp_ctx) {
-                        let out_name = alias
-                            .clone()
-                            .unwrap_or_else(|| default_expr_name(expr))
-                            .to_ascii_lowercase();
                         out.insert(out_name, ty);
+                    } else if !join_exact_int_agg_legacy() {
+                        out.remove(&out_name);
                     }
                 }
             }
@@ -36969,7 +37097,7 @@ fn finish_select(
 
     let has_window = stmt_has_window(&stmt);
     if has_window && !has_agg {
-        compute_window_columns(&stmt, &mut filtered, ctx, qctx)?;
+        compute_window_columns(&stmt, &mut filtered, ctx, qctx, false)?;
     }
 
     let (columns, mut result_rows): (Vec<String>, Vec<ProjectedRow>) =
@@ -36980,7 +37108,7 @@ fn finish_select(
                     .iter_mut()
                     .map(|(_, _, sa)| std::mem::take(sa))
                     .collect();
-                compute_window_columns(&stmt, &mut sort_envs, ctx, qctx)?;
+                compute_window_columns(&stmt, &mut sort_envs, ctx, qctx, true)?;
                 // Map projection items back to exact positional column slots.
                 let mut win_proj_slots: Vec<(usize, &Expr, String, bool)> = Vec::new();
                 let mut col_cursor = 0usize;
@@ -38175,6 +38303,36 @@ fn resolve_subscript_expr_type(expr: &Expr, ctx: &EvalContext) -> Option<CustomC
                 .cloned()
         }
         Expr::Cast { target_type, .. } => CustomColType::parse_ch_type(target_type).ok(),
+        Expr::Function { name, args }
+            if !join_exact_int_agg_legacy()
+                && matches!(
+                    name.to_ascii_uppercase().as_str(),
+                    "SUM"
+                        | "SUM_DISTINCT"
+                        | "SUM_DISTINCT_IF"
+                        | "SUMORNULL"
+                        | "SUMIF"
+                        | "SUM_IF"
+                        | "SUMORNULLIF"
+                        | "SUMIFORNULL"
+                        | "MIN"
+                        | "MINORNULL"
+                        | "MINIF"
+                        | "MIN_IF"
+                        | "MAX"
+                        | "MAXORNULL"
+                        | "MAXIF"
+                        | "MAX_IF"
+                ) =>
+        {
+            let base = resolve_subscript_expr_type(args.first()?, ctx)?;
+            match unwrap_custom_col_type(&base) {
+                CustomColType::UInt64 => Some(CustomColType::UInt64),
+                CustomColType::UInt128 => Some(CustomColType::UInt128),
+                CustomColType::Int128 => Some(CustomColType::Int128),
+                _ => None,
+            }
+        }
         Expr::Function { name, args } if name == "ARRAYELEMENT" && args.len() == 2 => {
             let parent = resolve_subscript_expr_type(&args[0], ctx)?;
             match unwrap_custom_col_type(&parent) {
@@ -45258,69 +45416,397 @@ fn compare_json_ordered(
     }
 }
 
-/// Exact integer `i128` summation accumulator, promoting to `f64` only on float inputs.
+/// Uses exact wide-integer ordering only when `wide_unsigned` is `Some(unsigned)` (gated off
+/// below `LEVEL_JOIN_EXACT_INT_AGG`). Otherwise preserves the default `compare_json_total` order.
+#[inline]
+fn compare_json_ordered_maybe_wide(
+    a: &JsonValue,
+    b: &JsonValue,
+    desc: bool,
+    nulls_first: Option<bool>,
+    wide_unsigned: Option<bool>,
+) -> Ordering {
+    match wide_unsigned {
+        Some(unsigned) => crate::query::spill::compare_json_ordered_wide(
+            a,
+            b,
+            desc,
+            nulls_first,
+            Some(unsigned),
+        ),
+        None => compare_json_ordered(a, b, desc, nulls_first),
+    }
+}
+
+/// `true` while applying a replicated log entry below [`LEVEL_JOIN_EXACT_INT_AGG`], so
+/// committed DML statements (`INSERT INTO ... SELECT ... JOIN ...`) keep the earlier `Float64`
+/// JOIN aggregate behavior across rolling upgrades.
+#[inline]
+fn join_exact_int_agg_legacy() -> bool {
+    crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_JOIN_EXACT_INT_AGG,
+    )
+}
+
+#[inline]
+fn expr_declared_int_col_type(expr: &Expr, ctx: &EvalContext) -> Option<CustomColType> {
+    let Expr::Column(c) = expr else {
+        return None;
+    };
+    let types = ctx
+        .extras
+        .as_deref()
+        .and_then(|e| e.subscript_column_types.as_deref())?;
+    let low = c.to_ascii_lowercase();
+    let ty = types.get(&low).or_else(|| {
+        let bare = low.rsplit('.').next().unwrap_or(&low);
+        types.get(bare)
+    })?;
+    let base = unwrap_custom_col_type(ty);
+    match base {
+        CustomColType::Int8
+        | CustomColType::Int16
+        | CustomColType::Int32
+        | CustomColType::Int64
+        | CustomColType::Int128
+        | CustomColType::UInt8
+        | CustomColType::UInt16
+        | CustomColType::UInt32
+        | CustomColType::UInt64
+        | CustomColType::UInt128 => Some(base.clone()),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_wide_int_col_type(ty: Option<&CustomColType>) -> bool {
+    matches!(
+        ty,
+        Some(CustomColType::UInt64 | CustomColType::Int128 | CustomColType::UInt128)
+    )
+}
+
+#[inline]
+fn exact_i128_div_to_f64(sum: i128, count: u64) -> f64 {
+    let mag = exact_u128_div_to_f64(sum.unsigned_abs(), count);
+    if sum < 0 { -mag } else { mag }
+}
+
+/// Correctly rounded (IEEE-754 round-to-nearest-even) conversion of `sum / count` to `f64`,
+/// without pre-rounding the integer quotient.
+#[inline]
+fn exact_u128_div_to_f64(sum: u128, count: u64) -> f64 {
+    if sum == 0 {
+        return 0.0;
+    }
+    let cnt = u128::from(count);
+    let mut q = sum / cnt;
+    let mut r = sum % cnt;
+    let mut sig: u64;
+    let mut exp: i32;
+    let mut round_up = false;
+    if q >= (1u128 << 53) {
+        let bits = 128 - q.leading_zeros();
+        let shift = bits - 53;
+        sig = (q >> shift) as u64;
+        let lost_mask = (1u128 << shift) - 1;
+        let lost = q & lost_mask;
+        let half = 1u128 << (shift - 1);
+        let sticky = r != 0 || (lost & (half - 1)) != 0;
+        if (lost & half) != 0 && (sticky || (sig & 1) == 1) {
+            round_up = true;
+        }
+        exp = shift as i32;
+    } else {
+        let mut e = 0i32;
+        if q == 0 {
+            loop {
+                r <<= 1;
+                e -= 1;
+                if r >= cnt {
+                    r -= cnt;
+                    q = 1;
+                    break;
+                }
+            }
+        }
+        let q_bits = 128 - q.leading_zeros();
+        let extra = 53 - q_bits;
+        sig = q as u64;
+        for _ in 0..extra {
+            r <<= 1;
+            sig <<= 1;
+            if r >= cnt {
+                r -= cnt;
+                sig |= 1;
+            }
+        }
+        exp = e - extra as i32;
+        let cmp = r.cmp(&(cnt - r));
+        if cmp == Ordering::Greater || (cmp == Ordering::Equal && (sig & 1) == 1) {
+            round_up = true;
+        }
+    }
+    if round_up {
+        sig += 1;
+        if sig == (1u64 << 53) {
+            sig >>= 1;
+            exp += 1;
+        }
+    }
+    let biased_exp = (exp + 52 + 1023) as u64;
+    f64::from_bits((biased_exp << 52) | (sig & ((1u64 << 52) - 1)))
+}
+
+#[inline]
+fn compare_wide_int_json(a: &JsonValue, b: &JsonValue, unsigned: bool) -> Ordering {
+    crate::query::spill::compare_wide_int_json(a, b, unsigned)
+}
+
+/// Exact integer `i128`/`u128` summation and average accumulator, promoting to `f64` only on
+/// float inputs or 128-bit overflow.
 #[derive(Default)]
 struct ExactSumAcc {
     int_sum: i128,
+    uint_sum: u128,
+    use_uint: bool,
     float_sum: f64,
     has_float: bool,
+    has_wide_int: bool,
     any: bool,
+    count: u64,
 }
 
 impl ExactSumAcc {
     #[inline]
-    fn add(&mut self, v: &JsonValue) {
-        match v {
-            JsonValue::Int(i) => {
-                self.any = true;
-                if self.has_float {
-                    self.float_sum += *i as f64;
+    fn add_i128(&mut self, v: i128) {
+        self.any = true;
+        self.count += 1;
+        if self.has_float {
+            self.float_sum += v as f64;
+            return;
+        }
+        if self.use_uint {
+            if v >= 0 {
+                if let Some(s) = self.uint_sum.checked_add(v as u128) {
+                    self.uint_sum = s;
                 } else {
-                    self.int_sum += *i as i128;
-                }
-            }
-            JsonValue::Float(f) => {
-                self.any = true;
-                if !self.has_float {
-                    self.float_sum = self.int_sum as f64;
+                    self.float_sum = (self.uint_sum as f64) + (v as f64);
                     self.has_float = true;
                 }
-                self.float_sum += *f;
-            }
-            JsonValue::Bool(b) => {
-                self.any = true;
-                let iv = i128::from(*b);
-                if self.has_float {
-                    self.float_sum += iv as f64;
+            } else {
+                let mag = v.unsigned_abs();
+                if self.uint_sum >= mag {
+                    self.uint_sum -= mag;
+                    if let Ok(iv) = i128::try_from(self.uint_sum) {
+                        self.int_sum = iv;
+                        self.use_uint = false;
+                    }
                 } else {
-                    self.int_sum += iv;
+                    let diff = mag - self.uint_sum;
+                    self.int_sum = if diff == (i128::MAX as u128) + 1 {
+                        i128::MIN
+                    } else {
+                        -(diff as i128)
+                    };
+                    self.use_uint = false;
+                }
+            }
+            return;
+        }
+        if let Some(s) = self.int_sum.checked_add(v) {
+            self.int_sum = s;
+        } else if self.int_sum >= 0 && v >= 0 {
+            if let Some(u) = (self.int_sum as u128).checked_add(v as u128) {
+                self.uint_sum = u;
+                self.use_uint = true;
+            } else {
+                self.float_sum = (self.int_sum as f64) + (v as f64);
+                self.has_float = true;
+            }
+        } else {
+            self.float_sum = (self.int_sum as f64) + (v as f64);
+            self.has_float = true;
+        }
+    }
+
+    #[inline]
+    fn add_u128(&mut self, v: u128) {
+        if let Ok(iv) = i128::try_from(v) {
+            self.add_i128(iv);
+            return;
+        }
+        self.any = true;
+        self.count += 1;
+        if self.has_float {
+            self.float_sum += v as f64;
+            return;
+        }
+        if !self.use_uint {
+            if self.int_sum >= 0 {
+                self.uint_sum = self.int_sum as u128;
+                self.use_uint = true;
+            } else {
+                let mag = self.int_sum.unsigned_abs();
+                let diff = v - mag;
+                if let Ok(iv) = i128::try_from(diff) {
+                    self.int_sum = iv;
+                } else {
+                    self.uint_sum = diff;
+                    self.use_uint = true;
+                }
+                return;
+            }
+        }
+        if let Some(s) = self.uint_sum.checked_add(v) {
+            self.uint_sum = s;
+        } else {
+            self.float_sum = (self.uint_sum as f64) + (v as f64);
+            self.has_float = true;
+        }
+    }
+
+    #[inline]
+    fn add_float(&mut self, f: f64) {
+        self.any = true;
+        self.count += 1;
+        if !self.has_float {
+            self.float_sum = if self.use_uint {
+                self.uint_sum as f64
+            } else {
+                self.int_sum as f64
+            };
+            self.has_float = true;
+        }
+        self.float_sum += f;
+    }
+
+    #[inline]
+    fn add(&mut self, v: &JsonValue) {
+        self.add_typed(v, None);
+    }
+
+    #[inline]
+    fn add_typed(&mut self, v: &JsonValue, declared_ty: Option<&CustomColType>) {
+        match v {
+            JsonValue::Int(i) => self.add_i128(i128::from(*i)),
+            JsonValue::Float(f) => self.add_float(*f),
+            JsonValue::Bool(b) => self.add_i128(i128::from(*b)),
+            JsonValue::String(s) if is_wide_int_col_type(declared_ty) => {
+                let t = s.trim();
+                if matches!(
+                    declared_ty,
+                    Some(CustomColType::UInt64 | CustomColType::UInt128)
+                ) {
+                    if let Ok(u) = t.parse::<u128>() {
+                        if u > i64::MAX as u128 {
+                            self.has_wide_int = true;
+                        }
+                        self.add_u128(u);
+                        return;
+                    }
+                } else if let Ok(iv) = t.parse::<i128>() {
+                    if i64::try_from(iv).is_err() {
+                        self.has_wide_int = true;
+                    }
+                    self.add_i128(iv);
+                    return;
+                }
+                if let Some(f) = v.as_f64() {
+                    self.add_float(f);
                 }
             }
             _ => {
                 if let Some(f) = v.as_f64() {
-                    self.any = true;
-                    if !self.has_float {
-                        self.float_sum = self.int_sum as f64;
-                        self.has_float = true;
-                    }
-                    self.float_sum += f;
+                    self.add_float(f);
                 }
             }
         }
     }
 
     #[inline]
+    fn to_spill(&self) -> crate::query::spill::SpillExactSum {
+        crate::query::spill::SpillExactSum {
+            int_sum: self.int_sum,
+            uint_sum: self.uint_sum,
+            use_uint: self.use_uint,
+            float_sum: self.float_sum,
+            has_float: self.has_float,
+            has_wide_int: self.has_wide_int,
+            any: self.any,
+            count: self.count,
+        }
+    }
+
+    #[inline]
+    fn from_spill(s: crate::query::spill::SpillExactSum) -> Self {
+        Self {
+            int_sum: s.int_sum,
+            uint_sum: s.uint_sum,
+            use_uint: s.use_uint,
+            float_sum: s.float_sum,
+            has_float: s.has_float,
+            has_wide_int: s.has_wide_int,
+            any: s.any,
+            count: s.count,
+        }
+    }
+
+    #[inline]
     fn finish(&self) -> JsonValue {
+        self.finish_typed(None)
+    }
+
+    #[inline]
+    fn finish_typed(&self, declared_ty: Option<&CustomColType>) -> JsonValue {
         if !self.any {
-            JsonValue::Null
-        } else if !self.has_float {
-            if self.int_sum >= i64::MIN as i128 && self.int_sum <= i64::MAX as i128 {
-                JsonValue::Int(self.int_sum as i64)
+            return JsonValue::Null;
+        }
+        if self.has_float {
+            return JsonValue::Float(self.float_sum);
+        }
+        if self.use_uint {
+            if self.uint_sum <= i64::MAX as u128 {
+                JsonValue::Int(self.uint_sum as i64)
+            } else if (matches!(declared_ty, Some(CustomColType::UInt64))
+                && self.uint_sum <= u64::MAX as u128)
+                || matches!(
+                    declared_ty,
+                    Some(CustomColType::Int128 | CustomColType::UInt128)
+                )
+                || self.has_wide_int
+            {
+                JsonValue::String(self.uint_sum.to_string())
             } else {
-                JsonValue::Float(self.int_sum as f64)
+                JsonValue::Float(self.uint_sum as f64)
             }
+        } else if let Ok(i) = i64::try_from(self.int_sum) {
+            JsonValue::Int(i)
+        } else if (matches!(declared_ty, Some(CustomColType::UInt64))
+            && self.int_sum >= 0
+            && self.int_sum <= u64::MAX as i128)
+            || matches!(
+                declared_ty,
+                Some(CustomColType::Int128 | CustomColType::UInt128)
+            )
+            || self.has_wide_int
+        {
+            JsonValue::String(self.int_sum.to_string())
         } else {
-            JsonValue::Float(self.float_sum)
+            JsonValue::Float(self.int_sum as f64)
+        }
+    }
+
+    #[inline]
+    fn finish_avg(&self) -> JsonValue {
+        if self.count == 0 {
+            JsonValue::Null
+        } else if self.has_float {
+            JsonValue::Float(self.float_sum / self.count as f64)
+        } else if self.use_uint {
+            JsonValue::Float(exact_u128_div_to_f64(self.uint_sum, self.count))
+        } else {
+            JsonValue::Float(exact_i128_div_to_f64(self.int_sum, self.count))
         }
     }
 }
@@ -47341,6 +47827,347 @@ fn execute_projection_with_source(
 /// charged to its memory budget, cancellation, the deadline and the budget are checked every
 /// 1,024 rows while the keys are evaluated, and the charge is released after the sort. A
 /// comparator cannot return an error, so the sort itself does not check.
+#[derive(Clone)]
+enum SetOpMergedType {
+    WideInt(CustomColType),
+    NarrowInt { signed: bool },
+    Float,
+    WideFloat,
+}
+
+fn setop_merged_from_col_type(ty: &CustomColType) -> Option<SetOpMergedType> {
+    match unwrap_custom_col_type(ty) {
+        CustomColType::Int8
+        | CustomColType::Int16
+        | CustomColType::Int32
+        | CustomColType::Int64 => Some(SetOpMergedType::NarrowInt { signed: true }),
+        CustomColType::UInt8 | CustomColType::UInt16 | CustomColType::UInt32 => {
+            Some(SetOpMergedType::NarrowInt { signed: false })
+        }
+        t @ (CustomColType::UInt64 | CustomColType::UInt128 | CustomColType::Int128) => {
+            Some(SetOpMergedType::WideInt(t.clone()))
+        }
+        CustomColType::Float32 | CustomColType::Float64 => Some(SetOpMergedType::Float),
+        _ => None,
+    }
+}
+
+fn merge_setop_col_type(
+    a: Option<&SetOpMergedType>,
+    b: Option<&SetOpMergedType>,
+) -> Option<SetOpMergedType> {
+    use SetOpMergedType::{Float, NarrowInt, WideFloat, WideInt};
+    match (a?, b?) {
+        (WideFloat, _) | (_, WideFloat) => Some(WideFloat),
+        (Float, WideInt(_)) | (WideInt(_), Float) => Some(WideFloat),
+        (Float, Float | NarrowInt { .. }) | (NarrowInt { .. }, Float) => Some(Float),
+        (WideInt(ta), WideInt(tb)) => {
+            if matches!(ta, CustomColType::Int128) || matches!(tb, CustomColType::Int128) {
+                Some(WideInt(CustomColType::Int128))
+            } else if matches!(ta, CustomColType::UInt128) || matches!(tb, CustomColType::UInt128) {
+                Some(WideInt(CustomColType::UInt128))
+            } else {
+                Some(WideInt(CustomColType::UInt64))
+            }
+        }
+        (WideInt(tw), NarrowInt { signed }) | (NarrowInt { signed }, WideInt(tw)) => {
+            if *signed || matches!(tw, CustomColType::Int128) {
+                Some(WideInt(CustomColType::Int128))
+            } else {
+                Some(WideInt(tw.clone()))
+            }
+        }
+        (NarrowInt { signed: sa }, NarrowInt { signed: sb }) => {
+            Some(NarrowInt { signed: *sa || *sb })
+        }
+    }
+}
+
+fn infer_setop_scalar_expr_type(expr: &Expr) -> Option<CustomColType> {
+    match expr {
+        Expr::Literal(Literal::Int(_)) => Some(CustomColType::Int64),
+        Expr::Literal(Literal::Float(_)) => Some(CustomColType::Float64),
+        Expr::Literal(Literal::Str(_)) => Some(CustomColType::String),
+        Expr::Literal(Literal::Bool(_)) => Some(CustomColType::Bool),
+        Expr::Cast { target_type, .. } => CustomColType::parse_ch_type(target_type)
+            .ok()
+            .map(|t| unwrap_custom_col_type(&t).clone()),
+        Expr::Function { name, .. } => match name.to_ascii_uppercase().as_str() {
+            "COUNT" | "COUNTIF" | "COUNT_IF" | "COUNTDISTINCT" | "UNIQ" | "UNIQEXACT"
+            | "UNIQCOMBINED" | "UNIQHLL12" => Some(CustomColType::UInt64),
+            "TOSTRING" | "FORMAT" | "CONCAT" | "LOWER" | "UPPER" | "SUBSTR" | "SUBSTRING" => {
+                Some(CustomColType::String)
+            }
+            "TOINT64" | "TOINT64ORZERO" | "TOINT64ORNULL" => Some(CustomColType::Int64),
+            "TOUINT64" | "TOUINT64ORZERO" | "TOUINT64ORNULL" => Some(CustomColType::UInt64),
+            "TOINT128" | "TOINT128ORZERO" | "TOINT128ORNULL" => Some(CustomColType::Int128),
+            "TOUINT128" | "TOUINT128ORZERO" | "TOUINT128ORNULL" => Some(CustomColType::UInt128),
+            "TOFLOAT64" | "TOFLOAT32" => Some(CustomColType::Float64),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_select_wildcard_item(item: &SelectItem) -> bool {
+    match item {
+        SelectItem::Wildcard => true,
+        SelectItem::Expr {
+            expr: Expr::Column(c),
+            alias: None,
+        } => c == "*" || c.ends_with(".*"),
+        SelectItem::Expr {
+            expr: Expr::Function { name, .. },
+            alias: None,
+        } => name == "__WILDCARD_EXCEPT__",
+        _ => false,
+    }
+}
+
+fn infer_setop_branch_types(
+    db: &TrajectDb,
+    stmt: &Statement,
+    depth: usize,
+) -> (
+    Vec<Option<SetOpMergedType>>,
+    HashMap<String, SetOpMergedType>,
+) {
+    if depth > 16 {
+        return (Vec::new(), HashMap::new());
+    }
+    match stmt {
+        Statement::SetOp { left, right, .. } => {
+            let (lp, lm) = infer_setop_branch_types(db, left, depth + 1);
+            let (rp, rm) = infer_setop_branch_types(db, right, depth + 1);
+            let pos = if !lp.is_empty() && !rp.is_empty() {
+                let n = lp.len().max(rp.len());
+                (0..n)
+                    .map(|i| {
+                        merge_setop_col_type(
+                            lp.get(i).and_then(Option::as_ref),
+                            rp.get(i).and_then(Option::as_ref),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut map = HashMap::new();
+            for (k, lv) in &lm {
+                if let Some(rv) = rm.get(k)
+                    && let Some(m) = merge_setop_col_type(Some(lv), Some(rv))
+                {
+                    map.insert(k.clone(), m);
+                }
+            }
+            (pos, map)
+        }
+        Statement::Select(sel) => {
+            let empty_ctes = CteMap::new();
+            let raw_map = infer_select_subscript_types(db, sel, &empty_ctes, 0);
+            let map: HashMap<String, SetOpMergedType> = raw_map
+                .iter()
+                .filter_map(|(k, v)| setop_merged_from_col_type(v).map(|m| (k.clone(), m)))
+                .collect();
+            let mut pos = Vec::with_capacity(sel.projections.len());
+            let mut has_wildcard = false;
+            for p in &sel.projections {
+                if is_select_wildcard_item(p) {
+                    has_wildcard = true;
+                    break;
+                }
+                if let SelectItem::Expr { expr, alias } = p {
+                    let name = alias
+                        .clone()
+                        .unwrap_or_else(|| default_expr_name(expr))
+                        .to_ascii_lowercase();
+                    let ty = map.get(&name).cloned().or_else(|| {
+                        infer_setop_scalar_expr_type(expr)
+                            .and_then(|t| setop_merged_from_col_type(&t))
+                    });
+                    pos.push(ty);
+                }
+            }
+            if has_wildcard {
+                pos.clear();
+            }
+            (pos, map)
+        }
+        _ => (Vec::new(), HashMap::new()),
+    }
+}
+
+fn expr_wide_int_sort_unsigned(expr: &Expr, ctx: &EvalContext) -> Option<bool> {
+    match expr {
+        Expr::Column(_) => match expr_declared_int_col_type(expr, ctx) {
+            Some(CustomColType::UInt64 | CustomColType::UInt128) => Some(true),
+            Some(CustomColType::Int128) => Some(false),
+            _ => None,
+        },
+        Expr::Function { name, args } => {
+            let up = name.to_ascii_uppercase();
+            match up.as_str() {
+                "SUM" | "SUM_DISTINCT" | "SUM_DISTINCT_IF" | "SUMORNULL" | "SUMIF" | "SUM_IF"
+                | "SUMORNULLIF" | "SUMIFORNULL" | "MIN" | "MINORNULL" | "MINIF" | "MIN_IF"
+                | "MAX" | "MAXORNULL" | "MAXIF" | "MAX_IF" => {
+                    let arg = args.first()?;
+                    match expr_declared_int_col_type(arg, ctx) {
+                        Some(CustomColType::UInt64 | CustomColType::UInt128) => Some(true),
+                        Some(CustomColType::Int128) => Some(false),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        Expr::Cast { target_type, .. } => match CustomColType::parse_ch_type(target_type)
+            .ok()
+            .as_ref()
+            .map(unwrap_custom_col_type)
+        {
+            Some(CustomColType::UInt64 | CustomColType::UInt128) => Some(true),
+            Some(CustomColType::Int128) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn order_by_wide_int_unsigned(
+    ob: &OrderByItem,
+    columns: &[String],
+    projections: &[SelectItem],
+    ctx: &EvalContext,
+    source_has_exact: Option<&dyn Fn(&str) -> bool>,
+) -> Option<bool> {
+    if let Some(Expr::Literal(Literal::Int(pos))) = &ob.expr
+        && *pos >= 1
+    {
+        let target_idx = (*pos - 1) as usize;
+        let wildcard_count = projections
+            .iter()
+            .filter(|p| is_select_wildcard_item(p))
+            .count();
+        let explicit_count = projections.len().saturating_sub(wildcard_count);
+        if wildcard_count > 1 || (wildcard_count == 1 && columns.len() < explicit_count) {
+            return None;
+        }
+        let mut col_cursor = 0usize;
+        for item in projections {
+            if is_select_wildcard_item(item) {
+                let span = columns.len().saturating_sub(explicit_count);
+                if target_idx < col_cursor + span {
+                    let cname = columns.get(target_idx)?;
+                    let lookup = match item {
+                        SelectItem::Expr {
+                            expr: Expr::Column(c),
+                            alias: None,
+                        } if !cname.contains('.') => c
+                            .strip_suffix(".*")
+                            .map(|prefix| format!("{prefix}.{cname}"))
+                            .unwrap_or_else(|| cname.clone()),
+                        _ => cname.clone(),
+                    };
+                    return expr_wide_int_sort_unsigned(&Expr::Column(lookup), ctx);
+                }
+                col_cursor += span;
+            } else if let SelectItem::Expr { expr, alias } = item {
+                if col_cursor == target_idx {
+                    if wildcard_count == 1
+                        && let Some(cname) = columns.get(target_idx)
+                    {
+                        let expected = alias
+                            .clone()
+                            .unwrap_or_else(|| default_expr_name(expr));
+                        let expected_bare = expected.rsplit('.').next().unwrap_or(&expected);
+                        let cname_bare = cname.rsplit('.').next().unwrap_or(cname);
+                        if !expected.eq_ignore_ascii_case(cname)
+                            && !expected_bare.eq_ignore_ascii_case(cname_bare)
+                            && !mv_expr_col_name(expr).eq_ignore_ascii_case(cname)
+                        {
+                            return None;
+                        }
+                    }
+                    return expr_wide_int_sort_unsigned(expr, ctx);
+                }
+                col_cursor += 1;
+            }
+        }
+        return None;
+    }
+    // Match `eval_order_key` precedence:
+    // 1. Projected exact (alias then unaliased)
+    // 2. Source exact
+    // 3. Projected case-insensitive (alias then unaliased)
+    for item in projections {
+        if let SelectItem::Expr {
+            expr: pe,
+            alias: Some(a),
+        } = item
+            && a == &ob.column
+        {
+            return expr_wide_int_sort_unsigned(pe, ctx);
+        }
+    }
+    for item in projections {
+        if let SelectItem::Expr {
+            expr: pe,
+            alias: None,
+        } = item
+            && (default_expr_name(pe) == ob.column || mv_expr_col_name(pe) == ob.column)
+        {
+            return expr_wide_int_sort_unsigned(pe, ctx);
+        }
+    }
+    if let Some(has_exact) = source_has_exact
+        && has_exact(&ob.column)
+    {
+        return match &ob.expr {
+            None | Some(Expr::Column(_)) => {
+                expr_wide_int_sort_unsigned(&Expr::Column(ob.column.clone()), ctx)
+            }
+            Some(expr) => expr_wide_int_sort_unsigned(expr, ctx),
+        };
+    }
+    for item in projections {
+        if let SelectItem::Expr {
+            expr: pe,
+            alias: Some(a),
+        } = item
+            && a.eq_ignore_ascii_case(&ob.column)
+        {
+            return expr_wide_int_sort_unsigned(pe, ctx);
+        }
+    }
+    for item in projections {
+        if let SelectItem::Expr {
+            expr: pe,
+            alias: None,
+        } = item
+            && (default_expr_name(pe).eq_ignore_ascii_case(&ob.column)
+                || mv_expr_col_name(pe).eq_ignore_ascii_case(&ob.column))
+        {
+            return expr_wide_int_sort_unsigned(pe, ctx);
+        }
+    }
+    if source_has_exact.is_none()
+        && let Some(u) = expr_wide_int_sort_unsigned(&Expr::Column(ob.column.clone()), ctx)
+    {
+        return Some(u);
+    }
+    if let Some(expr) = &ob.expr {
+        for item in projections {
+            if let SelectItem::Expr { expr: pe, .. } = item
+                && pe == expr
+            {
+                return expr_wide_int_sort_unsigned(pe, ctx);
+            }
+        }
+        return expr_wide_int_sort_unsigned(expr, ctx);
+    }
+    None
+}
+
 fn sort_projected_rows(
     rows: Vec<ProjectedRow>,
     order_by: &[OrderByItem],
@@ -47355,6 +48182,17 @@ fn sort_projected_rows(
     if rows.len() < 2 {
         return Ok(rows);
     }
+    let wide_int_flags: Vec<Option<bool>> = if join_exact_int_agg_legacy() {
+        vec![None; order_by.len()]
+    } else {
+        let src_has_exact = |col: &str| rows.iter().any(|(_, _, src)| src.contains_key(col));
+        order_by
+            .iter()
+            .map(|ob| {
+                order_by_wide_int_unsigned(ob, columns, projections, ctx, Some(&src_has_exact))
+            })
+            .collect()
+    };
     // Key bytes evaluated since the last charge, and the bytes charged so far.
     let (mut pending, mut charged) = (0usize, 0usize);
     // Charge `pending` (which also checks the context). On an error, release what was charged.
@@ -47392,8 +48230,15 @@ fn sort_projected_rows(
     }
     charge(&mut pending, &mut charged)?;
     keyed.sort_by(|(ka, _), (kb, _)| {
-        for ((va, vb), ob) in ka.iter().zip(kb).zip(order_by) {
-            let ord = compare_json_ordered(va, vb, ob.desc, ob.nulls_first);
+        for (((va, vb), ob), &wide_unsigned) in ka.iter().zip(kb).zip(order_by).zip(&wide_int_flags)
+        {
+            let ord = compare_json_ordered_maybe_wide(
+                va,
+                vb,
+                ob.desc,
+                ob.nulls_first,
+                wide_unsigned,
+            );
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -48546,30 +49391,66 @@ fn try_execute_spilled_aggregation(
                     SpillAcc::Count(u64::from(!matches!(v, JsonValue::Null)))
                 }
                 GeneralSpillLeaf::CountIf(c) => SpillAcc::Count(u64::from(eval_bool(c, r, ctx))),
-                GeneralSpillLeaf::Sum(e) => match eval_expr(e, r, ctx).as_f64() {
-                    Some(v) => SpillAcc::Sum(v, true),
-                    None => SpillAcc::Sum(0.0, false),
-                },
-                GeneralSpillLeaf::SumIf(e, c, _) => {
-                    if eval_bool(c, r, ctx)
-                        && let Some(v) = eval_expr(e, r, ctx).as_f64()
-                    {
-                        SpillAcc::Sum(v, true)
+                GeneralSpillLeaf::Sum(e) => {
+                    if join_exact_int_agg_legacy() {
+                        match eval_expr(e, r, ctx).as_f64() {
+                            Some(v) => SpillAcc::Sum(v, true),
+                            None => SpillAcc::Sum(0.0, false),
+                        }
                     } else {
-                        SpillAcc::Sum(0.0, false)
+                        let mut acc = ExactSumAcc::default();
+                        let v = eval_expr(e, r, ctx);
+                        acc.add_typed(&v, expr_declared_int_col_type(e, ctx).as_ref());
+                        SpillAcc::ExactSum(acc.to_spill())
                     }
                 }
-                GeneralSpillLeaf::Avg(e) => match eval_expr(e, r, ctx).as_f64() {
-                    Some(v) => SpillAcc::Avg(v, 1),
-                    None => SpillAcc::Avg(0.0, 0),
-                },
-                GeneralSpillLeaf::AvgIf(e, c) => {
-                    if eval_bool(c, r, ctx)
-                        && let Some(v) = eval_expr(e, r, ctx).as_f64()
-                    {
-                        SpillAcc::Avg(v, 1)
+                GeneralSpillLeaf::SumIf(e, c, _) => {
+                    if join_exact_int_agg_legacy() {
+                        if eval_bool(c, r, ctx)
+                            && let Some(v) = eval_expr(e, r, ctx).as_f64()
+                        {
+                            SpillAcc::Sum(v, true)
+                        } else {
+                            SpillAcc::Sum(0.0, false)
+                        }
                     } else {
-                        SpillAcc::Avg(0.0, 0)
+                        let mut acc = ExactSumAcc::default();
+                        if eval_bool(c, r, ctx) {
+                            let v = eval_expr(e, r, ctx);
+                            acc.add_typed(&v, expr_declared_int_col_type(e, ctx).as_ref());
+                        }
+                        SpillAcc::ExactSum(acc.to_spill())
+                    }
+                }
+                GeneralSpillLeaf::Avg(e) => {
+                    if join_exact_int_agg_legacy() {
+                        match eval_expr(e, r, ctx).as_f64() {
+                            Some(v) => SpillAcc::Avg(v, 1),
+                            None => SpillAcc::Avg(0.0, 0),
+                        }
+                    } else {
+                        let mut acc = ExactSumAcc::default();
+                        let v = eval_expr(e, r, ctx);
+                        acc.add_typed(&v, expr_declared_int_col_type(e, ctx).as_ref());
+                        SpillAcc::ExactSum(acc.to_spill())
+                    }
+                }
+                GeneralSpillLeaf::AvgIf(e, c) => {
+                    if join_exact_int_agg_legacy() {
+                        if eval_bool(c, r, ctx)
+                            && let Some(v) = eval_expr(e, r, ctx).as_f64()
+                        {
+                            SpillAcc::Avg(v, 1)
+                        } else {
+                            SpillAcc::Avg(0.0, 0)
+                        }
+                    } else {
+                        let mut acc = ExactSumAcc::default();
+                        if eval_bool(c, r, ctx) {
+                            let v = eval_expr(e, r, ctx);
+                            acc.add_typed(&v, expr_declared_int_col_type(e, ctx).as_ref());
+                        }
+                        SpillAcc::ExactSum(acc.to_spill())
                     }
                 }
                 GeneralSpillLeaf::Min(e) => {
@@ -48579,7 +49460,13 @@ fn try_execute_spilled_aggregation(
                     } else {
                         Some(v)
                     };
-                    SpillAcc::MinJson(opt)
+                    if !join_exact_int_agg_legacy()
+                        && let Some(unsigned) = expr_wide_int_sort_unsigned(e, ctx)
+                    {
+                        SpillAcc::MinWideInt { val: opt, unsigned }
+                    } else {
+                        SpillAcc::MinJson(opt)
+                    }
                 }
                 GeneralSpillLeaf::Max(e) => {
                     let v = eval_expr(e, r, ctx);
@@ -48588,7 +49475,13 @@ fn try_execute_spilled_aggregation(
                     } else {
                         Some(v)
                     };
-                    SpillAcc::MaxJson(opt)
+                    if !join_exact_int_agg_legacy()
+                        && let Some(unsigned) = expr_wide_int_sort_unsigned(e, ctx)
+                    {
+                        SpillAcc::MaxWideInt { val: opt, unsigned }
+                    } else {
+                        SpillAcc::MaxJson(opt)
+                    }
                 }
                 GeneralSpillLeaf::CountDistinct(e) | GeneralSpillLeaf::HllSketch(e) => {
                     let mut h = HllSketch::new();
@@ -48667,6 +49560,20 @@ fn try_execute_spilled_aggregation(
                         JsonValue::Null
                     }
                 }
+                (SpillAcc::ExactSum(s), GeneralSpillLeaf::Sum(e)) => {
+                    ExactSumAcc::from_spill(s).finish_typed(expr_declared_int_col_type(e, ctx).as_ref())
+                }
+                (SpillAcc::ExactSum(s), GeneralSpillLeaf::SumIf(e, _, null_if_empty)) => {
+                    let acc = ExactSumAcc::from_spill(s);
+                    if !acc.any && !*null_if_empty {
+                        JsonValue::Int(0)
+                    } else {
+                        acc.finish_typed(expr_declared_int_col_type(e, ctx).as_ref())
+                    }
+                }
+                (SpillAcc::ExactSum(s), GeneralSpillLeaf::Avg(_) | GeneralSpillLeaf::AvgIf(_, _)) => {
+                    ExactSumAcc::from_spill(s).finish_avg()
+                }
                 (SpillAcc::Avg(s, c), _) => {
                     if c == 0 {
                         JsonValue::Null
@@ -48688,9 +49595,10 @@ fn try_execute_spilled_aggregation(
                         JsonValue::Null
                     }
                 }
-                (SpillAcc::MinJson(v), _) | (SpillAcc::MaxJson(v), _) => {
-                    v.unwrap_or(JsonValue::Null)
-                }
+                (SpillAcc::MinJson(v), _)
+                | (SpillAcc::MaxJson(v), _)
+                | (SpillAcc::MinWideInt { val: v, .. }, _)
+                | (SpillAcc::MaxWideInt { val: v, .. }, _) => v.unwrap_or(JsonValue::Null),
                 (SpillAcc::Hll(h), GeneralSpillLeaf::CountDistinct(_)) => {
                     JsonValue::Int(h.estimate() as i64)
                 }
@@ -49334,22 +50242,34 @@ fn eval_agg_expr(
                 }
             }
             "SUM" | "SUMORNULL" => {
+                let legacy = join_exact_int_agg_legacy();
+                let decl_ty = if legacy {
+                    None
+                } else {
+                    args.first().and_then(|a| expr_declared_int_col_type(a, ctx))
+                };
                 let mut acc = ExactSumAcc::default();
                 if let Some(a) = args.first() {
                     for r in group {
                         let v = eval_expr(a, r, ctx);
                         if !matches!(v, JsonValue::Null) {
-                            acc.add(&v);
+                            acc.add_typed(&v, decl_ty.as_ref());
                         }
                     }
                 }
-                Ok(acc.finish())
+                Ok(acc.finish_typed(decl_ty.as_ref()))
             }
             "SUM_DISTINCT" | "SUM_DISTINCT_IF" => {
                 let is_if = name == "SUM_DISTINCT_IF";
                 if is_if && args.len() < 2 {
                     return Ok(JsonValue::Null);
                 }
+                let legacy = join_exact_int_agg_legacy();
+                let decl_ty = if legacy {
+                    None
+                } else {
+                    args.first().and_then(|a| expr_declared_int_col_type(a, ctx))
+                };
                 let mut seen: HashSet<TypedGroupKey> = HashSet::new();
                 let mut acc = ExactSumAcc::default();
                 if let Some(a) = args.first() {
@@ -49362,42 +50282,63 @@ fn eval_agg_expr(
                             continue;
                         }
                         if seen.insert(to_group_key(&v)) {
-                            acc.add(&v);
+                            acc.add_typed(&v, decl_ty.as_ref());
                         }
                     }
                 }
-                Ok(acc.finish())
+                Ok(acc.finish_typed(decl_ty.as_ref()))
             }
             "AVG_DISTINCT" | "AVG_DISTINCT_IF" => {
                 let is_if = name == "AVG_DISTINCT_IF";
                 if is_if && args.len() < 2 {
                     return Ok(JsonValue::Null);
                 }
+                let legacy = join_exact_int_agg_legacy();
                 let mut seen: HashSet<TypedGroupKey> = HashSet::new();
-                let mut sum = 0.0f64;
-                let mut cnt = 0u64;
-                if let Some(a) = args.first() {
-                    for r in group {
-                        if is_if && !eval_bool(&args[1], r, ctx) {
-                            continue;
-                        }
-                        let v = eval_expr(a, r, ctx);
-                        if matches!(v, JsonValue::Null) {
-                            continue;
-                        }
-                        if let Some(f) = v.as_f64()
-                            && seen.insert(to_group_key(&v))
-                        {
-                            sum += f;
-                            cnt += 1;
+                if legacy {
+                    let mut sum = 0.0f64;
+                    let mut cnt = 0u64;
+                    if let Some(a) = args.first() {
+                        for r in group {
+                            if is_if && !eval_bool(&args[1], r, ctx) {
+                                continue;
+                            }
+                            let v = eval_expr(a, r, ctx);
+                            if matches!(v, JsonValue::Null) {
+                                continue;
+                            }
+                            if let Some(f) = v.as_f64()
+                                && seen.insert(to_group_key(&v))
+                            {
+                                sum += f;
+                                cnt += 1;
+                            }
                         }
                     }
-                }
-                Ok(if cnt == 0 {
-                    JsonValue::Null
+                    Ok(if cnt == 0 {
+                        JsonValue::Null
+                    } else {
+                        JsonValue::Float(sum / cnt as f64)
+                    })
                 } else {
-                    JsonValue::Float(sum / cnt as f64)
-                })
+                    let decl_ty = args.first().and_then(|a| expr_declared_int_col_type(a, ctx));
+                    let mut acc = ExactSumAcc::default();
+                    if let Some(a) = args.first() {
+                        for r in group {
+                            if is_if && !eval_bool(&args[1], r, ctx) {
+                                continue;
+                            }
+                            let v = eval_expr(a, r, ctx);
+                            if matches!(v, JsonValue::Null) {
+                                continue;
+                            }
+                            if seen.insert(to_group_key(&v)) {
+                                acc.add_typed(&v, decl_ty.as_ref());
+                            }
+                        }
+                    }
+                    Ok(acc.finish_avg())
+                }
             }
             "STRING_AGG_DISTINCT" => {
                 let sep = args
@@ -49485,64 +50426,134 @@ fn eval_agg_expr(
                 })
             }
             "AVG" | "AVGORNULL" => {
-                let mut sum = 0.0f64;
-                let mut cnt = 0u64;
-                if let Some(a) = args.first() {
-                    for r in group {
-                        if let Some(v) = eval_expr(a, r, ctx).as_f64() {
-                            sum += v;
-                            cnt += 1;
+                if join_exact_int_agg_legacy() {
+                    let mut sum = 0.0f64;
+                    let mut cnt = 0u64;
+                    if let Some(a) = args.first() {
+                        for r in group {
+                            if let Some(v) = eval_expr(a, r, ctx).as_f64() {
+                                sum += v;
+                                cnt += 1;
+                            }
                         }
                     }
-                }
-                Ok(if cnt == 0 {
-                    JsonValue::Null
+                    Ok(if cnt == 0 {
+                        JsonValue::Null
+                    } else {
+                        JsonValue::Float(sum / cnt as f64)
+                    })
                 } else {
-                    JsonValue::Float(sum / cnt as f64)
-                })
+                    let decl_ty = args.first().and_then(|a| expr_declared_int_col_type(a, ctx));
+                    let mut acc = ExactSumAcc::default();
+                    if let Some(a) = args.first() {
+                        for r in group {
+                            let v = eval_expr(a, r, ctx);
+                            if !matches!(v, JsonValue::Null) {
+                                acc.add_typed(&v, decl_ty.as_ref());
+                            }
+                        }
+                    }
+                    Ok(acc.finish_avg())
+                }
             }
-            "MIN" | "MINORNULL" => Ok(args
-                .first()
-                .and_then(|a| {
-                    group
-                        .iter()
-                        .map(|r| eval_expr(a, r, ctx))
-                        .filter(|v| !matches!(v, JsonValue::Null))
-                        .min_by(compare_json_total)
-                })
-                .unwrap_or(JsonValue::Null)),
-            "MAX" | "MAXORNULL" => Ok(args
-                .first()
-                .and_then(|a| {
-                    group
-                        .iter()
-                        .map(|r| eval_expr(a, r, ctx))
-                        .filter(|v| !matches!(v, JsonValue::Null))
-                        .max_by(compare_json_total)
-                })
-                .unwrap_or(JsonValue::Null)),
+            "MIN" | "MINORNULL" => {
+                let decl_ty = if join_exact_int_agg_legacy() {
+                    None
+                } else {
+                    args.first().and_then(|a| expr_declared_int_col_type(a, ctx))
+                };
+                let wide_unsigned = match decl_ty.as_ref() {
+                    Some(CustomColType::UInt64 | CustomColType::UInt128) => Some(true),
+                    Some(CustomColType::Int128) => Some(false),
+                    _ => None,
+                };
+                Ok(args
+                    .first()
+                    .and_then(|a| {
+                        group
+                            .iter()
+                            .map(|r| eval_expr(a, r, ctx))
+                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .min_by(|x, y| match wide_unsigned {
+                                Some(u) => compare_wide_int_json(x, y, u),
+                                None => compare_json_total(x, y),
+                            })
+                    })
+                    .unwrap_or(JsonValue::Null))
+            }
+            "MAX" | "MAXORNULL" => {
+                let decl_ty = if join_exact_int_agg_legacy() {
+                    None
+                } else {
+                    args.first().and_then(|a| expr_declared_int_col_type(a, ctx))
+                };
+                let wide_unsigned = match decl_ty.as_ref() {
+                    Some(CustomColType::UInt64 | CustomColType::UInt128) => Some(true),
+                    Some(CustomColType::Int128) => Some(false),
+                    _ => None,
+                };
+                Ok(args
+                    .first()
+                    .and_then(|a| {
+                        group
+                            .iter()
+                            .map(|r| eval_expr(a, r, ctx))
+                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .max_by(|x, y| match wide_unsigned {
+                                Some(u) => compare_wide_int_json(x, y, u),
+                                None => compare_json_total(x, y),
+                            })
+                    })
+                    .unwrap_or(JsonValue::Null))
+            }
             "MINIF" | "MIN_IF" | "MINORNULLIF" | "MINIFORNULL" => {
                 if args.len() < 2 {
                     return Ok(JsonValue::Null);
                 }
+                let decl_ty = if join_exact_int_agg_legacy() {
+                    None
+                } else {
+                    expr_declared_int_col_type(&args[0], ctx)
+                };
+                let wide_unsigned = match decl_ty.as_ref() {
+                    Some(CustomColType::UInt64 | CustomColType::UInt128) => Some(true),
+                    Some(CustomColType::Int128) => Some(false),
+                    _ => None,
+                };
                 Ok(group
                     .iter()
                     .filter(|r| eval_bool(&args[1], r, ctx))
                     .map(|r| eval_expr(&args[0], r, ctx))
                     .filter(|v| !matches!(v, JsonValue::Null))
-                    .min_by(compare_json_total)
+                    .min_by(|x, y| match wide_unsigned {
+                        Some(u) => compare_wide_int_json(x, y, u),
+                        None => compare_json_total(x, y),
+                    })
                     .unwrap_or(JsonValue::Null))
             }
             "MAXIF" | "MAX_IF" | "MAXORNULLIF" | "MAXIFORNULL" => {
                 if args.len() < 2 {
                     return Ok(JsonValue::Null);
                 }
+                let decl_ty = if join_exact_int_agg_legacy() {
+                    None
+                } else {
+                    expr_declared_int_col_type(&args[0], ctx)
+                };
+                let wide_unsigned = match decl_ty.as_ref() {
+                    Some(CustomColType::UInt64 | CustomColType::UInt128) => Some(true),
+                    Some(CustomColType::Int128) => Some(false),
+                    _ => None,
+                };
                 Ok(group
                     .iter()
                     .filter(|r| eval_bool(&args[1], r, ctx))
                     .map(|r| eval_expr(&args[0], r, ctx))
                     .filter(|v| !matches!(v, JsonValue::Null))
-                    .max_by(compare_json_total)
+                    .max_by(|x, y| match wide_unsigned {
+                        Some(u) => compare_wide_int_json(x, y, u),
+                        None => compare_json_total(x, y),
+                    })
                     .unwrap_or(JsonValue::Null))
             }
             "ANY" | "ANYHEAVY" => Ok(args
@@ -50302,18 +51313,28 @@ fn eval_agg_expr(
                     return Ok(JsonValue::Null);
                 }
                 let or_null = matches!(name.as_str(), "SUMORNULLIF" | "SUMIFORNULL");
+                let legacy = join_exact_int_agg_legacy();
+                let decl_ty = if legacy {
+                    None
+                } else {
+                    expr_declared_int_col_type(&args[0], ctx)
+                };
                 let mut acc = ExactSumAcc::default();
                 for r in group {
                     if eval_bool(&args[1], r, ctx) {
                         let v = eval_expr(&args[0], r, ctx);
                         if !matches!(v, JsonValue::Null) {
-                            acc.add(&v);
+                            acc.add_typed(&v, decl_ty.as_ref());
                         }
                     }
                 }
-                let res = acc.finish();
+                let res = acc.finish_typed(decl_ty.as_ref());
                 Ok(if !or_null && matches!(res, JsonValue::Null) {
-                    JsonValue::Float(0.0)
+                    if decl_ty.is_some() {
+                        JsonValue::Int(0)
+                    } else {
+                        JsonValue::Float(0.0)
+                    }
                 } else {
                     res
                 })
@@ -50322,16 +51343,30 @@ fn eval_agg_expr(
                 if args.len() < 2 {
                     return Ok(JsonValue::Null);
                 }
-                let vals: Vec<f64> = group
-                    .iter()
-                    .filter(|r| eval_bool(&args[1], r, ctx))
-                    .filter_map(|r| eval_expr(&args[0], r, ctx).as_f64())
-                    .collect();
-                Ok(if vals.is_empty() {
-                    JsonValue::Null
+                if join_exact_int_agg_legacy() {
+                    let vals: Vec<f64> = group
+                        .iter()
+                        .filter(|r| eval_bool(&args[1], r, ctx))
+                        .filter_map(|r| eval_expr(&args[0], r, ctx).as_f64())
+                        .collect();
+                    Ok(if vals.is_empty() {
+                        JsonValue::Null
+                    } else {
+                        JsonValue::Float(vals.iter().sum::<f64>() / vals.len() as f64)
+                    })
                 } else {
-                    JsonValue::Float(vals.iter().sum::<f64>() / vals.len() as f64)
-                })
+                    let decl_ty = expr_declared_int_col_type(&args[0], ctx);
+                    let mut acc = ExactSumAcc::default();
+                    for r in group {
+                        if eval_bool(&args[1], r, ctx) {
+                            let v = eval_expr(&args[0], r, ctx);
+                            if !matches!(v, JsonValue::Null) {
+                                acc.add_typed(&v, decl_ty.as_ref());
+                            }
+                        }
+                    }
+                    Ok(acc.finish_avg())
+                }
             }
             "TOP_K" | "TOPK" => {
                 let k = args
@@ -56668,16 +57703,43 @@ enum VjNumExpr {
     },
 }
 
+enum VjIntExpr {
+    Const(i64),
+    Null,
+    Col(VjColRef),
+    Neg(Box<VjIntExpr>),
+    Add(Box<VjIntExpr>, Box<VjIntExpr>),
+    Sub(Box<VjIntExpr>, Box<VjIntExpr>),
+    Mul(Box<VjIntExpr>, Box<VjIntExpr>),
+    Case {
+        branches: Vec<(VjBoolExpr, VjIntExpr)>,
+        else_expr: Option<Box<VjIntExpr>>,
+    },
+}
+
 enum VjAggSpec {
     CountStar,
     CountCol(VjColRef),
     CountDistinctInt(VjColRef),
     SumExpr(VjNumExpr),
+    SumIntCol {
+        col: VjColRef,
+        unsigned_u64: bool,
+    },
+    SumIntExpr {
+        expr: VjIntExpr,
+        unsigned_u64: bool,
+        zero_if_empty: bool,
+    },
     AvgExpr(VjNumExpr),
+    AvgIntCol(VjColRef),
+    AvgIntExpr(VjIntExpr),
     MinCol(VjColRef),
     MaxCol(VjColRef),
     MinExpr(VjNumExpr),
     MaxExpr(VjNumExpr),
+    MinIntExpr(VjIntExpr),
+    MaxIntExpr(VjIntExpr),
 }
 
 impl VjAggSpec {
@@ -56686,12 +57748,18 @@ impl VjAggSpec {
             VjAggSpec::CountStar => false,
             VjAggSpec::CountCol(c)
             | VjAggSpec::CountDistinctInt(c)
+            | VjAggSpec::SumIntCol { col: c, .. }
+            | VjAggSpec::AvgIntCol(c)
             | VjAggSpec::MinCol(c)
             | VjAggSpec::MaxCol(c) => c.rel == target_rel,
             VjAggSpec::SumExpr(e)
             | VjAggSpec::AvgExpr(e)
             | VjAggSpec::MinExpr(e)
             | VjAggSpec::MaxExpr(e) => e.uses_rel(target_rel),
+            VjAggSpec::SumIntExpr { expr: e, .. }
+            | VjAggSpec::AvgIntExpr(e)
+            | VjAggSpec::MinIntExpr(e)
+            | VjAggSpec::MaxIntExpr(e) => e.uses_rel(target_rel),
         }
     }
 }
@@ -58285,12 +59353,202 @@ impl VjIntDistinctAcc {
     }
 }
 
+impl VjIntExpr {
+    fn optimize_dict_luts_dims(
+        &mut self,
+        dims: &[Option<&crate::storage::custom_tables::CtTypedColumnarTable>],
+    ) {
+        match self {
+            VjIntExpr::Neg(a) => a.optimize_dict_luts_dims(dims),
+            VjIntExpr::Add(a, b) | VjIntExpr::Sub(a, b) | VjIntExpr::Mul(a, b) => {
+                a.optimize_dict_luts_dims(dims);
+                b.optimize_dict_luts_dims(dims);
+            }
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (cond, val) in branches {
+                    cond.optimize_dict_luts_dims(dims);
+                    val.optimize_dict_luts_dims(dims);
+                }
+                if let Some(el) = else_expr {
+                    el.optimize_dict_luts_dims(dims);
+                }
+            }
+            VjIntExpr::Const(_) | VjIntExpr::Null | VjIntExpr::Col(_) => {}
+        }
+    }
+
+    fn optimize_dict_luts(&mut self, tables: &[crate::storage::custom_tables::CtTypedColumnarTable]) {
+        match self {
+            VjIntExpr::Neg(a) => a.optimize_dict_luts(tables),
+            VjIntExpr::Add(a, b) | VjIntExpr::Sub(a, b) | VjIntExpr::Mul(a, b) => {
+                a.optimize_dict_luts(tables);
+                b.optimize_dict_luts(tables);
+            }
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (cond, val) in branches {
+                    cond.optimize_dict_luts(tables);
+                    val.optimize_dict_luts(tables);
+                }
+                if let Some(el) = else_expr {
+                    el.optimize_dict_luts(tables);
+                }
+            }
+            VjIntExpr::Const(_) | VjIntExpr::Null | VjIntExpr::Col(_) => {}
+        }
+    }
+
+    fn only_uses_rel(&self, target_rel: usize) -> bool {
+        match self {
+            VjIntExpr::Const(_) | VjIntExpr::Null => true,
+            VjIntExpr::Col(c) => c.rel == target_rel,
+            VjIntExpr::Neg(a) => a.only_uses_rel(target_rel),
+            VjIntExpr::Add(a, b) | VjIntExpr::Sub(a, b) | VjIntExpr::Mul(a, b) => {
+                a.only_uses_rel(target_rel) && b.only_uses_rel(target_rel)
+            }
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                branches
+                    .iter()
+                    .all(|(c, v)| c.only_uses_rel(target_rel) && v.only_uses_rel(target_rel))
+                    && else_expr
+                        .as_ref()
+                        .is_none_or(|e| e.only_uses_rel(target_rel))
+            }
+        }
+    }
+
+    fn uses_rel(&self, target_rel: usize) -> bool {
+        match self {
+            VjIntExpr::Const(_) | VjIntExpr::Null => false,
+            VjIntExpr::Col(c) => c.rel == target_rel,
+            VjIntExpr::Neg(a) => a.uses_rel(target_rel),
+            VjIntExpr::Add(a, b) | VjIntExpr::Sub(a, b) | VjIntExpr::Mul(a, b) => {
+                a.uses_rel(target_rel) || b.uses_rel(target_rel)
+            }
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                branches
+                    .iter()
+                    .any(|(c, v)| c.uses_rel(target_rel) || v.uses_rel(target_rel))
+                    || else_expr.as_ref().is_some_and(|e| e.uses_rel(target_rel))
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn eval_streaming(
+        &self,
+        probe_rel: usize,
+        tile: &crate::storage::custom_tables::CtJoinTileBatch<'_>,
+        dims: &[Option<&crate::storage::custom_tables::CtTypedColumnarTable>],
+        rows: &[usize],
+    ) -> Option<i64> {
+        match self {
+            VjIntExpr::Const(v) => Some(*v),
+            VjIntExpr::Null => None,
+            VjIntExpr::Col(c) => {
+                if c.rel == probe_rel {
+                    tile.cols[c.col].i64_at(rows[probe_rel])
+                } else {
+                    dims[c.rel].as_ref()?.cols[c.col].int_at(rows[c.rel])
+                }
+            }
+            VjIntExpr::Neg(a) => a
+                .eval_streaming(probe_rel, tile, dims, rows)
+                .map(i64::wrapping_neg),
+            VjIntExpr::Add(a, b) => Some(
+                a.eval_streaming(probe_rel, tile, dims, rows)?
+                    .wrapping_add(b.eval_streaming(probe_rel, tile, dims, rows)?),
+            ),
+            VjIntExpr::Sub(a, b) => Some(
+                a.eval_streaming(probe_rel, tile, dims, rows)?
+                    .wrapping_sub(b.eval_streaming(probe_rel, tile, dims, rows)?),
+            ),
+            VjIntExpr::Mul(a, b) => Some(
+                a.eval_streaming(probe_rel, tile, dims, rows)?
+                    .wrapping_mul(b.eval_streaming(probe_rel, tile, dims, rows)?),
+            ),
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (cond, val) in branches {
+                    if cond.is_true_streaming(probe_rel, tile, dims, rows) {
+                        return val.eval_streaming(probe_rel, tile, dims, rows);
+                    }
+                }
+                else_expr
+                    .as_ref()
+                    .and_then(|e| e.eval_streaming(probe_rel, tile, dims, rows))
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn eval(
+        &self,
+        tables: &[crate::storage::custom_tables::CtTypedColumnarTable],
+        rows: &[usize],
+    ) -> Option<i64> {
+        match self {
+            VjIntExpr::Const(v) => Some(*v),
+            VjIntExpr::Null => None,
+            VjIntExpr::Col(c) => tables[c.rel].cols[c.col].int_at(rows[c.rel]),
+            VjIntExpr::Neg(a) => a.eval(tables, rows).map(i64::wrapping_neg),
+            VjIntExpr::Add(a, b) => {
+                Some(a.eval(tables, rows)?.wrapping_add(b.eval(tables, rows)?))
+            }
+            VjIntExpr::Sub(a, b) => {
+                Some(a.eval(tables, rows)?.wrapping_sub(b.eval(tables, rows)?))
+            }
+            VjIntExpr::Mul(a, b) => {
+                Some(a.eval(tables, rows)?.wrapping_mul(b.eval(tables, rows)?))
+            }
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (cond, val) in branches {
+                    if cond.is_true(tables, rows) {
+                        return val.eval(tables, rows);
+                    }
+                }
+                else_expr.as_ref().and_then(|e| e.eval(tables, rows))
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum VjAcc {
     Count(u64),
     CountDistinctInt(VjIntDistinctAcc),
     Sum { sum: f64, any: bool },
+    SumInt {
+        sum: i128,
+        float_sum: f64,
+        overflowed: bool,
+        any: bool,
+        unsigned_u64: bool,
+        zero_if_empty: bool,
+    },
     Avg { sum: f64, count: u64 },
+    AvgInt {
+        sum: i128,
+        float_sum: f64,
+        overflowed: bool,
+        count: u64,
+    },
     MinInt(Option<i64>),
     MaxInt(Option<i64>),
     MinFloat(Option<f64>),
@@ -58314,9 +59572,37 @@ impl VjAcc {
                 sum: 0.0,
                 any: false,
             },
+            VjAggSpec::SumIntCol { unsigned_u64, .. } => VjAcc::SumInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                any: false,
+                unsigned_u64: *unsigned_u64,
+                zero_if_empty: false,
+            },
+            VjAggSpec::SumIntExpr {
+                unsigned_u64,
+                zero_if_empty,
+                ..
+            } => VjAcc::SumInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                any: false,
+                unsigned_u64: *unsigned_u64,
+                zero_if_empty: *zero_if_empty,
+            },
             VjAggSpec::AvgExpr(_) => VjAcc::Avg { sum: 0.0, count: 0 },
+            VjAggSpec::AvgIntCol(_) | VjAggSpec::AvgIntExpr(_) => VjAcc::AvgInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                count: 0,
+            },
             VjAggSpec::MinExpr(_) => VjAcc::MinFloat(None),
             VjAggSpec::MaxExpr(_) => VjAcc::MaxFloat(None),
+            VjAggSpec::MinIntExpr(_) => VjAcc::MinInt(None),
+            VjAggSpec::MaxIntExpr(_) => VjAcc::MaxInt(None),
             VjAggSpec::MinCol(c) => match &tables[c.rel].cols[c.col] {
                 CtTypedCol::Int64 { .. } => VjAcc::MinInt(None),
                 CtTypedCol::Float64 { .. } => VjAcc::MinFloat(None),
@@ -58346,9 +59632,37 @@ impl VjAcc {
                 sum: 0.0,
                 any: false,
             },
+            VjAggSpec::SumIntCol { unsigned_u64, .. } => VjAcc::SumInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                any: false,
+                unsigned_u64: *unsigned_u64,
+                zero_if_empty: false,
+            },
+            VjAggSpec::SumIntExpr {
+                unsigned_u64,
+                zero_if_empty,
+                ..
+            } => VjAcc::SumInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                any: false,
+                unsigned_u64: *unsigned_u64,
+                zero_if_empty: *zero_if_empty,
+            },
             VjAggSpec::AvgExpr(_) => VjAcc::Avg { sum: 0.0, count: 0 },
+            VjAggSpec::AvgIntCol(_) | VjAggSpec::AvgIntExpr(_) => VjAcc::AvgInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                count: 0,
+            },
             VjAggSpec::MinExpr(_) => VjAcc::MinFloat(None),
             VjAggSpec::MaxExpr(_) => VjAcc::MaxFloat(None),
+            VjAggSpec::MinIntExpr(_) => VjAcc::MinInt(None),
+            VjAggSpec::MaxIntExpr(_) => VjAcc::MaxInt(None),
             VjAggSpec::MinCol(c) => {
                 if c.rel == probe_rel {
                     match probe_col_kinds[c.col] {
@@ -58432,6 +59746,55 @@ impl VjAcc {
                     *any = true;
                 }
             }
+            (
+                VjAcc::SumInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    any,
+                    ..
+                },
+                VjAggSpec::SumIntCol { col, .. },
+            ) => {
+                let v_opt = if col.rel == probe_rel {
+                    tile.cols[col.col].i64_at(rows[probe_rel])
+                } else {
+                    dims[col.rel].as_ref().unwrap().cols[col.col].int_at(rows[col.rel])
+                };
+                if let Some(v) = v_opt {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
+                    *any = true;
+                }
+            }
+            (
+                VjAcc::SumInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    any,
+                    ..
+                },
+                VjAggSpec::SumIntExpr { expr, .. },
+            ) => {
+                if let Some(v) = expr.eval_streaming(probe_rel, tile, dims, rows) {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
+                    *any = true;
+                }
+            }
             (VjAcc::Avg { sum, count }, VjAggSpec::AvgExpr(expr)) => {
                 let v_opt = match fast_num {
                     Some(fe) => fe.eval_streaming(probe_rel, tile, dims, rows),
@@ -58439,6 +59802,53 @@ impl VjAcc {
                 };
                 if let Some(v) = v_opt {
                     *sum += v;
+                    *count += 1;
+                }
+            }
+            (
+                VjAcc::AvgInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    count,
+                },
+                VjAggSpec::AvgIntCol(col),
+            ) => {
+                let v_opt = if col.rel == probe_rel {
+                    tile.cols[col.col].i64_at(rows[probe_rel])
+                } else {
+                    dims[col.rel].as_ref().unwrap().cols[col.col].int_at(rows[col.rel])
+                };
+                if let Some(v) = v_opt {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
+                    *count += 1;
+                }
+            }
+            (
+                VjAcc::AvgInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    count,
+                },
+                VjAggSpec::AvgIntExpr(expr),
+            ) => {
+                if let Some(v) = expr.eval_streaming(probe_rel, tile, dims, rows) {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
                     *count += 1;
                 }
             }
@@ -58461,6 +59871,20 @@ impl VjAcc {
                     dims[col.rel].as_ref().unwrap().cols[col.col].int_at(rows[col.rel])
                 };
                 if let Some(v) = v_opt
+                    && cur.is_none_or(|c| v > c)
+                {
+                    *cur = Some(v);
+                }
+            }
+            (VjAcc::MinInt(cur), VjAggSpec::MinIntExpr(expr)) => {
+                if let Some(v) = expr.eval_streaming(probe_rel, tile, dims, rows)
+                    && cur.is_none_or(|c| v < c)
+                {
+                    *cur = Some(v);
+                }
+            }
+            (VjAcc::MaxInt(cur), VjAggSpec::MaxIntExpr(expr)) => {
+                if let Some(v) = expr.eval_streaming(probe_rel, tile, dims, rows)
                     && cur.is_none_or(|c| v > c)
                 {
                     *cur = Some(v);
@@ -58580,7 +60004,35 @@ impl VjAcc {
                 sum: 0.0,
                 any: false,
             },
+            VjAggSpec::SumIntCol { unsigned_u64, .. } => VjAcc::SumInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                any: false,
+                unsigned_u64: *unsigned_u64,
+                zero_if_empty: false,
+            },
+            VjAggSpec::SumIntExpr {
+                unsigned_u64,
+                zero_if_empty,
+                ..
+            } => VjAcc::SumInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                any: false,
+                unsigned_u64: *unsigned_u64,
+                zero_if_empty: *zero_if_empty,
+            },
             VjAggSpec::AvgExpr(_) => VjAcc::Avg { sum: 0.0, count: 0 },
+            VjAggSpec::AvgIntCol(_) | VjAggSpec::AvgIntExpr(_) => VjAcc::AvgInt {
+                sum: 0,
+                float_sum: 0.0,
+                overflowed: false,
+                count: 0,
+            },
+            VjAggSpec::MinIntExpr(_) => VjAcc::MinInt(None),
+            VjAggSpec::MaxIntExpr(_) => VjAcc::MaxInt(None),
             _ => VjAcc::MinFloat(None),
         }
     }
@@ -58610,9 +60062,95 @@ impl VjAcc {
                     *any = true;
                 }
             }
+            (
+                VjAcc::SumInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    any,
+                    ..
+                },
+                VjAggSpec::SumIntCol { col, .. },
+            ) => {
+                if let Some(v) = tables[col.rel].cols[col.col].int_at(rows[col.rel]) {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
+                    *any = true;
+                }
+            }
+            (
+                VjAcc::SumInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    any,
+                    ..
+                },
+                VjAggSpec::SumIntExpr { expr, .. },
+            ) => {
+                if let Some(v) = expr.eval(tables, rows) {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
+                    *any = true;
+                }
+            }
             (VjAcc::Avg { sum, count }, VjAggSpec::AvgExpr(expr)) => {
                 if let Some(v) = expr.eval(tables, rows) {
                     *sum += v;
+                    *count += 1;
+                }
+            }
+            (
+                VjAcc::AvgInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    count,
+                },
+                VjAggSpec::AvgIntCol(col),
+            ) => {
+                if let Some(v) = tables[col.rel].cols[col.col].int_at(rows[col.rel]) {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
+                    *count += 1;
+                }
+            }
+            (
+                VjAcc::AvgInt {
+                    sum,
+                    float_sum,
+                    overflowed,
+                    count,
+                },
+                VjAggSpec::AvgIntExpr(expr),
+            ) => {
+                if let Some(v) = expr.eval(tables, rows) {
+                    if *overflowed {
+                        *float_sum += v as f64;
+                    } else if let Some(s) = sum.checked_add(i128::from(v)) {
+                        *sum = s;
+                    } else {
+                        *float_sum = (*sum as f64) + (v as f64);
+                        *overflowed = true;
+                    }
                     *count += 1;
                 }
             }
@@ -58625,6 +60163,20 @@ impl VjAcc {
             }
             (VjAcc::MaxInt(cur), VjAggSpec::MaxCol(col)) => {
                 if let Some(v) = tables[col.rel].cols[col.col].int_at(rows[col.rel])
+                    && cur.is_none_or(|c| v > c)
+                {
+                    *cur = Some(v);
+                }
+            }
+            (VjAcc::MinInt(cur), VjAggSpec::MinIntExpr(expr)) => {
+                if let Some(v) = expr.eval(tables, rows)
+                    && cur.is_none_or(|c| v < c)
+                {
+                    *cur = Some(v);
+                }
+            }
+            (VjAcc::MaxInt(cur), VjAggSpec::MaxIntExpr(expr)) => {
+                if let Some(v) = expr.eval(tables, rows)
                     && cur.is_none_or(|c| v > c)
                 {
                     *cur = Some(v);
@@ -58704,9 +60256,69 @@ impl VjAcc {
                     *aa = true;
                 }
             }
+            (
+                VjAcc::SumInt {
+                    sum: sa,
+                    float_sum: fa,
+                    overflowed: oa,
+                    any: aa,
+                    ..
+                },
+                VjAcc::SumInt {
+                    sum: sb,
+                    float_sum: fb,
+                    overflowed: ob,
+                    any: ab,
+                    ..
+                },
+            ) => {
+                if ab {
+                    if *oa || ob {
+                        let a_val = if *oa { *fa } else { *sa as f64 };
+                        let b_val = if ob { fb } else { sb as f64 };
+                        *fa = a_val + b_val;
+                        *oa = true;
+                    } else if let Some(s) = sa.checked_add(sb) {
+                        *sa = s;
+                    } else {
+                        *fa = (*sa as f64) + (sb as f64);
+                        *oa = true;
+                    }
+                    *aa = true;
+                }
+            }
             (VjAcc::Avg { sum: sa, count: ca }, VjAcc::Avg { sum: sb, count: cb }) => {
                 *sa += sb;
                 *ca += cb;
+            }
+            (
+                VjAcc::AvgInt {
+                    sum: sa,
+                    float_sum: fa,
+                    overflowed: oa,
+                    count: ca,
+                },
+                VjAcc::AvgInt {
+                    sum: sb,
+                    float_sum: fb,
+                    overflowed: ob,
+                    count: cb,
+                },
+            ) => {
+                if cb > 0 {
+                    if *oa || ob {
+                        let a_val = if *oa { *fa } else { *sa as f64 };
+                        let b_val = if ob { fb } else { sb as f64 };
+                        *fa = a_val + b_val;
+                        *oa = true;
+                    } else if let Some(s) = sa.checked_add(sb) {
+                        *sa = s;
+                    } else {
+                        *fa = (*sa as f64) + (sb as f64);
+                        *oa = true;
+                    }
+                    *ca += cb;
+                }
             }
             (VjAcc::MinInt(a), VjAcc::MinInt(Some(b))) => {
                 if a.is_none_or(|cur| b < cur) {
@@ -58763,11 +60375,49 @@ impl VjAcc {
                     JsonValue::Null
                 }
             }
+            VjAcc::SumInt {
+                sum,
+                float_sum,
+                overflowed,
+                any,
+                unsigned_u64,
+                zero_if_empty,
+            } => {
+                if !*any {
+                    if *zero_if_empty {
+                        JsonValue::Int(0)
+                    } else {
+                        JsonValue::Null
+                    }
+                } else if *overflowed {
+                    JsonValue::Float(*float_sum)
+                } else if let Ok(v) = i64::try_from(*sum) {
+                    JsonValue::Int(v)
+                } else if *unsigned_u64 && *sum >= 0 && *sum <= u64::MAX as i128 {
+                    JsonValue::String(sum.to_string())
+                } else {
+                    JsonValue::Float(*sum as f64)
+                }
+            }
             VjAcc::Avg { sum, count } => {
                 if *count > 0 {
                     JsonValue::Float(*sum / (*count as f64))
                 } else {
                     JsonValue::Null
+                }
+            }
+            VjAcc::AvgInt {
+                sum,
+                float_sum,
+                overflowed,
+                count,
+            } => {
+                if *count == 0 {
+                    JsonValue::Null
+                } else if *overflowed {
+                    JsonValue::Float(*float_sum / (*count as f64))
+                } else {
+                    JsonValue::Float(exact_i128_div_to_f64(*sum, *count))
                 }
             }
             VjAcc::MinInt(v) | VjAcc::MaxInt(v) => v.map_or(JsonValue::Null, JsonValue::Int),
@@ -60813,17 +62463,45 @@ fn vj_num_uses_col(n: &VjNumExpr, rel: usize, col: usize) -> bool {
     }
 }
 
+fn vj_int_uses_col(e: &VjIntExpr, rel: usize, col: usize) -> bool {
+    match e {
+        VjIntExpr::Const(_) | VjIntExpr::Null => false,
+        VjIntExpr::Col(c) => c.rel == rel && c.col == col,
+        VjIntExpr::Neg(a) => vj_int_uses_col(a, rel, col),
+        VjIntExpr::Add(a, b) | VjIntExpr::Sub(a, b) | VjIntExpr::Mul(a, b) => {
+            vj_int_uses_col(a, rel, col) || vj_int_uses_col(b, rel, col)
+        }
+        VjIntExpr::Case {
+            branches,
+            else_expr,
+        } => {
+            branches
+                .iter()
+                .any(|(c, v)| vj_bool_uses_col(c, rel, col) || vj_int_uses_col(v, rel, col))
+                || else_expr
+                    .as_ref()
+                    .is_some_and(|e| vj_int_uses_col(e, rel, col))
+        }
+    }
+}
+
 fn vj_agg_uses_col(a: &VjAggSpec, rel: usize, col: usize) -> bool {
     match a {
         VjAggSpec::CountStar => false,
         VjAggSpec::CountCol(c)
         | VjAggSpec::CountDistinctInt(c)
+        | VjAggSpec::SumIntCol { col: c, .. }
+        | VjAggSpec::AvgIntCol(c)
         | VjAggSpec::MinCol(c)
         | VjAggSpec::MaxCol(c) => c.rel == rel && c.col == col,
         VjAggSpec::SumExpr(e)
         | VjAggSpec::AvgExpr(e)
         | VjAggSpec::MinExpr(e)
         | VjAggSpec::MaxExpr(e) => vj_num_uses_col(e, rel, col),
+        VjAggSpec::SumIntExpr { expr: e, .. }
+        | VjAggSpec::AvgIntExpr(e)
+        | VjAggSpec::MinIntExpr(e)
+        | VjAggSpec::MaxIntExpr(e) => vj_int_uses_col(e, rel, col),
     }
 }
 
@@ -63812,12 +65490,18 @@ fn try_stream_probe_ctseg_join_rows(
                 VjAggSpec::CountStar => true,
                 VjAggSpec::CountCol(c)
                 | VjAggSpec::CountDistinctInt(c)
+                | VjAggSpec::SumIntCol { col: c, .. }
+                | VjAggSpec::AvgIntCol(c)
                 | VjAggSpec::MinCol(c)
                 | VjAggSpec::MaxCol(c) => c.rel == probe_rel,
                 VjAggSpec::SumExpr(e)
                 | VjAggSpec::AvgExpr(e)
                 | VjAggSpec::MinExpr(e)
                 | VjAggSpec::MaxExpr(e) => e.only_uses_rel(probe_rel),
+                VjAggSpec::SumIntExpr { expr: e, .. }
+                | VjAggSpec::AvgIntExpr(e)
+                | VjAggSpec::MinIntExpr(e)
+                | VjAggSpec::MaxIntExpr(e) => e.only_uses_rel(probe_rel),
             });
             if all_aggs_probe_only && num_slots <= DENSE_S1_SLOTS {
                 type SlotAccBuf = (Vec<Option<Vec<VjAcc>>>, Vec<usize>);
@@ -66761,6 +68445,128 @@ fn try_execute_vectorized_ctseg_join_agg(
         }
     }
 
+    let exact_int_agg = !join_exact_int_agg_legacy();
+    let is_unsigned_u64_col = |ri: usize, cn: &str| -> bool {
+        rels[ri]
+            .schema
+            .columns
+            .iter()
+            .find(|c| c.name == cn)
+            .is_some_and(|c| {
+                matches!(unwrap_custom_col_type(&c.col_type), CustomColType::UInt64)
+            })
+    };
+
+    type IsUnsignedU64Fn<'a> = &'a dyn Fn(usize, &str) -> bool;
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_vj_int(
+        expr: &Expr,
+        ctx_extras: Option<&EvalContextExtras>,
+        resolve_qual_col: ResolveQualFn<'_>,
+        is_unsigned_u64_col: IsUnsignedU64Fn<'_>,
+        add_col_ref: &mut dyn FnMut(usize, &str) -> VjColRef,
+    ) -> Option<(VjIntExpr, bool)> {
+        match expr {
+            Expr::Literal(Literal::Int(i)) => Some((VjIntExpr::Const(*i), false)),
+            Expr::Literal(Literal::Null) => Some((VjIntExpr::Null, false)),
+            Expr::Column(c) => {
+                let (ri, cn, kind) = resolve_qual_col(c)?;
+                if kind != 1 {
+                    return None;
+                }
+                let u64_flag = is_unsigned_u64_col(ri, &cn);
+                Some((VjIntExpr::Col(add_col_ref(ri, &cn)), u64_flag))
+            }
+            Expr::UnaryNeg(inner) => {
+                let (ie, _) = compile_vj_int(
+                    inner,
+                    ctx_extras,
+                    resolve_qual_col,
+                    is_unsigned_u64_col,
+                    add_col_ref,
+                )?;
+                Some((VjIntExpr::Neg(Box::new(ie)), false))
+            }
+            Expr::Binary { left, op, right } => {
+                if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+                    return None;
+                }
+                let (l, _) = compile_vj_int(
+                    left,
+                    ctx_extras,
+                    resolve_qual_col,
+                    is_unsigned_u64_col,
+                    add_col_ref,
+                )?;
+                let (r, _) = compile_vj_int(
+                    right,
+                    ctx_extras,
+                    resolve_qual_col,
+                    is_unsigned_u64_col,
+                    add_col_ref,
+                )?;
+                match op {
+                    BinOp::Add => Some((VjIntExpr::Add(Box::new(l), Box::new(r)), false)),
+                    BinOp::Sub => Some((VjIntExpr::Sub(Box::new(l), Box::new(r)), false)),
+                    BinOp::Mul => Some((VjIntExpr::Mul(Box::new(l), Box::new(r)), false)),
+                    _ => None,
+                }
+            }
+            Expr::Case {
+                operand: None,
+                branches,
+                else_expr,
+            } => {
+                let mut compiled_b = Vec::with_capacity(branches.len());
+                let mut any_u64 = false;
+                let mut any_signed = false;
+                for (cond, val) in branches {
+                    let cb = compile_vj_bool(cond, ctx_extras, resolve_qual_col, add_col_ref)?;
+                    let (cv, vu64) = compile_vj_int(
+                        val,
+                        ctx_extras,
+                        resolve_qual_col,
+                        is_unsigned_u64_col,
+                        add_col_ref,
+                    )?;
+                    if vu64 {
+                        any_u64 = true;
+                    } else if !matches!(cv, VjIntExpr::Null | VjIntExpr::Const(0)) {
+                        any_signed = true;
+                    }
+                    compiled_b.push((cb, cv));
+                }
+                let compiled_else = match else_expr {
+                    Some(e) => {
+                        let (ev, eu64) = compile_vj_int(
+                            e,
+                            ctx_extras,
+                            resolve_qual_col,
+                            is_unsigned_u64_col,
+                            add_col_ref,
+                        )?;
+                        if eu64 {
+                            any_u64 = true;
+                        } else if !matches!(ev, VjIntExpr::Null | VjIntExpr::Const(0)) {
+                            any_signed = true;
+                        }
+                        Some(Box::new(ev))
+                    }
+                    None => None,
+                };
+                Some((
+                    VjIntExpr::Case {
+                        branches: compiled_b,
+                        else_expr: compiled_else,
+                    },
+                    any_u64 && !any_signed,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     // 5. Compile SELECT projections & optional HAVING into `VjPostAggExpr` + `VjAggSpec`
     // (deduplicating identical aggregates between SELECT and HAVING, e.g. TPC-H Q11!).
     let mut agg_specs: Vec<VjAggSpec> = Vec::new();
@@ -66780,6 +68586,8 @@ fn try_execute_vectorized_ctseg_join_agg(
         select_alias_to_post: &HashMap<String, VjPostAggExpr>,
         ctx_extras: Option<&EvalContextExtras>,
         resolve_qual_col: ResolveQualFn<'_>,
+        is_unsigned_u64_col: IsUnsignedU64Fn<'_>,
+        exact_int_agg: bool,
         add_col_ref: &mut dyn FnMut(usize, &str) -> VjColRef,
     ) -> Option<VjPostAggExpr> {
         match expr {
@@ -66829,6 +68637,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 select_alias_to_post,
                 ctx_extras,
                 resolve_qual_col,
+                is_unsigned_u64_col,
+                exact_int_agg,
                 add_col_ref,
             )?))),
             Expr::Binary { left, op, right }
@@ -66846,6 +68656,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                     select_alias_to_post,
                     ctx_extras,
                     resolve_qual_col,
+                    is_unsigned_u64_col,
+                    exact_int_agg,
                     add_col_ref,
                 )?;
                 let r = compile_post_agg(
@@ -66857,6 +68669,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                     select_alias_to_post,
                     ctx_extras,
                     resolve_qual_col,
+                    is_unsigned_u64_col,
+                    exact_int_agg,
                     add_col_ref,
                 )?;
                 Some(VjPostAggExpr::Binary(Box::new(l), *op, Box::new(r)))
@@ -66887,7 +68701,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                     *saw_agg = true;
                     return Some(VjPostAggExpr::Agg(pos));
                 }
-                let spec = match name.to_ascii_uppercase().as_str() {
+                let up_name = name.to_ascii_uppercase();
+                let spec = match up_name.as_str() {
                     "COUNT" => {
                         if args.is_empty()
                             || matches!(args.first(), Some(Expr::Column(c)) if c == "*")
@@ -66902,22 +68717,131 @@ fn try_execute_vectorized_ctseg_join_agg(
                             return None;
                         }
                     }
-                    "SUM" if args.len() == 1 => VjAggSpec::SumExpr(compile_vj_num(
-                        &args[0],
-                        ctx_extras,
-                        resolve_qual_col,
-                        add_col_ref,
-                    )?),
-                    "AVG" if args.len() == 1 => VjAggSpec::AvgExpr(compile_vj_num(
-                        &args[0],
-                        ctx_extras,
-                        resolve_qual_col,
-                        add_col_ref,
-                    )?),
-                    "MIN" if args.len() == 1 => {
+                    "SUM" | "SUMORNULL" if args.len() == 1 && (exact_int_agg || up_name == "SUM") => {
+                        if exact_int_agg {
+                            if let Expr::Column(c) = &args[0]
+                                && let Some((ri, cn, kind)) = resolve_qual_col(c)
+                                && kind == 1
+                            {
+                                let u64_flag = is_unsigned_u64_col(ri, &cn);
+                                VjAggSpec::SumIntCol {
+                                    col: add_col_ref(ri, &cn),
+                                    unsigned_u64: u64_flag,
+                                }
+                            } else if let Some((ie, u64_flag)) = compile_vj_int(
+                                &args[0],
+                                ctx_extras,
+                                resolve_qual_col,
+                                is_unsigned_u64_col,
+                                add_col_ref,
+                            ) {
+                                VjAggSpec::SumIntExpr {
+                                    expr: ie,
+                                    unsigned_u64: u64_flag,
+                                    zero_if_empty: false,
+                                }
+                            } else {
+                                VjAggSpec::SumExpr(compile_vj_num(
+                                    &args[0],
+                                    ctx_extras,
+                                    resolve_qual_col,
+                                    add_col_ref,
+                                )?)
+                            }
+                        } else {
+                            VjAggSpec::SumExpr(compile_vj_num(
+                                &args[0],
+                                ctx_extras,
+                                resolve_qual_col,
+                                add_col_ref,
+                            )?)
+                        }
+                    }
+                    "SUM_IF" | "SUMIF" | "SUMORNULLIF" | "SUMIFORNULL"
+                        if exact_int_agg && args.len() == 2 =>
+                    {
+                        let or_null = matches!(up_name.as_str(), "SUMORNULLIF" | "SUMIFORNULL");
+                        let (ie, u64_flag) = compile_vj_int(
+                            &args[0],
+                            ctx_extras,
+                            resolve_qual_col,
+                            is_unsigned_u64_col,
+                            add_col_ref,
+                        )?;
+                        let cond =
+                            compile_vj_bool(&args[1], ctx_extras, resolve_qual_col, add_col_ref)?;
+                        VjAggSpec::SumIntExpr {
+                            expr: VjIntExpr::Case {
+                                branches: vec![(cond, ie)],
+                                else_expr: None,
+                            },
+                            unsigned_u64: u64_flag,
+                            zero_if_empty: !or_null,
+                        }
+                    }
+                    "AVG" | "AVGORNULL" if args.len() == 1 && (exact_int_agg || up_name == "AVG") => {
+                        if exact_int_agg {
+                            if let Expr::Column(c) = &args[0]
+                                && let Some((ri, cn, kind)) = resolve_qual_col(c)
+                                && kind == 1
+                            {
+                                VjAggSpec::AvgIntCol(add_col_ref(ri, &cn))
+                            } else if let Some((ie, _)) = compile_vj_int(
+                                &args[0],
+                                ctx_extras,
+                                resolve_qual_col,
+                                is_unsigned_u64_col,
+                                add_col_ref,
+                            ) {
+                                VjAggSpec::AvgIntExpr(ie)
+                            } else {
+                                VjAggSpec::AvgExpr(compile_vj_num(
+                                    &args[0],
+                                    ctx_extras,
+                                    resolve_qual_col,
+                                    add_col_ref,
+                                )?)
+                            }
+                        } else {
+                            VjAggSpec::AvgExpr(compile_vj_num(
+                                &args[0],
+                                ctx_extras,
+                                resolve_qual_col,
+                                add_col_ref,
+                            )?)
+                        }
+                    }
+                    "AVG_IF" | "AVGIF" | "AVGORNULLIF" | "AVGIFORNULL"
+                        if exact_int_agg && args.len() == 2 =>
+                    {
+                        let (ie, _) = compile_vj_int(
+                            &args[0],
+                            ctx_extras,
+                            resolve_qual_col,
+                            is_unsigned_u64_col,
+                            add_col_ref,
+                        )?;
+                        let cond =
+                            compile_vj_bool(&args[1], ctx_extras, resolve_qual_col, add_col_ref)?;
+                        VjAggSpec::AvgIntExpr(VjIntExpr::Case {
+                            branches: vec![(cond, ie)],
+                            else_expr: None,
+                        })
+                    }
+                    "MIN" | "MINORNULL" if args.len() == 1 && (exact_int_agg || up_name == "MIN") => {
                         if let Expr::Column(c) = &args[0] {
                             let (ri, cn, _) = resolve_qual_col(c)?;
                             VjAggSpec::MinCol(add_col_ref(ri, &cn))
+                        } else if exact_int_agg
+                            && let Some((ie, _)) = compile_vj_int(
+                                &args[0],
+                                ctx_extras,
+                                resolve_qual_col,
+                                is_unsigned_u64_col,
+                                add_col_ref,
+                            )
+                        {
+                            VjAggSpec::MinIntExpr(ie)
                         } else {
                             VjAggSpec::MinExpr(compile_vj_num(
                                 &args[0],
@@ -66927,10 +68851,37 @@ fn try_execute_vectorized_ctseg_join_agg(
                             )?)
                         }
                     }
-                    "MAX" if args.len() == 1 => {
+                    "MINIF" | "MIN_IF" | "MINORNULLIF" | "MINIFORNULL"
+                        if exact_int_agg && args.len() == 2 =>
+                    {
+                        let (ie, _) = compile_vj_int(
+                            &args[0],
+                            ctx_extras,
+                            resolve_qual_col,
+                            is_unsigned_u64_col,
+                            add_col_ref,
+                        )?;
+                        let cond =
+                            compile_vj_bool(&args[1], ctx_extras, resolve_qual_col, add_col_ref)?;
+                        VjAggSpec::MinIntExpr(VjIntExpr::Case {
+                            branches: vec![(cond, ie)],
+                            else_expr: None,
+                        })
+                    }
+                    "MAX" | "MAXORNULL" if args.len() == 1 && (exact_int_agg || up_name == "MAX") => {
                         if let Expr::Column(c) = &args[0] {
                             let (ri, cn, _) = resolve_qual_col(c)?;
                             VjAggSpec::MaxCol(add_col_ref(ri, &cn))
+                        } else if exact_int_agg
+                            && let Some((ie, _)) = compile_vj_int(
+                                &args[0],
+                                ctx_extras,
+                                resolve_qual_col,
+                                is_unsigned_u64_col,
+                                add_col_ref,
+                            )
+                        {
+                            VjAggSpec::MaxIntExpr(ie)
                         } else {
                             VjAggSpec::MaxExpr(compile_vj_num(
                                 &args[0],
@@ -66939,6 +68890,23 @@ fn try_execute_vectorized_ctseg_join_agg(
                                 add_col_ref,
                             )?)
                         }
+                    }
+                    "MAXIF" | "MAX_IF" | "MAXORNULLIF" | "MAXIFORNULL"
+                        if exact_int_agg && args.len() == 2 =>
+                    {
+                        let (ie, _) = compile_vj_int(
+                            &args[0],
+                            ctx_extras,
+                            resolve_qual_col,
+                            is_unsigned_u64_col,
+                            add_col_ref,
+                        )?;
+                        let cond =
+                            compile_vj_bool(&args[1], ctx_extras, resolve_qual_col, add_col_ref)?;
+                        VjAggSpec::MaxIntExpr(VjIntExpr::Case {
+                            branches: vec![(cond, ie)],
+                            else_expr: None,
+                        })
                     }
                     _ => return None,
                 };
@@ -66962,6 +68930,8 @@ fn try_execute_vectorized_ctseg_join_agg(
         select_alias_to_post: &HashMap<String, VjPostAggExpr>,
         ctx: &EvalContext,
         resolve_qual_col: ResolveQualFn<'_>,
+        is_unsigned_u64_col: IsUnsignedU64Fn<'_>,
+        exact_int_agg: bool,
         add_col_ref: &mut dyn FnMut(usize, &str) -> VjColRef,
     ) -> Option<VjHavingPred> {
         let ctx_extras = ctx.extras.as_deref();
@@ -66977,6 +68947,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 select_alias_to_post,
                 ctx,
                 resolve_qual_col,
+                is_unsigned_u64_col,
+                exact_int_agg,
                 add_col_ref,
             )?))),
             Expr::Binary { left, op, right } => match op {
@@ -66992,6 +68964,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                             select_alias_to_post,
                             ctx,
                             resolve_qual_col,
+                            is_unsigned_u64_col,
+                            exact_int_agg,
                             add_col_ref,
                         )? {
                             VjHavingPred::And(v) => items.extend(v),
@@ -67012,6 +68986,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                             select_alias_to_post,
                             ctx,
                             resolve_qual_col,
+                            is_unsigned_u64_col,
+                            exact_int_agg,
                             add_col_ref,
                         )? {
                             VjHavingPred::Or(v) => items.extend(v),
@@ -67031,6 +69007,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                         select_alias_to_post,
                         ctx_extras,
                         resolve_qual_col,
+                        is_unsigned_u64_col,
+                        exact_int_agg,
                         add_col_ref,
                     )?;
                     let r = compile_post_agg(
@@ -67042,6 +69020,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                         select_alias_to_post,
                         ctx_extras,
                         resolve_qual_col,
+                        is_unsigned_u64_col,
+                        exact_int_agg,
                         add_col_ref,
                     )?;
                     Some(VjHavingPred::Cmp {
@@ -67101,6 +69081,8 @@ fn try_execute_vectorized_ctseg_join_agg(
                 &select_alias_to_post,
                 ctx_extras,
                 &resolve_qual_col,
+                &is_unsigned_u64_col,
+                exact_int_agg,
                 &mut add_col_ref,
             ) else {
                 return Ok(None);
@@ -67122,6 +69104,8 @@ fn try_execute_vectorized_ctseg_join_agg(
             &select_alias_to_post,
             ctx,
             &resolve_qual_col,
+            &is_unsigned_u64_col,
+            exact_int_agg,
             &mut add_col_ref,
         ) else {
             return Ok(None);
@@ -67554,12 +69538,38 @@ fn try_execute_vectorized_ctseg_join_agg(
     for p in &mut residual_preds {
         mark_vj_bool_temporal(p, &col_is_temp);
     }
+    fn mark_vj_int_temporal(n: &mut VjIntExpr, col_is_temp: &dyn Fn(VjColRef) -> bool) {
+        match n {
+            VjIntExpr::Neg(a) => mark_vj_int_temporal(a, col_is_temp),
+            VjIntExpr::Add(a, b) | VjIntExpr::Sub(a, b) | VjIntExpr::Mul(a, b) => {
+                mark_vj_int_temporal(a, col_is_temp);
+                mark_vj_int_temporal(b, col_is_temp);
+            }
+            VjIntExpr::Case {
+                branches,
+                else_expr,
+            } => {
+                for (cond, val) in branches {
+                    mark_vj_bool_temporal(cond, col_is_temp);
+                    mark_vj_int_temporal(val, col_is_temp);
+                }
+                if let Some(el) = else_expr {
+                    mark_vj_int_temporal(el, col_is_temp);
+                }
+            }
+            VjIntExpr::Const(_) | VjIntExpr::Null | VjIntExpr::Col(_) => {}
+        }
+    }
     for spec in &mut agg_specs {
         match spec {
             VjAggSpec::SumExpr(e)
             | VjAggSpec::AvgExpr(e)
             | VjAggSpec::MinExpr(e)
             | VjAggSpec::MaxExpr(e) => mark_vj_num_temporal(e, &col_is_temp),
+            VjAggSpec::SumIntExpr { expr: e, .. }
+            | VjAggSpec::AvgIntExpr(e)
+            | VjAggSpec::MinIntExpr(e)
+            | VjAggSpec::MaxIntExpr(e) => mark_vj_int_temporal(e, &col_is_temp),
             _ => {}
         }
     }
@@ -68399,6 +70409,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                 | VjAggSpec::AvgExpr(e)
                 | VjAggSpec::MinExpr(e)
                 | VjAggSpec::MaxExpr(e) => e.optimize_dict_luts_dims(&dims_refs_opt),
+                VjAggSpec::SumIntExpr { expr: e, .. }
+                | VjAggSpec::AvgIntExpr(e)
+                | VjAggSpec::MinIntExpr(e)
+                | VjAggSpec::MaxIntExpr(e) => e.optimize_dict_luts_dims(&dims_refs_opt),
                 _ => {}
             }
         }
@@ -68426,12 +70440,38 @@ fn try_execute_vectorized_ctseg_join_agg(
         }
     }
 
+    // Hoist wide-int sort flags out of `finish_rows` so the closure does not borrow `agg_specs`.
+    let order_col_wide: Vec<Option<bool>> = order_col_indices
+        .iter()
+        .map(|&(idx, _, _)| {
+            if join_exact_int_agg_legacy() {
+                return None;
+            }
+            match out_exprs.get(idx) {
+                Some(VjPostAggExpr::Agg(ai)) => match agg_specs.get(*ai) {
+                    Some(VjAggSpec::SumIntCol { unsigned_u64, .. })
+                    | Some(VjAggSpec::SumIntExpr { unsigned_u64, .. }) => Some(*unsigned_u64),
+                    _ => None,
+                },
+                _ => None,
+            }
+        })
+        .collect();
+
     // Helper: sort, offset, limit, and return final `QueryResult` from `(group_keys, agg_vals)`.
     let finish_rows = |mut rows: Vec<Vec<JsonValue>>| -> QueryResult {
         if !order_col_indices.is_empty() {
             let cmp_rows = |a: &Vec<JsonValue>, b: &Vec<JsonValue>| {
-                for &(idx, desc, nf) in &order_col_indices {
-                    let cmp = compare_json_ordered(&a[idx], &b[idx], desc, nf);
+                for (&(idx, desc, nf), &wide_unsigned) in
+                    order_col_indices.iter().zip(&order_col_wide)
+                {
+                    let cmp = compare_json_ordered_maybe_wide(
+                        &a[idx],
+                        &b[idx],
+                        desc,
+                        nf,
+                        wide_unsigned,
+                    );
                     if cmp != Ordering::Equal {
                         return cmp;
                     }
@@ -68755,6 +70795,10 @@ fn try_execute_vectorized_ctseg_join_agg(
                 | VjAggSpec::AvgExpr(e)
                 | VjAggSpec::MinExpr(e)
                 | VjAggSpec::MaxExpr(e) => e.optimize_dict_luts_dims(&dims_refs_opt),
+                VjAggSpec::SumIntExpr { expr: e, .. }
+                | VjAggSpec::AvgIntExpr(e)
+                | VjAggSpec::MinIntExpr(e)
+                | VjAggSpec::MaxIntExpr(e) => e.optimize_dict_luts_dims(&dims_refs_opt),
                 _ => {}
             }
         }
@@ -69093,6 +71137,10 @@ fn try_execute_vectorized_ctseg_join_agg(
             | VjAggSpec::AvgExpr(e)
             | VjAggSpec::MinExpr(e)
             | VjAggSpec::MaxExpr(e) => e.optimize_dict_luts(&tables),
+            VjAggSpec::SumIntExpr { expr: e, .. }
+            | VjAggSpec::AvgIntExpr(e)
+            | VjAggSpec::MinIntExpr(e)
+            | VjAggSpec::MaxIntExpr(e) => e.optimize_dict_luts(&tables),
             _ => {}
         }
     }
@@ -69398,12 +71446,18 @@ fn try_execute_vectorized_ctseg_join_agg(
                 VjAggSpec::CountStar => true,
                 VjAggSpec::CountCol(c)
                 | VjAggSpec::CountDistinctInt(c)
+                | VjAggSpec::SumIntCol { col: c, .. }
+                | VjAggSpec::AvgIntCol(c)
                 | VjAggSpec::MinCol(c)
                 | VjAggSpec::MaxCol(c) => c.rel == probe_rel,
                 VjAggSpec::SumExpr(e)
                 | VjAggSpec::AvgExpr(e)
                 | VjAggSpec::MinExpr(e)
                 | VjAggSpec::MaxExpr(e) => e.only_uses_rel(probe_rel),
+                VjAggSpec::SumIntExpr { expr: e, .. }
+                | VjAggSpec::AvgIntExpr(e)
+                | VjAggSpec::MinIntExpr(e)
+                | VjAggSpec::MaxIntExpr(e) => e.only_uses_rel(probe_rel),
             });
             if all_aggs_probe_only && num_slots <= 65_536 {
                 let chunk_sz = probe_rows.div_ceil(workers);
@@ -77734,6 +79788,7 @@ fn try_vectorized_span_aggregation(
                 match sa {
                     SpillAcc::Count(c) => Acc::Count(c),
                     SpillAcc::Sum(s, any) => Acc::Sum(s, any),
+                    SpillAcc::ExactSum(s) => Acc::Sum(s.to_f64(), s.any),
                     SpillAcc::Avg(s, c) => Acc::Avg(s, c),
                     SpillAcc::Min(m) => Acc::Min(m),
                     SpillAcc::Max(m) => Acc::Max(m),
@@ -77774,6 +79829,12 @@ fn try_vectorized_span_aggregation(
                         } else {
                             Acc::Max(v.and_then(|j| j.as_f64()).unwrap_or(f64::NEG_INFINITY))
                         }
+                    }
+                    SpillAcc::MinWideInt { val, .. } => {
+                        Acc::Min(val.and_then(|j| j.as_f64()).unwrap_or(f64::INFINITY))
+                    }
+                    SpillAcc::MaxWideInt { val, .. } => {
+                        Acc::Max(val.and_then(|j| j.as_f64()).unwrap_or(f64::NEG_INFINITY))
                     }
                 }
             })
@@ -89843,6 +91904,27 @@ fn try_fast_span_self_join_agg(
         }
     }
 
+    if !join_exact_int_agg_legacy()
+        && agg_ops.iter().any(|op| {
+            matches!(
+                op,
+                AggOp::Sum(_, nc)
+                    | AggOp::Avg(_, nc)
+                    | AggOp::Min(_, nc)
+                    | AggOp::Max(_, nc)
+                    if matches!(
+                        nc,
+                        NumCol::DurationNs
+                            | NumCol::InputTokens
+                            | NumCol::OutputTokens
+                            | NumCol::TotalTokens
+                    )
+            )
+        })
+    {
+        return Ok(None);
+    }
+
     // 4. Determine minimal ColMasks for child and parent scans.
     let add_key_mask = |m: &mut ColMask, kc: KeyCol| match kc {
         KeyCol::Kind => m.add(ColMask::KIND),
@@ -94571,6 +96653,7 @@ fn compute_window_columns(
     rows: &mut [RowMap],
     ctx: &EvalContext,
     qctx: Option<&QueryExecutionContext>,
+    has_agg: bool,
 ) -> Result<()> {
     let check_ctx = || -> Result<()> {
         if let Some(qc) = qctx {
@@ -94628,6 +96711,55 @@ fn compute_window_columns(
             if n == 0 {
                 continue;
             }
+            let win_wide_flags: Vec<Option<bool>> = if join_exact_int_agg_legacy() {
+                vec![None; order_by.len()]
+            } else {
+                let row_has_exact = |col: &str| rows.iter().any(|r| r.contains_key(col));
+                order_by
+                    .iter()
+                    .map(|ob| {
+                        if has_agg {
+                            if let Some(ref oe) = ob.expr {
+                                if expr_contains_agg(oe) {
+                                    expr_wide_int_sort_unsigned(oe, ctx)
+                                } else if matches!(oe, Expr::Column(_)) {
+                                    order_by_wide_int_unsigned(
+                                        ob,
+                                        &[],
+                                        &stmt.projections,
+                                        ctx,
+                                        Some(&row_has_exact),
+                                    )
+                                } else {
+                                    expr_wide_int_sort_unsigned(oe, ctx)
+                                }
+                            } else {
+                                order_by_wide_int_unsigned(
+                                    ob,
+                                    &[],
+                                    &stmt.projections,
+                                    ctx,
+                                    Some(&row_has_exact),
+                                )
+                            }
+                        } else {
+                            ob.expr
+                                .as_ref()
+                                .and_then(|oe| expr_wide_int_sort_unsigned(oe, ctx))
+                                .or_else(|| {
+                                    if ob.expr.is_none() {
+                                        expr_wide_int_sort_unsigned(
+                                            &Expr::Column(ob.column.clone()),
+                                            ctx,
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                })
+                        }
+                    })
+                    .collect()
+            };
             let (idxs, sorted_ord_keys): (Vec<usize>, Vec<Vec<JsonValue>>) =
                 if !order_by.is_empty() {
                     let mut keyed: Vec<(usize, Vec<JsonValue>)> = Vec::with_capacity(n);
@@ -94649,8 +96781,16 @@ fn compute_window_columns(
                     }
                     check_ctx()?;
                     keyed.sort_by(|(_, ka), (_, kb)| {
-                        for ((va, vb), ob) in ka.iter().zip(kb.iter()).zip(order_by.iter()) {
-                            let ord = compare_json_ordered(va, vb, ob.desc, ob.nulls_first);
+                        for (((va, vb), ob), &wide_unsigned) in
+                            ka.iter().zip(kb.iter()).zip(order_by.iter()).zip(&win_wide_flags)
+                        {
+                            let ord = compare_json_ordered_maybe_wide(
+                                va,
+                                vb,
+                                ob.desc,
+                                ob.nulls_first,
+                                wide_unsigned,
+                            );
                             if ord != Ordering::Equal {
                                 return ord;
                             }
@@ -94674,7 +96814,14 @@ fn compute_window_columns(
                     let same = sorted_ord_keys[p - 1]
                         .iter()
                         .zip(sorted_ord_keys[p].iter())
-                        .all(|(a, b)| compare_json_total(a, b) == Ordering::Equal);
+                        .zip(&win_wide_flags)
+                        .all(|((a, b), &wide_unsigned)| {
+                            let ord = match wide_unsigned {
+                                Some(u) => compare_wide_int_json(a, b, u),
+                                None => compare_json_total(a, b),
+                            };
+                            ord == Ordering::Equal
+                        });
                     peer_start[p] = if same { peer_start[p - 1] } else { p };
                 }
                 for p in (0..n.saturating_sub(1)).rev() {
@@ -102663,6 +104810,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Inside a Multi-Raft entry, integer aggregates over JOINs follow the entry's apply level:
+    /// an unstamped entry or one below `LEVEL_JOIN_EXACT_INT_AGG` keeps the earlier `Float64`
+    /// JOIN accumulation, while an entry at `LEVEL_JOIN_EXACT_INT_AGG` (and direct statements)
+    /// accumulates exact integers without precision loss above `2^53`.
+    #[test]
+    fn join_exact_int_agg_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JOIN_EXACT_INT_AGG};
+        let dir = test_temp_dir("apply_level_join_exact_int_agg");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+        let val: i64 = (1i64 << 53) + 1; // 9_007_199_254_740_993 (rounds to 2^53 in f64)
+        let exact_sum: i64 = val * 2; // 18_014_398_509_481_986
+        let legacy_sum: i64 = ((val as f64) + (val as f64)) as i64; // 18_014_398_509_481_984
+        assert_ne!(exact_sum, legacy_sum);
+
+        for sql in [
+            "CREATE TABLE l (k UInt64) ENGINE = MergeTree ORDER BY k",
+            "CREATE TABLE r (k UInt64, h UInt64) ENGINE = MergeTree ORDER BY k",
+            "CREATE TABLE out (tag String, s UInt64) ENGINE = MergeTree ORDER BY tag",
+            "INSERT INTO l VALUES (1), (2)",
+            &format!("INSERT INTO r VALUES (1, {val}), (2, {val})"),
+        ] {
+            db.query(sql).unwrap();
+        }
+        db.custom_tables().flush_table("l").unwrap();
+        db.custom_tables().flush_table("r").unwrap();
+
+        let run_sum = || -> i64 {
+            let res = db
+                .query("SELECT sum(r.h) FROM l INNER JOIN r ON l.k = r.k")
+                .unwrap();
+            let v = &res.rows[0][0];
+            v.as_i64().unwrap_or_else(|| v.as_f64().unwrap() as i64)
+        };
+
+        let unstamped = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, run_sum);
+        assert_eq!(unstamped, legacy_sum, "unstamped Raft entry keeps legacy f64");
+
+        let level1 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 32, || {
+            let _level = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG - 1);
+            run_sum()
+        });
+        assert_eq!(level1, legacy_sum, "apply level 1 keeps legacy f64");
+
+        let level2 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 33, || {
+            let _level = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG);
+            run_sum()
+        });
+        assert_eq!(level2, exact_sum, "apply level 2 uses exact integer sum");
+
+        let direct = run_sum();
+        assert_eq!(direct, exact_sum, "direct statement uses exact integer sum");
+
+        let migration = {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            run_sum()
+        };
+        assert_eq!(migration, legacy_sum, "migration outside Raft keeps legacy f64");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// TRA-337: the `VecPred` copy of a `MATCHES` / `SIMILAR TO` hit set is charged to the query
     /// memory budget, except while a replicated log entry is applied.
     #[test]
@@ -106836,6 +109047,40 @@ mod tests {
         assert!(!replicated_write_reads_masked_media_track_stats(&db, &missing_refresh, None).unwrap());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_u128_i128_div_to_f64_is_ieee754_correctly_rounded() {
+        let two53 = 1u128 << 53;
+        // Mean of (2^53 + 1) and (2^53 + 2) is 2^53 + 1.5 -> rounds up to 2^53 + 2 (NOT 2^53).
+        assert_eq!(
+            exact_u128_div_to_f64(2 * two53 + 3, 2).to_bits(),
+            ((two53 + 2) as f64).to_bits()
+        );
+        // Ties-to-even: (2^53 + 1) / 2 = 2^52 + 0.5 -> 2^52 (even).
+        assert_eq!(
+            exact_u128_div_to_f64(two53 + 1, 2).to_bits(),
+            ((1u128 << 52) as f64).to_bits()
+        );
+        // Ties-to-even: (2^53 + 3) / 2 = 2^52 + 1.5 -> 2^52 + 2 (even).
+        assert_eq!(
+            exact_u128_div_to_f64(two53 + 3, 2).to_bits(),
+            (((1u128 << 52) + 2) as f64).to_bits()
+        );
+        // Fractional exact rounding: 1/3 matches IEEE-754 1.0_f64 / 3.0_f64.
+        assert_eq!(exact_u128_div_to_f64(1, 3).to_bits(), (1.0f64 / 3.0f64).to_bits());
+        assert_eq!(exact_i128_div_to_f64(-1, 3).to_bits(), (-1.0f64 / 3.0f64).to_bits());
+        // Signed negative mean of -(2^53 + 1) and -(2^53 + 2) -> -(2^53 + 2).
+        assert_eq!(
+            exact_i128_div_to_f64(-((2 * two53 + 3) as i128), 2).to_bits(),
+            (-((two53 + 2) as f64)).to_bits()
+        );
+        // Zero and i128::MIN never overflow.
+        assert_eq!(exact_u128_div_to_f64(0, 7), 0.0);
+        assert_eq!(
+            exact_i128_div_to_f64(i128::MIN, 2).to_bits(),
+            (-((1u128 << 126) as f64)).to_bits()
+        );
     }
 }
 #[cfg(test)]

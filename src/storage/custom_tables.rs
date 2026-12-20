@@ -23394,6 +23394,12 @@ impl CustomTableStore {
                 if entry.col_type != col_def.col_type {
                     return Ok(None);
                 }
+                if matches!(
+                    entry.zone_map,
+                    Some(ZoneMapRange::UInt { max, .. }) if max > i64::MAX as u64
+                ) {
+                    return Ok(None);
+                }
             }
             col_idx_by_low.insert(name.to_ascii_lowercase(), col_idx);
         }
@@ -23861,6 +23867,12 @@ impl CustomTableStore {
                     return Ok(false);
                 };
                 if entry.col_type != col_def.col_type {
+                    return Ok(false);
+                }
+                if matches!(
+                    entry.zone_map,
+                    Some(ZoneMapRange::UInt { max, .. }) if max > i64::MAX as u64
+                ) {
                     return Ok(false);
                 }
             }
