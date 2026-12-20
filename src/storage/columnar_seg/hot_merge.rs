@@ -15,6 +15,7 @@ pub(crate) struct HotMergePlan {
     reclaim: Vec<usize>,
     first_id: u64,
     mmap_cap: usize,
+    compression_profile: CompressionProfile,
 }
 
 pub(crate) struct HotMergeOutput {
@@ -136,6 +137,7 @@ impl ColumnarStore {
             reclaim,
             first_id,
             mmap_cap: self.max_mmap_segments,
+            compression_profile: self.compression_profile,
         })
     }
 }
@@ -179,7 +181,7 @@ impl HotMergePlan {
         };
         let write = |out: &mut HotMergeOutput, spans: &[Span], min_lsn, max_lsn| -> Result<u64> {
             let id = self.first_id + out.segments.len() as u64;
-            let seg = ColumnarSegment::write_with_options_handle(
+            let seg = ColumnarSegment::write_with_options_handle_profile(
                 &self.dir,
                 id,
                 min_lsn,
@@ -188,6 +190,7 @@ impl HotMergePlan {
                 self.key_ring.clone(),
                 self.merkle.as_ref(),
                 out.segments.len() < self.mmap_cap,
+                self.compression_profile,
             )?;
             out.segments.push(seg);
             Ok(id)

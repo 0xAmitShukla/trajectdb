@@ -116,7 +116,8 @@ use crate::storage::iceberg::{
     IcebergRefreshSchedule, IcebergRefreshScheduler, IcebergSnapshotReport,
 };
 use crate::storage::compactor::{
-    build_tenant_repack_offlock, compact_local_tenant_partitioned_unpinned_with_barriers,
+    build_tenant_repack_offlock_with_profile,
+    compact_local_tenant_partitioned_unpinned_with_barriers,
     select_mixed_segments_for_cycle_with_pin_check_and_barriers, AutoCompactionPassResult,
     AutoTenantCompactorConfig, AutoTenantCompactorHandle, AutoTenantCompactorStatsSnapshot,
     RaftCheckpoint,
@@ -3877,10 +3878,11 @@ impl TrajectDb {
             read_only,
         )?;
         columnar.set_compression_profile(config.compression_profile);
-        let mut eval_lsm = EvalLsmStore::open_with_keyring(
+        let mut eval_lsm = EvalLsmStore::open_with_keyring_mode(
             &lsm_dir,
             config.eval_lsm_flush_bytes,
             key_ring.clone(),
+            read_only,
         )?;
         // Plaintext remote eval `.tsst` objects that a TDE upgrade replaced are still held when
         // that upgrade stopped after the eval store committed their sealed copies and before it
@@ -5741,7 +5743,14 @@ impl TrajectDb {
                     if paused_strong.load(Ordering::Acquire) {
                         return Ok(AutoCompactionPassResult::default());
                     }
-                    let (snapshot, has_pending_cold, seg_dir, kr, merkle_handle) = {
+                    let (
+                        snapshot,
+                        has_pending_cold,
+                        seg_dir,
+                        kr,
+                        merkle_handle,
+                        compression_profile,
+                    ) = {
                         let guard = inner_strong
                             .read()
                             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -5751,6 +5760,7 @@ impl TrajectDb {
                             guard.columnar.dir().to_path_buf(),
                             guard.columnar.key_ring_clone(),
                             guard.merkle.read_handle(),
+                            guard.columnar.compression_profile(),
                         )
                     };
                     // Off-lock background compaction NEVER holds `lock_for_lww_clear_decision` and
@@ -5774,13 +5784,14 @@ impl TrajectDb {
                     let mut rows_repacked = 0usize;
 
                     if !selected.is_empty()
-                        && let Some(plan) = build_tenant_repack_offlock(
+                        && let Some(plan) = build_tenant_repack_offlock_with_profile(
                             &selected,
                             total_segs,
                             &seg_dir,
                             &pass_cfg,
                             kr,
                             Some(&merkle_handle),
+                            compression_profile,
                             || {
                                 let mut guard = inner_strong
                                     .write()
@@ -6647,7 +6658,6 @@ impl TrajectDb {
         let Ok(db) = self.inner.read() else {
             return Vec::new();
         };
-        let codec = DbConfig::compression_profile_name(db.config.compression_profile).to_string();
         let mut out = Vec::with_capacity(db.columnar.segments.len() + 1);
         for seg in &db.columnar.segments {
             let name = seg
@@ -6658,6 +6668,7 @@ impl TrajectDb {
                 .unwrap_or_else(|| format!("seg_{:08}.tseg", seg.zonemap.segment_id));
             let live_rows = (seg.zonemap.row_count as u64)
                 .saturating_sub(seg.deleted_row_count());
+            let codec = DbConfig::compression_profile_name(seg.compression_profile()).to_string();
             out.push(CustomPartInfo {
                 database: "default".to_string(),
                 table: "spans".to_string(),
@@ -6665,7 +6676,7 @@ impl TrajectDb {
                 active: true,
                 rows: live_rows,
                 bytes_on_disk: seg.file_size_bytes,
-                compression_codec: codec.clone(),
+                compression_codec: codec,
                 schema_version: 1,
             });
         }
@@ -11824,6 +11835,7 @@ impl TrajectDb {
             seg_dir: PathBuf,
             key_ring: Option<KeyRing>,
             merkle_handle: crate::storage::merkle_dag::MerkleReadHandle,
+            compression_profile: CompressionProfile,
             has_mvs: bool,
             has_rollups: bool,
         }
@@ -11938,6 +11950,7 @@ impl TrajectDb {
                                     seg_dir: db.columnar.dir().to_path_buf(),
                                     key_ring: db.columnar.key_ring_clone(),
                                     merkle_handle: db.merkle.read_handle(),
+                                    compression_profile: db.columnar.compression_profile(),
                                     has_mvs: has_spans_mvs,
                                     has_rollups: has_dirty_rollups,
                                 });
@@ -12084,7 +12097,7 @@ impl TrajectDb {
                         let owned_spans: Vec<Span> =
                             job.spans.iter().map(|s| (**s).clone()).collect();
                         let write_res =
-                            crate::storage::columnar_seg::ColumnarSegment::write_with_options_handle(
+                            crate::storage::columnar_seg::ColumnarSegment::write_with_options_handle_profile(
                                 &job.seg_dir,
                                 job.seg_id,
                                 job.min_lsn,
@@ -12093,6 +12106,7 @@ impl TrajectDb {
                                 job.key_ring.clone(),
                                 Some(&job.merkle_handle),
                                 job.allow_mmap,
+                                job.compression_profile,
                             );
                         let seg = match write_res {
                             Ok(s) => s,
@@ -24830,7 +24844,7 @@ impl TrajectDb {
             .merkle_generation
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let (data_dir, keyring, remote_ctx) = {
+        let (data_dir, keyring, remote_ctx, merkle_quarantined) = {
             let db = self
                 .inner
                 .read()
@@ -24842,16 +24856,33 @@ impl TrajectDb {
             } else {
                 None
             };
+            let quarantined: Vec<(u32, String)> = db
+                .merkle
+                .corrupted_frames()
+                .iter()
+                .map(|cf| (cf.pack_id, cf.detail.clone()))
+                .collect();
             (
                 db.config.data_dir.clone(),
                 db.config.resolved_key_ring(),
                 rctx,
+                quarantined,
             )
         };
         let (mut rep, cancelled) =
             scrub_directory_with_keyring_cancellable(&data_dir, keyring.clone(), cancel);
         if cancelled || is_cancelled() {
             return Ok(None);
+        }
+        for (pack_id, detail) in merkle_quarantined {
+            let needle = if pack_id == 0 {
+                "dag_nodes.log".to_string()
+            } else {
+                format!("pack_{pack_id:06}.pak")
+            };
+            if !rep.corruptions_found.iter().any(|c| c.contains(&needle)) {
+                rep.corruptions_found.push(detail);
+            }
         }
         // Test barrier after the file scan, with the generation guard still held.
         #[cfg(test)]

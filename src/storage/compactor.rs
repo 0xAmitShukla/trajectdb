@@ -3206,6 +3206,7 @@ where
 
     let out_dir = columnar.dir().to_path_buf();
     let key_ring = columnar.key_ring_clone();
+    let compression_profile = columnar.compression_profile();
     let mut new_segs: Vec<ColumnarSegment> = Vec::new();
     let mut created_paths: Vec<PathBuf> = Vec::new();
     let mut remove_ids: Vec<u64> = Vec::new();
@@ -3289,7 +3290,7 @@ where
             });
             for chunk in spans.chunks(MAX_SPANS_PER_COMPACTED_SEG) {
                 let (seg_id, allow_mmap) = columnar.reserve_offlock_flush_slot();
-                let new_seg = ColumnarSegment::write_with_options_handle(
+                let new_seg = ColumnarSegment::write_with_options_handle_profile(
                     &out_dir,
                     seg_id,
                     min_lsn,
@@ -3298,6 +3299,7 @@ where
                     key_ring.clone(),
                     merkle_handle,
                     allow_mmap,
+                    compression_profile,
                 )?;
                 created_paths.push(new_seg.path.clone());
                 new_segs.push(new_seg);
@@ -3403,13 +3405,15 @@ where
             .with_max_segments_per_cycle(unpinned.len().max(1));
         let out_dir = columnar.dir().to_path_buf();
         let key_ring = columnar.key_ring_clone();
-        let Some(plan) = build_tenant_repack_offlock(
+        let compression_profile = columnar.compression_profile();
+        let Some(plan) = build_tenant_repack_offlock_with_profile(
             &unpinned,
             total_arg,
             &out_dir,
             &cfg,
             key_ring,
             merkle_handle,
+            compression_profile,
             || Ok(columnar.reserve_offlock_flush_slot()),
         )?
         else {
@@ -3590,6 +3594,32 @@ pub fn build_tenant_repack_offlock<F>(
     config: &AutoTenantCompactorConfig,
     key_ring: Option<KeyRing>,
     merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+    reserve_slot: F,
+) -> Result<Option<PlannedTenantRepack>>
+where
+    F: FnMut() -> Result<(u64, bool)>,
+{
+    build_tenant_repack_offlock_with_profile(
+        selected,
+        total_store_segments,
+        output_dir,
+        config,
+        key_ring,
+        merkle_handle,
+        crate::codec::compress::CompressionProfile::Balanced,
+        reserve_slot,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_tenant_repack_offlock_with_profile<F>(
+    selected: &[Arc<ColumnarSegment>],
+    total_store_segments: usize,
+    output_dir: &Path,
+    config: &AutoTenantCompactorConfig,
+    key_ring: Option<KeyRing>,
+    merkle_handle: Option<&crate::storage::merkle_dag::MerkleReadHandle>,
+    compression_profile: crate::codec::compress::CompressionProfile,
     mut reserve_slot: F,
 ) -> Result<Option<PlannedTenantRepack>>
 where
@@ -3871,7 +3901,7 @@ where
                 }
                 let chunk_spans: Vec<Span> = spans.drain(..end).collect();
                 let (seg_id, allow_mmap) = reserve_slot()?;
-                let new_seg = ColumnarSegment::write_with_options_handle(
+                let new_seg = ColumnarSegment::write_with_options_handle_profile(
                     output_dir,
                     seg_id,
                     min_lsn,
@@ -3880,6 +3910,7 @@ where
                     key_ring.clone(),
                     merkle_handle,
                     allow_mmap,
+                    compression_profile,
                 )?;
                 rows_repacked = rows_repacked.saturating_add(chunk_spans.len());
                 if *is_dedicated_pure && !is_mixed_tenant_segment(&new_seg) {
@@ -3939,13 +3970,15 @@ pub fn run_auto_compaction_pass_on_stores(
     if !selected.is_empty() {
         let dir = columnar.dir().to_path_buf();
         let kr = columnar.key_ring_clone();
-        if let Some(plan) = build_tenant_repack_offlock(
+        let compression_profile = columnar.compression_profile();
+        if let Some(plan) = build_tenant_repack_offlock_with_profile(
             &selected,
             total_segs,
             &dir,
             config,
             kr,
             None,
+            compression_profile,
             || Ok(columnar.reserve_offlock_flush_slot()),
         )? {
             let in_cnt = plan.replaced_segments.len();
