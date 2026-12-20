@@ -18332,6 +18332,7 @@ fn extract_core_span_pre_where(
             || expr_contains_window(&conj)
             || expr_needs_payload_hydration(&conj)
             || expr_contains_subquery_or_volatile(&conj)
+            || expr_contains_trajectory(&conj)
             || conjunct_reads_prefilter_unsafe_ext(&conj, no_prefilter_ext_cols)
         {
             continue;
@@ -29134,6 +29135,23 @@ fn execute_select_leaf_inner(
         },
         _ => false,
     });
+    let traj_rls_fast_ok = all_hints.trajectory_patterns.is_empty()
+        || span_rls_policies.is_empty()
+        || (!guard.columnar.segments.iter().any(|seg| {
+            seg.attrs_may_require_hydration()
+                && span_rls_policies
+                    .iter()
+                    .any(|p| seg_attr_unindexed(seg, &p.filter_column.to_ascii_lowercase()))
+        }) && !span_rls_policies.iter().any(|p| {
+            let col_raw = p.filter_column.trim();
+            let col_low = col_raw.to_ascii_lowercase();
+            col_raw != col_low
+                || col_low == "conversation_id"
+                || guard.memtable_has_cdc_attr_key(&col_low)
+                || span_extensions
+                    .iter()
+                    .any(|ext| ext.name.eq_ignore_ascii_case(&col_low))
+        }));
     let use_span_fast_path = raw_fast
         && !has_rrf
         && qctx.exclude_migrated_ring.is_none()
@@ -29148,6 +29166,7 @@ fn execute_select_leaf_inner(
         && !stmt.with_rollup
         && !stmt_has_window(&stmt)
         && rls_fast_compatible
+        && traj_rls_fast_ok
         && ctx.exists_flags.is_empty();
     let mut stmt = stmt;
     if use_span_fast_path && !rls_policies.is_empty() {
@@ -29523,10 +29542,12 @@ fn execute_select_leaf_inner(
         // produce identical results whether raw IDs are present or not -> skip `confirm_raw_id_active`
         // (avoids touching `SA02` `shredded_attrs` completely on `Q1`!).
         if !all_hints.trajectory_patterns.is_empty() && !is_lww_now {
-            evaluate_trajectory_patterns_columnar(
+            let _ = evaluate_trajectory_patterns_columnar(
                 &all_hints.trajectory_patterns,
                 &matching_segs,
                 &memtable_snap,
+                &span_rls_policies,
+                &span_extensions,
                 stmt.where_clause.as_ref(),
                 &plan.hints,
                 &mut ctx,
@@ -30384,10 +30405,12 @@ fn execute_select_leaf_inner(
                 .iter()
                 .any(|p| !ctx.trajectory_traces.contains_key(p))
         {
-            evaluate_trajectory_patterns_columnar(
+            let _ = evaluate_trajectory_patterns_columnar(
                 &all_hints.trajectory_patterns,
                 &matching_segs,
                 &memtable_snap,
+                &span_rls_policies,
+                &span_extensions,
                 stmt.where_clause.as_ref(),
                 &plan.hints,
                 &mut ctx,
@@ -30427,6 +30450,7 @@ fn execute_select_leaf_inner(
         }
 
         if entity_fast_eligible
+            && traj_ready
             && let Some(ent_res) = try_vectorized_entity_rollup(
                 &stmt,
                 &matching_segs,
@@ -32058,14 +32082,26 @@ fn execute_select_leaf_inner(
         );
     if derived_span_rollup_rls {
         let mut invisible_traces: HashSet<TraceId> = HashSet::new();
-        loaded_spans.retain(|sp| {
-            let row = span_to_row(sp);
-            let ok = row_satisfies_rls(&row, &span_rls_policies);
-            if !ok {
+        let mut kept: Vec<Span> = Vec::with_capacity(loaded_spans.len());
+        for mut sp in loaded_spans {
+            let defer_policy = policy_needs_payload
+                || deferred_policy_value(&sp, &span_rls_policies, &span_extensions);
+            if defer_policy
+                && let Some(ref mh) = merkle_handle_opt
+            {
+                let hbytes = crate::engine::hydrate_span_with_handle(&mut sp, mh)?;
+                if hbytes > 0 {
+                    qctx.reserve_memory(hbytes)?;
+                }
+            }
+            let row = span_to_row(&sp);
+            if row_satisfies_rls(&row, &span_rls_policies) {
+                kept.push(sp);
+            } else {
                 invisible_traces.insert(sp.trace_id);
             }
-            ok
-        });
+        }
+        loaded_spans = kept;
         if let Some(ref mut sc_list) = preloaded_scores {
             let allowed_traces: HashSet<TraceId> =
                 loaded_spans.iter().map(|s| s.trace_id).collect();
@@ -32091,7 +32127,31 @@ fn execute_select_leaf_inner(
             .cloned()
             .collect();
         if !missing.is_empty() {
-            evaluate_trajectory_patterns_over_spans(&missing, &loaded_spans, &mut ctx)?;
+            if !derived_span_rollup_rls && !span_rls_policies.is_empty() {
+                if let Some(ref mh) = merkle_handle_opt {
+                    for sp in &mut loaded_spans {
+                        if policy_needs_payload
+                            || deferred_policy_value(sp, &span_rls_policies, &span_extensions)
+                        {
+                            let hbytes = crate::engine::hydrate_span_with_handle(sp, mh)?;
+                            if hbytes > 0 {
+                                qctx.reserve_memory(hbytes)?;
+                            }
+                        }
+                    }
+                }
+                let visible_spans: Vec<&Span> = loaded_spans
+                    .iter()
+                    .filter(|sp| {
+                        let row = span_to_row_with_exts(sp, &span_extensions);
+                        row_satisfies_rls(&row, &span_rls_policies)
+                    })
+                    .collect();
+                evaluate_trajectory_patterns_over_spans(&missing, &visible_spans, &mut ctx)?;
+            } else {
+                let all_refs: Vec<&Span> = loaded_spans.iter().collect();
+                evaluate_trajectory_patterns_over_spans(&missing, &all_refs, &mut ctx)?;
+            }
         }
     }
 
@@ -72545,20 +72605,92 @@ fn build_trajectory_prefilter(
     Some(iter.fold(first, |acc, p| VecPred::And(Box::new(acc), Box::new(p))))
 }
 
+/// Compile active span RLS policies into a strict (non-relaxable) `VecPred` for columnar
+/// trajectory matching. Returns `Some(None)` when no span RLS policies are active, `Some(Some(p))`
+/// when every policy can be enforced identically to `row_satisfies_rls` on projected columns, and
+/// `None` when trajectory evaluation must defer to the row-level RLS-filtered span path.
+fn compile_trajectory_rls_pred(
+    span_rls_policies: &[RlsPolicy],
+    span_extensions: &[BuiltinColumnExtension],
+    matching_segs: &[Arc<ColumnarSegment>],
+    memtable_snap: &[Arc<Span>],
+    rls_attrs: &mut Vec<String>,
+) -> Option<Option<VecPred>> {
+    if span_rls_policies.is_empty() {
+        return Some(None);
+    }
+    if memtable_snap
+        .iter()
+        .any(|sp| deferred_policy_value(sp, span_rls_policies, span_extensions))
+    {
+        return None;
+    }
+    let mut rls_pred: Option<VecPred> = None;
+    for pol in span_rls_policies {
+        let col_raw = pol.filter_column.trim();
+        let col_low = col_raw.to_ascii_lowercase();
+        if col_raw != col_low
+            || col_low == "conversation_id"
+            || pol.filter_value.eq_ignore_ascii_case("NULL")
+            || span_extensions
+                .iter()
+                .any(|ext| ext.name.eq_ignore_ascii_case(&col_low))
+            || (is_promoted_span_attr(&col_low)
+                && parse_comparison_number(&pol.filter_value).is_some())
+        {
+            return None;
+        }
+        let p_expr = Expr::Binary {
+            left: Box::new(Expr::Column(col_low)),
+            op: BinOp::Eq,
+            right: Box::new(Expr::Literal(Literal::Str(pol.filter_value.clone()))),
+        };
+        let vp = compile_vec_pred(&p_expr, rls_attrs, None)?;
+        rls_pred = Some(match rls_pred {
+            Some(prev) => VecPred::And(Box::new(prev), Box::new(vp)),
+            None => vp,
+        });
+    }
+    if let Some(ref rp) = rls_pred
+        && matching_segs
+            .iter()
+            .any(|seg| seg.attrs_may_require_hydration() && vec_pred_has_unindexed_attr(rp, seg))
+    {
+        return None;
+    }
+    Some(rls_pred)
+}
+
 /// Evaluate all `TRAJECTORY '...'` patterns directly from minimal `.tseg` projected columns
 /// (`trace_id`, `start_ns`, `step_index`, `kind`, `status`, plus dict-precomputed `name_filter` bits)
-/// after SIMD `project_id`/`start_time` prefiltering — 24 bytes/span instead of full `Span` decode!
+/// over strictly RLS-visible spans after SIMD prefiltering.
+/// Returns `Ok(true)` when all patterns were evaluated and stored in `ctx.trajectory_traces`, or
+/// `Ok(false)` when evaluation must fall back to the row-level RLS-filtered span path.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_trajectory_patterns_columnar(
     patterns: &[String],
     matching_segs: &[Arc<ColumnarSegment>],
     memtable_snap: &[Arc<Span>],
+    span_rls_policies: &[RlsPolicy],
+    span_extensions: &[BuiltinColumnExtension],
     where_clause: Option<&Expr>,
     hints: &PushdownHints,
     ctx: &mut EvalContext,
     qctx: &QueryExecutionContext,
-) -> Result<()> {
+) -> Result<bool> {
     use crate::codec::columnar::DecodedStringCol;
     use crate::storage::columnar_seg::ColMask;
+
+    let mut rls_attrs: Vec<String> = Vec::new();
+    let Some(rls_pred) = compile_trajectory_rls_pred(
+        span_rls_policies,
+        span_extensions,
+        matching_segs,
+        memtable_snap,
+        &mut rls_attrs,
+    ) else {
+        return Ok(false);
+    };
 
     let mut parsed_pats: Vec<(String, TrajectoryPattern)> = Vec::with_capacity(patterns.len());
     let mut unique_filters: Vec<String> = Vec::new();
@@ -72575,7 +72707,7 @@ fn evaluate_trajectory_patterns_columnar(
                 } else {
                     let pos = unique_filters.len();
                     if pos >= 64 {
-                        return Ok(());
+                        return Ok(false);
                     }
                     unique_filters.push(nfl);
                     pos
@@ -72604,6 +72736,9 @@ fn evaluate_trajectory_patterns_columnar(
         col_mask.add(ColMask::MODEL);
         col_mask.add(ColMask::NAME);
         col_mask.add(ColMask::AGENT);
+    }
+    if let Some(ref rp) = rls_pred {
+        collect_vec_pred_col_mask(rp, &mut col_mask);
     }
     if let Some(ref p) = prefilter {
         collect_vec_pred_col_mask(p, &mut col_mask);
@@ -72682,23 +72817,27 @@ fn evaluate_trajectory_patterns_columnar(
         let seg_prefilter = prefilter
             .as_ref()
             .and_then(|p| relax_vec_pred_for_seg(p, seg));
-        let shredded = if seg_prefilter.is_none() || filter_attrs.is_empty() {
-            HashMap::new()
-        } else if !seg.attrs_may_require_hydration() {
-            seg.read_shredded_attributes_cached(&filter_attrs)?
-        } else {
-            let safe_attrs: Vec<String> = filter_attrs
-                .iter()
-                .filter(|k| !seg_attr_unindexed(seg, k))
-                .cloned()
-                .collect();
-            if safe_attrs.is_empty() {
-                HashMap::new()
-            } else {
-                seg.read_shredded_attributes_cached(&safe_attrs)?
-            }
+        let seg_pred = match (&rls_pred, seg_prefilter) {
+            (Some(rp), Some(pp)) => Some(VecPred::And(Box::new(rp.clone()), Box::new(pp))),
+            (Some(rp), None) => Some(rp.clone()),
+            (None, Some(pp)) => Some(pp),
+            (None, None) => None,
         };
-        let mask_opt: Option<Vec<u64>> = match seg_prefilter.as_ref() {
+        let mut load_attrs: Vec<String> = rls_attrs.clone();
+        if seg_pred.is_some() && !filter_attrs.is_empty() {
+            let needs_hydration = seg.attrs_may_require_hydration();
+            for k in &filter_attrs {
+                if !load_attrs.contains(k) && (!needs_hydration || !seg_attr_unindexed(seg, k)) {
+                    load_attrs.push(k.clone());
+                }
+            }
+        }
+        let shredded = if load_attrs.is_empty() {
+            HashMap::new()
+        } else {
+            seg.read_shredded_attributes_cached(&load_attrs)?
+        };
+        let mask_opt: Option<Vec<u64>> = match seg_pred.as_ref() {
             Some(p) => {
                 let mut m = eval_vec_pred_bitmask(p, seg, &proj, &shredded, n);
                 if seg.deleted_row_count() > 0 {
@@ -72825,6 +72964,11 @@ fn evaluate_trajectory_patterns_columnar(
     }
 
     for sp in memtable_snap {
+        if let Some(ref rp) = rls_pred
+            && !eval_vec_pred_span(rp, sp)
+        {
+            continue;
+        }
         if let Some(ref p) = prefilter
             && !eval_vec_pred_span(p, sp)
         {
@@ -72880,13 +73024,14 @@ fn evaluate_trajectory_patterns_columnar(
         }
         ctx.trajectory_traces.insert(pat_str, tr_set);
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Zero-Span-clone trajectory pattern evaluator for fallback paths (e.g. LWW-active queries).
+/// Zero-Span-clone trajectory pattern evaluator for fallback paths (e.g. LWW-active queries or
+/// RLS policies requiring row-level evaluation).
 fn evaluate_trajectory_patterns_over_spans(
     patterns: &[String],
-    spans: &[Span],
+    spans: &[&Span],
     ctx: &mut EvalContext,
 ) -> Result<()> {
     let mut parsed_pats: Vec<(String, TrajectoryPattern)> = Vec::with_capacity(patterns.len());
@@ -72906,7 +73051,7 @@ fn evaluate_trajectory_patterns_over_spans(
                     if pos >= 64 {
                         // Extreme >64-filter edge case: evaluate via reference slices
                         let mut by_trace_ref: HashMap<TraceId, Vec<Span>> = HashMap::new();
-                        for sp in spans {
+                        for &sp in spans {
                             by_trace_ref
                                 .entry(sp.trace_id)
                                 .or_default()
@@ -72938,7 +73083,7 @@ fn evaluate_trajectory_patterns_over_spans(
 
     let need_names = !unique_filters.is_empty();
     let mut by_trace: HashMap<TraceId, Vec<LightTrajSpan>> = HashMap::new();
-    for sp in spans {
+    for &sp in spans {
         let mut name_match_mask = 0u64;
         if need_names {
             let tl = sp.tool_name.to_ascii_lowercase();

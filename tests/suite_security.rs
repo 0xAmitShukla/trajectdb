@@ -146,3 +146,5 @@ mod tra314_media_track_header_auth;
 mod tra414_415_tde_upgrade;
 #[path = "tra61_compliance.rs"]
 mod tra61_compliance;
+#[path = "trajectory_rls_visible_spans.rs"]
+mod trajectory_rls_visible_spans;
