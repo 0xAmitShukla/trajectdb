@@ -9505,9 +9505,8 @@ impl ShardRaftGroup {
             ));
         }
 
-        let req_read_only = req.headers.get("x-trajectdb-read-only").is_some_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-        });
+        let req_read_only =
+            crate::server::ch_http_format::request_clickhouse_readonly_mode(req).is_active();
         let is_safe_method = matches!(method, "GET" | "HEAD" | "OPTIONS");
         let is_sql_post = method == "POST"
             && matches!(
@@ -9941,12 +9940,14 @@ impl ShardRaftGroup {
                         principal_tenant,
                         explicit_db.as_deref(),
                     )?;
-                } else if !principal.can_write
+                } else if (req_read_only || !principal.can_write)
                     && !crate::query::executor::is_read_only_sql_allow_parse_err(trimmed_sql)
                 {
-                    return Err(DbError::PermissionDenied(
-                        "forbidden: role lacks write privileges".into(),
-                    ));
+                    return Err(DbError::PermissionDenied(if req_read_only {
+                        "read-only request: mutating SQL statements are not permitted".into()
+                    } else {
+                        "forbidden: role lacks write privileges".into()
+                    }));
                 }
             }
             // ClickHouse `POST /` inserts: reject a table that is missing on this leader before
@@ -15124,10 +15125,10 @@ impl MultiRaftClusterNode {
             let is_propose = parsed.req.method == "POST"
                 && parse_group_route(&parsed.req.path).is_some_and(|(_, act)| act == "propose");
             if is_propose {
-                let is_ro = parsed.req.headers.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("x-trajectdb-read-only")
-                        && matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-                });
+                let is_ro = crate::server::ch_http_format::request_clickhouse_readonly_mode(
+                    &parsed.req,
+                )
+                .is_active();
                 if is_ro {
                     let _ = write_http_response(
                         reader.get_mut(),
