@@ -116,6 +116,7 @@ pub const CH_ERR_SYNTAX_ERROR: i32 = 62;
 pub const CH_ERR_UNKNOWN_DATABASE: i32 = 81;
 pub const CH_ERR_UNEXPECTED_PACKET: i32 = 102;
 pub const CH_ERR_TIMEOUT_EXCEEDED: i32 = 159;
+pub const CH_ERR_SIZES_OF_ARRAYS_DONT_MATCH: i32 = 190;
 pub const CH_ERR_TOO_MANY_SIMULTANEOUS_QUERIES: i32 = 202;
 pub const CH_ERR_MEMORY_LIMIT_EXCEEDED: i32 = 241;
 /// `NOT_ENOUGH_SPACE`: the volume is full or the disk quota is exhausted.
@@ -3166,6 +3167,21 @@ fn parse_ch_schema_hint_type_depth(spec: &str, depth: usize) -> Option<ChType> {
         let v_ty = parse_ch_schema_hint_type_depth(v_s, depth + 1)?;
         return Some(ChType::Map(Box::new(k_ty), Box::new(v_ty)));
     }
+    if let Some(inner) = strip_wrapper(s, "Tuple") {
+        let parts = split_top_level_commas(inner);
+        if parts.is_empty() || parts.len() > 64 {
+            return None;
+        }
+        let mut elems = Vec::with_capacity(parts.len());
+        for p in parts {
+            let elem_ty = parse_ch_schema_hint_type_depth(p, depth + 1).or_else(|| {
+                strip_named_tuple_element_prefix(p)
+                    .and_then(|ty_part| parse_ch_schema_hint_type_depth(ty_part, depth + 1))
+            })?;
+            elems.push(elem_ty);
+        }
+        return Some(ChType::Tuple(elems));
+    }
     if strip_wrapper(s, "Vector").is_some() {
         return Some(ChType::Array(Box::new(ChType::Float32)));
     }
@@ -3177,7 +3193,7 @@ fn parse_ch_schema_hint_type_depth(spec: &str, depth: usize) -> Option<ChType> {
     if is_semistructured_ch_type_hint(s) {
         return Some(ChType::String);
     }
-    ChType::parse(s).ok()
+    ChType::parse_with_depth(s, depth).ok()
 }
 
 /// Public helper for Coordinator/custom handlers to build ClickHouse sample-block schemas
@@ -4231,6 +4247,7 @@ pub enum ChType {
     Float32,
     Float64,
     Bool,
+    Nothing,
     String,
     FixedString(usize),
     DateTime,
@@ -4269,6 +4286,7 @@ impl ChType {
             ChType::Float32 => "Float32".into(),
             ChType::Float64 => "Float64".into(),
             ChType::Bool => "Bool".into(),
+            ChType::Nothing => "Nothing".into(),
             ChType::String => "String".into(),
             ChType::FixedString(n) => format!("FixedString({n})"),
             ChType::DateTime => "DateTime".into(),
@@ -4365,8 +4383,8 @@ impl ChType {
                 let elem_ty = match Self::parse_with_depth(p, depth + 1) {
                     Ok(t) => t,
                     Err(_) => {
-                        if let Some((_, ty_part)) = p.split_once(char::is_whitespace) {
-                            Self::parse_with_depth(ty_part.trim(), depth + 1)?
+                        if let Some(ty_part) = strip_named_tuple_element_prefix(p) {
+                            Self::parse_with_depth(ty_part, depth + 1)?
                         } else {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -4461,6 +4479,7 @@ impl ChType {
             "Float32" => Ok(ChType::Float32),
             "Float64" => Ok(ChType::Float64),
             "Bool" | "Boolean" => Ok(ChType::Bool),
+            "Nothing" => Ok(ChType::Nothing),
             "String" => Ok(ChType::String),
             "Date" => Ok(ChType::Date),
             "Date32" => Ok(ChType::Date32),
@@ -4478,27 +4497,27 @@ impl ChType {
 fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0usize;
-    let mut in_single = false;
+    let mut quote: Option<u8> = None;
     let mut start = 0usize;
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_single {
+        if let Some(q) = quote {
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 2;
                 continue;
             }
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
                     i += 2;
                     continue;
                 }
-                in_single = false;
+                quote = None;
             }
         } else {
             match b {
-                b'\'' => in_single = true,
+                b'\'' | b'"' | b'`' => quote = Some(b),
                 b'(' => depth += 1,
                 b')' => depth = depth.saturating_sub(1),
                 b',' if depth == 0 => {
@@ -4518,6 +4537,50 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
         out.push(tail);
     }
     out
+}
+
+fn strip_named_tuple_element_prefix(elem: &str) -> Option<&str> {
+    let s = elem.trim();
+    let bytes = s.as_bytes();
+    if let Some(&first) = bytes.first()
+        && (first == b'`' || first == b'"')
+    {
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == first {
+                if i + 1 < bytes.len() && bytes[i + 1] == first {
+                    i += 2;
+                    continue;
+                }
+                let rest = s[i + 1..].trim();
+                if !rest.is_empty() && !rest.starts_with('(') && !rest.starts_with('=') {
+                    return Some(rest);
+                }
+                return None;
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let (lead, rest) = s.split_once(char::is_whitespace)?;
+    let rest = rest.trim();
+    if !lead.is_empty()
+        && !lead.contains('(')
+        && !lead.contains(')')
+        && !lead.contains('\'')
+        && !lead.contains(',')
+        && !rest.is_empty()
+        && !rest.starts_with('(')
+        && !rest.starts_with('=')
+    {
+        Some(rest)
+    } else {
+        None
+    }
 }
 
 fn parse_enum_entry(part: &str) -> io::Result<(String, i64)> {
@@ -4584,19 +4647,78 @@ fn parse_enum_entries_i16(inner: &str) -> io::Result<Vec<(String, i16)>> {
 
 fn strip_wrapper<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let rest = s.strip_prefix(prefix)?;
-    let rest = rest.strip_prefix('(')?;
-    rest.strip_suffix(')')
+    if !rest.starts_with('(') || !rest.ends_with(')') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i != bytes.len() - 1 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if depth == 0 && quote.is_none() {
+        Some(&rest[1..rest.len() - 1])
+    } else {
+        None
+    }
 }
 
 fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
     let mut depth = 0usize;
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => return Some((s[..idx].trim(), s[idx + 1..].trim())),
-            _ => {}
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => return Some((s[..i].trim(), s[i + 1..].trim())),
+                _ => {}
+            }
         }
+        i += 1;
     }
     None
 }
@@ -5339,6 +5461,11 @@ fn read_column_data<R: Read>(
             let buf = read_exact_incremental(r, n_rows)?;
             Ok(buf.into_iter().map(|b| JsonValue::Bool(b != 0)).collect())
         }
+        ChType::Nothing => {
+            budget.consume_bytes(n_rows)?;
+            let _ = read_exact_incremental(r, n_rows)?;
+            Ok(vec![JsonValue::Null; n_rows])
+        }
         ChType::String | ChType::AggregateFunction(_) => {
             let mut out = Vec::with_capacity(cap);
             for _ in 0..n_rows {
@@ -5755,6 +5882,7 @@ fn write_column_data<W: Write>(w: &mut W, ty: &ChType, vals: &[&JsonValue]) -> i
             for v in vals {
                 let u: u128 = match v {
                     JsonValue::Int(i) if *i >= 0 => *i as u128,
+                    JsonValue::Float(f) if f.is_finite() && *f >= 0.0 => *f as u128,
                     JsonValue::String(s) => s.trim().parse::<u128>().unwrap_or(0),
                     _ => 0,
                 };
@@ -5790,6 +5918,7 @@ fn write_column_data<W: Write>(w: &mut W, ty: &ChType, vals: &[&JsonValue]) -> i
             for v in vals {
                 let i: i128 = match v {
                     JsonValue::Int(x) => *x as i128,
+                    JsonValue::Float(f) if f.is_finite() => *f as i128,
                     JsonValue::String(s) => s.trim().parse::<i128>().unwrap_or(0),
                     _ => 0,
                 };
@@ -5818,6 +5947,17 @@ fn write_column_data<W: Write>(w: &mut W, ty: &ChType, vals: &[&JsonValue]) -> i
                     _ => false,
                 };
                 w.write_all(&[u8::from(b)])?;
+            }
+            Ok(())
+        }
+        ChType::Nothing => {
+            // ClickHouse `SerializationNothing::serializeBinaryBulk` writes one `'0'` byte per row.
+            const ZEROS: [u8; 1024] = [b'0'; 1024];
+            let mut remaining = vals.len();
+            while remaining > 0 {
+                let chunk = remaining.min(ZEROS.len());
+                w.write_all(&ZEROS[..chunk])?;
+                remaining -= chunk;
             }
             Ok(())
         }
@@ -7332,6 +7472,10 @@ fn map_db_error_to_clickhouse_code(err: &DbError) -> i32 {
             } else if low.contains("denied") || low.contains("forbidden") || low.contains("permission")
             {
                 CH_ERR_ACCESS_DENIED
+            } else if low.contains("different array size")
+                || low.contains("sizes_of_arrays_dont_match")
+            {
+                CH_ERR_SIZES_OF_ARRAYS_DONT_MATCH
             } else {
                 CH_ERR_BAD_ARGUMENTS
             }
@@ -8549,5 +8693,81 @@ mod tests {
         assert_eq!(reached, 1, "an insert without lww_scope reaches the handler");
         let (_, message) = exception(&output);
         assert!(!message.contains("lww_scope"), "{message}");
+    }
+
+    #[test]
+    fn ch_type_nothing_wire_format_is_ascii_zero_byte_per_row() {
+        let mut buf = Vec::new();
+        let nulls = [JsonValue::Null, JsonValue::Null, JsonValue::Null];
+        let refs: Vec<&JsonValue> = nulls.iter().collect();
+        write_column_data(&mut buf, &ChType::Nothing, &refs).unwrap();
+        assert_eq!(buf, b"000", "ClickHouse Nothing writes one '0' byte per row");
+
+        let mut budget = DecodeBudget::new(1024 * 1024, 1024);
+        let decoded = read_column_data(&mut Cursor::new(&buf), &ChType::Nothing, 3, &mut budget)
+            .unwrap();
+        assert_eq!(decoded, nulls);
+
+        // Nullable(Nothing): null map (1 per row) followed by '0' byte per row.
+        let nullable_nothing = ChType::Nullable(Box::new(ChType::Nothing));
+        assert_eq!(nullable_nothing.to_wire_name(), "Nullable(Nothing)");
+        assert_eq!(ChType::parse("Nullable(Nothing)").unwrap(), nullable_nothing);
+        let mut nbuf = Vec::new();
+        write_column_data(&mut nbuf, &nullable_nothing, &refs[..2]).unwrap();
+        assert_eq!(nbuf, [1u8, 1u8, b'0', b'0']);
+        let decoded_n = read_column_data(
+            &mut Cursor::new(&nbuf),
+            &nullable_nothing,
+            2,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(decoded_n, [JsonValue::Null, JsonValue::Null]);
+
+        // Array(Nothing) with an empty array writes only the 8-byte offset 0.
+        let arr_nothing = ChType::Array(Box::new(ChType::Nothing));
+        assert_eq!(ChType::parse("Array(Nothing)").unwrap(), arr_nothing);
+        let empty = JsonValue::Array(Vec::new());
+        let mut abuf = Vec::new();
+        write_column_data(&mut abuf, &arr_nothing, &[&empty]).unwrap();
+        assert_eq!(abuf, 0u64.to_le_bytes());
+    }
+
+    #[test]
+    fn ch_type_named_tuples_nested_commas_and_depth_bounds() {
+        let named = ChType::parse("Tuple(a Int64, b String)").unwrap();
+        assert_eq!(named.to_wire_name(), "Tuple(Int64, String)");
+
+        let nested =
+            ChType::parse("Tuple(a Map(String, Int64), b Tuple(x UInt8, y Decimal(10, 2)))")
+                .unwrap();
+        assert_eq!(
+            nested.to_wire_name(),
+            "Tuple(Map(String, Int64), Tuple(UInt8, Decimal(10, 2)))"
+        );
+
+        let quoted =
+            ChType::parse(r#"Tuple(`my, field` Int64, "other field" Enum8('a,b' = 1, 'c' = 2))"#)
+                .unwrap();
+        assert_eq!(
+            quoted.to_wire_name(),
+            "Tuple(Int64, Enum8('a,b' = 1, 'c' = 2))"
+        );
+
+        // Unbalanced wrapper must be rejected instead of stripping inner parens.
+        assert!(strip_wrapper("Tuple(Int64), Tuple(String)", "Tuple").is_none());
+        assert!(ChType::parse("Tuple(Int64), Tuple(String)").is_err());
+
+        // Hint parser must not reset nesting depth when crossing Tuple wrappers.
+        let mut deep = "Int64".to_string();
+        for i in 0..=MAX_TYPE_NESTING_DEPTH {
+            if i % 2 == 0 {
+                deep = format!("Tuple({deep})");
+            } else {
+                deep = format!("Array({deep})");
+            }
+        }
+        assert!(parse_ch_schema_hint_type(&deep).is_none());
+        assert!(ChType::parse(&deep).is_err());
     }
 }
