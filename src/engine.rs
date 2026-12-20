@@ -1088,7 +1088,7 @@ fn push_sketch_blob(
 ) -> Result<()> {
     let len = mh
         .blob_raw_len(hash)?
-        .ok_or_else(|| DbError::NotFound("unknown sketch payload size".into()))?
+        .ok_or_else(|| map_replicated_hydration_error(DbError::NotFound("unknown sketch payload size".into())))?
         as usize;
     if len > MAX_SECONDARY_FIELD_BYTES {
         return Ok(());
@@ -1111,7 +1111,7 @@ fn push_sketch_blob(
         Ok(())
     });
     qctx.release_memory(len);
-    result
+    result.map_err(map_replicated_hydration_error)
 }
 
 /// Test-only read failures for on-demand sketch payloads. A fault applies to the payload read
@@ -1357,14 +1357,14 @@ fn sketch_input_text(
                     && (in_replicated_apply()
                         || crate::cluster::multi_raft::current_raft_apply_entry().is_some())
                 {
-                    return Err(DbError::NotFound(
-                        if node.is_none() {
-                            "missing sketch prompt head"
-                        } else {
-                            "unknown sketch prompt size"
-                        }
-                        .into(),
-                    ));
+                    let msg = if node.is_none() {
+                        "missing sketch prompt head"
+                    } else {
+                        "unknown sketch prompt size"
+                    };
+                    return Err(map_replicated_hydration_error(DbError::NotFound(
+                        msg.into(),
+                    )));
                 }
                 let fits = match stored_len {
                     Some(len) => len as usize <= MAX_SECONDARY_FIELD_BYTES,
@@ -1376,7 +1376,7 @@ fn sketch_input_text(
             } else {
                 let node = mh
                     .resolve_dag_node(head)?
-                    .ok_or_else(|| DbError::NotFound("missing sketch prompt head".into()))?;
+                    .ok_or_else(|| map_replicated_hydration_error(DbError::NotFound("missing sketch prompt head".into())))?;
                 push_sketch_blob(mh, node.chunk_hash, true, text, &mut remaining, qctx)?;
             }
         } else if let Some(last) = sp.input_messages.last()
@@ -16579,10 +16579,17 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
+        let is_replicated =
+            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         if db.columnar.has_pending_cold() {
-            return Err(DbError::InvalidArgument(
-                "cannot DELETE spans while cold segment(s) are detached; attach cold object store first".into(),
-            ));
+            let msg = "cannot DELETE spans while cold segment(s) are detached; attach cold object store first".to_string();
+            // Only an entry at the level that adopts the halt stops apply here; an earlier entry
+            // keeps the recorded client error, so replicas of every build record the same outcome.
+            return Err(if crate::cluster::apply_level::replicated_node_local_halt_active() {
+                DbError::Storage(msg)
+            } else {
+                DbError::InvalidArgument(msg)
+            });
         }
 
         if let Some(wc) = where_clause {
@@ -16590,9 +16597,7 @@ impl TrajectDb {
         }
         // A simple user_id/trace_id delete appends to the tape ledger after its WAL record.
         // Refuse while that ledger may end in a partial frame, except in a replicated apply.
-        if !(in_replicated_apply()
-            || crate::cluster::multi_raft::current_raft_apply_entry().is_some())
-        {
+        if !is_replicated {
             db.columnar.ensure_tape_purges_ready()?;
         }
         let retry = self.mv_catalog.span_rebuild_pending();
@@ -16618,6 +16623,9 @@ impl TrajectDb {
         // Check if any unflushed memtable span matches; if so, flush memtable FIRST so `flushed_lsn`
         // advances past WAL records and deleted rows NEVER resurrect on restart, without touching
         // any pre-existing `.tseg` files!
+        let where_needs_payload =
+            where_clause.is_some_and(crate::query::executor::expr_needs_payload_hydration)
+                && crate::cluster::apply_level::replicated_node_local_halt_active();
         let merkle_handle = db.merkle.read_handle();
         let mut mem_has_match = false;
         for sp in db.snapshot_all_memtable() {
@@ -16628,7 +16636,11 @@ impl TrajectDb {
                 None => true,
                 Some(wc) => {
                     let mut tmp = (*sp).clone();
-                    let _ = hydrate_span_with_handle(&mut tmp, &merkle_handle);
+                    if where_needs_payload {
+                        hydrate_span_with_handle(&mut tmp, &merkle_handle)?;
+                    } else {
+                        let _ = hydrate_span_with_handle(&mut tmp, &merkle_handle);
+                    }
                     crate::query::executor::eval_where_on_span_with_ctx_checked(
                         wc,
                         &tmp,
@@ -16772,7 +16784,11 @@ impl TrajectDb {
                                 return Ok(());
                             }
                             if let Some(wc) = where_clause {
-                                let hydrated = hydrate_span_with_handle(&mut sp, &mh);
+                                let hydrated = if where_needs_payload {
+                                    Ok(hydrate_span_with_handle(&mut sp, &mh)?)
+                                } else {
+                                    hydrate_span_with_handle(&mut sp, &mh)
+                                };
                                 if !crate::query::executor::eval_where_on_span_with_ctx_checked(
                                     wc, &sp, eval_ctx,
                                 )? {
@@ -38551,9 +38567,46 @@ fn hydrate_view_attributes(
     Ok(())
 }
 
-/// Transparently hydrate an interned `__tdb_cdc__:` / `__tdb_cdc_json__:` attribute value back
-/// into its exact lossless `JsonValue` via `MerkleReadHandle`.
-pub(crate) fn hydrate_attr_value(
+/// Fixed client-facing error message when a replicated log entry cannot hydrate a span's
+/// Merkle-DAG or FastCDC payload locally. Never includes chunk hex hashes, node hashes, or paths.
+pub(crate) const REPLICATED_HYDRATION_STORAGE_MSG: &str =
+    "cannot hydrate span payload during replicated apply: local payload storage unavailable";
+
+/// `true` for an error kind that depends on this replica's own storage (a missing or unreadable
+/// chunk, a failed read, a poisoned lock, a stored-data corruption, an object store fault).
+/// Errors that follow from the replicated content alone (an oversized blob, undecodable text,
+/// an invalid hash) are reached alike on every replica and are not node-local.
+fn is_node_local_hydration_error(err: &DbError) -> bool {
+    matches!(
+        err,
+        DbError::NotFound(_)
+            | DbError::Io(_)
+            | DbError::LockPoisoned(_)
+            | DbError::Corruption(_)
+            | DbError::Storage(_)
+            | DbError::StorageFull(_)
+            | DbError::Http(_)
+            | DbError::Unavailable { .. }
+    )
+}
+
+/// Convert a node-local span payload hydration error during replicated apply into a halting
+/// `DbError::Storage` with a fixed sanitized message (zero chunk hex hash or path leakage;
+/// internal detail is logged server-side only). The conversion applies only to an entry at or
+/// above [`crate::cluster::apply_level::LEVEL_REPLICATED_NODE_LOCAL_HALT`]; an earlier entry,
+/// a direct statement and every deterministic content error (`PayloadTooLarge`,
+/// `InvalidArgument`, `Codec`, `Json`) return `err` unchanged.
+pub(crate) fn map_replicated_hydration_error(err: DbError) -> DbError {
+    if !crate::cluster::apply_level::replicated_node_local_halt_active()
+        || !is_node_local_hydration_error(&err)
+    {
+        return err;
+    }
+    eprintln!("[trajectdb] replicated apply span payload hydration failed: {err}");
+    DbError::Storage(REPLICATED_HYDRATION_STORAGE_MSG.to_string())
+}
+
+fn hydrate_attr_value_inner(
     v: &mut JsonValue,
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
 ) -> Result<usize> {
@@ -38582,9 +38635,16 @@ pub(crate) fn hydrate_attr_value(
     Ok(0)
 }
 
-/// Hydrate DAG messages and blobs through a read handle. Return the estimated bytes
-/// added for query budgeting, including source parts not visible in the projected text.
-pub(crate) fn hydrate_span_with_handle(
+/// Transparently hydrate an interned `__tdb_cdc__:` / `__tdb_cdc_json__:` attribute value back
+/// into its exact lossless `JsonValue` via `MerkleReadHandle`.
+pub(crate) fn hydrate_attr_value(
+    v: &mut JsonValue,
+    merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+) -> Result<usize> {
+    hydrate_attr_value_inner(v, merkle).map_err(map_replicated_hydration_error)
+}
+
+fn hydrate_span_with_handle_inner(
     span: &mut Span,
     merkle: &crate::storage::merkle_dag::MerkleReadHandle,
 ) -> Result<usize> {
@@ -38622,9 +38682,18 @@ pub(crate) fn hydrate_span_with_handle(
         span.tool_result = String::from_utf8_lossy(&b).into_owned();
     }
     for v in span.attributes.values_mut() {
-        added_bytes = added_bytes.saturating_add(hydrate_attr_value(v, merkle)?);
+        added_bytes = added_bytes.saturating_add(hydrate_attr_value_inner(v, merkle)?);
     }
     Ok(added_bytes)
+}
+
+/// Hydrate DAG messages and blobs through a read handle. Return the estimated bytes
+/// added for query budgeting, including source parts not visible in the projected text.
+pub(crate) fn hydrate_span_with_handle(
+    span: &mut Span,
+    merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+) -> Result<usize> {
+    hydrate_span_with_handle_inner(span, merkle).map_err(map_replicated_hydration_error)
 }
 
 /// Hydrate Merkle-DAG prompt history and large blob references into `span`.

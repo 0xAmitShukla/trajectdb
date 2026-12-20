@@ -88904,40 +88904,93 @@ fn split_where_conjuncts_by_hydration(where_clause: Option<&Expr>) -> (Vec<&Expr
     (cheap, payload)
 }
 
-/// Check whether an expression references Merkle-DAG hydrated payload columns (`output_text`,
-/// `input_messages`, `tool_args`, `tool_result`).
-fn expr_needs_payload_hydration(expr: &Expr) -> bool {
+#[inline]
+fn is_core_payload_col_name(seg: &str) -> bool {
+    matches!(
+        seg,
+        "output_text"
+            | "output"
+            | "input_text"
+            | "input"
+            | "input_messages"
+            | "tool_args"
+            | "tool_result"
+            | "messages"
+            | "attributes"
+            | "attributes_extra"
+            | "metadata"
+            | "resource_attrs"
+            | "embedding"
+    )
+}
+
+#[inline]
+fn is_internable_promoted_span_attr(seg: &str) -> bool {
+    is_promoted_span_attr(seg) && !crate::model::span::inline_identity_attr(seg)
+}
+
+/// Check whether a column reference may read Merkle-DAG / FastCDC hydrated payload data
+/// (`output_text`, `input_messages`, `tool_args`, `tool_result`, dotted attributes, or promoted
+/// virtual span attributes that are not kept inline).
+///
+/// When `legacy` is `true` (replicated apply below `LEVEL_REPLICATED_NODE_LOCAL_HALT`), this
+/// matches the pre-level-2 classifier exactly so mixed-version replicas evaluate replicated
+/// `SELECT` / DML over interned promoted attributes identically.
+fn col_needs_payload_hydration(c: &str, legacy: bool) -> bool {
+    if c.ends_with(".*") {
+        return true;
+    }
+    let low = c.to_ascii_lowercase();
+    let bare = low.rsplit('.').next().unwrap_or(&low);
+    if is_core_payload_col_name(bare) || low.starts_with("attributes.") {
+        return true;
+    }
+    if legacy {
+        return false;
+    }
+    if extract_dotted_attr_col(c)
+        .is_some_and(|k| !crate::model::span::inline_identity_attr(&k.to_ascii_lowercase()))
+    {
+        return true;
+    }
+    // Recognize dotted JSON paths into promoted or payload columns (e.g. `guardrail_policy.name`,
+    // `s.guardrail_policy.name`, `output_text.field`), where the parser joins `a.b` into one
+    // `Expr::Column` whose trailing segment is a JSON key rather than the column name.
+    low.split('.')
+        .any(|seg| is_core_payload_col_name(seg) || is_internable_promoted_span_attr(seg))
+}
+
+/// Check whether an expression references Merkle-DAG or FastCDC hydrated payload columns
+/// (`output_text`, `input_messages`, `tool_args`, `tool_result`, dotted attributes, or promoted
+/// virtual span attributes), including inside `Expr::Lambda` and window subexpressions.
+///
+/// Below `LEVEL_REPLICATED_NODE_LOCAL_HALT` during replicated apply, the wider classification arms
+/// (promoted columns, dotted paths into promoted columns, `Lambda`, `CountDistinct`, `Window`)
+/// stay off so level-1 replicated `SELECT` / DML matches earlier builds.
+/// `Matches` and `SimilarTo` stay `false` so index/sketch-first ranking hydrates only winners.
+pub(crate) fn expr_needs_payload_hydration(expr: &Expr) -> bool {
+    let legacy = crate::cluster::apply_level::legacy_payload_hydration_classifier_active();
+    expr_needs_payload_hydration_inner(expr, legacy)
+}
+
+fn expr_needs_payload_hydration_inner(expr: &Expr, legacy: bool) -> bool {
     match expr {
-        Expr::Column(c) if c.ends_with(".*") => true,
+        Expr::Column(c) => col_needs_payload_hydration(c, legacy),
         Expr::Function { name, .. } if name == "__WILDCARD_EXCEPT__" => true,
-        Expr::Column(c) => {
-            let low = c.to_ascii_lowercase();
-            let bare = low.rsplit('.').next().unwrap_or(&low);
-            matches!(
-                bare,
-                "output_text"
-                    | "output"
-                    | "input_text"
-                    | "input"
-                    | "input_messages"
-                    | "tool_args"
-                    | "tool_result"
-                    | "messages"
-                    | "attributes"
-                    | "attributes_extra"
-                    | "metadata"
-                    | "resource_attrs"
-                    | "embedding"
-            ) || low.starts_with("attributes.")
-        }
         Expr::JsonExtract { .. } => true,
+        // Keep Matches / SimilarTo false so index/sketch-first TOP-k ranking only hydrates winners.
+        Expr::Matches(_) | Expr::SimilarTo { .. } => false,
         Expr::Binary { left, right, .. } => {
-            expr_needs_payload_hydration(left) || expr_needs_payload_hydration(right)
+            expr_needs_payload_hydration_inner(left, legacy)
+                || expr_needs_payload_hydration_inner(right, legacy)
         }
         Expr::Not(e)
         | Expr::UnaryNeg(e)
         | Expr::Cast { expr: e, .. }
-        | Expr::IsNull { expr: e, .. } => expr_needs_payload_hydration(e),
+        | Expr::IsNull { expr: e, .. } => expr_needs_payload_hydration_inner(e, legacy),
+        Expr::Lambda { body: e, .. } | Expr::CountDistinct(e) => {
+            !legacy && expr_needs_payload_hydration_inner(e, legacy)
+        }
         Expr::Function { name, args } => {
             if name == "INDEXHINT" {
                 return false;
@@ -88969,14 +89022,40 @@ fn expr_needs_payload_hydration(expr: &Expr) -> bool {
                     | "INNER_PRODUCT"
                     | "RRF"
                     | "RECIPROCAL_RANK_FUSION"
-            ) || args.iter().any(expr_needs_payload_hydration)
+            ) || args
+                .iter()
+                .any(|a| expr_needs_payload_hydration_inner(a, legacy))
+        }
+        Expr::Window {
+            args,
+            partition_by,
+            partition_by_exprs,
+            order_by,
+            ..
+        } => {
+            !legacy
+                && (args
+                    .iter()
+                    .any(|a| expr_needs_payload_hydration_inner(a, legacy))
+                    || partition_by
+                        .iter()
+                        .any(|c| col_needs_payload_hydration(c, legacy))
+                    || partition_by_exprs
+                        .iter()
+                        .any(|e| expr_needs_payload_hydration_inner(e, legacy))
+                    || order_by.iter().any(|ob| {
+                        ob.expr
+                            .as_ref()
+                            .is_some_and(|e| expr_needs_payload_hydration_inner(e, legacy))
+                            || col_needs_payload_hydration(&ob.column, legacy)
+                    }))
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            expr_needs_payload_hydration(expr)
-                || expr_needs_payload_hydration(low)
-                || expr_needs_payload_hydration(high)
+            expr_needs_payload_hydration_inner(expr, legacy)
+                || expr_needs_payload_hydration_inner(low, legacy)
+                || expr_needs_payload_hydration_inner(high, legacy)
         }
         Expr::Case {
             operand,
@@ -88985,21 +89064,24 @@ fn expr_needs_payload_hydration(expr: &Expr) -> bool {
         } => {
             operand
                 .as_ref()
-                .is_some_and(|op| expr_needs_payload_hydration(op))
-                || branches
-                    .iter()
-                    .any(|(c, v)| expr_needs_payload_hydration(c) || expr_needs_payload_hydration(v))
+                .is_some_and(|op| expr_needs_payload_hydration_inner(op, legacy))
+                || branches.iter().any(|(c, v)| {
+                    expr_needs_payload_hydration_inner(c, legacy)
+                        || expr_needs_payload_hydration_inner(v, legacy)
+                })
                 || else_expr
                     .as_ref()
-                    .is_some_and(|e| expr_needs_payload_hydration(e))
+                    .is_some_and(|e| expr_needs_payload_hydration_inner(e, legacy))
         }
-        Expr::InList { expr, .. } | Expr::NotInList { expr, .. } => {
-            expr_needs_payload_hydration(expr)
-        }
-        Expr::InSubquery { expr, .. } | Expr::NotInSubquery { expr, .. } => {
-            expr_needs_payload_hydration(expr)
-        }
-        _ => false,
+        Expr::InList { expr, .. }
+        | Expr::NotInList { expr, .. }
+        | Expr::InSubquery { expr, .. }
+        | Expr::NotInSubquery { expr, .. } => expr_needs_payload_hydration_inner(expr, legacy),
+        Expr::Literal(_)
+        | Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::Trajectory(_)
+        | Expr::QualifiedTrajectory(_) => false,
     }
 }
 

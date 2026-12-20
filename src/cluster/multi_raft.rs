@@ -21027,6 +21027,1574 @@ mod tests {
         Ok(())
     }
 
+    /// Level of the entries these tests apply: the first one that halts on a node-local span
+    /// payload failure or a detached cold segment.
+    const HALT_LEVEL: u32 = crate::cluster::apply_level::LEVEL_REPLICATED_NODE_LOCAL_HALT;
+
+    /// A shard config whose build also supports `HALT_LEVEL`, standing in for a replica of the
+    /// release that adopts it.
+    fn with_halt_level(mut cfg: ShardRaftConfig) -> ShardRaftConfig {
+        cfg.apply_level_max_override = Some(HALT_LEVEL);
+        cfg
+    }
+
+    fn halt_test_group(dir: &std::path::Path) -> Result<Arc<ShardRaftGroup>> {
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        ShardRaftGroup::open(with_halt_level(ShardRaftConfig::new(
+            7, 1, "127.0.0.1:0", HashMap::new(), dir, db,
+        )))
+    }
+
+    fn contains_hex64(s: &str) -> bool {
+        let b = s.as_bytes();
+        if b.len() < 64 {
+            return false;
+        }
+        let mut run = 0usize;
+        for &ch in b {
+            if ch.is_ascii_hexdigit() {
+                run += 1;
+                if run >= 64 {
+                    return true;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        false
+    }
+
+    fn move_dir_aside(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+        if dst.exists() {
+            let _ = fs::remove_dir_all(dst);
+        }
+        fs::rename(src, dst)?;
+        Ok(())
+    }
+
+    fn restore_dir_from_backup(backup: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+        if dst.exists() {
+            fs::remove_dir_all(dst)?;
+        }
+        fs::rename(backup, dst)?;
+        Ok(())
+    }
+
+    /// Replicated DELETE with payload IN-subquery, streaming SEARCH_TEXT subquery, and direct
+    /// payload WHERE must halt apply with a sanitized Storage error (zero chunk hash or path
+    /// leakage) on both proposer and follower when a local Merkle payload chunk is missing, and
+    /// converge once the chunk store is restored.
+    #[test]
+    fn replicated_delete_payload_subquery_missing_chunk_halts_and_converges() -> Result<()> {
+        let dir = temp_dir("repl_del_payload_subquery_halt");
+        let db_dir = dir.join("db");
+        let victim_tid = TraceId::new_random();
+        let survivor_tid = TraceId::new_random();
+        let base_ns = 1_700_000_000_000_000_000u64;
+        {
+            let db = TrajectDb::open(DbConfig::new(&db_dir))?;
+            db.ingest_spans(vec![
+                Span {
+                    trace_id: victim_tid,
+                    span_id: SpanId::new_random(),
+                    user_id: "u1".into(),
+                    model: "gpt-4o".into(),
+                    name: "victim".into(),
+                    output_text: "alpha_secret_needle payload body".into(),
+                    start_ns: base_ns,
+                    end_ns: base_ns + 1000,
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: survivor_tid,
+                    span_id: SpanId::new_random(),
+                    user_id: "u2".into(),
+                    model: "claude".into(),
+                    name: "survivor".into(),
+                    output_text: "benign_keep payload body".into(),
+                    start_ns: base_ns + 2000,
+                    end_ns: base_ns + 3000,
+                    ..Span::default()
+                },
+            ])?;
+            db.flush()?;
+        }
+        let chunks_dir = db_dir.join("chunks");
+        let chunks_bak = db_dir.join("chunks.bak");
+        move_dir_aside(&chunks_dir, &chunks_bak)?;
+
+        let sqls = [
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE output_text LIKE '%alpha_secret_needle%')",
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE positionCaseInsensitive(output_text, 'alpha_secret_needle') > 0 LIMIT 10)",
+            "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE SEARCH_TEXT('alpha_secret_needle payload') LIMIT 10)",
+            "DELETE FROM spans WHERE output_text LIKE '%alpha_secret_needle%'",
+        ];
+        {
+            let group = halt_test_group(&dir)?;
+            // Direct (non-replicated) SELECT still surfaces NotFound.
+            assert!(matches!(
+                group.db.query("SELECT trace_id FROM spans WHERE output_text LIKE '%alpha_secret_needle%'"),
+                Err(DbError::NotFound(_))
+            ));
+            let dir_str = dir.to_string_lossy().to_string();
+            for (i, sql) in sqls.iter().enumerate() {
+                let cmd = MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: (*sql).to_string(),
+                    caller_role: None,
+                };
+                for locally_proposed in [false, true] {
+                    let entry = RaftLogEntry {
+                        index: i as u64 + 1,
+                        term: 1,
+                        command: cmd.to_log_bytes(HALT_LEVEL),
+                    };
+                    match group.apply_single_entry(&entry, locally_proposed) {
+                        Ok(outcome) => panic!(
+                            "sql[{i}] (proposer={locally_proposed}) advanced apply on missing chunk: apply_error={:?}",
+                            outcome.apply_error
+                        ),
+                        Err(DbError::Storage(msg)) => {
+                            assert!(
+                                !contains_hex64(&msg),
+                                "sql[{i}] (proposer={locally_proposed}) leaked chunk hex hash: {msg}"
+                            );
+                            assert!(
+                                !msg.contains(&dir_str),
+                                "sql[{i}] (proposer={locally_proposed}) leaked filesystem path: {msg}"
+                            );
+                        }
+                        Err(other) => panic!(
+                            "sql[{i}] (proposer={locally_proposed}) must halt with Storage, got: {other:?}"
+                        ),
+                    }
+                }
+            }
+        }
+
+        // Now verify through the full follower apply loop + restart recovery.
+        let raft_dir = dir.join("follower_raft");
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_string());
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+            let follower = ShardRaftGroup::open(with_halt_level(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                peers.clone(),
+                &raft_dir,
+                db.clone(),
+            )))?;
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: sqls[0].to_string(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(HALT_LEVEL),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae)?;
+            assert!(resp.success && should_apply);
+            let err = follower
+                .apply_committed()
+                .expect_err("missing chunk must halt follower apply");
+            assert!(matches!(err, DbError::Storage(ref m) if !contains_hex64(m)), "{err:?}");
+            assert_eq!(follower.last_applied_index(), 0);
+            assert!(db.is_multi_raft_apply_halted());
+            assert_eq!(
+                db.query("SELECT COUNT(*) FROM spans")?.rows[0][0].as_i64(),
+                Some(2)
+            );
+        }
+
+        // Restore the missing chunk packfile and reopen: apply completes and converges.
+        restore_dir_from_backup(&chunks_bak, &chunks_dir)?;
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+            let follower = ShardRaftGroup::open(with_halt_level(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                peers,
+                &raft_dir,
+                db.clone(),
+            )))?;
+            // On reopen `commit_index` starts at `persisted_applied` (0) until the leader's
+            // heartbeat re-establishes `leader_commit`.
+            let hb = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 1,
+                prev_log_term: 1,
+                entries: Vec::new(),
+                leader_commit: 1,
+            };
+            let (hb_resp, hb_should_apply) = follower.handle_append_entries_deferred(&hb)?;
+            assert!(hb_resp.success && hb_should_apply);
+            follower.apply_committed()?;
+            assert_eq!(follower.last_applied_index(), 1);
+            assert!(!db.is_multi_raft_apply_halted());
+            let names: Vec<String> = db
+                .query("SELECT name FROM spans ORDER BY name")?
+                .rows
+                .into_iter()
+                .filter_map(|r| r[0].as_str().map(str::to_string))
+                .collect();
+            assert_eq!(names, vec!["survivor".to_string()]);
+        }
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Replicated MV POPULATE, materialized-view-from-SELECT, and SELECT-backed DML over spans
+    /// must halt apply with a sanitized Storage error on both proposer and follower when a local
+    /// payload chunk is missing, and converge once the chunk store is restored.
+    #[test]
+    fn replicated_mv_populate_and_select_dml_missing_chunk_halts_and_converges() -> Result<()> {
+        let dir = temp_dir("repl_mv_pop_missing_chunk_halt");
+        let db_dir = dir.join("db");
+        let base_ns = 1_700_000_000_000_000_000u64;
+        {
+            let db = TrajectDb::open(DbConfig::new(&db_dir))?;
+            db.ingest_spans(vec![
+                Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    user_id: "u1".into(),
+                    model: "gpt-4o".into(),
+                    name: "s1".into(),
+                    output_text: "alpha_secret_needle payload body".into(),
+                    start_ns: base_ns,
+                    end_ns: base_ns + 1000,
+                    ..Span::default()
+                },
+                Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    user_id: "u2".into(),
+                    model: "claude".into(),
+                    name: "s2".into(),
+                    output_text: "benign_keep payload body".into(),
+                    start_ns: base_ns + 2000,
+                    end_ns: base_ns + 3000,
+                    ..Span::default()
+                },
+            ])?;
+            db.query("CREATE TABLE target_counts (id Int64, cnt Int64) ENGINE = MergeTree ORDER BY id")?;
+            db.query("INSERT INTO target_counts VALUES (1, 0)")?;
+            db.flush()?;
+        }
+        let chunks_dir = db_dir.join("chunks");
+        let chunks_bak = db_dir.join("chunks.bak");
+        move_dir_aside(&chunks_dir, &chunks_bak)?;
+
+        let mv_pop_sql = "CREATE MATERIALIZED VIEW mv_pop TO mv_pop_t POPULATE AS SELECT model, countState() AS c FROM spans GROUP BY model";
+        let mv_snap_sql = "CREATE MATERIALIZED VIEW mv_snap AS SELECT name, output_text FROM spans WHERE output_text LIKE '%alpha_secret_needle%'";
+        let update_sql = "UPDATE target_counts SET cnt = (SELECT count() FROM spans WHERE output_text LIKE '%alpha_secret_needle%') WHERE id = 1";
+        let sqls = [mv_pop_sql, mv_snap_sql, update_sql];
+        {
+            let group = halt_test_group(&dir)?;
+            let dir_str = dir.to_string_lossy().to_string();
+            for (i, sql) in sqls.iter().enumerate() {
+                let cmd = MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: (*sql).to_string(),
+                    caller_role: None,
+                };
+                for locally_proposed in [false, true] {
+                    let entry = RaftLogEntry {
+                        index: i as u64 + 1,
+                        term: 1,
+                        command: cmd.to_log_bytes(HALT_LEVEL),
+                    };
+                    match group.apply_single_entry(&entry, locally_proposed) {
+                        Ok(outcome) => panic!(
+                            "sql[{i}] (proposer={locally_proposed}) advanced apply on missing chunk: apply_error={:?}",
+                            outcome.apply_error
+                        ),
+                        Err(DbError::Storage(msg)) => {
+                            assert!(
+                                !contains_hex64(&msg),
+                                "sql[{i}] (proposer={locally_proposed}) leaked chunk hex hash: {msg}"
+                            );
+                            assert!(
+                                !msg.contains(&dir_str),
+                                "sql[{i}] (proposer={locally_proposed}) leaked filesystem path: {msg}"
+                            );
+                        }
+                        Err(other) => panic!(
+                            "sql[{i}] (proposer={locally_proposed}) must halt with Storage, got: {other:?}"
+                        ),
+                    }
+                }
+            }
+            assert!(group.db.mv_catalog().get_mv("mv_pop")?.is_none());
+            assert_eq!(
+                group.db.query("SELECT cnt FROM target_counts WHERE id = 1")?.rows[0][0].as_i64(),
+                Some(0)
+            );
+        }
+
+        // Verify through the follower apply loop + restore recovery for all three entries.
+        let raft_dir = dir.join("follower_raft");
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_string());
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+            let follower = ShardRaftGroup::open(with_halt_level(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                peers.clone(),
+                &raft_dir,
+                db.clone(),
+            )))?;
+            let entries: Vec<RaftLogEntry> = sqls
+                .iter()
+                .enumerate()
+                .map(|(i, sql)| RaftLogEntry {
+                    index: i as u64 + 1,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: (*sql).to_string(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(HALT_LEVEL),
+                })
+                .collect();
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries,
+                leader_commit: sqls.len() as u64,
+            };
+            let (resp, should_apply) = follower.handle_append_entries_deferred(&ae)?;
+            assert!(resp.success && should_apply);
+            let err = follower
+                .apply_committed()
+                .expect_err("missing chunk must halt MV POPULATE follower apply");
+            assert!(matches!(err, DbError::Storage(ref m) if !contains_hex64(m)), "{err:?}");
+            assert_eq!(follower.last_applied_index(), 0);
+            assert!(db.is_multi_raft_apply_halted());
+        }
+
+        restore_dir_from_backup(&chunks_bak, &chunks_dir)?;
+        {
+            let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+            let follower = ShardRaftGroup::open(with_halt_level(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:0",
+                peers,
+                &raft_dir,
+                db.clone(),
+            )))?;
+            let hb = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: sqls.len() as u64,
+                prev_log_term: 1,
+                entries: Vec::new(),
+                leader_commit: sqls.len() as u64,
+            };
+            let (hb_resp, hb_should_apply) = follower.handle_append_entries_deferred(&hb)?;
+            assert!(hb_resp.success && hb_should_apply);
+            follower.apply_committed()?;
+            assert_eq!(follower.last_applied_index(), sqls.len() as u64);
+            assert!(!db.is_multi_raft_apply_halted());
+            assert_eq!(
+                db.query("SELECT countMerge(c) FROM mv_pop_t")?.rows[0][0].as_u64(),
+                Some(2)
+            );
+            assert_eq!(
+                db.query("SELECT COUNT(*) FROM mv_snap")?.rows[0][0].as_i64(),
+                Some(1)
+            );
+            assert_eq!(
+                db.query("SELECT cnt FROM target_counts WHERE id = 1")?.rows[0][0].as_i64(),
+                Some(1)
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Replicated SQL `DELETE FROM spans` and `ALTER TABLE spans DELETE WHERE` over detached
+    /// cold segments must halt apply with `DbError::Storage` on both proposer and follower rather
+    /// than recording `InvalidArgument` and silently skipping the delete; attaching the cold
+    /// object store lets the halted entry apply and converge.
+    #[test]
+    fn replicated_span_delete_detached_cold_halts_proposer_and_follower_then_converges() -> Result<()> {
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        let dir = temp_dir("repl_span_delete_detached_cold");
+        let cold: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let old_ns = 1_700_000_000_000_000_000u64;
+        {
+            let mut cfg = DbConfig::new(dir.join("db"));
+            cfg.cold_store = Some(cold.clone());
+            let db = TrajectDb::open(cfg)?;
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                user_id: "u-cold".into(),
+                name: "call".into(),
+                start_ns: old_ns,
+                end_ns: old_ns + 1000,
+                ..Span::default()
+            })?;
+            db.flush()?;
+            db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                policy_id: "span_delete_detached_cold".into(),
+                warm_after_secs: Some(60),
+                cold_after_secs: Some(3600),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                created_ns: old_ns,
+            })?;
+            let moved = db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
+            assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+        }
+
+        let sqls = [
+            "DELETE FROM spans WHERE user_id = 'u-cold'",
+            "DELETE FROM spans WHERE name = 'call'",
+            "ALTER TABLE spans DELETE WHERE user_id = 'u-cold'",
+        ];
+        {
+            let group = halt_test_group(&dir)?;
+            assert!(group.db.has_pending_cold_segments()?);
+            // Direct non-replicated DELETE keeps InvalidArgument.
+            assert!(matches!(
+                group.db.query(sqls[0]),
+                Err(DbError::InvalidArgument(ref m)) if m.contains("detached")
+            ));
+            for (i, sql) in sqls.iter().enumerate() {
+                let cmd = MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: (*sql).to_string(),
+                    caller_role: None,
+                };
+                for locally_proposed in [false, true] {
+                    let entry = RaftLogEntry {
+                        index: i as u64 + 1,
+                        term: 1,
+                        command: cmd.to_log_bytes(HALT_LEVEL),
+                    };
+                    match group.apply_single_entry(&entry, locally_proposed) {
+                        Ok(outcome) => panic!(
+                            "sql[{i}] (proposer={locally_proposed}) advanced apply on detached cold segment: apply_error={:?}",
+                            outcome.apply_error
+                        ),
+                        Err(err) => assert!(
+                            matches!(err, DbError::Storage(_)),
+                            "sql[{i}] (proposer={locally_proposed}) must halt with Storage: {err:?}"
+                        ),
+                    }
+                }
+            }
+        }
+
+        // Follower apply loop: halts at applied_index 0, then applies once cold store is attached.
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("db")))?);
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_string());
+        let follower = ShardRaftGroup::open(with_halt_level(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            peers,
+            dir.join("follower_raft"),
+            db.clone(),
+        )))?;
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: vec![RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: sqls[0].to_string(),
+                    caller_role: None,
+                }
+                .to_log_bytes(HALT_LEVEL),
+            }],
+            leader_commit: 1,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae)?;
+        assert!(resp.success && should_apply);
+        let err = follower
+            .apply_committed()
+            .expect_err("detached cold segment must halt replicated span DELETE");
+        assert!(matches!(err, DbError::Storage(_)), "{err:?}");
+        assert_eq!(follower.last_applied_index(), 0);
+        assert!(db.is_multi_raft_apply_halted());
+
+        db.attach_cold_object_store(cold.clone())?;
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM spans")?.rows[0][0].as_i64(),
+            Some(1),
+            "halted span DELETE must not have mutated data before recovery"
+        );
+        follower.apply_committed()?;
+        assert_eq!(follower.last_applied_index(), 1);
+        assert!(!db.is_multi_raft_apply_halted());
+        assert_eq!(
+            db.query("SELECT COUNT(*) FROM spans")?.rows[0][0].as_i64(),
+            Some(0),
+            "cold span must be erased after attaching cold store"
+        );
+        drop(follower);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Deterministic span payload hydration errors that every replica hits identically
+    /// (`PayloadTooLarge` above the 64 MiB FastCDC attribute cap, invalid hex in a CDC attribute
+    /// reference, and invalid JSON in a CDC JSON attribute blob) must NOT be mapped to a halting
+    /// `Storage` error: every replica records them as deterministic apply errors and keeps
+    /// applying subsequent committed entries.
+    #[test]
+    fn replicated_deterministic_hydration_errors_record_and_keep_applying() -> Result<()> {
+        let dir = temp_dir("repl_det_hydration_errors");
+        let db_dir = dir.join("db");
+        let base_ns = 1_700_000_000_000_000_000u64;
+        {
+            let db = TrajectDb::open(DbConfig::new(&db_dir))?;
+            // Craft a 16-byte FM01 manifest declaring 65 MiB (> 64 MiB hydration cap) with 0 chunks
+            // so `get_blob_fastcdc` returns `DbError::PayloadTooLarge` without allocating 65 MiB.
+            let mut oversized_manifest = Vec::with_capacity(16);
+            oversized_manifest.extend_from_slice(b"FM01");
+            oversized_manifest.extend_from_slice(&(65u64 * 1024 * 1024).to_le_bytes());
+            oversized_manifest.extend_from_slice(&0u32.to_le_bytes());
+            let (oversized_hash, bad_json_hash) = {
+                let mut guard = db
+                    .inner
+                    .write()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                let oh = guard.merkle.intern_blob(&oversized_manifest)?;
+                let bj = guard
+                    .merkle
+                    .put_blob_fastcdc_large(b"{not valid json")?
+                    .blob_hash;
+                guard.merkle.sync_local_only()?;
+                (oh, bj)
+            };
+
+            let mut sp_oversized = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                user_id: "u1".into(),
+                name: "oversized".into(),
+                start_ns: base_ns,
+                end_ns: base_ns + 1000,
+                ..Span::default()
+            };
+            sp_oversized.attributes.insert(
+                "big_attr".into(),
+                JsonValue::String(format!(
+                    "{}{}",
+                    crate::engine::ATTR_CDC_STR_PREFIX,
+                    oversized_hash.to_hex()
+                )),
+            );
+
+            let mut sp_bad_hex = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                user_id: "u2".into(),
+                name: "bad_hex".into(),
+                start_ns: base_ns + 2000,
+                end_ns: base_ns + 3000,
+                ..Span::default()
+            };
+            sp_bad_hex.attributes.insert(
+                "bad_hex_attr".into(),
+                JsonValue::String(format!("{}zz_invalid_hex", crate::engine::ATTR_CDC_STR_PREFIX)),
+            );
+
+            let mut sp_bad_json = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                user_id: "u3".into(),
+                name: "bad_json".into(),
+                start_ns: base_ns + 4000,
+                end_ns: base_ns + 5000,
+                ..Span::default()
+            };
+            sp_bad_json.attributes.insert(
+                "bad_json_attr".into(),
+                JsonValue::String(format!(
+                    "{}{}",
+                    crate::engine::ATTR_CDC_JSON_PREFIX,
+                    bad_json_hash.to_hex()
+                )),
+            );
+
+            {
+                let guard = db
+                    .inner
+                    .read()
+                    .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                for (i, sp) in [sp_oversized, sp_bad_hex, sp_bad_json]
+                    .into_iter()
+                    .enumerate()
+                {
+                    guard.span_memtable.insert_one(sp, (i + 1) as u64, 256);
+                }
+            }
+            db.query("CREATE TABLE after_ok (id Int64) ENGINE = MergeTree ORDER BY id")?;
+            db.flush()?;
+        }
+
+        let sql_oversized = "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE name = 'oversized' AND attributes.big_attr LIKE '%x%')";
+        let sql_bad_hex = "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE name = 'bad_hex' AND attributes.bad_hex_attr LIKE '%x%')";
+        let sql_bad_json = "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE name = 'bad_json' AND attributes.bad_json_attr LIKE '%x%')";
+
+        {
+            let group = halt_test_group(&dir)?;
+            for locally_proposed in [false, true] {
+                let e1 = RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: sql_oversized.into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(HALT_LEVEL),
+                };
+                let o1 = group.apply_single_entry(&e1, locally_proposed)?;
+                assert!(
+                    matches!(o1.apply_error, Some(AppliedEntryError::PayloadTooLarge(_))),
+                    "proposer={locally_proposed}: oversized blob must record PayloadTooLarge, got {:?}",
+                    o1.apply_error
+                );
+
+                let e2 = RaftLogEntry {
+                    index: 2,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: sql_bad_hex.into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(HALT_LEVEL),
+                };
+                let o2 = group.apply_single_entry(&e2, locally_proposed)?;
+                assert!(
+                    matches!(
+                        o2.apply_error,
+                        Some(AppliedEntryError::Codec(_) | AppliedEntryError::InvalidArgument(_))
+                    ),
+                    "proposer={locally_proposed}: invalid hex ref must record Codec/InvalidArgument, got {:?}",
+                    o2.apply_error
+                );
+
+                let e3 = RaftLogEntry {
+                    index: 3,
+                    term: 1,
+                    command: MultiRaftCmd::ExecuteDdl {
+                        fencing_term: 1,
+                        sql: sql_bad_json.into(),
+                        caller_role: None,
+                    }
+                    .to_log_bytes(HALT_LEVEL),
+                };
+                let o3 = group.apply_single_entry(&e3, locally_proposed)?;
+                assert!(
+                    matches!(o3.apply_error, Some(AppliedEntryError::Json(_))),
+                    "proposer={locally_proposed}: invalid JSON attr must record Json, got {:?}",
+                    o3.apply_error
+                );
+            }
+        }
+
+        // Full follower apply loop: records all 3 deterministic errors and keeps applying entry 4.
+        let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+        let mut peers = HashMap::new();
+        peers.insert(1u64, "127.0.0.1:1".to_string());
+        let follower = ShardRaftGroup::open(with_halt_level(ShardRaftConfig::new(
+            0,
+            2,
+            "127.0.0.1:0",
+            peers,
+            dir.join("follower_raft"),
+            db.clone(),
+        )))?;
+        let batch_sqls = [
+            sql_oversized,
+            sql_bad_hex,
+            sql_bad_json,
+            "INSERT INTO after_ok VALUES (42)",
+        ];
+        let entries: Vec<RaftLogEntry> = batch_sqls
+            .iter()
+            .enumerate()
+            .map(|(i, sql)| RaftLogEntry {
+                index: i as u64 + 1,
+                term: 1,
+                command: MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: (*sql).to_string(),
+                    caller_role: None,
+                }
+                .to_log_bytes(HALT_LEVEL),
+            })
+            .collect();
+        let ae = AppendEntriesReq {
+            term: 1,
+            leader_id: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries,
+            leader_commit: batch_sqls.len() as u64,
+        };
+        let (resp, should_apply) = follower.handle_append_entries_deferred(&ae)?;
+        assert!(resp.success && should_apply);
+        follower.apply_committed()?;
+        assert_eq!(follower.last_applied_index(), batch_sqls.len() as u64);
+        assert!(!db.is_multi_raft_apply_halted());
+        assert_eq!(
+            db.query("SELECT id FROM after_ok")?.rows,
+            vec![vec![JsonValue::Int(42)]]
+        );
+        drop(follower);
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Mixed-version apply-level gating: entries stamped below `LEVEL_REPLICATED_NODE_LOCAL_HALT`
+    /// (level 1 / unstamped) keep the earlier release's record/error behaviour so replicas of
+    /// different builds agree during a rolling upgrade; entries at `LEVEL_REPLICATED_NODE_LOCAL_HALT`
+    /// halt apply with a sanitized `Storage` error on both proposer and follower.
+    #[test]
+    fn replicated_node_local_halt_follows_apply_level_gate() -> Result<()> {
+        use crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED;
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+
+        // 1. Missing payload chunk gating (level 1 vs level 2).
+        {
+            let dir = temp_dir("apply_level_gate_missing_chunk");
+            let db_dir = dir.join("db");
+            let base_ns = 1_700_000_000_000_000_000u64;
+            {
+                let db = TrajectDb::open(DbConfig::new(&db_dir))?;
+                db.ingest_span(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    user_id: "u1".into(),
+                    model: "gpt-4o".into(),
+                    name: "victim".into(),
+                    output_text: "alpha_secret_needle payload body".into(),
+                    start_ns: base_ns,
+                    end_ns: base_ns + 1000,
+                    ..Span::default()
+                })?;
+                db.flush()?;
+            }
+            move_dir_aside(&db_dir.join("chunks"), &db_dir.join("chunks.bak"))?;
+
+            let group = halt_test_group(&dir)?;
+            let cmd = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: "DELETE FROM spans WHERE trace_id IN (SELECT trace_id FROM spans WHERE output_text LIKE '%alpha_secret_needle%')".into(),
+                caller_role: None,
+            };
+
+            // Level 1 (below gate): proposer keeps legacy recorded NotFound; follower halts with NotFound.
+            let lvl1_entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: cmd.to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+            };
+            let lvl1_proposer = group.apply_single_entry(&lvl1_entry, true)?;
+            assert!(
+                matches!(lvl1_proposer.apply_error, Some(AppliedEntryError::NotFound(_))),
+                "level-1 proposer must keep legacy NotFound record: {:?}",
+                lvl1_proposer.apply_error
+            );
+            assert!(matches!(
+                group.apply_single_entry(&lvl1_entry, false),
+                Err(DbError::NotFound(_))
+            ));
+
+            // Level 2 (at gate): both proposer and follower halt with sanitized Storage.
+            let lvl2_entry = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: cmd.to_log_bytes(HALT_LEVEL),
+            };
+            for locally_proposed in [false, true] {
+                match group.apply_single_entry(&lvl2_entry, locally_proposed) {
+                    Err(DbError::Storage(msg)) => assert!(!contains_hex64(&msg), "{msg}"),
+                    Err(e) => panic!(
+                        "level-2 (proposer={locally_proposed}) must halt with Storage, got err: {e}"
+                    ),
+                    Ok(_) => panic!(
+                        "level-2 (proposer={locally_proposed}) must halt with Storage, got Ok"
+                    ),
+                }
+            }
+            drop(group);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // 2. Detached cold-segment span DELETE gating (level 1 vs level 2).
+        {
+            let dir = temp_dir("apply_level_gate_detached_cold");
+            let cold: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+            let old_ns = 1_700_000_000_000_000_000u64;
+            {
+                let mut cfg = DbConfig::new(dir.join("db"));
+                cfg.cold_store = Some(cold.clone());
+                let db = TrajectDb::open(cfg)?;
+                db.ingest_span(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    user_id: "u-cold".into(),
+                    name: "call".into(),
+                    start_ns: old_ns,
+                    end_ns: old_ns + 1000,
+                    ..Span::default()
+                })?;
+                db.flush()?;
+                db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                    policy_id: "gate_detached_cold".into(),
+                    warm_after_secs: Some(60),
+                    cold_after_secs: Some(3600),
+                    tape_after_secs: None,
+                    expire_after_secs: None,
+                    keep_eval_scores_forever: true,
+                    created_ns: old_ns,
+                })?;
+                let moved = db.apply_retention(None, None, Some(old_ns + 7200 * 1_000_000_000))?;
+                assert_eq!(moved.get("moved_cold").and_then(|v| v.as_i64()), Some(1));
+            }
+            let group = halt_test_group(&dir)?;
+            let cmd = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 1,
+                sql: "DELETE FROM spans WHERE user_id = 'u-cold'".into(),
+                caller_role: None,
+            };
+
+            // Level 1 (below gate): both proposer and follower keep legacy recorded InvalidArgument.
+            let lvl1_entry = RaftLogEntry {
+                index: 1,
+                term: 1,
+                command: cmd.to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+            };
+            for locally_proposed in [false, true] {
+                let outcome = group.apply_single_entry(&lvl1_entry, locally_proposed)?;
+                assert!(
+                    matches!(outcome.apply_error, Some(AppliedEntryError::InvalidArgument(_))),
+                    "level-1 (proposer={locally_proposed}) must keep legacy InvalidArgument record: {:?}",
+                    outcome.apply_error
+                );
+            }
+
+            // Level 2 (at gate): both proposer and follower halt with Storage.
+            let lvl2_entry = RaftLogEntry {
+                index: 2,
+                term: 1,
+                command: cmd.to_log_bytes(HALT_LEVEL),
+            };
+            for locally_proposed in [false, true] {
+                assert!(
+                    matches!(
+                        group.apply_single_entry(&lvl2_entry, locally_proposed),
+                        Err(DbError::Storage(_))
+                    ),
+                    "level-2 (proposer={locally_proposed}) must halt with Storage"
+                );
+            }
+            drop(group);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        Ok(())
+    }
+
+    /// Replicated direct `DELETE FROM spans` over promoted virtual columns (`prompt_name`,
+    /// FastCDC-interned at >= 2 KiB) and `Expr::Lambda` predicates (`arrayExists(x -> output_text
+    /// LIKE x, ...)`) must detect payload hydration requirements, halt apply with a sanitized
+    /// `Storage` error on both proposer and follower when local chunks are missing, and converge
+    /// identically once chunks are restored.
+    #[test]
+    fn replicated_direct_delete_promoted_attr_and_lambda_missing_chunk_halts_and_converges()
+    -> Result<()> {
+        use crate::query::ast::Expr;
+        use crate::query::executor::expr_needs_payload_hydration;
+
+        // Direct expression-level checks: promoted non-identity attrs and Lambda bodies require
+        // hydration, while inline identity attrs (`project_id`, `org_id`, `workspace_id`) do not.
+        assert!(expr_needs_payload_hydration(&Expr::Column(
+            "prompt_name".into()
+        )));
+        assert!(expr_needs_payload_hydration(&Expr::Column(
+            "service_name".into()
+        )));
+        assert!(expr_needs_payload_hydration(&Expr::Column(
+            "s.guardrail_policy".into()
+        )));
+        assert!(expr_needs_payload_hydration(&Expr::Column(
+            "guardrail_policy.name".into()
+        )));
+        assert!(expr_needs_payload_hydration(&Expr::Column(
+            "s.guardrail_policy.name".into()
+        )));
+        assert!(!expr_needs_payload_hydration(&Expr::Column(
+            "project_id".into()
+        )));
+        assert!(!expr_needs_payload_hydration(&Expr::Column(
+            "org_id".into()
+        )));
+        assert!(!expr_needs_payload_hydration(&Expr::Column(
+            "workspace_id".into()
+        )));
+        assert!(expr_needs_payload_hydration(&Expr::Lambda {
+            params: vec!["x".into()],
+            body: Box::new(Expr::Column("output_text".into())),
+        }));
+
+        let sqls = [
+            (
+                "promoted_attr_delete",
+                "DELETE FROM spans WHERE prompt_name LIKE '%prompt_v2_%'",
+            ),
+            (
+                "dotted_promoted_attr_delete",
+                "DELETE FROM spans WHERE guardrail_policy.name = 'block_pii'",
+            ),
+            (
+                "lambda_body_delete",
+                "DELETE FROM spans WHERE arrayExists(x -> output_text LIKE x, ['%alpha_secret_needle%'])",
+            ),
+        ];
+
+        let base_ns = 1_700_000_000_000_000_000u64;
+        for (tag, sql) in sqls {
+            let dir = temp_dir(&format!("repl_direct_{tag}"));
+            let db_dir = dir.join("db");
+            let mut victim_policy = BTreeMap::new();
+            victim_policy.insert("name".to_string(), JsonValue::String("block_pii".into()));
+            victim_policy.insert("pad".to_string(), JsonValue::String("g".repeat(3000)));
+            let mut victim_attrs = BTreeMap::new();
+            victim_attrs.insert(
+                "prompt_name".to_string(),
+                JsonValue::String(format!("prompt_v2_{}", "p".repeat(3000))),
+            );
+            victim_attrs.insert(
+                "guardrail_policy".to_string(),
+                JsonValue::Object(victim_policy),
+            );
+            let mut survivor_policy = BTreeMap::new();
+            survivor_policy.insert("name".to_string(), JsonValue::String("allow_all".into()));
+            survivor_policy.insert("pad".to_string(), JsonValue::String("h".repeat(3000)));
+            let mut survivor_attrs = BTreeMap::new();
+            survivor_attrs.insert(
+                "prompt_name".to_string(),
+                JsonValue::String(format!("prompt_v1_{}", "q".repeat(3000))),
+            );
+            survivor_attrs.insert(
+                "guardrail_policy".to_string(),
+                JsonValue::Object(survivor_policy),
+            );
+            {
+                let db = TrajectDb::open(DbConfig::new(&db_dir))?;
+                db.ingest_spans(vec![
+                    Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        user_id: "u1".into(),
+                        model: "gpt-4o".into(),
+                        name: "victim".into(),
+                        output_text: "alpha_secret_needle payload body".into(),
+                        attributes: victim_attrs,
+                        start_ns: base_ns,
+                        end_ns: base_ns + 1000,
+                        ..Span::default()
+                    },
+                    Span {
+                        trace_id: TraceId::new_random(),
+                        span_id: SpanId::new_random(),
+                        user_id: "u2".into(),
+                        model: "claude".into(),
+                        name: "survivor".into(),
+                        output_text: "benign_keep payload body".into(),
+                        attributes: survivor_attrs,
+                        start_ns: base_ns + 2000,
+                        end_ns: base_ns + 3000,
+                        ..Span::default()
+                    },
+                ])?;
+                db.flush()?;
+            }
+
+            let chunks_dir = db_dir.join("chunks");
+            let chunks_bak = db_dir.join("chunks.bak");
+            move_dir_aside(&chunks_dir, &chunks_bak)?;
+
+            // Both proposer (`locally_proposed=true`) and follower (`locally_proposed=false`)
+            // must halt with a sanitized `Storage` error instead of swallowing hydration failure.
+            {
+                let group = halt_test_group(&dir)?;
+                let dir_str = dir.to_string_lossy().to_string();
+                let cmd = MultiRaftCmd::ExecuteDdl {
+                    fencing_term: 1,
+                    sql: sql.to_string(),
+                    caller_role: None,
+                };
+                for locally_proposed in [false, true] {
+                    let entry = RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: cmd.to_log_bytes(HALT_LEVEL),
+                    };
+                    match group.apply_single_entry(&entry, locally_proposed) {
+                        Ok(outcome) => panic!(
+                            "{tag} (proposer={locally_proposed}) silently advanced apply on missing chunk: apply_error={:?}",
+                            outcome.apply_error
+                        ),
+                        Err(DbError::Storage(msg)) => {
+                            assert!(
+                                !contains_hex64(&msg),
+                                "{tag} (proposer={locally_proposed}) leaked chunk hex hash: {msg}"
+                            );
+                            assert!(
+                                !msg.contains(&dir_str),
+                                "{tag} (proposer={locally_proposed}) leaked filesystem path: {msg}"
+                            );
+                        }
+                        Err(other) => panic!(
+                            "{tag} (proposer={locally_proposed}) must halt with Storage, got: {other:?}"
+                        ),
+                    }
+                }
+            }
+
+            // Full follower apply loop + restore + reopen recovery.
+            let raft_dir = dir.join("follower_raft");
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:1".to_string());
+            {
+                let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+                let follower = ShardRaftGroup::open(with_halt_level(ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers.clone(),
+                    &raft_dir,
+                    db.clone(),
+                )))?;
+                let ae = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: vec![RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: MultiRaftCmd::ExecuteDdl {
+                            fencing_term: 1,
+                            sql: sql.to_string(),
+                            caller_role: None,
+                        }
+                        .to_log_bytes(HALT_LEVEL),
+                    }],
+                    leader_commit: 1,
+                };
+                let (resp, should_apply) = follower.handle_append_entries_deferred(&ae)?;
+                assert!(resp.success && should_apply);
+                let err = follower
+                    .apply_committed()
+                    .expect_err("missing chunk must halt follower apply");
+                assert!(
+                    matches!(err, DbError::Storage(ref m) if !contains_hex64(m)),
+                    "{tag}: {err:?}"
+                );
+                assert_eq!(follower.last_applied_index(), 0);
+                assert!(db.is_multi_raft_apply_halted());
+                assert_eq!(
+                    db.query("SELECT COUNT(*) FROM spans")?.rows[0][0].as_i64(),
+                    Some(2)
+                );
+            }
+
+            restore_dir_from_backup(&chunks_bak, &chunks_dir)?;
+            {
+                let db = Arc::new(TrajectDb::open(DbConfig::new(&db_dir))?);
+                let follower = ShardRaftGroup::open(with_halt_level(ShardRaftConfig::new(
+                    0,
+                    2,
+                    "127.0.0.1:0",
+                    peers,
+                    &raft_dir,
+                    db.clone(),
+                )))?;
+                let hb = AppendEntriesReq {
+                    term: 1,
+                    leader_id: 1,
+                    prev_log_index: 1,
+                    prev_log_term: 1,
+                    entries: Vec::new(),
+                    leader_commit: 1,
+                };
+                let (hb_resp, hb_should_apply) = follower.handle_append_entries_deferred(&hb)?;
+                assert!(hb_resp.success && hb_should_apply);
+                follower.apply_committed()?;
+                assert_eq!(follower.last_applied_index(), 1);
+                assert!(!db.is_multi_raft_apply_halted());
+                let names: Vec<String> = db
+                    .query("SELECT name FROM spans ORDER BY name")?
+                    .rows
+                    .into_iter()
+                    .filter_map(|r| r[0].as_str().map(str::to_string))
+                    .collect();
+                assert_eq!(names, vec!["survivor".to_string()], "{tag}");
+            }
+
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        Ok(())
+    }
+
+    /// Below `LEVEL_REPLICATED_NODE_LOCAL_HALT`, `expr_needs_payload_hydration` must keep the
+    /// earlier release's exact classification so level-1 replicated `SELECT` / DML reading an
+    /// interned promoted attribute (>= 2 KiB) produces identical rows across mixed-version
+    /// replicas; at `LEVEL_REPLICATED_NODE_LOCAL_HALT` (and direct queries) the widened classifier
+    /// hydrates promoted attributes, dotted paths into promoted columns, lambdas, and window/FTS
+    /// expressions.
+    #[test]
+    fn replicated_payload_hydration_classifier_and_promoted_select_follow_apply_level_gate()
+    -> Result<()> {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_UNSTAMPED, ApplyLevelScope, LEVEL_REPLICATED_NODE_LOCAL_HALT,
+        };
+        use crate::query::ast::Expr;
+        use crate::query::executor::expr_needs_payload_hydration;
+
+        let widened_exprs = [
+            Expr::Column("prompt_name".into()),
+            Expr::Column("guardrail_policy.name".into()),
+            Expr::Column("s.guardrail_policy.name".into()),
+            Expr::Column("s.attributes.custom".into()),
+            Expr::Lambda {
+                params: vec!["x".into()],
+                body: Box::new(Expr::Column("output_text".into())),
+            },
+            Expr::CountDistinct(Box::new(Expr::Column("output_text".into()))),
+            Expr::Window {
+                func: "ROW_NUMBER".into(),
+                args: vec![Expr::Column("output_text".into())],
+                partition_by: Vec::new(),
+                partition_by_exprs: Vec::new(),
+                order_by: Vec::new(),
+                frame: None,
+            },
+        ];
+        // `Matches` and `SimilarTo` are resolved by BM25/vector indexes before ranking; hydrating
+        // every candidate payload would regress rank-then-hydrate at any apply level.
+        let never_hydrate_exprs = [
+            Expr::Matches("needle".into()),
+            Expr::SimilarTo {
+                text: "needle".into(),
+                top_k: 5,
+            },
+        ];
+
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            for expr in &widened_exprs {
+                assert!(
+                    !expr_needs_payload_hydration(expr),
+                    "level-1 apply must keep legacy classifier for {expr:?}"
+                );
+            }
+            for expr in &never_hydrate_exprs {
+                assert!(
+                    !expr_needs_payload_hydration(expr),
+                    "level-1 apply must not hydrate payloads for {expr:?}"
+                );
+            }
+            assert!(expr_needs_payload_hydration(&Expr::Column(
+                "output_text".into()
+            )));
+            assert!(expr_needs_payload_hydration(&Expr::Column(
+                "attributes.custom".into()
+            )));
+            assert!(!expr_needs_payload_hydration(&Expr::Column(
+                "project_id".into()
+            )));
+        }
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_REPLICATED_NODE_LOCAL_HALT);
+            for expr in &widened_exprs {
+                assert!(
+                    expr_needs_payload_hydration(expr),
+                    "level-2 apply must enable widened classifier for {expr:?}"
+                );
+            }
+            for expr in &never_hydrate_exprs {
+                assert!(
+                    !expr_needs_payload_hydration(expr),
+                    "level-2 apply must not hydrate payloads for {expr:?}"
+                );
+            }
+            assert!(expr_needs_payload_hydration(&Expr::Column(
+                "output_text".into()
+            )));
+            assert!(!expr_needs_payload_hydration(&Expr::Column(
+                "project_id".into()
+            )));
+        }
+
+        // End-to-end replicated SELECT/MV over an interned promoted attribute (>= 2 KiB) with
+        // chunks intact: level 1 matches the pre-level-2 fast-scan behavior (0 rows), while level 2
+        // (and direct queries) hydrate the interned `prompt_name` and match the span (1 row).
+        let dir = temp_dir("apply_level_gate_promoted_select");
+        let db_dir = dir.join("db");
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let mut victim_attrs = BTreeMap::new();
+        victim_attrs.insert(
+            "prompt_name".to_string(),
+            JsonValue::String(format!("prompt_v2_{}", "p".repeat(3000))),
+        );
+        {
+            let db = TrajectDb::open(DbConfig::new(&db_dir))?;
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                user_id: "u1".into(),
+                model: "gpt-4o".into(),
+                name: "victim".into(),
+                attributes: victim_attrs,
+                start_ns: base_ns,
+                end_ns: base_ns + 1000,
+                ..Span::default()
+            })?;
+            db.flush()?;
+        }
+
+        let group = halt_test_group(&dir)?;
+        let lvl1_cmd = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: "CREATE MATERIALIZED VIEW mv_promoted_lvl1 AS SELECT name FROM spans WHERE prompt_name LIKE '%prompt_v2_%'".into(),
+            caller_role: None,
+        };
+        let lvl1_entry = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: lvl1_cmd.to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+        };
+        let lvl1_out = group.apply_single_entry(&lvl1_entry, true)?;
+        assert!(
+            lvl1_out.apply_error.is_none(),
+            "level-1 MV create failed: {:?}",
+            lvl1_out.apply_error
+        );
+        assert_eq!(
+            group
+                .db
+                .query("SELECT COUNT(*) FROM mv_promoted_lvl1")?
+                .rows[0][0]
+                .as_i64(),
+            Some(0),
+            "level-1 replicated SELECT over interned promoted attr must match legacy fast-scan behavior"
+        );
+
+        let lvl2_cmd = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: "CREATE MATERIALIZED VIEW mv_promoted_lvl2 AS SELECT name FROM spans WHERE prompt_name LIKE '%prompt_v2_%'".into(),
+            caller_role: None,
+        };
+        let lvl2_entry = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: lvl2_cmd.to_log_bytes(LEVEL_REPLICATED_NODE_LOCAL_HALT),
+        };
+        let lvl2_out = group.apply_single_entry(&lvl2_entry, true)?;
+        assert!(
+            lvl2_out.apply_error.is_none(),
+            "level-2 MV create failed: {:?}",
+            lvl2_out.apply_error
+        );
+        assert_eq!(
+            group
+                .db
+                .query("SELECT COUNT(*) FROM mv_promoted_lvl2")?
+                .rows[0][0]
+                .as_i64(),
+            Some(1),
+            "level-2 replicated SELECT over interned promoted attr must hydrate and match"
+        );
+        assert_eq!(
+            group
+                .db
+                .query("SELECT name FROM spans WHERE prompt_name LIKE '%prompt_v2_%'")?
+                .rows
+                .len(),
+            1,
+            "direct SELECT over interned promoted attr must hydrate and match"
+        );
+
+        drop(group);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    /// Scoped morsel-pool workers must inherit the caller's apply-level and replicated-apply state
+    /// so parallel segment decode (`parallel_decode_segments_fast_rows` -> `morsel::run_scoped_map`)
+    /// running a correlated `IN` subquery whose nested subquery filters `spans` on an interned
+    /// promoted column (`prompt_name LIKE ...`) keeps the legacy level-1 classifier on every worker
+    /// at level 1 and matches `dev`, while hydrating at `LEVEL_REPLICATED_NODE_LOCAL_HALT` and on
+    /// direct queries.
+    #[test]
+    fn replicated_morsel_worker_correlated_subquery_inherits_apply_level_gate() -> Result<()> {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_UNSTAMPED, ApplyLevelScope, LEVEL_REPLICATED_NODE_LOCAL_HALT,
+            legacy_payload_hydration_classifier_active, replicated_node_local_halt_active,
+        };
+        use crate::engine::ReplicatedApplyGuard;
+        use crate::query::ast::Expr;
+        use crate::query::executor::expr_needs_payload_hydration;
+
+        // 1. Direct morsel-pool worker propagation checks across 4 workers x 16 tasks.
+        //    Prove at least one task executed on a helper worker thread distinct from caller
+        //    (barrier prevents a single worker from draining all tasks before others start).
+        let caller_tid = std::thread::current().id();
+        let sample_worker_flags = || {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let res = crate::query::morsel::run_scoped_map(4, 16, |idx| {
+                if idx < 2 {
+                    barrier.wait();
+                }
+                (
+                    std::thread::current().id(),
+                    legacy_payload_hydration_classifier_active(),
+                    replicated_node_local_halt_active(),
+                    expr_needs_payload_hydration(&Expr::Column("prompt_name".into())),
+                )
+            });
+            assert!(
+                res.iter().any(|(tid, _, _, _)| *tid != caller_tid),
+                "expected at least one morsel task to execute on a helper worker thread"
+            );
+            res.into_iter()
+                .map(|(_, legacy, halt, hydrate)| (legacy, halt, hydrate))
+                .collect::<Vec<_>>()
+        };
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            for (i, got) in sample_worker_flags().into_iter().enumerate() {
+                assert_eq!(
+                    got,
+                    (true, false, false),
+                    "task {i}: level-1 morsel worker must inherit legacy apply-level gate"
+                );
+            }
+        }
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_REPLICATED_NODE_LOCAL_HALT);
+            for (i, got) in sample_worker_flags().into_iter().enumerate() {
+                assert_eq!(
+                    got,
+                    (false, false, true),
+                    "task {i}: level-2 morsel worker outside raft entry must see widened classifier"
+                );
+            }
+        }
+        {
+            let _repl = ReplicatedApplyGuard::enter(0);
+            for (i, got) in sample_worker_flags().into_iter().enumerate() {
+                assert_eq!(
+                    got,
+                    (true, false, false),
+                    "task {i}: replicated-apply morsel worker without scope must inherit legacy gate"
+                );
+            }
+        }
+        {
+            let _repl = ReplicatedApplyGuard::enter(0);
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_REPLICATED_NODE_LOCAL_HALT);
+            for (i, got) in sample_worker_flags().into_iter().enumerate() {
+                assert_eq!(
+                    got,
+                    (false, true, true),
+                    "task {i}: level-2 replicated morsel worker must inherit halt + widened classifier"
+                );
+            }
+        }
+        for (i, got) in sample_worker_flags().into_iter().enumerate() {
+            assert_eq!(
+                got,
+                (false, false, true),
+                "task {i}: direct morsel worker must see non-replicated widened classifier"
+            );
+        }
+
+        // 2. End-to-end multi-segment (6 flushed segments -> `parallel_decode_segments_fast_rows`)
+        // correlated `IN` subquery with a nested `spans` subquery filtering on interned
+        // `prompt_name LIKE ...`.
+        let dir = temp_dir("morsel_worker_corr_subquery_apply_level");
+        let db_dir = dir.join("db");
+        let base_ns = 1_700_000_000_000_000_000u64;
+        let seg_count = 6usize;
+        {
+            let db = TrajectDb::open(DbConfig::new(&db_dir))?;
+            for i in 0..seg_count {
+                let mut attrs = BTreeMap::new();
+                attrs.insert(
+                    "prompt_name".to_string(),
+                    JsonValue::String(format!("prompt_v2_{i}_{}", "p".repeat(3000))),
+                );
+                db.ingest_span(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    user_id: "u1".into(),
+                    model: "gpt-4o".into(),
+                    name: format!("victim_{i}"),
+                    attributes: attrs,
+                    start_ns: base_ns + (i as u64) * 10_000,
+                    end_ns: base_ns + (i as u64) * 10_000 + 1_000,
+                    ..Span::default()
+                })?;
+                db.flush()?;
+            }
+            let mut survivor_attrs = BTreeMap::new();
+            survivor_attrs.insert(
+                "prompt_name".to_string(),
+                JsonValue::String(format!("prompt_v1_{}", "q".repeat(3000))),
+            );
+            db.ingest_span(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                user_id: "u1".into(),
+                model: "claude".into(),
+                name: "survivor".into(),
+                attributes: survivor_attrs,
+                start_ns: base_ns + (seg_count as u64) * 10_000,
+                end_ns: base_ns + (seg_count as u64) * 10_000 + 1_000,
+                ..Span::default()
+            })?;
+            db.flush()?;
+        }
+
+        // Unaliased outer `FROM spans` with `trace_id NOT IN (<correlated>)` enters
+        // `use_span_fast_path` -> `parallel_decode_segments_fast_rows` -> `morsel::run_scoped_map`
+        // across all flushed segments (without tripping `extract_positive_trace_id_in_set`'s
+        // precomputed-only `InSubquery` fast-prune) and evaluates the nested `prompt_name LIKE`
+        // subquery on pool worker threads.
+        let total_segs = seg_count + 1;
+        let select_sql = "SELECT name FROM spans \
+            WHERE trace_id NOT IN (\
+                SELECT t.trace_id FROM spans t \
+                WHERE t.user_id = spans.user_id \
+                  AND t.trace_id IN (SELECT trace_id FROM spans WHERE prompt_name LIKE '%prompt_v2_%')\
+            )";
+        let group = halt_test_group(&dir)?;
+        {
+            let guard = group.db.inner.read().expect("db inner read");
+            assert_eq!(
+                guard.columnar.segments.len(),
+                total_segs,
+                "must have >= 2 flushed segments to enter parallel_decode_segments_fast_rows"
+            );
+        }
+
+        let lvl1_cmd = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: format!("CREATE MATERIALIZED VIEW mv_worker_corr_lvl1 AS {select_sql}"),
+            caller_role: None,
+        };
+        let lvl1_entry = RaftLogEntry {
+            index: 1,
+            term: 1,
+            command: lvl1_cmd.to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+        };
+        let lvl1_out = group.apply_single_entry(&lvl1_entry, true)?;
+        assert!(
+            lvl1_out.apply_error.is_none(),
+            "level-1 correlated MV create failed: {:?}",
+            lvl1_out.apply_error
+        );
+        assert_eq!(
+            group
+                .db
+                .query("SELECT COUNT(*) FROM mv_worker_corr_lvl1")?
+                .rows[0][0]
+                .as_i64(),
+            Some(total_segs as i64),
+            "level-1 parallel worker correlated subquery must match legacy fast-scan behavior (nested prompt_name LIKE matches 0 rows, so NOT IN keeps all segments)"
+        );
+
+        let lvl2_cmd = MultiRaftCmd::ExecuteDdl {
+            fencing_term: 1,
+            sql: format!("CREATE MATERIALIZED VIEW mv_worker_corr_lvl2 AS {select_sql}"),
+            caller_role: None,
+        };
+        let lvl2_entry = RaftLogEntry {
+            index: 2,
+            term: 1,
+            command: lvl2_cmd.to_log_bytes(LEVEL_REPLICATED_NODE_LOCAL_HALT),
+        };
+        let lvl2_out = group.apply_single_entry(&lvl2_entry, true)?;
+        assert!(
+            lvl2_out.apply_error.is_none(),
+            "level-2 correlated MV create failed: {:?}",
+            lvl2_out.apply_error
+        );
+        let lvl2_names: Vec<String> = group
+            .db
+            .query("SELECT name FROM mv_worker_corr_lvl2 ORDER BY name")?
+            .rows
+            .into_iter()
+            .filter_map(|r| r[0].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            lvl2_names,
+            vec!["survivor".to_string()],
+            "level-2 parallel worker correlated subquery must hydrate interned prompt_name and exclude all victims"
+        );
+        let direct_names: Vec<String> = group
+            .db
+            .query(select_sql)?
+            .rows
+            .into_iter()
+            .filter_map(|r| r[0].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(
+            direct_names,
+            vec!["survivor".to_string()],
+            "direct parallel worker correlated subquery must hydrate interned prompt_name and exclude all victims"
+        );
+
+        drop(group);
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
     /// TRA-207: the detached remote Eval SST blocker through the follower apply loop. A score
     /// published to an object-store-primary prefix leaves only a `remote_sst` entry on local
     /// disk. Reopened without the store, the replica cannot plan a user erasure: a committed

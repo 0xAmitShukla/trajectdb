@@ -28,7 +28,7 @@
 //! | Level | Meaning |
 //! |-------|---------|
 //! | 1 | The apply semantics of this release. Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`). |
-//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
+//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]), and a halt, instead of a recorded client error, on a node-local span payload failure or a span `DELETE` over detached cold segments ([`LEVEL_REPLICATED_NODE_LOCAL_HALT`]). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -113,6 +113,16 @@ pub const LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP: u32 = 2;
 /// before the entry instead of recording a client error and skipping the committed rows.
 pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
 
+/// First level at which Multi-Raft apply halts, with a fixed sanitized `Storage` error, on a
+/// node-local span payload failure (a missing or unreadable Merkle chunk during a payload-reading
+/// `DELETE`, materialized view population or DML subquery over `spans`) and on a span `DELETE`
+/// while cold segments are detached. The replica keeps its applied index below the entry until
+/// the operator restores the data, instead of recording the failure as a client error that the
+/// other replicas do not record. Errors that every replica reaches alike (an oversized blob,
+/// undecodable stored content) are recorded at every level. Below this level the earlier
+/// behaviour applies, so replicas of different builds record the same outcome.
+pub const LEVEL_REPLICATED_NODE_LOCAL_HALT: u32 = 2;
+
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
 /// or inverse fails with a deterministic error (an HTTP 5xx reply tagged `deterministic_client`)
 /// and advances on every replica, as for any other recorded client error. The client gets the
@@ -136,6 +146,82 @@ pub const APPLY_LEVEL_STATE_FILE: &str = "apply_level.state";
 
 std::thread_local! {
     static CURRENT_APPLY_LEVEL: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Worker-side copy of the caller's [`replicated_node_local_halt_active`] state, set by the
+    /// scoped worker pool for each task it runs on behalf of a caller.
+    static WORKER_NODE_LOCAL_HALT: Cell<bool> = const { Cell::new(false) };
+    /// Worker-side copy of whether the payload hydration classifier should use its legacy
+    /// level-1 rules (`replicated_apply_below(LEVEL_REPLICATED_NODE_LOCAL_HALT)`). Kept strictly
+    /// separate from `CURRENT_APPLY_LEVEL` and `in_replicated_apply` so no unrelated apply-level
+    /// gate on pool workers changes at level 1.
+    static WORKER_LEGACY_PAYLOAD_CLASSIFIER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Snapshot of the calling thread's node-local halt and payload-hydration classifier state for
+/// forwarding onto scoped worker-pool threads without altering any unrelated apply-level gate.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerApplyLevelState {
+    node_local_halt: bool,
+    legacy_payload_classifier: bool,
+}
+
+/// Capture the calling thread's [`replicated_node_local_halt_active`] and
+/// [`legacy_payload_hydration_classifier_active`] state for a worker-pool task.
+pub(crate) fn capture_worker_apply_level_state() -> WorkerApplyLevelState {
+    WorkerApplyLevelState {
+        node_local_halt: replicated_node_local_halt_active(),
+        legacy_payload_classifier: legacy_payload_hydration_classifier_active(),
+    }
+}
+
+/// `true` when the span payload hydration classifier must use its pre-change level-1 rules
+/// (either on the applying thread below [`LEVEL_REPLICATED_NODE_LOCAL_HALT`], or on a scoped
+/// worker-pool thread running a task on behalf of such a caller).
+pub(crate) fn legacy_payload_hydration_classifier_active() -> bool {
+    if scoped_apply_level().is_some() || crate::engine::in_replicated_apply() {
+        replicated_apply_below(LEVEL_REPLICATED_NODE_LOCAL_HALT)
+    } else {
+        WORKER_LEGACY_PAYLOAD_CLASSIFIER.with(Cell::get)
+    }
+}
+
+/// `true` while this thread (or a pool worker running a task for such a thread) applies a
+/// replicated entry at or above [`LEVEL_REPLICATED_NODE_LOCAL_HALT`]. Node-local span payload
+/// and detached-cold-segment failures then halt apply. Outside replicated apply, and in an
+/// entry stamped below that level, it is `false`, so those paths keep their earlier behaviour.
+pub fn replicated_node_local_halt_active() -> bool {
+    let replicated = crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+    if replicated {
+        !replicated_apply_below(LEVEL_REPLICATED_NODE_LOCAL_HALT)
+    } else {
+        WORKER_NODE_LOCAL_HALT.with(Cell::get)
+    }
+}
+
+/// Run `f` with this thread's node-local halt and payload-hydration classifier state restored
+/// from `state`, restoring the previous values afterwards (also on unwind).
+pub(crate) fn with_worker_apply_level_state<R>(
+    state: WorkerApplyLevelState,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore {
+        prev_halt: bool,
+        prev_legacy_classifier: bool,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev_halt = self.prev_halt;
+            let prev_legacy_classifier = self.prev_legacy_classifier;
+            WORKER_NODE_LOCAL_HALT.with(|c| c.set(prev_halt));
+            WORKER_LEGACY_PAYLOAD_CLASSIFIER.with(|c| c.set(prev_legacy_classifier));
+        }
+    }
+    let _restore = Restore {
+        prev_halt: WORKER_NODE_LOCAL_HALT.with(|c| c.replace(state.node_local_halt)),
+        prev_legacy_classifier: WORKER_LEGACY_PAYLOAD_CLASSIFIER
+            .with(|c| c.replace(state.legacy_payload_classifier)),
+    };
+    f()
 }
 
 /// RAII scope that sets the apply level of the entry being applied on this thread. Dropping it
@@ -253,7 +339,9 @@ pub fn apply_semantics_at_least(level: u32) -> bool {
 pub fn replicated_apply_below(level: u32) -> bool {
     match scoped_apply_level() {
         Some(l) => l < level,
-        None => crate::engine::in_replicated_apply(),
+        None => {
+            crate::engine::in_replicated_apply()
+        }
     }
 }
 
