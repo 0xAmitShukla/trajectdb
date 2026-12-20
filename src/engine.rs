@@ -1510,7 +1510,7 @@ pub(crate) struct DbInner {
     pub flush_errors_total: AtomicU64,
     pub s3_errors_total: AtomicU64,
     pub scrub_corrupted_objects: AtomicU64,
-    pub query_cache: Mutex<HashMap<String, (u64, QueryResult)>>,
+    pub query_cache: Mutex<HashMap<String, (u64, QueryResult, bool)>>,
     pub query_log: Mutex<VecDeque<QueryLogEntry>>,
     pub active_txs: HashMap<String, TransactionState>,
     pub next_tx_id: u64,
@@ -3940,6 +3940,12 @@ impl TrajectDb {
                 let _ = columnar.forget_missing_held_remote_segments(cs);
             }
         }
+        let initial_retired_named_keys: HashSet<String> = shredded_keys
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .keys()
+            .cloned()
+            .collect();
         let custom_tables = if read_only
             && let Some(ref cs) = effective_cold_store
         {
@@ -3958,15 +3964,17 @@ impl TrajectDb {
                     initial_ct_manifest_key.as_deref(),
                     key_ring.clone(),
                 )?;
+                ct.set_retired_named_keys(initial_retired_named_keys);
                 if config.block_cache_bytes == 0 {
                     ct.set_block_cache_capacity_bytes(0);
                 }
                 Arc::new(ct)
             } else {
-                let ct = CustomTableStore::open_with_keyring_and_profile(
+                let ct = CustomTableStore::open_with_keyring_profile_and_retired_keys(
                     &storage_root,
                     key_ring.clone(),
                     config.compression_profile,
+                    initial_retired_named_keys,
                 )?;
                 if config.block_cache_bytes == 0 {
                     ct.set_block_cache_capacity_bytes(0);
@@ -3974,10 +3982,11 @@ impl TrajectDb {
                 Arc::new(ct)
             }
         } else {
-            let ct = CustomTableStore::open_with_keyring_and_profile(
+            let ct = CustomTableStore::open_with_keyring_profile_and_retired_keys(
                 &storage_root,
                 key_ring.clone(),
                 config.compression_profile,
+                initial_retired_named_keys,
             )?;
             if config.block_cache_bytes == 0 {
                 ct.set_block_cache_capacity_bytes(0);
@@ -8890,6 +8899,12 @@ impl TrajectDb {
         Ok(())
     }
 
+    pub(crate) fn is_named_key_retired(&self, clean: &str) -> bool {
+        self.shredded_keys
+            .read()
+            .is_ok_and(|retired| retired.get(clean).is_some_and(|r| !r.pending))
+    }
+
     fn commit_named_key_change(
         &self,
         guard: &std::sync::MutexGuard<'_, ()>,
@@ -12316,6 +12331,18 @@ impl TrajectDb {
         scores: &mut [EvalScore],
         role: Option<&str>,
     ) -> Result<()> {
+        let require_existing_trace = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_STRICT_SCORE_TRACE_RLS,
+        );
+        self.validate_score_write_scope_with_trace_mode(scores, role, require_existing_trace)
+    }
+
+    pub(crate) fn validate_score_write_scope_with_trace_mode(
+        &self,
+        scores: &mut [EvalScore],
+        role: Option<&str>,
+        require_existing_trace: bool,
+    ) -> Result<()> {
         let Some(role_name) = role else {
             return Ok(());
         };
@@ -12441,12 +12468,27 @@ impl TrajectDb {
             }
 
             for sc in scores.iter() {
-                let Some(trace_spans) = spans_by_trace.get(&sc.trace_id) else {
-                    continue;
+                let is_session_derived = sc.span_id.is_none()
+                    && extract_score_rationale_meta_value(&sc.rationale, "session_id", "session_id")
+                        .is_some_and(|sess| {
+                            let trimmed = sess.trim();
+                            !trimmed.is_empty()
+                                && crate::model::eval::derive_session_trace_id(trimmed)
+                                    == sc.trace_id
+                        });
+                let Some(trace_spans) = spans_by_trace
+                    .get(&sc.trace_id)
+                    .filter(|sp| !sp.is_empty())
+                else {
+                    if is_session_derived || !require_existing_trace {
+                        continue;
+                    }
+                    return Err(DbError::PermissionDenied(format!(
+                        "cross-tenant score write rejected: cannot score unknown or invisible trace '{}' under active RLS policy for role '{}'",
+                        sc.trace_id.to_hex(),
+                        role_info.role_name
+                    )));
                 };
-                if trace_spans.is_empty() {
-                    continue;
-                }
                 if let Some(target_sid) = sc.span_id {
                     let matching_span: Vec<&Span> = trace_spans
                         .iter()
@@ -12464,6 +12506,13 @@ impl TrajectDb {
                                 role_info.role_name
                             )));
                         }
+                    } else if require_existing_trace {
+                        return Err(DbError::PermissionDenied(format!(
+                            "cross-tenant score write rejected: cannot score unknown or invisible span '{}:{}' under active RLS policy for role '{}'",
+                            sc.trace_id.to_hex(),
+                            target_sid.to_hex(),
+                            role_info.role_name
+                        )));
                     } else if !trace_spans
                         .iter()
                         .all(|sp| span_matches_rls_policies(sp, &tenant_span_policies))
@@ -24043,9 +24092,12 @@ impl TrajectDb {
                     if self.span_memtable.in_flight_inserts() == 0
                         && db.data_generation.load(Ordering::SeqCst) == gen_now
                         && let Ok(cache) = db.query_cache.lock()
-                        && let Some((cached_gen, cached_res)) = cache.get(ck)
+                        && let Some((cached_gen, cached_res, cached_named_enc)) = cache.get(ck)
                         && *cached_gen == gen_now
                     {
+                        if *cached_named_enc {
+                            crate::storage::custom_tables::mark_named_encrypted_col_read();
+                        }
                         db.query_cache_hits.fetch_add(1, Ordering::Relaxed);
                         let mut out = cached_res.clone();
                         out.elapsed_ms = q_start.elapsed().as_secs_f64() * 1000.0;
@@ -24139,14 +24191,21 @@ impl TrajectDb {
                     BindMode::Sql
                 };
                 STATELESS_CUSTOM_INSERT_PUBLISHED.with(|published| published.set(false));
-                let res = execute_statement_inner(
-                    self,
-                    stmt,
-                    effective_role.as_deref(),
-                    session_id,
-                    &qctx,
-                    binding,
-                )?;
+                let (res, saw_named_encrypted_col) =
+                    crate::storage::custom_tables::track_named_encrypted_col_reads(|| {
+                        execute_statement_inner(
+                            self,
+                            stmt,
+                            effective_role.as_deref(),
+                            session_id,
+                            &qctx,
+                            binding,
+                        )
+                    });
+                let res = res?;
+                if saw_named_encrypted_col {
+                    crate::storage::custom_tables::mark_named_encrypted_col_read();
+                }
                 // `INSERT ... VALUES` into a custom table changes nothing else in the catalog,
                 // and it returned only after a published bundle held its rows, so a second
                 // publish here would upload the same bundle again. Any other statement, and an
@@ -24180,7 +24239,7 @@ impl TrajectDb {
                         if cache.len() >= cache_cap {
                             cache.clear();
                         }
-                        cache.insert(ck, (gen_now, res.clone()));
+                        cache.insert(ck, (gen_now, res.clone(), saw_named_encrypted_col));
                     }
                     if let Ok(mut log) = db.query_log.lock() {
                         if log.len() >= 256 {

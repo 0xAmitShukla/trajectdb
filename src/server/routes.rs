@@ -1654,7 +1654,10 @@ fn dispatch_http_route(
         ("GET", "/api/v1/annotations") => handle_get_annotations(db, req, resolved_role),
 
         // Admin Flush / Compact / Deep Bit-Rot Scrub / Migrations / Doctor / Backup
-        ("POST", "/api/v1/admin/flush") => match db.flush() {
+        ("POST", "/api/v1/admin/flush") => match db
+            .flush()
+            .and_then(|()| db.custom_tables().flush_all())
+        {
             Ok(()) => HttpResponse::json(200, r#"{"status":"flushed"}"#.into()),
             Err(e) => HttpResponse::error_json(500, &e.to_string()),
         },
@@ -5969,37 +5972,44 @@ fn execute_audited_http_query_with_filter(
     } else {
         crate::query::lexer::SqlDialect::Standard
     };
-    let query_res = if read_only_request {
-        db.execute_sql_with_database_role_dialect_filter_and_read_only(
-            sql,
-            active_db,
-            principal,
-            dialect,
-            exclude_migrated,
-            true,
-        )
-    } else if clickhouse_dialect {
-        db.execute_sql_with_database_role_clickhouse_and_rebalance_filter(
-            sql,
-            active_db,
-            principal,
-            exclude_migrated,
-        )
-    } else if exclude_migrated.is_some() {
-        db.execute_sql_with_database_role_and_rebalance_filter(
-            sql,
-            active_db,
-            principal,
-            exclude_migrated,
-        )
-    } else if let Some(db_name) = active_db {
-        db.execute_sql_with_database_and_role(sql, Some(db_name), principal)
-    } else {
-        db.query_stateless_as_role_with_cache(sql, principal.resolved_role.as_deref(), !want_tdbr)
-    };
+    let (query_res, saw_named_encrypted_col) =
+        crate::storage::custom_tables::track_named_encrypted_col_reads(|| {
+            if read_only_request {
+                db.execute_sql_with_database_role_dialect_filter_and_read_only(
+                    sql,
+                    active_db,
+                    principal,
+                    dialect,
+                    exclude_migrated,
+                    true,
+                )
+            } else if clickhouse_dialect {
+                db.execute_sql_with_database_role_clickhouse_and_rebalance_filter(
+                    sql,
+                    active_db,
+                    principal,
+                    exclude_migrated,
+                )
+            } else if exclude_migrated.is_some() {
+                db.execute_sql_with_database_role_and_rebalance_filter(
+                    sql,
+                    active_db,
+                    principal,
+                    exclude_migrated,
+                )
+            } else if let Some(db_name) = active_db {
+                db.execute_sql_with_database_and_role(sql, Some(db_name), principal)
+            } else {
+                db.query_stateless_as_role_with_cache(
+                    sql,
+                    principal.resolved_role.as_deref(),
+                    !want_tdbr,
+                )
+            }
+        });
     match query_res {
         Ok(res) => {
-            if want_tdbr
+            let resp = if want_tdbr
                 && res.text_output.is_none()
                 && let Ok(frame) = crate::cluster::coordinator::encode_tdbr(
                     &res.columns,
@@ -6009,13 +6019,15 @@ fn execute_audited_http_query_with_filter(
                     res.segments_pruned as u64,
                 )
             {
-                return HttpResponse::bytes(
-                    200,
-                    crate::cluster::coordinator::TDBR_MEDIA_TYPE,
-                    frame,
-                );
+                HttpResponse::bytes(200, crate::cluster::coordinator::TDBR_MEDIA_TYPE, frame)
+            } else {
+                HttpResponse::json(200, res.to_json().to_canonical_string())
+            };
+            if saw_named_encrypted_col {
+                resp.with_header("X-TrajectDB-No-Coord-Cache", "1")
+            } else {
+                resp
             }
-            HttpResponse::json(200, res.to_json().to_canonical_string())
         }
         Err(e) => query_error_response(&e),
     }

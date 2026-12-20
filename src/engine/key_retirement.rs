@@ -231,8 +231,25 @@ impl TrajectDb {
         };
 
         // A durable pending reservation survives failures in any of these
-        // steps. Repeating the two cleanup operations is safe on retry.
+        // steps. Repeating the cleanup operations is safe on retry.
+        let allow_retired_maintenance = crate::cluster::apply_level::apply_semantics_at_least(
+            crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
+        );
+        if allow_retired_maintenance {
+            self.custom_tables.mark_retired_named_key(&name);
+        }
         self.custom_tables.try_purge_memtables_for_key(&name)?;
+        if allow_retired_maintenance {
+            // Flush affected tables so unencrypted & active-key columns are checkpointed into
+            // `.ctseg` (omitting the shredded column) and custom-table WAL frames are truncated
+            // cleanly.
+            for table_name in &record.affected_tables {
+                match self.custom_tables.flush_table(table_name) {
+                    Ok(()) | Err(DbError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         {
             let db = self
                 .inner
@@ -550,7 +567,21 @@ impl TrajectDb {
             }
             // As SHRED does, purge for every re-applied record, including a pending one whose
             // key is already gone, before the receipt records the memtables as zeroized.
+            let allow_retired_maintenance = crate::cluster::apply_level::apply_semantics_at_least(
+                crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
+            );
+            if allow_retired_maintenance {
+                self.custom_tables.mark_retired_named_key(&name);
+            }
             self.custom_tables.try_purge_memtables_for_key(&name)?;
+            if allow_retired_maintenance {
+                for table_name in &record.affected_tables {
+                    match self.custom_tables.flush_table(table_name) {
+                        Ok(()) | Err(DbError::NotFound(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             record.memtables_zeroized = true;
             record.query_cache_invalidated = true;
             record.shredded_at_ns = now_unix_nanos();
