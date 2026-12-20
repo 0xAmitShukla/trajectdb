@@ -9156,9 +9156,21 @@ impl KmsEnvelopeManager {
             .active_kid)
     }
 
+    /// Attach a `KeyRing` synchronized with this manager's envelope manifest
+    /// (for example a KMS-bootstrapped ring re-attached via `set_kms_provider`).
+    pub fn attach_keyring(&self, kr: KeyRing) -> Result<()> {
+        let mut g = self
+            .state
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        g.keyring = Some(kr);
+        g.external_keyring = false;
+        Ok(())
+    }
+
     /// Attach an externally supplied (for example static) `KeyRing`.
     /// Envelope rotation refuses to mutate `envelopes.json` or an externally supplied `KeyRing`.
-    pub fn attach_keyring(&self, kr: KeyRing) -> Result<()> {
+    pub fn attach_external_keyring(&self, kr: KeyRing) -> Result<()> {
         let mut g = self
             .state
             .write()
@@ -9221,14 +9233,7 @@ impl KmsEnvelopeManager {
             r?;
             kr
         };
-        {
-            let mut g = self
-                .state
-                .write()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            g.keyring = Some(kr.clone());
-            g.external_keyring = false;
-        }
+        self.attach_keyring(kr.clone())?;
         Ok(kr)
     }
 

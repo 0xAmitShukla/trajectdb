@@ -3074,6 +3074,9 @@ pub struct TrajectDb {
     audit_logger: Arc<AuditLogger>,
     media_acl: Arc<MediaAclStore>,
     kms_manager: Arc<RwLock<Option<Arc<KmsEnvelopeManager>>>>,
+    /// True when `DbConfig` supplied a static key ring or raw encryption key at open time
+    /// (as opposed to a `KeyRing` bootstrapped from a `KmsEnvelopeManager`).
+    static_key_ring_configured: bool,
     kms_vault_lock: Arc<Mutex<()>>,
     mv_catalog: Arc<crate::storage::materialized_views::MaterializedViewCatalog>,
     dictionaries: Arc<crate::storage::dictionaries::DictionaryStore>,
@@ -3437,6 +3440,7 @@ impl TrajectDb {
         };
 
         let mut key_ring = config.resolved_key_ring();
+        let static_key_ring_configured = key_ring.is_some();
         if let Some(ref kr) = key_ring {
             config.key_ring = Some(kr.clone());
             config.encryption_key = None;
@@ -3454,7 +3458,7 @@ impl TrajectDb {
                 std::time::Duration::from_secs(config.kms_cache_ttl_secs.max(1)),
             )?);
             if let Some(ref kr) = key_ring {
-                mgr.attach_keyring(kr.clone())?;
+                mgr.attach_external_keyring(kr.clone())?;
             } else {
                 let kr = mgr.bootstrap_keyring()?;
                 config.key_ring = Some(kr.clone());
@@ -5800,6 +5804,7 @@ impl TrajectDb {
             audit_logger,
             media_acl,
             kms_manager,
+            static_key_ring_configured,
             kms_vault_lock: Arc::new(Mutex::new(())),
             mv_catalog,
             dictionaries,
@@ -17735,7 +17740,11 @@ impl TrajectDb {
             if keyring.has_master_key() {
                 self.tde_required.store(true, Ordering::Release);
             }
-            mgr.attach_keyring(keyring)?;
+            if self.static_key_ring_configured {
+                mgr.attach_external_keyring(keyring)?;
+            } else {
+                mgr.attach_keyring(keyring)?;
+            }
         }
         let mut guard = self
             .kms_manager
@@ -17761,15 +17770,6 @@ impl TrajectDb {
                 "KMS key rotation requires a configured persistent KMS provider (`--kms-provider` or `set_kms_provider`); refusing to generate an ephemeral in-memory master key".into(),
             ));
         };
-        let _tde_guard = self
-            .tde_transition_lock
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let kms_guard = self
-            .kms_vault_lock
-            .lock()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        self.require_audit_intent(Some(actor), "kms.rotate")?;
         if mgr.has_external_keyring()? {
             let _ = self.audit_logger.log_event(
                 actor,
@@ -17780,9 +17780,18 @@ impl TrajectDb {
                 "deny",
             );
             return Err(DbError::InvalidArgument(
-                "KMS key rotation is not supported when a static key ring (--kms-key-file, --kms-key-env, or TRAJECTDB_KMS_KEYS) is configured; use two-stage static ring rotation instead".into(),
+                "KMS key rotation is not supported when a static key ring (such as --kms-key-file, --kms-key-env, TRAJECTDB_KMS_KEYS, or DbConfig::key_ring/encryption_key) is configured; use two-stage static ring rotation instead".into(),
             ));
         }
+        let _tde_guard = self
+            .tde_transition_lock
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let kms_guard = self
+            .kms_vault_lock
+            .lock()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.require_audit_intent(Some(actor), "kms.rotate")?;
         let report = mgr.rotate_active_key()?;
         self.tde_required.store(true, Ordering::Release);
         self.sync_stateless_kms_state()?;

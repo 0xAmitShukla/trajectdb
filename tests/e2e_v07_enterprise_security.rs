@@ -1565,6 +1565,14 @@ fn test_static_key_file_plus_local_provider_refuses_kms_rotate_and_preserves_res
             saw_deny,
             "expected kms.rotate deny audit event for static key ring: {entries:?}"
         );
+        let saw_intent = entries.iter().any(|e| {
+            e.get("action").and_then(|v| v.as_str()) == Some("mutation.intent")
+                && e.get("resource").and_then(|v| v.as_str()) == Some("kms.rotate")
+        });
+        assert!(
+            !saw_intent,
+            "refused static key ring rotation must not log a mutation.intent entry: {entries:?}"
+        );
 
         srv.stop();
 
@@ -1688,6 +1696,233 @@ fn test_static_key_file_plus_local_provider_refuses_kms_rotate_and_preserves_res
         assert_eq!(qr.rows.len(), 2);
         assert_eq!(qr.rows[0][0].as_str(), Some("provider_span_kid1"));
         assert_eq!(qr.rows[1][0].as_str(), Some("provider_span_kid2"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_provider_only_set_kms_provider_rotates_and_static_ring_still_refuses() {
+    let dir = temp_dir("kms_set_provider_origin");
+
+    // 1. Provider-only node: replacing/re-attaching the provider via `set_kms_provider`
+    //    must preserve KMS rotation and restart readability because the KeyRing originated
+    //    from `bootstrap_keyring`, not a static key source.
+    let provider_dir = dir.join("provider_replace_db");
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    {
+        let mut cfg = DbConfig::new(&provider_dir);
+        cfg.kms_provider = Some(Arc::new(LocalKmsProvider::from_secret(
+            "local-provider-replace-secret",
+        )));
+        cfg.kms_key_id = Some("trajectdb-provider-replace".into());
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.ingest_span(Span {
+            trace_id: t1,
+            span_id: SpanId::new_random(),
+            user_id: "provider_user".into(),
+            name: "span_before_set_provider_rotate".into(),
+            kind: SpanKind::Llm,
+            start_ns: 1_740_400_000_000_000_000,
+            end_ns: 1_740_400_000_100_000_000,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        let replaced_mgr = db
+            .set_kms_provider(
+                Arc::new(LocalKmsProvider::from_secret(
+                    "local-provider-replace-secret",
+                )),
+                "trajectdb-provider-replace",
+            )
+            .unwrap();
+        assert!(
+            !replaced_mgr.has_external_keyring().unwrap(),
+            "KMS-bootstrapped ring re-attached via set_kms_provider must not be marked external"
+        );
+
+        let rot = db
+            .rotate_kms_key("admin")
+            .expect("provider-only node must still rotate after set_kms_provider");
+        assert_eq!(rot.old_kid, 1);
+        assert_eq!(rot.new_kid, 2);
+
+        db.ingest_span(Span {
+            trace_id: t2,
+            span_id: SpanId::new_random(),
+            user_id: "provider_user".into(),
+            name: "span_after_set_provider_rotate".into(),
+            kind: SpanKind::Llm,
+            start_ns: 1_740_400_001_000_000_000,
+            end_ns: 1_740_400_001_100_000_000,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    {
+        let mut cfg = DbConfig::new(&provider_dir);
+        cfg.kms_provider = Some(Arc::new(LocalKmsProvider::from_secret(
+            "local-provider-replace-secret",
+        )));
+        cfg.kms_key_id = Some("trajectdb-provider-replace".into());
+        let db = TrajectDb::open(cfg).unwrap();
+        assert_eq!(
+            db.kms_envelope_manager().unwrap().active_kid().unwrap(),
+            2
+        );
+        let qr = db
+            .query("SELECT name FROM spans ORDER BY start_ns ASC")
+            .unwrap();
+        assert_eq!(qr.rows.len(), 2);
+        assert_eq!(
+            qr.rows[0][0].as_str(),
+            Some("span_before_set_provider_rotate")
+        );
+        assert_eq!(
+            qr.rows[1][0].as_str(),
+            Some("span_after_set_provider_rotate")
+        );
+    }
+
+    // 2. Node opened with static `encryption_key` (no provider at open) + `set_kms_provider`:
+    //    must mark the attached ring external and refuse `rotate_kms_key`.
+    let static_enc_dir = dir.join("static_enc_set_provider_db");
+    let static_enc_env = static_enc_dir.join("kms").join("envelopes.json");
+    let enc_key = [0x33u8; 32];
+    {
+        let mut cfg = DbConfig::new(&static_enc_dir);
+        cfg.encryption_key = Some(enc_key);
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.ingest_span(Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            user_id: "static_enc_user".into(),
+            name: "span_under_static_encryption_key".into(),
+            kind: SpanKind::Llm,
+            start_ns: 1_740_500_000_000_000_000,
+            end_ns: 1_740_500_000_100_000_000,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        let mgr = db
+            .set_kms_provider(
+                Arc::new(LocalKmsProvider::from_secret("local-static-enc-secret")),
+                "trajectdb-static-enc",
+            )
+            .unwrap();
+        assert!(
+            mgr.has_external_keyring().unwrap(),
+            "static encryption_key attached via set_kms_provider must be marked external"
+        );
+        let env_before = fs::read(&static_enc_env).unwrap();
+        let err = db.rotate_kms_key("admin").unwrap_err();
+        assert!(
+            matches!(err, trajectdb::DbError::InvalidArgument(_)),
+            "expected InvalidArgument for static encryption_key + set_kms_provider rotate, got {err:?}"
+        );
+        assert_eq!(fs::read(&static_enc_env).unwrap(), env_before);
+        assert_eq!(mgr.active_kid().unwrap(), 1);
+
+        let logs = db.audit_logger().query_logs(100, None).unwrap();
+        assert!(
+            logs.iter().any(|e| {
+                e.action == "kms.rotate"
+                    && e.resource == "static_key_ring_configured"
+                    && e.outcome == "deny"
+            }),
+            "expected static_key_ring_configured deny audit entry: {logs:?}"
+        );
+        assert!(
+            !logs
+                .iter()
+                .any(|e| e.action == "mutation.intent" && e.resource == "kms.rotate"),
+            "refused rotation must not log mutation.intent for kms.rotate: {logs:?}"
+        );
+    }
+
+    {
+        let mut cfg = DbConfig::new(&static_enc_dir);
+        cfg.encryption_key = Some(enc_key);
+        let db = TrajectDb::open(cfg).unwrap();
+        let qr = db
+            .query("SELECT name FROM spans ORDER BY start_ns ASC")
+            .unwrap();
+        assert_eq!(qr.rows.len(), 1);
+        assert_eq!(
+            qr.rows[0][0].as_str(),
+            Some("span_under_static_encryption_key")
+        );
+    }
+
+    // 3. Node opened with static `key_ring` + `kms_provider`, then `set_kms_provider`:
+    //    must remain external and keep refusing `rotate_kms_key`.
+    let combo_replace_dir = dir.join("combo_replace_db");
+    {
+        let mut cfg = DbConfig::new(&combo_replace_dir);
+        cfg.key_ring = Some(KeyRing::new(1, [0x44u8; 32]));
+        cfg.kms_provider = Some(Arc::new(LocalKmsProvider::from_secret(
+            "local-combo-replace-secret",
+        )));
+        cfg.kms_key_id = Some("trajectdb-combo-replace".into());
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let mgr = db
+            .set_kms_provider(
+                Arc::new(LocalKmsProvider::from_secret(
+                    "local-combo-replace-secret",
+                )),
+                "trajectdb-combo-replace",
+            )
+            .unwrap();
+        assert!(mgr.has_external_keyring().unwrap());
+        let err = db.rotate_kms_key("admin").unwrap_err();
+        assert!(
+            matches!(err, trajectdb::DbError::InvalidArgument(_)),
+            "expected InvalidArgument after set_kms_provider on static-ring node, got {err:?}"
+        );
+    }
+
+    // 4. Direct KmsEnvelopeManager API: `attach_keyring` keeps rotation enabled, while
+    //    `attach_external_keyring` refuses `rotate_active_key` without mutating envelopes.json.
+    {
+        let direct_env = dir.join("direct_mgr").join("envelopes.json");
+        let mgr = KmsEnvelopeManager::open(
+            Arc::new(LocalKmsProvider::from_secret("local-direct-mgr-secret")),
+            "trajectdb-direct",
+            &direct_env,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let kr = mgr.bootstrap_keyring().unwrap();
+        mgr.attach_keyring(kr).unwrap();
+        assert!(!mgr.has_external_keyring().unwrap());
+        let rep = mgr.rotate_active_key().unwrap();
+        assert_eq!(rep.old_kid, 1);
+        assert_eq!(rep.new_kid, 2);
+
+        mgr.attach_external_keyring(KeyRing::new(1, [0x55u8; 32]))
+            .unwrap();
+        assert!(mgr.has_external_keyring().unwrap());
+        let env_before = fs::read(&direct_env).unwrap();
+        let err = mgr.rotate_active_key().unwrap_err();
+        assert!(
+            matches!(err, trajectdb::DbError::InvalidArgument(_)),
+            "expected InvalidArgument when rotating with external keyring, got {err:?}"
+        );
+        assert_eq!(fs::read(&direct_env).unwrap(), env_before);
+        assert_eq!(mgr.active_kid().unwrap(), 2);
     }
 
     let _ = fs::remove_dir_all(&dir);
