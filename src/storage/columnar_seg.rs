@@ -7654,7 +7654,11 @@ impl ColumnarStore {
                             }
                             let (idx, entry) = to_fetch_ref[work_idx];
                             match ColumnarSegment::open_remote_with_keyring(
-                                dir_ref.join(&entry.filename),
+                                ColumnarStore::remote_placeholder_path(
+                                    dir_ref,
+                                    &entry.filename,
+                                    &entry.object_key,
+                                ),
                                 entry.object_key.clone(),
                                 entry.file_size_bytes,
                                 store_ref.clone(),
@@ -9520,6 +9524,107 @@ impl ColumnarStore {
     /// (used before flushing pending local memtable rows ahead of tape-segment registration).
     pub fn reserve_segment_id_past(&mut self, sid: u64) {
         self.next_segment_id = self.next_segment_id.max(sid.saturating_add(1));
+    }
+
+    /// Derive a collision-free local placeholder path for a remote object-store segment.
+    /// Prefers the nonce-bearing basename of `object_key` so a remote segment created by an
+    /// external compactor at the same numeric `segment_id` as a local unpublished `.tseg` never
+    /// collides with that local file on `self.path.exists()`, `.tdv`, or drop-unlink checks.
+    pub(crate) fn remote_placeholder_path(
+        dir: &Path,
+        filename: &str,
+        object_key: &str,
+    ) -> PathBuf {
+        let key_base = object_key.rsplit('/').next().unwrap_or(filename);
+        let candidate = if !key_base.is_empty()
+            && key_base.ends_with(".tseg")
+            && !key_base.contains(['/', '\\'])
+            && key_base != "."
+            && key_base != ".."
+        {
+            dir.join(key_base)
+        } else {
+            dir.join(filename)
+        };
+        if candidate.exists() {
+            let digest = crate::crypto::blake3::hash(object_key.as_bytes());
+            let hex = crate::codec::base64::hex_encode(&digest[..8]);
+            let stem = filename.strip_suffix(".tseg").unwrap_or(filename);
+            dir.join(format!("remote_{hex}_{stem}.tseg"))
+        } else {
+            candidate
+        }
+    }
+
+    /// Replace mounted remote segments while preserving every locally flushed unpublished
+    /// segment (`remote_key.is_none()`), advancing `next_segment_id` and `remote_manifest_max_lsn`,
+    /// and updating `lazy_catalog` so retired remote segments do not linger.
+    /// Returns `true` if any remote segment was newly mounted.
+    pub(crate) fn swap_remote_segments(
+        &mut self,
+        new_remote: Vec<Arc<ColumnarSegment>>,
+        manifest_next_segment_id: u64,
+        manifest_flushed_lsn: u64,
+    ) -> bool {
+        use std::collections::HashSet;
+
+        let before_keys: HashSet<(u64, PathBuf, Option<String>)> = self
+            .segments
+            .iter()
+            .map(|s| (s.zonemap.segment_id, s.path.clone(), s.remote_key.clone()))
+            .collect();
+        let old_remote_ids: HashSet<u64> = self
+            .segments
+            .iter()
+            .filter(|s| s.remote_key.is_some())
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+        let local_hot: Vec<Arc<ColumnarSegment>> = self
+            .segments
+            .iter()
+            .filter(|s| s.remote_key.is_none())
+            .cloned()
+            .collect();
+        let local_hot_ids: HashSet<u64> = local_hot
+            .iter()
+            .map(|s| s.zonemap.segment_id)
+            .collect();
+
+        let mut new_remote_ids: HashSet<u64> = HashSet::with_capacity(new_remote.len());
+        let mut next_seg_id = self.next_segment_id.max(manifest_next_segment_id);
+        let mut remote_max_lsn = self.remote_manifest_max_lsn.max(manifest_flushed_lsn);
+        for seg in &new_remote {
+            new_remote_ids.insert(seg.zonemap.segment_id);
+            next_seg_id = next_seg_id.max(seg.zonemap.segment_id.saturating_add(1));
+            remote_max_lsn = remote_max_lsn.max(seg.zonemap.max_lsn);
+        }
+
+        let mut catalog_dirty = false;
+        for old_id in &old_remote_ids {
+            if !new_remote_ids.contains(old_id) && !local_hot_ids.contains(old_id) {
+                self.record_catalog_remove(*old_id);
+                catalog_dirty = true;
+            }
+        }
+        let mut mounted_new = false;
+        for seg in &new_remote {
+            if !before_keys.contains(&(seg.zonemap.segment_id, seg.path.clone(), seg.remote_key.clone()))
+            {
+                mounted_new = true;
+                self.record_catalog_insert(&seg.zonemap);
+                catalog_dirty = true;
+            }
+        }
+        if catalog_dirty && let Some(ref cat) = self.lazy_catalog {
+            let _ = cat.sync();
+        }
+
+        let mut combined = new_remote;
+        combined.extend(local_hot);
+        self.segments = combined;
+        self.next_segment_id = next_seg_id;
+        self.remote_manifest_max_lsn = remote_max_lsn;
+        mounted_new
     }
 
     /// Re-attach a `.tseg` segment restored from cold storage or `.ttape` archive into active queryable storage!
