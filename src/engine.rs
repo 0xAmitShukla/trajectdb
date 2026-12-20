@@ -21832,7 +21832,7 @@ impl TrajectDb {
                     degraded_reason,
                 }))
             }
-            None if require_ivf => Ok(None),
+            None if require_ivf || self.stateless_s3.is_some() => Ok(None),
             None => {
                 let (hits, stats) = self.search_vector_hnsw_fallback(query_vec, k, tenant_id)?;
                 Ok(Some(VectorSearchOutcome {
