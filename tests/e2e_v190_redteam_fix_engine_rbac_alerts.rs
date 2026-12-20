@@ -2118,6 +2118,94 @@ fn test_http_e2e_rls_alert_routing_and_isolation() {
         })
         .unwrap();
     }
+    // (e) Observations-only policy (no spans/* policy)
+    for (rname, key, can_admin) in [
+        ("admin_obs_a", "key_admin_obs_a", true),
+        ("writer_obs_a", "key_writer_obs_a", false),
+    ] {
+        db.create_role(RoleDef {
+            role_name: rname.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(key.into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{rname}_obs"),
+            table_name: "observations".into(),
+            role_name: rname.into(),
+            filter_column: "project_id".into(),
+            filter_value: "OBS_A".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    }
+    // (f) Mixed-alias roles: custom column on `spans` + distinct custom column on `observations`
+    for (rname, key, can_admin) in [
+        ("mixed_admin", "key_mixed_admin", true),
+        ("mixed_user", "key_mixed_user", false),
+    ] {
+        db.create_role(RoleDef {
+            role_name: rname.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(key.into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{rname}_s"),
+            table_name: "spans".into(),
+            role_name: rname.into(),
+            filter_column: "account_id".into(),
+            filter_value: "ACC_A".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{rname}_o"),
+            table_name: "observations".into(),
+            role_name: rname.into(),
+            filter_column: "region".into(),
+            filter_value: "us-east".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    }
+    // (g) Admin role bound by two distinct custom columns on `spans`
+    db.create_role(RoleDef {
+        role_name: "admin_two_custom".into(),
+        is_superuser: false,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("key_admin_two_custom".into()),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_atc_1".into(),
+        table_name: "spans".into(),
+        role_name: "admin_two_custom".into(),
+        filter_column: "bar".into(),
+        filter_value: "X".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+    db.create_policy(RlsPolicy {
+        policy_name: "pol_atc_2".into(),
+        table_name: "spans".into(),
+        role_name: "admin_two_custom".into(),
+        filter_column: "foo".into(),
+        filter_value: "A".into(),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
     // Bystander tenant B and P_DUAL admins
     add_role_with_policy(
         &db,
@@ -2228,6 +2316,8 @@ fn test_http_e2e_rls_alert_routing_and_isolation() {
         Some("T_DUAL"),
         "tenant_id+project_id rule creation must resolve to tenant_id first"
     );
+    let r = create_alert("key_admin_obs_a", "rule_obs_a");
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("OBS_A"));
     let r = create_alert_with_webhook(
         "key_admin_b",
         "rule_b",
@@ -2302,6 +2392,13 @@ fn test_http_e2e_rls_alert_routing_and_isolation() {
     );
     assert!(st == 200 || st == 201, "writer_tp ingest ({st}): {body:?}");
 
+    // (e) observations-only policy project_id='OBS_A' + spoofed tenant_id='B'
+    let (st, body) = post_span("key_writer_obs_a", r#"{"tenant_id":"B"}"#);
+    assert!(
+        st == 200 || st == 201,
+        "writer_obs_a ingest ({st}): {body:?}"
+    );
+
     // Step 3: Verify each owning tenant sees ONLY its own events across HTTP history, SSE stream,
     // SQL SHOW ALERT HISTORY, and MCP manage_continuous_alert(history).
     for (token, expected_rule, expected_tenant, expected_count) in [
@@ -2310,6 +2407,8 @@ fn test_http_e2e_rls_alert_routing_and_isolation() {
         ("key_admin_cust_a", "rule_cust_a", "CUST_A", 2usize),
         ("key_admin_acct_1", "rule_acct_1", "AC1", 1usize),
         ("key_admin_tp", "rule_tp", "T_DUAL", 1usize),
+        ("key_admin_obs_a", "rule_obs_a", "OBS_A", 1usize),
+        ("key_writer_obs_a", "rule_obs_a", "OBS_A", 1usize),
     ] {
         let (st, hist) = get_history(token, "");
         assert_eq!(st, 200, "history for {expected_tenant} failed: {hist:?}");
@@ -2457,6 +2556,52 @@ fn test_http_e2e_rls_alert_routing_and_isolation() {
     // Step 6: Cross-tenant span write is rejected with 403.
     let (st, _) = post_span("key_writer_proj_a", r#"{"project_id":"B"}"#);
     assert_eq!(st, 403, "writer_proj_a writing project_id=B must return 403");
+
+    // Step 7: Mixed-alias roles keep '*'/'spans' authorization on non-alert endpoints while
+    // failing closed on cross-tenant reads and alert endpoints (never allowing a policy-bound
+    // non-superuser admin to read arbitrary tenants).
+    for tok in ["key_mixed_admin", "key_admin_two_custom"] {
+        let (st, _) = get_history(tok, "?tenant=PROJ_A");
+        assert_eq!(st, 403, "{tok} reading PROJ_A alert history must return 403");
+        let (st, _) = get_stream(tok, "?tenant=PROJ_A");
+        assert_eq!(st, 403, "{tok} reading PROJ_A alert stream must return 403");
+        let (st, _) = http_json(
+            &srv.addr,
+            "GET",
+            "/api/v1/branches?tenant=PROJ_A",
+            Some(tok),
+            None,
+        );
+        assert_eq!(st, 403, "{tok} reading PROJ_A branches must return 403");
+        let (st, _) = http_json(
+            &srv.addr,
+            "POST",
+            "/api/v1/query",
+            Some(tok),
+            Some(r#"{"query":"SHOW BRANCHES TENANT 'PROJ_A'"}"#),
+        );
+        assert_eq!(st, 403, "{tok} SHOW BRANCHES TENANT 'PROJ_A' must return 403");
+    }
+    let (st, _) = http_json(&srv.addr, "GET", "/api/v1/branches", Some("key_mixed_admin"), None);
+    assert_eq!(st, 200, "mixed_admin reading own ACC_A branches must succeed");
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/query",
+        Some("key_mixed_user"),
+        Some(r#"{"query":"SHOW BRANCHES"}"#),
+    );
+    assert_eq!(st, 200, "mixed_user SQL SHOW BRANCHES must not be refused");
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/query",
+        Some("key_mixed_user"),
+        Some(r#"{"query":"SHOW BRANCHES TENANT 'PROJ_A'"}"#),
+    );
+    assert_eq!(st, 403, "mixed_user cross-tenant SHOW BRANCHES must return 403");
+    let (st, _) = get_history("key_admin_obs_a", "?tenant=PROJ_A");
+    assert_eq!(st, 403, "admin_obs_a reading PROJ_A alert history must return 403");
 
     srv.stop();
     let _ = fs::remove_dir_all(&dir);

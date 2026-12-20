@@ -4342,15 +4342,18 @@ fn enforce_explain_access(
         | Statement::DiffBranch { tenant, .. }
         | Statement::MergeBranch { tenant, .. }
         | Statement::DropBranch { tenant, .. }
-        | Statement::CreateContinuousAlert { tenant, .. }
-        | Statement::ShowContinuousAlerts { tenant, .. }
-        | Statement::DropContinuousAlert { tenant, .. }
-        | Statement::ShowAlertHistory { tenant, .. }
         | Statement::MineScenarios { tenant, .. }
         | Statement::SliceVideo { tenant, .. }
         | Statement::UpdateTrainingPriority { tenant, .. }
         | Statement::ShowTrainingStreamStats { tenant, .. } => {
             let _ = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
+            Ok(())
+        }
+        Statement::CreateContinuousAlert { tenant, .. }
+        | Statement::ShowContinuousAlerts { tenant, .. }
+        | Statement::DropContinuousAlert { tenant, .. }
+        | Statement::ShowAlertHistory { tenant, .. } => {
+            let _ = resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)?;
             Ok(())
         }
         Statement::AnalyzeCohortRetention {
@@ -11748,7 +11751,7 @@ pub(crate) fn execute_statement_inner(
                 }
                 GLOBAL_TENANT_SCOPE.to_string()
             } else {
-                resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?
+                resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)?
                     .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string())
             };
             let cond = match condition_type.trim().to_ascii_uppercase().as_str() {
@@ -11875,7 +11878,7 @@ pub(crate) fn execute_statement_inner(
         }
         Statement::ShowContinuousAlerts { tenant } => {
             let is_admin = resolve_role_is_admin(db, active_role)?;
-            let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
+            let eff_tenant = resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)?;
             let rules = db.list_continuous_alerts(eff_tenant.as_deref());
             let rows: Vec<Vec<JsonValue>> = rules
                 .iter()
@@ -11923,7 +11926,7 @@ pub(crate) fn execute_statement_inner(
             let eff_tenant = if tenant.as_deref() == Some(crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE) {
                 crate::query::streaming_alerts::GLOBAL_TENANT_SCOPE.to_string()
             } else {
-                resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?
+                resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)?
                     .unwrap_or_else(|| crate::storage::branching::DEFAULT_TENANT_ID.to_string())
             };
             let removed = db.drop_continuous_alert(&name, &eff_tenant, is_superuser)?;
@@ -11947,7 +11950,7 @@ pub(crate) fn execute_statement_inner(
             })
         }
         Statement::ShowAlertHistory { limit, tenant } => {
-            let eff_tenant = resolve_merkle_tenant_scope(db, tenant.as_deref(), active_role)?;
+            let eff_tenant = resolve_alert_tenant_scope(db, tenant.as_deref(), active_role)?;
             let events = db.alert_history(eff_tenant.as_deref(), limit);
             let rows: Vec<Vec<JsonValue>> = events
                 .iter()
@@ -12665,16 +12668,11 @@ fn resolve_caller_identity(db: &TrajectDb, active_role: Option<&str>) -> Result<
     })
 }
 
-/// Fail-closed RBAC + RLS tenant scope resolver returning all authorized tenant candidates for
-/// the caller:
-/// - `Ok(Some(vec![t]))`: explicit `requested_tenant` (validated against caller's RLS scope), or
-///   single-tenant RLS scope.
-/// - `Ok(Some(vec![t1, t2, ...]))`: multi-tenant RLS scope when `requested_tenant` was omitted.
-/// - `Ok(None)`: superuser / unscoped caller with no explicit `requested_tenant`.
-pub(crate) fn resolve_merkle_tenant_scope_candidates(
+fn resolve_span_tenant_scope_candidates_inner(
     db: &TrajectDb,
     requested_tenant: Option<&str>,
     active_role: Option<&str>,
+    include_span_aliases: bool,
 ) -> Result<Option<Vec<String>>> {
     let req_clean: Option<String> = match requested_tenant {
         Some(raw) => {
@@ -12720,14 +12718,21 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
         .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    let policy_pairs = all_policies.iter().filter_map(|p| {
-        (p.role_name.eq_ignore_ascii_case(role_name)
-            && matches!(
+    let mut policy_pairs: Vec<(&str, &str)> = Vec::new();
+    for p in &all_policies {
+        let table_matches = if include_span_aliases {
+            matches!(
                 p.table_name.as_str(),
                 "*" | "spans" | "observations" | "tracer_observation_span"
-            ))
-        .then_some((p.filter_column.as_str(), p.filter_value.as_str()))
-    });
+            )
+        } else {
+            matches!(p.table_name.as_str(), "*" | "spans")
+        };
+        if p.role_name.eq_ignore_ascii_case(role_name) && table_matches {
+            policy_pairs.push((p.filter_column.as_str(), p.filter_value.as_str()));
+        }
+    }
+    let has_role_span_policies = !policy_pairs.is_empty();
     let scoped_tenants: Vec<(usize, String)> =
         crate::model::span::resolve_rls_scope_tenant_candidates(policy_pairs, oidc_col.as_deref())
             .into_iter()
@@ -12749,9 +12754,10 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
         ));
     }
 
-    // RT2-06 / RT4-P0-3: Fail closed for non-superuser/non-admin roles lacking a tenant RLS scope
-    // whenever RLS policies exist in the deployment (multi-tenant mode)!
-    if !role.can_admin && !all_policies.is_empty() {
+    // Fail closed whenever the caller is bound by matching span RLS policies that cannot resolve
+    // to a tenant scope (including non-superuser `can_admin` roles), or whenever a non-admin role
+    // lacks a tenant RLS policy in a multi-tenant deployment.
+    if has_role_span_policies || (!role.can_admin && !all_policies.is_empty()) {
         return Err(DbError::PermissionDenied(format!(
             "role '{}' lacks an authorized tenant RLS policy in a multi-tenant deployment",
             role.role_name
@@ -12759,6 +12765,44 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
     }
 
     Ok(req_clean.map(|t| vec![t]))
+}
+
+/// Fail-closed RBAC + RLS tenant scope resolver returning all authorized tenant candidates for
+/// the caller (evaluating `*` and `spans` policies):
+/// - `Ok(Some(vec![t]))`: explicit `requested_tenant` (validated against caller's RLS scope), or
+///   single-tenant RLS scope.
+/// - `Ok(Some(vec![t1, t2, ...]))`: multi-tenant RLS scope when `requested_tenant` was omitted.
+/// - `Ok(None)`: superuser / unscoped caller with no explicit `requested_tenant`.
+pub(crate) fn resolve_merkle_tenant_scope_candidates(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+) -> Result<Option<Vec<String>>> {
+    resolve_span_tenant_scope_candidates_inner(db, requested_tenant, active_role, false)
+}
+
+/// Fail-closed RBAC + RLS tenant scope resolver for continuous alerts, matching the span write
+/// policy table set (`*`, `spans`, `observations`, `tracer_observation_span`) used when stamping
+/// `__trajectdb_rls_scope` on ingested spans.
+pub(crate) fn resolve_alert_tenant_scope_candidates(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+) -> Result<Option<Vec<String>>> {
+    resolve_span_tenant_scope_candidates_inner(db, requested_tenant, active_role, true)
+}
+
+/// Fail-closed single-tenant resolver for continuous alert management and history queries,
+/// aligned with the span write policy table set and `span_alert_tenant_id`.
+pub(crate) fn resolve_alert_tenant_scope(
+    db: &TrajectDb,
+    requested_tenant: Option<&str>,
+    active_role: Option<&str>,
+) -> Result<Option<String>> {
+    Ok(
+        resolve_alert_tenant_scope_candidates(db, requested_tenant, active_role)?
+            .and_then(|mut list| if list.is_empty() { None } else { Some(list.remove(0)) }),
+    )
 }
 
 /// Fail-closed RBAC + RLS tenant scope resolver for all Factorized Merkle-DAG queries

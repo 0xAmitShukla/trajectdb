@@ -754,8 +754,9 @@ pub(crate) fn rls_tenant_column_priority(col: &str, oidc_col: Option<&str>) -> O
     }
 }
 
-/// Shared RLS tenant-candidate resolver used by both query/history readers
-/// (`executor.rs::resolve_merkle_tenant_scope_candidates`) and continuous alert routing
+/// Shared RLS tenant-candidate resolver used by query readers
+/// (`executor.rs::resolve_merkle_tenant_scope_candidates`), continuous alert readers
+/// (`executor.rs::resolve_alert_tenant_scope_candidates`), and continuous alert routing
 /// (`engine.rs::span_alert_tenant_id`).
 ///
 /// Returns `(priority, value)` candidates sorted by ascending priority number (0 highest),
