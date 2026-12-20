@@ -729,6 +729,85 @@ impl Default for Span {
     }
 }
 
+/// Column precedence shared by query/history RLS readers and continuous alert routing:
+/// `tenant_id` (0) > `project_id` (1) > `org_id` (2) > `workspace_id` (3) > `customer_id` (4) >
+/// `user_id` (5) > configured OIDC `tenant_rls_column` (6).
+#[inline]
+pub(crate) fn rls_tenant_column_priority(col: &str, oidc_col: Option<&str>) -> Option<usize> {
+    let trimmed = col.trim();
+    if trimmed.eq_ignore_ascii_case("tenant_id") {
+        Some(0)
+    } else if trimmed.eq_ignore_ascii_case("project_id") {
+        Some(1)
+    } else if trimmed.eq_ignore_ascii_case("org_id") {
+        Some(2)
+    } else if trimmed.eq_ignore_ascii_case("workspace_id") {
+        Some(3)
+    } else if trimmed.eq_ignore_ascii_case("customer_id") {
+        Some(4)
+    } else if trimmed.eq_ignore_ascii_case("user_id") {
+        Some(5)
+    } else if oidc_col.is_some_and(|oc| trimmed.eq_ignore_ascii_case(oc)) {
+        Some(6)
+    } else {
+        None
+    }
+}
+
+/// Shared RLS tenant-candidate resolver used by both query/history readers
+/// (`executor.rs::resolve_merkle_tenant_scope_candidates`) and continuous alert routing
+/// (`engine.rs::span_alert_tenant_id`).
+///
+/// Returns `(priority, value)` candidates sorted by ascending priority number (0 highest),
+/// matching [`rls_tenant_column_priority`] and falling back to priority 7 only when no
+/// recognized column is bound and exactly one distinct custom column is present. Returns an empty
+/// vector when no recognized column is bound and either zero or multiple distinct custom columns
+/// are present.
+pub(crate) fn resolve_rls_scope_tenant_candidates<'a, I>(
+    pairs: I,
+    oidc_col: Option<&str>,
+) -> Vec<(usize, &'a str)>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut scoped_tenants: Vec<(usize, &'a str)> = Vec::new();
+    let mut other_col_preds: BTreeMap<String, Vec<&'a str>> = BTreeMap::new();
+    for (raw_col, raw_val) in pairs {
+        let col_low = raw_col.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        if col_low.is_empty() || val.is_empty() {
+            continue;
+        }
+        if let Some(prio) = rls_tenant_column_priority(&col_low, oidc_col) {
+            if let Some((existing_prio, _)) = scoped_tenants
+                .iter_mut()
+                .find(|(_, existing)| *existing == val)
+            {
+                if prio < *existing_prio {
+                    *existing_prio = prio;
+                }
+            } else {
+                scoped_tenants.push((prio, val));
+            }
+        } else {
+            let entry = other_col_preds.entry(col_low).or_default();
+            if !entry.contains(&val) {
+                entry.push(val);
+            }
+        }
+    }
+    if scoped_tenants.is_empty()
+        && other_col_preds.len() == 1
+        && let Some((_, vals)) = other_col_preds.into_iter().next()
+    {
+        for val in vals {
+            scoped_tenants.push((7, val));
+        }
+    }
+    scoped_tenants.sort_by_key(|(prio, _)| *prio);
+    scoped_tenants
+}
+
 impl Span {
     pub fn duration_ns(&self) -> u64 {
         self.end_ns.saturating_sub(self.start_ns)

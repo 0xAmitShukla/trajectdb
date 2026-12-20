@@ -12720,48 +12720,19 @@ pub(crate) fn resolve_merkle_tenant_scope_candidates(
         .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    let mut scoped_tenants: Vec<(usize, String)> = Vec::new();
-    let mut other_col_preds: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for p in &all_policies {
-        if p.role_name.eq_ignore_ascii_case(role_name)
-            && (p.table_name == "spans" || p.table_name == "*")
-        {
-            let col_low = p.filter_column.trim().to_ascii_lowercase();
-            let val = p.filter_value.trim().to_string();
-            if val.is_empty() {
-                continue;
-            }
-            let prio_opt = match col_low.as_str() {
-                "tenant_id" => Some(0),
-                "project_id" => Some(1),
-                "org_id" => Some(2),
-                "workspace_id" => Some(3),
-                "customer_id" => Some(4),
-                "user_id" => Some(5),
-                c if oidc_col.as_deref() == Some(c) => Some(6),
-                _ => None,
-            };
-            if let Some(prio) = prio_opt {
-                if !scoped_tenants.iter().any(|(_, existing)| existing == &val) {
-                    scoped_tenants.push((prio, val));
-                }
-            } else {
-                let entry = other_col_preds.entry(col_low).or_default();
-                if !entry.iter().any(|existing| existing == &val) {
-                    entry.push(val);
-                }
-            }
-        }
-    }
-    if scoped_tenants.is_empty()
-        && other_col_preds.len() == 1
-        && let Some((_, vals)) = other_col_preds.into_iter().next()
-    {
-        for val in vals {
-            scoped_tenants.push((7, val));
-        }
-    }
-    scoped_tenants.sort_by_key(|(prio, _)| *prio);
+    let policy_pairs = all_policies.iter().filter_map(|p| {
+        (p.role_name.eq_ignore_ascii_case(role_name)
+            && matches!(
+                p.table_name.as_str(),
+                "*" | "spans" | "observations" | "tracer_observation_span"
+            ))
+        .then_some((p.filter_column.as_str(), p.filter_value.as_str()))
+    });
+    let scoped_tenants: Vec<(usize, String)> =
+        crate::model::span::resolve_rls_scope_tenant_candidates(policy_pairs, oidc_col.as_deref())
+            .into_iter()
+            .map(|(prio, val)| (prio, val.to_string()))
+            .collect();
 
     if !scoped_tenants.is_empty() {
         if let Some(ref req) = req_clean {

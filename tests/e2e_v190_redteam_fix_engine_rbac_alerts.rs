@@ -1992,3 +1992,472 @@ fn test_rt3_13_rt3_14_rt2_13_mine_scenarios_nan_oracle_branch_cap_and_dlpack_ten
     srv.stop();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_http_e2e_rls_alert_routing_and_isolation() {
+    let dir = temp_dir("rls_alert_http_e2e");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.create_role(RoleDef {
+        role_name: "super_admin".into(),
+        is_superuser: true,
+        can_write: true,
+        can_admin: true,
+        allowed_tables: HashSet::from(["*".into()]),
+        api_key: Some("key_super".into()),
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    // (a) Standard project_id='PROJ_A' policy (repro: client adds spoofed tenant_id='B')
+    add_role_with_policy(
+        &db,
+        "admin_proj_a",
+        "key_admin_proj_a",
+        false,
+        true,
+        true,
+        Some(("project_id", "PROJ_A")),
+    );
+    add_role_with_policy(
+        &db,
+        "writer_proj_a",
+        "key_writer_proj_a",
+        false,
+        false,
+        true,
+        Some(("project_id", "PROJ_A")),
+    );
+    // (b) Standard tenant_id='T_STD' policy (client adds spoofed project_id='B')
+    add_role_with_policy(
+        &db,
+        "admin_t_std",
+        "key_admin_t_std",
+        false,
+        true,
+        true,
+        Some(("tenant_id", "T_STD")),
+    );
+    add_role_with_policy(
+        &db,
+        "writer_t_std",
+        "key_writer_t_std",
+        false,
+        false,
+        true,
+        Some(("tenant_id", "T_STD")),
+    );
+    // (c1) Custom-column customer_id='CUST_A' policy
+    add_role_with_policy(
+        &db,
+        "admin_cust_a",
+        "key_admin_cust_a",
+        false,
+        true,
+        true,
+        Some(("customer_id", "CUST_A")),
+    );
+    add_role_with_policy(
+        &db,
+        "writer_cust_a",
+        "key_writer_cust_a",
+        false,
+        false,
+        true,
+        Some(("customer_id", "CUST_A")),
+    );
+    // (c2) Sole non-listed custom column account_id='AC1'
+    add_role_with_policy(
+        &db,
+        "admin_acct_1",
+        "key_admin_acct_1",
+        false,
+        true,
+        true,
+        Some(("account_id", "AC1")),
+    );
+    add_role_with_policy(
+        &db,
+        "writer_acct_1",
+        "key_writer_acct_1",
+        false,
+        false,
+        true,
+        Some(("account_id", "AC1")),
+    );
+    // (d) Combined tenant_id='T_DUAL' + project_id='P_DUAL' policy
+    for (rname, key, can_admin) in [
+        ("admin_tp", "key_admin_tp", true),
+        ("writer_tp", "key_writer_tp", false),
+    ] {
+        db.create_role(RoleDef {
+            role_name: rname.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: Some(key.into()),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{rname}_t"),
+            table_name: "spans".into(),
+            role_name: rname.into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "T_DUAL".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: format!("pol_{rname}_p"),
+            table_name: "spans".into(),
+            role_name: rname.into(),
+            filter_column: "project_id".into(),
+            filter_value: "P_DUAL".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+    }
+    // Bystander tenant B and P_DUAL admins
+    add_role_with_policy(
+        &db,
+        "admin_b",
+        "key_admin_b",
+        false,
+        true,
+        true,
+        Some(("tenant_id", "B")),
+    );
+    add_role_with_policy(
+        &db,
+        "admin_p_dual",
+        "key_admin_p_dual",
+        false,
+        true,
+        true,
+        Some(("tenant_id", "P_DUAL")),
+    );
+
+    let srv = spawn_server(db.clone(), "127.0.0.1:0", 2).unwrap();
+
+    // Helper closures for HTTP alert steps 1-6.
+    let create_alert_with_webhook = |token: &str, name: &str, webhook_url: Option<&str>| {
+        let extra = match webhook_url {
+            Some(u) => format!(r#","webhook_url":"{u}""#),
+            None => String::new(),
+        };
+        let body = format!(
+            r#"{{"name":"{name}","metric":"latency_ms","condition":"GT","threshold":10.0,"severity":"warning"{extra}}}"#
+        );
+        let (st, resp) = http_json(&srv.addr, "POST", "/api/v1/alerts", Some(token), Some(&body));
+        assert_eq!(st, 201, "create alert '{name}' failed ({st}): {resp:?}");
+        resp
+    };
+    let create_alert = |token: &str, name: &str| create_alert_with_webhook(token, name, None);
+    let get_history = |token: &str, query: &str| -> (u16, JsonValue) {
+        http_json(
+            &srv.addr,
+            "GET",
+            &format!("/api/v1/alerts/history{query}"),
+            Some(token),
+            None,
+        )
+    };
+    let get_stream = |token: &str, query: &str| -> (u16, String) {
+        let bearer = format!("Bearer {token}");
+        let (st, _, body) = raw_http_request(
+            &srv.addr,
+            "GET",
+            &format!("/api/v1/alerts/stream{query}"),
+            &[("Authorization", &bearer)],
+            &[],
+        );
+        (st, String::from_utf8_lossy(&body).to_string())
+    };
+    let show_history_sql = |token: &str| -> (u16, JsonValue) {
+        http_json(
+            &srv.addr,
+            "POST",
+            "/api/v1/query",
+            Some(token),
+            Some(r#"{"query":"SHOW ALERT HISTORY LIMIT 20"}"#),
+        )
+    };
+    let post_span = |token: &str, attrs_json: &str| -> (u16, JsonValue) {
+        let tid = TraceId::new_random().to_hex();
+        let sid = SpanId::new_random().to_hex();
+        let body = format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"op","start_ns":1000,"end_ns":101000000,"attributes":{attrs_json}}}"#
+        );
+        http_json(&srv.addr, "POST", "/api/v1/spans", Some(token), Some(&body))
+    };
+    let event_rules = |resp: &JsonValue| -> Vec<(String, String)> {
+        resp.get("events")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|e| {
+                        (
+                            e.get("rule_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            e.get("tenant_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // Step 1: Each tenant admin creates its rule via HTTP POST /api/v1/alerts.
+    let r = create_alert("key_admin_proj_a", "rule_proj_a");
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("PROJ_A"));
+    let r = create_alert("key_admin_t_std", "rule_t_std");
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("T_STD"));
+    let r = create_alert("key_admin_cust_a", "rule_cust_a");
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("CUST_A"));
+    let r = create_alert("key_admin_acct_1", "rule_acct_1");
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("AC1"));
+    let r = create_alert("key_admin_tp", "rule_tp");
+    assert_eq!(
+        r.get("tenant_id").and_then(|v| v.as_str()),
+        Some("T_DUAL"),
+        "tenant_id+project_id rule creation must resolve to tenant_id first"
+    );
+    let r = create_alert_with_webhook(
+        "key_admin_b",
+        "rule_b",
+        Some("http://receiver-b.invalid/hook"),
+    );
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("B"));
+    let r = create_alert_with_webhook(
+        "key_admin_p_dual",
+        "rule_p_dual",
+        Some("http://receiver-b.invalid/hook"),
+    );
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("P_DUAL"));
+
+    // Step 1b: Non-admin POST /api/v1/alerts -> 403; loopback webhook SSRF -> 400.
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/alerts",
+        Some("key_writer_proj_a"),
+        Some(r#"{"name":"deny_me","metric":"latency_ms","condition":"GT","threshold":5.0}"#),
+    );
+    assert_eq!(st, 403, "non-admin alert creation must return 403");
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/alerts",
+        Some("key_admin_b"),
+        Some(
+            r#"{"name":"ssrf_hook","metric":"latency_ms","condition":"GT","threshold":5.0,"webhook_url":"http://127.0.0.1:9/hook"}"#,
+        ),
+    );
+    assert_eq!(st, 400, "loopback webhook_url must be rejected with 400");
+
+    // Step 2: Writers ingest spans with spoofed tenant_id/project_id via POST /api/v1/spans.
+    // (a) project_id='PROJ_A' + spoofed tenant_id='B'
+    let (st, body) = post_span(
+        "key_writer_proj_a",
+        r#"{"project_id":"PROJ_A","tenant_id":"B"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_proj_a ingest ({st}): {body:?}");
+
+    // (b) tenant_id='T_STD' + spoofed project_id='B'
+    let (st, body) = post_span(
+        "key_writer_t_std",
+        r#"{"tenant_id":"T_STD","project_id":"B"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_t_std ingest ({st}): {body:?}");
+
+    // (c1) customer_id='CUST_A' with matching tenant_id='CUST_A' AND with spoofed tenant_id='B'
+    let (st, body) = post_span(
+        "key_writer_cust_a",
+        r#"{"customer_id":"CUST_A","tenant_id":"CUST_A"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_cust_a(1) ingest ({st}): {body:?}");
+    let (st, body) = post_span(
+        "key_writer_cust_a",
+        r#"{"customer_id":"CUST_A","tenant_id":"B"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_cust_a(2) ingest ({st}): {body:?}");
+
+    // (c2) sole non-listed custom column account_id='AC1' + spoofed tenant_id='B'
+    let (st, body) = post_span(
+        "key_writer_acct_1",
+        r#"{"account_id":"AC1","tenant_id":"B"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_acct_1 ingest ({st}): {body:?}");
+
+    // (d) combined tenant_id='T_DUAL' + project_id='P_DUAL'
+    let (st, body) = post_span(
+        "key_writer_tp",
+        r#"{"tenant_id":"T_DUAL","project_id":"P_DUAL"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_tp ingest ({st}): {body:?}");
+
+    // Step 3: Verify each owning tenant sees ONLY its own events across HTTP history, SSE stream,
+    // SQL SHOW ALERT HISTORY, and MCP manage_continuous_alert(history).
+    for (token, expected_rule, expected_tenant, expected_count) in [
+        ("key_admin_proj_a", "rule_proj_a", "PROJ_A", 1usize),
+        ("key_admin_t_std", "rule_t_std", "T_STD", 1usize),
+        ("key_admin_cust_a", "rule_cust_a", "CUST_A", 2usize),
+        ("key_admin_acct_1", "rule_acct_1", "AC1", 1usize),
+        ("key_admin_tp", "rule_tp", "T_DUAL", 1usize),
+    ] {
+        let (st, hist) = get_history(token, "");
+        assert_eq!(st, 200, "history for {expected_tenant} failed: {hist:?}");
+        let got = event_rules(&hist);
+        assert_eq!(
+            got.len(),
+            expected_count,
+            "history count mismatch for {expected_tenant}: {got:?}"
+        );
+        for (rule, ten) in &got {
+            assert_eq!(rule, expected_rule);
+            assert_eq!(ten, expected_tenant);
+        }
+
+        let (st, sse) = get_stream(token, "");
+        assert_eq!(st, 200, "stream for {expected_tenant} failed: {sse}");
+        assert!(
+            sse.contains(&format!("\"rule_name\":\"{expected_rule}\""))
+                && sse.contains(&format!("\"tenant_id\":\"{expected_tenant}\"")),
+            "SSE stream for {expected_tenant} missing {expected_rule}: {sse}"
+        );
+
+        let (st, sql_resp) = show_history_sql(token);
+        assert_eq!(st, 200, "SHOW ALERT HISTORY for {expected_tenant} failed: {sql_resp:?}");
+        let rows = sql_resp
+            .get("rows")
+            .and_then(|v| v.as_array())
+            .expect("SHOW ALERT HISTORY must return rows");
+        assert_eq!(
+            rows.len(),
+            expected_count,
+            "SQL SHOW ALERT HISTORY count mismatch for {expected_tenant}: {sql_resp:?}"
+        );
+        let sql_text = sql_resp.to_canonical_string();
+        assert!(
+            sql_text.contains(expected_rule) && sql_text.contains(expected_tenant),
+            "SQL SHOW ALERT HISTORY missing {expected_rule}/{expected_tenant}: {sql_text}"
+        );
+
+        let (is_err, mcp_text) = mcp_tool_call(
+            &srv.addr,
+            Some(token),
+            "manage_continuous_alert",
+            r#"{"action":"history","limit":20}"#,
+        );
+        assert!(!is_err, "MCP history for {expected_tenant} failed: {mcp_text}");
+        let mcp_json = json::parse(&mcp_text).unwrap();
+        assert_eq!(
+            event_rules(&mcp_json).len(),
+            expected_count,
+            "MCP history count mismatch for {expected_tenant}: {mcp_text}"
+        );
+    }
+
+    // Step 4: Bystander tenants B and P_DUAL see ZERO alerts across history, stream, SQL, MCP,
+    // and zero webhook deliveries were enqueued.
+    for (bystander, label) in [
+        ("key_admin_b", "B"),
+        ("key_admin_p_dual", "P_DUAL"),
+    ] {
+        let (st, hist) = get_history(bystander, "");
+        assert_eq!(st, 200);
+        assert_eq!(
+            hist.get("count").and_then(|v| v.as_i64()),
+            Some(0),
+            "bystander {label} history must be empty: {hist:?}"
+        );
+
+        let (st, sse) = get_stream(bystander, "");
+        assert_eq!(st, 200);
+        assert!(
+            !sse.contains("data:"),
+            "bystander {label} SSE stream must have no alert frames: {sse}"
+        );
+
+        let (st, sql_resp) = show_history_sql(bystander);
+        assert_eq!(st, 200);
+        assert_eq!(
+            sql_resp
+                .get("rows")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(0),
+            "bystander {label} SQL SHOW ALERT HISTORY must be empty: {sql_resp:?}"
+        );
+
+        let (is_err, mcp_text) = mcp_tool_call(
+            &srv.addr,
+            Some(bystander),
+            "manage_continuous_alert",
+            r#"{"action":"history","limit":20}"#,
+        );
+        assert!(!is_err);
+        let mcp_json = json::parse(&mcp_text).unwrap();
+        assert_eq!(
+            mcp_json.get("count").and_then(|v| v.as_i64()),
+            Some(0),
+            "bystander {label} MCP history must be empty: {mcp_text}"
+        );
+    }
+    assert_eq!(
+        db.streaming_alerts.stats().webhook_enqueued,
+        0,
+        "bystander webhook rules must not be enqueued for spoofed spans"
+    );
+
+    // Step 4b: Give PROJ_A a webhook rule with a valid non-loopback hostname and verify that a
+    // subsequent spoofed PROJ_A span enqueues exactly 1 webhook for PROJ_A while B stays empty.
+    let r = create_alert_with_webhook(
+        "key_admin_proj_a",
+        "rule_proj_a_hook",
+        Some("http://receiver-a.invalid/hook"),
+    );
+    assert_eq!(r.get("tenant_id").and_then(|v| v.as_str()), Some("PROJ_A"));
+    let (st, body) = post_span(
+        "key_writer_proj_a",
+        r#"{"project_id":"PROJ_A","tenant_id":"B"}"#,
+    );
+    assert!(st == 200 || st == 201, "writer_proj_a webhook ingest ({st}): {body:?}");
+    assert_eq!(
+        db.streaming_alerts.stats().webhook_enqueued,
+        1,
+        "PROJ_A webhook rule must enqueue exactly 1 delivery"
+    );
+    let (st, hist_a) = get_history("key_admin_proj_a", "");
+    assert_eq!(st, 200);
+    assert!(
+        event_rules(&hist_a)
+            .iter()
+            .any(|(rule, ten)| rule == "rule_proj_a_hook" && ten == "PROJ_A"),
+        "PROJ_A history missing rule_proj_a_hook: {hist_a:?}"
+    );
+    let (st, hist_b) = get_history("key_admin_b", "");
+    assert_eq!(st, 200);
+    assert_eq!(hist_b.get("count").and_then(|v| v.as_i64()), Some(0));
+
+    // Step 5: Cross-tenant read requests return 403.
+    for q in ["?tenant=PROJ_A", "?tenant=CUST_A", "?tenant=T_DUAL"] {
+        let (st, _) = get_history("key_admin_b", q);
+        assert_eq!(st, 403, "B reading history {q} must return 403");
+        let (st, _) = get_stream("key_admin_b", q);
+        assert_eq!(st, 403, "B reading stream {q} must return 403");
+    }
+
+    // Step 6: Cross-tenant span write is rejected with 403.
+    let (st, _) = post_span("key_writer_proj_a", r#"{"project_id":"B"}"#);
+    assert_eq!(st, 403, "writer_proj_a writing project_id=B must return 403");
+
+    srv.stop();
+    let _ = fs::remove_dir_all(&dir);
+}

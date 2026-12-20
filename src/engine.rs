@@ -4643,15 +4643,26 @@ impl TrajectDb {
         // already on disk unless that checkpoint failed. A read-only open never writes dedup
         // state.
         let alert_dedup_replay = !read_only && streaming_alerts.has_active_rules();
+        let alert_oidc_col = if alert_dedup_replay {
+            oidc.config_snapshot()
+                .map(|c| c.tenant_rls_column.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         let mut wal_entries = wal_entries.into_iter();
         while let Some(entry) = wal_entries.next() {
             match entry.record_type {
                 WalRecordType::Span => {
                     if entry.lsn > flushed_lsn
                         && let Ok(sp) = Span::decode_bin(&entry.payload) {
-                            if alert_dedup_replay && !span_is_deleted(&sp) {
+                            if alert_dedup_replay
+                                && !span_is_deleted(&sp)
+                                && let Some(tenant) =
+                                    span_alert_tenant_id(&sp, alert_oidc_col.as_deref())
+                            {
                                 streaming_alerts.record_lww_dedup_replay(&StreamingEvent::from_span(
-                                    span_tenant_id(&sp).as_ref(),
+                                    tenant.as_ref(),
                                     &sp,
                                 ));
                             }
@@ -4725,9 +4736,13 @@ impl TrajectDb {
                             || alert_dedup_replay)
                             && let Ok(sp) = Span::decode_bin(&entry.payload)
                         {
-                            if alert_dedup_replay && !span_is_deleted(&sp) {
+                            if alert_dedup_replay
+                                && !span_is_deleted(&sp)
+                                && let Some(tenant) =
+                                    span_alert_tenant_id(&sp, alert_oidc_col.as_deref())
+                            {
                                 streaming_alerts.record_lww_dedup_replay(&StreamingEvent::from_span(
-                                    span_tenant_id(&sp).as_ref(),
+                                    tenant.as_ref(),
                                     &sp,
                                 ));
                             }
@@ -10713,11 +10728,15 @@ impl TrajectDb {
                 db.data_generation.fetch_add(1, Ordering::Relaxed);
             }
             if self.streaming_alerts.has_active_rules() {
+                let alert_oidc_col = self.configured_oidc_tenant_col();
                 for sp in &prepared_spans {
                     if span_is_deleted(sp) {
                         continue;
                     }
-                    let ev = StreamingEvent::from_span(span_tenant_id(sp).as_ref(), sp);
+                    let Some(tenant) = span_alert_tenant_id(sp, alert_oidc_col.as_deref()) else {
+                        continue;
+                    };
+                    let ev = StreamingEvent::from_span(tenant.as_ref(), sp);
                     let _ = self.streaming_alerts.evaluate_event(&ev);
                 }
             }
@@ -10812,11 +10831,15 @@ impl TrajectDb {
         // 100% of live span payloads, then evaluate non-blockingly AFTER durable commit!
         let alert_events: Option<Vec<StreamingEvent>> = if self.streaming_alerts.has_active_rules()
         {
+            let alert_oidc_col = self.configured_oidc_tenant_col();
             Some(
                 prepared_spans
                     .iter()
                     .filter(|sp| !span_is_deleted(sp))
-                    .map(|sp| StreamingEvent::from_span(span_tenant_id(sp).as_ref(), sp))
+                    .filter_map(|sp| {
+                        let tenant = span_alert_tenant_id(sp, alert_oidc_col.as_deref())?;
+                        Some(StreamingEvent::from_span(tenant.as_ref(), sp))
+                    })
                     .collect(),
             )
         } else {
@@ -26656,8 +26679,13 @@ impl TrajectDb {
                     db.data_generation.fetch_add(1, Ordering::Relaxed);
                 }
                 if alerts {
+                    let alert_oidc_col = self.configured_oidc_tenant_col();
                     for sp in &feed {
-                        let ev = StreamingEvent::from_span(span_tenant_id(sp).as_ref(), sp);
+                        let Some(tenant) = span_alert_tenant_id(sp, alert_oidc_col.as_deref())
+                        else {
+                            continue;
+                        };
+                        let ev = StreamingEvent::from_span(tenant.as_ref(), sp);
                         let _ = self.streaming_alerts.evaluate_event(&ev);
                     }
                 }
@@ -33802,6 +33830,100 @@ fn span_tenant_id(sp: &Span) -> Cow<'_, str> {
     // numeric tenant IDs must not be recorded under the default tenant.
     sp.first_tenant_attr(&["tenant_id", "project_id", "org_id", "workspace_id"])
         .unwrap_or(Cow::Borrowed("default"))
+}
+
+/// Parse a persisted `col=val[;col2=val2]` RLS scope stamp into `(column, value)` pairs without
+/// percent-decoding, preserving literal `%`, `=`, and `;` in policy or OIDC values.
+///
+/// Multi-policy stamps written by `canonical_rls_scope_key` are sorted ascending by lowercased
+/// column name, and each bound column on `sp` carries its policy value. When a `;` appears inside
+/// a single policy value (either unsorted like `tenant_id=a;project_id=B`, or sorted like
+/// `project_id=a;tenant_id=B` where `sp`'s `project_id` attribute equals `a;tenant_id=B`), the
+/// `;` stays inside that value rather than splitting out a phantom binding.
+fn parse_rls_scope_pairs_for_span<'a>(sp: &'a Span, scope: &'a str) -> Vec<(&'a str, &'a str)> {
+    let mut pairs: Vec<(&'a str, &'a str)> = Vec::new();
+    let mut rest = scope;
+    while !rest.is_empty() {
+        let Some((raw_col, after_eq)) = rest.split_once('=') else {
+            break;
+        };
+        let col = raw_col.trim();
+        if col.is_empty() {
+            break;
+        }
+        let col_low = col.to_ascii_lowercase();
+        if after_eq.contains(';')
+            && let Some(actual) = extract_span_write_scope_value(sp, col, &col_low)
+            && actual.contains(';')
+            && let Some(matched) = after_eq.strip_prefix(actual.as_str())
+        {
+            if matched.is_empty() {
+                let val = after_eq.trim();
+                if !val.is_empty() {
+                    pairs.push((col, val));
+                }
+                break;
+            }
+            if let Some(next_rest) = matched.strip_prefix(';') {
+                let val = after_eq[..actual.len()].trim();
+                if !val.is_empty() {
+                    pairs.push((col, val));
+                }
+                rest = next_rest;
+                continue;
+            }
+        }
+        let mut val_end = after_eq.len();
+        let mut next_rest = "";
+        let mut search_from = 0;
+        while let Some(rel_semi) = after_eq[search_from..].find(';') {
+            let semi_idx = search_from + rel_semi;
+            let tail = &after_eq[semi_idx + 1..];
+            if let Some((cand_col_raw, _)) = tail.split_once('=') {
+                let cand_col = cand_col_raw.trim();
+                let valid_col = !cand_col.is_empty()
+                    && cand_col
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'));
+                if valid_col && cand_col.to_ascii_lowercase() > col_low {
+                    val_end = semi_idx;
+                    next_rest = tail;
+                    break;
+                }
+            }
+            search_from = semi_idx + 1;
+        }
+        let val = after_eq[..val_end].trim();
+        if !val.is_empty() {
+            pairs.push((col, val));
+        }
+        rest = next_rest;
+    }
+    pairs
+}
+
+/// Canonical tenant identifier for continuous alert evaluation:
+/// - When a server-stamped RLS write scope (`__trajectdb_rls_scope`) is present, derives the
+///   tenant strictly from the stamp using the shared column-precedence helper
+///   [`crate::model::span::resolve_rls_scope_tenant_candidates`] (matching
+///   `executor.rs::resolve_merkle_tenant_scope_candidates`). Returns `None` when a stamped span
+///   resolves to no recognized tenant (e.g. multiple unrelated custom columns or a malformed
+///   stamp), skipping alert evaluation rather than falling back to unbound client attributes or
+///   emitting the raw stamp string.
+/// - Unstamped spans match `span_tenant_id` (`tenant_id > project_id > org_id > workspace_id`,
+///   falling back to `"default"`).
+#[inline]
+fn span_alert_tenant_id<'a>(sp: &'a Span, oidc_col: Option<&str>) -> Option<Cow<'a, str>> {
+    if let Some(scope) = sp.rls_tenant_scope() {
+        let pairs = parse_rls_scope_pairs_for_span(sp, scope);
+        let candidates =
+            crate::model::span::resolve_rls_scope_tenant_candidates(pairs, oidc_col);
+        return candidates
+            .into_iter()
+            .next()
+            .map(|(_, val)| Cow::Borrowed(val));
+    }
+    Some(span_tenant_id(sp))
 }
 
 fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
@@ -45755,6 +45877,518 @@ mod tests {
         }
         let qr = db.query("SELECT COUNT(*) FROM spans").unwrap();
         assert_eq!(qr.rows[0][0].as_i64().unwrap(), 100);
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alert_event_tenant_uses_rls_stamp_not_client_tenant_id() {
+        let mut sp = Span::default();
+        sp.attributes
+            .insert("project_id".into(), JsonValue::String("A".into()));
+        sp.attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        // Unstamped span matches span_tenant_id: tenant_id > project_id > org_id > workspace_id.
+        assert_eq!(span_alert_tenant_id(&sp, None).as_deref(), Some("B"));
+
+        // RLS-stamped span strictly uses the server-stamped scope even if client sets tenant_id=B.
+        sp.attributes.insert(
+            crate::model::span::ATTR_RLS_TENANT_SCOPE.into(),
+            JsonValue::String("project_id=A".into()),
+        );
+        assert_eq!(span_alert_tenant_id(&sp, None).as_deref(), Some("A"));
+
+        // Even if project_id attr is absent or forged, the RLS stamp still wins.
+        sp.attributes.remove("project_id");
+        assert_eq!(span_alert_tenant_id(&sp, None).as_deref(), Some("A"));
+
+        // Dual policy tenant_id=T + project_id=P (sorted alphabetically in stamp): tenant_id wins,
+        // matching reader precedence in executor.rs.
+        sp.attributes.insert(
+            crate::model::span::ATTR_RLS_TENANT_SCOPE.into(),
+            JsonValue::String("project_id=P;tenant_id=T".into()),
+        );
+        assert_eq!(span_alert_tenant_id(&sp, None).as_deref(), Some("T"));
+
+        // Non-standard RLS policy column (customer_id=A) routes to reader-resolved "A" and NEVER
+        // falls back to unbound client tenant_id=B.
+        sp.attributes.insert(
+            crate::model::span::ATTR_RLS_TENANT_SCOPE.into(),
+            JsonValue::String("customer_id=A".into()),
+        );
+        sp.attributes
+            .insert("customer_id".into(), JsonValue::String("A".into()));
+        assert_eq!(span_alert_tenant_id(&sp, None).as_deref(), Some("A"));
+
+        // user_id policy routes to "U" (priority 5).
+        sp.attributes.insert(
+            crate::model::span::ATTR_RLS_TENANT_SCOPE.into(),
+            JsonValue::String("user_id=U".into()),
+        );
+        assert_eq!(span_alert_tenant_id(&sp, None).as_deref(), Some("U"));
+
+        // Configured OIDC tenant column routes to its value (priority 6), beating sole other col.
+        sp.attributes.insert(
+            crate::model::span::ATTR_RLS_TENANT_SCOPE.into(),
+            JsonValue::String("acct_other=X;env_id=E".into()),
+        );
+        assert_eq!(
+            span_alert_tenant_id(&sp, Some("env_id")).as_deref(),
+            Some("E")
+        );
+
+        // Sole non-listed custom column routes to its value (matching reader fallback).
+        sp.attributes.insert(
+            crate::model::span::ATTR_RLS_TENANT_SCOPE.into(),
+            JsonValue::String("account_id=AC1".into()),
+        );
+        assert_eq!(span_alert_tenant_id(&sp, None).as_deref(), Some("AC1"));
+
+        // Multiple unrelated custom columns return None (skip alert evaluation) — never falling
+        // back to unbound client tenant_id=B and never emitting the raw stamp string.
+        sp.attributes.insert(
+            crate::model::span::ATTR_RLS_TENANT_SCOPE.into(),
+            JsonValue::String("bar=X;foo=A".into()),
+        );
+        assert_eq!(span_alert_tenant_id(&sp, None).as_deref(), None);
+
+        // Raw persisted stamps keep literal '=', '%', and '%' escape sequences verbatim (matching
+        // prior-release stamp bytes and routing_tenant behavior).
+        sp.attributes.insert(
+            crate::model::span::ATTR_RLS_TENANT_SCOPE.into(),
+            JsonValue::String("tenant_id=dGVuYW50QQ%3D%3D".into()),
+        );
+        assert_eq!(sp.routing_tenant().as_ref(), "dGVuYW50QQ%3D%3D");
+        assert_eq!(
+            span_alert_tenant_id(&sp, None).as_deref(),
+            Some("dGVuYW50QQ%3D%3D")
+        );
+
+        sp.attributes.insert(
+            crate::model::span::ATTR_RLS_TENANT_SCOPE.into(),
+            JsonValue::String("tenant_id=dGVuYW50QQ==".into()),
+        );
+        assert_eq!(
+            span_alert_tenant_id(&sp, None).as_deref(),
+            Some("dGVuYW50QQ==")
+        );
+
+        // Unsorted delimiter inside a raw stamp (tenant_id=a;project_id=B) stays attached to
+        // tenant_id rather than splitting out a phantom project_id binding.
+        sp.attributes.insert(
+            crate::model::span::ATTR_RLS_TENANT_SCOPE.into(),
+            JsonValue::String("tenant_id=a;project_id=B".into()),
+        );
+        assert_eq!(
+            span_alert_tenant_id(&sp, None).as_deref(),
+            Some("a;project_id=B")
+        );
+
+        // Sorted delimiter inside a raw stamp (project_id=a;tenant_id=B) is disambiguated via the
+        // span's enforced project_id attribute, even when unbound tenant_id=B is present.
+        let mut sp_sorted_delim = Span::default();
+        sp_sorted_delim.attributes.insert(
+            crate::model::span::ATTR_RLS_TENANT_SCOPE.into(),
+            JsonValue::String("project_id=a;tenant_id=B".into()),
+        );
+        sp_sorted_delim.attributes.insert(
+            "project_id".into(),
+            JsonValue::String("a;tenant_id=B".into()),
+        );
+        sp_sorted_delim
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        assert_eq!(
+            span_alert_tenant_id(&sp_sorted_delim, None).as_deref(),
+            Some("a;tenant_id=B")
+        );
+
+        // No tenant attributes or stamp falls back to "default".
+        let empty = Span::default();
+        assert_eq!(span_alert_tenant_id(&empty, None).as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn alert_ingest_as_role_isolates_standard_and_custom_rls_policies() {
+        use crate::query::streaming_alerts::{
+            AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_alert_rls_iso_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE ROLE role_proj WRITE").unwrap();
+        db.query("CREATE ROLE role_cust WRITE").unwrap();
+        db.query("CREATE ROLE role_tp WRITE").unwrap();
+        db.query("CREATE ROLE role_delim WRITE").unwrap();
+        db.query("CREATE ROLE role_obs WRITE").unwrap();
+        db.query("CREATE ROLE role_two_custom WRITE").unwrap();
+        db.query("GRANT WRITE ON spans TO role_proj").unwrap();
+        db.query("GRANT WRITE ON spans TO role_cust").unwrap();
+        db.query("GRANT WRITE ON spans TO role_tp").unwrap();
+        db.query("GRANT WRITE ON spans TO role_delim").unwrap();
+        db.query("GRANT WRITE ON spans TO role_obs").unwrap();
+        db.query("GRANT WRITE ON spans TO role_two_custom").unwrap();
+        db.query("CREATE POLICY p_proj ON spans FOR role_proj USING (project_id = 'A')")
+            .unwrap();
+        db.query("CREATE POLICY p_cust ON spans FOR role_cust USING (customer_id = 'CUST_A')")
+            .unwrap();
+        db.query("CREATE POLICY p_tp_t ON spans FOR role_tp USING (tenant_id = 'T_DUAL')")
+            .unwrap();
+        db.query("CREATE POLICY p_tp_p ON spans FOR role_tp USING (project_id = 'P_DUAL')")
+            .unwrap();
+        db.query("CREATE POLICY p_obs ON observations FOR role_obs USING (project_id = 'OBS_A')")
+            .unwrap();
+        db.query("CREATE POLICY p_tc1 ON spans FOR role_two_custom USING (bar = 'X')")
+            .unwrap();
+        db.query("CREATE POLICY p_tc2 ON spans FOR role_two_custom USING (foo = 'A')")
+            .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_delim".into(),
+            table_name: "spans".into(),
+            role_name: "role_delim".into(),
+            filter_column: "tenant_id".into(),
+            filter_value: "a;project_id=B".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+
+        let mk_rule = |name: &str, tenant: &str| {
+            AlertRule::new(
+                name,
+                tenant,
+                "latency_ms",
+                AlertCondition::CusumDrift {
+                    target_mean: 10.0,
+                    slack_k: 0.0,
+                    threshold_h: 5.0,
+                    reset_on_fire: false,
+                },
+                AlertSeverity::Warning,
+                0,
+                AlertSinkConfig::SseBroadcast,
+            )
+        };
+        db.streaming_alerts
+            .create_rule(mk_rule("rule_a", "A"), true)
+            .unwrap();
+        db.streaming_alerts
+            .create_rule(mk_rule("rule_b", "B"), true)
+            .unwrap();
+        db.streaming_alerts
+            .create_rule(mk_rule("rule_cust_a", "CUST_A"), true)
+            .unwrap();
+        db.streaming_alerts
+            .create_rule(mk_rule("rule_tp", "T_DUAL"), true)
+            .unwrap();
+        db.streaming_alerts
+            .create_rule(mk_rule("rule_p_dual", "P_DUAL"), true)
+            .unwrap();
+        db.streaming_alerts
+            .create_rule(mk_rule("rule_delim", "a;project_id=B"), true)
+            .unwrap();
+        db.streaming_alerts
+            .create_rule(mk_rule("rule_obs", "OBS_A"), true)
+            .unwrap();
+        db.streaming_alerts
+            .create_rule(mk_rule("rule_raw_stamp", "bar=X;foo=A"), true)
+            .unwrap();
+
+        // 1. role_proj writes project_id=A + spoofed tenant_id=B -> fires rule_a only.
+        let mut s1 = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "s1".into(),
+            start_ns: 1_000,
+            end_ns: 101_000_000,
+            ..Span::default()
+        };
+        s1.attributes
+            .insert("project_id".into(), JsonValue::String("A".into()));
+        s1.attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        db.ingest_spans_as_role(vec![s1], Some("role_proj")).unwrap();
+
+        assert_eq!(db.streaming_alerts.alert_history(Some("A"), 0, 10).len(), 1);
+        assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
+
+        // 2. role_cust writes customer_id=CUST_A + spoofed tenant_id=B -> fires rule_cust_a only.
+        let mut s2 = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "s2".into(),
+            start_ns: 2_000,
+            end_ns: 102_000_000,
+            ..Span::default()
+        };
+        s2.attributes
+            .insert("customer_id".into(), JsonValue::String("CUST_A".into()));
+        s2.attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        db.ingest_spans_as_role(vec![s2], Some("role_cust")).unwrap();
+
+        assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
+        assert_eq!(
+            db.streaming_alerts
+                .alert_history(Some("CUST_A"), 0, 10)
+                .len(),
+            1
+        );
+
+        // 3. role_tp writes tenant_id=T_DUAL + project_id=P_DUAL -> fires rule_tp (tenant_id first).
+        let mut s3_dual = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "s3_dual".into(),
+            start_ns: 3_000,
+            end_ns: 103_000_000,
+            ..Span::default()
+        };
+        s3_dual
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("T_DUAL".into()));
+        s3_dual
+            .attributes
+            .insert("project_id".into(), JsonValue::String("P_DUAL".into()));
+        db.ingest_spans_as_role(vec![s3_dual], Some("role_tp"))
+            .unwrap();
+        assert_eq!(
+            db.streaming_alerts
+                .alert_history(Some("T_DUAL"), 0, 10)
+                .len(),
+            1
+        );
+        assert!(
+            db.streaming_alerts
+                .alert_history(Some("P_DUAL"), 0, 10)
+                .is_empty()
+        );
+
+        // 4. role_delim has tenant_id='a;project_id=B' -> must NOT route alerts to B.
+        let s4_delim = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "s4_delim".into(),
+            start_ns: 4_000,
+            end_ns: 104_000_000,
+            ..Span::default()
+        };
+        db.ingest_spans_as_role(vec![s4_delim], Some("role_delim"))
+            .unwrap();
+        assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
+        assert_eq!(
+            db.streaming_alerts
+                .alert_history(Some("a;project_id=B"), 0, 10)
+                .len(),
+            1
+        );
+
+        // 5. Role whose only policy is on 'observations' agrees between alert routing and reader.
+        let mut s5_obs = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "s5_obs".into(),
+            start_ns: 5_000,
+            end_ns: 105_000_000,
+            ..Span::default()
+        };
+        s5_obs
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        db.ingest_spans_as_role(vec![s5_obs], Some("role_obs"))
+            .unwrap();
+        assert_eq!(
+            crate::query::executor::resolve_merkle_tenant_scope_candidates(
+                &db,
+                None,
+                Some("role_obs")
+            )
+            .unwrap(),
+            Some(vec!["OBS_A".to_string()])
+        );
+        assert_eq!(
+            db.streaming_alerts
+                .alert_history(Some("OBS_A"), 0, 10)
+                .len(),
+            1
+        );
+        assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
+
+        // 6. Role bound to two custom columns refuses on both reader and alert routing (never
+        // routing to spoofed B or raw stamp string).
+        let mut s6_tc = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "s6_tc".into(),
+            start_ns: 6_000,
+            end_ns: 106_000_000,
+            ..Span::default()
+        };
+        s6_tc
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        db.ingest_spans_as_role(vec![s6_tc], Some("role_two_custom"))
+            .unwrap();
+        assert!(
+            crate::query::executor::resolve_merkle_tenant_scope_candidates(
+                &db,
+                None,
+                Some("role_two_custom")
+            )
+            .is_err()
+        );
+        assert!(
+            db.streaming_alerts
+                .alert_history(Some("bar=X;foo=A"), 0, 10)
+                .is_empty()
+        );
+        assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
+
+        // 7. Control: role_proj writing project_id=B is rejected.
+        let mut s7 = Span::default();
+        s7.attributes
+            .insert("project_id".into(), JsonValue::String("B".into()));
+        assert!(db.ingest_spans_as_role(vec![s7], Some("role_proj")).is_err());
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rls_scope_stamp_bytes_match_raw_format_for_lww_upgrade_and_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_rls_raw_stamp_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for (role, val) in [
+            ("role_b64", "dGVuYW50QQ=="),
+            ("role_pct", "50%off"),
+            ("role_url", "dGVuYW50QQ%3D%3D"),
+        ] {
+            db.query(&format!("CREATE ROLE {role} WRITE")).unwrap();
+            db.query(&format!("GRANT WRITE ON spans TO {role}"))
+                .unwrap();
+            db.query(&format!(
+                "CREATE POLICY p_{role} ON spans FOR {role} USING (tenant_id = '{val}')"
+            ))
+            .unwrap();
+        }
+
+        // Verify base64 padding, literal '%', and literal '%3D%3D' keep exact raw stamp bytes
+        // across LWW insert, v2 replacement, tombstone delete, and OPTIMIZE TABLE spans FINAL.
+        for (role, val) in [
+            ("role_b64", "dGVuYW50QQ=="),
+            ("role_pct", "50%off"),
+            ("role_url", "dGVuYW50QQ%3D%3D"),
+        ] {
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let mut v1 = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: format!("{role}_v1"),
+                start_ns: 10_000,
+                end_ns: 20_000,
+                ..Span::default()
+            };
+            v1.attributes
+                .insert("_version".into(), JsonValue::Int(1));
+            db.ingest_spans_lww_as_role(vec![v1], Some(role)).unwrap();
+
+            let expected_stamp = format!("tenant_id={val}");
+            let stored = db.get_trace_spans(&tid).unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].rls_tenant_scope(), Some(expected_stamp.as_str()));
+            assert_eq!(stored[0].routing_tenant().as_ref(), val);
+
+            // v2 replaces v1 (1 row remains).
+            let mut v2 = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: format!("{role}_v2"),
+                start_ns: 10_000,
+                end_ns: 30_000,
+                ..Span::default()
+            };
+            v2.attributes
+                .insert("_version".into(), JsonValue::Int(2));
+            db.ingest_spans_lww_as_role(vec![v2], Some(role)).unwrap();
+            let stored = db.get_trace_spans(&tid).unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].name, format!("{role}_v2"));
+
+            // Tombstone at v3 deletes v2 (0 rows remain after optimize).
+            let mut v3 = Span {
+                trace_id: tid,
+                span_id: sid,
+                name: format!("{role}_del"),
+                start_ns: 10_000,
+                end_ns: 30_000,
+                ..Span::default()
+            };
+            v3.attributes
+                .insert("_version".into(), JsonValue::Int(3));
+            v3.attributes
+                .insert("is_deleted".into(), JsonValue::Bool(true));
+            db.ingest_spans_lww_as_role(vec![v3], Some(role)).unwrap();
+            db.query("OPTIMIZE TABLE spans FINAL").unwrap();
+            let rows = db
+                .query(&format!(
+                    "SELECT count() FROM spans WHERE trace_id = '{}'",
+                    tid.to_hex()
+                ))
+                .unwrap();
+            assert_eq!(rows.rows[0][0], JsonValue::Int(0));
+        }
+
+        // Verify superuser lww_scope with literal '%' preserves raw bytes and replaces prior row.
+        let lww_tid = TraceId::new_random();
+        let lww_sid = SpanId::new_random();
+        let mut lww_v1 = Span {
+            trace_id: lww_tid,
+            span_id: lww_sid,
+            name: "lww_pct_v1".into(),
+            start_ns: 10_000,
+            end_ns: 20_000,
+            ..Span::default()
+        };
+        lww_v1.attributes.insert("_version".into(), JsonValue::Int(1));
+        db.ingest_spans_lww_in_scope(vec![lww_v1], "tenant_id=50%off")
+            .unwrap();
+        let mut lww_v2 = Span {
+            trace_id: lww_tid,
+            span_id: lww_sid,
+            name: "lww_pct_v2".into(),
+            start_ns: 10_000,
+            end_ns: 30_000,
+            ..Span::default()
+        };
+        lww_v2.attributes.insert("_version".into(), JsonValue::Int(2));
+        db.ingest_spans_lww_as_role(vec![lww_v2], Some("role_pct"))
+            .unwrap();
+        let stored_lww = db.get_trace_spans(&lww_tid).unwrap();
+        assert_eq!(stored_lww.len(), 1);
+        assert_eq!(stored_lww[0].rls_tenant_scope(), Some("tenant_id=50%off"));
+        assert_eq!(stored_lww[0].name, "lww_pct_v2");
+
+        // Kafka/NATS stream decode with literal '=' preserves raw bytes.
+        let kafka_payload = br#"[{"trace_id":"0102030405060708090a0b0c0d0e0f10","span_id":"0102030405060708","name":"k","start_ns":1,"end_ns":2}]"#;
+        let decoded = crate::streaming::kafka_nats::decode_stream_payload_to_spans_with_id_flags(
+            kafka_payload,
+            crate::streaming::kafka_nats::PayloadFormat::TrajectJson,
+            "acme=1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].0.rls_tenant_scope(), Some("tenant_id=acme=1"));
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);

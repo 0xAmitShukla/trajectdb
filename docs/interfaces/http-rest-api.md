@@ -761,6 +761,11 @@ is kept, a retry of the same version, an older version, or a newer version whose
 is unchanged does not fire again and does not advance `consecutive_breaches`. A newer version with a changed
 value is evaluated once. Tombstones (`is_deleted`) are never evaluated.
 
+Alert routing and dedup key spans by tenant using the following order:
+
+- **Stamped spans** (written by a role with row-level security policies on `*`, `spans`, `observations`, or `tracer_observation_span`, or by a superuser with `lww_scope`): the server derives the tenant strictly from the `__trajectdb_rls_scope` stamp using the same column precedence as alert readers: `tenant_id` > `project_id` > `org_id` > `workspace_id` > `customer_id` > `user_id` > configured OIDC `tenant_rls_column` > sole custom column. Client-supplied unbound attributes are ignored. If a stamped span binds only multiple unrelated custom columns with no recognized tenant column, alert evaluation is skipped for that span rather than falling back to client attributes or the raw stamp. Because dedup records are keyed by tenant, spans written under a single `customer_id`, `user_id`, configured OIDC, or sole custom-column policy without `tenant_id`, `project_id`, `org_id`, or `workspace_id` move from `default` to that policy value after upgrading and can alert once again on their next version.
+- **Unstamped spans** (writes by a superuser without `lww_scope` or by a role without span policies): the alert tenant is the first non-empty attribute in the order `tenant_id` > `project_id` > `org_id` > `workspace_id`, falling back to `default`. (Rollup views, CDC records, and unstamped LWW keys use `project_id` > `tenant_id` > `org_id` > `workspace_id`; see [Consistency and isolation](../architecture/consistency.md#identity) and [Enterprise security](../operations/enterprise-security.md).)
+
 Records are not cleared to bound memory. A checkpoint moves in-memory records to run files
 under `alerts/lww_dedup/` in the data directory, encrypted when TDE is on; enabling TDE
 rewrites the runs written before it encrypted at once. Checkpoints run in the background each

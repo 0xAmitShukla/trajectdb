@@ -16287,16 +16287,7 @@ fn extract_principal_tenant_scopes(
                     if v.is_empty() {
                         continue;
                     }
-                    if matches!(
-                        c.as_str(),
-                        "tenant_id"
-                            | "project_id"
-                            | "org_id"
-                            | "workspace_id"
-                            | "customer_id"
-                            | "user_id"
-                    ) || oidc_col.is_some_and(|oc| oc == c.as_str())
-                    {
+                    if crate::model::span::rls_tenant_column_priority(&c, oidc_col).is_some() {
                         if !out.iter().any(|e| e == v) {
                             out.push(v.to_string());
                         }
