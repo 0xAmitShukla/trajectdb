@@ -175,5 +175,7 @@ mod statement_function_validation;
 mod tra195_create_retry;
 #[path = "tra287_mv_ingest.rs"]
 mod tra287_mv_ingest;
+#[path = "e2e_lww_mixed_fast_count.rs"]
+mod e2e_lww_mixed_fast_count;
 #[path = "tra287_mv_work_stats.rs"]
 mod tra287_mv_work_stats;

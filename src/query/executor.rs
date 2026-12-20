@@ -4640,6 +4640,7 @@ fn insert_span_lww_filtered(
 }
 
 mod linked_rls;
+mod lww_count;
 
 #[inline]
 fn trace_id_to_hex_stack(bytes: &[u8; 16]) -> [u8; 32] {
@@ -29684,6 +29685,26 @@ fn execute_select_leaf_inner(
                 .group_by_exprs
                 .iter()
                 .any(expr_needs_payload_hydration);
+        if is_lww_now
+            && ranking.is_none()
+            && !stmt_uses_bm25
+            && all_hints.trajectory_patterns.is_empty()
+            && all_hints.fulltext_queries.is_empty()
+            && all_hints.vector_queries.is_empty()
+            && let Some(count_res) = lww_count::try_lww_fast_count(
+                &stmt,
+                &lww_candidate_segs,
+                &memtable_snap,
+                &span_extensions,
+                raw_id_bloom_hit,
+                &ctx,
+                &plan,
+                start,
+                qctx,
+            )?
+        {
+            return Ok(count_res);
+        }
         if is_lww_now || is_raw_id_now || ranking.is_some() {
             // Read-time LWW active OR lossless non-canonical raw IDs (`__trajectdb_raw_*`) present:
             // route into full span path so LWW dedup + exact display_span_id()/display_trace_id()
