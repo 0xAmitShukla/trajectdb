@@ -1,7 +1,26 @@
 //! Verifies that GROUP BY aggregations using `min`/`max`/`sum`/`avg` over shredded span
 //! attributes stay on the bounded-memory vectorized aggregation path instead of materializing
 //! every span under a tight `max_query_memory_bytes` budget, while preserving exact value types
-//! (including >2^53 Int64, strings, mixed Int/Float, NULLs, and special floats).
+//! (including >2^53 Int64, strings, CDC-interned large strings, mixed Int/Float, NULLs, and
+//! special floats), matching `MAX`/`MIN` tie-breaking and spill ordering, and charging string
+//! accumulator heap bytes to the query memory budget.
+//!
+//! Regression origin and relationship to relative time-window budget exhaustion:
+//! - Commit `f4b4ab0930617a25e61a51be71f32d0b10d50c93` (integrated onto `dev` in
+//!   `4da7aedb6bcafb678702bbc0153f22d13ef30656`, carried into public `dev` in `56f6df76`) added
+//!   `if matches!(ns, NumSrc::Attr(_) | NumSrc::AttrSq(_)) { return None; }` for `MIN`/`MAX`
+//!   inside `try_vectorized_span_aggregation` so attributes would preserve exact types on the
+//!   row path. Because `expr_needs_payload_hydration` returns `true` for `attributes.*`, returning
+//!   `None` tripped `needs_payload_fallback` onto the full-span row path
+//!   (`for_each_row_group_filtered`), which reserves `512 + sp.output_text.len()` bytes per span
+//!   before aggregating (`524,289 * 512 = 268,435,968 > 268,435,456` bytes at the default 256 MiB
+//!   budget).
+//! - Relative time-window (`now() - INTERVAL` / `toStartOfInterval` / `toStartOfTenMinutes` /
+//!   `toStartOfMonth` / `toMonday`) budget failures had different upstream triggers (heavy-list
+//!   marking, unfolded relative bounds, and unsupported time-bucket keys, fixed separately in
+//!   `c0e4091b200dac303bf552c85f017f761ab28fbc` and `fc846823103bb0a26ef39b08f30b58f9758844da`),
+//!   but hit the same downstream per-span (`512 + output_text.len()` B/span) and row-materializing
+//!   (`1,024` B/row) fallback cliff once vectorized aggregation was bypassed.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -265,5 +284,249 @@ fn group_by_attr_min_max_sum_avg_stay_within_memory_budget_and_preserve_types() 
         assert_eq!(row[0], JsonValue::String(models[mi].into()));
         assert_eq!(row[1], JsonValue::Null);
         assert_eq!(row[2], JsonValue::Null);
+    }
+
+    // 8. Global ungrouped min/max over shredded attribute stays within budget too.
+    let global_expected_min = expected_lat_min[0]
+        .min(expected_lat_min[1])
+        .min(expected_lat_min[2]);
+    let global_expected_max = expected_lat_max[0]
+        .max(expected_lat_max[1])
+        .max(expected_lat_max[2]);
+    let res_global = db
+        .query("SELECT min(attributes.latency_ms), max(attributes.latency_ms) FROM spans")
+        .expect("global min/max(attributes.latency_ms) must stay within 512 KiB budget");
+    assert_eq!(res_global.rows.len(), 1);
+    match (&res_global.rows[0][0], &res_global.rows[0][1]) {
+        (JsonValue::Float(mn), JsonValue::Float(mx)) => {
+            assert!((mn - global_expected_min).abs() < 1e-9);
+            assert!((mx - global_expected_max).abs() < 1e-9);
+        }
+        other => panic!("expected Float global min/max, got {other:?}"),
+    }
+}
+
+#[test]
+fn group_by_attr_min_max_tie_breaking_spill_parity_cdc_and_string_budget() {
+    // Part A: Tie-breaking parity (MIN keeps first equal, MAX keeps last equal), exact >2^53 Int
+    // vs Float ordering, cross-type ordering parity between in-memory and spilled execution, and
+    // CDC-interned large string (>= 2 KiB) content ordering.
+    let g_parity = DirGuard(temp_dir("parity"));
+    let run_parity_queries = |spill_thresh: Option<usize>| {
+        let mut cfg = DbConfig::new(&g_parity.0);
+        cfg.enable_query_cache = false;
+        cfg.query_spill_threshold_bytes = spill_thresh;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let big_int_plus_one: i64 = 9_007_199_254_740_993; // 2^53 + 1
+        let big_float_exact: f64 = 9_007_199_254_740_992.0; // 2^53
+        let large_a = format!("a_{}", "x".repeat(2_500));
+        let large_z = format!("z_{}", "y".repeat(2_500));
+
+        if spill_thresh.is_none() {
+            let make_span = |idx: u64, model: &str, k: &str, v: JsonValue| {
+                let start_ns = 1_700_000_000_000_000_000u64 + idx * 1_000_000;
+                let mut sp = Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: "op".into(),
+                    model: model.into(),
+                    kind: SpanKind::Llm,
+                    status: SpanStatus::Ok,
+                    start_ns,
+                    end_ns: start_ns + 1_000_000,
+                    ..Span::default()
+                };
+                sp.attributes.insert(k.into(), v);
+                sp
+            };
+
+            // Segment 0 holds the first value of each test group plus 40 padding groups so the
+            // 2 KiB spill threshold flushes segment 0 partials to disk before memtable merges.
+            let mut seg0 = Vec::new();
+            // Group `tie_if`: Int(5) in seg 0, Float(5.0) in memtable -> min keeps Int(5), max keeps Float(5.0).
+            seg0.push(make_span(0, "tie_if", "val", JsonValue::Int(5)));
+            // Group `tie_fi`: Float(5.0) in seg 0, Int(5) in memtable -> min keeps Float(5.0), max keeps Int(5).
+            seg0.push(make_span(1, "tie_fi", "val", JsonValue::Float(5.0)));
+            // Group `exact_cmp`: Float(2^53) in seg 0, Int(2^53 + 1) in memtable -> Int > Float.
+            seg0.push(make_span(
+                2,
+                "exact_cmp",
+                "val",
+                JsonValue::Float(big_float_exact),
+            ));
+            // Group `cross_type`: Numeric(10) in seg 0, String("2") in memtable -> Numeric < String.
+            seg0.push(make_span(3, "cross_type", "val", JsonValue::Int(10)));
+            // Group `cdc_str`: "b_mid" and CDC-interned "a_..." in seg 0, CDC-interned "z_..." in memtable.
+            seg0.push(make_span(
+                4,
+                "cdc_str",
+                "val",
+                JsonValue::String("b_mid".into()),
+            ));
+            seg0.push(make_span(
+                5,
+                "cdc_str",
+                "val",
+                JsonValue::String(large_a.clone()),
+            ));
+            for p in 0..40u64 {
+                seg0.push(make_span(
+                    10 + p,
+                    &format!("pad_{p:03}"),
+                    "val",
+                    JsonValue::Int(p as i64),
+                ));
+            }
+            db.ingest_spans(seg0).unwrap();
+            db.flush().unwrap();
+
+            // Memtable holds the second value of each test group plus 40 more padding groups.
+            // Because only 1 flushed segment exists, segment 0 always runs before memtable in
+            // deterministic order both in-memory and across ExternalHashAggregator spill merges.
+            let mut mem = Vec::new();
+            mem.push(make_span(100, "tie_if", "val", JsonValue::Float(5.0)));
+            mem.push(make_span(101, "tie_fi", "val", JsonValue::Int(5)));
+            mem.push(make_span(
+                102,
+                "exact_cmp",
+                "val",
+                JsonValue::Int(big_int_plus_one),
+            ));
+            mem.push(make_span(
+                103,
+                "cross_type",
+                "val",
+                JsonValue::String("2".into()),
+            ));
+            mem.push(make_span(
+                104,
+                "cdc_str",
+                "val",
+                JsonValue::String(large_z.clone()),
+            ));
+            for p in 40..80u64 {
+                mem.push(make_span(
+                    110 + p,
+                    &format!("pad_{p:03}"),
+                    "val",
+                    JsonValue::Int(p as i64),
+                ));
+            }
+            db.ingest_spans(mem).unwrap();
+        }
+
+        let res = db
+            .query(
+                "SELECT model, min(attributes.val), max(attributes.val) \
+                 FROM spans GROUP BY model ORDER BY model",
+            )
+            .unwrap();
+        assert_eq!(res.rows.len(), 85);
+        let map: std::collections::BTreeMap<String, (JsonValue, JsonValue)> = res
+            .rows
+            .into_iter()
+            .map(|r| {
+                let JsonValue::String(m) = r[0].clone() else {
+                    panic!("expected String model");
+                };
+                (m, (r[1].clone(), r[2].clone()))
+            })
+            .collect();
+
+        assert_eq!(
+            map["tie_if"],
+            (JsonValue::Int(5), JsonValue::Float(5.0)),
+            "spill_thresh={spill_thresh:?}: MIN keeps first equal, MAX keeps last equal"
+        );
+        assert_eq!(
+            map["tie_fi"],
+            (JsonValue::Float(5.0), JsonValue::Int(5)),
+            "spill_thresh={spill_thresh:?}: MIN keeps first equal, MAX keeps last equal"
+        );
+        assert_eq!(
+            map["exact_cmp"],
+            (
+                JsonValue::Float(big_float_exact),
+                JsonValue::Int(big_int_plus_one)
+            ),
+            "spill_thresh={spill_thresh:?}: exact Int64>2^53 vs Float comparison"
+        );
+        assert_eq!(
+            map["cross_type"],
+            (JsonValue::Int(10), JsonValue::String("2".into())),
+            "spill_thresh={spill_thresh:?}: Numeric < String type rank"
+        );
+        assert_eq!(
+            map["cdc_str"],
+            (JsonValue::String(large_a), JsonValue::String(large_z)),
+            "spill_thresh={spill_thresh:?}: CDC-interned strings compare hydrated content"
+        );
+    };
+
+    run_parity_queries(None);
+    run_parity_queries(Some(2 * 1024));
+
+    // Part B: String values held by MinJson/MaxJson are charged to max_query_memory_bytes.
+    // 600 groups x 1,500 B un-interned strings = ~900 KiB of string heap (base group metadata
+    // alone is only ~120 KiB, well under 256 KiB). Without spill, the query must be rejected;
+    // with spill enabled at 64 KiB, it must spill and return exact results for all 600 groups.
+    let g_budget = DirGuard(temp_dir("str_budget"));
+    {
+        let mut cfg = DbConfig::new(&g_budget.0);
+        cfg.max_query_memory_bytes = 256 * 1024;
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let payload = "s".repeat(1_500);
+        let mut batch = Vec::with_capacity(600);
+        for i in 0..600usize {
+            let start_ns = 1_700_000_000_000_000_000u64 + (i as u64) * 1_000_000;
+            let mut sp = Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: "op".into(),
+                model: format!("grp_{i:04}"),
+                kind: SpanKind::Llm,
+                status: SpanStatus::Ok,
+                start_ns,
+                end_ns: start_ns + 1_000_000,
+                ..Span::default()
+            };
+            sp.attributes.insert(
+                "big_label".into(),
+                JsonValue::String(format!("{i:04}_{payload}")),
+            );
+            batch.push(sp);
+        }
+        db.ingest_spans(batch).unwrap();
+        db.flush().unwrap();
+
+        let err = db
+            .query("SELECT model, min(attributes.big_label) FROM spans GROUP BY model")
+            .expect_err("600 groups x 1,500 B string MinJson must exceed 256 KiB budget");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("max_query_memory_bytes"),
+            "expected max_query_memory_bytes error, got: {msg}"
+        );
+    }
+
+    {
+        let mut cfg = DbConfig::new(&g_budget.0);
+        cfg.max_query_memory_bytes = 256 * 1024;
+        cfg.query_spill_threshold_bytes = Some(64 * 1024);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        let res = db
+            .query(
+                "SELECT model, min(attributes.big_label) FROM spans GROUP BY model ORDER BY model",
+            )
+            .expect("with 64 KiB spill threshold, 600 groups x 1,500 B string MinJson must pass");
+        assert_eq!(res.rows.len(), 600);
+        assert_eq!(res.rows[0][0], JsonValue::String("grp_0000".into()));
+        let expected_first = format!("0000_{}", "s".repeat(1_500));
+        assert_eq!(res.rows[0][1], JsonValue::String(expected_first));
     }
 }

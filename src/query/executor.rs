@@ -75582,55 +75582,143 @@ impl VecAggAcc {
 }
 
 #[inline]
-fn update_json_extremum(slot: &mut Option<Box<JsonValue>>, cand: JsonValue, is_max: bool) {
-    if matches!(cand, JsonValue::Null) {
-        return;
-    }
-    if let Some(cur) = slot.as_deref_mut() {
-        let ord = compare_json_total(&cand, cur);
-        let replace = if is_max {
-            ord == Ordering::Greater
-        } else {
-            ord == Ordering::Less
-        };
-        if replace {
-            *cur = cand;
-        }
-    } else {
-        *slot = Some(Box::new(cand));
+fn json_value_heap_bytes(v: &JsonValue) -> usize {
+    match v {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Float(_) => 0,
+        JsonValue::String(s) => s.len(),
+        JsonValue::Array(arr) => arr
+            .len()
+            .saturating_mul(std::mem::size_of::<JsonValue>())
+            .saturating_add(arr.iter().map(json_value_heap_bytes).sum::<usize>()),
+        JsonValue::Object(map) => map
+            .iter()
+            .map(|(k, val)| {
+                k.len()
+                    .saturating_add(std::mem::size_of::<JsonValue>())
+                    .saturating_add(json_value_heap_bytes(val))
+            })
+            .sum(),
     }
 }
 
 #[inline]
-fn update_i64_extremum(slot: &mut Option<Box<JsonValue>>, cand: i64, is_max: bool) {
+fn accs_json_extremum_bytes(accs: &[VecAggAcc]) -> usize {
+    accs.iter()
+        .map(|a| match a {
+            VecAggAcc::MinJson(v) | VecAggAcc::MaxJson(v) => {
+                v.as_deref().map_or(0, json_value_heap_bytes)
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+#[inline]
+fn adjust_json_extremum_mem(
+    old_bytes: usize,
+    new_bytes: usize,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    match new_bytes.cmp(&old_bytes) {
+        Ordering::Greater => qctx.reserve_memory(new_bytes - old_bytes)?,
+        Ordering::Less => qctx.release_memory(old_bytes - new_bytes),
+        Ordering::Equal => {}
+    }
+    Ok(())
+}
+
+#[inline]
+fn update_json_extremum(
+    slot: &mut Option<Box<JsonValue>>,
+    mut cand: JsonValue,
+    is_max: bool,
+    merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
+    if matches!(cand, JsonValue::Null) {
+        return Ok(());
+    }
+    if matches!(
+        &cand,
+        JsonValue::String(s)
+            if s.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                || s.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+    ) {
+        let _ = crate::engine::hydrate_attr_value(&mut cand, merkle)?;
+        if matches!(cand, JsonValue::Null) {
+            return Ok(());
+        }
+    }
+    if let Some(cur) = slot.as_deref_mut() {
+        let ord = crate::query::spill::cmp_json_total(&cand, cur);
+        let replace = if is_max {
+            ord != Ordering::Less
+        } else {
+            ord == Ordering::Less
+        };
+        if replace {
+            let old_bytes = json_value_heap_bytes(cur);
+            let new_bytes = json_value_heap_bytes(&cand);
+            adjust_json_extremum_mem(old_bytes, new_bytes, qctx)?;
+            *cur = cand;
+        }
+    } else {
+        let new_bytes = json_value_heap_bytes(&cand);
+        adjust_json_extremum_mem(0, new_bytes, qctx)?;
+        *slot = Some(Box::new(cand));
+    }
+    Ok(())
+}
+
+#[inline]
+fn update_i64_extremum(
+    slot: &mut Option<Box<JsonValue>>,
+    cand: i64,
+    is_max: bool,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
     if let Some(cur) = slot.as_deref_mut() {
         if let JsonValue::Int(cur_i) = cur {
             if if is_max { cand > *cur_i } else { cand < *cur_i } {
                 *cur_i = cand;
             }
         } else {
-            let ord = compare_json_total(&JsonValue::Int(cand), cur);
+            let ord = crate::query::spill::cmp_json_total(&JsonValue::Int(cand), cur);
             let replace = if is_max {
-                ord == Ordering::Greater
+                ord != Ordering::Less
             } else {
                 ord == Ordering::Less
             };
             if replace {
+                let old_bytes = json_value_heap_bytes(cur);
+                adjust_json_extremum_mem(old_bytes, 0, qctx)?;
                 *cur = JsonValue::Int(cand);
             }
         }
     } else {
         *slot = Some(Box::new(JsonValue::Int(cand)));
     }
+    Ok(())
 }
 
 #[inline]
-fn update_f64_extremum(slot: &mut Option<Box<JsonValue>>, cand: f64, is_max: bool) {
+fn update_f64_extremum(
+    slot: &mut Option<Box<JsonValue>>,
+    cand: f64,
+    is_max: bool,
+    qctx: &QueryExecutionContext,
+) -> Result<()> {
     if let Some(cur) = slot.as_deref_mut() {
         if let JsonValue::Float(cur_f) = cur {
-            let ord = norm_f64(cand).total_cmp(&norm_f64(*cur_f));
+            let cur_val = *cur_f;
+            let ord = match (cand.is_nan(), cur_val.is_nan()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => cand.partial_cmp(&cur_val).unwrap_or(Ordering::Equal),
+            };
             let replace = if is_max {
-                ord == Ordering::Greater
+                ord != Ordering::Less
             } else {
                 ord == Ordering::Less
             };
@@ -75638,19 +75726,22 @@ fn update_f64_extremum(slot: &mut Option<Box<JsonValue>>, cand: f64, is_max: boo
                 *cur_f = cand;
             }
         } else {
-            let ord = compare_json_total(&JsonValue::Float(cand), cur);
+            let ord = crate::query::spill::cmp_json_total(&JsonValue::Float(cand), cur);
             let replace = if is_max {
-                ord == Ordering::Greater
+                ord != Ordering::Less
             } else {
                 ord == Ordering::Less
             };
             if replace {
+                let old_bytes = json_value_heap_bytes(cur);
+                adjust_json_extremum_mem(old_bytes, 0, qctx)?;
                 *cur = JsonValue::Float(cand);
             }
         }
     } else {
         *slot = Some(Box::new(JsonValue::Float(cand)));
     }
+    Ok(())
 }
 
 #[inline]
@@ -75659,9 +75750,9 @@ fn merge_json_extremum(dst: &mut Option<Box<JsonValue>>, src: Box<JsonValue>, is
         return;
     }
     if let Some(cur) = dst.as_deref() {
-        let ord = compare_json_total(&src, cur);
+        let ord = crate::query::spill::cmp_json_total(&src, cur);
         let replace = if is_max {
-            ord == Ordering::Greater
+            ord != Ordering::Less
         } else {
             ord == Ordering::Less
         };
@@ -76570,9 +76661,21 @@ fn try_vectorized_span_aggregation(
                 }
                 "MIN" => {
                     let ns = parse_num_src(args.first()?, needed_attrs, col_mask)?;
-                    // Squared attribute expressions stay on the row path for exact arithmetic;
-                    // plain attributes use type-preserving MinJson accumulators so memory stays
-                    // bounded by the number of groups.
+                    // Commit f4b4ab0930617a25e61a51be71f32d0b10d50c93 (integrated onto dev in
+                    // 4da7aedb6bcafb678702bbc0153f22d13ef30656) previously returned None for
+                    // NumSrc::Attr(_) to preserve exact Int64/string/mixed types on the row path.
+                    // Because expr_needs_payload_hydration returns true for attributes.*, returning
+                    // None tripped needs_payload_fallback -> full-span row decoding reserving
+                    // `512 + output_text.len()` B/span (524,289 * 512 = 268,435,968 > 256 MiB).
+                    // Relative time-window queries (`now() - INTERVAL` / `toStartOfInterval` /
+                    // `toStartOfTenMinutes` / `toStartOfMonth` / `toMonday`) hit the same
+                    // downstream per-span/row reservation cliff via different upstream triggers
+                    // (heavy-list marking, unfolded relative bounds, and unsupported time-bucket
+                    // group keys), which were fixed separately in
+                    // c0e4091b200dac303bf552c85f017f761ab28fbc and
+                    // fc846823103bb0a26ef39b08f30b58f9758844da.
+                    // Keeping plain attributes on vectorized MinJson/MaxJson accumulators preserves
+                    // exact types while bounding memory by group count instead of span count.
                     if matches!(ns, NumSrc::AttrSq(_)) {
                         return None;
                     }
@@ -77200,8 +77303,24 @@ fn try_vectorized_span_aggregation(
             LeafAggSpec::AnyLastVal(_) | LeafAggSpec::AnyPayload { is_last: true, .. }
         )
     };
+    let has_json_extremum = leaves.iter().any(|lf| {
+        matches!(
+            lf,
+            LeafAggSpec::Min(NumSrc::Attr(_)) | LeafAggSpec::Max(NumSrc::Attr(_))
+        )
+    });
     let merge_accs = |dst: &mut [Acc], src: Vec<Acc>| -> Result<()> {
-        merge_vec_agg_accs(dst, src, &leaves, leaf_keeps_last, acc_merge_strict)
+        let before_json_bytes = if has_json_extremum {
+            accs_json_extremum_bytes(dst).saturating_add(accs_json_extremum_bytes(&src))
+        } else {
+            0
+        };
+        merge_vec_agg_accs(dst, src, &leaves, leaf_keeps_last, acc_merge_strict)?;
+        if before_json_bytes > 0 {
+            let after_json_bytes = accs_json_extremum_bytes(dst);
+            qctx.release_memory(before_json_bytes.saturating_sub(after_json_bytes));
+        }
+        Ok(())
     };
 
     // O(1) METADATA-ONLY FAST PATH (ClickHouse/Snowflake/DuckDB):
@@ -77663,12 +77782,12 @@ fn try_vectorized_span_aggregation(
                 }
                 (Acc::MinJson(slot), LeafAggSpec::Min(NumSrc::Attr(k))) => {
                     if let Some(v) = shredded.get(k).and_then(|c| c.get_row(i as u32)) {
-                        update_json_extremum(slot, v, false);
+                        update_json_extremum(slot, v, false, merkle_handle, qctx)?;
                     }
                 }
                 (Acc::MaxJson(slot), LeafAggSpec::Max(NumSrc::Attr(k))) => {
                     if let Some(v) = shredded.get(k).and_then(|c| c.get_row(i as u32)) {
-                        update_json_extremum(slot, v, true);
+                        update_json_extremum(slot, v, true, merkle_handle, qctx)?;
                     }
                 }
                 (
@@ -79080,7 +79199,9 @@ fn try_vectorized_span_aggregation(
                 i: usize,
                 slot: &mut Option<Box<JsonValue>>,
                 is_max: bool,
-            ) {
+                merkle: &crate::storage::merkle_dag::MerkleReadHandle,
+                qctx: &QueryExecutionContext,
+            ) -> Result<()> {
                 match self {
                     Self::AttrFloats {
                         row_ids,
@@ -79088,7 +79209,7 @@ fn try_vectorized_span_aggregation(
                         cursor,
                     } => {
                         if let Some(pos) = lookup_attr_cursor(row_ids, cursor, i) {
-                            update_f64_extremum(slot, vals[pos], is_max);
+                            update_f64_extremum(slot, vals[pos], is_max, qctx)?;
                         }
                     }
                     Self::AttrInts {
@@ -79097,16 +79218,17 @@ fn try_vectorized_span_aggregation(
                         cursor,
                     } => {
                         if let Some(pos) = lookup_attr_cursor(row_ids, cursor, i) {
-                            update_i64_extremum(slot, vals[pos], is_max);
+                            update_i64_extremum(slot, vals[pos], is_max, qctx)?;
                         }
                     }
                     Self::AttrOther(col) => {
                         if let Some(v) = col.and_then(|c| c.get_row(i as u32)) {
-                            update_json_extremum(slot, v, is_max);
+                            update_json_extremum(slot, v, is_max, merkle, qctx)?;
                         }
                     }
                     _ => {}
                 }
+                Ok(())
             }
         }
 
@@ -79318,10 +79440,10 @@ fn try_vectorized_span_aggregation(
                         }
                     }
                     (Acc::MinJson(slot), LeafAggSpec::Min(_), SegLeafBinding::Num(nb, false)) => {
-                        nb.update_attr_extremum(i, slot, false);
+                        nb.update_attr_extremum(i, slot, false, merkle_handle, qctx)?;
                     }
                     (Acc::MaxJson(slot), LeafAggSpec::Max(_), SegLeafBinding::Num(nb, false)) => {
-                        nb.update_attr_extremum(i, slot, true);
+                        nb.update_attr_extremum(i, slot, true, merkle_handle, qctx)?;
                     }
                     (
                         Acc::Quantile(q),
@@ -80040,6 +80162,7 @@ fn try_vectorized_span_aggregation(
                 && dict.len() <= 262_144
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
+                        || has_json_extremum
                         || dict.len().saturating_mul(per_group_acc_bytes) >= t
                         || dict
                             .iter()
@@ -80593,6 +80716,7 @@ fn try_vectorized_span_aggregation(
                 && dict.len() <= 262_144
                 && !spill_cfg.is_some_and(|(_, t)| {
                     local_ext.is_some()
+                        || has_json_extremum
                         || dict.len().saturating_mul(per_group_acc_bytes) >= t
                         || dict
                             .iter()
@@ -84163,27 +84287,34 @@ fn try_vectorized_span_aggregation(
                     | LeafAggSpec::PercentileDisc(_, _, _)
             )
         });
+        let has_extra_mem = has_unbounded_quantile || has_json_extremum;
         let accs_extra_len_bytes = |accs: &[Acc]| -> usize {
             accs.iter()
                 .map(|a| match a {
                     Acc::Quantile(q) => q.extra_len_bytes(),
+                    Acc::MinJson(v) | Acc::MaxJson(v) => {
+                        v.as_deref().map_or(0, json_value_heap_bytes)
+                    }
                     _ => 0,
                 })
                 .sum()
         };
-        let mut local_extra_len_bytes: usize = if has_unbounded_quantile && spill_cfg.is_some() {
+        let mut local_extra_len_bytes: usize = if has_extra_mem && spill_cfg.is_some() {
             local.values().map(|accs| accs_extra_len_bytes(accs)).sum()
         } else {
             0
         };
         let map_extra_cap_bytes = |m: &HashMap<Vec<TypedGroupKey>, Vec<Acc>>| -> usize {
-            if !has_unbounded_quantile {
+            if !has_extra_mem {
                 return 0;
             }
             m.values()
                 .flat_map(|accs| accs.iter())
                 .map(|a| match a {
                     Acc::Quantile(q) => q.extra_cap_bytes(),
+                    Acc::MinJson(v) | Acc::MaxJson(v) => {
+                        v.as_deref().map_or(0, json_value_heap_bytes)
+                    }
                     _ => 0,
                 })
                 .sum()
@@ -84193,7 +84324,7 @@ fn try_vectorized_span_aggregation(
             build_proj_group_key(&proj, &shredded, i, &mut key_buf)?;
             let mut need_spill_check = false;
             if local.contains_key(&key_buf) {
-                if has_unbounded_quantile && spill_cfg.is_some() {
+                if has_extra_mem && spill_cfg.is_some() {
                     handle_row_idx = handle_row_idx.wrapping_add(1);
                     if (handle_row_idx & 255) == 0 {
                         need_spill_check = true;
@@ -84245,15 +84376,21 @@ fn try_vectorized_span_aggregation(
                 local_key_bytes = local_key_bytes.saturating_add(kb);
                 local.entry(key_buf.clone()).or_insert_with(&make_accs)
             };
-            let before_extra = if has_unbounded_quantile && spill_cfg.is_some() {
+            let before_extra = if has_extra_mem && spill_cfg.is_some() {
                 accs_extra_len_bytes(accs)
             } else {
                 0
             };
             let res = update_row_accs(accs, &proj, &shredded, &cond_masks, i);
-            if has_unbounded_quantile && spill_cfg.is_some() {
-                local_extra_len_bytes = local_extra_len_bytes
-                    .saturating_add(accs_extra_len_bytes(accs).saturating_sub(before_extra));
+            if has_extra_mem && spill_cfg.is_some() {
+                let after_extra = accs_extra_len_bytes(accs);
+                if after_extra >= before_extra {
+                    local_extra_len_bytes =
+                        local_extra_len_bytes.saturating_add(after_extra - before_extra);
+                } else {
+                    local_extra_len_bytes =
+                        local_extra_len_bytes.saturating_sub(before_extra - after_extra);
+                }
             }
             res
         };
@@ -84299,26 +84436,29 @@ fn try_vectorized_span_aggregation(
                 | LeafAggSpec::PercentileDisc(_, _, _)
         )
     });
+    let has_extra_mem_outer = has_unbounded_quantile_outer || has_json_extremum;
     let extra_len_bytes_of = |m: &HashMap<Vec<TypedGroupKey>, Vec<Acc>>| -> usize {
-        if !has_unbounded_quantile_outer {
+        if !has_extra_mem_outer {
             return 0;
         }
         m.values()
             .flat_map(|accs| accs.iter())
             .map(|a| match a {
                 Acc::Quantile(q) => q.extra_len_bytes(),
+                Acc::MinJson(v) | Acc::MaxJson(v) => v.as_deref().map_or(0, json_value_heap_bytes),
                 _ => 0,
             })
             .sum()
     };
     let extra_cap_bytes_of = |m: &HashMap<Vec<TypedGroupKey>, Vec<Acc>>| -> usize {
-        if !has_unbounded_quantile_outer {
+        if !has_extra_mem_outer {
             return 0;
         }
         m.values()
             .flat_map(|accs| accs.iter())
             .map(|a| match a {
                 Acc::Quantile(q) => q.extra_cap_bytes(),
+                Acc::MinJson(v) | Acc::MaxJson(v) => v.as_deref().map_or(0, json_value_heap_bytes),
                 _ => 0,
             })
             .sum()
@@ -84619,7 +84759,7 @@ fn try_vectorized_span_aggregation(
     } else {
         0
     };
-    let mut groups_extra_len_bytes: usize = if has_unbounded_quantile_outer && spill_cfg.is_some() {
+    let mut groups_extra_len_bytes: usize = if has_extra_mem_outer && spill_cfg.is_some() {
         extra_len_bytes_of(&groups)
     } else {
         0
@@ -84628,6 +84768,7 @@ fn try_vectorized_span_aggregation(
         accs.iter()
             .map(|a| match a {
                 Acc::Quantile(q) => q.extra_len_bytes(),
+                Acc::MinJson(v) | Acc::MaxJson(v) => v.as_deref().map_or(0, json_value_heap_bytes),
                 _ => 0,
             })
             .sum()
@@ -84704,7 +84845,7 @@ fn try_vectorized_span_aggregation(
             .collect::<Result<Vec<TypedGroupKey>>>()?;
         let mut mem_need_spill = false;
         if groups.contains_key(&gkey) {
-            if has_unbounded_quantile_outer && spill_cfg.is_some() && (mem_idx & 255) == 0 {
+            if has_extra_mem_outer && spill_cfg.is_some() && (mem_idx & 255) == 0 {
                 mem_need_spill = true;
             }
         } else {
@@ -84750,7 +84891,7 @@ fn try_vectorized_span_aggregation(
             groups_key_bytes = groups_key_bytes.saturating_add(kb);
             groups.entry(gkey).or_insert_with(make_accs)
         };
-        let mem_before_extra = if has_unbounded_quantile_outer && spill_cfg.is_some() {
+        let mem_before_extra = if has_extra_mem_outer && spill_cfg.is_some() {
             mem_accs_extra_len_bytes(accs)
         } else {
             0
@@ -84931,12 +85072,12 @@ fn try_vectorized_span_aggregation(
                 }
                 (Acc::MinJson(slot), LeafAggSpec::Min(NumSrc::Attr(k))) => {
                     if let Some(v) = get_span_attr(sp, k) {
-                        update_json_extremum(slot, v, false);
+                        update_json_extremum(slot, v, false, merkle_handle, qctx)?;
                     }
                 }
                 (Acc::MaxJson(slot), LeafAggSpec::Max(NumSrc::Attr(k))) => {
                     if let Some(v) = get_span_attr(sp, k) {
-                        update_json_extremum(slot, v, true);
+                        update_json_extremum(slot, v, true, merkle_handle, qctx)?;
                     }
                 }
                 (
@@ -84998,9 +85139,15 @@ fn try_vectorized_span_aggregation(
                 _ => {}
             }
         }
-        if has_unbounded_quantile_outer && spill_cfg.is_some() {
-            groups_extra_len_bytes = groups_extra_len_bytes
-                .saturating_add(mem_accs_extra_len_bytes(accs).saturating_sub(mem_before_extra));
+        if has_extra_mem_outer && spill_cfg.is_some() {
+            let mem_after_extra = mem_accs_extra_len_bytes(accs);
+            if mem_after_extra >= mem_before_extra {
+                groups_extra_len_bytes =
+                    groups_extra_len_bytes.saturating_add(mem_after_extra - mem_before_extra);
+            } else {
+                groups_extra_len_bytes =
+                    groups_extra_len_bytes.saturating_sub(mem_before_extra - mem_after_extra);
+            }
         }
         Ok(())
     };
