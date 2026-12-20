@@ -884,7 +884,7 @@ fn pgwire_function_expression_oids_and_exact_int64_sums() {
 
     // 5. Overflowing sum(Int64) (both positive and negative) MUST succeed over BOTH simple and
     //    extended binary protocols with matching NUMERIC (1700) OID (never SQLSTATE 22003), while
-    //    sum(Int32) remains INT8 (20).
+    //    sum(Int32) is announced as INT8 (20) (changed from FLOAT8).
     db.query(
         "CREATE TABLE pg_sum_ov (id Int64, big Int64, i4 Int32) ENGINE = MergeTree ORDER BY id",
     )
@@ -1031,17 +1031,148 @@ fn pgwire_function_expression_oids_and_exact_int64_sums() {
         );
     }
 
-    // Mixing NUMERIC with a FLOAT8 operand/branch still widens to FLOAT8 (701).
-    let mix_flt_sql = "SELECT if(id < 0, sum(big), 1.5) AS if_flt, 1.5 + sum(big) AS add_flt \
+    // Mixing NUMERIC with a FLOAT8 operand/branch still widens to FLOAT8 (701) across BOTH the
+    // taken sum(big) branch and the taken 1.5 branch.
+    let mix_flt_sql = "SELECT if(id = 1, sum(big), 1.5) AS if_flt, 1.5 + sum(big) AS add_flt \
                        FROM pg_fn_types GROUP BY id ORDER BY id";
-    let (s_mix_oids, _) = pg_simple_query(&mut conn, mix_flt_sql);
+    let (s_mix_oids, s_mix_rows) = pg_simple_query(&mut conn, mix_flt_sql);
     assert_eq!(s_mix_oids, vec![OID_FLOAT8, OID_FLOAT8]);
+    assert_eq!(s_mix_rows.len(), 2);
+    assert_eq!(s_mix_rows[1][0].as_deref(), Some("1.5"));
     let (e_mix_oids, e_mix_rows) =
         pg_extended_describe_and_binary_exec(&mut conn, "st_mix_flt", mix_flt_sql, &[]);
     assert_eq!(e_mix_oids, vec![OID_FLOAT8, OID_FLOAT8]);
+    assert_eq!(e_mix_rows.len(), 2);
     assert_eq!(
         e_mix_rows[0][0].as_deref(),
+        Some(&(big_exact as f64).to_be_bytes()[..])
+    );
+    assert_eq!(
+        e_mix_rows[1][0].as_deref(),
         Some(&1.5f64.to_be_bytes()[..])
+    );
+
+    // 7. Narrower integer/bool sum() (and window SUM()) announce INT8 (20), bigint-mapped window
+    //    SUM() announces NUMERIC (1700), sum(Decimal) stays FLOAT8 (701), and Decimal mixed with
+    //    integers in arithmetic/if/CASE announces NUMERIC (1700) over both protocols.
+    db.query(
+        "CREATE TABLE pg_sum_narrow_dec (\
+            id Int64, i1 Int8, i2 Int16, i4 Int32, u1 UInt8, u2 UInt16, b Bool, \
+            big Int64, dec Decimal(10, 2)\
+         ) ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+    db.query(
+        "INSERT INTO pg_sum_narrow_dec VALUES \
+         (1, 2, 3, 4, 5, 6, true, 9007199254740993, 12.50), \
+         (2, 1, 2, 3, 4, 5, false, 0, 2.50)",
+    )
+    .unwrap();
+
+    let narrow_sql = "SELECT sum(i1) AS s_i1, sum(i2) AS s_i2, sum(i4) AS s_i4, \
+                             sum(u1) AS s_u1, sum(u2) AS s_u2, sum(b) AS s_b, \
+                             sum(dec) AS s_dec \
+                      FROM pg_sum_narrow_dec";
+    let expected_narrow_oids = vec![
+        OID_INT8, OID_INT8, OID_INT8, OID_INT8, OID_INT8, OID_INT8, OID_FLOAT8,
+    ];
+    let (s_n_oids, s_n_rows) = pg_simple_query(&mut conn, narrow_sql);
+    assert_eq!(s_n_oids, expected_narrow_oids, "simple narrower/bool/decimal sum OIDs");
+    assert_eq!(s_n_rows[0][0].as_deref(), Some("3"));
+    assert_eq!(s_n_rows[0][1].as_deref(), Some("5"));
+    assert_eq!(s_n_rows[0][2].as_deref(), Some("7"));
+    assert_eq!(s_n_rows[0][3].as_deref(), Some("9"));
+    assert_eq!(s_n_rows[0][4].as_deref(), Some("11"));
+    assert_eq!(s_n_rows[0][5].as_deref(), Some("1"));
+    let (e_n_oids, e_n_rows) =
+        pg_extended_describe_and_binary_exec(&mut conn, "st_narrow_sum", narrow_sql, &[]);
+    assert_eq!(e_n_oids, expected_narrow_oids, "extended narrower/bool/decimal sum OIDs");
+    assert_eq!(e_n_rows[0][0].as_deref(), Some(&3i64.to_be_bytes()[..]));
+    assert_eq!(e_n_rows[0][1].as_deref(), Some(&5i64.to_be_bytes()[..]));
+    assert_eq!(e_n_rows[0][2].as_deref(), Some(&7i64.to_be_bytes()[..]));
+    assert_eq!(e_n_rows[0][3].as_deref(), Some(&9i64.to_be_bytes()[..]));
+    assert_eq!(e_n_rows[0][4].as_deref(), Some(&11i64.to_be_bytes()[..]));
+    assert_eq!(e_n_rows[0][5].as_deref(), Some(&1i64.to_be_bytes()[..]));
+    assert_eq!(e_n_rows[0][6].as_deref(), Some(&15.0f64.to_be_bytes()[..]));
+
+    let win_sql = "SELECT SUM(i4) OVER () AS w_i4, SUM(big) OVER () AS w_big \
+                   FROM pg_sum_narrow_dec ORDER BY id";
+    let (s_w_oids, s_w_rows) = pg_simple_query(&mut conn, win_sql);
+    assert_eq!(s_w_oids, vec![OID_INT8, OID_NUMERIC], "simple window SUM OIDs");
+    assert_eq!(s_w_rows[0][0].as_deref(), Some("7"));
+    assert_eq!(s_w_rows[0][1].as_deref(), Some("9007199254740993"));
+    let (e_w_oids, e_w_rows) =
+        pg_extended_describe_and_binary_exec(&mut conn, "st_win_sum", win_sql, &[]);
+    assert_eq!(e_w_oids, vec![OID_INT8, OID_NUMERIC], "extended window SUM OIDs");
+    assert_eq!(e_w_rows[0][0].as_deref(), Some(&7i64.to_be_bytes()[..]));
+    assert_eq!(
+        decode_pg_numeric_int_string(e_w_rows[0][1].as_deref().unwrap()),
+        "9007199254740993"
+    );
+
+    let dec_mix_sql = "SELECT dec + 1 AS d_plus, \
+                              if(id = 1, dec, 0) AS d_if, \
+                              CASE WHEN id = 1 THEN dec ELSE 0 END AS d_case \
+                       FROM pg_sum_narrow_dec ORDER BY id";
+    let (s_dm_oids, s_dm_rows) = pg_simple_query(&mut conn, dec_mix_sql);
+    assert_eq!(
+        s_dm_oids,
+        vec![OID_NUMERIC, OID_NUMERIC, OID_NUMERIC],
+        "simple Decimal+int expression OIDs"
+    );
+    assert_eq!(s_dm_rows.len(), 2);
+    assert_eq!(s_dm_rows[0][0].as_deref(), Some("13.5"));
+    assert_eq!(s_dm_rows[1][1].as_deref(), Some("0"));
+    assert_eq!(s_dm_rows[1][2].as_deref(), Some("0"));
+    let (e_dm_oids, e_dm_rows) =
+        pg_extended_describe_and_binary_exec(&mut conn, "st_dec_mix", dec_mix_sql, &[]);
+    assert_eq!(
+        e_dm_oids,
+        vec![OID_NUMERIC, OID_NUMERIC, OID_NUMERIC],
+        "extended Decimal+int expression OIDs"
+    );
+    assert_eq!(e_dm_rows.len(), 2);
+    let numeric_bytes = |fields: &[i16]| -> Vec<u8> {
+        fields.iter().flat_map(|n| n.to_be_bytes()).collect()
+    };
+    assert_eq!(
+        e_dm_rows[0][0].as_deref(),
+        Some(numeric_bytes(&[2, 0, 0, 1, 13, 5000]).as_slice())
+    );
+    assert_eq!(
+        decode_pg_numeric_int_string(e_dm_rows[1][1].as_deref().unwrap()),
+        "0"
+    );
+    assert_eq!(
+        decode_pg_numeric_int_string(e_dm_rows[1][2].as_deref().unwrap()),
+        "0"
+    );
+
+    // 8. Documentation guard: PGwire upgrade notes must accurately state that narrower integer/bool
+    //    sum() changed from FLOAT8 to INT8 (never claiming they "stay INT8"), bigint-mapped sum()
+    //    changed to NUMERIC, float/decimal sum() stays FLOAT8, and NUMERIC+integer expressions
+    //    announce NUMERIC.
+    let agg_doc_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/sql/functions-aggregate.md");
+    let agg_doc = std::fs::read_to_string(&agg_doc_path).expect("read functions-aggregate.md");
+    assert!(
+        !agg_doc.contains("stay `INT8`") && !agg_doc.contains("stays `INT8`"),
+        "docs/sql/functions-aggregate.md must not claim narrower integer/bool sum() types stay INT8"
+    );
+    assert!(
+        agg_doc.contains("previously announced `FLOAT8` (OID 701)")
+            && agg_doc.contains("now announce `INT8` (OID 20) instead of `FLOAT8`")
+            && agg_doc.contains("now announce `NUMERIC` (OID 1700)")
+            && agg_doc.contains("`Decimal`/`NUMERIC` columns"),
+        "docs/sql/functions-aggregate.md must document the PGwire sum() and Decimal+integer OID changes accurately"
+    );
+    let pg_doc_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/interfaces/pgwire-and-flight-sql.md");
+    let pg_doc = std::fs::read_to_string(&pg_doc_path).expect("read pgwire-and-flight-sql.md");
+    assert!(
+        pg_doc.contains("replacing the earlier unconditional `FLOAT8` announcement")
+            && pg_doc.contains("`Decimal`/`NUMERIC` columns"),
+        "docs/interfaces/pgwire-and-flight-sql.md must document the PGwire sum() and Decimal+integer OID changes"
     );
 
     pg.stop();
