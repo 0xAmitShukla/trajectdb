@@ -8589,6 +8589,11 @@ fn format_ch_http_json_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue 
     {
         return JsonValue::String(date);
     }
+    if let Some(dt) =
+        col_type.and_then(|t| crate::server::clickhouse_tcp::ch_datetime_json_text_cell(v, t))
+    {
+        return JsonValue::String(dt);
+    }
     if let JsonValue::Bool(b) = v
         && col_type.is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
     {
@@ -8956,8 +8961,36 @@ fn handle_clickhouse_http(
         let insert = || match parsed_insert.format {
             ClickHouseHttpInsertFormat::Native => {
                 let payload_len = parsed_insert.payload_bytes.len();
-                let (decoded_cols, mut decoded_rows) = match crate::server::clickhouse_tcp::decode_http_native_blocks(
+                let target_dt_scales: Vec<(String, u32)> = if matches!(
+                    insert_target,
+                    ClickHouseHttpInsertTarget::CustomTable
+                ) && crate::server::clickhouse_tcp::native_datetime_integer_unit_scale_active()
+                {
+                    match db.custom_tables().describe_table(&target) {
+                        Ok(schema) => schema
+                            .columns
+                            .iter()
+                            .filter_map(|col| {
+                                crate::server::clickhouse_tcp::datetime_scale_for_custom_col_type(
+                                    &col.col_type,
+                                )
+                                .map(|s| (col.name.clone(), s))
+                            })
+                            .collect(),
+                        Err(e) => {
+                            if let Some(ref ck) = idemp_ck {
+                                db.finish_idempotency(ck, None);
+                            }
+                            return clickhouse_mapped_db_error(&e, &query_id, ins_fmt_name);
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                let (decoded_cols, mut decoded_rows) = match crate::server::clickhouse_tcp::decode_http_native_blocks_with_datetime_scales(
                     parsed_insert.payload_bytes,
+                    &parsed_insert.explicit_cols,
+                    &target_dt_scales,
                 ) {
                     Ok(v) => v,
                     Err(e) => {

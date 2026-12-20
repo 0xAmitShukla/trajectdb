@@ -16663,6 +16663,12 @@ fn scatter_gather_clickhouse(
         {
             return JsonValue::String(date);
         }
+        if let Some(dt) = ch_col_types
+            .get(idx)
+            .and_then(|t| crate::server::clickhouse_tcp::ch_datetime_json_text_cell(&v, t))
+        {
+            return JsonValue::String(dt);
+        }
         if let JsonValue::Bool(b) = v
             && ch_col_types
                 .get(idx)
@@ -16761,6 +16767,10 @@ fn scatter_gather_clickhouse(
                             .and_then(|t| crate::server::clickhouse_tcp::ch_date_text_cell(&v, t))
                         {
                             JsonValue::String(date)
+                        } else if let Some(dt) = types_owned.get(idx).and_then(|t| {
+                            crate::server::clickhouse_tcp::ch_datetime_json_text_cell(&v, t)
+                        }) {
+                            JsonValue::String(dt)
                         } else if let JsonValue::Bool(b) = v
                             && types_owned
                                 .get(idx)

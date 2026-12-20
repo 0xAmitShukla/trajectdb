@@ -325,6 +325,14 @@ pub trait ClickHouseTcpHandler: Send + Sync + 'static {
         self.execute_insert(table, rows, principal)
     }
 
+    /// Return whether streaming Native TCP `INSERT` into `table` should scale integer-typed wire
+    /// columns targeting `DateTime` / `DateTime64(P)` by the column's declared unit (`10^-P` s).
+    /// Defaults to `false` so non-custom targets (dictionaries, core tables) and handlers without
+    /// apply-level awareness keep raw integers unchanged.
+    fn should_scale_native_datetime_integers(&self, _table: &str) -> bool {
+        false
+    }
+
     /// Cleanup hook invoked when a ClickHouse Native TCP connection terminates (rolls back any
     /// uncommitted session transaction so disconnected clients never leak transaction state).
     fn on_session_close(&self, _session_id: &str) {}
@@ -513,6 +521,20 @@ impl ClickHouseTcpHandler for LocalDbClickHouseHandler {
                 )
             },
         )
+    }
+
+    fn should_scale_native_datetime_integers(&self, table: &str) -> bool {
+        if !native_datetime_integer_unit_scale_active() {
+            return false;
+        }
+        let (database, bare_table) = crate::query::namespace::split_name(table, "default");
+        classify_core_insert_target(bare_table).is_none()
+            && self
+                .db
+                .custom_tables()
+                .check_table_database(bare_table, database)
+                .is_ok()
+            && self.db.custom_tables().describe_table(bare_table).is_ok()
     }
 
     fn on_session_close(&self, session_id: &str) {
@@ -3026,10 +3048,24 @@ fn custom_col_type_to_ch_type(ty: &crate::storage::custom_tables::CustomColType)
         CustomColType::Date => ChType::Date,
         CustomColType::Date32 => ChType::Date32,
         CustomColType::DateTime(None) => ChType::DateTime,
-        CustomColType::DateTime(Some(zone)) => ChType::DateTimeTz(zone.clone()),
+        CustomColType::DateTime(Some(zone)) => {
+            if zone.eq_ignore_ascii_case("UTC") {
+                ChType::DateTimeTz(zone.clone())
+            } else {
+                // Zone names are metadata; calendar operations use UTC. Do not advertise an
+                // unapplied non-UTC zone on the Native wire, or clients shift naive datetimes
+                // away from SQL/HTTP/PGwire.
+                ChType::DateTime
+            }
+        }
         CustomColType::DateTime64(p) => ChType::DateTime64(u32::from(*p).min(9)),
         CustomColType::DateTime64Tz(p, zone) => {
-            ChType::DateTime64Tz(u32::from(*p).min(9), zone.clone())
+            let scale = u32::from(*p).min(9);
+            if zone.eq_ignore_ascii_case("UTC") {
+                ChType::DateTime64Tz(scale, zone.clone())
+            } else {
+                ChType::DateTime64(scale)
+            }
         }
         CustomColType::IPv4 => ChType::IPv4,
         CustomColType::IPv6 => ChType::IPv6,
@@ -3994,15 +4030,21 @@ fn handle_streaming_insert<RW: Read + Write>(
     // 3. Send sample/header Server::Data block (0 rows) describing column names & types
     write_server_data_block(io, session.rev, compression, &sample_cols, &[])?;
     io.flush()?;
+    let target_dt_scales = if handler.should_scale_native_datetime_integers(&target) {
+        collect_ch_datetime_scales(&sample_cols)
+    } else {
+        Vec::new()
+    };
 
     // 4. Read incoming Client::Data blocks until empty terminal block (0 cols / 0 rows)
     let mut rows_json: Vec<JsonValue> = Vec::new();
     let mut total_bytes_in = 0u64;
-    // First value error (non-UTF-8 `String` / `FixedString(N)`) in a block that was read to its
-    // end. The remaining blocks are then read and discarded up to the empty terminal block, the
-    // INSERT stores nothing, and the session is kept, as ClickHouse does when it skips the data
-    // of a failed INSERT from a packet boundary. Read and framing errors stay fatal.
-    let mut rejected: Option<String> = None;
+    // First value error (non-UTF-8 `String` / `FixedString(N)`, or overflowing integer-to-DateTime
+    // scaling when enabled at apply level 2) in a block that was read to its end. The remaining
+    // blocks are then read and discarded up to the empty terminal block, the INSERT stores nothing,
+    // and the session is kept, as ClickHouse does when it skips the data of a failed INSERT from a
+    // packet boundary. Read and framing errors stay fatal.
+    let mut rejected: Option<(i32, String)> = None;
 
     loop {
         let pkt = read_varint(io)?;
@@ -4015,7 +4057,7 @@ fn handle_streaming_insert<RW: Read + Write>(
                         Ok(block) => Some(block),
                         Err(e) if is_block_value_error(&e) => {
                             if rejected.is_none() {
-                                rejected = Some(e.to_string());
+                                rejected = Some((CH_ERR_CORRUPTED_DATA, e.to_string()));
                             }
                             rows_json = Vec::new();
                             None
@@ -4026,7 +4068,7 @@ fn handle_streaming_insert<RW: Read + Write>(
                     write_empty_profile_events(io, session.rev)?;
                     io.flush()?;
                 }
-                let Some(block) = block else {
+                let Some(mut block) = block else {
                     continue;
                 };
                 if block.num_columns == 0 && block.num_rows == 0 {
@@ -4059,6 +4101,17 @@ fn handle_streaming_insert<RW: Read + Write>(
                     return Ok(false);
                 }
                 total_bytes_in += block.approx_bytes as u64;
+                if let Err(e) = scale_block_epoch_integer_columns(
+                    &mut block,
+                    &spec.columns,
+                    &target_dt_scales,
+                ) {
+                    if rejected.is_none() {
+                        rejected = Some((map_db_error_to_clickhouse_code(&e), e.to_string()));
+                    }
+                    rows_json = Vec::new();
+                    continue;
+                }
                 let mut row_objs = match block_to_json_rows(block, budget) {
                     Ok(objs) => objs,
                     Err(e) => {
@@ -4089,8 +4142,8 @@ fn handle_streaming_insert<RW: Read + Write>(
         }
     }
 
-    if let Some(msg) = rejected {
-        write_exception(io, CH_ERR_CORRUPTED_DATA, &msg)?;
+    if let Some((code, msg)) = rejected {
+        write_exception(io, code, &msg)?;
         io.flush()?;
         return Ok(true);
     }
@@ -4823,6 +4876,7 @@ struct DecodedBlock {
     num_columns: usize,
     num_rows: usize,
     columns: Vec<(String, Vec<JsonValue>)>,
+    column_types: Vec<Option<ChType>>,
     approx_bytes: usize,
 }
 
@@ -4973,6 +5027,7 @@ fn read_block_inner<R: Read>(
         budget.consume_bytes(16)?;
     }
     let mut columns = Vec::with_capacity(num_columns.min(256));
+    let mut column_types = Vec::with_capacity(num_columns.min(256));
 
     for _ in 0..num_columns {
         let col_name = read_ch_string(r, MAX_COLUMN_NAME_BYTES)?;
@@ -4995,14 +5050,16 @@ fn read_block_inner<R: Read>(
             ));
         }
 
-        let vals = if num_rows > 0 {
+        let (ch_ty, vals) = if num_rows > 0 {
             let ch_ty = ChType::parse(&col_type_str)?;
             read_column_state_prefix(r, &ch_ty)?;
-            read_column_data(r, &ch_ty, num_rows, budget)?
+            let vals = read_column_data(r, &ch_ty, num_rows, budget)?;
+            (Some(ch_ty), vals)
         } else {
-            Vec::new()
+            (None, Vec::new())
         };
         columns.push((col_name, vals));
+        column_types.push(ch_ty);
     }
 
     // UTF-8 is checked per value while decoding, but reported only once the whole block has
@@ -5020,6 +5077,7 @@ fn read_block_inner<R: Read>(
         num_columns,
         num_rows,
         columns,
+        column_types,
         approx_bytes,
     })
 }
@@ -5119,6 +5177,23 @@ pub fn encode_http_native_block_with_hints(
 /// Decode one or more concatenated ClickHouse HTTP `FORMAT Native` (`rev = 0`) binary columnar
 /// blocks into `(column_names, rows)` with full ClickHouse type & budget validation.
 pub fn decode_http_native_blocks(bytes: &[u8]) -> crate::error::Result<(Vec<String>, Vec<RowMap>)> {
+    decode_http_native_blocks_with_datetime_scales(bytes, &[], &[])
+}
+
+/// Decode one or more concatenated ClickHouse HTTP `FORMAT Native` (`rev = 0`) binary columnar
+/// blocks, scaling integer-typed wire columns (`UInt8..=UInt64`, `Int8..=Int64`, including
+/// `Nullable` / `LowCardinality` wrappers) targeting `DateTime` / `DateTime64(P)` custom-table
+/// columns by the target column's declared unit (`10^-P` seconds) into UTC epoch nanoseconds.
+///
+/// Columns already typed as `DateTime` / `DateTime64` on the wire are decoded by
+/// `read_column_data` and left untouched. Pass an empty `target_dt_scales` slice (for example,
+/// during replicated apply below `LEVEL_CLICKHOUSE_NATIVE_DATETIME_UNIT_SCALE`) to keep raw
+/// integers unscaled.
+pub(crate) fn decode_http_native_blocks_with_datetime_scales(
+    bytes: &[u8],
+    explicit_cols: &[String],
+    target_dt_scales: &[(String, u32)],
+) -> crate::error::Result<(Vec<String>, Vec<RowMap>)> {
     if bytes.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -5130,7 +5205,7 @@ pub fn decode_http_native_blocks(bytes: &[u8]) -> crate::error::Result<(Vec<Stri
 
     while (cursor.position() as usize) < bytes.len() {
         // Enforce a single cumulative query-wide element AND byte budget across ALL blocks!
-        let block = read_block_inner(&mut cursor, 0, true, &cfg, &mut budget).map_err(|e| {
+        let mut block = read_block_inner(&mut cursor, 0, true, &cfg, &mut budget).map_err(|e| {
             let msg = e.to_string();
             if msg.contains("exceeds budget") || msg.contains("exceeds remaining cap") {
                 DbError::PayloadTooLarge(format!(
@@ -5143,6 +5218,7 @@ pub fn decode_http_native_blocks(bytes: &[u8]) -> crate::error::Result<(Vec<Stri
         if block.num_columns == 0 && block.num_rows == 0 {
             continue;
         }
+        scale_block_epoch_integer_columns(&mut block, explicit_cols, target_dt_scales)?;
         if cols.is_empty() {
             cols = block.columns.iter().map(|(n, _)| n.clone()).collect();
         }
@@ -6356,6 +6432,204 @@ fn ch_civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = y + if m <= 2 { 1 } else { 0 };
     (y.clamp(i64::MIN as i128, i64::MAX as i128) as i64, m as u32, d as u32)
+}
+
+/// Format UTC epoch nanoseconds as `YYYY-MM-DD HH:MM:SS` (scale 0) or
+/// `YYYY-MM-DD HH:MM:SS.<frac>` (scale 1..=9), matching SQL text representation.
+pub(crate) fn format_ch_datetime_ns(ns: i64, scale: u32) -> String {
+    let scale = scale.min(9);
+    let secs = ns.div_euclid(1_000_000_000);
+    let subsec_ns = ns.rem_euclid(1_000_000_000) as u64;
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400) as u32;
+    let (y, m, d) = ch_civil_from_days(days);
+    let hh = secs_of_day / 3_600;
+    let mm = (secs_of_day % 3_600) / 60;
+    let ss = secs_of_day % 60;
+    if scale == 0 {
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+    } else {
+        let div = 10u64.pow(9 - scale);
+        let frac = subsec_ns / div;
+        let width = scale as usize;
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac:0width$}")
+    }
+}
+
+fn datetime_scale_for_ch_type(ty: &ChType) -> Option<u32> {
+    match ty {
+        ChType::DateTime | ChType::DateTimeTz(_) => Some(0),
+        ChType::DateTime64(scale) | ChType::DateTime64Tz(scale, _) => Some((*scale).min(9)),
+        ChType::Nullable(inner) | ChType::LowCardinality(inner) => {
+            datetime_scale_for_ch_type(inner)
+        }
+        _ => None,
+    }
+}
+
+/// Whether ClickHouse Native integer-to-DateTime/DateTime64 unit scaling is active on this
+/// thread. Requires both apply level `>= LEVEL_CLICKHOUSE_NATIVE_DATETIME_UNIT_SCALE` (so
+/// single-node and Multi-Raft stay consistent while `APPLY_LEVEL_MAX == 1`) and not being inside
+/// replicated apply below that level (including migration replay once `APPLY_LEVEL_MAX >= 2`).
+pub(crate) fn native_datetime_integer_unit_scale_active() -> bool {
+    !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_CLICKHOUSE_NATIVE_DATETIME_UNIT_SCALE,
+    ) && crate::cluster::apply_level::current_apply_level()
+        >= crate::cluster::apply_level::LEVEL_CLICKHOUSE_NATIVE_DATETIME_UNIT_SCALE
+}
+
+pub(crate) fn datetime_scale_for_custom_col_type(
+    ty: &crate::storage::custom_tables::CustomColType,
+) -> Option<u32> {
+    use crate::storage::custom_tables::CustomColType;
+    match ty {
+        CustomColType::DateTime(_) => Some(0),
+        CustomColType::DateTime64(p) | CustomColType::DateTime64Tz(p, _) => {
+            Some(u32::from(*p).min(9))
+        }
+        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
+            datetime_scale_for_custom_col_type(inner)
+        }
+        _ => None,
+    }
+}
+
+fn collect_ch_datetime_scales(sample_cols: &[(String, ChType)]) -> Vec<(String, u32)> {
+    sample_cols
+        .iter()
+        .filter_map(|(name, ty)| datetime_scale_for_ch_type(ty).map(|s| (name.clone(), s)))
+        .collect()
+}
+
+/// ClickHouse HTTP `JSONEachRow` / `JSON` text for an integer cell in a column declared
+/// `DateTime`, `DateTime('tz')`, `DateTime64(P)`, or `DateTime64(P, 'tz')` with `P < 9` (also
+/// inside any number of `Nullable(...)` / `LowCardinality(...)` wrappers): UTC
+/// `YYYY-MM-DD HH:MM:SS[.frac]`, matching SQL string literal inserts without changing the stored
+/// `Int64` nanosecond representation.
+///
+/// Leaves `DateTime64(9)` as integer nanoseconds and leaves non-`Int` cells (strings, nulls,
+/// floats, booleans) untouched.
+pub(crate) fn ch_datetime_json_text_cell(v: &JsonValue, col_type: &str) -> Option<String> {
+    let JsonValue::Int(ns) = *v else {
+        return None;
+    };
+    let mut ty = col_type.trim();
+    while let Some(inner) = strip_ascii_ci_wrapper(ty, "Nullable(")
+        .or_else(|| strip_ascii_ci_wrapper(ty, "LowCardinality("))
+    {
+        ty = inner.trim();
+    }
+    let parsed = crate::storage::custom_tables::CustomColType::parse_ch_type(ty).ok()?;
+    let scale = match parsed {
+        crate::storage::custom_tables::CustomColType::DateTime(_) => 0u32,
+        crate::storage::custom_tables::CustomColType::DateTime64(p)
+        | crate::storage::custom_tables::CustomColType::DateTime64Tz(p, _)
+            if p < 9 =>
+        {
+            u32::from(p)
+        }
+        _ => return None,
+    };
+    Some(format_ch_datetime_ns(ns, scale))
+}
+
+fn is_ch_integer_type(ty: &ChType) -> bool {
+    match ty {
+        ChType::UInt8
+        | ChType::UInt16
+        | ChType::UInt32
+        | ChType::UInt64
+        | ChType::Int8
+        | ChType::Int16
+        | ChType::Int32
+        | ChType::Int64 => true,
+        ChType::Nullable(inner) | ChType::LowCardinality(inner) => is_ch_integer_type(inner),
+        _ => false,
+    }
+}
+
+fn resolve_block_col_name<'a>(
+    block_cols: &'a [String],
+    idx: usize,
+    explicit_cols: &'a [String],
+) -> &'a str {
+    let dc = block_cols[idx].as_str();
+    if explicit_cols.is_empty() || block_cols == explicit_cols {
+        return dc;
+    }
+    let all_match_by_name = block_cols
+        .iter()
+        .all(|c| explicit_cols.iter().any(|ec| ec.eq_ignore_ascii_case(c)));
+    if all_match_by_name {
+        explicit_cols
+            .iter()
+            .find(|ec| ec.eq_ignore_ascii_case(dc))
+            .map(String::as_str)
+            .unwrap_or(dc)
+    } else if block_cols.len() == explicit_cols.len() {
+        explicit_cols[idx].as_str()
+    } else {
+        dc
+    }
+}
+
+/// Scale integer-typed wire columns targeting `DateTime` / `DateTime64(P)` columns by the target
+/// column's declared unit (`10^-P` seconds) into UTC epoch nanoseconds. Columns already typed as
+/// `DateTime` / `DateTime64` on the wire were decoded by `read_column_data` and are untouched.
+/// Out-of-range integer values return an error instead of saturating to `i64::MAX` / `i64::MIN`.
+fn scale_block_epoch_integer_columns(
+    block: &mut DecodedBlock,
+    explicit_cols: &[String],
+    target_dt_scales: &[(String, u32)],
+) -> crate::error::Result<()> {
+    if block.num_rows == 0 || target_dt_scales.is_empty() {
+        return Ok(());
+    }
+    let block_cols: Vec<String> = block.columns.iter().map(|(n, _)| n.clone()).collect();
+    for (idx, (_, vals)) in block.columns.iter_mut().enumerate() {
+        let Some(Some(wire_ty)) = block.column_types.get(idx) else {
+            continue;
+        };
+        if !is_ch_integer_type(wire_ty) {
+            continue;
+        }
+        let target_name = resolve_block_col_name(&block_cols, idx, explicit_cols);
+        let Some((_, scale)) = target_dt_scales
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(target_name))
+        else {
+            continue;
+        };
+        if *scale >= 9 {
+            continue;
+        }
+        for v in vals.iter_mut() {
+            match v {
+                JsonValue::Int(raw) => {
+                    *v = JsonValue::Int(checked_ticks_to_nanos(*raw, *scale, target_name)?);
+                }
+                JsonValue::String(s) if s.parse::<u128>().is_ok() => {
+                    return Err(DbError::InvalidArgument(format!(
+                        "integer timestamp {s} in column '{target_name}' overflows DateTime64({scale}) nanosecond range"
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn checked_ticks_to_nanos(ticks: i64, scale: u32, col_name: &str) -> crate::error::Result<i64> {
+    if scale >= 9 {
+        return Ok(ticks);
+    }
+    let mult = 10i64.pow(9 - scale);
+    ticks.checked_mul(mult).ok_or_else(|| {
+        DbError::InvalidArgument(format!(
+            "integer timestamp {ticks} in column '{col_name}' overflows DateTime64({scale}) nanosecond range"
+        ))
+    })
 }
 
 fn ticks_to_nanos(ticks: i64, scale: u32) -> i64 {
@@ -8549,5 +8823,323 @@ mod tests {
         assert_eq!(reached, 1, "an insert without lww_scope reaches the handler");
         let (_, message) = exception(&output);
         assert!(!message.contains("lww_scope"), "{message}");
+    }
+
+    #[test]
+    fn zoned_datetime_native_wire_and_epoch_scaling() {
+        use crate::storage::custom_tables::CustomColType;
+
+        // UTC zone is preserved on the Native wire (zero offset), while non-UTC zones are
+        // stripped to unzoned DateTime / DateTime64(P) so clients encode/decode UTC ticks
+        // matching SQL INSERT, HTTP, and PGwire (including inside nested wrappers).
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime(Some("UTC".into()))).to_wire_name(),
+            "DateTime('UTC')"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime(Some("America/New_York".into())))
+                .to_wire_name(),
+            "DateTime"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime64Tz(3, "UTC".into()))
+                .to_wire_name(),
+            "DateTime64(3, 'UTC')"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::DateTime64Tz(
+                3,
+                "America/New_York".into()
+            ))
+            .to_wire_name(),
+            "DateTime64(3)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Array(Box::new(
+                CustomColType::DateTime64Tz(3, "America/New_York".into())
+            )))
+            .to_wire_name(),
+            "Array(DateTime64(3))"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Tuple(vec![CustomColType::DateTime(
+                Some("America/New_York".into())
+            )]))
+            .to_wire_name(),
+            "Tuple(DateTime)"
+        );
+        assert_eq!(
+            custom_col_type_to_ch_type(&CustomColType::Map(
+                Box::new(CustomColType::String),
+                Box::new(CustomColType::DateTime64Tz(6, "Europe/Paris".into()))
+            ))
+            .to_wire_name(),
+            "Map(String, DateTime64(6))"
+        );
+        assert_eq!(
+            ChType::parse("DateTime64(3, 'America/New_York')")
+                .unwrap()
+                .to_wire_name(),
+            "DateTime64(3)"
+        );
+        assert_eq!(
+            ChType::parse("DateTime('America/New_York')")
+                .unwrap()
+                .to_wire_name(),
+            "DateTime"
+        );
+
+        // Read-time HTTP JSON formatter matches SQL wall-clock literals across positive,
+        // near-epoch, and pre-epoch timestamps for P < 9, leaving DateTime64(9) as integer ns.
+        let cases = [
+            (1_797_597_296_789_000_000i64, 3u32, "2026-12-18 12:34:56.789"),
+            (1_797_597_296_000_000_000i64, 0u32, "2026-12-18 12:34:56"),
+            (1_123_456_000i64, 6u32, "1970-01-01 00:00:01.123456"),
+            (-500_000_000i64, 3u32, "1969-12-31 23:59:59.500"),
+            (1_500_000_000i64, 9u32, "1970-01-01 00:00:01.500000000"),
+        ];
+        for (ns, scale, expected) in cases {
+            let formatted = format_ch_datetime_ns(ns, scale);
+            assert_eq!(formatted, expected, "ns={ns} scale={scale}");
+            assert_eq!(parse_iso8601_to_ns(&formatted), Some(ns), "roundtrip {expected}");
+        }
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_789_000_000),
+                "DateTime64(3, 'America/New_York')"
+            )
+            .as_deref(),
+            Some("2026-12-18 12:34:56.789")
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_000_000_000),
+                "Nullable(DateTime('UTC'))"
+            )
+            .as_deref(),
+            Some("2026-12-18 12:34:56")
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::Int(1_797_597_296_789_123_456),
+                "DateTime64(9)"
+            ),
+            None
+        );
+        assert_eq!(
+            ch_datetime_json_text_cell(
+                &JsonValue::String("2026-12-18 12:34:56.789".into()),
+                "DateTime64(3)"
+            ),
+            None
+        );
+        assert_eq!(ch_datetime_json_text_cell(&JsonValue::Null, "DateTime"), None);
+
+        // HTTP FORMAT Native block with epoch-integer wire types scales by target declared unit,
+        // leaves DateTime/DateTime64 wire columns un-doubled, honors explicit_cols remapping, and
+        // preserves raw integers when target_dt_scales is empty (apply level < 2).
+        let mut blk = Vec::new();
+        write_varint(&mut blk, 6).unwrap(); // ncols
+        write_varint(&mut blk, 1).unwrap(); // nrows
+        write_ch_string(&mut blk, "s_u32").unwrap();
+        write_ch_string(&mut blk, "UInt32").unwrap();
+        blk.extend_from_slice(&1_797_597_296u32.to_le_bytes());
+        write_ch_string(&mut blk, "ms_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789i64.to_le_bytes());
+        write_ch_string(&mut blk, "us_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789_123i64.to_le_bytes());
+        write_ch_string(&mut blk, "ns_i64").unwrap();
+        write_ch_string(&mut blk, "Int64").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789_123_456i64.to_le_bytes());
+        write_ch_string(&mut blk, "dt_wire").unwrap();
+        write_ch_string(&mut blk, "DateTime('UTC')").unwrap();
+        blk.extend_from_slice(&1_797_597_296u32.to_le_bytes());
+        write_ch_string(&mut blk, "dt64_wire").unwrap();
+        write_ch_string(&mut blk, "DateTime64(3, 'America/New_York')").unwrap();
+        blk.extend_from_slice(&1_797_597_296_789i64.to_le_bytes());
+
+        // Empty target_dt_scales (apply level 1 / unstamped replay): raw integers untouched.
+        let (_, unscaled) = decode_http_native_blocks_with_datetime_scales(&blk, &[], &[]).unwrap();
+        assert_eq!(unscaled[0].get("s_u32"), Some(&JsonValue::Int(1_797_597_296)));
+        assert_eq!(
+            unscaled[0].get("ms_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789))
+        );
+        assert_eq!(
+            unscaled[0].get("dt_wire"),
+            Some(&JsonValue::Int(1_797_597_296_000_000_000))
+        );
+        assert_eq!(
+            unscaled[0].get("dt64_wire"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
+
+        // With declared target column scales: epoch integers scaled by unit, DateTime* not doubled.
+        let target_scales = vec![
+            ("s_u32".to_string(), 0u32),
+            ("ms_i64".to_string(), 3u32),
+            ("us_i64".to_string(), 6u32),
+            ("ns_i64".to_string(), 9u32),
+            ("dt_wire".to_string(), 0u32),
+            ("dt64_wire".to_string(), 3u32),
+        ];
+        let (_, scaled) =
+            decode_http_native_blocks_with_datetime_scales(&blk, &[], &target_scales).unwrap();
+        assert_eq!(
+            scaled[0].get("s_u32"),
+            Some(&JsonValue::Int(1_797_597_296_000_000_000))
+        );
+        assert_eq!(
+            scaled[0].get("ms_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
+        assert_eq!(
+            scaled[0].get("us_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789_123_000))
+        );
+        assert_eq!(
+            scaled[0].get("ns_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789_123_456))
+        );
+        assert_eq!(
+            scaled[0].get("dt_wire"),
+            Some(&JsonValue::Int(1_797_597_296_000_000_000))
+        );
+        assert_eq!(
+            scaled[0].get("dt64_wire"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
+
+        // Explicit column remapping scales using the target column's declared unit.
+        let explicit = vec![
+            "t_s".to_string(),
+            "t_ms".to_string(),
+            "t_us".to_string(),
+            "t_ns".to_string(),
+            "t_dt".to_string(),
+            "t_dt64".to_string(),
+        ];
+        let remap_scales = vec![
+            ("t_s".to_string(), 0u32),
+            ("t_ms".to_string(), 3u32),
+            ("t_us".to_string(), 6u32),
+            ("t_ns".to_string(), 9u32),
+            ("t_dt".to_string(), 0u32),
+            ("t_dt64".to_string(), 3u32),
+        ];
+        let (_, remapped) =
+            decode_http_native_blocks_with_datetime_scales(&blk, &explicit, &remap_scales)
+                .unwrap();
+        assert_eq!(
+            remapped[0].get("s_u32"),
+            Some(&JsonValue::Int(1_797_597_296_000_000_000))
+        );
+        assert_eq!(
+            remapped[0].get("ms_i64"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
+
+        // Apply-level gate is inactive on default single-node (APPLY_LEVEL_MAX = 1) and level 1,
+        // and active only inside apply level >= LEVEL_CLICKHOUSE_NATIVE_DATETIME_UNIT_SCALE.
+        assert!(!native_datetime_integer_unit_scale_active());
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert!(!native_datetime_integer_unit_scale_active());
+        }
+        {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_CLICKHOUSE_NATIVE_DATETIME_UNIT_SCALE,
+            );
+            assert!(native_datetime_integer_unit_scale_active());
+        }
+
+        // Out-of-range integer values are refused instead of saturating to i64::MAX / i64::MIN.
+        let mut overflow_blk = Vec::new();
+        write_varint(&mut overflow_blk, 1).unwrap();
+        write_varint(&mut overflow_blk, 1).unwrap();
+        write_ch_string(&mut overflow_blk, "ts_ms").unwrap();
+        write_ch_string(&mut overflow_blk, "Int64").unwrap();
+        overflow_blk.extend_from_slice(&1_797_597_296_789_000_000i64.to_le_bytes());
+        let ms_scale = vec![("ts_ms".to_string(), 3u32)];
+        // Unscaled (empty target_dt_scales): preserved unchanged as on dev.
+        let (_, raw_ns) =
+            decode_http_native_blocks_with_datetime_scales(&overflow_blk, &[], &[]).unwrap();
+        assert_eq!(
+            raw_ns[0].get("ts_ms"),
+            Some(&JsonValue::Int(1_797_597_296_789_000_000))
+        );
+        // Scaled (level 2): refused with InvalidArgument instead of saturating to i64::MAX.
+        let err = decode_http_native_blocks_with_datetime_scales(&overflow_blk, &[], &ms_scale)
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::InvalidArgument(ref m) if m.contains("overflows DateTime64(3)")),
+            "unexpected overflow error: {err:?}"
+        );
+
+        let mut neg_overflow_blk = Vec::new();
+        write_varint(&mut neg_overflow_blk, 1).unwrap();
+        write_varint(&mut neg_overflow_blk, 1).unwrap();
+        write_ch_string(&mut neg_overflow_blk, "ts_ms").unwrap();
+        write_ch_string(&mut neg_overflow_blk, "Int64").unwrap();
+        neg_overflow_blk.extend_from_slice(&i64::MIN.to_le_bytes());
+        let err = decode_http_native_blocks_with_datetime_scales(&neg_overflow_blk, &[], &ms_scale)
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::InvalidArgument(ref m) if m.contains("overflows DateTime64(3)")),
+            "unexpected negative overflow error: {err:?}"
+        );
+
+        let mut u64_overflow_blk = Vec::new();
+        write_varint(&mut u64_overflow_blk, 1).unwrap();
+        write_varint(&mut u64_overflow_blk, 1).unwrap();
+        write_ch_string(&mut u64_overflow_blk, "ts_ms").unwrap();
+        write_ch_string(&mut u64_overflow_blk, "UInt64").unwrap();
+        u64_overflow_blk.extend_from_slice(&(i64::MAX as u64 + 1).to_le_bytes());
+        let err = decode_http_native_blocks_with_datetime_scales(&u64_overflow_blk, &[], &ms_scale)
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::InvalidArgument(ref m) if m.contains("overflows DateTime64(3)")),
+            "unexpected UInt64 overflow error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_local_handler_datetime_scaling_only_custom_tables_at_level_2() {
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_ch_dt_scale_gate_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE dt_custom (id Int32, ts DateTime64(3)) ENGINE = MergeTree() ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "CREATE DICTIONARY dt_dict (k UInt64, ts DateTime64(6)) PRIMARY KEY k LAYOUT(HASHED())",
+        )
+        .unwrap();
+        let handler = LocalDbClickHouseHandler::new(db.clone());
+        assert!(!handler.should_scale_native_datetime_integers("dt_custom"));
+        assert!(!handler.should_scale_native_datetime_integers("dt_dict"));
+        assert!(!handler.should_scale_native_datetime_integers("spans"));
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            assert!(!handler.should_scale_native_datetime_integers("dt_custom"));
+        }
+        {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_CLICKHOUSE_NATIVE_DATETIME_UNIT_SCALE,
+            );
+            assert!(handler.should_scale_native_datetime_integers("dt_custom"));
+            assert!(!handler.should_scale_native_datetime_integers("dt_dict"));
+            assert!(!handler.should_scale_native_datetime_integers("spans"));
+        }
+        drop(handler);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2713,6 +2713,10 @@ impl ClickHouseTcpHandler for OidcAwareClickHouseHandler {
     ) -> Result<usize> {
         self.inner.execute_insert(table, rows, principal)
     }
+
+    fn should_scale_native_datetime_integers(&self, table: &str) -> bool {
+        self.inner.should_scale_native_datetime_integers(table)
+    }
 }
 
 /// Default global concurrent PGwire frame allocation budget (64 MiB) across all coordinator sessions.

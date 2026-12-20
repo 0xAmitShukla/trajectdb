@@ -287,6 +287,8 @@ mod e2e_v190_post_quantum_proofs;
 mod e2e_v190_robotics_voice_mcap;
 #[path = "e2e_v190_streaming_alerts.rs"]
 mod e2e_v190_streaming_alerts;
+#[path = "e2e_zoned_datetime64_sql_native_parity.rs"]
+mod e2e_zoned_datetime64_sql_native_parity;
 #[path = "merkle_dedup.rs"]
 mod merkle_dedup;
 #[path = "no_silent_skip_lint.rs"]
