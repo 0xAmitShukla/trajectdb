@@ -9517,6 +9517,7 @@ impl ShardRaftGroup {
                     | "/api/v1/flight/query"
                     | "/api/v1/arrow/query"
                     | "/api/v1/internal/shuffle"
+                    | "/api/v1/internal/dremel/query"
             );
         if req_read_only && !is_safe_method && !is_sql_post {
             return Err(DbError::PermissionDenied(
@@ -9741,7 +9742,9 @@ impl ShardRaftGroup {
                 || path == "/v1/config"
                 || path == "/v1/namespaces"
                 || path.starts_with("/v1/namespaces/")
-                || (method == "POST" && path == "/api/v1/internal/shuffle");
+                || (method == "POST"
+                    && (path == "/api/v1/internal/shuffle"
+                        || path == "/api/v1/internal/dremel/query"));
             let is_ingest_write = (method == "POST"
                 && (matches!(
                     path,
@@ -33117,6 +33120,7 @@ mod tests {
             "/api/v1/flight/query",
             "/api/v1/arrow/query",
             "/api/v1/internal/shuffle",
+            "/api/v1/internal/dremel/query",
         ];
 
         let dir = temp_dir("router_write_route_grants");

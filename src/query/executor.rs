@@ -21221,7 +21221,10 @@ fn substitute_expr_columns(
             // Inside aggregate functions (e.g. `HAVING SUM(x) > 30` with `SELECT SUM(x) AS x`),
             // arguments always bind to input columns from `FROM`, NEVER shadowed outer SELECT aliases!
             let up = name.to_ascii_uppercase();
-            let arg_skip = if is_known_agg_function(&up) || is_mv_state_function(&up) {
+            let arg_skip = if is_known_agg_function(&up)
+                || is_mv_state_function(&up)
+                || is_internal_dremel_agg_function(&up)
+            {
                 None
             } else {
                 skip_aliases
@@ -43601,7 +43604,7 @@ fn is_known_scalar_function(name: &str) -> bool {
     )
 }
 
-fn is_known_agg_function(name: &str) -> bool {
+pub(crate) fn is_known_agg_function(name: &str) -> bool {
     matches!(
         name,
         "COUNT"
@@ -43786,7 +43789,7 @@ fn is_known_agg_function(name: &str) -> bool {
     )
 }
 
-fn is_mv_state_function(name: &str) -> bool {
+pub(crate) fn is_mv_state_function(name: &str) -> bool {
     matches!(
         name,
         "COUNTSTATE"
@@ -43830,6 +43833,37 @@ fn is_mv_state_function(name: &str) -> bool {
             | "ARGMINIFSTATE"
             | "ARGMINSTATEIF"
     )
+}
+
+pub(crate) fn is_internal_dremel_agg_function(name: &str) -> bool {
+    matches!(name, "__MV_STATE_MERGE__")
+}
+
+thread_local! {
+    static ALLOW_INTERNAL_DREMEL_AGGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn internal_dremel_aggs_allowed() -> bool {
+    ALLOW_INTERNAL_DREMEL_AGGS.with(std::cell::Cell::get)
+}
+
+/// Temporarily allow internal coordinator-to-shard Dremel leaf aggregates (such as
+/// `__MV_STATE_MERGE__`) on the current thread while executing an internal shard TDBR RPC.
+/// Direct client queries always run with this flag `false` and fail closed with HTTP 400.
+pub(crate) fn with_internal_dremel_aggs_allowed<T>(allow: bool, f: impl FnOnce() -> T) -> T {
+    struct ResetGuard(bool);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            ALLOW_INTERNAL_DREMEL_AGGS.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ALLOW_INTERNAL_DREMEL_AGGS.with(|c| {
+        let old = c.get();
+        c.set(allow);
+        old
+    });
+    let _guard = ResetGuard(prev);
+    f()
 }
 
 fn is_known_window_function(name: &str) -> bool {
@@ -44049,7 +44083,10 @@ fn validate_ttl_where_functions_rec(expr: &Expr) -> Result<()> {
                     "TTL DELETE WHERE does not support dictionary function '{name}'"
                 )));
             }
-            if is_known_agg_function(&up) || is_mv_state_function(&up) {
+            if is_known_agg_function(&up)
+                || is_mv_state_function(&up)
+                || is_internal_dremel_agg_function(&up)
+            {
                 return Err(DbError::InvalidArgument(format!(
                     "TTL DELETE WHERE does not support aggregate function '{name}'"
                 )));
@@ -44145,6 +44182,7 @@ fn validate_expr_functions_depth(
         Expr::Function { name, args } => {
             let known = is_known_scalar_function(name)
                 || is_known_agg_function(name)
+                || (internal_dremel_aggs_allowed() && is_internal_dremel_agg_function(name))
                 || (allow_mv_state && is_mv_state_function(name));
             if !known {
                 return Err(DbError::QueryExec(format!("unknown SQL function {name}")));
@@ -44460,7 +44498,10 @@ fn validate_no_agg_or_window_in_where(expr: &Expr, depth: usize) -> Result<()> {
         ))),
         Expr::Function { name, args } => {
             let up = name.to_ascii_uppercase();
-            if is_known_agg_function(&up) || is_mv_state_function(&up) {
+            if is_known_agg_function(&up)
+                || is_mv_state_function(&up)
+                || is_internal_dremel_agg_function(&up)
+            {
                 return Err(DbError::InvalidArgument(format!(
                     "aggregate function {name} is not allowed in WHERE clause (use HAVING instead)"
                 )));
@@ -46997,6 +47038,7 @@ fn expr_contains_agg(expr: &Expr) -> bool {
         Expr::Function { name, args } => {
             is_known_agg_function(name)
                 || is_mv_state_function(name)
+                || is_internal_dremel_agg_function(name)
                 || args.iter().any(expr_contains_agg)
         }
         Expr::Binary { left, right, .. } => expr_contains_agg(left) || expr_contains_agg(right),
@@ -48212,6 +48254,7 @@ fn rewrite_general_spill_expr(
                     // in-memory `eval_agg_expr` instead of silently returning NULL!
                     if is_known_agg_function(&up)
                         || is_mv_state_function(&up)
+                        || is_internal_dremel_agg_function(&up)
                         || matches!(up.as_str(), "MEAN" | "ANY_VALUE" | "ARRAYJOIN")
                     {
                         return None;
@@ -50633,6 +50676,250 @@ fn eval_agg_expr(
                 m.insert("__ch_state__".into(), JsonValue::String("quantileVals".into()));
                 m.insert("vals".into(), JsonValue::Array(vals));
                 Ok(JsonValue::Object(m))
+            }
+            "__MV_STATE_MERGE__" => {
+                // Internal distributed Dremel leaf for `*Merge` / `*IfMerge` / `*MergeIf`
+                // combinators: merges per-shard MV `AggregateState`s (or inline `__ch_state__`
+                // objects / plain scalar fallbacks) into a single wire-serializable partial state
+                // for cross-shard reduction on the coordinator.
+                // Signature: `__MV_STATE_MERGE__(merge_fn_lit, col_expr [, cond_expr])`.
+                if args.len() < 2 {
+                    return Ok(JsonValue::Null);
+                }
+                let merge_fn = match &args[0] {
+                    Expr::Literal(Literal::Str(s)) => s.to_ascii_uppercase(),
+                    _ => return Ok(JsonValue::Null),
+                };
+                let col_arg = &args[1];
+                let filtered_group: Vec<&RowMap> = if let Some(cond) = args.get(2) {
+                    group
+                        .iter()
+                        .copied()
+                        .filter(|r| eval_bool(cond, r, ctx))
+                        .collect()
+                } else {
+                    group.to_vec()
+                };
+                let group = filtered_group.as_slice();
+                if group.is_empty() {
+                    return Ok(JsonValue::Null);
+                }
+                let state_col_name = match col_arg {
+                    Expr::Column(c) => Some(c.rsplit('.').next().unwrap_or(c).to_string()),
+                    _ => None,
+                };
+                // 1. Incremental MV target table partial states (`__mv_state__<col>`).
+                if let Some(ref cname) = state_col_name {
+                    let state_key = format!("__mv_state__{cname}");
+                    let mut states: Vec<AggregateState> = Vec::new();
+                    for r in group {
+                        if let Some(sv) = r.get(&state_key)
+                            && let Ok(st) = AggregateState::from_json(sv)
+                        {
+                            states.push(st);
+                        }
+                    }
+                    if !states.is_empty() {
+                        let merged = merge_states(&states)?;
+                        let mut m = BTreeMap::new();
+                        m.insert("__tdb_mv_state__".into(), merged.to_json());
+                        return Ok(JsonValue::Object(m));
+                    }
+                }
+                // 2. Inline subquery `__ch_state__` objects.
+                let cell_vals: Vec<JsonValue> =
+                    group.iter().map(|r| eval_expr(col_arg, r, ctx)).collect();
+                if cell_vals.iter().any(|v| {
+                    matches!(v, JsonValue::Object(m) if m.contains_key("__ch_state__"))
+                }) {
+                    match merge_fn.as_str() {
+                        "ARGMAXMERGE" | "ARG_MAX_MERGE" | "ARGMAXIFMERGE"
+                        | "ARGMINMERGE" | "ARG_MIN_MERGE" | "ARGMINIFMERGE" => {
+                            let want_max = merge_fn.contains("MAX");
+                            let mut best_key: Option<JsonValue> = None;
+                            let mut best_val = JsonValue::Null;
+                            for v in cell_vals {
+                                if let JsonValue::Object(m) = v {
+                                    let k = m.get("key").cloned().unwrap_or(JsonValue::Null);
+                                    if matches!(k, JsonValue::Null) {
+                                        continue;
+                                    }
+                                    let val = m.get("val").cloned().unwrap_or(JsonValue::Null);
+                                    let take = match &best_key {
+                                        None => true,
+                                        Some(bk) => {
+                                            let ord = compare_json_total(&k, bk);
+                                            if want_max {
+                                                ord == Ordering::Greater
+                                            } else {
+                                                ord == Ordering::Less
+                                            }
+                                        }
+                                    };
+                                    if take {
+                                        best_key = Some(k);
+                                        best_val = val;
+                                    }
+                                }
+                            }
+                            let mut out = BTreeMap::new();
+                            out.insert(
+                                "__ch_state__".into(),
+                                JsonValue::String(
+                                    if want_max { "argMax" } else { "argMin" }.into(),
+                                ),
+                            );
+                            out.insert("val".into(), best_val);
+                            out.insert("key".into(), best_key.unwrap_or(JsonValue::Null));
+                            return Ok(JsonValue::Object(out));
+                        }
+                        "UNIQMERGE" | "UNIQIFMERGE" | "UNIQEXACTMERGE"
+                        | "UNIQEXACTIFMERGE" => {
+                            let mut seen: HashSet<TypedGroupKey> = HashSet::new();
+                            let mut vals: Vec<JsonValue> = Vec::new();
+                            for v in cell_vals {
+                                if let JsonValue::Object(m) = v
+                                    && let Some(JsonValue::Array(items)) = m.get("items")
+                                {
+                                    for it in items {
+                                        if seen.insert(to_group_key(it)) {
+                                            vals.push(it.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            let mut out = BTreeMap::new();
+                            out.insert(
+                                "__ch_state__".into(),
+                                JsonValue::String("uniqSet".into()),
+                            );
+                            out.insert("items".into(), JsonValue::Array(vals));
+                            return Ok(JsonValue::Object(out));
+                        }
+                        "AVGMERGE" | "AVGIFMERGE" => {
+                            let mut sum = 0.0f64;
+                            let mut cnt = 0i64;
+                            for v in cell_vals {
+                                if let JsonValue::Object(m) = v {
+                                    sum += m.get("sum").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                    cnt += m.get("cnt").and_then(|x| x.as_i64()).unwrap_or(0);
+                                }
+                            }
+                            let mut out = BTreeMap::new();
+                            out.insert("__ch_state__".into(), JsonValue::String("avg".into()));
+                            out.insert("sum".into(), JsonValue::Float(sum));
+                            out.insert("cnt".into(), JsonValue::Int(cnt));
+                            return Ok(JsonValue::Object(out));
+                        }
+                        "QUANTILEMERGE" | "QUANTILESMERGE" | "QUANTILETDIGESTMERGE"
+                        | "QUANTILESTDIGESTMERGE" | "QUANTILEEXACTMERGE"
+                        | "QUANTILESEXACTMERGE" | "QUANTILEIFMERGE"
+                        | "QUANTILEEXACTIFMERGE" => {
+                            let mut all_vals: Vec<JsonValue> = Vec::new();
+                            for v in cell_vals {
+                                if let JsonValue::Object(m) = v
+                                    && let Some(JsonValue::Array(vals)) = m.get("vals")
+                                {
+                                    for x in vals {
+                                        if let Some(f) = x.as_f64() {
+                                            all_vals.push(JsonValue::Float(f));
+                                        }
+                                    }
+                                }
+                            }
+                            let mut out = BTreeMap::new();
+                            out.insert(
+                                "__ch_state__".into(),
+                                JsonValue::String("quantileVals".into()),
+                            );
+                            out.insert("vals".into(), JsonValue::Array(all_vals));
+                            return Ok(JsonValue::Object(out));
+                        }
+                        _ => {}
+                    }
+                }
+                // 3. Fallback when querying finalized scalar columns via `*Merge`.
+                match merge_fn.as_str() {
+                    "COUNTMERGE" | "COUNTIFMERGE" | "COUNTMERGEIF" | "UNIQMERGE"
+                    | "UNIQIFMERGE" | "UNIQEXACTMERGE" | "UNIQEXACTIFMERGE" => {
+                        let total: i64 = cell_vals.iter().filter_map(|v| v.as_i64()).sum();
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "__tdb_scalar_merge__".into(),
+                            JsonValue::String("int_sum".into()),
+                        );
+                        m.insert("v".into(), JsonValue::Int(total));
+                        Ok(JsonValue::Object(m))
+                    }
+                    "SUMMERGE" | "SUMIFMERGE" | "SUMMERGEIF" => {
+                        let mut st = crate::storage::materialized_views::SumState::default();
+                        for v in &cell_vals {
+                            if let Some(f) = v.as_f64() {
+                                st.add(f);
+                            }
+                        }
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "__tdb_mv_state__".into(),
+                            AggregateState::Sum(st).to_json(),
+                        );
+                        Ok(JsonValue::Object(m))
+                    }
+                    "AVGMERGE" | "AVGIFMERGE" => {
+                        let mut st = crate::storage::materialized_views::AvgState::default();
+                        for v in &cell_vals {
+                            if let Some(f) = v.as_f64() {
+                                st.add(f);
+                            }
+                        }
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "__tdb_mv_state__".into(),
+                            AggregateState::Avg(st).to_json(),
+                        );
+                        Ok(JsonValue::Object(m))
+                    }
+                    "MINMERGE" | "MINIFMERGE" | "ARGMINMERGE" | "ARG_MIN_MERGE"
+                    | "ARGMINIFMERGE" => {
+                        let best = cell_vals
+                            .into_iter()
+                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .min_by(compare_json_total)
+                            .unwrap_or(JsonValue::Null);
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "__tdb_scalar_merge__".into(),
+                            JsonValue::String("min".into()),
+                        );
+                        m.insert("v".into(), best);
+                        Ok(JsonValue::Object(m))
+                    }
+                    "MAXMERGE" | "MAXIFMERGE" | "ARGMAXMERGE" | "ARG_MAX_MERGE"
+                    | "ARGMAXIFMERGE" => {
+                        let best = cell_vals
+                            .into_iter()
+                            .filter(|v| !matches!(v, JsonValue::Null))
+                            .max_by(compare_json_total)
+                            .unwrap_or(JsonValue::Null);
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "__tdb_scalar_merge__".into(),
+                            JsonValue::String("max".into()),
+                        );
+                        m.insert("v".into(), best);
+                        Ok(JsonValue::Object(m))
+                    }
+                    _ => {
+                        let first = cell_vals.into_iter().next().unwrap_or(JsonValue::Null);
+                        let mut m = BTreeMap::new();
+                        m.insert(
+                            "__tdb_scalar_merge__".into(),
+                            JsonValue::String("first".into()),
+                        );
+                        m.insert("v".into(), first);
+                        Ok(JsonValue::Object(m))
+                    }
+                }
             }
             "COUNTMERGE"
             | "COUNTIFMERGE"
@@ -53551,7 +53838,7 @@ fn try_eval_scores_fast_agg(
                     }
                     _ => {
                         // Scalar wrapper around aggregate (e.g. `ROUND(avg(value_num), 2)`, `COALESCE(...)`)
-                        if is_known_agg_function(name) {
+                        if is_known_agg_function(name) || is_internal_dremel_agg_function(name) {
                             return None;
                         }
                         let mut new_args = Vec::with_capacity(args.len());
@@ -54510,7 +54797,9 @@ fn try_custom_table_fast_agg(
                 target_type: target_type.clone(),
             }),
             Expr::Function { name, args }
-                if !is_known_agg_function(name) && !is_mv_state_function(name) =>
+                if !is_known_agg_function(name)
+                    && !is_mv_state_function(name)
+                    && !is_internal_dremel_agg_function(name) =>
             {
                 let mut nargs = Vec::with_capacity(args.len());
                 for a in args {
@@ -54761,7 +55050,9 @@ fn try_custom_table_fast_agg(
                 list: list.clone(),
             }),
             Expr::Function { name, args }
-                if !is_known_agg_function(name) && !is_mv_state_function(name) =>
+                if !is_known_agg_function(name)
+                    && !is_mv_state_function(name)
+                    && !is_internal_dremel_agg_function(name) =>
             {
                 let mut nargs = Vec::with_capacity(args.len());
                 for a in args {
@@ -76575,7 +76866,7 @@ fn try_vectorized_span_aggregation(
             }
             // Any known aggregate not compiled as a vectorized leaf must fall back to the
             // full general aggregate evaluator (`eval_agg_expr`) — never treat as scalar!
-            if is_known_agg_function(name) {
+            if is_known_agg_function(name) || is_internal_dremel_agg_function(name) {
                 return None;
             }
             // Scalar post-aggregate function (COALESCE, ROUND, ABS, IF, NULLIF, etc.)

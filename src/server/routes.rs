@@ -471,6 +471,49 @@ pub(crate) fn handle_request_with_policy(
     resp
 }
 
+/// Enforce authentication on `POST /api/v1/internal/dremel/query` in both the production HTTP
+/// listener path (`handle_request_auth_then_decompress`) and direct test helpers.
+///
+/// - Requires `X-TrajectDB-Internal-Dremel: 1` (stripped at the HTTP listener edge on non-loopback
+///   unauthenticated peers without a valid cluster peer token or mTLS).
+/// - When `--raft-peer-token` is configured, requires a matching constant-time
+///   `X-TrajectDB-Cluster-Token` header.
+/// - When no `--raft-peer-token` is configured, requires an admin principal (`principal.is_admin`),
+///   refusing any non-admin role even over loopback or same-CA mTLS.
+pub(crate) fn enforce_internal_dremel_auth(
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    policy: &crate::server::http::HttpSecurityPolicy,
+) -> Option<HttpResponse> {
+    if req.method != "POST" || req.path.trim_end_matches('/') != "/api/v1/internal/dremel/query" {
+        return None;
+    }
+    let has_internal_hdr = req
+        .headers
+        .get("x-trajectdb-internal-dremel")
+        .is_some_and(|v| v.trim() == "1");
+    if !has_internal_hdr {
+        return Some(HttpResponse::error_json(
+            403,
+            "forbidden: internal coordinator authentication required (configure --raft-peer-token for multi-host clusters)",
+        ));
+    }
+    let peer_authed = crate::server::http::internal_dremel_peer_authenticated(req, policy);
+    if policy.internal_peer_token.is_some() && !peer_authed {
+        return Some(HttpResponse::error_json(
+            403,
+            "forbidden: valid cluster peer token required for /api/v1/internal/dremel/query",
+        ));
+    }
+    if !peer_authed && !principal.is_admin {
+        return Some(HttpResponse::error_json(
+            403,
+            "forbidden: admin role or cluster peer authentication required for /api/v1/internal/dremel/query",
+        ));
+    }
+    None
+}
+
 fn handle_authenticated_request_with_policy(
     db: &TrajectDb,
     req: &HttpRequest,
@@ -480,6 +523,9 @@ fn handle_authenticated_request_with_policy(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+    if let Some(err_resp) = enforce_internal_dremel_auth(req, &principal, policy) {
+        return err_resp;
+    }
     handle_authenticated_request_with_replica_guard(db, req, principal)
 }
 
@@ -579,6 +625,7 @@ fn is_route_fence_read_post(path: &str) -> bool {
             | "/api/v1/search/hybrid"
             | "/api/v1/cluster"
             | "/api/v1/failures/cluster"
+            | "/api/v1/internal/dremel/query"
     )
 }
 
@@ -660,6 +707,7 @@ pub fn handle_request_with_principal(
                     | "/api/v1/flight/query"
                     | "/api/v1/arrow/query"
                     | "/api/v1/internal/shuffle"
+                    | "/api/v1/internal/dremel/query"
             );
         if !is_safe_method && !is_ro_sql_or_export_post {
             let _ = db.audit_logger().log_event(
@@ -775,7 +823,9 @@ pub fn handle_request_with_principal(
             || req.path == "/v1/config"
             || req.path == "/v1/namespaces"
             || req.path.starts_with("/v1/namespaces/")
-            || (req.method == "POST" && req.path == "/api/v1/internal/shuffle")
+            || (req.method == "POST"
+                && (req.path == "/api/v1/internal/shuffle"
+                    || req.path == "/api/v1/internal/dremel/query"))
             || req.path == "/api/v1/autocomplete"
             || req.path == "/api/v1/attributes/values"
             || req.path == "/api/v1/cluster"
@@ -1073,6 +1123,7 @@ fn dispatch_http_route(
         ("GET", "/health") | ("GET", "/healthz") => {
             HttpResponse::json(200, r#"{"status":"ok","engine":"trajectdb"}"#.into())
                 .with_header("X-TrajectDB-Read-Only-Support", "1")
+                .with_header("X-TrajectDB-Internal-Dremel", "1")
         }
         ("GET", "/readyz") => {
             if db.is_multi_raft_apply_halted() {
@@ -1138,6 +1189,7 @@ fn dispatch_http_route(
             m.insert("group_commit_writers_coalesced".into(), JsonValue::Int(gc_writers as i64));
             m.insert("grpc_otlp_flight".into(), JsonValue::Bool(true));
             m.insert("iceberg_v2_export".into(), JsonValue::Bool(true));
+            m.insert("internal_dremel_mv_state_merge".into(), JsonValue::Bool(true));
             HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
         }
         ("POST", "/api/v1/iceberg/export") => {
@@ -1368,6 +1420,10 @@ fn dispatch_http_route(
         // Internal Distributed Arrow IPC Shuffle Streaming endpoint (`table_scan`, `entity_accumulators`, `trace_entity_lookup`)
         ("POST", "/api/v1/internal/shuffle") => {
             handle_internal_shuffle(db, req, resolved_role)
+        }
+        // Internal Coordinator-to-Shard read-only Dremel leaf SQL endpoint (permits `__MV_STATE_MERGE__`)
+        ("POST", "/api/v1/internal/dremel/query") => {
+            handle_internal_dremel_query(db, req, principal)
         }
         // Multimodal Media, FastCDC Lossless Blobs, Lossless Raw Images & Computer-Use Telemetry
         ("POST", "/api/v1/blobs" | "/api/v1/media/image")
@@ -5483,10 +5539,38 @@ impl Drop for SqlWriteReceipt<'_> {
     }
 }
 
+fn handle_internal_dremel_query(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    if !req
+        .headers
+        .get("x-trajectdb-internal-dremel")
+        .is_some_and(|v| v.trim() == "1")
+    {
+        return HttpResponse::error_json(
+            403,
+            "forbidden: internal coordinator header required",
+        );
+    }
+    handle_query_impl(db, req, principal, true, true)
+}
+
 fn handle_query(
     db: &TrajectDb,
     req: &HttpRequest,
     principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    handle_query_impl(db, req, principal, false, false)
+}
+
+fn handle_query_impl(
+    db: &TrajectDb,
+    req: &HttpRequest,
+    principal: &AuthenticatedPrincipal,
+    allow_internal_dremel: bool,
+    force_read_only: bool,
 ) -> HttpResponse {
     let Ok(s) = std::str::from_utf8(&req.body) else {
         return HttpResponse::error_json(400, "invalid utf8");
@@ -5536,7 +5620,7 @@ fn handle_query(
         .get("x-trajectdb-exclude-migrated-to")
         .and_then(|v| crate::query::executor::RebalanceExcludeFilter::parse_header(v))
         .map(std::sync::Arc::new);
-    let read_only = request_is_read_only(req);
+    let read_only = force_read_only || request_is_read_only(req);
     let dialect = if clickhouse_dialect {
         crate::query::lexer::SqlDialect::ClickHouse
     } else {
@@ -5553,6 +5637,7 @@ fn handle_query(
             scoped_db,
             principal,
             want_tdbr,
+            allow_internal_dremel,
             exclude_migrated,
             clickhouse_dialect,
             read_only,
@@ -5650,6 +5735,7 @@ fn handle_query_get(
             scoped_db,
             principal,
             want_tdbr,
+            false,
             exclude_migrated,
             clickhouse_dialect,
             read_only,
@@ -5955,6 +6041,7 @@ fn execute_audited_http_query_with_filter(
     active_db: Option<&str>,
     principal: &AuthenticatedPrincipal,
     want_tdbr: bool,
+    allow_internal_dremel: bool,
     exclude_migrated: Option<std::sync::Arc<crate::query::executor::RebalanceExcludeFilter>>,
     clickhouse_dialect: bool,
     read_only_request: bool,
@@ -5969,34 +6056,38 @@ fn execute_audited_http_query_with_filter(
     } else {
         crate::query::lexer::SqlDialect::Standard
     };
-    let query_res = if read_only_request {
-        db.execute_sql_with_database_role_dialect_filter_and_read_only(
-            sql,
-            active_db,
-            principal,
-            dialect,
-            exclude_migrated,
-            true,
-        )
-    } else if clickhouse_dialect {
-        db.execute_sql_with_database_role_clickhouse_and_rebalance_filter(
-            sql,
-            active_db,
-            principal,
-            exclude_migrated,
-        )
-    } else if exclude_migrated.is_some() {
-        db.execute_sql_with_database_role_and_rebalance_filter(
-            sql,
-            active_db,
-            principal,
-            exclude_migrated,
-        )
-    } else if let Some(db_name) = active_db {
-        db.execute_sql_with_database_and_role(sql, Some(db_name), principal)
-    } else {
-        db.query_stateless_as_role_with_cache(sql, principal.resolved_role.as_deref(), !want_tdbr)
-    };
+    let query_res = crate::query::executor::with_internal_dremel_aggs_allowed(
+        allow_internal_dremel,
+        || {
+        if read_only_request {
+            db.execute_sql_with_database_role_dialect_filter_and_read_only(
+                sql,
+                active_db,
+                principal,
+                dialect,
+                exclude_migrated,
+                true,
+            )
+        } else if clickhouse_dialect {
+            db.execute_sql_with_database_role_clickhouse_and_rebalance_filter(
+                sql,
+                active_db,
+                principal,
+                exclude_migrated,
+            )
+        } else if exclude_migrated.is_some() {
+            db.execute_sql_with_database_role_and_rebalance_filter(
+                sql,
+                active_db,
+                principal,
+                exclude_migrated,
+            )
+        } else if let Some(db_name) = active_db {
+            db.execute_sql_with_database_and_role(sql, Some(db_name), principal)
+        } else {
+            db.query_stateless_as_role_with_cache(sql, principal.resolved_role.as_deref(), !want_tdbr)
+        }
+    });
     match query_res {
         Ok(res) => {
             if want_tdbr
