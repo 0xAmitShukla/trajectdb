@@ -976,7 +976,7 @@ fn http_sql_query(addr: &str, sql: &str) -> (Vec<String>, Vec<Vec<JsonValue>>) {
             arr.iter()
                 .map(|r| {
                     if let Some(a) = r.as_array() {
-                        a.clone()
+                        a.to_vec()
                     } else if let Some(obj) = r.as_object() {
                         cols.iter()
                             .map(|c| obj.get(c).cloned().unwrap_or(JsonValue::Null))
