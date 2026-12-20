@@ -775,6 +775,10 @@ pub(crate) struct SecondaryIndexes {
     /// Full-precision explicit vectors for IVF deltas whose dimension differs from HNSW's.
     /// These are in-memory only and bounded by `ivf_delta`'s update cap.
     pub ivf_delta_vectors: HashMap<[u8; 24], Vec<f32>>,
+    /// Hashed tenant attribute keys (`project_id`, `org_id`, `workspace_id`, `customer_id`, `tenant_id`)
+    /// for IVF delta entries (48 bytes inline per entry, zero heap allocation; at most ~2.4 MiB at the
+    /// 50,000-entry cap), used to pre-filter delta candidates before cutting top-`k`.
+    pub ivf_delta_tenants: HashMap<[u8; 24], ivf_delta::DeltaTenantHashes>,
     pub dirty: bool,
 }
 
@@ -785,6 +789,8 @@ struct IndexWorkItem {
     chunks: Vec<String>,
     json_paths: Vec<(String, String)>,
     embedding: Option<Vec<f32>>,
+    /// Hashed tenant attribute keys extracted when `embedding.is_some()` for IVF delta pre-filtering.
+    ivf_tenant_tags: ivf_delta::DeltaTenantHashes,
     /// Text of the automatic sketch ([`span_sketch_text`]) when the span gets one.
     sketch_input: Option<String>,
     append_mode: bool,
@@ -1405,7 +1411,9 @@ fn apply_remove_index_ids(idx: &mut SecondaryIndexes, ids: &[(TraceId, SpanId)])
     }
     ivf_delta::forget(&mut idx.ivf_delta, ids);
     for &(trace_id, span_id) in ids {
-        idx.ivf_delta_vectors.remove(&pack_ivf_id(trace_id, span_id));
+        let packed = pack_ivf_id(trace_id, span_id);
+        idx.ivf_delta_vectors.remove(&packed);
+        idx.ivf_delta_tenants.remove(&packed);
     }
     if removed {
         idx.dirty = true;
@@ -1455,11 +1463,13 @@ fn apply_index_work_items(idx: &mut SecondaryIndexes, items: Vec<IndexWorkItem>)
                 ivf_delta::note_indexed(
                     &mut idx.ivf_delta,
                     &mut idx.ivf_delta_vectors,
+                    &mut idx.ivf_delta_tenants,
                     idx.ivf_vector.as_deref(),
                     dim,
                     item.trace_id,
                     item.span_id,
                     &emb,
+                    item.ivf_tenant_tags,
                 );
             }
         } else if let Some(text) = &item.sketch_input
@@ -5403,6 +5413,7 @@ impl TrajectDb {
             sketches_current,
             ivf_delta: HashSet::new(),
             ivf_delta_vectors: HashMap::new(),
+            ivf_delta_tenants: HashMap::new(),
             dirty: indexes_dirty,
         }));
         let indexer = Arc::new(AsyncIndexer::spawn(
@@ -10546,6 +10557,17 @@ impl TrajectDb {
                     } else {
                         None
                     };
+                    let ivf_tenant_tags = if sp.embedding.is_some() {
+                        let mut tags = ivf_delta::DeltaTenantHashes::default();
+                        for key in ivf_delta::TENANT_ATTR_KEYS {
+                            if let Some(val) = sp.attributes.get(key).and_then(|v| v.as_str()) {
+                                tags.push_str(val);
+                            }
+                        }
+                        tags
+                    } else {
+                        ivf_delta::DeltaTenantHashes::default()
+                    };
                     wi = Some(IndexWorkItem {
                         tenant_scope: sp.lww_key().tenant_scope,
                         trace_id: sp.trace_id,
@@ -10553,6 +10575,7 @@ impl TrajectDb {
                         chunks,
                         json_paths,
                         embedding: sp.embedding.clone(),
+                        ivf_tenant_tags,
                         sketch_input,
                         append_mode: false,
                         ft_truncated,
@@ -21556,6 +21579,7 @@ impl TrajectDb {
             // raced the build); only those stay scored from HNSW or the explicit-vector sidecar.
             let carried_delta = std::mem::take(&mut idx.ivf_delta);
             let carried_vectors = std::mem::take(&mut idx.ivf_delta_vectors);
+            let mut carried_tenants = std::mem::take(&mut idx.ivf_delta_tenants);
             let (kept_delta, kept_vectors) = ivf_delta::retain_with_vectors(
                 carried_delta,
                 carried_vectors,
@@ -21563,8 +21587,10 @@ impl TrajectDb {
                 &idx.vector,
                 true,
             );
+            ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
             idx.ivf_delta = kept_delta;
             idx.ivf_delta_vectors = kept_vectors;
+            idx.ivf_delta_tenants = carried_tenants;
             idx.ivf_vector = Some(built);
             idx.ivf_covered_segments = covered_segments;
             clear_ivf_dropped(&data_dir);
@@ -21675,9 +21701,12 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let carried_delta = std::mem::take(&mut idx.ivf_delta);
+        let mut carried_tenants = std::mem::take(&mut idx.ivf_delta_tenants);
         let kept_delta = ivf_delta::retain(carried_delta, Some(remote.as_ref()), &idx.vector, true);
+        ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
         idx.ivf_delta = kept_delta;
         idx.ivf_delta_vectors.clear();
+        idx.ivf_delta_tenants = carried_tenants;
         idx.ivf_vector = Some(remote);
         idx.ivf_covered_segments.clear();
         clear_ivf_dropped(&db.config.data_dir);
@@ -21733,6 +21762,7 @@ impl TrajectDb {
                     // merged into IVF results, so `trajectdb_ivf_delta_vectors` drops to 0.
                     idx.ivf_delta.clear();
                     idx.ivf_delta_vectors.clear();
+                    idx.ivf_delta_tenants.clear();
                     db.data_generation.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -21932,12 +21962,11 @@ impl TrajectDb {
     }
 
     /// Exact hits, best first and at most `k`, for live spans whose current vector the attached
-    /// IVF `index` cannot return (see `ivf_delta`). With `tenant_id`, only the
-    /// `clamp(8 * k, 64, 10_000)` nearest of them are read and checked, as on the HNSW answer
-    /// of `search_vector_ivf_reporting_index`, and only spans whose `project_id`, `org_id`,
-    /// `workspace_id`, `customer_id` or `tenant_id` attribute equals it are kept; a span whose
-    /// attributes cannot be read is left out. Scoring holds the index read locks for at most
-    /// `ivf_delta::MAX_IVF_DELTA_IDS` distances and allocates nothing per ID.
+    /// IVF `index` cannot return (see `ivf_delta`). With `tenant_id`, delta entries are
+    /// pre-filtered to spans whose `project_id`, `org_id`, `workspace_id`, `customer_id` or
+    /// `tenant_id` attribute equals it before scoring and cutting the top-`k` shortlist, so other
+    /// tenants' updates never starve or alter the caller's top-`k`. Scoring holds the index read
+    /// locks for at most `ivf_delta::MAX_IVF_DELTA_IDS` entries and allocates nothing per ID.
     fn ivf_delta_hits(
         &self,
         index: &IvfVectorIndex,
@@ -21955,55 +21984,27 @@ impl TrajectDb {
         let Some(prepared) = index.prepare_exact_query(query_vec) else {
             return Ok(Vec::new());
         };
-        let limit = if want_t.is_some() {
-            k.saturating_mul(8).clamp(64, 10_000)
-        } else {
-            k
-        };
-        let scored = {
-            let db = self
-                .inner
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            let idx = db
-                .indexes
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if idx.ivf_delta.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut scratch = Vec::with_capacity(index.dim());
-            ivf_delta::hits_with_vectors(
-                &idx.ivf_delta,
-                &idx.ivf_delta_vectors,
-                &idx.vector,
-                limit,
-                |v| index.exact_distance_prepared(&prepared, v, &mut scratch),
-            )
-        };
-        let Some(want_t) = want_t else {
-            return Ok(scored);
-        };
-        let mut out = Vec::with_capacity(k.min(scored.len()));
-        for h in scored {
-            if out.len() >= k {
-                break;
-            }
-            let matches_tenant = self.get_trace_spans(&h.trace_id).ok().is_some_and(|spans| {
-                spans.iter().any(|sp| {
-                    sp.span_id == h.span_id
-                        && ["project_id", "org_id", "workspace_id", "customer_id", "tenant_id"]
-                            .iter()
-                            .any(|key| {
-                                sp.attributes.get(*key).and_then(|v| v.as_str()) == Some(want_t)
-                            })
-                })
-            });
-            if matches_tenant {
-                out.push(h);
-            }
+        let db = self
+            .inner
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let idx = db
+            .indexes
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        if idx.ivf_delta.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let mut scratch = Vec::with_capacity(index.dim());
+        Ok(ivf_delta::hits_with_vectors(
+            &idx.ivf_delta,
+            &idx.ivf_delta_vectors,
+            &idx.ivf_delta_tenants,
+            &idx.vector,
+            k,
+            want_t,
+            |v| index.exact_distance_prepared(&prepared, v, &mut scratch),
+        ))
     }
 
     /// Execute parallel multi-query batch search on the attached `.tivf` index across `threads`
@@ -30937,6 +30938,7 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
         // ordinary updated spans.
         let carried_delta = std::mem::take(&mut idx.ivf_delta);
         let carried_vectors = std::mem::take(&mut idx.ivf_delta_vectors);
+        let mut carried_tenants = std::mem::take(&mut idx.ivf_delta_tenants);
         let (kept_delta, kept_vectors) = ivf_delta::retain_after_rebuild(
             carried_delta,
             carried_vectors,
@@ -30946,8 +30948,10 @@ fn rebuild_secondary_indexes_inner_with_ivf_exclusions(
             &idx.vector,
             false,
         );
+        ivf_delta::prune_tenants(&mut carried_tenants, &kept_delta);
         idx.ivf_delta = kept_delta;
         idx.ivf_delta_vectors = kept_vectors;
+        idx.ivf_delta_tenants = carried_tenants;
         if let Some(ref ivf_arc) = idx.ivf_vector {
             if ivf_arc.summary().is_remote {
                 idx.ivf_covered_segments.clear();
