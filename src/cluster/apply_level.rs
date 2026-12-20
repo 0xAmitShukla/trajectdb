@@ -143,6 +143,59 @@ pub const APPLY_LEVEL_STATE_FILE: &str = "apply_level.state";
 
 std::thread_local! {
     static CURRENT_APPLY_LEVEL: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Worker-side copy of the caller's `in_replicated_apply()` state, forwarded by scoped
+    /// worker pools so helper threads evaluate the same `replicated_apply_below` branch as an
+    /// applying caller (including migration statements under `ReplicatedApplyGuard` outside Raft).
+    static INHERITED_REPLICATED_APPLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Snapshot of the calling thread's apply-level and replicated-apply state for forwarding to
+/// scoped worker threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ApplyLevelWorkerContext {
+    apply_level: Option<u32>,
+    in_replicated_apply: bool,
+}
+
+impl ApplyLevelWorkerContext {
+    /// Capture the current thread's apply-level and replicated-apply state.
+    #[inline]
+    pub(crate) fn capture() -> Self {
+        Self {
+            apply_level: scoped_apply_level(),
+            in_replicated_apply: INHERITED_REPLICATED_APPLY.with(Cell::get)
+                || crate::engine::in_replicated_apply(),
+        }
+    }
+
+    /// `true` when the caller is neither inside an apply-level scope/Raft entry nor inside a
+    /// replicated-apply guard, so worker threads already hold the identical default state.
+    #[inline]
+    pub(crate) fn is_default(self) -> bool {
+        self.apply_level.is_none() && !self.in_replicated_apply
+    }
+
+    /// Run `f` with this thread's apply-level state set to `self`, restoring the previous values
+    /// on return or unwind.
+    #[inline]
+    pub(crate) fn run<R>(self, f: impl FnOnce() -> R) -> R {
+        struct Restore {
+            prev_level: Option<u32>,
+            prev_replicated: bool,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CURRENT_APPLY_LEVEL.with(|c| c.set(self.prev_level));
+                INHERITED_REPLICATED_APPLY.with(|c| c.set(self.prev_replicated));
+            }
+        }
+        let _restore = Restore {
+            prev_level: CURRENT_APPLY_LEVEL.with(|c| c.replace(self.apply_level)),
+            prev_replicated: INHERITED_REPLICATED_APPLY
+                .with(|c| c.replace(self.in_replicated_apply)),
+        };
+        f()
+    }
 }
 
 /// RAII scope that sets the apply level of the entry being applied on this thread. Dropping it
@@ -260,7 +313,7 @@ pub fn apply_semantics_at_least(level: u32) -> bool {
 pub fn replicated_apply_below(level: u32) -> bool {
     match scoped_apply_level() {
         Some(l) => l < level,
-        None => crate::engine::in_replicated_apply(),
+        None => INHERITED_REPLICATED_APPLY.with(Cell::get) || crate::engine::in_replicated_apply(),
     }
 }
 
@@ -633,5 +686,56 @@ mod tests {
                 "an unstamped entry must record migration statement errors"
             );
         });
+    }
+
+    #[test]
+    fn worker_context_forwards_apply_level_across_scoped_pool() {
+        let observe_pool = || {
+            crate::query::morsel::run_scoped_map(8, 32, |_| {
+                (
+                    current_apply_level(),
+                    apply_semantics_at_least(LEVEL_HASTOKEN_CASE_SENSITIVE),
+                    replicated_apply_below(LEVEL_HASTOKEN_CASE_SENSITIVE),
+                )
+            })
+        };
+
+        // Outside any entry: every worker observes default (current) semantics.
+        for row in observe_pool() {
+            assert_eq!(row, (APPLY_LEVEL_MAX, true, false));
+        }
+
+        // Migration statement outside Raft: workers keep apply_semantics_at_least = true and
+        // replicated_apply_below = true.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            for row in observe_pool() {
+                assert_eq!(row, (APPLY_LEVEL_MAX, true, true));
+            }
+        }
+
+        // Multi-Raft entry: unstamped, explicit level 1, and explicit level 2 all forward cleanly.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            for row in observe_pool() {
+                assert_eq!(row, (APPLY_LEVEL_UNSTAMPED, false, true));
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE - 1);
+                for row in observe_pool() {
+                    assert_eq!(row, (LEVEL_HASTOKEN_CASE_SENSITIVE - 1, false, true));
+                }
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE);
+                for row in observe_pool() {
+                    assert_eq!(row, (LEVEL_HASTOKEN_CASE_SENSITIVE, true, false));
+                }
+            }
+        });
+
+        // After leaving all scopes, pooled workers are cleanly restored to default semantics.
+        for row in observe_pool() {
+            assert_eq!(row, (APPLY_LEVEL_MAX, true, false));
+        }
     }
 }

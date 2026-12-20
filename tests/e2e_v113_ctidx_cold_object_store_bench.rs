@@ -360,6 +360,7 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
 
     let keys = counting.list(prefix).unwrap();
     let mut total_ctseg_bytes: u64 = 0;
+    let mut total_ctidx_bytes: u64 = 0;
     let mut ctseg_count = 0usize;
     let mut ctidx_count = 0usize;
     for k in &keys {
@@ -368,6 +369,7 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
             total_ctseg_bytes += sz;
             ctseg_count += 1;
         } else if k.ends_with(".ctidx") {
+            total_ctidx_bytes += sz;
             ctidx_count += 1;
         }
     }
@@ -405,9 +407,9 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
         );
     }
 
-    // 3b. Q01 (original case-sensitive `hasToken`): exact-case residual recheck scans candidate
-    //     Body tiles, so `.ctseg` GETs are > 0 and bounded by the corpus (unlike Tier-0 `hasAllTokens`).
-    //     Exact `ctseg_gets == N` / `ctidx_gets == M` should be pinned after GCP VM measurement.
+    // 3b. Q01 (case-sensitive `hasToken`): `.ctidx` pre-filters candidates and exact-case
+    //     residual recheck scans bounded candidate `Body` tiles from `.ctseg` (unlike Tier-0
+    //     `hasAllTokens`).
     {
         let (db, _mount_io, _) = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
         let res = db
@@ -423,6 +425,19 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
         assert!(
             io.ctseg_bytes > 0 && io.ctseg_bytes <= total_ctseg_bytes,
             "Q01 hasToken .ctseg bytes must be > 0 and <= total_ctseg_bytes ({total_ctseg_bytes}), got {io:?}"
+        );
+        assert!(
+            io.ctidx_gets > 0 && io.ctidx_gets <= (NUM_SEGS as u64) * 2,
+            "Q01 hasToken .ctidx candidate GETs must stay bounded (<= {}), got {io:?}",
+            (NUM_SEGS as u64) * 2
+        );
+        assert!(
+            io.ctidx_bytes > 0 && io.ctidx_bytes <= total_ctidx_bytes,
+            "Q01 hasToken .ctidx bytes must be > 0 and <= total_ctidx_bytes ({total_ctidx_bytes}), got {io:?}"
+        );
+        assert_eq!(
+            io.other_gets, 0,
+            "Q01 hasToken must not read non-segment objects, got {io:?}"
         );
         let upper_res = db
             .query("SELECT count() FROM otel_logs WHERE hasToken(Body, 'ERROR')")
@@ -462,7 +477,8 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
         );
     }
 
-    // 4b. Q61 (original case-sensitive `hasToken`): exact-case residual recheck reads bounded `.ctseg` GETs.
+    // 4b. Q61 (case-sensitive `hasToken`): exact-case residual recheck reads bounded `.ctseg`
+    //     and `.ctidx` GETs.
     {
         let (db, _mount_io, _) = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
         let res = db
@@ -487,6 +503,32 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
         assert!(
             io.ctseg_bytes > 0 && io.ctseg_bytes <= total_ctseg_bytes,
             "Q61 hasToken .ctseg bytes must be > 0 and <= total_ctseg_bytes ({total_ctseg_bytes}), got {io:?}"
+        );
+        assert!(
+            io.ctidx_gets > 0 && io.ctidx_gets <= (NUM_SEGS as u64) * 2,
+            "Q61 hasToken .ctidx candidate GETs must stay bounded (<= {}), got {io:?}",
+            (NUM_SEGS as u64) * 2
+        );
+        assert!(
+            io.ctidx_bytes > 0 && io.ctidx_bytes <= total_ctidx_bytes,
+            "Q61 hasToken .ctidx bytes must be > 0 and <= total_ctidx_bytes ({total_ctidx_bytes}), got {io:?}"
+        );
+        assert_eq!(
+            io.other_gets, 0,
+            "Q61 hasToken must not read non-segment objects, got {io:?}"
+        );
+        let upper_res = db
+            .query(
+                "SELECT toStartOfMinute(Timestamp) AS minute, count() AS cnt \
+                 FROM otel_logs \
+                 WHERE hasToken(Body, 'ERROR') \
+                 GROUP BY minute ORDER BY minute",
+            )
+            .unwrap();
+        assert!(
+            upper_res.rows.is_empty(),
+            "case-sensitive Q61 hasToken(Body, 'ERROR') must return 0 groups, got {:?}",
+            upper_res.rows
         );
     }
 

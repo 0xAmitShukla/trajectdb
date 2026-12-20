@@ -279,8 +279,8 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
     );
 
     // 1b. Restored Q01 case-sensitive `hasToken`: exact-case parity (seg2 + mem = 3 for 'error',
-    //     seg1 = 2 for 'Error', 0 for 'ERROR') with bounded candidate posting Range-GETs (> 0).
-    //     Exact `range_gets == N` should be pinned after GCP VM measurement.
+    //     seg1 = 2 for 'Error', 0 for 'ERROR') with bounded candidate posting Range-GETs
+    //     (1 posting fetch per matching segment across the 2 indexed segments).
     db.custom_tables()
         .reset_table_ctidx_io_stats("logs_idx")
         .unwrap();
@@ -290,8 +290,12 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
     );
     let io_q01_ht = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
     assert!(
-        io_q01_ht.range_gets > 0 && io_q01_ht.range_gets <= 8,
-        "Q01 hasToken must use bounded candidate posting Range-GETs for exact-case recheck: {io_q01_ht:?}"
+        io_q01_ht.range_gets > 0 && io_q01_ht.range_gets <= 2,
+        "Q01 hasToken must issue 1..=2 candidate posting Range-GETs across 2 segments: {io_q01_ht:?}"
+    );
+    assert!(
+        io_q01_ht.range_bytes > 0,
+        "Q01 hasToken must read candidate posting bytes for exact-case recheck: {io_q01_ht:?}"
     );
     assert_eq!(
         db.query("SELECT count() FROM logs_idx WHERE hasToken(Body, 'error')")
@@ -394,7 +398,7 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
     );
 
     // 3b. Restored compacted Q30 case-sensitive `hasToken`: exact-case parity with bounded
-    //     candidate posting Range-GETs (> 0) for residual recheck.
+    //     candidate posting Range-GETs (1 compacted segment) for residual recheck.
     db.custom_tables()
         .reset_table_ctidx_io_stats("logs_idx")
         .unwrap();
@@ -404,8 +408,12 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
     );
     let io_q30_ht = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
     assert!(
-        io_q30_ht.range_gets > 0 && io_q30_ht.range_gets <= 4,
-        "compacted Q30 hasToken must use bounded candidate posting Range-GETs for exact-case recheck: {io_q30_ht:?}"
+        io_q30_ht.range_gets > 0 && io_q30_ht.range_gets <= 2,
+        "compacted Q30 hasToken must issue 1..=2 candidate posting Range-GETs on 1 compacted segment: {io_q30_ht:?}"
+    );
+    assert!(
+        io_q30_ht.range_bytes > 0,
+        "compacted Q30 hasToken must read candidate posting bytes for exact-case recheck: {io_q30_ht:?}"
     );
     assert_eq!(
         db.query("SELECT count() FROM logs_idx WHERE hasToken(Body, 'error') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 08:00:00'")

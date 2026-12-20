@@ -27,7 +27,7 @@ impl Drop for TempDirGuard {
 
 fn make_temp_dir(tag: &str) -> TempDirGuard {
     let dir = std::env::temp_dir().join(format!(
-        "trajectdb_e2e_sql_limits_{tag}_{}",
+        "trajectdb_e2e_hastoken_flush_{tag}_{}",
         SpanId::new_random().to_hex()
     ));
     let _ = fs::remove_dir_all(&dir);

@@ -622,6 +622,7 @@ fn test_fix3_low_cardinality_single_get_and_exact_groupby() {
             "residual-filtered GROUP BY (hasToken) mismatch"
         );
         let mut total_body_gets = 0u64;
+        let mut total_body_bytes = 0u64;
         for (seg_key, cols) in &seg_maps {
             let (sev_off, sev_len) = cols["SeverityText"];
             let (svc_off, svc_len) = cols["ServiceName"];
@@ -630,6 +631,7 @@ fn test_fix3_low_cardinality_single_get_and_exact_groupby() {
             let (svc_gets, _) = col_range_io(&io, seg_key, svc_off, svc_len);
             let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
             total_body_gets += body_gets;
+            total_body_bytes += body_bytes;
             assert!(
                 sev_gets <= 1,
                 "LowCardinality SeverityText (hasToken) must take <= 1 GET on {seg_key}, got {sev_gets}"
@@ -639,13 +641,25 @@ fn test_fix3_low_cardinality_single_get_and_exact_groupby() {
                 "LowCardinality ServiceName (hasToken) must take <= 1 GET on {seg_key}, got {svc_gets}"
             );
             assert!(
+                body_gets <= 4,
+                "Body GETs for hasToken residual must stay bounded (<= 4) on {seg_key}, got {body_gets}"
+            );
+            assert!(
                 body_bytes <= body_len,
                 "Body read for hasToken residual must stay bounded on {seg_key}: {body_bytes} / {body_len} B"
             );
         }
         assert!(
-            total_body_gets > 0,
+            total_body_gets > 0 && total_body_bytes > 0,
             "hasToken residual recheck must read Body tiles"
+        );
+        assert!(
+            io.ctidx_gets <= (seg_maps.len() as u64) * 2,
+            "fix3 hasToken .ctidx GETs must stay bounded, got {io:?}"
+        );
+        assert_eq!(
+            io.other_gets, 0,
+            "fix3 hasToken must not read non-segment objects, got {io:?}"
         );
     }
 }
@@ -1627,11 +1641,17 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
             let io = counting.snapshot();
             assert_eq!(res.rows[0][0].as_i64(), Some(expected_sparse_cnt));
             let mut total_body_gets = 0u64;
+            let mut total_body_bytes = 0u64;
             for (seg_key, cols) in &sparse_maps {
                 let (tid_off, tid_len) = cols["TraceId"];
                 let (body_off, body_len) = cols["Body"];
                 let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
                 total_body_gets += body_gets;
+                total_body_bytes += body_bytes;
+                assert!(
+                    body_gets <= 5,
+                    "Sparse self-join hasToken Body GETs must stay bounded (<= 5) on {seg_key}, got {body_gets}"
+                );
                 assert!(
                     body_bytes <= body_len,
                     "Sparse self-join hasToken Body read must stay bounded on {seg_key}"
@@ -1648,9 +1668,14 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                 );
             }
             assert!(
-                total_body_gets > 0,
+                total_body_gets > 0 && total_body_bytes > 0,
                 "Sparse self-join hasToken must read Body tiles for exact-case recheck"
             );
+            assert!(
+                io.ctidx_gets <= (NUM_SEGS as u64) * 2,
+                "Sparse self-join hasToken .ctidx GETs must stay bounded, got {io:?}"
+            );
+            assert_eq!(io.other_gets, 0);
         }
 
         // B2b. Restored full-segment self-join with case-sensitive `hasToken(a.Body, 'failed')`.
@@ -1667,11 +1692,17 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
             let io = counting.snapshot();
             assert_eq!(res.rows[0][0].as_i64(), Some(expected_full_cnt));
             let mut total_body_gets = 0u64;
+            let mut total_body_bytes = 0u64;
             for (seg_key, cols) in &full_maps {
                 let (tid_off, tid_len) = cols["TraceId"];
                 let (body_off, body_len) = cols["Body"];
                 let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
                 total_body_gets += body_gets;
+                total_body_bytes += body_bytes;
+                assert!(
+                    body_gets <= 5,
+                    "Full self-join hasToken Body GETs must stay bounded (<= 5) on {seg_key}, got {body_gets}"
+                );
                 assert!(
                     body_bytes <= body_len,
                     "Full self-join hasToken Body read must stay bounded on {seg_key}"
@@ -1687,9 +1718,14 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                 );
             }
             assert!(
-                total_body_gets > 0,
+                total_body_gets > 0 && total_body_bytes > 0,
                 "Full self-join hasToken must read Body tiles for exact-case recheck"
             );
+            assert!(
+                io.ctidx_gets <= (NUM_SEGS as u64) * 2,
+                "Full self-join hasToken .ctidx GETs must stay bounded, got {io:?}"
+            );
+            assert_eq!(io.other_gets, 0);
         }
     }
 }
@@ -1939,6 +1975,16 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
         .unwrap();
     let seg_maps = collect_ctseg_col_maps(&counting, prefix, "/otel_inv3/");
     assert_eq!(seg_maps.len(), NUM_SEGS);
+    let single_seg_maps = collect_ctseg_col_maps(&counting, prefix, "/otel_inv3_single/");
+    assert_eq!(single_seg_maps.len(), 1);
+    let total_inv3_ctseg_bytes: u64 = seg_maps
+        .keys()
+        .map(|k| counting.head_size(k).unwrap().unwrap_or(0))
+        .sum();
+    let total_single_ctseg_bytes: u64 = single_seg_maps
+        .keys()
+        .map(|k| counting.head_size(k).unwrap().unwrap_or(0))
+        .sum();
 
     // 1. Q55 (`hasToken(Body, 'charge') GROUP BY SeverityText`, multi-seg):
     //    0 `.ctseg` GETs AND 0 `.ctidx` GETs (`total_gets == 0`, `total_bytes == 0`)!
@@ -2012,8 +2058,46 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
             "Invention #3 Q55 (hasToken) faceted GROUP BY mismatch"
         );
         assert!(
-            io.ctseg_gets > 0 && io.ctseg_bytes > 0,
-            "Invention #3 Q55 (hasToken) must scan Body tiles for exact-case recheck, got {io:?}"
+            io.ctseg_gets > 0 && io.ctseg_gets <= (NUM_SEGS as u64) * 4,
+            "Invention #3 Q55 (hasToken) .ctseg GETs must be > 0 and <= {}, got {io:?}",
+            (NUM_SEGS as u64) * 4
+        );
+        assert!(
+            io.ctseg_bytes > 0 && io.ctseg_bytes <= total_inv3_ctseg_bytes,
+            "Invention #3 Q55 (hasToken) .ctseg bytes must be > 0 and <= {total_inv3_ctseg_bytes}, got {io:?}"
+        );
+        assert!(
+            io.ctidx_gets <= (NUM_SEGS as u64) * 2,
+            "Invention #3 Q55 (hasToken) .ctidx GETs must stay bounded, got {io:?}"
+        );
+        assert_eq!(io.other_gets, 0);
+        let mut total_body_gets = 0u64;
+        let mut total_body_bytes = 0u64;
+        for (seg_key, cols) in &seg_maps {
+            let (sev_off, sev_len) = cols["SeverityText"];
+            let (body_off, body_len) = cols["Body"];
+            let (sev_gets, _) = col_range_io(&io, seg_key, sev_off, sev_len);
+            let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
+            total_body_gets += body_gets;
+            total_body_bytes += body_bytes;
+            assert!(sev_gets <= 1, "SeverityText GETs on {seg_key}: {sev_gets}");
+            assert!(body_gets <= 2, "Body GETs on {seg_key}: {body_gets}");
+            assert!(
+                body_bytes <= body_len,
+                "Body bytes on {seg_key}: {body_bytes} / {body_len}"
+            );
+        }
+        assert!(total_body_gets > 0 && total_body_bytes > 0);
+        let upper_res = db
+            .query(
+                "SELECT SeverityText, count() AS cnt FROM otel_inv3 \
+                 WHERE hasToken(Body, 'CHARGE') \
+                 GROUP BY SeverityText ORDER BY cnt DESC",
+            )
+            .unwrap();
+        assert!(
+            upper_res.rows.is_empty(),
+            "case-sensitive Q55 hasToken(Body, 'CHARGE') must return 0 groups"
         );
     }
 
@@ -2034,9 +2118,35 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
             "Invention #3 single-segment Q55 (hasToken) mismatch"
         );
         assert!(
-            io.ctseg_gets > 0 && io.ctseg_bytes > 0,
-            "Invention #3 single-seg Q55 (hasToken) must scan Body tiles for exact-case recheck, got {io:?}"
+            io.ctseg_gets > 0 && io.ctseg_gets <= 4,
+            "Invention #3 single-seg Q55 (hasToken) .ctseg GETs must be > 0 and <= 4, got {io:?}"
         );
+        assert!(
+            io.ctseg_bytes > 0 && io.ctseg_bytes <= total_single_ctseg_bytes,
+            "Invention #3 single-seg Q55 (hasToken) .ctseg bytes must be > 0 and <= {total_single_ctseg_bytes}, got {io:?}"
+        );
+        assert!(
+            io.ctidx_gets <= 2,
+            "Invention #3 single-seg Q55 (hasToken) .ctidx GETs must stay bounded, got {io:?}"
+        );
+        assert_eq!(io.other_gets, 0);
+        let mut total_body_gets = 0u64;
+        let mut total_body_bytes = 0u64;
+        for (seg_key, cols) in &single_seg_maps {
+            let (sev_off, sev_len) = cols["SeverityText"];
+            let (body_off, body_len) = cols["Body"];
+            let (sev_gets, _) = col_range_io(&io, seg_key, sev_off, sev_len);
+            let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
+            total_body_gets += body_gets;
+            total_body_bytes += body_bytes;
+            assert!(sev_gets <= 1, "SeverityText GETs on {seg_key}: {sev_gets}");
+            assert!(body_gets <= 2, "Body GETs on {seg_key}: {body_gets}");
+            assert!(
+                body_bytes <= body_len,
+                "Body bytes on {seg_key}: {body_bytes} / {body_len}"
+            );
+        }
+        assert!(total_body_gets > 0 && total_body_bytes > 0);
     }
 
     // 2. Mined 2-term hot bigram (`matchPhrase(Body, 'place order') GROUP BY ScopeName`):
@@ -2351,6 +2461,12 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
         .custom_tables()
         .publish_to_object_store(counting.as_ref(), prefix, 1)
         .unwrap();
+    let v3_seg_maps = collect_ctseg_col_maps(&counting, prefix, "/otel_v3/");
+    assert_eq!(v3_seg_maps.len(), NUM_SEGS);
+    let total_v3_ctseg_bytes: u64 = v3_seg_maps
+        .keys()
+        .map(|k| counting.head_size(k).unwrap().unwrap_or(0))
+        .sum();
 
     // 1. Q31 (`ServiceName = 'frontend' AND hasToken(Body, 'failed')` + interior Timestamp):
     //    **0 GETs / 0 B** (0 `.ctseg` GETs AND 0 `.ctidx` GETs via Tier-0 facet histogram)!
@@ -2400,7 +2516,8 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
         );
     }
 
-    // 2b. Restored V3 Q31 with case-sensitive `hasToken(Body, 'failed')`: exact count and > 0 `.ctseg` GETs.
+    // 2b. Restored V3 Q31 with case-sensitive `hasToken(Body, 'failed')`: exact count and bounded
+    //     > 0 `.ctseg` GETs for residual recheck.
     {
         let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
         let res = db
@@ -2417,12 +2534,49 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
             "Q31 (hasToken) count mismatch"
         );
         assert!(
-            io.ctseg_gets > 0 && io.ctseg_bytes > 0,
-            "V3 Q31 (hasToken) must scan Body tiles for exact-case recheck, got {io:?}"
+            io.ctseg_gets > 0 && io.ctseg_gets <= (NUM_SEGS as u64) * 6,
+            "V3 Q31 (hasToken) .ctseg GETs must be > 0 and <= {}, got {io:?}",
+            (NUM_SEGS as u64) * 6
+        );
+        assert!(
+            io.ctseg_bytes > 0 && io.ctseg_bytes <= total_v3_ctseg_bytes,
+            "V3 Q31 (hasToken) .ctseg bytes must be > 0 and <= {total_v3_ctseg_bytes}, got {io:?}"
+        );
+        assert!(
+            io.ctidx_gets <= (NUM_SEGS as u64) * 2,
+            "V3 Q31 (hasToken) .ctidx GETs must stay bounded, got {io:?}"
+        );
+        assert_eq!(io.other_gets, 0);
+        let mut total_body_gets = 0u64;
+        let mut total_body_bytes = 0u64;
+        for (seg_key, cols) in &v3_seg_maps {
+            let (body_off, body_len) = cols["Body"];
+            let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
+            total_body_gets += body_gets;
+            total_body_bytes += body_bytes;
+            assert!(body_gets <= 2, "V3 Q31 Body GETs on {seg_key}: {body_gets}");
+            assert!(
+                body_bytes <= body_len,
+                "V3 Q31 Body bytes on {seg_key}: {body_bytes} / {body_len}"
+            );
+        }
+        assert!(total_body_gets > 0 && total_body_bytes > 0);
+        let upper_res = db
+            .query(
+                "SELECT count() FROM otel_v3 \
+                 WHERE ServiceName = 'frontend' AND hasToken(Body, 'FAILED') \
+                 AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:59:59'",
+            )
+            .unwrap();
+        assert_eq!(
+            upper_res.rows[0][0].as_i64(),
+            Some(0),
+            "case-sensitive V3 Q31 hasToken(Body, 'FAILED') must return 0"
         );
     }
 
-    // 2c. Restored V3 Q66 with case-sensitive `hasToken(Body, 'failed')`: exact parity and > 0 `.ctseg` GETs.
+    // 2c. Restored V3 Q66 with case-sensitive `hasToken(Body, 'failed')`: exact parity and bounded
+    //     > 0 `.ctseg` GETs for residual recheck.
     {
         let db = open_cold_remote_db(tmp_reader.path(), &counting, prefix).unwrap();
         let res = db
@@ -2439,8 +2593,46 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
             "Q66 (hasToken) GROUP BY mismatch"
         );
         assert!(
-            io.ctseg_gets > 0 && io.ctseg_bytes > 0,
-            "V3 Q66 (hasToken) must scan Body tiles for exact-case recheck, got {io:?}"
+            io.ctseg_gets > 0 && io.ctseg_gets <= (NUM_SEGS as u64) * 6,
+            "V3 Q66 (hasToken) .ctseg GETs must be > 0 and <= {}, got {io:?}",
+            (NUM_SEGS as u64) * 6
+        );
+        assert!(
+            io.ctseg_bytes > 0 && io.ctseg_bytes <= total_v3_ctseg_bytes,
+            "V3 Q66 (hasToken) .ctseg bytes must be > 0 and <= {total_v3_ctseg_bytes}, got {io:?}"
+        );
+        assert!(
+            io.ctidx_gets <= (NUM_SEGS as u64) * 2,
+            "V3 Q66 (hasToken) .ctidx GETs must stay bounded, got {io:?}"
+        );
+        assert_eq!(io.other_gets, 0);
+        let mut total_body_gets = 0u64;
+        let mut total_body_bytes = 0u64;
+        for (seg_key, cols) in &v3_seg_maps {
+            let (sev_off, sev_len) = cols["SeverityText"];
+            let (body_off, body_len) = cols["Body"];
+            let (sev_gets, _) = col_range_io(&io, seg_key, sev_off, sev_len);
+            let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
+            total_body_gets += body_gets;
+            total_body_bytes += body_bytes;
+            assert!(sev_gets <= 1, "V3 Q66 SeverityText GETs on {seg_key}: {sev_gets}");
+            assert!(body_gets <= 2, "V3 Q66 Body GETs on {seg_key}: {body_gets}");
+            assert!(
+                body_bytes <= body_len,
+                "V3 Q66 Body bytes on {seg_key}: {body_bytes} / {body_len}"
+            );
+        }
+        assert!(total_body_gets > 0 && total_body_bytes > 0);
+        let upper_res = db
+            .query(
+                "SELECT SeverityText, count() AS cnt FROM otel_v3 \
+                 WHERE ServiceName = 'frontend' AND hasToken(Body, 'FAILED') \
+                 GROUP BY SeverityText ORDER BY cnt DESC",
+            )
+            .unwrap();
+        assert!(
+            upper_res.rows.is_empty(),
+            "case-sensitive V3 Q66 hasToken(Body, 'FAILED') must return 0 groups"
         );
     }
 

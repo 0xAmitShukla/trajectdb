@@ -43326,10 +43326,12 @@ fn coerce_dict_get_result(func_name: &str, raw: JsonValue) -> JsonValue {
 }
 
 fn is_known_scalar_function(name: &str) -> bool {
-    if name == "HASTOKENCASEINSENSITIVE" {
-        return !crate::cluster::apply_level::replicated_apply_below(
+    if name == "HASTOKENCASEINSENSITIVE"
+        && crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_HASTOKEN_CASE_SENSITIVE,
-        );
+        )
+    {
+        return false;
     }
     matches!(
         name,
@@ -43611,6 +43613,7 @@ fn is_known_scalar_function(name: &str) -> bool {
             | "PHRASE_SEARCH"
             | "FUZZY_SEARCH"
             | "HASTOKEN"
+            | "HASTOKENCASEINSENSITIVE"
             | "HASALLTOKENS"
             | "HASANYTOKENS"
             | "MATCHPHRASE"
@@ -68198,8 +68201,10 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
         }
         if parallel_leaves.len() >= 2 {
-            // Spawned loaders resolve the custom-table worker cap like this thread does.
+            // Spawned loaders resolve the custom-table worker cap and apply-level context like
+            // this thread does.
             let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
+            let apply_ctx = crate::cluster::apply_level::ApplyLevelWorkerContext::capture();
             let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>)> =
                 std::thread::scope(|s| {
                     let handles: Vec<_> = parallel_leaves
@@ -68207,10 +68212,12 @@ fn try_execute_vectorized_ctseg_join_agg(
                         .map(|(u, u_preds)| {
                             let load_fn = &load_dim_table;
                             s.spawn(move || {
-                                let loaded = crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                    cap_pin,
-                                    || load_fn(u, &u_preds),
-                                );
+                                let loaded = apply_ctx.run(|| {
+                                    crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                        cap_pin,
+                                        || load_fn(u, &u_preds),
+                                    )
+                                });
                                 (u, loaded)
                             })
                         })
@@ -102860,6 +102867,121 @@ mod tests {
                 "migration statement outside Raft keeps Bool for toTypeName(hasToken(...)) and NOT hasToken(...)"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hastoken_parallel_span_segments_follow_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_HASTOKEN_CASE_SENSITIVE};
+        use crate::model::ids::{SpanId, TraceId};
+        use crate::model::span::Span;
+
+        let dir = test_temp_dir("apply_level_hastoken_parallel_spans");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // Flush 8 separate span segments (2 lowercase 'error', 6 mixed/upper case) so `spans`
+        // queries with >= 2 matching segments dispatch across `parallel_decode_segments_fast_rows`
+        // on the scoped worker pool.
+        let outputs = [
+            "Error in seg0",
+            "ERROR in seg1",
+            "error in seg2",
+            "eRrOr in seg3",
+            "Error in seg4",
+            "ERROR in seg5",
+            "error in seg6",
+            "ErRoR in seg7",
+        ];
+        for (i, output) in outputs.iter().enumerate() {
+            let tid = TraceId::new_random();
+            let sid = SpanId::new_random();
+            let raw = format!(
+                r#"{{"trace_id":"{}","span_id":"{}","name":"span_{i}","kind":"LLM","status":"OK","start_ns":{},"end_ns":{},"model":"m","input":"in","output":"{output}"}}"#,
+                tid.to_hex(),
+                sid.to_hex(),
+                1_000_000 + (i as u64) * 1_000,
+                1_000_500 + (i as u64) * 1_000,
+            );
+            let sp = Span::from_json(&crate::codec::json::parse(&raw).unwrap()).unwrap();
+            db.ingest_spans(vec![sp]).unwrap();
+            db.flush().unwrap();
+        }
+
+        let run_parallel_checks = || {
+            let cnt = db
+                .query("SELECT count() FROM spans WHERE hasToken(output, 'error')")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            let type_rows = db
+                .query("SELECT DISTINCT toTypeName(hasToken(output, 'error')) FROM spans")
+                .unwrap()
+                .rows;
+            let ci_cnt = db
+                .query("SELECT count() FROM spans WHERE hasTokenCaseInsensitive(output, 'error')")
+                .ok()
+                .map(|r| r.rows[0][0].as_i64().unwrap());
+            (cnt, type_rows, ci_cnt)
+        };
+
+        let u8_type = vec![vec![JsonValue::String("UInt8".into())]];
+        let bool_type = vec![vec![JsonValue::String("Bool".into())]];
+
+        // Direct query outside any replicated entry: exact-case (2) + UInt8 + CI available (8).
+        assert_eq!(run_parallel_checks(), (2, u8_type.clone(), Some(8)));
+
+        // Replicated Multi-Raft entry: unstamped and level 1 keep case-folded (8) + Bool on every
+        // pool worker; level 2 uses exact-case (2) + UInt8 + CI available (8).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 7, || {
+            for _ in 0..4 {
+                assert_eq!(
+                    run_parallel_checks(),
+                    (8, bool_type.clone(), None),
+                    "unstamped Multi-Raft entry must forward apply level to parallel span workers"
+                );
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE - 1);
+                for _ in 0..4 {
+                    assert_eq!(
+                        run_parallel_checks(),
+                        (8, bool_type.clone(), None),
+                        "level-1 entry must forward apply level to parallel span workers"
+                    );
+                }
+            }
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_HASTOKEN_CASE_SENSITIVE);
+                for _ in 0..4 {
+                    assert_eq!(
+                        run_parallel_checks(),
+                        (2, u8_type.clone(), Some(8)),
+                        "level-2 entry must evaluate case-sensitively and UInt8 on parallel span workers"
+                    );
+                }
+            }
+        });
+
+        // Migration statement outside Raft: workers inherit ReplicatedApplyGuard and keep legacy
+        // case-folded (8) + Bool.
+        {
+            let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
+            for _ in 0..4 {
+                assert_eq!(
+                    run_parallel_checks(),
+                    (8, bool_type.clone(), None),
+                    "migration statement outside Raft must forward apply state to parallel span workers"
+                );
+            }
+        }
+
+        // Pool workers remain clean for subsequent non-apply queries.
+        assert_eq!(run_parallel_checks(), (2, u8_type, Some(8)));
 
         drop(db);
         let _ = std::fs::remove_dir_all(dir);

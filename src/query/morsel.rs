@@ -310,14 +310,24 @@ impl ScopedWorkerPool {
             return;
         }
 
-        // Helper threads do not share the caller's thread-locals. When a custom-table worker cap
-        // override (or a test cap) is active, carry the caller's resolved cap over to every task
-        // so nested `ct_worker_count()` calls agree with the caller. In the default configuration
-        // nothing is pinned and `f` runs unwrapped.
-        match crate::storage::custom_tables::ct_worker_cap_to_pin() {
-            None => self.dispatch_to_helpers(eff_workers, num_tasks, f),
-            Some(cap) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+        // Helper threads do not share the caller's thread-locals. Carry over any active
+        // custom-table worker cap pin and any replicated apply-level context so helper threads
+        // evaluate expressions and nested pool caps identically to the caller. In the default
+        // configuration nothing is pinned and `f` runs unwrapped.
+        let cap = crate::storage::custom_tables::ct_worker_cap_to_pin();
+        let apply_ctx = crate::cluster::apply_level::ApplyLevelWorkerContext::capture();
+        match (cap, apply_ctx.is_default()) {
+            (None, true) => self.dispatch_to_helpers(eff_workers, num_tasks, f),
+            (Some(cap), true) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
                 crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || f(task_idx))
+            }),
+            (None, false) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                apply_ctx.run(|| f(task_idx))
+            }),
+            (Some(cap), false) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                apply_ctx.run(|| {
+                    crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || f(task_idx))
+                })
             }),
         }
     }

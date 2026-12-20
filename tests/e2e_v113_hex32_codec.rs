@@ -1442,11 +1442,17 @@ fn hex32_remote_counting_object_store_sparse_self_join_q84() {
         let io = counting.snapshot();
         assert_eq!(res.rows[0][0].as_i64(), Some(expected_cnt));
         let mut total_body_gets = 0u64;
+        let mut total_body_bytes = 0u64;
         for (seg_key, cols) in &sj_col_maps {
             let (tid_off, tid_len) = cols["TraceId"];
             let (body_off, body_len) = cols["Body"];
             let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
             total_body_gets += body_gets;
+            total_body_bytes += body_bytes;
+            assert!(
+                body_gets <= 5,
+                "Self-join hasToken Body GETs must stay bounded (<= 5) on {seg_key}, got {body_gets}"
+            );
             assert!(
                 body_bytes <= body_len,
                 "Self-join hasToken Body read must stay bounded on {seg_key}: {body_bytes} / {body_len} B"
@@ -1463,8 +1469,41 @@ fn hex32_remote_counting_object_store_sparse_self_join_q84() {
             );
         }
         assert!(
-            total_body_gets > 0,
+            total_body_gets > 0 && total_body_bytes > 0,
             "Self-join hasToken must read Body tiles for exact-case residual verification"
+        );
+        let ctidx_gets: usize = io
+            .per_key_ranges
+            .iter()
+            .filter(|(k, _)| k.ends_with(".ctidx"))
+            .map(|(_, v)| v.len())
+            .sum();
+        let other_gets: usize = io
+            .per_key_ranges
+            .iter()
+            .filter(|(k, _)| !k.ends_with(".ctseg") && !k.ends_with(".ctidx"))
+            .map(|(_, v)| v.len())
+            .sum();
+        assert!(
+            ctidx_gets <= sj_col_maps.len() * 2,
+            "Self-join hasToken .ctidx GETs must stay bounded, got {ctidx_gets}"
+        );
+        assert_eq!(
+            other_gets, 0,
+            "Self-join hasToken must not read non-segment objects, got {other_gets}"
+        );
+        let upper_res = db
+            .query(
+                "SELECT count(DISTINCT a.TraceId) \
+                 FROM otel_sj a JOIN otel_sj b ON a.TraceId = b.TraceId \
+                 WHERE a.TraceId != '' AND a.ServiceName = 'frontend' \
+                 AND hasToken(a.Body, 'FAILED') AND b.ServiceName = 'payment'",
+            )
+            .unwrap();
+        assert_eq!(
+            upper_res.rows[0][0].as_i64(),
+            Some(0),
+            "case-sensitive Q84 hasToken(a.Body, 'FAILED') must not match lowercase 'failed'"
         );
     }
 

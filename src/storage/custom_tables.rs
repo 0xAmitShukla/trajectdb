@@ -22730,25 +22730,30 @@ impl CustomTableStore {
             let (a_surviving, b_surviving): (Vec<usize>, Vec<usize>) =
                 if seg.is_remote() && a_ok && b_ok {
                     let cap_pin = ct_worker_cap_to_pin();
+                    let apply_ctx =
+                        crate::cluster::apply_level::ApplyLevelWorkerContext::capture();
                     let (a_res, b_res): (Result<Vec<usize>>, Result<Vec<usize>>) =
                         std::thread::scope(|scope| {
                             let b_handle = scope.spawn(|| -> Result<Vec<usize>> {
-                                with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
-                                    let mut b_file = seg.open_reader()?;
-                                    let mut b_cache: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
-                                    filter_segment_surviving_rows_plan(
-                                        &mut b_file,
-                                        seg,
-                                        schema_ref,
-                                        b_preds,
-                                        b_plan_ref,
-                                        &empty_keep,
-                                        &mut b_cache,
-                                        None,
-                                        None,
-                                        kr_ref,
-                                        bc_ref,
-                                    )
+                                apply_ctx.run(|| {
+                                    with_ct_worker_cap_pin(cap_pin, || -> Result<Vec<usize>> {
+                                        let mut b_file = seg.open_reader()?;
+                                        let mut b_cache: HashMap<u32, Arc<Vec<u8>>> =
+                                            HashMap::new();
+                                        filter_segment_surviving_rows_plan(
+                                            &mut b_file,
+                                            seg,
+                                            schema_ref,
+                                            b_preds,
+                                            b_plan_ref,
+                                            &empty_keep,
+                                            &mut b_cache,
+                                            None,
+                                            None,
+                                            kr_ref,
+                                            bc_ref,
+                                        )
+                                    })
                                 })
                             });
                             let a_out = (|| -> Result<Vec<usize>> {
