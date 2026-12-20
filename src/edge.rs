@@ -2238,6 +2238,8 @@ struct PlainWalPairState {
     base_ckpt_seq: u64,
     base_digest_set: bool,
     mid_snap_active: bool,
+    self_digest: [u8; 16],
+    self_digest_set: bool,
 }
 
 // ── TrajectEdgeDb Main Struct ────────────────────────────────────────────────────────────────────
@@ -5986,13 +5988,18 @@ impl TrajectEdgeDb {
         if pos != raw.len() {
             return Err(corrupt("trailing unexpected bytes in .tedge snapshot"));
         }
-        if !zeroize_sensitive && !db.wal_pair.mid_snap_active {
+        if !zeroize_sensitive && db.edge_format_level >= EDGE_FORMAT_LEVEL_WAL_PAIRING {
             let h = blake3::hash(&raw[..hash_end]);
             let mut d = [0u8; 16];
             d.copy_from_slice(&h[..16]);
-            let ep = db.wal_pair.plain_epoch;
-            let ck = db.checkpoint_wal_seq;
-            db.set_wal_base(d, ep, ck);
+            if db.wal_pair.mid_snap_active {
+                db.wal_pair.self_digest = d;
+                db.wal_pair.self_digest_set = true;
+            } else {
+                let ep = db.wal_pair.plain_epoch;
+                let ck = db.checkpoint_wal_seq;
+                db.set_wal_base(d, ep, ck);
+            }
         }
         db.restore_capacity();
         Ok(db)
@@ -6218,6 +6225,7 @@ impl TrajectEdgeDb {
         self.wal_pair.base_ckpt_seq = ckpt_seq;
         self.wal_pair.base_digest_set = true;
         self.wal_pair.mid_snap_active = false;
+        self.wal_pair.self_digest_set = false;
     }
 
     #[inline(never)]
@@ -6230,6 +6238,25 @@ impl TrajectEdgeDb {
         Ok((ep, ck, d))
     }
 
+    #[inline(never)]
+    fn resolve_wal_base(&mut self) -> Result<(u64, u64, [u8; 16])> {
+        if self.wal_pair.base_digest_set && !self.wal_pair.mid_snap_active {
+            Ok((
+                self.wal_pair.base_epoch,
+                self.wal_pair.base_ckpt_seq,
+                self.wal_pair.base_digest,
+            ))
+        } else if self.wal_pair.self_digest_set {
+            let ep = self.wal_pair.plain_epoch;
+            let ck = self.checkpoint_wal_seq;
+            let d = self.wal_pair.self_digest;
+            self.set_wal_base(d, ep, ck);
+            Ok((ep, ck, d))
+        } else {
+            self.capture_wal_base()
+        }
+    }
+
     /// Assign a persistent database identity and opt into edge format level 2 so plaintext
     /// snapshots and sibling `.tedge.wal` streams (`TEDW\x02` + `TDWP`) pair strictly and reject
     /// foreign or mismatched-generation WALs.
@@ -6238,9 +6265,27 @@ impl TrajectEdgeDb {
             return;
         }
         self.edge_format_level = self.edge_format_level.max(EDGE_FORMAT_LEVEL_WAL_PAIRING);
-        let _ = self.ensure_wal_db_id();
+        let db_id = self.ensure_wal_db_id();
         self.wal_pair.persist_db_id = true;
-        if !self.wal_pair.base_digest_set && !self.wal_pair.mid_snap_active {
+        if self.wal_pair.base_digest_set
+            && self.wal_buf.len() >= 5
+            && self.wal_buf[0..4] == EDGE_WAL_MAGIC
+            && self.wal_buf[4] == EDGE_WAL_VERSION
+        {
+            let mut upgraded = Vec::with_capacity(self.wal_buf.len() + EDGE_WAL_PAIR_HEADER_BYTES);
+            Self::push_wal_header(
+                &mut upgraded,
+                Some((
+                    db_id,
+                    self.wal_pair.base_epoch,
+                    self.wal_pair.base_ckpt_seq,
+                    &self.wal_pair.base_digest,
+                )),
+            );
+            upgraded.extend_from_slice(&self.wal_buf[5..]);
+            self.wal_buf = upgraded;
+            self.wal_bytes_since_checkpoint = self.wal_buf.len() as u64;
+        } else if !self.wal_pair.base_digest_set && !self.wal_pair.mid_snap_active {
             let _ = self.capture_wal_base();
         }
     }
@@ -6284,16 +6329,7 @@ impl TrajectEdgeDb {
             );
             return Ok(());
         }
-        let (base_epoch, base_ckpt_seq, digest) =
-            if self.wal_pair.base_digest_set && !self.wal_pair.mid_snap_active {
-                (
-                    self.wal_pair.base_epoch,
-                    self.wal_pair.base_ckpt_seq,
-                    self.wal_pair.base_digest,
-                )
-            } else {
-                self.capture_wal_base()?
-            };
+        let (base_epoch, base_ckpt_seq, digest) = self.resolve_wal_base()?;
         let db_id = self.ensure_wal_db_id();
         Self::push_wal_header(
             &mut self.wal_buf,
@@ -6751,6 +6787,12 @@ impl TrajectEdgeDb {
                             self.wal_pair.base_ckpt_seq,
                             self.wal_pair.base_digest,
                         )
+                    } else if self.wal_pair.self_digest_set {
+                        (
+                            self.wal_pair.plain_epoch,
+                            self.checkpoint_wal_seq,
+                            self.wal_pair.self_digest,
+                        )
                     } else {
                         let mut d = [0u8; 16];
                         let _ = self.to_plaintext_raw(false, Some(&mut d))?;
@@ -6908,17 +6950,10 @@ impl TrajectEdgeDb {
             if bytes.get(5..9) != Some(EDGE_WAL_PAIR_MAGIC.as_slice()) {
                 return Err(Self::plain_wal_err(false));
             }
-        } else if wal_version == EDGE_WAL_VERSION {
-            if bytes.get(5..9) == Some(EDGE_WAL_PAIR_MAGIC.as_slice()) {
-                return Err(Self::plain_wal_err(false));
-            }
-            if self.encryption_key.is_none()
-                && self.wal_pair.persist_db_id
-                && self.wal_pair.db_id != 0
-                && bytes.len() > 5
-            {
-                return Err(Self::plain_wal_err(false));
-            }
+        } else if wal_version == EDGE_WAL_VERSION
+            && bytes.get(5..9) == Some(EDGE_WAL_PAIR_MAGIC.as_slice())
+        {
+            return Err(Self::plain_wal_err(false));
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -6972,6 +7007,7 @@ impl TrajectEdgeDb {
         let mut seen_live_enc_frame = false;
         let mut plain_stale_window = false;
         let mut plain_adopt_db_id = 0u64;
+        let mut plain_matched_exact_base = false;
         let mut is_paired_plain_wal = false;
         let mut plain_pair_hdr: Option<(u64, u64, u64, [u8; 16])> = None;
         let mut expected_plain_seq = expected_enc_seq;
@@ -7005,9 +7041,11 @@ impl TrajectEdgeDb {
             wal_base_digest_arr.copy_from_slice(&h[30..46]);
 
             let mut plain_self_digest = [0u8; 16];
-            if self.wal_pair.base_digest_set && !self.wal_pair.mid_snap_active {
+            if self.wal_pair.self_digest_set {
+                plain_self_digest = self.wal_pair.self_digest;
+            } else if self.wal_pair.base_digest_set && !self.wal_pair.mid_snap_active {
                 plain_self_digest = self.wal_pair.base_digest;
-            } else if !self.wal_pair.mid_snap_active {
+            } else {
                 let _ = self.to_plaintext_raw(false, Some(&mut plain_self_digest))?;
             }
 
@@ -7018,8 +7056,7 @@ impl TrajectEdgeDb {
                 && wal_base_ckpt_seq == self.wal_pair.base_ckpt_seq
                 && wal_base_digest_arr == self.wal_pair.base_digest
                 && id_ok;
-            let matches_exact_base = !self.wal_pair.mid_snap_active
-                && wal_base_epoch == self.wal_pair.plain_epoch
+            let matches_exact_base = wal_base_epoch == self.wal_pair.plain_epoch
                 && wal_base_ckpt_seq == self.checkpoint_wal_seq
                 && wal_base_digest_arr == plain_self_digest
                 && id_ok;
@@ -7028,6 +7065,7 @@ impl TrajectEdgeDb {
                 if self.wal_pair.db_id == 0 {
                     plain_adopt_db_id = wal_db_id;
                 }
+                plain_matched_exact_base = !matches_mid_wal && matches_exact_base;
                 plain_pair_hdr = Some((
                     wal_db_id,
                     wal_base_epoch,
@@ -7044,6 +7082,13 @@ impl TrajectEdgeDb {
                 return Err(Self::plain_wal_err(false));
             }
             cur_pos += EDGE_WAL_PAIR_HEADER_BYTES;
+        } else if self.encryption_key.is_none()
+            && self.wal_pair.persist_db_id
+            && self.wal_pair.db_id != 0
+        {
+            // Legacy unpaired TEDW\x01 WAL beside an identity-bound snapshot: skip frames already
+            // reflected in the snapshot (upgrade path), but reject any live frame fail-closed.
+            plain_stale_window = true;
         }
 
         while cur_pos < bytes.len() {
@@ -7282,12 +7327,17 @@ impl TrajectEdgeDb {
             self.edge_format_level = self.edge_format_level.max(EDGE_FORMAT_LEVEL_WAL_PAIRING);
         }
         if let Some((_, ep, ck, d)) = plain_pair_hdr
-            && !self.wal_pair.base_digest_set
+            && (!self.wal_pair.base_digest_set || plain_matched_exact_base)
         {
-            self.wal_pair.base_digest = d;
-            self.wal_pair.base_epoch = ep;
-            self.wal_pair.base_ckpt_seq = ck;
-            self.wal_pair.base_digest_set = true;
+            self.set_wal_base(d, ep, ck);
+        } else if retain_in_mem
+            && !staged.is_empty()
+            && !staged[0].is_encrypted
+            && plain_pair_hdr.is_none()
+            && !self.wal_pair.base_digest_set
+            && !self.wal_pair.mid_snap_active
+        {
+            let _ = self.capture_wal_base()?;
         }
         if retain_in_mem && self.wal_buf.is_empty() && !staged.is_empty() {
             self.ensure_wal_buf_header(
@@ -7950,7 +8000,9 @@ impl TrajectEdgeDb {
         if self.encryption_key.is_none()
             && self.edge_format_level >= EDGE_FORMAT_LEVEL_WAL_PAIRING
         {
+            self.wal_pair.base_digest_set = false;
             self.wal_pair.mid_snap_active = false;
+            self.wal_pair.self_digest_set = false;
             let mut d = [0u8; 16];
             if self.to_plaintext_raw(false, Some(&mut d)).is_ok() {
                 post_ckpt_digest = Some(d);
@@ -8035,6 +8087,7 @@ impl TrajectEdgeDb {
         self.wal_frames_since_checkpoint = 0;
         self.wal_pair.base_digest_set = false;
         self.wal_pair.mid_snap_active = false;
+        self.wal_pair.self_digest_set = false;
         self.wal_last_error = None;
         self.wal_total_checkpoints = self.wal_total_checkpoints.saturating_add(1);
         Ok(())
@@ -16166,14 +16219,35 @@ mod tests {
         assert_eq!(gap_err.error_code(), "ERR_CORRUPTION", "{gap_err:?}");
         assert_eq!(gap_probe.stats().blobs, 0, "atomic staging must not leak frame 1 on gap");
 
-        // 5. Legacy unpaired TEDW\x01 WAL with frames beside an identity-bound level-2 snapshot must fail closed!
-        let mut legacy_single = Vec::new();
-        legacy_single.extend_from_slice(&EDGE_WAL_MAGIC);
-        legacy_single.push(EDGE_WAL_VERSION);
-        legacy_single.extend_from_slice(frames[0]);
+        // 5. Legacy unpaired TEDW\x01 WAL beside an identity-bound level-2 snapshot:
+        //    - any LIVE frame (seq > checkpoint_wal_seq) MUST fail closed (ERR_CORRUPTION);
+        //    - purely STALE frames (seq <= checkpoint_wal_seq, 0 live frames, e.g. upgrade path)
+        //      succeed with 0 frames replayed.
+        let mut legacy_stale = Vec::new();
+        legacy_stale.extend_from_slice(&EDGE_WAL_MAGIC);
+        legacy_stale.push(EDGE_WAL_VERSION);
+        legacy_stale.extend_from_slice(frames[0]); // seq 1 <= y_snap ckpt 5
         let mut y_probe3 = TrajectEdgeDb::from_bytes(&y_snap).unwrap();
-        let leg_err = y_probe3.apply_wal_bytes(&legacy_single).unwrap_err();
-        assert_eq!(leg_err.error_code(), "ERR_CORRUPTION", "{leg_err:?}");
+        let stale_rep = y_probe3.apply_wal_bytes(&legacy_stale).unwrap();
+        assert_eq!(stale_rep.frames_replayed, 0);
+        assert_eq!(y_probe3.stats().spans, 5);
+
+        let mut empty_l2 = TrajectEdgeDb::new();
+        empty_l2.bind_wal_identity();
+        let empty_l2_snap = empty_l2.to_bytes().unwrap();
+        let mut empty_l2_probe = TrajectEdgeDb::from_bytes(&empty_l2_snap).unwrap();
+        let leg_live_err = empty_l2_probe.apply_wal_bytes(&legacy_stale).unwrap_err();
+        assert_eq!(leg_live_err.error_code(), "ERR_CORRUPTION", "{leg_live_err:?}");
+
+        let mut legacy_high = TrajectEdgeDb::new();
+        legacy_high.enable_wal(true);
+        for i in 1..=6u64 {
+            let _ = legacy_high.put_blob(format!("hi-{i}").as_bytes()).unwrap();
+        }
+        let legacy_high_wal = legacy_high.export_wal_bytes();
+        let mut y_probe4 = TrajectEdgeDb::from_bytes(&y_snap).unwrap();
+        let leg_high_err = y_probe4.apply_wal_bytes(&legacy_high_wal).unwrap_err();
+        assert_eq!(leg_high_err.error_code(), "ERR_CORRUPTION", "{leg_high_err:?}");
 
         // 6. TDWP header disguised under TEDW\x01 must be rejected!
         let mut disguised = wal_101_150.clone();
@@ -16421,7 +16495,7 @@ mod tests {
             "rejected post-checkpoint WAL must not be truncated"
         );
 
-        // Unlogged config setter between open and first write on native default level and level 2.
+        // Unlogged config setters between open and first write on native default level and level 2.
         for (name, level2) in [("setter-l1.tedge", false), ("setter-l2.tedge", true)] {
             let s_snap = dir.join(name);
             if level2 {
@@ -16430,6 +16504,7 @@ mod tests {
             {
                 let mut s = TrajectEdgeDb::open_persistent(&s_snap).unwrap();
                 s.set_store_exact_f32(true);
+                s.set_max_sensor_frames(10);
                 s.ingest_span(EdgeSpan {
                     span_id: "s-1".into(),
                     trace_id: "tr-s".into(),
@@ -16444,7 +16519,199 @@ mod tests {
             assert_eq!(reopened.wal_stats().recovered_frames, 1, "case {name}");
         }
 
+        // Native level-2 checkpoint -> post-checkpoint write -> reopen must succeed (no stale mid-WAL flag).
+        let ck_snap = dir.join("l2-ckpt-write.tedge");
+        seed_level2(&ck_snap);
+        {
+            let mut db = TrajectEdgeDb::open_persistent(&ck_snap).unwrap();
+            db.ingest_span(EdgeSpan {
+                span_id: "ck-1".into(),
+                trace_id: "tr-ck".into(),
+                name: "a".into(),
+                timestamp_ms: 1,
+                ..Default::default()
+            })
+            .unwrap();
+            db.checkpoint().unwrap();
+            db.ingest_span(EdgeSpan {
+                span_id: "ck-2".into(),
+                trace_id: "tr-ck".into(),
+                name: "b".into(),
+                timestamp_ms: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        {
+            let mut reopened = TrajectEdgeDb::open_persistent(&ck_snap).unwrap();
+            assert_eq!(reopened.stats().spans, 2);
+            assert_eq!(reopened.wal_stats().recovered_frames, 1);
+            reopened.checkpoint().unwrap();
+            reopened
+                .ingest_span(EdgeSpan {
+                    span_id: "ck-3".into(),
+                    trace_id: "tr-ck".into(),
+                    name: "c".into(),
+                    timestamp_ms: 3,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        {
+            let reopened2 = TrajectEdgeDb::open_persistent(&ck_snap).unwrap();
+            assert_eq!(reopened2.stats().spans, 3);
+            assert_eq!(reopened2.wal_stats().recovered_frames, 1);
+        }
+
+        // Default level-1 open_persistent on a new path keeps legacy TEDG (no field 15) and TEDW\x01 WAL,
+        // while level-2 WAL uses TEDW\x02 so older readers fail closed before truncating.
+        let v1_snap = dir.join("v1-compat.tedge");
+        let v1_wal = TrajectEdgeDb::wal_path_for(&v1_snap);
+        {
+            let mut db = TrajectEdgeDb::open_persistent(&v1_snap).unwrap();
+            assert_eq!(db.edge_format_level(), EDGE_FORMAT_LEVEL_DEFAULT);
+            db.ingest_span(EdgeSpan {
+                span_id: "v1-1".into(),
+                trace_id: "tr-v1".into(),
+                name: "s".into(),
+                timestamp_ms: 1,
+                ..Default::default()
+            })
+            .unwrap();
+            let wal_bytes = fs::read(&v1_wal).unwrap();
+            assert_eq!(&wal_bytes[0..4], &EDGE_WAL_MAGIC);
+            assert_eq!(wal_bytes[4], EDGE_WAL_VERSION);
+            assert_eq!(wal_bytes.get(5..9), Some(EDGE_WAL_FRAME_MAGIC.as_slice()));
+            db.checkpoint().unwrap();
+            assert_eq!(db.edge_format_level(), EDGE_FORMAT_LEVEL_DEFAULT);
+        }
+        let v1_snap_bytes = fs::read(&v1_snap).unwrap();
+        let v1_dec = TrajectEdgeDb::from_bytes(&v1_snap_bytes).unwrap();
+        assert_eq!(v1_dec.stats().spans, 1);
+        assert_eq!(v1_dec.edge_format_level(), EDGE_FORMAT_LEVEL_DEFAULT);
+        assert_eq!(v1_dec.wal_pair.db_id, 0);
+        assert!(!v1_dec.wal_pair.persist_db_id);
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_level2_mid_wal_reopen_new_wal_and_v112_upgrade_paths() {
+        // 1. Mid-WAL snapshot -> reopen with no live WAL -> write new frame -> reopen must succeed!
+        let mut db = TrajectEdgeDb::new();
+        db.bind_wal_identity();
+        db.enable_wal(true);
+        db.ingest_span(EdgeSpan {
+            span_id: "mid-1".into(),
+            trace_id: "tr-mid2".into(),
+            name: "a".into(),
+            timestamp_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let snap_mid = db.to_bytes().unwrap();
+
+        let mut reopened = TrajectEdgeDb::from_bytes(&snap_mid).unwrap();
+        reopened.enable_wal(true);
+        reopened.set_store_exact_f32(true);
+        reopened
+            .ingest_span(EdgeSpan {
+                span_id: "mid-2".into(),
+                trace_id: "tr-mid2".into(),
+                name: "b".into(),
+                timestamp_ms: 2,
+                ..Default::default()
+            })
+            .unwrap();
+        let wal_b = reopened.export_wal_bytes();
+        assert_eq!(wal_b[4], EDGE_WAL_VERSION_PAIRED);
+
+        let mut reopened2 = TrajectEdgeDb::from_bytes(&snap_mid).unwrap();
+        let rep2 = reopened2.apply_wal_bytes(&wal_b).unwrap();
+        assert_eq!(rep2.frames_replayed, 1);
+        assert_eq!(reopened2.stats().spans, 2);
+
+        // Chained mid-WAL snapshot after replaying the new WAL -> write C -> reopen must also succeed!
+        reopened2.enable_wal(true);
+        let snap_mid2 = reopened2.to_bytes().unwrap();
+        reopened2
+            .ingest_span(EdgeSpan {
+                span_id: "mid-3".into(),
+                trace_id: "tr-mid2".into(),
+                name: "c".into(),
+                timestamp_ms: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        let wal_bc = reopened2.export_wal_bytes();
+        let mut reopened3 = TrajectEdgeDb::from_bytes(&snap_mid2).unwrap();
+        let rep3 = reopened3.apply_wal_bytes(&wal_bc).unwrap();
+        assert_eq!(rep3.frames_replayed, 1);
+        assert_eq!(reopened3.stats().spans, 3);
+
+        // 2. Legacy v1.12.0 level-1 DB with pending TEDW\x01 WAL upgraded via bind_wal_identity():
+        let mut legacy = TrajectEdgeDb::new();
+        legacy.enable_wal(true);
+        let snap_v1 = legacy.to_bytes().unwrap();
+        legacy
+            .ingest_span(EdgeSpan {
+                span_id: "upg-a".into(),
+                trace_id: "tr-upg".into(),
+                name: "a".into(),
+                timestamp_ms: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        let wal_v1 = legacy.export_wal_bytes();
+        assert_eq!(wal_v1[4], EDGE_WAL_VERSION);
+
+        // 2a. Open v1.12.0 snap+WAL -> bind_wal_identity -> saveToOpfs (no checkpoint, old TEDW\x01 WAL on disk) -> reopen!
+        let mut upg_a = TrajectEdgeDb::from_bytes(&snap_v1).unwrap();
+        assert_eq!(upg_a.apply_wal_bytes(&wal_v1).unwrap().frames_replayed, 1);
+        upg_a.enable_wal(true);
+        upg_a.bind_wal_identity();
+        let snap_v2_a = upg_a.to_bytes().unwrap();
+        let mut reopen_a = TrajectEdgeDb::from_bytes(&snap_v2_a).unwrap();
+        let rep_a = reopen_a.apply_wal_bytes(&wal_v1).unwrap();
+        assert_eq!(rep_a.frames_replayed, 0);
+        assert_eq!(reopen_a.stats().spans, 1);
+        // Subsequent write after reopening upgraded snapshot -> reopen must succeed!
+        reopen_a.enable_wal(true);
+        reopen_a
+            .ingest_span(EdgeSpan {
+                span_id: "upg-b".into(),
+                trace_id: "tr-upg".into(),
+                name: "b".into(),
+                timestamp_ms: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        let wal_v2_a = reopen_a.export_wal_bytes();
+        assert_eq!(wal_v2_a[4], EDGE_WAL_VERSION_PAIRED);
+        let mut reopen_a2 = TrajectEdgeDb::from_bytes(&snap_v2_a).unwrap();
+        assert_eq!(reopen_a2.apply_wal_bytes(&wal_v2_a).unwrap().frames_replayed, 1);
+        assert_eq!(reopen_a2.stats().spans, 2);
+
+        // 2b. Open v1.12.0 snap+WAL -> bind_wal_identity -> saveToOpfs -> write B -> saveWalToOpfs -> reopen!
+        upg_a
+            .ingest_span(EdgeSpan {
+                span_id: "upg-b2".into(),
+                trace_id: "tr-upg".into(),
+                name: "b2".into(),
+                timestamp_ms: 21,
+                ..Default::default()
+            })
+            .unwrap();
+        let wal_v2_b = upg_a.export_wal_bytes();
+        assert_eq!(wal_v2_b[4], EDGE_WAL_VERSION_PAIRED);
+        let mut reopen_b = TrajectEdgeDb::from_bytes(&snap_v2_a).unwrap();
+        assert_eq!(reopen_b.apply_wal_bytes(&wal_v2_b).unwrap().frames_replayed, 1);
+        assert_eq!(reopen_b.stats().spans, 2);
+
+        // 2c. Open v1.12.0 snap+WAL -> bind_wal_identity -> write B -> saveWalToOpfs (keep snap_v1 on disk) -> reopen!
+        let mut reopen_c = TrajectEdgeDb::from_bytes(&snap_v1).unwrap();
+        assert_eq!(reopen_c.apply_wal_bytes(&wal_v2_b).unwrap().frames_replayed, 2);
+        assert_eq!(reopen_c.stats().spans, 2);
     }
 }
 

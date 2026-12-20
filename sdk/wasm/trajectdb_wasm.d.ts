@@ -683,7 +683,17 @@ export class TrajectEdgeWasm {
     snapshotBytes: Uint8Array | ArrayBuffer,
     options?: OpenSnapshotOptions
   ): TrajectEdgeInstance;
+  /**
+   * Open a `.tedge` snapshot from Browser OPFS (or fresh if missing), acquiring an exclusive
+   * filename lock until `close()` / `free()`. Plaintext handles opt into edge format level 2
+   * (pairing metadata + `TEDW\x02` WAL headers), which older v1.12.0 bundles reject fail-closed.
+   */
   openFromOpfs(filename?: string, options?: OpenSnapshotOptions): Promise<TrajectEdgeInstance>;
+  /**
+   * Open a `.tedge` snapshot and replay its sibling `<filename>.wal` from Browser OPFS, acquiring
+   * an exclusive filename lock until `close()` / `free()`. Plaintext handles opt into edge format
+   * level 2 (pairing metadata + `TEDW\x02` WAL headers), which older v1.12.0 bundles reject fail-closed.
+   */
   openFromOpfsWithWal(
     filename?: string,
     options?: OpenSnapshotOptions

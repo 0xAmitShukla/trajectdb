@@ -108,11 +108,16 @@ function isEncryptedSnapshotBytes(bytes) {
   );
 }
 
-// Allowlist of genuine snapshot format/integrity errors that qualify for `.prev` fallback.
+// Errors that MUST rethrow directly without falling back to `.prev` (even when formatted under
+// the engine's `Data corruption:` prefix, such as XChaCha20-Poly1305 wrong-key/AEAD failures).
+const NON_FALLBACK_SNAPSHOT_RE =
+  /authentication|tag mismatch|wrong key|wrong AAD|xchacha20|poly1305|aead|encryption key|plaintext \.tedge snapshot rejected|passphrase/i;
+
+// Allowlist of genuine plaintext snapshot format/integrity errors that qualify for `.prev` fallback.
 // Non-corruption failures (WASM OOM, missing/wrong encryption key, plaintext-with-key rejection,
 // decryption/AEAD tag mismatch, or missing exports) MUST rethrow without touching `.prev`.
 const CORRUPT_SNAPSHOT_RE =
-  /truncated|corrupt|invalid .*\.tedge|magic|checksum|crc32c|lz4|unexpected bytes|unsupported .*\.tedge|uncompressed length mismatch|decompressed length mismatch|malformed|blob references missing|blob declared raw_len|indexed field references|unknown frame encoding|sensor dim|TECL length|invalid recorder length/i;
+  /truncated|invalid .*\.tedge|magic|checksum|crc32c|lz4|unexpected bytes|unsupported .*\.tedge|uncompressed length mismatch|decompressed length mismatch|malformed|blob references missing|blob declared raw_len|indexed field references|unknown frame encoding|sensor dim|TECL length|invalid recorder length|unexpected EOF|offset overflow|invalid UTF-?8|varint|chunk raw_len|unsupported WAL pairing flags/i;
 
 function isValidSnapshotHeader(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 14) return false;
@@ -586,8 +591,8 @@ export class TrajectEdgeWasm {
         // Missing primary snapshot means the DB is new or was deleted; never resurrect from `.prev`.
         if (prevBuf !== null) {
           await removeOpfsEntryBestEffort(root, `${normName}.prev`);
-          await removeOpfsEntryBestEffort(root, `${normName}.tmp`);
         }
+        await removeOpfsEntryBestEffort(root, `${normName}.tmp`);
         db = openFresh();
       } else if (snapBuf.length === 0) {
         db = tryOpenPrev("zero-length (truncated during a prior write)");
@@ -598,7 +603,7 @@ export class TrajectEdgeWasm {
           db = this.openBytes(snapBuf, options);
         } catch (openErr) {
           const msg = openErr && openErr.message ? String(openErr.message) : "";
-          if (!CORRUPT_SNAPSHOT_RE.test(msg)) {
+          if (NON_FALLBACK_SNAPSHOT_RE.test(msg) || !CORRUPT_SNAPSHOT_RE.test(msg)) {
             throw openErr;
           }
           db = tryOpenPrev(`corrupt or truncated (${msg || "decode failed"})`, openErr);
@@ -753,8 +758,9 @@ export class TrajectEdgeInstance {
 
   _markCheckpointIfRotated(before) {
     const after = this._snapshotWalCheckpointState();
-    if (!before || !after) return;
     if (
+      !before ||
+      !after ||
       after.totalCheckpoints > before.totalCheckpoints ||
       (before.bytesSinceCheckpoint > 0 && after.bytesSinceCheckpoint === 0)
     ) {

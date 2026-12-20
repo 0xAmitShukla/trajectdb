@@ -1046,6 +1046,108 @@ async function testOpfsPlaintextWalPairingAndQuotaRecovery(runtime) {
     );
     assert.deepEqual(opfs.files.get(`${passFile}.wal`), durablePassWal);
     pp1.close();
+
+    // 10. Reopen from a mid-WAL snapshot (saved without checkpoint), write new row, saveWalToOpfs, reopen!
+    const midReopenFile = "mid-reopen-write.tedge";
+    const mr1 = await runtime.openFromOpfsWithWal(midReopenFile);
+    mr1.ingestSpan({ span_id: "mr_A", trace_id: "tr_mr", name: "a", timestamp_ms: 100 });
+    await mr1.saveToOpfs(midReopenFile); // no checkpoint, no saveWalToOpfs
+    mr1.close();
+    const mr2 = await runtime.openFromOpfsWithWal(midReopenFile);
+    assert.deepEqual(spanIds(mr2), ["mr_A"]);
+    mr2.ingestSpan({ span_id: "mr_B", trace_id: "tr_mr", name: "b", timestamp_ms: 200 });
+    await mr2.saveWalToOpfs(midReopenFile);
+    mr2.close();
+    const mr3 = await runtime.openFromOpfsWithWal(midReopenFile);
+    assert.deepEqual(spanIds(mr3), ["mr_A", "mr_B"], "reopen mid-WAL -> write -> saveWalToOpfs -> reopen must succeed");
+    mr3.close();
+
+    // 11. Upgrade from v1.12.0 level-1 snapshot + pending TEDW\x01 WAL -> saveToOpfs -> reopen!
+    const upgFile = "v112-upgrade.tedge";
+    const legacyDb = runtime.open();
+    legacyDb.enableWal(true);
+    const legacySnap = legacyDb.saveBytes();
+    legacyDb.ingestSpan({ span_id: "upg_1", trace_id: "tr_upg", name: "a", timestamp_ms: 10 });
+    const legacyWal = legacyDb.exportWalBytes();
+    legacyDb.close();
+    assert.equal(legacyWal[4], 1, "legacy level-1 WAL must use TEDW\\x01");
+    opfs.files.set(upgFile, new Uint8Array(legacySnap));
+    opfs.files.set(`${upgFile}.wal`, new Uint8Array(legacyWal));
+
+    // 11a. Open upgraded handle, saveToOpfs without checkpoint or saveWalToOpfs (leaving TEDW\x01 on disk), reopen!
+    const u1 = await runtime.openFromOpfsWithWal(upgFile);
+    assert.deepEqual(spanIds(u1), ["upg_1"]);
+    await u1.saveToOpfs(upgFile);
+    u1.close();
+    const u2 = await runtime.openFromOpfsWithWal(upgFile);
+    assert.deepEqual(spanIds(u2), ["upg_1"], "v1.12.0 DB with stale TEDW\\x01 WAL after saveToOpfs must reopen");
+    u2.ingestSpan({ span_id: "upg_2", trace_id: "tr_upg", name: "b", timestamp_ms: 20 });
+    await u2.saveWalToOpfs(upgFile);
+    assert.equal(opfs.files.get(`${upgFile}.wal`)[4], 2, "upgraded OPFS WAL must use TEDW\\x02");
+    u2.close();
+    const u3 = await runtime.openFromOpfsWithWal(upgFile);
+    assert.deepEqual(spanIds(u3), ["upg_1", "upg_2"]);
+    u3.close();
+
+    // 11b. Open v1.12.0 snap+WAL, saveToOpfs, write new frame, saveWalToOpfs, reopen!
+    const upgFile2 = "v112-upgrade-write.tedge";
+    opfs.files.set(upgFile2, new Uint8Array(legacySnap));
+    opfs.files.set(`${upgFile2}.wal`, new Uint8Array(legacyWal));
+    const uw1 = await runtime.openFromOpfsWithWal(upgFile2);
+    await uw1.saveToOpfs(upgFile2);
+    uw1.ingestSpan({ span_id: "upg_w2", trace_id: "tr_upg", name: "b", timestamp_ms: 30 });
+    await uw1.saveWalToOpfs(upgFile2);
+    assert.equal(opfs.files.get(`${upgFile2}.wal`)[4], 2, "upgraded replayed WAL must emit TEDW\\x02");
+    uw1.close();
+    const uw2 = await runtime.openFromOpfsWithWal(upgFile2);
+    assert.deepEqual(spanIds(uw2), ["upg_1", "upg_w2"]);
+    uw2.close();
+
+    // 12. Key rotation K1 -> K2 leaves K1 in .prev; opening with stale K1 MUST reject without .prev fallback!
+    const rotFile = "key-rot-no-fallback.tedge";
+    const key1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    const key2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    const r1 = await runtime.openFromOpfsWithWal(rotFile, { encryptionKeyHex: key1 });
+    r1.ingestSpan({ span_id: "rot_1", trace_id: "tr_rot", timestamp_ms: 1 });
+    r1.checkpoint();
+    await r1.saveToOpfs(rotFile);
+    await r1.saveWalToOpfs(rotFile);
+    r1.setEncryptionKeyHex(key2);
+    r1.ingestSpan({ span_id: "rot_2", trace_id: "tr_rot", timestamp_ms: 2 });
+    r1.checkpoint();
+    await r1.saveToOpfs(rotFile);
+    await r1.saveWalToOpfs(rotFile);
+    r1.close();
+    assert.ok(opfs.files.has(`${rotFile}.prev`), "encrypted rotation save creates encrypted .prev");
+    const rotMainBefore = new Uint8Array(opfs.files.get(rotFile));
+    const rotPrevBefore = new Uint8Array(opfs.files.get(`${rotFile}.prev`));
+
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(rotFile, { encryptionKeyHex: key1 }),
+      (err) =>
+        !(err instanceof OpfsSnapshotCorruptError) &&
+        /authentication|tag mismatch|wrong key/i.test(String(err.message)),
+      "stale key K1 after K1->K2 rotation must reject with AEAD auth error and never silently open .prev"
+    );
+    assert.deepEqual(opfs.files.get(rotFile), rotMainBefore, "wrong-key open must leave main unchanged");
+    assert.deepEqual(opfs.files.get(`${rotFile}.prev`), rotPrevBefore, "wrong-key open must leave .prev unchanged");
+
+    // Encrypted TEDE truncated past the 48-byte header must also rethrow AEAD error without .prev fallback.
+    const truncEncMain = rotMainBefore.subarray(0, Math.max(48, rotMainBefore.length - 8));
+    opfs.files.set(rotFile, new Uint8Array(truncEncMain));
+    await assert.rejects(
+      runtime.openFromOpfsWithWal(rotFile, { encryptionKeyHex: key2 }),
+      (err) =>
+        !(err instanceof OpfsSnapshotCorruptError) &&
+        /authentication|tag mismatch|wrong key/i.test(String(err.message)),
+      "encrypted TEDE truncated past 48B must rethrow AEAD error without falling back to .prev"
+    );
+
+    // Restoring valid main and opening with K2 sees both rows intact!
+    opfs.files.set(rotFile, rotMainBefore);
+    const r2 = await runtime.openFromOpfsWithWal(rotFile, { encryptionKeyHex: key2 });
+    assert.deepEqual(spanIds(r2), ["rot_1", "rot_2"]);
+    r2.close();
   } finally {
     if (savedNavigator) {
       Object.defineProperty(globalThis, "navigator", savedNavigator);
