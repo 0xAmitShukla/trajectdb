@@ -730,7 +730,7 @@ fn ch_http_row_count(db: &TrajectDb, api_key: &str, sql: &str) -> usize {
             path: "/".into(),
             query: String::new(),
             headers: HashMap::from([("x-clickhouse-key".into(), api_key.into())]),
-            body: format!("{sql} FORMAT JSONEachRow").into_bytes(),
+            body: format!("{sql} FORMAT JSON").into_bytes(),
         },
     );
     let body = String::from_utf8(resp.body).expect("utf8 ClickHouse HTTP response");
@@ -738,7 +738,13 @@ fn ch_http_row_count(db: &TrajectDb, api_key: &str, sql: &str) -> usize {
         resp.status, 200,
         "ClickHouse HTTP query failed ({sql}): {body}"
     );
-    body.lines().filter(|l| !l.trim().is_empty()).count()
+    let parsed = trajectdb::codec::json::parse(&body)
+        .unwrap_or_else(|e| panic!("invalid ClickHouse HTTP JSON ({sql}): {e}: {body}"));
+    parsed
+        .get("data")
+        .and_then(|v| v.as_array())
+        .unwrap_or_else(|| panic!("missing data array in ClickHouse HTTP JSON ({sql}): {body}"))
+        .len()
 }
 
 #[test]
