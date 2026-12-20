@@ -15505,15 +15505,20 @@ mod tests {
             let mut repl_conn = PgWireClient {
                 stream: Some(MaybeTlsStream::Plain(client_tcp)),
                 timeout: Duration::from_secs(5),
+                cur_read_timeout: None,
+                read_buf: vec![0u8; 64 * 1024],
+                read_pos: 0,
+                read_end: 0,
                 backend_key: None,
                 server_version_num: 170_000,
                 copy_out_aborted: false,
                 max_message_bytes: MAX_PG_WIRE_FRAME_BYTES,
                 max_copy_row_bytes: MAX_PG_COPY_LINE_BYTES,
             };
+            let lag_tracker = StreamingLagTracker::new(ck.confirmed_flush_lsn, ck.confirmed_flush_lsn);
 
             let err = runner
-                .run_replication_loop(&mut repl_conn, &mut ck, &shutdown)
+                .run_replication_loop(&mut repl_conn, &mut ck, &lag_tracker, &shutdown)
                 .expect_err("uncovered DML using a covered reserved-name Relation must fail");
             let _ = done_tx.send(());
             srv.join().unwrap();
@@ -15605,15 +15610,20 @@ mod tests {
         let mut repl_conn = PgWireClient {
             stream: Some(MaybeTlsStream::Plain(client_tcp)),
             timeout: Duration::from_secs(5),
+            cur_read_timeout: None,
+            read_buf: vec![0u8; 64 * 1024],
+            read_pos: 0,
+            read_end: 0,
             backend_key: None,
             server_version_num: 170_000,
             copy_out_aborted: false,
             max_message_bytes: MAX_PG_WIRE_FRAME_BYTES,
             max_copy_row_bytes: MAX_PG_COPY_LINE_BYTES,
         };
+        let lag_tracker = StreamingLagTracker::new(ck.confirmed_flush_lsn, ck.confirmed_flush_lsn);
 
         runner
-            .run_replication_loop(&mut repl_conn, &mut ck, &shutdown)
+            .run_replication_loop(&mut repl_conn, &mut ck, &lag_tracker, &shutdown)
             .expect("clean Relation replacing a covered reserved-name Relation must succeed");
         srv.join().unwrap();
 

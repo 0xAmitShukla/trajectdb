@@ -17066,9 +17066,9 @@ impl TrajectDb {
         let need_hydrate_for_where = where_clause
             .is_some_and(crate::query::executor::span_where_needs_payload_hydration);
         let map_del_hydration_err = |e: DbError| {
-            if is_replicated && !is_node_local_hydration_error(&e) {
-                e
-            } else if crate::cluster::apply_level::replicated_node_local_halt_active() {
+            if (is_replicated && !is_node_local_hydration_error(&e))
+                || crate::cluster::apply_level::replicated_node_local_halt_active()
+            {
                 e
             } else {
                 map_span_hydration_error(e)
