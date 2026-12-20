@@ -220,7 +220,6 @@ fn ingest_n_spans(addr: &str, n: u64, prefix: &str) {
 }
 
 #[test]
-#[ignore = "external-Raft live rebalance temporarily disabled with HTTP 400 (matches v1.12.0) until duplicate rows are fixed"]
 fn test_tra66_1_external_raft_endpoints_rebalance_converges_and_survives_restart() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let dir = make_temp_dir("ext_raft");
@@ -676,105 +675,6 @@ fn test_tra66_4_raft_control_plane_with_multi_raft_shards_refuses_rebalance() {
 
     drop(_coord);
     drop(_s0);
-    drop(_raft);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn test_external_raft_endpoints_rebalance_returns_400_without_modifying_ring() {
-    let bin = env!("CARGO_BIN_EXE_trajectdb");
-    let dir = make_temp_dir("ext_raft_refuse_400");
-
-    let raft_rpc_addr = format!("127.0.0.1:{}", free_port());
-    let raft_http_addr = format!("127.0.0.1:{}", free_port());
-    let _raft = ChildGuard(
-        Command::new(bin)
-            .args([
-                "raft",
-                "--id",
-                "1",
-                "--bind",
-                &raft_rpc_addr,
-                "--health-bind",
-                &raft_http_addr,
-                "--data",
-                dir.join("raft1").to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn raft"),
-    );
-    wait_ready(&raft_http_addr, "/readyz", Duration::from_secs(15));
-
-    let mut shard_guards = Vec::new();
-    let mut shard_urls = Vec::new();
-    for s in 0..2 {
-        let addr = format!("127.0.0.1:{}", free_port());
-        shard_guards.push(ChildGuard(
-            Command::new(bin)
-                .args([
-                    "serve",
-                    "--bind",
-                    &addr,
-                    "--data",
-                    dir.join(format!("shard_{s}")).to_str().unwrap(),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn shard"),
-        ));
-        wait_ready(&addr, "/health", Duration::from_secs(15));
-        shard_urls.push(format!("http://{addr}"));
-    }
-
-    let coord_addr = format!("127.0.0.1:{}", free_port());
-    let raft_ep_url = format!("http://{raft_http_addr}");
-    let mut _coord = ChildGuard(
-        Command::new(bin)
-            .args([
-                "coordinator",
-                "--bind",
-                &coord_addr,
-                "--shards",
-                &shard_urls[0],
-                "--raft-endpoints",
-                &raft_ep_url,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn coordinator"),
-    );
-    wait_ready(&coord_addr, "/health", Duration::from_secs(15));
-    assert_own_coordinator(&mut _coord, &coord_addr, &shard_urls);
-
-    ingest_n_spans(&coord_addr, 10, "ext_raft_refuse");
-    assert_eq!(query_span_count(&coord_addr), 10);
-
-    let rebal_body = format!(r#"{{"shard_id":3,"endpoints":["{}"]}}"#, shard_urls[1]);
-    let (st, body) = http_request(&coord_addr, "POST", "/api/v1/cluster/rebalance", &rebal_body);
-    assert_eq!(
-        st, 400,
-        "external-Raft rebalance must return HTTP 400 (got {st}: {body})"
-    );
-    assert!(
-        body.contains("live rebalance is disabled in polling-only Raft mode"),
-        "expected polling-only Raft refusal message, got: {body}"
-    );
-    assert!(
-        !topology_has_shard(&coord_addr, 3),
-        "refused rebalance must not register shard 3"
-    );
-    assert_eq!(
-        query_span_count(&coord_addr),
-        10,
-        "refused rebalance must leave span count unchanged"
-    );
-
-    drop(_coord);
-    drop(shard_guards);
     drop(_raft);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1306,7 +1206,6 @@ fn shard_local_span_count(addr: &str) -> u64 {
 /// the retained source exclusions it reads from the Raft catalog. Both coordinators must count
 /// each span exactly once after the rebalance, and again after both restart with identical flags.
 #[test]
-#[ignore = "external-Raft live rebalance temporarily disabled with HTTP 400 (matches v1.12.0) until duplicate rows are fixed"]
 fn test_tra66_8_external_raft_prune_source_false_counts_once_on_siblings_and_after_restart() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let dir = make_temp_dir("ext_raft_keep_sources");
@@ -1958,7 +1857,6 @@ fn tls_get(addr: &str, tls: &TlsClientConfig, path: &str) -> Result<(u16, String
 /// `RegisterShard` through that mTLS `/propose`, the sibling converges through mTLS `/topology`,
 /// both survive a restart with exact counts, and a client without a certificate is not served.
 #[test]
-#[ignore = "external-Raft live rebalance temporarily disabled with HTTP 400 (matches v1.12.0) until duplicate rows are fixed"]
 fn test_tra66_10_external_raft_mtls_propose_commits_and_siblings_converge() {
     let bin = env!("CARGO_BIN_EXE_trajectdb");
     let dir = make_temp_dir("ext_raft_mtls");
@@ -2141,6 +2039,263 @@ fn test_tra66_10_external_raft_mtls_propose_commits_and_siblings_converge() {
     }
     assert_eq!(query_span_count(&coord_a_addr), 50);
     assert_eq!(query_span_count(&coord_b_addr), 50);
+
+    drop(_coord_a2);
+    drop(_coord_b2);
+    drop(shard_guards);
+    drop(_raft);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// External Raft (`--raft-endpoints`) consecutive rebalances (`prune_source: false` for shard 3,
+/// then `prune_source: true` for shard 4) with concurrent span-batch writes through sibling
+/// coordinator B and live `COUNT(*)` checks on coordinator A, followed by restarting both
+/// stateless coordinators:
+/// - Both rebalances must return HTTP 200 `COMMITTED` (never 503 while PRUNING).
+/// - Coordinator A's `COUNT(*)` must never dip below acknowledged writes during either rebalance.
+/// - After restarting both coordinators with identical flags (no `--state-dir`), both must list
+///   shards 0..=4 and report exact `COUNT(*)` with zero duplicates from shard 3's unpruned sources.
+#[test]
+fn test_external_raft_two_rebalances_with_concurrent_sibling_writes_and_restart() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let bin = env!("CARGO_BIN_EXE_trajectdb");
+    let dir = make_temp_dir("ext_raft_two_rebal_concurrent");
+
+    let raft_rpc_addr = format!("127.0.0.1:{}", free_port());
+    let raft_http_addr = format!("127.0.0.1:{}", free_port());
+    let _raft = ChildGuard(
+        Command::new(bin)
+            .args([
+                "raft",
+                "--id",
+                "1",
+                "--bind",
+                &raft_rpc_addr,
+                "--health-bind",
+                &raft_http_addr,
+                "--data",
+                dir.join("raft1").to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn raft"),
+    );
+    wait_ready(&raft_http_addr, "/readyz", Duration::from_secs(15));
+
+    let mut shard_guards = Vec::new();
+    let mut shard_urls = Vec::new();
+    for s in 0..5 {
+        let addr = format!("127.0.0.1:{}", free_port());
+        shard_guards.push(ChildGuard(
+            Command::new(bin)
+                .args([
+                    "serve",
+                    "--bind",
+                    &addr,
+                    "--data",
+                    dir.join(format!("shard_{s}")).to_str().unwrap(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn shard"),
+        ));
+        wait_ready(&addr, "/health", Duration::from_secs(15));
+        shard_urls.push(format!("http://{addr}"));
+    }
+
+    let initial_shards_arg = format!("{},{},{}", shard_urls[0], shard_urls[1], shard_urls[2]);
+    let raft_ep_url = format!("http://{raft_http_addr}");
+    let spawn_coord = |bind: &str| {
+        let mut g = ChildGuard(
+            Command::new(bin)
+                .args([
+                    "coordinator",
+                    "--bind",
+                    bind,
+                    "--shards",
+                    &initial_shards_arg,
+                    "--raft-endpoints",
+                    &raft_ep_url,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn coordinator"),
+        );
+        wait_ready(bind, "/health", Duration::from_secs(15));
+        assert_own_coordinator(&mut g, bind, &shard_urls);
+        g
+    };
+
+    let coord_a_addr = format!("127.0.0.1:{}", free_port());
+    let coord_a = spawn_coord(&coord_a_addr);
+    let coord_b_addr = format!("127.0.0.1:{}", free_port());
+    let coord_b = spawn_coord(&coord_b_addr);
+
+    // Seed initial rows before the first rebalance.
+    ingest_n_spans(&coord_a_addr, 60, "seed_two_rebal");
+    assert_eq!(query_span_count(&coord_a_addr), 60);
+    assert_eq!(query_span_count(&coord_b_addr), 60);
+
+    let acked = Arc::new(AtomicU64::new(60));
+    let next_batch = Arc::new(AtomicU64::new(0));
+    let run_rebalance_with_sibling_writer =
+        |shard_id: u32, endpoint: &str, prune_source: bool| {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_w = stop.clone();
+            let acked_w = acked.clone();
+            let next_b = next_batch.clone();
+            let b_addr = coord_b_addr.clone();
+            let writer = std::thread::spawn(move || -> Vec<String> {
+                let mut errs = Vec::new();
+                while !stop_w.load(Ordering::Acquire) {
+                    let seq = next_b.fetch_add(1, Ordering::Relaxed);
+                    let mut spans = String::from(r#"{"spans":["#);
+                    for i in 0..5u64 {
+                        if i > 0 {
+                            spans.push(',');
+                        }
+                        let idx = seq * 5 + i + 1;
+                        let tid = format!("{:032x}", idx + 0xaa00_0000);
+                        let sid = format!("{:016x}", idx + 0xbb00_0000);
+                        spans.push_str(&format!(
+                            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"sib_b_{seq}_{i}","kind":"llm","start_ns":1700000000000000000,"end_ns":1700000001000000000}}"#
+                        ));
+                    }
+                    spans.push_str("]}");
+                    let (st, body) = http_request(&b_addr, "POST", "/api/v1/spans/batch", &spans);
+                    if (200..300).contains(&st) {
+                        acked_w.fetch_add(5, Ordering::Release);
+                    } else {
+                        errs.push(format!("batch {seq} HTTP {st}: {body}"));
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                errs
+            });
+
+            let stop_r = stop.clone();
+            let acked_r = acked.clone();
+            let a_addr = coord_a_addr.clone();
+            let reader = std::thread::spawn(move || -> Vec<String> {
+                let mut violations = Vec::new();
+                while !stop_r.load(Ordering::Acquire) {
+                    let lower = acked_r.load(Ordering::Acquire);
+                    let got = query_span_count(&a_addr);
+                    if got < lower {
+                        violations.push(format!(
+                            "shard {shard_id} rebalance undercount on coordinator A: count={got} < acked={lower}"
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                violations
+            });
+
+            let rebal_body = format!(
+                r#"{{"shard_id":{shard_id},"endpoints":["{endpoint}"],"prune_source":{prune_source}}}"#
+            );
+            let (st, body) =
+                http_request(&coord_a_addr, "POST", "/api/v1/cluster/rebalance", &rebal_body);
+            stop.store(true, Ordering::Release);
+            let write_errs = writer.join().expect("writer thread");
+            let read_violations = reader.join().expect("reader thread");
+
+            assert_eq!(
+                st, 200,
+                "rebalance shard {shard_id} (prune_source={prune_source}) must commit with HTTP 200, got {st}: {body}"
+            );
+            assert!(
+                body.to_ascii_lowercase().contains("\"committed\""),
+                "rebalance shard {shard_id} expected committed status, got: {body}"
+            );
+            assert!(
+                write_errs.is_empty(),
+                "concurrent sibling writes through coordinator B failed during shard {shard_id} rebalance: {write_errs:?}"
+            );
+            assert!(
+                read_violations.is_empty(),
+                "coordinator A undercounted during shard {shard_id} rebalance: {read_violations:?}"
+            );
+        };
+
+    // Rebalance 1: add shard 3 with prune_source: false.
+    run_rebalance_with_sibling_writer(3, &shard_urls[3], false);
+    let conv3 = Instant::now() + Duration::from_secs(10);
+    while !topology_has_shard(&coord_b_addr, 3) {
+        assert!(Instant::now() < conv3, "coordinator B did not converge on shard 3");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let truth_after_r3 = acked.load(Ordering::Acquire);
+    assert_eq!(query_span_count(&coord_a_addr), truth_after_r3);
+    assert_eq!(query_span_count(&coord_b_addr), truth_after_r3);
+
+    // Rebalance 2: add shard 4 with prune_source: true (overwrites `rebalance.pruning`).
+    run_rebalance_with_sibling_writer(4, &shard_urls[4], true);
+    let conv4 = Instant::now() + Duration::from_secs(10);
+    while !topology_has_shard(&coord_b_addr, 4) {
+        assert!(Instant::now() < conv4, "coordinator B did not converge on shard 4");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let truth_after_r4 = acked.load(Ordering::Acquire);
+    assert_eq!(query_span_count(&coord_a_addr), truth_after_r4);
+    assert_eq!(query_span_count(&coord_b_addr), truth_after_r4);
+
+    // Restart both stateless coordinators with identical flags (no `--state-dir`).
+    drop(coord_a);
+    drop(coord_b);
+    std::thread::sleep(Duration::from_millis(150));
+    let _coord_a2 = spawn_coord(&coord_a_addr);
+    let _coord_b2 = spawn_coord(&coord_b_addr);
+
+    let restart_deadline = Instant::now() + Duration::from_secs(10);
+    while !topology_has_shard(&coord_a_addr, 3)
+        || !topology_has_shard(&coord_a_addr, 4)
+        || !topology_has_shard(&coord_b_addr, 3)
+        || !topology_has_shard(&coord_b_addr, 4)
+    {
+        assert!(
+            Instant::now() < restart_deadline,
+            "restarted coordinators did not restore shards 3 and 4 from Raft"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert_eq!(
+        query_span_count(&coord_a_addr),
+        truth_after_r4,
+        "restarted coordinator A must not expose duplicate rows from shard 3's unpruned sources"
+    );
+    assert_eq!(
+        query_span_count(&coord_b_addr),
+        truth_after_r4,
+        "restarted coordinator B must not expose duplicate rows from shard 3's unpruned sources"
+    );
+
+    // Further writes after restart stay exact on both pods (disjoint IDs from seed and writer).
+    let mut post_spans = String::from(r#"{"spans":["#);
+    for i in 1..=10u64 {
+        if i > 1 {
+            post_spans.push(',');
+        }
+        let tid = format!("{:032x}", i + 0xcc00_0000);
+        let sid = format!("{:016x}", i + 0xdd00_0000);
+        post_spans.push_str(&format!(
+            r#"{{"trace_id":"{tid}","span_id":"{sid}","name":"post_restart_two_rebal_{i}","kind":"llm"}}"#
+        ));
+    }
+    post_spans.push_str("]}");
+    let (st, body) = http_request(&coord_b_addr, "POST", "/api/v1/spans/batch", &post_spans);
+    assert!(
+        (200..300).contains(&st),
+        "post-restart ingest on coordinator B failed (HTTP {st}): {body}"
+    );
+    assert_eq!(query_span_count(&coord_a_addr), truth_after_r4 + 10);
+    assert_eq!(query_span_count(&coord_b_addr), truth_after_r4 + 10);
 
     drop(_coord_a2);
     drop(_coord_b2);
