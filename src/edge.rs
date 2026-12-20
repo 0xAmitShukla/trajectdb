@@ -31,6 +31,59 @@ mod pool_map;
 use pool_map::PoolMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap as PoolMap;
+
+/// Set of 32-byte hashes backed by `HashMap<[u8; 32], usize>` so WASM shares a single
+/// hashbrown table monomorphization across pools, indexes, and sets.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Hash32Set(HashMap<[u8; 32], usize>);
+
+#[allow(dead_code)]
+impl Hash32Set {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    #[inline]
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self(HashMap::with_capacity(cap))
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, k: [u8; 32]) -> bool {
+        self.0.insert(k, 0).is_none()
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, k: &[u8; 32]) -> bool {
+        self.0.contains_key(k)
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, k: &[u8; 32]) -> bool {
+        self.0.remove(k).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn keys(&self) -> std::collections::hash_map::Keys<'_, [u8; 32], usize> {
+        self.0.keys()
+    }
+}
 #[cfg(not(target_arch = "wasm32"))]
 trait PoolMapExt<K, V> {
     fn get_or_insert_default(&mut self, key: K) -> &mut V
@@ -10801,8 +10854,8 @@ fn heapsort_core(n: usize, op: &mut dyn FnMut(usize, usize, bool) -> bool) {
     }
 }
 
-#[inline]
-fn hash_len_str(h: &mut Blake3Hasher, s: &str) {
+#[inline(never)]
+pub(crate) fn hash_len_str(h: &mut Blake3Hasher, s: &str) {
     h.update(&(s.len() as u32).to_le_bytes());
     h.update(s.as_bytes());
 }

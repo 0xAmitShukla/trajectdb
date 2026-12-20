@@ -60,7 +60,7 @@ fn set_last_error_str(msg: &str) {
 
 #[inline(never)]
 fn set_last_error_db(err: &DbError) {
-    set_last_error_str(&err.to_string());
+    set_last_error_str(&err.format_edge_error());
 }
 
 #[inline]
