@@ -1083,7 +1083,7 @@ fn pgwire_function_expression_oids_and_exact_int64_sums() {
     assert_eq!(s_n_rows[0][2].as_deref(), Some("7"));
     assert_eq!(s_n_rows[0][3].as_deref(), Some("9"));
     assert_eq!(s_n_rows[0][4].as_deref(), Some("11"));
-    assert_eq!(s_n_rows[0][5].as_deref(), Some("1"));
+    assert_eq!(s_n_rows[0][5], None);
     let (e_n_oids, e_n_rows) =
         pg_extended_describe_and_binary_exec(&mut conn, "st_narrow_sum", narrow_sql, &[]);
     assert_eq!(e_n_oids, expected_narrow_oids, "extended narrower/bool/decimal sum OIDs");
@@ -1092,21 +1092,45 @@ fn pgwire_function_expression_oids_and_exact_int64_sums() {
     assert_eq!(e_n_rows[0][2].as_deref(), Some(&7i64.to_be_bytes()[..]));
     assert_eq!(e_n_rows[0][3].as_deref(), Some(&9i64.to_be_bytes()[..]));
     assert_eq!(e_n_rows[0][4].as_deref(), Some(&11i64.to_be_bytes()[..]));
-    assert_eq!(e_n_rows[0][5].as_deref(), Some(&1i64.to_be_bytes()[..]));
+    assert_eq!(e_n_rows[0][5], None);
     assert_eq!(e_n_rows[0][6].as_deref(), Some(&15.0f64.to_be_bytes()[..]));
 
-    let win_sql = "SELECT SUM(i4) OVER () AS w_i4, SUM(big) OVER () AS w_big \
+    // Relational table exercises row-path ExactSumAcc over BOOL -> non-null INT8 (20) value 1.
+    db.query("CREATE TABLE pg_sum_bool_rel (id BIGINT, b BOOL)")
+        .unwrap();
+    db.query("INSERT INTO pg_sum_bool_rel VALUES (1, true), (2, false)")
+        .unwrap();
+    let rel_bool_sql = "SELECT sum(b) AS s_b FROM pg_sum_bool_rel";
+    let (s_rb_oids, s_rb_rows) = pg_simple_query(&mut conn, rel_bool_sql);
+    assert_eq!(s_rb_oids, vec![OID_INT8], "simple relational sum(BOOL) OID");
+    assert_eq!(s_rb_rows[0][0].as_deref(), Some("1"));
+    let (e_rb_oids, e_rb_rows) =
+        pg_extended_describe_and_binary_exec(&mut conn, "st_rel_bool_sum", rel_bool_sql, &[]);
+    assert_eq!(e_rb_oids, vec![OID_INT8], "extended relational sum(BOOL) OID");
+    assert_eq!(e_rb_rows[0][0].as_deref(), Some(&1i64.to_be_bytes()[..]));
+
+    let win_sql = "SELECT id, SUM(i4) OVER () AS w_i4, SUM(b) OVER () AS w_b, SUM(big) OVER () AS w_big \
                    FROM pg_sum_narrow_dec ORDER BY id";
     let (s_w_oids, s_w_rows) = pg_simple_query(&mut conn, win_sql);
-    assert_eq!(s_w_oids, vec![OID_INT8, OID_NUMERIC], "simple window SUM OIDs");
-    assert_eq!(s_w_rows[0][0].as_deref(), Some("7"));
-    assert_eq!(s_w_rows[0][1].as_deref(), Some("9007199254740993"));
+    assert_eq!(
+        s_w_oids,
+        vec![OID_INT8, OID_INT8, OID_INT8, OID_NUMERIC],
+        "simple window SUM OIDs"
+    );
+    assert_eq!(s_w_rows[0][1].as_deref(), Some("7"));
+    assert_eq!(s_w_rows[0][2].as_deref(), Some("1"));
+    assert_eq!(s_w_rows[0][3].as_deref(), Some("9007199254740993"));
     let (e_w_oids, e_w_rows) =
         pg_extended_describe_and_binary_exec(&mut conn, "st_win_sum", win_sql, &[]);
-    assert_eq!(e_w_oids, vec![OID_INT8, OID_NUMERIC], "extended window SUM OIDs");
-    assert_eq!(e_w_rows[0][0].as_deref(), Some(&7i64.to_be_bytes()[..]));
     assert_eq!(
-        decode_pg_numeric_int_string(e_w_rows[0][1].as_deref().unwrap()),
+        e_w_oids,
+        vec![OID_INT8, OID_INT8, OID_INT8, OID_NUMERIC],
+        "extended window SUM OIDs"
+    );
+    assert_eq!(e_w_rows[0][1].as_deref(), Some(&7i64.to_be_bytes()[..]));
+    assert_eq!(e_w_rows[0][2].as_deref(), Some(&1i64.to_be_bytes()[..]));
+    assert_eq!(
+        decode_pg_numeric_int_string(e_w_rows[0][3].as_deref().unwrap()),
         "9007199254740993"
     );
 
