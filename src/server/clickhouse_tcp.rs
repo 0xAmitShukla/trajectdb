@@ -4792,7 +4792,7 @@ fn parse_sql_type_to_ch(t: &str) -> ChType {
     match t.trim().to_ascii_uppercase().as_str() {
         "INT" | "INTEGER" | "BIGINT" | "INT64" => ChType::Int64,
         "UINT64" => ChType::UInt64,
-        "FLOAT" | "DOUBLE" | "REAL" | "FLOAT64" => ChType::Float64,
+        "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" | "FLOAT64" => ChType::Float64,
         "BOOL" | "BOOLEAN" => ChType::Bool,
         "TIMESTAMP" => ChType::DateTime64(9),
         _ => ChType::String,

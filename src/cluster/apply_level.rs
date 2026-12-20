@@ -28,7 +28,7 @@
 //! | Level | Meaning |
 //! |-------|---------|
 //! | 1 | The apply semantics of this release. Inside a Multi-Raft entry, the checks listed for level 2 keep their earlier, permissive behaviour, except that an SQL entry whose leader stamped it with `strict_write_values` (every peer advertised that capability) gets the value checks of a direct statement: undecodable `Array`, `Tuple` and `Map` text is refused, and so is a `Vector(N)` value that does not hold `N` finite numbers. A dataset write is checked strictly at apply only when the leader marks the payload with `_tdb_raft_strict_version`. A migration record or rollback whose statement fails with a deterministic error is recorded as the entry's outcome on every replica, which keeps applying ([`LEVEL_MIGRATION_STATEMENT_ERRORS`], `TRA-15`). |
-//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
+//! | 2 | Reserved; no build defines it yet. An entry at level 2 applies the current single-node semantics for exact fractional interval multipliers and the calendar INTERVAL error ([`LEVEL_EXACT_INTERVAL_MULTIPLIER`]), NULL and nonnumeric INTERVAL counts ([`LEVEL_INTERVAL_COUNT_CHECKS`]), function-name checks in computed columns and analytics operands ([`LEVEL_ADDED_FUNCTION_CHECKS`]), the group key and aggregate argument check of an incremental materialized view body ([`LEVEL_MV_BODY_CHECKS`]), strict container text for `Array`, `Tuple` and `Map` columns ([`LEVEL_STRICT_CONTAINER_TEXT`]), the numeric index of an `IN (subquery)` set for a declared column operand in DML ([`LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX`]), strict SQL three-valued NULL semantics for multi-column tuple `IN`/`NOT IN` and tuple equality ([`LEVEL_TUPLE_IN_3VL`]), unprojected window evaluation in `ORDER BY` and rejecting `SELECT DISTINCT ... ORDER BY <unprojected window>` ([`LEVEL_ORDER_BY_WINDOW_EVAL`]), coercing `'DOUBLE PRECISION'` in `JSONExtract` / `JSONExtractKeysAndValues` ([`LEVEL_DOUBLE_PRECISION_JSON_COERCE`]), skipping an empty regular expression match that starts where the previous match ended ([`LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP`]), and the `not_found` error class on a ClickHouse HTTP insert into a table that does not exist ([`LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS`]). |
 //!
 //! The leader stamps the shard's recorded level. Rules for later levels:
 //!
@@ -103,6 +103,25 @@ pub const LEVEL_STRICT_CONTAINER_TEXT: u32 = 2;
 /// the index only for a dynamic operand.
 pub const LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX: u32 = 2;
 
+/// First level at which Multi-Raft apply evaluates multi-column tuple `IN` / `NOT IN`
+/// subqueries, literal tuple lists, and tuple equality with strict SQL three-valued NULL
+/// semantics, as a direct statement does. Below it, apply keeps the pre-change canonical string
+/// set matching so committed DML entries replay identically across rolling upgrades.
+pub const LEVEL_TUPLE_IN_3VL: u32 = 2;
+
+/// First level at which Multi-Raft apply evaluates unprojected window functions in `ORDER BY`
+/// (including inside DML subqueries with `ORDER BY <window> ... LIMIT`) and rejects
+/// `SELECT DISTINCT ... ORDER BY <unprojected window>`, as a direct statement does. Below it,
+/// apply keeps the pre-change projection-only window detection so committed DML entries replay
+/// identically across rolling upgrades.
+pub const LEVEL_ORDER_BY_WINDOW_EVAL: u32 = 2;
+
+/// First level at which Multi-Raft apply coerces `'DOUBLE PRECISION'` as a Float64 target type in
+/// `JSONExtract` and `JSONExtractKeysAndValues`, as a direct statement does. Below it, apply
+/// passes values through unchanged for `'DOUBLE PRECISION'` so committed DML entries replay
+/// identically across rolling upgrades.
+pub const LEVEL_DOUBLE_PRECISION_JSON_COERCE: u32 = 2;
+
 /// First level at which Multi-Raft apply skips an empty regular expression match that starts
 /// where the previous match ended (`extractAll('aaa-b', '(a*)')` is `['aaa', '', '']`), as a
 /// direct statement does. Below it, every empty match counts.
@@ -136,6 +155,89 @@ pub const APPLY_LEVEL_STATE_FILE: &str = "apply_level.state";
 
 std::thread_local! {
     static CURRENT_APPLY_LEVEL: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Dedicated worker-side flags forwarding only the three apply-level behaviors needed on pool
+    /// workers (`legacy_order_by_window_apply`, `legacy_tuple_in_apply`, and
+    /// `legacy_double_precision_json_coerce_active`) so unrelated apply-level gates on worker
+    /// threads keep dev's exact level-1 behavior.
+    static WORKER_LEGACY_ORDER_BY_WINDOW: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_TUPLE_IN: Cell<bool> = const { Cell::new(false) };
+    static WORKER_LEGACY_DOUBLE_PRECISION_JSON_COERCE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Snapshot of the calling thread's dedicated worker-forwarded flags for propagation into scoped
+/// worker threads (e.g. `query::morsel::ScopedWorkerPool`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ApplyContextSnapshot {
+    legacy_order_by_window: bool,
+    legacy_tuple_in: bool,
+    legacy_double_precision_json_coerce: bool,
+}
+
+impl ApplyContextSnapshot {
+    #[inline]
+    pub(crate) fn is_active(self) -> bool {
+        self.legacy_order_by_window
+            || self.legacy_tuple_in
+            || self.legacy_double_precision_json_coerce
+    }
+}
+
+/// Returns `true` when `ORDER BY` window evaluation must use level-1 legacy rules on this thread
+/// or on a scoped worker executing on its behalf.
+#[inline]
+pub(crate) fn legacy_order_by_window_active() -> bool {
+    replicated_apply_below(LEVEL_ORDER_BY_WINDOW_EVAL)
+        || WORKER_LEGACY_ORDER_BY_WINDOW.with(Cell::get)
+}
+
+/// Returns `true` when tuple-IN evaluation must use level-1 legacy rules on this thread or on a
+/// scoped worker executing on its behalf.
+#[inline]
+pub(crate) fn legacy_tuple_in_active() -> bool {
+    replicated_apply_below(LEVEL_TUPLE_IN_3VL) || WORKER_LEGACY_TUPLE_IN.with(Cell::get)
+}
+
+/// Returns `true` when `JSONExtract(..., 'DOUBLE PRECISION')` coercion must use level-1 legacy
+/// pass-through behavior on this thread or on a scoped worker executing on its behalf.
+#[inline]
+pub(crate) fn legacy_double_precision_json_coerce_active() -> bool {
+    replicated_apply_below(LEVEL_DOUBLE_PRECISION_JSON_COERCE)
+        || WORKER_LEGACY_DOUBLE_PRECISION_JSON_COERCE.with(Cell::get)
+}
+
+/// Capture only the dedicated worker-forwarded flags (never `CURRENT_APPLY_LEVEL` or generic
+/// replicated-apply state) so unrelated worker-side gates remain unchanged at level 1.
+#[inline]
+pub(crate) fn capture_apply_context() -> ApplyContextSnapshot {
+    ApplyContextSnapshot {
+        legacy_order_by_window: legacy_order_by_window_active(),
+        legacy_tuple_in: legacy_tuple_in_active(),
+        legacy_double_precision_json_coerce: legacy_double_precision_json_coerce_active(),
+    }
+}
+
+/// Run `f` with this thread's dedicated worker flags set to `ctx`, restoring the previous values
+/// afterwards (also on unwind).
+pub(crate) fn with_apply_context<R>(ctx: ApplyContextSnapshot, f: impl FnOnce() -> R) -> R {
+    struct Restore {
+        prev_window: bool,
+        prev_tuple_in: bool,
+        prev_dp_json: bool,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER_LEGACY_ORDER_BY_WINDOW.with(|c| c.set(self.prev_window));
+            WORKER_LEGACY_TUPLE_IN.with(|c| c.set(self.prev_tuple_in));
+            WORKER_LEGACY_DOUBLE_PRECISION_JSON_COERCE.with(|c| c.set(self.prev_dp_json));
+        }
+    }
+    let _restore = Restore {
+        prev_window: WORKER_LEGACY_ORDER_BY_WINDOW.with(|c| c.replace(ctx.legacy_order_by_window)),
+        prev_tuple_in: WORKER_LEGACY_TUPLE_IN.with(|c| c.replace(ctx.legacy_tuple_in)),
+        prev_dp_json: WORKER_LEGACY_DOUBLE_PRECISION_JSON_COERCE
+            .with(|c| c.replace(ctx.legacy_double_precision_json_coerce)),
+    };
+    f()
 }
 
 /// RAII scope that sets the apply level of the entry being applied on this thread. Dropping it

@@ -5040,7 +5040,7 @@ pub(crate) fn execute_statement_inner(
                 for c in &columns {
                     let col_type = match c.col_type.trim().to_ascii_uppercase().as_str() {
                         "INT" | "INTEGER" | "BIGINT" => CustomColType::Int64,
-                        "FLOAT" | "DOUBLE" | "REAL" => CustomColType::Float64,
+                        "FLOAT" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => CustomColType::Float64,
                         "BOOL" | "BOOLEAN" => CustomColType::Bool,
                         "TEXT" | "JSON" | "VARCHAR" => CustomColType::String,
                         _ => CustomColType::parse_ch_type(&c.col_type)
@@ -12387,6 +12387,192 @@ impl Drop for NumericInKeys {
     }
 }
 
+const TUPLE_COL_NUM: u8 = 1 << 0;
+const TUPLE_COL_STR: u8 = 1 << 1;
+const TUPLE_COL_BOOL: u8 = 1 << 2;
+const TUPLE_COL_OTHER: u8 = 1 << 3;
+
+#[inline]
+fn tuple_val_type_bit(v: &JsonValue) -> u8 {
+    match v {
+        JsonValue::Int(_) | JsonValue::Float(_) => TUPLE_COL_NUM,
+        JsonValue::String(_) => TUPLE_COL_STR,
+        JsonValue::Bool(_) => TUPLE_COL_BOOL,
+        JsonValue::Array(_) | JsonValue::Object(_) => TUPLE_COL_OTHER,
+        JsonValue::Null => 0,
+    }
+}
+
+#[inline]
+fn tuple_trace_id_positions(lhs: &Expr, ctx: &EvalContext) -> Vec<bool> {
+    if !ctx.normalize_otel_trace_id {
+        return Vec::new();
+    }
+    match lhs {
+        Expr::Function { name, args } if name.eq_ignore_ascii_case("TUPLE") => {
+            let pos: Vec<bool> = args.iter().map(expr_is_trace_id_col).collect();
+            if pos.iter().any(|&b| b) {
+                pos
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[inline]
+fn to_tuple_group_key(v: &JsonValue, normalize_trace_id: bool) -> TypedGroupKey {
+    if normalize_trace_id
+        && let JsonValue::String(s) = v
+        && let Ok(tid) = TraceId::from_hex(s)
+    {
+        return TypedGroupKey::Str(tid.to_hex());
+    }
+    to_group_key(v)
+}
+
+/// Precomputed multi-column (`arity >= 2`) subquery rows for exact SQL 3VL tuple
+/// `IN` / `NOT IN` evaluation. Preserves per-position `NULL`s and element types so
+/// row comparisons never flatten tuples to canonical strings.
+#[derive(Clone)]
+struct TupleSubquerySet {
+    non_null_set: HashSet<Vec<TypedGroupKey>>,
+    non_null_rows: Vec<Vec<JsonValue>>,
+    null_rows: Vec<Vec<JsonValue>>,
+    /// Per-column bitmask of non-NULL value classes present in `non_null_rows` so
+    /// same-type lookups (e.g. String-vs-String, Int-vs-Int) stay O(1) with zero fallback scan.
+    non_null_col_types: Vec<u8>,
+    /// Per-column flag indicating which positions in `non_null_set` were normalized with OTel
+    /// `TraceId::from_hex` -> canonical lowercase hex so `(trace_id, span_id)` stays O(1).
+    trace_id_positions: Vec<bool>,
+    is_empty: bool,
+}
+
+impl TupleSubquerySet {
+    fn from_rows_with_arity(
+        rows: Vec<Vec<JsonValue>>,
+        expected_arity: Option<usize>,
+        trace_id_positions: Vec<bool>,
+    ) -> Self {
+        if rows.is_empty() {
+            return Self {
+                non_null_set: HashSet::new(),
+                non_null_rows: Vec::new(),
+                null_rows: Vec::new(),
+                non_null_col_types: Vec::new(),
+                trace_id_positions,
+                is_empty: true,
+            };
+        }
+        let mut non_null_set: HashSet<Vec<TypedGroupKey>> = HashSet::new();
+        let mut non_null_rows: Vec<Vec<JsonValue>> = Vec::new();
+        let mut null_seen: HashSet<Vec<TypedGroupKey>> = HashSet::new();
+        let mut null_rows: Vec<Vec<JsonValue>> = Vec::new();
+        let mut non_null_col_types: Vec<u8> = Vec::new();
+        for raw_row in rows {
+            // ClickHouse allows `(g, k) IN (SELECT (g, k) FROM u)` / `SELECT tuple(g, k) FROM u`,
+            // which yields 1-column rows whose sole cell is a `JsonValue::Array` of length `N`
+            // (or `JsonValue::Null` representing an all-NULL `N`-tuple).
+            let r = if let Some(n) = expected_arity
+                && n > 1
+                && raw_row.len() == 1
+            {
+                match raw_row.into_iter().next().unwrap() {
+                    JsonValue::Array(elems) if elems.len() == n => elems,
+                    JsonValue::Null => vec![JsonValue::Null; n],
+                    other => vec![other],
+                }
+            } else {
+                raw_row
+            };
+            let keys: Vec<TypedGroupKey> = r
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    to_tuple_group_key(v, trace_id_positions.get(i).copied().unwrap_or(false))
+                })
+                .collect();
+            if r.iter().any(|v| matches!(v, JsonValue::Null)) {
+                if null_seen.insert(keys) {
+                    null_rows.push(r);
+                }
+            } else if non_null_set.insert(keys) {
+                if non_null_col_types.len() < r.len() {
+                    non_null_col_types.resize(r.len(), 0);
+                }
+                for (i, v) in r.iter().enumerate() {
+                    non_null_col_types[i] |= tuple_val_type_bit(v);
+                }
+                non_null_rows.push(r);
+            }
+        }
+        Self {
+            non_null_set,
+            non_null_rows,
+            null_rows,
+            non_null_col_types,
+            trace_id_positions,
+            is_empty: false,
+        }
+    }
+
+    /// Returns `true` only when a miss in `non_null_set` could still match a row in
+    /// `non_null_rows` via SQL cross-type coercion, unnormalized `trace_id` mismatch, timestamp
+    /// normalization, or nested container comparison. Pure same-type lookups (including
+    /// String-vs-String, Int-vs-Int, and OTel-normalized `trace_id`) return `false` and stay O(1).
+    fn needs_coercible_non_null_scan(
+        &self,
+        la: &[JsonValue],
+        lhs_expr: &Expr,
+        ctx: &EvalContext,
+    ) -> bool {
+        if self.non_null_rows.is_empty() || la.len() != self.non_null_col_types.len() {
+            return false;
+        }
+        let lhs_tid_pos = tuple_trace_id_positions(lhs_expr, ctx);
+        if self.trace_id_positions != lhs_tid_pos {
+            return true;
+        }
+        let lhs_args = match lhs_expr {
+            Expr::Function { name, args } if name.eq_ignore_ascii_case("TUPLE") => {
+                Some(args.as_slice())
+            }
+            _ => None,
+        };
+        let fallback_null = Expr::Literal(Literal::Null);
+        for (i, (l_el, &rhs_mask)) in la.iter().zip(self.non_null_col_types.iter()).enumerate() {
+            if (rhs_mask & TUPLE_COL_OTHER) != 0 {
+                return true;
+            }
+            let l_e = lhs_args.and_then(|a| a.get(i)).unwrap_or(&fallback_null);
+            let pos_needs = match l_el {
+                JsonValue::Int(_) | JsonValue::Float(_) => (rhs_mask & TUPLE_COL_STR) != 0,
+                JsonValue::String(_) => {
+                    let tid_normalized_in_hash =
+                        self.trace_id_positions.get(i).copied().unwrap_or(false);
+                    (rhs_mask & TUPLE_COL_NUM) != 0
+                        || ((rhs_mask & TUPLE_COL_BOOL) != 0 && extract_attr_key(l_e).is_some())
+                        || ((rhs_mask & TUPLE_COL_STR) != 0
+                            && ((!tid_normalized_in_hash
+                                && ctx.normalize_otel_trace_id
+                                && expr_is_trace_id_col(l_e))
+                                || expr_is_timestamp_col(l_e)))
+                }
+                JsonValue::Bool(_) => {
+                    (rhs_mask & TUPLE_COL_STR) != 0 && extract_attr_key(l_e).is_some()
+                }
+                JsonValue::Array(_) | JsonValue::Object(_) => true,
+                JsonValue::Null => false,
+            };
+            if pos_needs {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[derive(Default, Clone)]
 struct EvalContextExtras {
     numeric_in_keys: HashMap<String, Arc<NumericInKeys>>,
@@ -12507,6 +12693,7 @@ pub(crate) struct EvalContext {
     vector_traces: HashMap<String, HashSet<TraceId>>,
     trajectory_traces: HashMap<String, HashSet<TraceId>>,
     in_subqueries: HashMap<String, HashSet<TypedGroupKey>>,
+    tuple_in_subqueries: HashMap<String, Arc<TupleSubquerySet>>,
     exists_flags: HashMap<String, bool>,
     scalar_subqueries: HashMap<String, std::result::Result<JsonValue, String>>,
     has_correlated_subqueries: bool,
@@ -12534,6 +12721,7 @@ impl Default for EvalContext {
             vector_traces: HashMap::new(),
             trajectory_traces: HashMap::new(),
             in_subqueries: HashMap::new(),
+            tuple_in_subqueries: HashMap::new(),
             exists_flags: HashMap::new(),
             scalar_subqueries: HashMap::new(),
             has_correlated_subqueries: false,
@@ -12623,8 +12811,10 @@ impl EvalContext {
     fn clear_dml_subquery_cache(&mut self) {
         if let Some(extras) = self.extras.as_mut() {
             extras.numeric_in_keys.clear();
+            extras.qctx = None;
         }
         self.in_subqueries.clear();
+        self.tuple_in_subqueries.clear();
         self.exists_flags.clear();
         self.scalar_subqueries.clear();
         self.has_correlated_subqueries = false;
@@ -16405,8 +16595,23 @@ fn expr_contains_window(expr: &Expr) -> bool {
     match expr {
         Expr::Window { .. } => true,
         Expr::Binary { left, right, .. } => expr_contains_window(left) || expr_contains_window(right),
-        Expr::Not(e) | Expr::UnaryNeg(e) | Expr::Cast { expr: e, .. } | Expr::CountDistinct(e) => {
+        Expr::Not(e)
+        | Expr::UnaryNeg(e)
+        | Expr::Cast { expr: e, .. }
+        | Expr::CountDistinct(e) => expr_contains_window(e),
+        Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. }
+            if !legacy_order_by_window_apply() =>
+        {
             expr_contains_window(e)
+        }
+        Expr::Between {
+            expr: e, low, high, ..
+        } if !legacy_order_by_window_apply() => {
+            expr_contains_window(e) || expr_contains_window(low) || expr_contains_window(high)
         }
         Expr::Function { args, .. } => args.iter().any(expr_contains_window),
         Expr::Case {
@@ -16424,11 +16629,20 @@ fn expr_contains_window(expr: &Expr) -> bool {
     }
 }
 
+#[inline]
+fn legacy_order_by_window_apply() -> bool {
+    crate::cluster::apply_level::legacy_order_by_window_active()
+}
+
 fn stmt_has_window(stmt: &SelectStmt) -> bool {
     stmt.projections.iter().any(|p| match p {
         SelectItem::Expr { expr, .. } => expr_contains_window(expr),
         _ => false,
-    })
+    }) || (!legacy_order_by_window_apply()
+        && stmt
+            .order_by
+            .iter()
+            .any(|ob| ob.expr.as_ref().is_some_and(expr_contains_window)))
 }
 
 fn collect_window_exprs(expr: &Expr, out: &mut Vec<Expr>) {
@@ -16440,6 +16654,23 @@ fn collect_window_exprs(expr: &Expr, out: &mut Vec<Expr>) {
         }
         Expr::Not(e) | Expr::UnaryNeg(e) | Expr::Cast { expr: e, .. } => {
             collect_window_exprs(e, out);
+        }
+        Expr::CountDistinct(e)
+        | Expr::IsNull { expr: e, .. }
+        | Expr::InList { expr: e, .. }
+        | Expr::NotInList { expr: e, .. }
+        | Expr::InSubquery { expr: e, .. }
+        | Expr::NotInSubquery { expr: e, .. }
+            if !legacy_order_by_window_apply() =>
+        {
+            collect_window_exprs(e, out);
+        }
+        Expr::Between {
+            expr: e, low, high, ..
+        } if !legacy_order_by_window_apply() => {
+            collect_window_exprs(e, out);
+            collect_window_exprs(low, out);
+            collect_window_exprs(high, out);
         }
         Expr::Function { args, .. } => {
             for a in args {
@@ -20079,6 +20310,14 @@ fn precompute_dml_subqueries(
                 .into(),
         ));
     }
+    if !ctx.tuple_in_subqueries.is_empty()
+        && !crate::engine::in_replicated_apply()
+        && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+    {
+        ctx.extras
+            .get_or_insert_with(|| Box::new(EvalContextExtras::default()))
+            .qctx = Some(qctx.clone());
+    }
     Ok(())
 }
 
@@ -20291,7 +20530,9 @@ fn precompute_subqueries(
                 return Ok(());
             }
             let key = format!("{subquery:?}");
-            if let std::collections::hash_map::Entry::Vacant(e) = ctx.in_subqueries.entry(key.clone()) {
+            let already_cached = ctx.in_subqueries.contains_key(&key)
+                || ctx.tuple_in_subqueries.contains_key(&key);
+            if !already_cached {
                 let res = execute_select_with_ctes_depth(
                     db,
                     subquery.clone(),
@@ -20302,42 +20543,59 @@ fn precompute_subqueries(
                     qctx,
                     depth + 1,
                 )?;
-                let mut set = HashSet::new();
-                for r in res.rows {
-                    if r.len() == 1 {
-                        set.insert(to_group_key(&r[0]));
-                    } else if r.len() > 1 {
-                        set.insert(to_group_key(&JsonValue::Array(r)));
+                let is_multi_col = !legacy_tuple_in_apply()
+                    && (res.columns.len() > 1
+                        || res.rows.iter().any(|r| r.len() > 1)
+                        || is_tuple_expr(lhs));
+                if is_multi_col {
+                    let tid_pos = tuple_trace_id_positions(lhs, ctx);
+                    ctx.tuple_in_subqueries.insert(
+                        key.clone(),
+                        Arc::new(TupleSubquerySet::from_rows_with_arity(
+                            res.rows,
+                            tuple_expr_arity(lhs),
+                            tid_pos,
+                        )),
+                    );
+                } else {
+                    let mut set = HashSet::new();
+                    for r in res.rows {
+                        if r.len() == 1 {
+                            set.insert(to_group_key(&r[0]));
+                        } else if r.len() > 1 {
+                            set.insert(to_group_key(&JsonValue::Array(r)));
+                        }
                     }
+                    ctx.in_subqueries.insert(key.clone(), set);
                 }
-                e.insert(set);
             }
-            let set = &ctx.in_subqueries[&key];
-            let force_numeric_index = ctx
-                .extras
-                .as_ref()
-                .is_some_and(|extras| extras.force_numeric_in_index);
-            // DML reads the index for every left-hand side (`in_subquery_matches`), so a
-            // declared column needs it too: an Int64 500 matches the text '500.0' and a
-            // String '500' matches the number 500. Statements applied from a replicated
-            // or Multi-Raft log keep the earlier dynamic-operand-only index, so an entry
-            // an older version committed matches the same rows on every replica and on
-            // replay. A Multi-Raft entry stamped at the apply level that adopts the
-            // declared-operand index builds it like a direct statement.
-            let declared_operand_index = force_numeric_index
-                && !crate::cluster::apply_level::replicated_apply_below(
-                    crate::cluster::apply_level::LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX,
-                );
-            if (declared_operand_index
-                || ((set.len() > MAX_SUBST_IN_LIST || force_numeric_index)
-                    && dynamic_operand(lhs, &ctx.comparison_sources)))
-                && let std::collections::hash_map::Entry::Vacant(slot) = ctx
+            if let Some(set) = ctx.in_subqueries.get(&key) {
+                let force_numeric_index = ctx
                     .extras
-                    .get_or_insert_with(Default::default)
-                    .numeric_in_keys
-                    .entry(key)
-            {
-                slot.insert(Arc::new(NumericInKeys::build(set, qctx)?));
+                    .as_ref()
+                    .is_some_and(|extras| extras.force_numeric_in_index);
+                // DML reads the index for every left-hand side (`in_subquery_matches`), so a
+                // declared column needs it too: an Int64 500 matches the text '500.0' and a
+                // String '500' matches the number 500. Statements applied from a replicated
+                // or Multi-Raft log keep the earlier dynamic-operand-only index, so an entry
+                // an older version committed matches the same rows on every replica and on
+                // replay. A Multi-Raft entry stamped at the apply level that adopts the
+                // declared-operand index builds it like a direct statement.
+                let declared_operand_index = force_numeric_index
+                    && !crate::cluster::apply_level::replicated_apply_below(
+                        crate::cluster::apply_level::LEVEL_IN_SUBQUERY_DECLARED_OPERAND_INDEX,
+                    );
+                if (declared_operand_index
+                    || ((set.len() > MAX_SUBST_IN_LIST || force_numeric_index)
+                        && dynamic_operand(lhs, &ctx.comparison_sources)))
+                    && let std::collections::hash_map::Entry::Vacant(slot) = ctx
+                        .extras
+                        .get_or_insert_with(Default::default)
+                        .numeric_in_keys
+                        .entry(key)
+                {
+                    slot.insert(Arc::new(NumericInKeys::build(set, qctx)?));
+                }
             }
         }
         Expr::Exists(subquery) => {
@@ -22427,6 +22685,7 @@ fn collect_remaining_subquery_keys_expr(
 fn substitute_precomputed_subqueries(stmt: &mut SelectStmt, ctx: &mut EvalContext) {
     if ctx.scalar_subqueries.is_empty()
         && ctx.in_subqueries.is_empty()
+        && ctx.tuple_in_subqueries.is_empty()
         && ctx.exists_flags.is_empty()
     {
         return;
@@ -22568,6 +22827,7 @@ fn substitute_precomputed_subqueries(stmt: &mut SelectStmt, ctx: &mut EvalContex
     }
     ctx.scalar_subqueries.retain(|k, _| rem_scalar.contains(k));
     ctx.in_subqueries.retain(|k, _| rem_in.contains(k));
+    ctx.tuple_in_subqueries.retain(|k, _| rem_in.contains(k));
     ctx.exists_flags.retain(|k, _| rem_exists.contains(k));
 }
 
@@ -28931,6 +29191,17 @@ fn execute_select_leaf_inner(
             ex.qctx = Some(qctx.clone());
         }
     }
+    if !ctx.tuple_in_subqueries.is_empty()
+        && !crate::engine::in_replicated_apply()
+        && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
+    {
+        let ex = ctx
+            .extras
+            .get_or_insert_with(|| Box::new(EvalContextExtras::default()));
+        if ex.qctx.is_none() {
+            ex.qctx = Some(qctx.clone());
+        }
+    }
     if !all_hints.fulltext_queries.is_empty()
         || !all_hints.vector_queries.is_empty()
         || has_hybrid_order
@@ -34014,6 +34285,7 @@ fn execute_select_leaf_inner(
                     && !stmt.projections.is_empty()
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
                     && ctx.scalar_subqueries.is_empty()
                     && !ctx.has_correlated_subqueries
                 {
@@ -34074,6 +34346,7 @@ fn execute_select_leaf_inner(
                     && !stmt.projections.is_empty()
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
                     && ctx.scalar_subqueries.is_empty()
                     && !ctx.has_correlated_subqueries
                     && let Some(sub_res) = try_execute_ctseg_substr_group_agg(
@@ -34110,6 +34383,7 @@ fn execute_select_leaf_inner(
                     && stmt.projections.len() == 1
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
                     && ctx.scalar_subqueries.is_empty()
                     && !ctx.has_correlated_subqueries
                     && let SelectItem::Expr {
@@ -34423,6 +34697,7 @@ fn execute_select_leaf_inner(
                     && stmt.set_ops.is_empty()
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
                     && ctx.scalar_subqueries.is_empty()
                     && !ctx.has_correlated_subqueries
                     && stmt.projections.len() == 1
@@ -34477,6 +34752,7 @@ fn execute_select_leaf_inner(
                     })
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
                     && ctx.scalar_subqueries.is_empty()
                     && !ctx.has_correlated_subqueries
                     && !stmt.projections.is_empty()
@@ -34515,6 +34791,7 @@ fn execute_select_leaf_inner(
                     && stmt.limit_by.is_none()
                     && ctx.exists_flags.is_empty()
                     && ctx.in_subqueries.is_empty()
+                    && ctx.tuple_in_subqueries.is_empty()
                     && ctx.scalar_subqueries.is_empty()
                     && !ctx.has_correlated_subqueries
                     && !stmt.projections.is_empty()
@@ -37197,10 +37474,28 @@ fn finish_select(
             };
             match try_filter_rows_with_expr_vm(&eff_w, source_rows) {
                 Ok(vm_filtered) => vm_filtered,
-                Err(fallback_rows) => fallback_rows
-                    .into_iter()
-                    .filter(|row| eval_bool(&eff_w, row, ctx))
-                    .collect(),
+                Err(fallback_rows) => {
+                    let in_replicated = crate::engine::in_replicated_apply()
+                        || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+                    let mut kept = Vec::new();
+                    for (idx, row) in fallback_rows.into_iter().enumerate() {
+                        if !in_replicated
+                            && (idx & 255) == 0
+                            && let Some(qc) = qctx
+                        {
+                            qc.check()?;
+                        }
+                        if eval_bool(&eff_w, &row, ctx) {
+                            kept.push(row);
+                        } else if let Some(err) = ctx.take_eval_error() {
+                            return Err(err);
+                        }
+                    }
+                    if let Some(err) = ctx.take_eval_error() {
+                        return Err(err);
+                    }
+                    kept
+                }
             }
         }
         None => source_rows,
@@ -37219,6 +37514,24 @@ fn finish_select(
         });
 
     let has_window = stmt_has_window(&stmt);
+    if stmt.distinct && has_window && !legacy_order_by_window_apply() {
+        for ob in &stmt.order_by {
+            if let Some(ref oe) = ob.expr
+                && expr_contains_window(oe)
+            {
+                let in_select = stmt.projections.iter().any(|p| match p {
+                    SelectItem::Expr { expr, .. } => expr == oe,
+                    _ => false,
+                });
+                if !in_select {
+                    return Err(DbError::InvalidArgument(
+                        "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
     if has_window && !has_agg {
         compute_window_columns(&stmt, &mut filtered, ctx, qctx)?;
     }
@@ -37250,6 +37563,14 @@ fn finish_select(
                         }
                     }
                 }
+                let win_ord_exprs: Vec<&Expr> = if legacy_order_by_window_apply() {
+                    Vec::new()
+                } else {
+                    stmt.order_by
+                        .iter()
+                        .filter_map(|ob| ob.expr.as_ref().filter(|oe| expr_contains_window(oe)))
+                        .collect()
+                };
                 for ((vals, pa, sa), mut env) in agg_rows.iter_mut().zip(sort_envs) {
                     for &(slot, wexpr, ref cname, is_explicit) in &win_proj_slots {
                         let rewritten = replace_agg_subexprs_with_cached(wexpr, &env);
@@ -37264,6 +37585,11 @@ fn finish_select(
                             pa.entry(cname.clone()).or_insert_with(|| v.clone());
                             env.entry(cname.clone()).or_insert(v);
                         }
+                    }
+                    for &oe in &win_ord_exprs {
+                        let rewritten = replace_agg_subexprs_with_cached(oe, &env);
+                        let v = eval_expr(&rewritten, &env, ctx);
+                        env.insert(format!("__win_ord_{oe:?}"), v);
                     }
                     *sa = env;
                 }
@@ -38264,6 +38590,314 @@ fn in_subquery_matches(
 }
 
 #[inline]
+fn is_tuple_expr(expr: &Expr) -> bool {
+    matches!(expr, Expr::Function { name, .. } if name.eq_ignore_ascii_case("TUPLE"))
+}
+
+#[inline]
+fn tuple_expr_arity(expr: &Expr) -> Option<usize> {
+    match expr {
+        Expr::Function { name, args } if name.eq_ignore_ascii_case("TUPLE") && args.len() > 1 => {
+            Some(args.len())
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn legacy_tuple_in_apply() -> bool {
+    crate::cluster::apply_level::legacy_tuple_in_active()
+}
+
+/// Exact SQL 3-valued equality (`Some(true)` = equal, `Some(false)` = unequal, `None` = UNKNOWN).
+/// When `tuple_mode` is true or either operand is a `TUPLE(...)` constructor, compares tuples
+/// element-by-element per SQL standard 3VL: any non-NULL pair that differs yields `Some(false)`,
+/// all pairs non-NULL and equal yields `Some(true)`, otherwise `None` (UNKNOWN).
+fn sql_eq_3vl(
+    lv: &JsonValue,
+    rv: &JsonValue,
+    lhs_expr: &Expr,
+    rhs_expr: &Expr,
+    tuple_mode: bool,
+    ctx: &EvalContext,
+) -> Option<bool> {
+    if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
+        return None;
+    }
+    let treat_as_tuple = tuple_mode || is_tuple_expr(lhs_expr) || is_tuple_expr(rhs_expr);
+    if treat_as_tuple
+        && let (JsonValue::Array(la), JsonValue::Array(ra)) = (lv, rv)
+    {
+        return tuple_elems_eq_3vl(la, ra, lhs_expr, rhs_expr, ctx);
+    }
+    if ctx.normalize_otel_trace_id
+        && matches!((lv, rv), (JsonValue::String(_), JsonValue::String(_)))
+        && (expr_is_trace_id_col(lhs_expr) || expr_is_trace_id_col(rhs_expr))
+    {
+        return Some(trace_id_json_eq(lv, rv));
+    }
+    let literal = match (lv, rv) {
+        (JsonValue::String(s), JsonValue::Bool(b)) if extract_attr_key(lhs_expr).is_some() => {
+            Some((s, b))
+        }
+        (JsonValue::Bool(b), JsonValue::String(s)) if extract_attr_key(rhs_expr).is_some() => {
+            Some((s, b))
+        }
+        _ => None,
+    };
+    if let Some((s, b)) = literal {
+        let text = if *b { "true" } else { "false" };
+        return Some(s.eq_ignore_ascii_case(text));
+    }
+    let is_ts = (matches!(lv, JsonValue::String(_)) || matches!(rv, JsonValue::String(_)))
+        && (expr_is_timestamp_col(lhs_expr) || expr_is_timestamp_col(rhs_expr));
+    let ord = compare_sql(lv, rv, is_ts, Some((lhs_expr, rhs_expr)), ctx)?;
+    Some(ord == Ordering::Equal)
+}
+
+fn tuple_elems_eq_3vl(
+    la: &[JsonValue],
+    ra: &[JsonValue],
+    lhs_expr: &Expr,
+    rhs_expr: &Expr,
+    ctx: &EvalContext,
+) -> Option<bool> {
+    if la.len() != ra.len() {
+        return Some(false);
+    }
+    let lhs_args = match lhs_expr {
+        Expr::Function { name, args } if name.eq_ignore_ascii_case("TUPLE") => {
+            Some(args.as_slice())
+        }
+        _ => None,
+    };
+    let rhs_args = match rhs_expr {
+        Expr::Function { name, args } if name.eq_ignore_ascii_case("TUPLE") => {
+            Some(args.as_slice())
+        }
+        _ => None,
+    };
+    let fallback_null = Expr::Literal(Literal::Null);
+    let mut has_unknown = false;
+    for (i, (l_el, r_el)) in la.iter().zip(ra.iter()).enumerate() {
+        if matches!(l_el, JsonValue::Null) || matches!(r_el, JsonValue::Null) {
+            has_unknown = true;
+            continue;
+        }
+        let l_e = lhs_args.and_then(|a| a.get(i)).unwrap_or(&fallback_null);
+        let r_e = rhs_args.and_then(|a| a.get(i)).unwrap_or(&fallback_null);
+        match sql_eq_3vl(l_el, r_el, l_e, r_e, false, ctx) {
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => has_unknown = true,
+        }
+    }
+    if has_unknown { None } else { Some(true) }
+}
+
+#[cfg(test)]
+type TupleScanMidCancel = (usize, Arc<AtomicBool>, Arc<AtomicUsize>);
+
+#[cfg(test)]
+thread_local! {
+    /// Deterministic test hook: `(trigger_iter, cancel_flag, iters_seen)`.
+    /// Flips `cancel_flag` after `trigger_iter` inner fallback iterations inside
+    /// `eval_tuple_in_subquery` so tests prove mid-scan cancellation without timing flakes.
+    static TUPLE_SCAN_MID_CANCEL: std::cell::RefCell<Option<TupleScanMidCancel>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn note_tuple_scan_iter_for_test() {
+    #[cfg(test)]
+    TUPLE_SCAN_MID_CANCEL.with(|cell| {
+        if let Some((trigger, ref cancel, ref seen)) = *cell.borrow() {
+            let n = seen.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            if n >= trigger {
+                cancel.store(true, AtomicOrdering::Relaxed);
+            }
+        }
+    });
+}
+
+fn eval_tuple_in_subquery(
+    lhs_expr: &Expr,
+    lhs_val: &JsonValue,
+    tset: &TupleSubquerySet,
+    negated: bool,
+    ctx: &EvalContext,
+) -> JsonValue {
+    if tset.is_empty {
+        return JsonValue::Bool(negated);
+    }
+    let JsonValue::Array(la) = lhs_val else {
+        if matches!(lhs_val, JsonValue::Null) {
+            return JsonValue::Null;
+        }
+        return JsonValue::Bool(negated);
+    };
+    let in_replicated = crate::cluster::apply_level::capture_apply_context().is_active();
+    let qctx = if in_replicated {
+        None
+    } else {
+        ctx.extras.as_deref().and_then(|e| e.qctx.as_ref())
+    };
+    let check_qctx = |idx: usize| -> bool {
+        if (idx & 255) == 0
+            && let Some(qc) = qctx
+            && let Err(err) = qc.check()
+        {
+            ctx.record_eval_error(err);
+            return false;
+        }
+        true
+    };
+    let lhs_has_null = la.iter().any(|v| matches!(v, JsonValue::Null));
+    let lhs_has_nested_array = la.iter().any(|v| matches!(v, JsonValue::Array(_)));
+    let fallback_null = Expr::Literal(Literal::Null);
+    if !lhs_has_null {
+        let lhs_tid_pos = tuple_trace_id_positions(lhs_expr, ctx);
+        if !lhs_has_nested_array && tset.trace_id_positions == lhs_tid_pos {
+            let lkey: Vec<TypedGroupKey> = la
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    to_tuple_group_key(v, lhs_tid_pos.get(i).copied().unwrap_or(false))
+                })
+                .collect();
+            if tset.non_null_set.contains(&lkey) {
+                return JsonValue::Bool(!negated);
+            }
+        }
+        let mut has_unknown = false;
+        if lhs_has_nested_array || tset.needs_coercible_non_null_scan(la, lhs_expr, ctx) {
+            for (idx, r) in tset.non_null_rows.iter().enumerate() {
+                note_tuple_scan_iter_for_test();
+                if !check_qctx(idx) {
+                    return JsonValue::Null;
+                }
+                match tuple_elems_eq_3vl(la, r, lhs_expr, &fallback_null, ctx) {
+                    Some(true) => return JsonValue::Bool(!negated),
+                    Some(false) => {}
+                    None => has_unknown = true,
+                }
+            }
+        }
+        if has_unknown {
+            return JsonValue::Null;
+        }
+        for (idx, r) in tset.null_rows.iter().enumerate() {
+            note_tuple_scan_iter_for_test();
+            if !check_qctx(idx) {
+                return JsonValue::Null;
+            }
+            if tuple_elems_eq_3vl(la, r, lhs_expr, &fallback_null, ctx).is_none() {
+                return JsonValue::Null;
+            }
+        }
+        return JsonValue::Bool(negated);
+    }
+    // `lhs` contains at least one NULL: no candidate row can match as TRUE, so any
+    // candidate row yielding UNKNOWN immediately determines the 3VL result is NULL.
+    for (idx, r) in tset.non_null_rows.iter().enumerate() {
+        note_tuple_scan_iter_for_test();
+        if !check_qctx(idx) {
+            return JsonValue::Null;
+        }
+        if tuple_elems_eq_3vl(la, r, lhs_expr, &fallback_null, ctx).is_none() {
+            return JsonValue::Null;
+        }
+    }
+    for (idx, r) in tset.null_rows.iter().enumerate() {
+        note_tuple_scan_iter_for_test();
+        if !check_qctx(idx) {
+            return JsonValue::Null;
+        }
+        if tuple_elems_eq_3vl(la, r, lhs_expr, &fallback_null, ctx).is_none() {
+            return JsonValue::Null;
+        }
+    }
+    JsonValue::Bool(negated)
+}
+
+fn eval_in_subquery_lazy<F>(
+    lhs: &Expr,
+    eval_lhs: F,
+    subquery: &SelectStmt,
+    negated: bool,
+    row: &RowMap,
+    ctx: &EvalContext,
+) -> Result<JsonValue>
+where
+    F: FnOnce() -> Result<JsonValue>,
+{
+    let key = format!("{subquery:?}");
+    if let Some(tset) = ctx.tuple_in_subqueries.get(&key) {
+        if tset.is_empty {
+            return Ok(JsonValue::Bool(negated));
+        }
+        let lhs_val = eval_lhs()?;
+        return Ok(eval_tuple_in_subquery(lhs, &lhs_val, tset, negated, ctx));
+    }
+    let dyn_set;
+    let set = if let Some(s) = ctx.in_subqueries.get(&key) {
+        s
+    } else if ctx.has_correlated_subqueries {
+        let rows = match eval_correlated_subquery_rows(subquery, row, ctx, None) {
+            Ok(r) => r,
+            Err(err) => {
+                ctx.record_eval_error(err);
+                return Ok(JsonValue::Null);
+            }
+        };
+        if rows.is_empty() {
+            return Ok(JsonValue::Bool(negated));
+        }
+        if !legacy_tuple_in_apply()
+            && (rows.iter().any(|r| r.len() > 1) || is_tuple_expr(lhs))
+        {
+            let lhs_val = eval_lhs()?;
+            let expected_arity = tuple_expr_arity(lhs).or(match &lhs_val {
+                JsonValue::Array(a) if a.len() > 1 => Some(a.len()),
+                _ => None,
+            });
+            let tid_pos = tuple_trace_id_positions(lhs, ctx);
+            let tset = TupleSubquerySet::from_rows_with_arity(rows, expected_arity, tid_pos);
+            return Ok(eval_tuple_in_subquery(lhs, &lhs_val, &tset, negated, ctx));
+        }
+        let mut s = HashSet::new();
+        for r in rows {
+            if r.len() == 1 {
+                s.insert(to_group_key(&r[0]));
+            } else if r.len() > 1 {
+                s.insert(to_group_key(&JsonValue::Array(r)));
+            }
+        }
+        dyn_set = s;
+        &dyn_set
+    } else {
+        ctx.record_eval_error(DbError::InvalidArgument(
+            "subquery was not precomputed and cannot be evaluated in this context".into(),
+        ));
+        return Ok(JsonValue::Null);
+    };
+    if set.is_empty() {
+        return Ok(JsonValue::Bool(negated));
+    }
+    let lhs_val = eval_lhs()?;
+    if matches!(lhs_val, JsonValue::Null) {
+        return Ok(JsonValue::Null);
+    }
+    if in_subquery_matches(ctx, &key, set, lhs, &lhs_val) {
+        Ok(JsonValue::Bool(!negated))
+    } else if set.contains(&TypedGroupKey::Null) {
+        Ok(JsonValue::Null)
+    } else {
+        Ok(JsonValue::Bool(negated))
+    }
+}
+
+#[inline]
 fn extras_force_numeric(ctx: &EvalContext) -> bool {
     ctx.extras
         .as_ref()
@@ -38734,6 +39368,17 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                     return JsonValue::Null;
                 }
+                if matches!(op, BinOp::Eq | BinOp::Neq)
+                    && !legacy_tuple_in_apply()
+                    && (is_tuple_expr(left) || is_tuple_expr(right))
+                {
+                    return match sql_eq_3vl(&lv, &rv, left, right, true, ctx) {
+                        Some(eq) => {
+                            JsonValue::Bool(if matches!(op, BinOp::Eq) { eq } else { !eq })
+                        }
+                        None => JsonValue::Null,
+                    };
+                }
                 if ctx.normalize_otel_trace_id
                     && matches!(op, BinOp::Eq | BinOp::Neq)
                     && matches!((&lv, &rv), (JsonValue::String(_), JsonValue::String(_)))
@@ -38835,93 +39480,17 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
             }
         }
         Expr::Window { .. } => row.get(&window_key(expr)).cloned().unwrap_or(JsonValue::Null),
-        Expr::InSubquery { expr: lhs, subquery } => {
-            let key = format!("{subquery:?}");
-            let dyn_set;
-            let set = if let Some(s) = ctx.in_subqueries.get(&key) {
-                s
-            } else if ctx.has_correlated_subqueries {
-                let rows = match eval_correlated_subquery_rows(subquery, row, ctx, None) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        ctx.record_eval_error(err);
-                        return JsonValue::Null;
-                    }
-                };
-                let mut s = HashSet::new();
-                for r in rows {
-                    if r.len() == 1 {
-                        s.insert(to_group_key(&r[0]));
-                    } else if r.len() > 1 {
-                        s.insert(to_group_key(&JsonValue::Array(r)));
-                    }
-                }
-                dyn_set = s;
-                &dyn_set
-            } else {
-                ctx.record_eval_error(DbError::InvalidArgument(
-                    "subquery was not precomputed and cannot be evaluated in this context".into(),
-                ));
-                return JsonValue::Null;
-            };
-            if set.is_empty() {
-                return JsonValue::Bool(false);
-            }
-            let v = eval_expr(lhs, row, ctx);
-            if matches!(v, JsonValue::Null) {
-                return JsonValue::Null;
-            }
-            if in_subquery_matches(ctx, &key, set, lhs, &v) {
-                JsonValue::Bool(true)
-            } else if set.contains(&TypedGroupKey::Null) {
-                JsonValue::Null
-            } else {
-                JsonValue::Bool(false)
-            }
-        }
-        Expr::NotInSubquery { expr: lhs, subquery } => {
-            let key = format!("{subquery:?}");
-            let dyn_set;
-            let set = if let Some(s) = ctx.in_subqueries.get(&key) {
-                s
-            } else if ctx.has_correlated_subqueries {
-                let rows = match eval_correlated_subquery_rows(subquery, row, ctx, None) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        ctx.record_eval_error(err);
-                        return JsonValue::Null;
-                    }
-                };
-                let mut s = HashSet::new();
-                for r in rows {
-                    if r.len() == 1 {
-                        s.insert(to_group_key(&r[0]));
-                    } else if r.len() > 1 {
-                        s.insert(to_group_key(&JsonValue::Array(r)));
-                    }
-                }
-                dyn_set = s;
-                &dyn_set
-            } else {
-                ctx.record_eval_error(DbError::InvalidArgument(
-                    "subquery was not precomputed and cannot be evaluated in this context".into(),
-                ));
-                return JsonValue::Null;
-            };
-            if set.is_empty() {
-                return JsonValue::Bool(true);
-            }
-            let v = eval_expr(lhs, row, ctx);
-            if matches!(v, JsonValue::Null) {
-                return JsonValue::Null;
-            }
-            if in_subquery_matches(ctx, &key, set, lhs, &v) {
-                JsonValue::Bool(false)
-            } else if set.contains(&TypedGroupKey::Null) {
-                JsonValue::Null
-            } else {
-                JsonValue::Bool(true)
-            }
+        Expr::InSubquery { expr: lhs, subquery } | Expr::NotInSubquery { expr: lhs, subquery } => {
+            let negated = matches!(expr, Expr::NotInSubquery { .. });
+            eval_in_subquery_lazy(
+                lhs,
+                || Ok(eval_expr(lhs, row, ctx)),
+                subquery,
+                negated,
+                row,
+                ctx,
+            )
+            .unwrap_or(JsonValue::Null)
         }
         Expr::Exists(subquery) => {
             let key = format!("{subquery:?}");
@@ -41288,16 +41857,25 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 if matches!(lv, JsonValue::Null) {
                     return JsonValue::Null;
                 }
-                let mut has_null = false;
+                let tuple_mode = !legacy_tuple_in_apply() && is_tuple_expr(&args[0]);
+                let mut has_unknown = false;
                 for item in &args[1..] {
                     let rv = eval_expr(item, row, ctx);
-                    if matches!(rv, JsonValue::Null) {
-                        has_null = true;
-                    } else if val_eq_sql(&lv, &rv, &args[0], item, ctx) {
-                        return JsonValue::Bool(!negated);
+                    if legacy_tuple_in_apply() {
+                        if matches!(rv, JsonValue::Null) {
+                            has_unknown = true;
+                        } else if val_eq_sql(&lv, &rv, &args[0], item, ctx) {
+                            return JsonValue::Bool(!negated);
+                        }
+                    } else {
+                        match sql_eq_3vl(&lv, &rv, &args[0], item, tuple_mode, ctx) {
+                            Some(true) => return JsonValue::Bool(!negated),
+                            Some(false) => {}
+                            None => has_unknown = true,
+                        }
                     }
                 }
-                if has_null {
+                if has_unknown {
                     JsonValue::Null
                 } else {
                     JsonValue::Bool(negated)
@@ -43152,6 +43730,13 @@ fn coerce_json_value_to_ch_type(val: JsonValue, type_str: &str) -> JsonValue {
         "FLOAT32" | "FLOAT64" | "FLOAT" | "DOUBLE" => parse_json_to_f64(&val)
             .map(JsonValue::Float)
             .unwrap_or(JsonValue::Null),
+        "DOUBLE PRECISION"
+            if !crate::cluster::apply_level::legacy_double_precision_json_coerce_active() =>
+        {
+            parse_json_to_f64(&val)
+                .map(JsonValue::Float)
+                .unwrap_or(JsonValue::Null)
+        }
         "BOOL" | "BOOLEAN" => JsonValue::Bool(json_truthy(&val)),
         _ => val,
     }
@@ -47851,6 +48436,15 @@ fn execute_aggregation(
                 collect_agg_subexprs_in_window(expr, &mut win_agg_subexprs);
             }
         }
+        if !legacy_order_by_window_apply() {
+            for ob in &stmt.order_by {
+                if let Some(ref oe) = ob.expr
+                    && expr_contains_window(oe)
+                {
+                    collect_agg_subexprs_in_window(oe, &mut win_agg_subexprs);
+                }
+            }
+        }
     }
 
     let mut columns = Vec::new();
@@ -48062,7 +48656,10 @@ fn execute_aggregation(
             }
         }
         for ob in &stmt.order_by {
-            if matches!(ob.expr, Some(Expr::Literal(Literal::Int(_)))) {
+            if matches!(ob.expr, Some(Expr::Literal(Literal::Int(_))))
+                || (!legacy_order_by_window_apply()
+                    && ob.expr.as_ref().is_some_and(expr_contains_window))
+            {
                 continue;
             }
             if !sort_env.contains_key(&ob.column) {
@@ -49268,6 +49865,17 @@ fn eval_agg_expr(
                     if matches!(lv, JsonValue::Null) || matches!(rv, JsonValue::Null) {
                         return Ok(JsonValue::Null);
                     }
+                    if matches!(op, BinOp::Eq | BinOp::Neq)
+                        && !legacy_tuple_in_apply()
+                        && (is_tuple_expr(left) || is_tuple_expr(right))
+                    {
+                        return Ok(match sql_eq_3vl(&lv, &rv, left, right, true, ctx) {
+                            Some(eq) => {
+                                JsonValue::Bool(if matches!(op, BinOp::Eq) { eq } else { !eq })
+                            }
+                            None => JsonValue::Null,
+                        });
+                    }
                     if ctx.normalize_otel_trace_id
                         && matches!(op, BinOp::Eq | BinOp::Neq)
                         && matches!((&lv, &rv), (JsonValue::String(_), JsonValue::String(_)))
@@ -49375,6 +49983,20 @@ fn eval_agg_expr(
             let v = eval_agg_expr(lhs, group, projected, ctx, qctx)?;
             Ok(eval_literal_list(lhs, &v, list, negated, ctx))
         }
+        Expr::InSubquery { expr: lhs, subquery } | Expr::NotInSubquery { expr: lhs, subquery }
+            if !legacy_tuple_in_apply() =>
+        {
+            let negated = matches!(expr, Expr::NotInSubquery { .. });
+            let rep = group.first().copied().unwrap_or(projected);
+            eval_in_subquery_lazy(
+                lhs,
+                || eval_agg_expr(lhs, group, projected, ctx, qctx),
+                subquery,
+                negated,
+                rep,
+                ctx,
+            )
+        }
         Expr::Column(c) => {
             if let Some(v) = projected.get(c) {
                 return Ok(v.clone());
@@ -49397,6 +50019,31 @@ fn eval_agg_expr(
                 let base = eval_agg_expr(&args[0], group, projected, ctx, qctx)?;
                 let index = eval_agg_expr(&args[1], group, projected, ctx, qctx)?;
                 Ok(eval_subscript(&args[0], base, index, ctx))
+            }
+            "__IN_EXPR_LIST__" | "__NOT_IN_EXPR_LIST__" if !legacy_tuple_in_apply() => {
+                let negated = name.eq_ignore_ascii_case("__NOT_IN_EXPR_LIST__");
+                if args.len() < 2 {
+                    return Ok(JsonValue::Bool(negated));
+                }
+                let lv = eval_agg_expr(&args[0], group, projected, ctx, qctx)?;
+                if matches!(lv, JsonValue::Null) {
+                    return Ok(JsonValue::Null);
+                }
+                let tuple_mode = is_tuple_expr(&args[0]);
+                let mut has_unknown = false;
+                for item in &args[1..] {
+                    let rv = eval_agg_expr(item, group, projected, ctx, qctx)?;
+                    match sql_eq_3vl(&lv, &rv, &args[0], item, tuple_mode, ctx) {
+                        Some(true) => return Ok(JsonValue::Bool(!negated)),
+                        Some(false) => {}
+                        None => has_unknown = true,
+                    }
+                }
+                Ok(if has_unknown {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Bool(negated)
+                })
             }
             "UNIQ" | "UNIQCOMBINED" | "UNIQCOMBINED64" | "UNIQHLL12" => {
                 let mut hll = crate::cluster::hll::HllSketch::new();
@@ -51333,6 +51980,11 @@ fn eval_order_key(
         }
     }
     if let Some(ref e) = ob.expr {
+        if expr_contains_window(e)
+            && let Some(v) = source.get(&format!("__win_ord_{e:?}"))
+        {
+            return v.clone();
+        }
         let mut col_cursor = 0usize;
         for p in projections {
             match p {
@@ -56448,6 +57100,7 @@ fn try_custom_table_bm25_topk(
         vector_traces: ctx.vector_traces.clone(),
         trajectory_traces: ctx.trajectory_traces.clone(),
         in_subqueries: ctx.in_subqueries.clone(),
+        tuple_in_subqueries: ctx.tuple_in_subqueries.clone(),
         exists_flags: ctx.exists_flags.clone(),
         scalar_subqueries: ctx.scalar_subqueries.clone(),
         has_correlated_subqueries: ctx.has_correlated_subqueries,
@@ -57223,11 +57876,23 @@ impl VjBoolExpr {
                 _ => None,
             },
             VjBoolExpr::InList {
+                ints,
+                floats,
                 strs,
+                bools,
                 has_null,
                 negated,
                 ..
             } => {
+                if !legacy_tuple_in_apply()
+                    && ints.is_none()
+                    && floats.is_none()
+                    && strs.is_none()
+                    && bools.is_none()
+                    && !*has_null
+                {
+                    return Some(*negated);
+                }
                 let s = s_opt?;
                 let matched = strs.as_ref().is_some_and(|list| list.iter().any(|x| x == s));
                 if matched {
@@ -57386,6 +58051,15 @@ impl VjBoolExpr {
                 has_null,
                 negated,
             } => {
+                if !legacy_tuple_in_apply()
+                    && ints.is_none()
+                    && floats.is_none()
+                    && strs.is_none()
+                    && bools.is_none()
+                    && !*has_null
+                {
+                    return Some(*negated);
+                }
                 let c = &tables[col.rel].cols[col.col];
                 let r = rows[col.rel];
                 if c.is_null(r) {
@@ -57690,6 +58364,15 @@ impl VjBoolExpr {
                 has_null,
                 negated,
             } => {
+                if !legacy_tuple_in_apply()
+                    && ints.is_none()
+                    && floats.is_none()
+                    && strs.is_none()
+                    && bools.is_none()
+                    && !*has_null
+                {
+                    return Some(*negated);
+                }
                 let matched = if col.rel == probe_rel {
                     let c = &tile.cols[col.col];
                     let r = rows[probe_rel];
@@ -68383,8 +69066,9 @@ fn try_execute_vectorized_ctseg_join_agg(
             }
         }
         if parallel_leaves.len() >= 2 {
-            // Spawned loaders resolve the custom-table worker cap like this thread does.
+            // Spawned loaders resolve the custom-table worker cap and apply-level context like this thread does.
             let cap_pin = crate::storage::custom_tables::ct_worker_cap_to_pin();
+            let apply_ctx = crate::cluster::apply_level::capture_apply_context();
             let loaded_res: Vec<(usize, Result<Option<CtTypedColumnarTable>>)> =
                 std::thread::scope(|s| {
                     let handles: Vec<_> = parallel_leaves
@@ -68392,9 +69076,14 @@ fn try_execute_vectorized_ctseg_join_agg(
                         .map(|(u, u_preds)| {
                             let load_fn = &load_dim_table;
                             s.spawn(move || {
-                                let loaded = crate::storage::custom_tables::with_ct_worker_cap_pin(
-                                    cap_pin,
-                                    || load_fn(u, &u_preds),
+                                let loaded = crate::cluster::apply_level::with_apply_context(
+                                    apply_ctx,
+                                    || {
+                                        crate::storage::custom_tables::with_ct_worker_cap_pin(
+                                            cap_pin,
+                                            || load_fn(u, &u_preds),
+                                        )
+                                    },
                                 );
                                 (u, loaded)
                             })
@@ -70426,6 +71115,15 @@ fn eval_single_rel_bool_pred(
                 has_null,
                 negated,
             } => {
+                if !legacy_tuple_in_apply()
+                    && ints.is_none()
+                    && floats.is_none()
+                    && strs.is_none()
+                    && bools.is_none()
+                    && !*has_null
+                {
+                    return Some(*negated);
+                }
                 let c = &tbl.cols[col.col];
                 if c.is_null(row) {
                     return None;
@@ -94977,10 +95675,28 @@ fn compute_window_columns(
     };
     check_ctx()?;
 
+    let dedup_windows = !legacy_order_by_window_apply();
     let mut win_exprs = Vec::new();
+    let mut seen_win_keys: HashSet<String> = HashSet::new();
+    let mut push_windows = |expr: &Expr| {
+        let mut found = Vec::new();
+        collect_window_exprs(expr, &mut found);
+        for w in found {
+            if !dedup_windows || seen_win_keys.insert(window_key(&w)) {
+                win_exprs.push(w);
+            }
+        }
+    };
     for p in &stmt.projections {
         if let SelectItem::Expr { expr, .. } = p {
-            collect_window_exprs(expr, &mut win_exprs);
+            push_windows(expr);
+        }
+    }
+    if dedup_windows {
+        for ob in &stmt.order_by {
+            if let Some(ref oe) = ob.expr {
+                push_windows(oe);
+            }
         }
     }
     for wexpr in win_exprs {
@@ -103059,6 +103775,925 @@ mod tests {
         assert_eq!(marked("adopted"), vec![1], "an entry at the adopting level");
         mark("direct");
         assert_eq!(marked("direct"), vec![1], "a direct UPDATE");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tuple_in_3vl_follows_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
+        let dir = test_temp_dir("apply_level_tuple_in_3vl");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        for sql in [
+            "CREATE TABLE keep_pairs (g Nullable(Int64), k Nullable(Int64)) ENGINE=MergeTree ORDER BY tuple()",
+            "INSERT INTO keep_pairs VALUES (1, 10), (1, NULL)",
+        ] {
+            db.query(sql).unwrap();
+        }
+        let run_delete = |tbl: &str| {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (id Int64, g Nullable(Int64), k Nullable(Int64)) ENGINE=MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "DELETE FROM {tbl} WHERE (g, k) NOT IN (SELECT g, k FROM keep_pairs)"
+            ))
+            .unwrap();
+        };
+        let remaining = |tbl: &str| -> Vec<i64> {
+            db.query(&format!("SELECT id FROM {tbl} ORDER BY id"))
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        // Unstamped and below-level replicated entries preserve pre-change canonical-string matching
+        // (row 2 `(1, 20)` was deleted because `"[1,20]"` != `"[1,null]"`).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, || run_delete("t_unstamped"));
+        assert_eq!(remaining("t_unstamped"), vec![1]);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 32, || {
+            let _level = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            run_delete("t_below");
+        });
+        assert_eq!(remaining("t_below"), vec![1]);
+
+        // Replicated entry at LEVEL_TUPLE_IN_3VL and direct DELETE preserve UNKNOWN row 2 `(1, 20)`.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 33, || {
+            let _level = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            run_delete("t_adopted");
+        });
+        assert_eq!(remaining("t_adopted"), vec![1, 2]);
+        run_delete("t_direct");
+        assert_eq!(remaining("t_direct"), vec![1, 2]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tuple_subquery_set_string_keys_stay_o1_and_coercible_still_matches() {
+        let ctx = EvalContext::default();
+        let lhs_str_expr = Expr::Function {
+            name: "TUPLE".into(),
+            args: vec![Expr::Column("g".into()), Expr::Column("k".into())],
+        };
+        let str_rows: Vec<Vec<JsonValue>> = (0..128)
+            .map(|i| vec![JsonValue::String(format!("g{i}")), JsonValue::String(format!("k{i}"))])
+            .collect();
+        let str_set = TupleSubquerySet::from_rows_with_arity(str_rows, Some(2), Vec::new());
+        let miss_str = vec![JsonValue::String("miss_g".into()), JsonValue::String("miss_k".into())];
+        assert!(
+            !str_set.needs_coercible_non_null_scan(&miss_str, &lhs_str_expr, &ctx),
+            "String-vs-String tuple lookup must stay on the O(1) hash path"
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(miss_str),
+                &str_set,
+                true,
+                &ctx
+            ),
+            JsonValue::Bool(true)
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(vec![JsonValue::String("g42".into()), JsonValue::String("k42".into())]),
+                &str_set,
+                true,
+                &ctx
+            ),
+            JsonValue::Bool(false)
+        );
+
+        // Spans `(trace_id, span_id)` with OTel normalization stays on the O(1) hash path AND
+        // matches dashed/uppercase trace IDs against canonical lowercase hex + preserves 3VL NULL!
+        let lhs_span_expr = Expr::Function {
+            name: "TUPLE".into(),
+            args: vec![Expr::Column("trace_id".into()), Expr::Column("span_id".into())],
+        };
+        let tid_pos = tuple_trace_id_positions(&lhs_span_expr, &ctx);
+        assert_eq!(tid_pos, vec![true, false]);
+        let tid_dashed_upper = "550E8400-E29B-41D4-A716-446655440000";
+        let tid_lower_hex = "550e8400e29b41d4a716446655440000";
+        let tid_other = "11111111111111111111111111111111";
+        let span_set = TupleSubquerySet::from_rows_with_arity(
+            vec![
+                vec![JsonValue::String(tid_dashed_upper.into()), JsonValue::String("sp1".into())],
+                vec![JsonValue::String(tid_dashed_upper.into()), JsonValue::Null],
+            ],
+            Some(2),
+            tid_pos,
+        );
+        let span_hit = vec![JsonValue::String(tid_lower_hex.into()), JsonValue::String("sp1".into())];
+        let span_unknown = vec![JsonValue::String(tid_lower_hex.into()), JsonValue::String("sp2".into())];
+        let span_miss = vec![JsonValue::String(tid_other.into()), JsonValue::String("sp9".into())];
+        assert!(
+            !span_set.needs_coercible_non_null_scan(&span_hit, &lhs_span_expr, &ctx),
+            "spans (trace_id, span_id) must stay on O(1) hash path"
+        );
+        assert!(
+            !span_set.needs_coercible_non_null_scan(&span_miss, &lhs_span_expr, &ctx),
+            "spans (trace_id, span_id) miss must not trigger O(n*m) non_null_rows scan"
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(&lhs_span_expr, &JsonValue::Array(span_hit), &span_set, true, &ctx),
+            JsonValue::Bool(false)
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(&lhs_span_expr, &JsonValue::Array(span_unknown), &span_set, true, &ctx),
+            JsonValue::Null
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(&lhs_span_expr, &JsonValue::Array(span_miss), &span_set, true, &ctx),
+            JsonValue::Bool(true)
+        );
+
+        // Int-vs-Int also stays strictly O(1).
+        let int_set = TupleSubquerySet::from_rows_with_arity(
+            vec![vec![JsonValue::Int(1), JsonValue::Int(2)]],
+            Some(2),
+            Vec::new(),
+        );
+        assert!(
+            !int_set.needs_coercible_non_null_scan(
+                &[JsonValue::Int(9), JsonValue::Int(9)],
+                &lhs_str_expr,
+                &ctx
+            ),
+            "Int-vs-Int tuple lookup must stay on the O(1) hash path"
+        );
+
+        // Cross-type String '1' vs Int 1 triggers coercible scan and matches accurately.
+        let mixed_lhs = vec![JsonValue::String("1".into()), JsonValue::Int(2)];
+        assert!(
+            int_set.needs_coercible_non_null_scan(&mixed_lhs, &lhs_str_expr, &ctx),
+            "String-vs-Int tuple lookup must enable coercible scan"
+        );
+        assert_eq!(
+            eval_tuple_in_subquery(
+                &lhs_str_expr,
+                &JsonValue::Array(mixed_lhs),
+                &int_set,
+                false,
+                &ctx
+            ),
+            JsonValue::Bool(true)
+        );
+    }
+
+    #[test]
+    fn tuple_in_qctx_wired_for_dml_and_honours_cancel_outside_replicated_apply() {
+        struct TupleCancelHookGuard;
+        impl Drop for TupleCancelHookGuard {
+            fn drop(&mut self) {
+                TUPLE_SCAN_MID_CANCEL.with(|c| *c.borrow_mut() = None);
+            }
+        }
+
+        let dir = test_temp_dir("tuple_in_qctx_mid_scan");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE qt (id Int64, g Nullable(Int64), k Nullable(Int64), tag String) \
+             ENGINE=MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query("CREATE TABLE qu (g Nullable(Int64), k Nullable(Int64)) ENGINE=MergeTree ORDER BY tuple()")
+            .unwrap();
+        let t_vals: Vec<String> = (1..=100i64)
+            .map(|i| format!("({i}, {i}, {}, 'orig')", i * 10))
+            .collect();
+        let u_vals: Vec<String> = (1..=400i64)
+            .map(|i| format!("({}, NULL)", i + 10_000))
+            .collect();
+        db.query(&format!("INSERT INTO qt VALUES {}", t_vals.join(", "))).unwrap();
+        db.query(&format!("INSERT INTO qu VALUES {}", u_vals.join(", "))).unwrap();
+
+        let run_mid_scan_cancel = |sql: &str| -> (Result<QueryResult>, usize) {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let seen = Arc::new(AtomicUsize::new(0));
+            TUPLE_SCAN_MID_CANCEL.with(|c| {
+                *c.borrow_mut() = Some((20, Arc::clone(&cancel), Arc::clone(&seen)));
+            });
+            let _guard = TupleCancelHookGuard;
+            // `cancel` is `false` on entry so entry-level `qctx.check()` passes; the hook
+            // flips `cancel` to `true` after 20 inner fallback iterations inside
+            // `eval_tuple_in_subquery`, proving cancellation fires MID-SCAN.
+            let res = db.query_with_cancel(sql, None, "default", Some(cancel));
+            (res, seen.load(AtomicOrdering::Relaxed))
+        };
+
+        // 1. Uncorrelated SELECT exercises `execute_select_leaf_inner` `extras.qctx` wiring.
+        let (sel_res, sel_iters) = run_mid_scan_cancel(
+            "SELECT id FROM qt WHERE (g, k) NOT IN (SELECT g, k FROM qu)",
+        );
+        assert!(sel_res.is_err(), "mid-scan cancel must abort uncorrelated SELECT");
+        assert!(
+            (20..=300).contains(&sel_iters),
+            "SELECT must abort mid-scan after trigger (got {sel_iters} inner iters)"
+        );
+
+        // 2. DELETE exercises `precompute_dml_subqueries` `extras.qctx` wiring with 0 partial deletes.
+        let (del_res, del_iters) = run_mid_scan_cancel(
+            "DELETE FROM qt WHERE (g, k) NOT IN (SELECT g, k FROM qu)",
+        );
+        assert!(del_res.is_err(), "mid-scan cancel must abort DELETE");
+        assert!(
+            (20..=300).contains(&del_iters),
+            "DELETE must abort mid-scan after trigger (got {del_iters} inner iters)"
+        );
+        let cnt_after_del = db.query("SELECT count(*) FROM qt").unwrap().rows[0][0].as_i64();
+        assert_eq!(cnt_after_del, Some(100), "cancelled DELETE must mutate 0 rows");
+
+        // 3. UPDATE exercises `precompute_dml_subqueries` `extras.qctx` wiring with 0 partial updates.
+        let (upd_res, upd_iters) = run_mid_scan_cancel(
+            "UPDATE qt SET tag = 'upd' WHERE (g, k) NOT IN (SELECT g, k FROM qu)",
+        );
+        assert!(upd_res.is_err(), "mid-scan cancel must abort UPDATE");
+        assert!(
+            (20..=300).contains(&upd_iters),
+            "UPDATE must abort mid-scan after trigger (got {upd_iters} inner iters)"
+        );
+        let upd_cnt = db
+            .query("SELECT count(*) FROM qt WHERE tag = 'upd'")
+            .unwrap()
+            .rows[0][0]
+            .as_i64();
+        assert_eq!(upd_cnt, Some(0), "cancelled UPDATE must mutate 0 rows");
+
+        // 4. Inside replicated apply, mid-scan cancel flag MUST be ignored so replicas never diverge.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+            let _level = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_TUPLE_IN_3VL,
+            );
+            let (repl_res, repl_iters) = run_mid_scan_cancel(
+                "UPDATE qt SET tag = 'repl' WHERE id <= 2 AND (g, k) NOT IN (SELECT g, k FROM qu)",
+            );
+            assert!(repl_res.is_ok(), "replicated apply must ignore cancel flag: {repl_res:?}");
+            assert!(repl_iters >= 400, "replicated apply completed full scan ({repl_iters} iters)");
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn order_by_window_and_distinct_rejection_follow_the_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_ORDER_BY_WINDOW_EVAL};
+        let dir = test_temp_dir("apply_level_orderby_window");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE w_src (id Int64, v Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        // Inserted in id order (1, 10), (2, 30), (3, 20):
+        // - Ignoring unprojected window ORDER BY picks first 2 rows by table order: {1, 2} -> leaves [3].
+        // - Evaluating `row_number() OVER (ORDER BY v DESC)` picks top-2 by v DESC: {2, 3} -> leaves [1].
+        db.query("INSERT INTO w_src VALUES (1, 10), (2, 30), (3, 20)")
+            .unwrap();
+
+        let run_window_delete = |tbl: &str| {
+            db.query(&format!("CREATE TABLE {tbl} (id Int64) ENGINE=MergeTree ORDER BY id"))
+                .unwrap();
+            db.query(&format!("INSERT INTO {tbl} VALUES (1), (2), (3)"))
+                .unwrap();
+            db.query(&format!(
+                "DELETE FROM {tbl} WHERE id IN \
+                 (SELECT id FROM w_src ORDER BY row_number() OVER (ORDER BY v DESC) LIMIT 2)"
+            ))
+            .unwrap();
+        };
+        let remaining = |tbl: &str| -> Vec<i64> {
+            db.query(&format!("SELECT id FROM {tbl} ORDER BY id"))
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[0].as_i64().unwrap())
+                .collect()
+        };
+
+        // 1. Unprojected window in ORDER BY + LIMIT follows LEVEL_ORDER_BY_WINDOW_EVAL.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 51, || {
+            run_window_delete("tw_unstamped");
+        });
+        assert_eq!(remaining("tw_unstamped"), vec![3]);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 52, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL - 1);
+            run_window_delete("tw_below");
+        });
+        assert_eq!(remaining("tw_below"), vec![3]);
+
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 53, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL);
+            run_window_delete("tw_adopted");
+        });
+        assert_eq!(remaining("tw_adopted"), vec![1]);
+        run_window_delete("tw_direct");
+        assert_eq!(remaining("tw_direct"), vec![1]);
+
+        // 2. Widened projection window detection (e.g. `BETWEEN` wrapping `row_number() OVER`)
+        // ALSO follows LEVEL_ORDER_BY_WINDOW_EVAL: below level 2 `row_number()` is not collected
+        // -> evaluates to NULL -> `if(NULL, id, -1)` yields -1 -> leaves [1, 2, 3]; at level 2
+        // and direct queries it evaluates `row_number()` -> deletes {2, 3} -> leaves [1].
+        let run_between_proj_delete = |tbl: &str| {
+            db.query(&format!("CREATE TABLE {tbl} (id Int64) ENGINE=MergeTree ORDER BY id"))
+                .unwrap();
+            db.query(&format!("INSERT INTO {tbl} VALUES (1), (2), (3)"))
+                .unwrap();
+            db.query(&format!(
+                "DELETE FROM {tbl} WHERE id IN \
+                 (SELECT if(row_number() OVER (ORDER BY v DESC) BETWEEN 1 AND 2, id, -1) FROM w_src)"
+            ))
+            .unwrap();
+        };
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 56, || {
+            run_between_proj_delete("tb_unstamped");
+        });
+        assert_eq!(remaining("tb_unstamped"), vec![1, 2, 3]);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 57, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL - 1);
+            run_between_proj_delete("tb_below");
+        });
+        assert_eq!(remaining("tb_below"), vec![1, 2, 3]);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 58, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL);
+            run_between_proj_delete("tb_adopted");
+        });
+        assert_eq!(remaining("tb_adopted"), vec![1]);
+        run_between_proj_delete("tb_direct");
+        assert_eq!(remaining("tb_direct"), vec![1]);
+
+        // 3. SELECT DISTINCT ... ORDER BY <unprojected window> rejection follows the apply level.
+        db.query("CREATE TABLE tw_dist (id Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO tw_dist VALUES (1), (2), (3)").unwrap();
+        let distinct_del = "DELETE FROM tw_dist WHERE id IN \
+            (SELECT DISTINCT id FROM w_src ORDER BY row_number() OVER (ORDER BY v DESC))";
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 54, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL - 1);
+            db.query(distinct_del)
+                .expect("below-level replicated apply must keep pre-change acceptance");
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 55, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL);
+            let err = db
+                .query(distinct_del)
+                .expect_err("adopted apply level must reject DISTINCT with unprojected window ORDER BY");
+            assert!(
+                err.to_string()
+                    .contains("for SELECT DISTINCT, ORDER BY expressions must appear in select list"),
+                "{err}"
+            );
+        });
+        let err = db
+            .query(distinct_del)
+            .expect_err("direct DML must reject DISTINCT with unprojected window ORDER BY");
+        assert!(
+            err.to_string()
+                .contains("for SELECT DISTINCT, ORDER BY expressions must appear in select list"),
+            "{err}"
+        );
+
+        // 4. Nested window deduplication follows LEVEL_ORDER_BY_WINDOW_EVAL:
+        //    collected as [S, R, S], level 1 runs S twice (second pass sees R -> 6);
+        //    level 2 / direct deduplicates so S runs once before R (NULL).
+        let nested_sql = "SELECT id, sum(row_number() OVER (ORDER BY v DESC)) OVER () AS s1, \
+            row_number() OVER (ORDER BY v DESC) AS rn, \
+            sum(row_number() OVER (ORDER BY v DESC)) OVER () AS s2 FROM w_src";
+        let run_nested = || -> Vec<Option<i64>> {
+            let mut rows = db.query(nested_sql).unwrap().rows;
+            rows.sort_by_key(|r| r.first().and_then(|v| v.as_i64()).unwrap_or(0));
+            rows.into_iter()
+                .map(|r| r.get(1).and_then(|v| v.as_i64()))
+                .collect()
+        };
+        let nested_l1 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 56, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL - 1);
+            run_nested()
+        });
+        let nested_l2 = crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 57, || {
+            let _level = ApplyLevelScope::enter(LEVEL_ORDER_BY_WINDOW_EVAL);
+            run_nested()
+        });
+        assert_eq!(nested_l1, vec![Some(6), Some(6), Some(6)]);
+        assert_eq!(nested_l2, vec![None, None, None]);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_subquery_empty_set_short_circuits_before_eval_lhs() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
+        let dir = test_temp_dir("empty_in_subquery_lazy_lhs");
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE empty_y (y Int64) ENGINE=MergeTree ORDER BY y")
+            .unwrap();
+        db.query("CREATE TABLE non_empty_y (y Int64) ENGINE=MergeTree ORDER BY y")
+            .unwrap();
+        db.query("INSERT INTO non_empty_y VALUES (1)").unwrap();
+
+        let run_empty_not_in = |tbl: &str| {
+            db.query(&format!(
+                "CREATE TABLE {tbl} (id Int64, w Int64, ts Int64) ENGINE=MergeTree ORDER BY id"
+            ))
+            .unwrap();
+            db.query(&format!(
+                "INSERT INTO {tbl} VALUES (1, 0, 1000), (2, 0, 2000)"
+            ))
+            .unwrap();
+            // `time_bucket(w, ts)` with column `w = 0` errors at runtime if evaluated; empty
+            // subquery MUST short-circuit to `NOT IN () => TRUE` before evaluating LHS!
+            db.query(&format!(
+                "DELETE FROM {tbl} WHERE time_bucket(w, ts) NOT IN (SELECT y FROM empty_y)"
+            ))
+            .unwrap();
+            db.query(&format!("SELECT count(*) FROM {tbl}"))
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+        };
+
+        // Direct, below-level, and adopted replicated apply all preserve empty-set-before-LHS order.
+        assert_eq!(run_empty_not_in("el_direct"), Some(0));
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 61, || {
+            let _level = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_eq!(run_empty_not_in("el_below"), Some(0));
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 62, || {
+            let _level = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_eq!(run_empty_not_in("el_adopted"), Some(0));
+        });
+
+        // Positive control: against a non-empty subquery, `time_bucket(w, ts)` IS evaluated and errors.
+        db.query("CREATE TABLE el_non_empty (id Int64, w Int64, ts Int64) ENGINE=MergeTree ORDER BY id")
+            .unwrap();
+        db.query("INSERT INTO el_non_empty VALUES (1, 0, 1000)")
+            .unwrap();
+        let err = db
+            .query("DELETE FROM el_non_empty WHERE time_bucket(w, ts) NOT IN (SELECT y FROM non_empty_y)")
+            .expect_err("non-empty subquery must evaluate time_bucket(w, ts) and fail on w=0");
+        assert!(
+            err.to_string()
+                .contains("time_bucket width must be a positive integer in milliseconds"),
+            "{err}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vj_bool_expr_empty_in_list_handles_null_across_all_evaluators() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
+        use crate::storage::custom_tables::{CtJoinTileBatch, CtJoinTileCol, CtTypedCol, CtTypedColumnarTable};
+        let mk_empty = |negated: bool| VjBoolExpr::InList {
+            col: VjColRef { rel: 0, col: 0 },
+            ints: None,
+            floats: None,
+            strs: None,
+            bools: None,
+            has_null: false,
+            negated,
+        };
+        let empty_in = mk_empty(false);
+        let empty_not_in = mk_empty(true);
+
+        let tables = [CtTypedColumnarTable {
+            row_count: 1,
+            cols: vec![CtTypedCol::Int64 {
+                vals: vec![0],
+                nulls: Some(vec![1u8]),
+            }],
+        }];
+        let tile_cols = [CtJoinTileCol::Int64 {
+            vals: &[0],
+            nulls: Some(&[1u8]),
+        }];
+        let tile = CtJoinTileBatch {
+            row_count: 1,
+            cols: &tile_cols,
+        };
+
+        // Direct queries and adopted replicated apply (>= LEVEL_TUPLE_IN_3VL): exact 3VL on NULL.
+        let assert_strict_3vl = || {
+            assert_eq!(empty_in.eval_on_str_val(None), Some(false));
+            assert_eq!(empty_not_in.eval_on_str_val(None), Some(true));
+            assert_eq!(empty_in.eval_3vl(&tables, &[0]), Some(false));
+            assert_eq!(empty_not_in.eval_3vl(&tables, &[0]), Some(true));
+            assert_eq!(empty_in.eval_3vl_streaming(0, &tile, &[None], &[0]), Some(false));
+            assert_eq!(empty_not_in.eval_3vl_streaming(0, &tile, &[None], &[0]), Some(true));
+            assert!(!eval_single_rel_bool_pred(&empty_in, &tables[0], 0));
+            assert!(eval_single_rel_bool_pred(&empty_not_in, &tables[0], 0));
+        };
+        assert_strict_3vl();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 71, || {
+            let _level = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_strict_3vl();
+        });
+
+        // Replicated apply below LEVEL_TUPLE_IN_3VL preserves pre-change `None` behavior on NULL.
+        let assert_legacy_null = || {
+            assert_eq!(empty_in.eval_on_str_val(None), None);
+            assert_eq!(empty_not_in.eval_on_str_val(None), None);
+            assert_eq!(empty_in.eval_3vl(&tables, &[0]), None);
+            assert_eq!(empty_not_in.eval_3vl(&tables, &[0]), None);
+            assert_eq!(empty_in.eval_3vl_streaming(0, &tile, &[None], &[0]), None);
+            assert_eq!(empty_not_in.eval_3vl_streaming(0, &tile, &[None], &[0]), None);
+            assert!(!eval_single_rel_bool_pred(&empty_in, &tables[0], 0));
+            assert!(!eval_single_rel_bool_pred(&empty_not_in, &tables[0], 0));
+        };
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 72, assert_legacy_null);
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 73, || {
+            let _level = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_legacy_null();
+        });
+    }
+
+    #[test]
+    fn parallel_ctseg_join_agg_empty_not_in_respects_apply_level_on_worker_threads() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
+        use crate::storage::custom_tables::{BulkColumnInput, with_ct_worker_cap_for_test};
+
+        // 1. Scoped worker pool threads must inherit the caller's apply-level and
+        //    replicated-apply context (matching direct thread evaluation). Use a 2-thread
+        //    barrier across 2 tasks so a separate pool worker thread MUST participate rather
+        //    than the caller running all tasks inline.
+        let caller_tid = std::thread::current().id();
+        let assert_worker_flags = |expected_legacy: bool, expected_replicated_ctx: bool| {
+            let barrier = std::sync::Barrier::new(2);
+            let res = crate::query::morsel::run_scoped_map(2, 2, |_| {
+                barrier.wait();
+                (
+                    std::thread::current().id(),
+                    legacy_tuple_in_apply(),
+                    crate::cluster::apply_level::capture_apply_context().is_active(),
+                    crate::cluster::apply_level::replicated_apply_below(
+                        crate::cluster::apply_level::LEVEL_ORDER_BY_WINDOW_EVAL,
+                    ),
+                )
+            });
+            assert!(
+                res.iter().any(|&(tid, _, _, _)| tid != caller_tid),
+                "expected at least one task to execute on a pool worker thread"
+            );
+            for &(tid, got_legacy, got_repl, got_unrelated_gate) in &res {
+                assert_eq!(got_legacy, expected_legacy);
+                assert_eq!(got_repl, expected_replicated_ctx);
+                if tid != caller_tid {
+                    assert!(
+                        !got_unrelated_gate,
+                        "pool worker must NOT inherit CURRENT_APPLY_LEVEL or generic replicated-apply state"
+                    );
+                }
+            }
+        };
+        assert_worker_flags(false, false);
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_worker_flags(true, true);
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_worker_flags(false, false);
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 81, || {
+            assert_worker_flags(true, true);
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_worker_flags(true, true);
+        });
+
+        // 2. End-to-end parallel multi-segment ctseg join+agg path with an empty `NOT IN` over
+        //    NULL (`VjBoolExpr::InList` evaluated on worker threads inside `scan_segment_tiles_for_join`).
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_parallel_ctseg_inlist_lvl_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE pj_fact (id Int64, x Nullable(Int64)) ENGINE = MergeTree() ORDER BY id",
+        )
+        .unwrap();
+        db.query("CREATE TABLE pj_dim (id Int64, z Int64) ENGINE = MergeTree() ORDER BY id")
+            .unwrap();
+        db.query("CREATE TABLE pj_empty (y Int64) ENGINE = MergeTree() ORDER BY y")
+            .unwrap();
+
+        // 6 flushed segments of 16 rows (96 rows total), every `x` NULL, joining 16 unique dim rows.
+        // With `ct_worker_cap = 2`, `active_segs.len() (6) > max_workers (2)` forces Mode 1 parallel
+        // multi-segment streaming across `ScopedWorkerPool` worker threads.
+        let seg_rows = 16usize;
+        for _ in 0..6usize {
+            let ids: Vec<i64> = (0..seg_rows as i64).collect();
+            let xs: Vec<i64> = vec![0i64; seg_rows];
+            let x_nulls: Vec<u8> = vec![0xFFu8; seg_rows.div_ceil(8)];
+            db.custom_tables()
+                .ingest_columnar_segment_no_wal(
+                    "pj_fact",
+                    seg_rows,
+                    vec![
+                        (
+                            "id".into(),
+                            BulkColumnInput::Int64 {
+                                values: ids,
+                                null_bm: None,
+                            },
+                        ),
+                        (
+                            "x".into(),
+                            BulkColumnInput::Int64 {
+                                values: xs,
+                                null_bm: Some(x_nulls),
+                            },
+                        ),
+                    ],
+                )
+                .unwrap();
+        }
+        db.custom_tables()
+            .ingest_columnar_segment_no_wal(
+                "pj_dim",
+                seg_rows,
+                vec![
+                    (
+                        "id".into(),
+                        BulkColumnInput::Int64 {
+                            values: (0..seg_rows as i64).collect(),
+                            null_bm: None,
+                        },
+                    ),
+                    (
+                        "z".into(),
+                        BulkColumnInput::Int64 {
+                            values: vec![0i64; seg_rows],
+                            null_bm: None,
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let sql = "SELECT count(*) FROM pj_fact f INNER JOIN pj_dim d ON f.id = d.id \
+                   WHERE f.x NOT IN (SELECT y FROM pj_empty) OR d.z = 999";
+
+        let run_parallel_count = || -> i64 {
+            let res = with_ct_worker_cap_for_test(2, || db.query(sql).unwrap());
+            let (mode, max_workers, seg_workers) =
+                db.custom_tables().last_join_scan_fanout("pj_fact").unwrap();
+            assert_eq!(mode, 1, "expected parallel Mode 1 multi-segment streaming join");
+            assert!(
+                max_workers >= 2 && seg_workers >= 2,
+                "expected >= 2 worker threads in parallel join scan, got ({mode}, {max_workers}, {seg_workers})"
+            );
+            res.rows[0][0].as_i64().unwrap()
+        };
+
+        // Direct query: strict 3VL (`NULL NOT IN ()` is TRUE -> all 96 rows match).
+        assert_eq!(run_parallel_count(), 96);
+
+        // Migration / unstamped replicated apply (`ReplicatedApplyGuard`): worker threads must
+        // keep pre-change level-1 behavior (`NULL NOT IN ()` -> UNKNOWN -> 0 rows).
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(run_parallel_count(), 0);
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_eq!(run_parallel_count(), 96);
+        }
+
+        // Multi-Raft entry below LEVEL_TUPLE_IN_3VL: worker threads keep level-1 behavior (0 rows).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 82, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_eq!(run_parallel_count(), 0);
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eval_agg_expr_in_subquery_and_expr_list_respect_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TUPLE_IN_3VL};
+
+        // 1. Direct `eval_agg_expr` parity for `Expr::NotInSubquery` on an empty global group
+        //    and on a non-empty group with an aggregate LHS (`HAVING` / projection).
+        let parsed = crate::query::parser::parse_query(
+            "SELECT max(g) NOT IN (SELECT y FROM sub_t) FROM t",
+        )
+        .unwrap();
+        let (not_in_expr, subq_key) = match parsed {
+            Statement::Select(sel) => match sel.projections.into_iter().next().unwrap() {
+                SelectItem::Expr { expr, .. } => {
+                    let key = match &expr {
+                        Expr::NotInSubquery { subquery, .. } => format!("{subquery:?}"),
+                        other => panic!("expected NotInSubquery, got {other:?}"),
+                    };
+                    (expr, key)
+                }
+                other => panic!("expected Expr projection, got {other:?}"),
+            },
+            other => panic!("expected Select, got {other:?}"),
+        };
+
+        let projected = RowMap::new();
+        let mut empty_ctx = EvalContext::default();
+        empty_ctx.in_subqueries.insert(subq_key.clone(), HashSet::new());
+
+        // Zero-row global group: direct & level 2 return Bool(true); level 1 / ReplicatedApplyGuard
+        // fall back to `group.first().map(...).unwrap_or(Null)` -> Null.
+        assert_eq!(
+            eval_agg_expr(&not_in_expr, &[], &projected, &empty_ctx, None).unwrap(),
+            JsonValue::Bool(true)
+        );
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_eq!(
+                eval_agg_expr(&not_in_expr, &[], &projected, &empty_ctx, None).unwrap(),
+                JsonValue::Null
+            );
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_eq!(
+                eval_agg_expr(&not_in_expr, &[], &projected, &empty_ctx, None).unwrap(),
+                JsonValue::Bool(true)
+            );
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 83, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_eq!(
+                eval_agg_expr(&not_in_expr, &[], &projected, &empty_ctx, None).unwrap(),
+                JsonValue::Null
+            );
+        });
+
+        // Non-empty group with aggregate LHS `max(g) NOT IN {2}`:
+        // direct & level 2 evaluate `max(g) = 1` -> `1 NOT IN {2}` -> Bool(true);
+        // level 1 falls back to row-level `eval_expr` where `max(g)` is NULL -> Null.
+        let mut nonempty_ctx = EvalContext::default();
+        let mut sub_set = HashSet::new();
+        sub_set.insert(TypedGroupKey::Int(2));
+        nonempty_ctx.in_subqueries.insert(subq_key, sub_set);
+        let mut row = RowMap::new();
+        row.insert("g".into(), JsonValue::Int(1));
+        let group = [&row];
+        assert_eq!(
+            eval_agg_expr(&not_in_expr, &group, &projected, &nonempty_ctx, None).unwrap(),
+            JsonValue::Bool(true)
+        );
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 84, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_eq!(
+                eval_agg_expr(&not_in_expr, &group, &projected, &nonempty_ctx, None).unwrap(),
+                JsonValue::Null
+            );
+        });
+
+        // 2. End-to-end SQL `HAVING` and projection `__NOT_IN_EXPR_LIST__` and tuple `NOT IN (subquery)`.
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_eval_agg_in_lvl_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+        db.query("CREATE TABLE agg_t (g Int64, k Nullable(Int64)) ENGINE = MergeTree() ORDER BY g")
+            .unwrap();
+        db.query("CREATE TABLE agg_u (g Int64, k Nullable(Int64)) ENGINE = MergeTree() ORDER BY g")
+            .unwrap();
+        db.query("INSERT INTO agg_t VALUES (1, 10), (1, 20), (2, NULL)")
+            .unwrap();
+        db.query("INSERT INTO agg_u VALUES (1, NULL)").unwrap();
+
+        let having_expr_list_sql =
+            "SELECT g FROM agg_t GROUP BY g HAVING (max(g), max(k)) NOT IN ((1, NULL), (9, 9)) ORDER BY g ASC";
+        let proj_expr_list_sql =
+            "SELECT g, (max(g), max(k)) NOT IN ((1, NULL), (9, 9)) FROM agg_t GROUP BY g ORDER BY g ASC";
+        let having_subq_sql =
+            "SELECT g FROM agg_t GROUP BY g HAVING (max(g), max(k)) NOT IN (SELECT g, k FROM agg_u) ORDER BY g ASC";
+
+        // Direct query & level 2: group 1 `(1, 20)` is UNKNOWN (dropped in HAVING, Null in projection);
+        // group 2 `(2, NULL)` differs on col 1 (`2 != 1`) -> Bool(true).
+        let assert_level2_sql = || {
+            assert_eq!(
+                db.query(having_expr_list_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(2)]]
+            );
+            assert_eq!(
+                db.query(proj_expr_list_sql).unwrap().rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::Null],
+                    vec![JsonValue::Int(2), JsonValue::Bool(true)],
+                ]
+            );
+            assert_eq!(
+                db.query(having_subq_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(2)]]
+            );
+        };
+        assert_level2_sql();
+
+        // Level 1 & ReplicatedApplyGuard: falls back to pre-change `eval_agg_expr` `_ =>` behavior
+        // where both groups evaluate to Bool(true).
+        let assert_level1_sql = || {
+            assert_eq!(
+                db.query(having_expr_list_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+            );
+            assert_eq!(
+                db.query(proj_expr_list_sql).unwrap().rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::Bool(true)],
+                    vec![JsonValue::Int(2), JsonValue::Bool(true)],
+                ]
+            );
+            assert_eq!(
+                db.query(having_subq_sql).unwrap().rows,
+                vec![vec![JsonValue::Int(1)], vec![JsonValue::Int(2)]]
+            );
+        };
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_level1_sql();
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL);
+            assert_level2_sql();
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 85, || {
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_TUPLE_IN_3VL - 1);
+            assert_level1_sql();
+        });
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_extract_double_precision_coercion_respects_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_DOUBLE_PRECISION_JSON_COERCE};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_json_extract_dp_lvl_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db = TrajectDb::open(crate::DbConfig::new(&dir)).unwrap();
+
+        let sql_dp = r#"SELECT JSONExtract('{"x":"3.5","bad":"abc"}', 'x', 'DOUBLE PRECISION'),
+                               JSONExtract('{"x":"3.5","bad":"abc"}', 'bad', 'DOUBLE PRECISION'),
+                               JSONExtract('{"x":"3.5"}', 'x', 'Nullable(DOUBLE PRECISION)'),
+                               JSONExtractKeysAndValues('{"a":"1.5"}', 'DOUBLE PRECISION'),
+                               JSONExtract('{"x":"3.5"}', 'x', 'DOUBLE')"#;
+
+        let assert_level2 = || {
+            assert_eq!(
+                db.query(sql_dp).unwrap().rows,
+                vec![vec![
+                    JsonValue::Float(3.5),
+                    JsonValue::Null,
+                    JsonValue::Float(3.5),
+                    JsonValue::Array(vec![JsonValue::Array(vec![
+                        JsonValue::String("a".into()),
+                        JsonValue::Float(1.5),
+                    ])]),
+                    JsonValue::Float(3.5),
+                ]]
+            );
+        };
+        let assert_level1 = || {
+            assert_eq!(
+                db.query(sql_dp).unwrap().rows,
+                vec![vec![
+                    JsonValue::String("3.5".into()),
+                    JsonValue::String("abc".into()),
+                    JsonValue::String("3.5".into()),
+                    JsonValue::Array(vec![JsonValue::Array(vec![
+                        JsonValue::String("a".into()),
+                        JsonValue::String("1.5".into()),
+                    ])]),
+                    JsonValue::Float(3.5),
+                ]]
+            );
+        };
+
+        // Direct query: coerces 'DOUBLE PRECISION' to Float.
+        assert_level2();
+
+        // Migration / ReplicatedApplyGuard: passes 'DOUBLE PRECISION' through unchanged
+        // until LEVEL_DOUBLE_PRECISION_JSON_COERCE is adopted.
+        {
+            let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
+            assert_level1();
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_DOUBLE_PRECISION_JSON_COERCE);
+            assert_level2();
+        }
+
+        // Unstamped and level-1 Multi-Raft entries keep pre-change passthrough behavior.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 86, || {
+            assert_level1();
+            let _lvl1 = ApplyLevelScope::enter(LEVEL_DOUBLE_PRECISION_JSON_COERCE - 1);
+            assert_level1();
+        });
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

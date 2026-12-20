@@ -4328,15 +4328,13 @@ impl Parser<'_> {
         Ok(out)
     }
 
-    /// Target type of `expr::type` and `CAST(expr AS type)`. Besides what
-    /// [`Self::parse_clickhouse_type`] reads, accept the PostgreSQL names spelled with several
-    /// words, which drivers send as bind casts (SQLAlchemy's asyncpg dialect writes
-    /// `$1::timestamp with time zone`, `TRA-225`): `double precision`, `character varying[(n)]`
-    /// and `timestamp|time [(p)] with|without time zone`, the names PGwire Describe also reads
-    /// whole. Each comes back in a spelling that `CustomColType::parse_ch_type` reads, so the
-    /// cast also evaluates; `time` stays unsupported there, as it is in its one-word form. DDL
-    /// column types do not use this.
-    fn parse_cast_target_type(&mut self) -> Result<String> {
+    /// Parse a SQL / ClickHouse column or cast type expression.
+    /// Besides what [`Self::parse_clickhouse_type`] reads, accept standard multi-word PostgreSQL
+    /// type names: `double precision`, `character varying[(n)]`, and
+    /// `timestamp|time [(p)] with|without time zone`. Each comes back in a spelling that
+    /// `CustomColType::parse_ch_type` reads (`time` stays unsupported there, as in its one-word
+    /// form). Shared by `CREATE TABLE`, `ALTER TABLE`, `CREATE DICTIONARY`, `CAST`, and `::`.
+    fn parse_sql_column_type(&mut self) -> Result<String> {
         let ty = self.parse_clickhouse_type()?;
         let upper = ty.to_ascii_uppercase();
         let base = upper.split('(').next().unwrap_or("").trim_end().to_string();
@@ -4391,6 +4389,24 @@ impl Parser<'_> {
                 })
             }
             _ => Ok(ty),
+        }
+    }
+
+    /// Target type of `expr::type` and `CAST(expr AS type)`.
+    fn parse_cast_target_type(&mut self) -> Result<String> {
+        self.parse_sql_column_type()
+    }
+
+    /// Column type for DDL (`CREATE`/`ALTER`/`DICTIONARY`): below `LEVEL_ORDER_BY_WINDOW_EVAL`
+    /// on replicated apply, restrict to the earlier single-token grammar so older followers never
+    /// diverge on multi-word SQL type spellings.
+    fn parse_ddl_column_type(&mut self) -> Result<String> {
+        if crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_ORDER_BY_WINDOW_EVAL,
+        ) {
+            self.parse_clickhouse_type()
+        } else {
+            self.parse_sql_column_type()
         }
     }
 
@@ -4619,7 +4635,7 @@ impl Parser<'_> {
             let mut columns = Vec::new();
             while !matches!(self.peek(), Token::RParen | Token::Eof) {
                 let col_name = self.expect_str_or_ident()?;
-                let ch_type = self.parse_clickhouse_type()?;
+                let ch_type = self.parse_ddl_column_type()?;
                 let mut default_expr = None;
                 let mut comment = None;
                 loop {
@@ -4805,7 +4821,7 @@ impl Parser<'_> {
                     continue;
                 }
                 let col_name = self.expect_str_or_ident()?;
-                let raw_type = self.parse_clickhouse_type()?;
+                let raw_type = self.parse_ddl_column_type()?;
                 let mut primary_key = false;
                 let mut not_null = false;
                 let mut default_expr: Option<Expr> = None;
@@ -5634,7 +5650,7 @@ impl Parser<'_> {
                     let _ = self.eat_kw("COLUMN");
                     let if_not_exists = self.parse_if_not_exists()?;
                     let col_name = self.expect_str_or_ident()?;
-                    let ch_type = self.parse_clickhouse_type()?;
+                    let ch_type = self.parse_ddl_column_type()?;
                     let mut primary_key = false;
                     let mut not_null = false;
                     let mut default_expr: Option<Expr> = None;
@@ -5803,7 +5819,7 @@ impl Parser<'_> {
                     let _ = self.eat_kw("COLUMN");
                     let if_exists = self.parse_if_exists()?;
                     let name = self.expect_str_or_ident()?;
-                    let ch_type = self.parse_clickhouse_type()?;
+                    let ch_type = self.parse_ddl_column_type()?;
                     let mut default_expr: Option<Expr> = None;
                     let mut materialized_expr: Option<Expr> = None;
                     let mut alias_expr: Option<Expr> = None;
