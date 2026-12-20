@@ -85,6 +85,18 @@ mod abort_hook {
         }
     }
 
+    /// Suspend any active abort hook on the current thread so replicated log apply never
+    /// inherits a caller's deadline or cancel state.
+    pub fn suspend_abort() -> AbortGuard {
+        let prev = HOOK.with(|h| h.borrow_mut().take());
+        let prev_tripped = TRIPPED.with(|t| t.replace(false));
+        AbortGuard {
+            prev,
+            prev_tripped,
+            shared_tripped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// Clone the currently installed `(deadline, cancel, shared_tripped)` hook so scoped pool
     /// workers inherit the caller's cooperative abort scope and report trips back to the caller.
     #[inline]
@@ -149,6 +161,15 @@ mod abort_hook {
                     .is_some_and(|(_, _, shared)| shared.load(Ordering::Relaxed))
             })
     }
+
+    #[inline(always)]
+    pub fn is_cancelled() -> bool {
+        HOOK.with(|h| {
+            h.borrow()
+                .as_ref()
+                .is_some_and(|(_, cancel, _)| cancel.load(Ordering::Relaxed))
+        })
+    }
 }
 
 #[cfg(not(feature = "full"))]
@@ -177,6 +198,10 @@ mod abort_hook {
         AbortGuard
     }
 
+    pub fn suspend_abort() -> AbortGuard {
+        AbortGuard
+    }
+
     #[inline(always)]
     pub fn current_abort_hook() -> Option<(Option<Instant>, Arc<AtomicBool>, Arc<AtomicBool>)> {
         None
@@ -196,10 +221,16 @@ mod abort_hook {
     pub fn is_tripped() -> bool {
         false
     }
+
+    #[inline(always)]
+    pub fn is_cancelled() -> bool {
+        false
+    }
 }
 
 pub use abort_hook::{
-    AbortGuard, current_abort_hook, install_abort, install_abort_shared, is_tripped,
+    AbortGuard, current_abort_hook, install_abort, install_abort_shared, is_cancelled, is_tripped,
+    suspend_abort,
 };
 
 /// Returns true iff `pattern` ends with an unescaped `$` or `\z` end-of-text anchor.

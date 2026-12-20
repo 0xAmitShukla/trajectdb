@@ -3507,13 +3507,25 @@ pub(crate) fn parse_view_sql_with_dialect(sql: &str) -> Result<(Statement, bool)
     ))
 }
 
+/// True when executing inside replicated log apply where node-local deadlines must not fire.
+fn in_replicated_apply_context() -> bool {
+    crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+}
+
+fn regex_abort_error(qctx: &QueryExecutionContext) -> DbError {
+    if qctx.cancel.load(AtomicOrdering::Relaxed) {
+        DbError::QueryExec("query cancelled by client request".into())
+    } else {
+        DbError::Timeout("query exceeded max_query_ms deadline during regex evaluation".into())
+    }
+}
+
 /// Deadline and cancel flag handed to the regex engine so a long match loop stops near
 /// `max_query_ms` or on `KILL QUERY` instead of running to completion. Disabled during
 /// replicated log apply so mixed-timing replicas never diverge on committed entries.
 fn regex_abort_hook_from_qctx(qctx: &QueryExecutionContext) -> Option<RegexAbortHook> {
-    if crate::engine::in_replicated_apply()
-        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
-    {
+    if in_replicated_apply_context() {
         return None;
     }
     Some((qctx.deadline, Arc::clone(&qctx.cancel)))
@@ -3522,10 +3534,14 @@ fn regex_abort_hook_from_qctx(qctx: &QueryExecutionContext) -> Option<RegexAbort
 type RegexAbortHook = (Option<Instant>, Arc<AtomicBool>);
 
 /// Install the query's deadline / cancel hook for the current thread (and any scoped pool
-/// helpers spawned from it).
+/// helpers spawned from it). During replicated log apply, suspends any outer hook so replicas
+/// never diverge on node-local timing.
 fn regex_abort_scope_from_qctx(
     qctx: &QueryExecutionContext,
 ) -> Option<crate::query::regex::AbortGuard> {
+    if in_replicated_apply_context() {
+        return Some(crate::query::regex::suspend_abort());
+    }
     let (deadline, cancel) = regex_abort_hook_from_qctx(qctx)?;
     Some(crate::query::regex::install_abort(deadline, cancel))
 }
@@ -3539,14 +3555,20 @@ fn regex_abort_scope(ctx: &EvalContext) -> Option<crate::query::regex::AbortGuar
 /// If the regex call was cut short by the deadline or cancel flag, record the matching error
 /// on `ctx` and return true; the caller then discards its partial result.
 fn regex_abort_tripped(ctx: &EvalContext, guard: &Option<crate::query::regex::AbortGuard>) -> bool {
-    if !guard.as_ref().is_some_and(|g| g.tripped()) {
+    let tripped = guard
+        .as_ref()
+        .map_or_else(crate::query::regex::is_tripped, |g| g.tripped());
+    if !tripped {
         return false;
     }
     let cancelled = ctx
         .extras
         .as_deref()
         .and_then(|e| e.regex_abort.as_ref())
-        .is_some_and(|(_, c)| c.load(AtomicOrdering::Relaxed));
+        .map_or_else(
+            crate::query::regex::is_cancelled,
+            |(_, c)| c.load(AtomicOrdering::Relaxed),
+        );
     ctx.record_eval_error(if cancelled {
         DbError::QueryExec("query cancelled by client request".into())
     } else {
@@ -5140,6 +5162,7 @@ fn execute_statement_inner_body(
                         dictionaries: Some(Arc::clone(db.dictionaries())),
                         caller_tenant: caller.tenant_scope.clone(),
                         is_admin: caller.is_admin,
+                        extras: eval_ctx_extras_from_qctx(qctx),
                         ..EvalContext::default()
                     };
                     let empty_row = BTreeMap::new();
@@ -5150,7 +5173,16 @@ fn execute_statement_inner_body(
                                 (None, Some(expr_to_sql(dexpr)))
                             }
                             Some(ref dexpr) => {
-                                (Some(eval_expr(dexpr, &empty_row, &empty_ctx)), None)
+                                let val = eval_expr(dexpr, &empty_row, &empty_ctx);
+                                if let Some(err) = empty_ctx.take_eval_error() {
+                                    return Err(err);
+                                }
+                                if !in_replicated_apply_context()
+                                    && crate::query::regex::is_tripped()
+                                {
+                                    return Err(regex_abort_error(qctx));
+                                }
+                                (Some(val), None)
                             }
                             None => (None, None),
                         };
@@ -5200,6 +5232,7 @@ fn execute_statement_inner_body(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                extras: eval_ctx_extras_from_qctx(qctx),
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -5211,7 +5244,14 @@ fn execute_statement_inner_body(
                     if expr_is_dynamic_default(dexpr) {
                         def = def.with_default_expr(expr_to_sql(dexpr));
                     } else {
-                        def = def.with_default(eval_expr(dexpr, &empty_row, &empty_ctx));
+                        let val = eval_expr(dexpr, &empty_row, &empty_ctx);
+                        if let Some(err) = empty_ctx.take_eval_error() {
+                            return Err(err);
+                        }
+                        if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                            return Err(regex_abort_error(qctx));
+                        }
+                        def = def.with_default(val);
                     }
                 }
                 if let Some(ref mexpr) = c.materialized_expr {
@@ -5748,6 +5788,9 @@ fn execute_statement_inner_body(
                             affected += deleted;
                         }
                     }
+                    if _post_commit_regex_guard.as_ref().is_some_and(|g| g.tripped()) {
+                        return Err(regex_abort_error(action_qctx));
+                    }
                     alter_action_test_pause();
                 }
                 db.bump_data_generation();
@@ -5949,6 +5992,9 @@ fn execute_statement_inner_body(
                             )));
                         }
                     }
+                    if _post_commit_regex_guard.as_ref().is_some_and(|g| g.tripped()) {
+                        return Err(regex_abort_error(action_qctx));
+                    }
                     alter_action_test_pause();
                 }
                 db.bump_data_generation();
@@ -6101,6 +6147,9 @@ fn execute_statement_inner_body(
                         )));
                     }
                 }
+                if _post_commit_regex_guard.as_ref().is_some_and(|g| g.tripped()) {
+                    return Err(regex_abort_error(action_qctx));
+                }
                 alter_action_test_pause();
             }
             db.bump_data_generation();
@@ -6245,6 +6294,7 @@ fn execute_statement_inner_body(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                extras: eval_ctx_extras_from_qctx(qctx),
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -6272,6 +6322,9 @@ fn execute_statement_inner_body(
                     }
                     if let Some(err) = empty_ctx.take_eval_error() {
                         return Err(err);
+                    }
+                    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                        return Err(regex_abort_error(qctx));
                     }
                     if !rls_policies.is_empty() && !row_satisfies_rls(&m, &rls_policies) {
                         return Err(DbError::PermissionDenied(format!(
@@ -6322,6 +6375,9 @@ fn execute_statement_inner_body(
                     if let Some(err) = empty_ctx.take_eval_error() {
                         return Err(err);
                     }
+                    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                        return Err(regex_abort_error(qctx));
+                    }
                     if !caller.is_admin
                         && let Some(ref tenant) = caller.tenant_scope
                     {
@@ -6368,6 +6424,9 @@ fn execute_statement_inner_body(
                 }
                 if let Some(err) = empty_ctx.take_eval_error() {
                     return Err(err);
+                }
+                if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                    return Err(regex_abort_error(qctx));
                 }
                 if !rls_policies.is_empty() && !row_satisfies_rls(&m, &rls_policies) {
                     return Err(DbError::InvalidArgument(format!(
@@ -8782,6 +8841,7 @@ fn execute_statement_inner_body(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
+                extras: eval_ctx_extras_from_qctx(qctx),
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -8793,6 +8853,12 @@ fn execute_statement_inner_body(
                 let attr_type = DictionaryAttrType::parse(&col.ch_type)?;
                 let default_value = if let Some(ref dexpr) = col.default_expr {
                     let jv = eval_expr(dexpr, &empty_row, &empty_ctx);
+                    if let Some(err) = empty_ctx.take_eval_error() {
+                        return Err(err);
+                    }
+                    if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
+                        return Err(regex_abort_error(qctx));
+                    }
                     DictValue::from_json(&jv)
                 } else {
                     default_dict_value_for_type(&attr_type)
@@ -20044,14 +20110,12 @@ fn precompute_dml_subqueries(
     }
     ctx.has_correlated_subqueries = false;
     precompute_subqueries(db, expr, &empty_ctes, ctx, start, active_role, session_id, qctx, 0)?;
-    if crate::query::regex::is_tripped() {
-        return Err(if qctx.cancel.load(AtomicOrdering::Relaxed) {
-            DbError::QueryExec("query cancelled by client request".into())
-        } else {
-            DbError::Timeout("query exceeded max_query_ms deadline during regex evaluation".into())
-        });
+    if !in_replicated_apply_context() {
+        if crate::query::regex::is_tripped() {
+            return Err(regex_abort_error(qctx));
+        }
+        qctx.check()?;
     }
-    qctx.check()?;
     if ctx.has_correlated_subqueries {
         return Err(DbError::InvalidArgument(
             "correlated subqueries are not supported in DELETE/UPDATE/ALTER TABLE DML predicates or assignments"
@@ -56119,7 +56183,14 @@ fn try_eval_array_exists_tokens_fast(
             FastTokPred::StartsWith(s) => tok_str.starts_with(s.as_str()),
             FastTokPred::EndsWith(s) => tok_str.ends_with(s.as_str()),
             FastTokPred::Contains(s) => tok_str.contains(s.as_str()),
-            FastTokPred::Regex(re) => re.is_match(tok_str),
+            FastTokPred::Regex(re) => {
+                let guard = regex_abort_scope(ctx);
+                let hit = re.is_match(tok_str);
+                if regex_abort_tripped(ctx, &guard) {
+                    return Some(false);
+                }
+                hit
+            }
             FastTokPred::Fuzzy(target, max_d) => {
                 if target.is_ascii() {
                     tok_str.len().abs_diff(target.len()) <= *max_d

@@ -3472,9 +3472,9 @@ fn spawn_coordinator_pgwire_server_with_fd_budget(
     })
 }
 
-/// Strictly parse a guardrail value: plain non-negative decimal digits only. Unit suffixes,
-/// decimals, slashes, signs and typos are rejected so a mistyped limit never silently disables
-/// the guardrail.
+/// Strictly parse a guardrail value: plain non-negative decimal digits (a leading `+` is accepted
+/// for v1.12.0 compatibility; negative signs, unit suffixes, decimals, slashes and typos are
+/// rejected so a mistyped limit never silently disables the guardrail).
 fn parse_guardrail_uint<T: std::str::FromStr>(
     raw: &str,
     flag: &str,
@@ -3484,7 +3484,7 @@ fn parse_guardrail_uint<T: std::str::FromStr>(
     let digits = t.strip_prefix('+').unwrap_or(t);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(DbError::InvalidArgument(format!(
-            "invalid {flag} '{raw}' (expected a whole number of {unit}, digits only, no units)"
+            "invalid {flag} '{raw}' (expected a non-negative whole number of {unit}, optional leading '+', no units)"
         )));
     }
     t.parse::<T>().map_err(|_| {
