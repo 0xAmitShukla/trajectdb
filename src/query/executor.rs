@@ -108959,13 +108959,17 @@ mod tests {
             .unwrap();
         db.query("INSERT INTO src_wc VALUES (1, 10, 20)").unwrap();
         db.query(
-            "CREATE TABLE dst_wc_legacy (id Int64, a Int64, b Int64) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE dst_wc_legacy (id Int64, target_val Int64) ENGINE = MergeTree ORDER BY id",
         )
         .unwrap();
+        db.query("INSERT INTO dst_wc_legacy VALUES (1, 20)")
+            .unwrap();
 
         let q_qual = "SELECT s.* FROM (SELECT a FROM src_wc) AS s";
         let q_except = "SELECT * EXCEPT(b) FROM (SELECT a, b FROM src_wc) AS s";
         let q_inner_except = "SELECT b FROM (SELECT * EXCEPT(b) FROM src_wc) AS s";
+        let dml_delete =
+            "ALTER TABLE dst_wc_legacy DELETE WHERE target_val IN (SELECT b FROM (SELECT * EXCEPT(b) FROM src_wc) AS s)";
 
         // Direct queries keep the derived subquery intact for qualified and EXCEPT wildcards.
         let direct_qual = db.query(q_qual).unwrap();
@@ -108980,8 +108984,15 @@ mod tests {
         assert_eq!(direct_inner_except.columns, vec!["b"]);
         assert_eq!(direct_inner_except.rows, vec![vec![JsonValue::Null]]);
 
+        // Direct DML with derived EXCEPT sees NULL for excluded `b`, so row 1 (a = 20) stays.
+        db.query(dml_delete).unwrap();
+        assert_eq!(
+            db.query("SELECT id FROM dst_wc_legacy").unwrap().rows,
+            vec![vec![JsonValue::Int(1)]]
+        );
+
         // Under replicated apply and on scoped worker threads, keep the earlier merge behavior
-        // so replayed INSERT ... SELECT statements never diverge across mixed-version replicas.
+        // so replayed DML statements never diverge across mixed-version replicas.
         {
             let _apply = crate::engine::ReplicatedApplyGuard::enter(0);
             let replay_qual = db.query(q_qual).unwrap();
@@ -109003,8 +109014,8 @@ mod tests {
             let replay_inner_except = db.query(q_inner_except).unwrap();
             assert_eq!(replay_inner_except.columns, vec!["b"]);
             assert_eq!(replay_inner_except.rows, vec![vec![JsonValue::Int(20)]]);
-            db.query("INSERT INTO dst_wc_legacy SELECT s.* FROM (SELECT a FROM src_wc) AS s")
-                .unwrap();
+            // Under replicated apply, legacy merge leaks `b = 20`, matching and deleting row 1.
+            db.query(dml_delete).unwrap();
         }
 
         let worker_qual = crate::storage::custom_tables::with_ct_int_expr_legacy(true, || {
@@ -109013,16 +109024,9 @@ mod tests {
         assert_eq!(worker_qual.columns, vec!["id", "a", "b"]);
 
         let stored = db
-            .query("SELECT id, a, b FROM dst_wc_legacy ORDER BY id")
+            .query("SELECT id FROM dst_wc_legacy ORDER BY id")
             .unwrap();
-        assert_eq!(
-            stored.rows,
-            vec![vec![
-                JsonValue::Int(1),
-                JsonValue::Int(10),
-                JsonValue::Int(20),
-            ]]
-        );
+        assert!(stored.rows.is_empty());
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
