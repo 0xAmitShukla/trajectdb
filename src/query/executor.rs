@@ -18332,7 +18332,6 @@ fn extract_core_span_pre_where(
             || expr_contains_window(&conj)
             || expr_needs_payload_hydration(&conj)
             || expr_contains_subquery_or_volatile(&conj)
-            || expr_contains_trajectory(&conj)
             || conjunct_reads_prefilter_unsafe_ext(&conj, no_prefilter_ext_cols)
         {
             continue;
@@ -29437,6 +29436,7 @@ fn execute_select_leaf_inner(
         } else {
             0
         };
+        let span_seg_prune = all_hints.trajectory_patterns.is_empty();
         let mut matching_segs: Vec<Arc<ColumnarSegment>> = if stmt_uses_bm25 {
             for seg in &g.columnar.segments {
                 seg.verify_legacy_crc()?;
@@ -29446,7 +29446,7 @@ fn execute_select_leaf_inner(
             let mut kept = Vec::with_capacity(g.columnar.segments.len());
             for seg in &g.columnar.segments {
                 seg.verify_legacy_crc()?;
-                if segment_may_match(&seg.zonemap, &plan.hints, true) {
+                if segment_may_match(&seg.zonemap, &plan.hints, span_seg_prune) {
                     kept.push(seg.clone());
                 }
             }
@@ -29541,8 +29541,9 @@ fn execute_select_leaf_inner(
         // Fast-path skip: pure aggregations like `SELECT count(), uniq(trace_id) FROM spans`
         // produce identical results whether raw IDs are present or not -> skip `confirm_raw_id_active`
         // (avoids touching `SA02` `shredded_attrs` completely on `Q1`!).
+        let mut fast_traj_fallback = false;
         if !all_hints.trajectory_patterns.is_empty() && !is_lww_now {
-            let _ = evaluate_trajectory_patterns_columnar(
+            if evaluate_trajectory_patterns_columnar(
                 &all_hints.trajectory_patterns,
                 &matching_segs,
                 &memtable_snap,
@@ -29552,25 +29553,35 @@ fn execute_select_leaf_inner(
                 &plan.hints,
                 &mut ctx,
                 qctx,
-            )?;
+            )? {
+                if !stmt_uses_bm25 {
+                    matching_segs.retain(|seg| segment_may_match(&seg.zonemap, &plan.hints, true));
+                    plan.segments_scanned = matching_segs.len();
+                    plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+                }
+            } else {
+                fast_traj_fallback = true;
+            }
         }
         // Hoist `.tidx` FST candidate pruning above ALL vectorized agg & scan paths (when `!is_lww_now`)
         // so `raw_id_agg_direct`, `stmt_raw_id_vec_agg_eligible`, `raw_id_scan_eligible`, and non-raw-ID
         // paths all share ONE zero-duplicate FST pass!
-        let fst_plan = if !is_lww_now && !stmt_uses_bm25 {
+        let fst_plan = if !is_lww_now && !fast_traj_fallback && !stmt_uses_bm25 {
             extract_fst_where_plan(stmt.where_clause.as_ref())
         } else {
             FstPushdownPlan::default()
         };
-        let (fst_cand_map, fst_verified_cache) = if !is_lww_now && !stmt_uses_bm25 {
-            prune_segments_with_fst_verified(&mut matching_segs, &fst_plan, &mut plan, qctx)?
-        } else {
-            (HashMap::new(), FstVerifiedCache::default())
-        };
+        let (fst_cand_map, fst_verified_cache) =
+            if !is_lww_now && !fast_traj_fallback && !stmt_uses_bm25 {
+                prune_segments_with_fst_verified(&mut matching_segs, &fst_plan, &mut plan, qctx)?
+            } else {
+                (HashMap::new(), FstVerifiedCache::default())
+            };
 
         // Only rank here when every other predicate (including injected RLS)
         // is exact on the projected columns. Otherwise use the live row snapshot.
         if !is_lww_now
+            && !fast_traj_fallback
             && !needs_raw_id
             && let Some(rank) = &mut ranking
             && rank.try_columnar(
@@ -29585,6 +29596,7 @@ fn execute_select_leaf_inner(
         }
         let raw_id_agg_direct = ranking.is_none()
             && !is_lww_now
+            && !fast_traj_fallback
             && needs_raw_id
             && !stmt.distinct
             && stmt.limit_by.is_none()
@@ -29618,6 +29630,7 @@ fn execute_select_leaf_inner(
         }
         let is_raw_id_now = ranking.is_none()
             && !is_lww_now
+            && !fast_traj_fallback
             && needs_raw_id
             && confirm_raw_id_active(
                 &matching_segs,
@@ -29705,7 +29718,7 @@ fn execute_select_leaf_inner(
                 .group_by_exprs
                 .iter()
                 .any(expr_needs_payload_hydration);
-        if is_lww_now || is_raw_id_now || ranking.is_some() {
+        if is_lww_now || fast_traj_fallback || is_raw_id_now || ranking.is_some() {
             // Read-time LWW active OR lossless non-canonical raw IDs (`__trajectdb_raw_*`) present:
             // route into full span path so LWW dedup + exact display_span_id()/display_trace_id()
             // and collision-proof exact WHERE matching are guaranteed!
@@ -29934,6 +29947,9 @@ fn execute_select_leaf_inner(
     let policy_needs_payload = rls_policies.iter().any(|p| {
         expr_needs_payload_hydration(&Expr::Column(p.filter_column.clone()))
     });
+    let span_policy_needs_payload = span_rls_policies.iter().any(|p| {
+        expr_needs_payload_hydration(&Expr::Column(p.filter_column.clone()))
+    });
 
     // Standard full-row / multi-granularity path:
     // Snapshot segments + memtable (+ scores if needed) and DROP `guard` BEFORE scanning `.tseg` files!
@@ -29984,16 +30000,21 @@ fn execute_select_leaf_inner(
             Vec::new()
         };
 
-        let fst_plan = if is_span_table && stmt.joins.is_empty() && !stmt_uses_bm25 {
+        let fst_plan = if is_span_table
+            && stmt.joins.is_empty()
+            && !stmt_uses_bm25
+            && all_hints.trajectory_patterns.is_empty()
+        {
             extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
         } else {
             FstPushdownPlan::default()
         };
-        let (time_min_ns, time_max_ns) = if stmt_uses_bm25 {
-            (None, None)
-        } else {
-            extract_time_bounds_ns(stmt.where_clause.as_ref(), &plan.hints)
-        };
+        let (time_min_ns, time_max_ns) =
+            if stmt_uses_bm25 || !all_hints.trajectory_patterns.is_empty() {
+                (None, None)
+            } else {
+                extract_time_bounds_ns(stmt.where_clause.as_ref(), &plan.hints)
+            };
         let active_segs = s3_eng.list_active_segments()?;
         plan.segments_total = active_segs.len();
 
@@ -30289,6 +30310,7 @@ fn execute_select_leaf_inner(
                 ) && !span_rls_policies.is_empty()
                     && needs_scores_for_entity;
 
+                let span_seg_prune = is_span_table && all_hints.trajectory_patterns.is_empty();
                 let mut matching_segs: Vec<Arc<ColumnarSegment>> = {
                     let mut kept = Vec::with_capacity(g.columnar.segments.len());
                     for seg in &g.columnar.segments {
@@ -30301,7 +30323,7 @@ fn execute_select_leaf_inner(
                                 .as_ref()
                                 .is_none_or(|tid| seg.zonemap.may_match_trace(tid))
                         } else {
-                            segment_may_match(&seg.zonemap, &plan.hints, is_span_table)
+                            segment_may_match(&seg.zonemap, &plan.hints, span_seg_prune)
                         };
                         if keep {
                             kept.push(seg.clone());
@@ -30383,21 +30405,10 @@ fn execute_select_leaf_inner(
             };
         let merkle_handle = merkle_handle_opt.as_ref().unwrap();
 
-        // Row-ID-aligned `.tidx` FST inverted index pushdown for `FROM spans` (`SEARCH_TEXT`,
-        // `ANY_ATTR_CONTAINS`, `CONTAINS`, `ILIKE`, `positionCaseInsensitive(...) > 0`, `OR` chains, `~*`)!
-        // Skips zero-hit segments with ZERO `.tseg`/Merkle I/O and seeks ONLY candidate `row_idx: u32`s.
-        // Bypassed when read-time LWW is active so tombstones/newer versions cannot be pruned out.
-        let fst_plan = if is_span_table && stmt.joins.is_empty() && !lww_active && !stmt_uses_bm25 {
-            extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
-        } else {
-            FstPushdownPlan::default()
-        };
-        let (fst_cand_map, fst_part_map) =
-            prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?;
-
-        // Wave-2: ALWAYS run parallel `LightTrajSpan` columnar trajectory matcher FIRST (BEFORE entity
-        // rollup or span decoding!), short-circuit immediately on empty intersection, and push matching
-        // `trace_id IN (<tids>)` straight into `matching_segs` Bloom pruning + `try_vectorized_entity_rollup`!
+        // Wave-2: ALWAYS run parallel `LightTrajSpan` columnar trajectory matcher FIRST (BEFORE FST
+        // pruning, entity rollup, or span decoding!), short-circuit immediately on empty intersection,
+        // and push matching `trace_id IN (<tids>)` straight into `matching_segs` Bloom pruning +
+        // `try_vectorized_entity_rollup`!
         if !all_hints.trajectory_patterns.is_empty()
             && !lww_active
             && all_hints
@@ -30421,6 +30432,17 @@ fn execute_select_leaf_inner(
             .trajectory_patterns
             .iter()
             .all(|p| ctx.trajectory_traces.contains_key(p));
+
+        if traj_ready
+            && !all_hints.trajectory_patterns.is_empty()
+            && is_span_table
+            && !stmt_uses_bm25
+            && !lww_active
+        {
+            matching_segs.retain(|seg| segment_may_match(&seg.zonemap, &plan.hints, true));
+            plan.segments_scanned = matching_segs.len();
+            plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
+        }
 
         let conj_traj_tids: Option<HashSet<TraceId>> = if traj_ready
             && !all_hints.trajectory_patterns.is_empty()
@@ -30448,6 +30470,24 @@ fn execute_select_leaf_inner(
             plan.segments_scanned = matching_segs.len();
             plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
         }
+
+        // Row-ID-aligned `.tidx` FST inverted index pushdown for `FROM spans` (`SEARCH_TEXT`,
+        // `ANY_ATTR_CONTAINS`, `CONTAINS`, `ILIKE`, `positionCaseInsensitive(...) > 0`, `OR` chains, `~*`)!
+        // Skips zero-hit segments with ZERO `.tseg`/Merkle I/O and seeks ONLY candidate `row_idx: u32`s.
+        // Bypassed when read-time LWW is active or trajectory matching is still deferred so sibling
+        // spans in the same trace cannot be pruned out before trajectory evaluation.
+        let fst_plan = if is_span_table
+            && stmt.joins.is_empty()
+            && !lww_active
+            && !stmt_uses_bm25
+            && traj_ready
+        {
+            extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
+        } else {
+            FstPushdownPlan::default()
+        };
+        let (fst_cand_map, fst_part_map) =
+            prune_segments_with_fst_partitioned(&mut matching_segs, &fst_plan, &mut plan, qctx)?;
 
         if entity_fast_eligible
             && traj_ready
@@ -31819,6 +31859,7 @@ fn execute_select_leaf_inner(
             && ranking.is_none()
             && qctx.exclude_migrated_ring.is_none()
             && !lww_active
+            && traj_ready
             && stmt.joins.len() == 1
             && matches!(stmt.joins[0].table, TableRef::Spans)
             && matches!(stmt.joins[0].kind, JoinKind::Inner)
@@ -31845,6 +31886,7 @@ fn execute_select_leaf_inner(
             && ranking.is_none()
             && qctx.exclude_migrated_ring.is_none()
             && !lww_active
+            && traj_ready
             && !stmt.joins.is_empty()
             && rls_policies.is_empty()
             && stmt.from_alias.is_some()
@@ -31869,22 +31911,23 @@ fn execute_select_leaf_inner(
             // `trace_id IN`, `start_time`, `attributes.<k>`, etc.) BEFORE `Span::decode_bin` whenever
             // `!lww_active && is_span_table && !stmt_uses_bm25` so 0..50 matching spans NEVER decode all 221k spans!
             let mut fb_filter_attrs: Vec<String> = Vec::new();
-            let fb_where_owned: Option<Expr> = if is_span_table && !lww_active && !stmt_uses_bm25 {
-                if stmt.joins.is_empty() {
-                    stmt.where_clause.clone()
-                } else if stmt
-                    .joins
-                    .iter()
-                    .all(|j| matches!(j.kind, JoinKind::Inner | JoinKind::Left))
-                    && let Some(ref l_alias) = stmt.from_alias
-                {
-                    extract_alias_only_where(stmt.where_clause.as_ref(), l_alias)
+            let fb_where_owned: Option<Expr> =
+                if is_span_table && !lww_active && !stmt_uses_bm25 && traj_ready {
+                    if stmt.joins.is_empty() {
+                        stmt.where_clause.clone()
+                    } else if stmt
+                        .joins
+                        .iter()
+                        .all(|j| matches!(j.kind, JoinKind::Inner | JoinKind::Left))
+                        && let Some(ref l_alias) = stmt.from_alias
+                    {
+                        extract_alias_only_where(stmt.where_clause.as_ref(), l_alias)
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
             let fb_vec_pred = extract_pushable_vec_pred_excluding(
                 fb_where_owned.as_ref(),
                 &mut fb_filter_attrs,
@@ -31915,6 +31958,7 @@ fn execute_select_leaf_inner(
                 && stmt.joins.is_empty()
                 && stmt.array_joins.is_empty()
                 && !stmt_uses_bm25
+                && traj_ready
             {
                 extract_core_span_pre_where(
                     stmt.where_clause.as_ref(),
@@ -31991,7 +32035,7 @@ fn execute_select_leaf_inner(
                         |rg| {
                             lww_active
                                 || stmt_uses_bm25
-                                || row_group_may_match(rg, &plan.hints, is_span_table)
+                                || row_group_may_match(rg, &plan.hints, is_span_table && traj_ready)
                         },
                         |batch| {
                             qctx.check()?;
@@ -32084,7 +32128,7 @@ fn execute_select_leaf_inner(
         let mut invisible_traces: HashSet<TraceId> = HashSet::new();
         let mut kept: Vec<Span> = Vec::with_capacity(loaded_spans.len());
         for mut sp in loaded_spans {
-            let defer_policy = policy_needs_payload
+            let defer_policy = span_policy_needs_payload
                 || deferred_policy_value(&sp, &span_rls_policies, &span_extensions);
             if defer_policy
                 && let Some(ref mh) = merkle_handle_opt
@@ -32130,7 +32174,7 @@ fn execute_select_leaf_inner(
             if !derived_span_rollup_rls && !span_rls_policies.is_empty() {
                 if let Some(ref mh) = merkle_handle_opt {
                     for sp in &mut loaded_spans {
-                        if policy_needs_payload
+                        if span_policy_needs_payload
                             || deferred_policy_value(sp, &span_rls_policies, &span_extensions)
                         {
                             let hbytes = crate::engine::hydrate_span_with_handle(sp, mh)?;
