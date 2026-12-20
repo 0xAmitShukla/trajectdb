@@ -45,10 +45,7 @@ spec:
   {{- include "trajectdb.validateMeshTls" . }}
   {{- $full := include "trajectdb.fullname" . }}
   {{- $ns := .Release.Namespace }}
-  {{- $perPod := true }}
-  {{- if and .Values.meshTls (hasKey .Values.meshTls "perPodCerts") (not (kindIs "invalid" .Values.meshTls.perPodCerts)) }}
-  {{- $perPod = .Values.meshTls.perPodCerts }}
-  {{- end }}
+  {{- $perPod := eq (include "trajectdb.meshTlsPerPod" .) "true" }}
   {{- $useCsi := false }}
   {{- if and $perPod .Values.meshTls .Values.meshTls.csi (hasKey .Values.meshTls.csi "enabled") (not (kindIs "invalid" .Values.meshTls.csi.enabled)) }}
   {{- $useCsi = .Values.meshTls.csi.enabled }}

@@ -18,6 +18,7 @@ Record the binary digest, command flags, replication membership, table counts an
 | [Unreleased](../releases/index.md) | Branch catalog `branches/catalog.json` version 2. | Older binaries cannot open the directory once the new release saves the catalog. See [rollback](#rollback). |
 | [Unreleased](../releases/index.md) | `trajectdb coordinator` bounds Multi-Raft reader replies at 10,000 ms when `--reader-max-staleness-ms` is not given (earlier releases left them unbounded). | Busy shards whose writers publish less often than the bound fall back to the writer under `prefer_readers` and answer 503 under `readers_only`. Set `--reader-max-staleness-ms 0` to keep the earlier behaviour, or a bound above the publish interval plus `--manifest-poll-ms`. See [bounded staleness](production-deployment.md). |
 | [Unreleased](../releases/index.md) | Stateless rollup snapshot `streaming/incremental_mvs.timv` is a content-addressed blob in the catalog bundle | A release that does not restore blob entries opens with no rollup views and its next catalog publish drops them; drop rollup views before downgrading and recreate them after, or roll back from a backup. See [rollup persistence](../sql/statements-ddl.md). |
+| [Unreleased](../releases/index.md) | Helm `meshTls` defaults changed from v1.12.0's shared leaf (`existingSecret`) to per-pod shard leaves (`perPodCerts: true`) plus dedicated role Secrets. | Upgrades from v1.12.0 with `--reuse-values` keep the shared leaf when `multiRaft.enabled=false`; other upgrades must provision the new Secrets first or clear the new keys. See [Helm mesh TLS secrets](#mesh-tls). |
 
 ## Order and version skew {#order}
 
@@ -104,6 +105,27 @@ If some replicas answer 2xx and keep the migration (it is not rolled back) while
 **Value checks in Multi-Raft SQL entries.** A shard leader on this build marks an `execute_ddl` or `apply_local_http_write` entry for strict value checks only while every other replica of the group advertises `strict_write_values` in its Raft replies and has not failed an RPC to the leader since. Every replica then applies a marked entry with the value checks a direct statement gets (see [data types](../reference/data-types.md)), so a statement whose computed value fails them is refused on every replica with nothing written. A leader on an earlier build never marks entries, and an unmarked entry applies with the earlier coercion on every replica. A replica that was down when an entry was marked and rejoins on an earlier build applies that entry with the earlier coercion; upgrade such a replica before it rejoins, as described above.
 
 **Object-store primary timed publication default (`1000` ms).** `trajectdb serve --object-store-primary` now defaults `--object-store-publish-interval-ms` (`TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS`) and Helm `objectStore.publishIntervalMs` to `1000` ms instead of `0` (off). Each timed flush checkpoints and rotates a local WAL segment into `wal_archive/`. Under the default `4,096`-segment archive cap (`src/storage/wal.rs`), workloads writing at least once per second reach the first prune after roughly `4,096` seconds (~68 minutes; or ~`68 * N` minutes when writes occur every `N` seconds), compared with hours to days when rotating only on 128 MiB memtable or manual flushes. Because object-store-primary flushes write no `pitr_base/`, `RESTORE PITR` fails closed after pruning, and WAL-shipping followers (`/api/v1/replication/wal`) that fall behind by more than that window need a fresh snapshot. Pass `--object-store-publish-interval-ms 0`, set `TRAJECTDB_OBJECT_STORE_PUBLISH_INTERVAL_MS=0`, set Helm `objectStore.publishIntervalMs=0`, configure a larger interval, or raise `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS` when longer local PITR or WAL-shipping history is required.
+
+### Helm mesh TLS secrets {#mesh-tls}
+
+In v1.12.0, the Helm chart defined only `meshTls.existingSecret` (`trajectdb-mesh-tls`), and shards, coordinators and readers all mounted its shared `ca.crt`, `tls.crt` and `tls.key`. The chart now defaults to per-pod shard certificates (`meshTls.perPodCerts: true`, expecting `<release>-shard-<i>.crt` and `<release>-shard-<i>.key` in `meshTls.existingSecret`) and dedicated role Secrets (`meshTls.coordinatorSecret`, `meshTls.readersSecret` and `meshTls.backupVerifySecret`).
+
+On `helm upgrade`:
+
+- **With `--reuse-values` from v1.12.0 (`multiRaft.enabled=false`).** Because `meshTls.perPodCerts` and the role Secrets are unset in v1.12.0 release values, the chart keeps `perPodCerts=false` and falls back to `meshTls.existingSecret` for shards, coordinators, readers and backup verification.
+- **Without `--reuse-values` (live Secret check).** When `tls.enabled=true` and `meshTls.csi.enabled=false`, the chart checks the live cluster during `helm upgrade` and aborts before mutating workloads if `meshTls.existingSecret` holds `tls.crt`/`tls.key` without `<release>-shard-0.crt` and `<release>-shard-0.key` (while `meshTls.perPodCerts=true`), or if an enabled dedicated role Secret is missing. Note that `helm template` and `--dry-run=client` do not query the cluster; run `helm upgrade --dry-run=server` (or `helm diff`) to exercise this guard before applying.
+- **Staying on the v1.12.0 shared leaf (`multiRaft.enabled=false` only).** Pass:
+
+<!-- illustrative -->
+```bash
+helm upgrade trajectdb deploy/helm/trajectdb -n trajectdb \
+  --set meshTls.perPodCerts=false \
+  --set meshTls.coordinatorSecret= \
+  --set meshTls.readersSecret= \
+  --set meshTls.backupVerifySecret=
+```
+
+- **Migrating to per-pod certificates and dedicated role Secrets (required when `multiRaft.enabled=true` and `tls.enabled=true`).** Provision the new leaves and role Secrets documented in [Kubernetes secret inventory](kubernetes.md#secret-inventory) **before** running `helm upgrade`. Adding `<release>-shard-<i>.crt` and `.key` alongside the existing `tls.crt`/`tls.key` in `trajectdb-mesh-tls` keeps running v1.12.0 pods healthy during the rolling upgrade; remove the legacy `tls.crt`/`tls.key` keys only after every workload mounts the new files.
 
 ## Downgrade and rollback {#rollback}
 

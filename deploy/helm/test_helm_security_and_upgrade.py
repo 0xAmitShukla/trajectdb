@@ -71,6 +71,18 @@ class TestHelmValuesStatic(unittest.TestCase):
         self.assertIn(live_read, sandbox)
         self.assertIn(f"--set {pin_flag}=", sandbox)
 
+    def test_mesh_tls_upgrade_compat_helper_and_docs(self):
+        helpers_text = (CHART_DIR / "templates" / "_helpers.tpl").read_text(encoding="utf-8")
+        shards_text = (CHART_DIR / "templates" / "shards.yaml").read_text(encoding="utf-8")
+        upgrades_text = (REPO_ROOT / "docs" / "operations" / "upgrades.md").read_text(encoding="utf-8")
+
+        self.assertIn('define "trajectdb.meshTlsPerPod"', helpers_text)
+        self.assertIn(".Release.IsUpgrade", helpers_text)
+        self.assertIn('lookup "v1" "Secret"', helpers_text)
+        self.assertIn('include "trajectdb.meshTlsPerPod"', shards_text)
+        self.assertIn("### Helm mesh TLS secrets {#mesh-tls}", upgrades_text)
+        self.assertIn("--set meshTls.perPodCerts=false", upgrades_text)
+
 
 @unittest.skipUnless(shutil.which("helm"), "helm CLI not installed")
 class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
@@ -121,6 +133,49 @@ class TestHelmRenderSecurityAndUpgrade(unittest.TestCase):
         self.assertIn("secretName: trajectdb-readers-mesh-tls", out)
         self.assertIn("secretName: trajectdb-backup-mesh-tls", out)
         self.assertNotIn("csi.cert-manager.io", out)
+
+    def test_upgrade_with_unset_per_pod_certs_keeps_v1_12_shared_leaf(self):
+        res = self._helm_template(
+            "--is-upgrade",
+            "--set", "meshTls.perPodCerts=null",
+            "--set", "meshTls.coordinatorSecret=",
+            "--set", "meshTls.readersSecret=",
+            "--set", "meshTls.backupVerifySecret=",
+            "--set", "readers.enabled=true",
+            "--set", "backupVerify.enabled=true",
+            "--set", "backupVerify.sharedBackupClaimName=backup-pvc",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        shard = self._shard_statefulset(res.stdout)
+        self.assertRegex(shard, r"- --tls-cert\n\s+- /etc/trajectdb/mesh-tls/tls\.crt\n")
+        self.assertRegex(shard, r"- --tls-key\n\s+- /etc/trajectdb/mesh-tls/tls\.key\n")
+        self.assertIn("--client-cert /etc/trajectdb/mesh-tls/tls.crt", shard)
+        self.assertIn("--client-key /etc/trajectdb/mesh-tls/tls.key", shard)
+        self.assertNotIn("$(POD_NAME).crt", shard)
+        self.assertNotIn("${POD_NAME}.crt", shard)
+        for kind, name in (
+            ("StatefulSet", "trajectdb-shard"),
+            ("Deployment", "trajectdb-coordinator"),
+            ("StatefulSet", "trajectdb-readers"),
+            ("CronJob", "trajectdb-backup-verify"),
+        ):
+            doc = self._rendered_doc(res.stdout, kind, name)
+            self.assertIn("secretName: trajectdb-mesh-tls", doc)
+
+        # Fresh install with unset perPodCerts still defaults to per-pod certs.
+        fresh = self._helm_template("--set", "meshTls.perPodCerts=null")
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertIn("/etc/trajectdb/mesh-tls/$(POD_NAME).crt", self._shard_statefulset(fresh.stdout))
+
+        # Multi-Raft upgrade with unset perPodCerts still fails closed with migration guidance.
+        mr = self._helm_template(
+            "--is-upgrade",
+            "--set", "multiRaft.enabled=true",
+            "--set", "meshTls.perPodCerts=null",
+        )
+        self.assertNotEqual(mr.returncode, 0)
+        self.assertIn("perPodCerts=true", mr.stderr)
+        self.assertIn("docs/operations/upgrades.md#mesh-tls", mr.stderr)
 
     def test_multiraft_keeps_parallel_pod_management_policy_by_default(self):
         res = self._helm_template("--set", "multiRaft.enabled=true")
