@@ -3943,9 +3943,23 @@ fn handle_otlp_traces(
         return HttpResponse::error_json(403, &msg);
     }
     let count = spans.len();
-    let ingest_res = match lww_scope.as_deref() {
-        Some(scope) => db.ingest_spans_in_lww_scope(spans, scope),
-        None => db.ingest_spans(spans),
+    let effective_role = if principal.is_superuser {
+        None
+    } else {
+        principal.resolved_role.as_deref()
+    };
+    let dedup_identical = !crate::cluster::apply_level::replicated_apply_below(
+        crate::cluster::apply_level::LEVEL_OTLP_IDENTICAL_RETRY_DEDUP,
+    );
+    let ingest_res = match (dedup_identical, lww_scope.as_deref()) {
+        // OTLP exports are retried whole by exporters: skip only identical retries so an
+        // identical retry never stores a second row or doubles token and cost sums, while a
+        // corrected payload for the same `(trace_id, span_id)` is still stored. Replicated
+        // apply stays append-only below `LEVEL_OTLP_IDENTICAL_RETRY_DEDUP` (#306).
+        (true, Some(scope)) => db.ingest_spans_otlp_idempotent_in_lww_scope(spans, scope),
+        (true, None) => db.ingest_spans_otlp_idempotent_as_role(spans, effective_role),
+        (false, Some(scope)) => db.ingest_spans_in_lww_scope(spans, scope),
+        (false, None) => db.ingest_spans(spans),
     };
     match ingest_res {
         Ok(_) if is_protobuf => HttpResponse::otlp_protobuf_success(0, ""),
@@ -4080,6 +4094,58 @@ mod otlp_decoder_error_mapping_tests {
             String::from_utf8_lossy(&event_response.body)
                 .contains("OTLP span event count 4097 exceeds limit 4096")
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn otlp_identical_retry_dedup_follows_apply_level_and_stores_changed_payload() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_OTLP_IDENTICAL_RETRY_DEDUP};
+
+        let dir = std::env::temp_dir().join(format!(
+            "trajectdb_otlp_apply_level_{}",
+            crate::model::ids::SpanId::new_random().to_hex()
+        ));
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let principal = principal();
+        let count = |db: &TrajectDb| -> i64 {
+            match db.query("SELECT count(*) FROM spans").unwrap().rows[0][0] {
+                JsonValue::Int(n) => n,
+                ref other => panic!("expected int row count, got {other:?}"),
+            }
+        };
+        let payload_v1 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000011","spanId":"0000000000000011","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"first"}}]}]}]}]}"#
+                .into(),
+        );
+        let payload_v2 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000011","spanId":"0000000000000011","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"corrected"}}]}]}]}]}"#
+                .into(),
+        );
+
+        // Outside Multi-Raft apply: identical retry is skipped, changed payload is appended.
+        assert_eq!(handle_otlp_traces(&db, &payload_v1, &principal).status, 200);
+        assert_eq!(handle_otlp_traces(&db, &payload_v1, &principal).status, 200);
+        assert_eq!(count(&db), 1);
+        assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
+        assert_eq!(count(&db), 2);
+        assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
+        assert_eq!(count(&db), 2);
+
+        // Below level 2 (#306): replicated apply stays append-only to match earlier releases.
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP - 1);
+            assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
+            assert_eq!(count(&db), 3);
+        }
+
+        // At level 2: replicated apply deduplicates identical retries.
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP);
+            assert_eq!(handle_otlp_traces(&db, &payload_v2, &principal).status, 200);
+            assert_eq!(count(&db), 3);
+        }
 
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
