@@ -1093,3 +1093,384 @@ fn test_update_set_rowid_preserves_rowid_index_consistency() {
     assert_eq!(r2.rows[1][0].as_i64(), Some(2));
     assert_eq!(r2.rows[1][1].as_str(), Some("x"));
 }
+
+#[test]
+fn test_rowid_numbering_matches_dev_across_explicit_rowid_and_rollback() {
+    let tmp = TempDirGuard::new("rel_wal_rowid_parity");
+    {
+        let db = TrajectDb::open_path(tmp.path()).expect("open db");
+
+        // (i) Explicit _rowid advances next_rowid by 1 (never raises to rid+1) in autocommit,
+        // after UPDATE SET _rowid, and inside transactions.
+        db.query("CREATE TABLE t_exp (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_exp");
+        db.query("INSERT INTO t_exp (_rowid, id, v) VALUES (1000, 5, 'a')")
+            .expect("explicit rowid 1000");
+        db.query("INSERT INTO t_exp (id, v) VALUES (6, 'b')")
+            .expect("auto rowid after explicit");
+        let r6 = db
+            .query("SELECT _rowid FROM t_exp WHERE id = 6")
+            .expect("select id=6");
+        assert_eq!(
+            r6.rows[0][0].as_i64(),
+            Some(2),
+            "auto _rowid after explicit 1000 must be 2 (not 1001)"
+        );
+
+        db.query("UPDATE t_exp SET _rowid = 5000 WHERE id = 6")
+            .expect("set rowid 5000");
+        db.query("INSERT INTO t_exp (id, v) VALUES (7, 'c')")
+            .expect("auto rowid after update");
+        let r7 = db
+            .query("SELECT _rowid FROM t_exp WHERE id = 7")
+            .expect("select id=7");
+        assert_eq!(
+            r7.rows[0][0].as_i64(),
+            Some(3),
+            "auto _rowid after UPDATE SET _rowid=5000 must be 3 (not 5001)"
+        );
+
+        db.query("CREATE TABLE t_exp_tx (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_exp_tx");
+        db.query_in_session("BEGIN", None, "exp_tx").unwrap();
+        db.query_in_session(
+            "INSERT INTO t_exp_tx (_rowid, id, v) VALUES (1000, 5, 'a')",
+            None,
+            "exp_tx",
+        )
+        .unwrap();
+        db.query_in_session("INSERT INTO t_exp_tx (id, v) VALUES (6, 'b')", None, "exp_tx")
+            .unwrap();
+        db.query_in_session("COMMIT", None, "exp_tx").unwrap();
+        let r6_tx = db
+            .query("SELECT _rowid FROM t_exp_tx WHERE id = 6")
+            .expect("select tx id=6");
+        assert_eq!(
+            r6_tx.rows[0][0].as_i64(),
+            Some(2),
+            "tx auto _rowid after explicit 1000 must be 2 (not 1001)"
+        );
+
+        // (ii) ROLLBACK and ROLLBACK TO SAVEPOINT must not leak next_rowid.
+        db.query("CREATE TABLE t_rb (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_rb");
+        db.query("INSERT INTO t_rb (id, v) VALUES (1, 'seed')")
+            .expect("seed t_rb");
+        db.query_in_session("BEGIN", None, "rb1").unwrap();
+        db.query_in_session("INSERT INTO t_rb (id, v) VALUES (2, 'u1')", None, "rb1")
+            .unwrap();
+        db.query_in_session("INSERT INTO t_rb (id, v) VALUES (3, 'u2')", None, "rb1")
+            .unwrap();
+        db.query_in_session("ROLLBACK", None, "rb1").unwrap();
+        db.query("INSERT INTO t_rb (id, v) VALUES (4, 'after_rb')")
+            .expect("insert after rollback");
+        let r4 = db
+            .query("SELECT _rowid FROM t_rb WHERE id = 4")
+            .expect("select id=4");
+        assert_eq!(
+            r4.rows[0][0].as_i64(),
+            Some(2),
+            "ROLLBACK must not advance committed next_rowid"
+        );
+
+        db.query_in_session("BEGIN", None, "sp_s").unwrap();
+        db.query_in_session("INSERT INTO t_rb (id, v) VALUES (5, 'keep')", None, "sp_s")
+            .unwrap();
+        db.query_in_session("SAVEPOINT sp1", None, "sp_s").unwrap();
+        db.query_in_session("INSERT INTO t_rb (id, v) VALUES (6, 'drop1')", None, "sp_s")
+            .unwrap();
+        db.query_in_session("INSERT INTO t_rb (id, v) VALUES (7, 'drop2')", None, "sp_s")
+            .unwrap();
+        db.query_in_session("ROLLBACK TO SAVEPOINT sp1", None, "sp_s")
+            .unwrap();
+        db.query_in_session("COMMIT", None, "sp_s").unwrap();
+        db.query("INSERT INTO t_rb (id, v) VALUES (8, 'after_sp')")
+            .expect("insert after savepoint commit");
+        let r5 = db
+            .query("SELECT _rowid FROM t_rb WHERE id = 5")
+            .expect("select id=5");
+        let r8 = db
+            .query("SELECT _rowid FROM t_rb WHERE id = 8")
+            .expect("select id=8");
+        assert_eq!(r5.rows[0][0].as_i64(), Some(3));
+        assert_eq!(
+            r8.rows[0][0].as_i64(),
+            Some(4),
+            "ROLLBACK TO SAVEPOINT must not leak next_rowid"
+        );
+
+        // (iii) Concurrent autocommit + tx staged insert + tx own update preserves distinct rowids
+        // and updates both rows cleanly without pre-reserving committed next_rowid.
+        db.query("CREATE TABLE t_conc (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_conc");
+        db.query("INSERT INTO t_conc (id, v) VALUES (1, 'seed')")
+            .expect("seed t_conc");
+        db.query_in_session("BEGIN", None, "conc_a").unwrap();
+        db.query_in_session("INSERT INTO t_conc (id, v) VALUES (10, 'a')", None, "conc_a")
+            .unwrap();
+        db.query_in_session("UPDATE t_conc SET v = 'a2' WHERE id = 10", None, "conc_a")
+            .unwrap();
+        db.query("INSERT INTO t_conc (id, v) VALUES (20, 'b')")
+            .expect("autocommit 20");
+        db.query_in_session("UPDATE t_conc SET v = 'b2' WHERE id = 20", None, "conc_a")
+            .unwrap();
+        db.query_in_session("COMMIT", None, "conc_a").unwrap();
+        let conc_rows = db
+            .query("SELECT id, _rowid, v FROM t_conc ORDER BY id")
+            .expect("select t_conc");
+        assert_eq!(conc_rows.rows.len(), 3);
+        assert_eq!(conc_rows.rows[1][0].as_i64(), Some(10));
+        assert_eq!(conc_rows.rows[1][2].as_str(), Some("a2"));
+        assert_eq!(conc_rows.rows[2][0].as_i64(), Some(20));
+        assert_eq!(conc_rows.rows[2][2].as_str(), Some("b2"));
+        assert_ne!(
+            conc_rows.rows[1][1].as_i64(),
+            conc_rows.rows[2][1].as_i64(),
+            "committed staged insert and concurrent autocommit insert must have distinct _rowid"
+        );
+
+        db.flush().expect("flush before reopen");
+    }
+
+    // Reopen from SST + WAL: reloading via from_user_table must preserve next_rowid without
+    // jumping above explicit _rowid=1000 / 5000.
+    let db2 = TrajectDb::open_path(tmp.path()).expect("reopen db");
+    db2.query("INSERT INTO t_exp (id, v) VALUES (8, 'd')")
+        .expect("insert after reopen");
+    let r8 = db2
+        .query("SELECT _rowid FROM t_exp WHERE id = 8")
+        .expect("select id=8");
+    assert_eq!(
+        r8.rows[0][0].as_i64(),
+        Some(4),
+        "reopened table must preserve next_rowid=4 (not jump to 5001)"
+    );
+    db2.query("INSERT INTO t_rb (id, v) VALUES (9, 'reopen')")
+        .expect("insert t_rb after reopen");
+    let r9 = db2
+        .query("SELECT _rowid FROM t_rb WHERE id = 9")
+        .expect("select id=9");
+    assert_eq!(r9.rows[0][0].as_i64(), Some(5));
+}
+
+#[test]
+fn test_tx_duplicate_and_non_integer_rowid_survives_concurrent_autocommit_delete() {
+    let tmp = TempDirGuard::new("rel_wal_tx_dup_rowid_shift");
+    {
+        let db = TrajectDb::open_path(tmp.path()).expect("open db");
+
+        // Case A: duplicate _rowid UPDATE (middle row pos 5 AND tail row pos 9) survives
+        // concurrent autocommit DELETE of earlier row pos 0 without overwriting a neighbor,
+        // duplicating PKs, or silently dropping the tail UPDATE.
+        db.query("CREATE TABLE t_upd (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_upd");
+        for i in 0..10 {
+            if i == 1 || i == 5 || i == 9 {
+                db.query(&format!(
+                    "INSERT INTO t_upd (_rowid, id, v) VALUES (1, {i}, 'v{i}')"
+                ))
+                .expect("insert dup rowid");
+            } else {
+                db.query(&format!("INSERT INTO t_upd (id, v) VALUES ({i}, 'v{i}')"))
+                    .expect("insert row");
+            }
+        }
+        db.query_in_session("BEGIN", None, "sess_a").unwrap();
+        let u5 = db
+            .query_in_session("UPDATE t_upd SET v = 'y5' WHERE id = 5", None, "sess_a")
+            .expect("tx update id=5");
+        assert_eq!(u5.rows[0][1].as_i64(), Some(1));
+        let u9 = db
+            .query_in_session("UPDATE t_upd SET v = 'y9' WHERE id = 9", None, "sess_a")
+            .expect("tx update id=9");
+        assert_eq!(u9.rows[0][1].as_i64(), Some(1));
+
+        // Concurrent autocommit deletes pos 0, shifting pos 5 -> 4 and pos 9 -> 8.
+        let d0 = db
+            .query("DELETE FROM t_upd WHERE id = 0")
+            .expect("autocommit delete id=0");
+        assert_eq!(d0.rows[0][1].as_i64(), Some(1));
+
+        // Intra-tx view must still match the exact rows after the shift.
+        let intra = db
+            .query_in_session(
+                "SELECT id, v FROM t_upd WHERE id IN (1, 5, 6, 9) ORDER BY id",
+                None,
+                "sess_a",
+            )
+            .expect("intra-tx select");
+        assert_eq!(intra.rows.len(), 4);
+        assert_eq!(intra.rows[0][1].as_str(), Some("v1"));
+        assert_eq!(intra.rows[1][1].as_str(), Some("y5"));
+        assert_eq!(intra.rows[2][1].as_str(), Some("v6"));
+        assert_eq!(intra.rows[3][1].as_str(), Some("y9"));
+
+        db.query_in_session("COMMIT", None, "sess_a")
+            .expect("commit sess_a");
+
+        let after_upd = db
+            .query("SELECT id, v FROM t_upd ORDER BY id")
+            .expect("select after commit");
+        assert_eq!(after_upd.rows.len(), 9);
+        let by_id: BTreeMap<i64, String> = after_upd
+            .rows
+            .iter()
+            .map(|r| (r[0].as_i64().unwrap(), r[1].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(by_id.len(), 9, "must have 9 distinct PKs with no duplicates");
+        assert_eq!(by_id.get(&1).map(String::as_str), Some("v1"));
+        assert_eq!(by_id.get(&5).map(String::as_str), Some("y5"));
+        assert_eq!(by_id.get(&6).map(String::as_str), Some("v6"));
+        assert_eq!(by_id.get(&9).map(String::as_str), Some("y9"));
+
+        // Case B: duplicate _rowid DELETE survives concurrent autocommit DELETE of earlier row.
+        db.query("CREATE TABLE t_del (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_del");
+        for i in 0..10 {
+            if i == 1 || i == 5 {
+                db.query(&format!(
+                    "INSERT INTO t_del (_rowid, id, v) VALUES (1, {i}, 'v{i}')"
+                ))
+                .expect("insert dup rowid del");
+            } else {
+                db.query(&format!("INSERT INTO t_del (id, v) VALUES ({i}, 'v{i}')"))
+                    .expect("insert row del");
+            }
+        }
+        db.query_in_session("BEGIN", None, "sess_d").unwrap();
+        let d5 = db
+            .query_in_session("DELETE FROM t_del WHERE id = 5", None, "sess_d")
+            .expect("tx delete id=5");
+        assert_eq!(d5.rows[0][1].as_i64(), Some(1));
+        db.query("DELETE FROM t_del WHERE id = 0")
+            .expect("autocommit delete id=0");
+        db.query_in_session("COMMIT", None, "sess_d")
+            .expect("commit sess_d");
+        let after_del = db
+            .query("SELECT id FROM t_del ORDER BY id")
+            .expect("select after del commit");
+        let del_ids: Vec<i64> = after_del
+            .rows
+            .iter()
+            .map(|r| r[0].as_i64().unwrap())
+            .collect();
+        assert_eq!(del_ids, vec![1, 2, 3, 4, 6, 7, 8, 9]);
+
+        // Case C: non-integer _rowid UPDATE survives concurrent autocommit DELETE of earlier row.
+        db.query("CREATE TABLE t_str (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_str");
+        for i in 0..8 {
+            let mut row = BTreeMap::from([
+                ("id".into(), JsonValue::Int(i)),
+                ("v".into(), JsonValue::String(format!("v{i}"))),
+            ]);
+            if i == 5 {
+                row.insert("_rowid".into(), JsonValue::String("str_rid".into()));
+            }
+            db.insert_into_table("t_str", vec![row])
+                .expect("insert t_str");
+        }
+        db.query_in_session("BEGIN", None, "sess_s").unwrap();
+        let us = db
+            .query_in_session("UPDATE t_str SET v = 'updated' WHERE id = 5", None, "sess_s")
+            .expect("tx update str rowid");
+        assert_eq!(us.rows[0][1].as_i64(), Some(1));
+        db.query("DELETE FROM t_str WHERE id = 0")
+            .expect("autocommit delete t_str id=0");
+        db.query_in_session("COMMIT", None, "sess_s")
+            .expect("commit sess_s");
+        let str_rows = db
+            .query("SELECT id, _rowid, v FROM t_str WHERE id IN (5, 6) ORDER BY id")
+            .expect("select t_str");
+        assert_eq!(str_rows.rows.len(), 2);
+        assert_eq!(str_rows.rows[0][0].as_i64(), Some(5));
+        assert_eq!(str_rows.rows[0][1].as_str(), Some("str_rid"));
+        assert_eq!(str_rows.rows[0][2].as_str(), Some("updated"));
+        assert_eq!(str_rows.rows[1][0].as_i64(), Some(6));
+        assert_eq!(str_rows.rows[1][2].as_str(), Some("v6"));
+
+        // Case D: unique _rowid made ambiguous by a concurrent autocommit INSERT before COMMIT
+        // still updates the exact target row (never dropped, never overwrites the new row).
+        db.query("CREATE TABLE t_amb (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_amb");
+        db.query("INSERT INTO t_amb (id, v) VALUES (1, 'v1'), (5, 'v5')")
+            .expect("seed t_amb");
+        let rid5 = db
+            .query("SELECT _rowid FROM t_amb WHERE id = 5")
+            .expect("get rid5")
+            .rows[0][0]
+            .as_i64()
+            .unwrap();
+        db.query_in_session("BEGIN", None, "sess_amb").unwrap();
+        db.query_in_session("UPDATE t_amb SET v = 'y5' WHERE id = 5", None, "sess_amb")
+            .expect("tx update id=5");
+        db.query(&format!(
+            "INSERT INTO t_amb (_rowid, id, v) VALUES ({rid5}, 999, 'dup')"
+        ))
+        .expect("concurrent dup rowid insert");
+        db.query_in_session("COMMIT", None, "sess_amb")
+            .expect("commit sess_amb");
+        let amb_rows = db
+            .query("SELECT id, v FROM t_amb ORDER BY id")
+            .expect("select t_amb");
+        assert_eq!(amb_rows.rows.len(), 3);
+        assert_eq!(amb_rows.rows[1][0].as_i64(), Some(5));
+        assert_eq!(amb_rows.rows[1][1].as_str(), Some("y5"));
+        assert_eq!(amb_rows.rows[2][0].as_i64(), Some(999));
+        assert_eq!(amb_rows.rows[2][1].as_str(), Some("dup"));
+
+        // Case E: concurrent autocommit DELETE of the exact target row aborts COMMIT with an
+        // explicit serialization conflict rather than silently dropping or clobbering a neighbor.
+        db.query("CREATE TABLE t_con (id INT PRIMARY KEY, v TEXT)")
+            .expect("create t_con");
+        db.query("INSERT INTO t_con (id, v) VALUES (1, 'v1'), (5, 'v5'), (6, 'v6')")
+            .expect("seed t_con");
+        db.query_in_session("BEGIN", None, "sess_con").unwrap();
+        db.query_in_session("UPDATE t_con SET v = 'y5' WHERE id = 5", None, "sess_con")
+            .expect("tx update id=5 con");
+        db.query("DELETE FROM t_con WHERE id = 5")
+            .expect("concurrent delete id=5");
+        assert!(
+            db.query_in_session("COMMIT", None, "sess_con").is_err(),
+            "COMMIT must fail when the updated target row was concurrently deleted"
+        );
+        let con_rows = db
+            .query("SELECT id, v FROM t_con ORDER BY id")
+            .expect("select t_con");
+        assert_eq!(con_rows.rows.len(), 2);
+        assert_eq!(con_rows.rows[0][0].as_i64(), Some(1));
+        assert_eq!(con_rows.rows[1][0].as_i64(), Some(6));
+        assert_eq!(con_rows.rows[1][1].as_str(), Some("v6"));
+    }
+
+    // Reopen from WAL: all committed states replay identically.
+    let db2 = TrajectDb::open_path(tmp.path()).expect("reopen after concurrent shifts");
+    let r_upd = db2
+        .query("SELECT id, v FROM t_upd WHERE id IN (1, 5, 6, 9) ORDER BY id")
+        .expect("reopen select t_upd");
+    assert_eq!(r_upd.rows.len(), 4);
+    assert_eq!(r_upd.rows[0][1].as_str(), Some("v1"));
+    assert_eq!(r_upd.rows[1][1].as_str(), Some("y5"));
+    assert_eq!(r_upd.rows[2][1].as_str(), Some("v6"));
+    assert_eq!(r_upd.rows[3][1].as_str(), Some("y9"));
+
+    let r_del = db2
+        .query("SELECT id FROM t_del ORDER BY id")
+        .expect("reopen select t_del");
+    let del_ids: Vec<i64> = r_del.rows.iter().map(|r| r[0].as_i64().unwrap()).collect();
+    assert_eq!(del_ids, vec![1, 2, 3, 4, 6, 7, 8, 9]);
+
+    let r_str = db2
+        .query("SELECT id, _rowid, v FROM t_str WHERE id = 5")
+        .expect("reopen select t_str");
+    assert_eq!(r_str.rows.len(), 1);
+    assert_eq!(r_str.rows[0][1].as_str(), Some("str_rid"));
+    assert_eq!(r_str.rows[0][2].as_str(), Some("updated"));
+
+    let r_amb = db2
+        .query("SELECT id, v FROM t_amb ORDER BY id")
+        .expect("reopen select t_amb");
+    assert_eq!(r_amb.rows.len(), 3);
+    assert_eq!(r_amb.rows[1][1].as_str(), Some("y5"));
+    assert_eq!(r_amb.rows[2][1].as_str(), Some("dup"));
+}

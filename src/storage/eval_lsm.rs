@@ -2641,6 +2641,8 @@ impl EvalLsmStore {
             if !k.starts_with(&full_prefix) {
                 break;
             }
+            #[cfg(test)]
+            add_snapshot_scan_bytes_read(k.len() + entry.payload.len());
             match merged.get(k) {
                 Some(curr) if curr.version_ns > entry.version_ns => {}
                 _ => {
@@ -2745,8 +2747,6 @@ impl EvalLsmStore {
                         return Ok(false);
                     }
                     if taken >= max_keys || bytes >= max_source_bytes {
-                        #[cfg(test)]
-                        add_snapshot_scan_bytes_read(k.len() + entry.payload.len());
                         cut = true;
                         return Ok(false);
                     }
@@ -2754,8 +2754,6 @@ impl EvalLsmStore {
                     let entry_bytes = k.len() + entry.payload.len();
                     bytes = bytes.saturating_add(entry_bytes);
                     merged_bytes = merged_bytes.saturating_add(entry_bytes);
-                    #[cfg(test)]
-                    add_snapshot_scan_bytes_read(entry_bytes);
                     last = Some(k.clone());
                     merge(&mut merged, k, entry);
                     Ok(true)
@@ -4589,19 +4587,6 @@ impl EvalLsmStore {
             }) => Some(live),
             _ => None,
         })
-    }
-
-    /// Reserve `next_rowid` on a cached live table without marking it dirty (so uncommitted
-    /// transactional inserts never collide with concurrent autocommit inserts).
-    pub(crate) fn reserve_user_table_next_rowid(&mut self, name: &str, new_next_rowid: u64) {
-        let low = name.to_ascii_lowercase();
-        if let Some(CachedUserTable {
-            state: LiveUserTableState::Live(live),
-            ..
-        }) = self.user_tables.get_mut(&low)
-        {
-            live.table.next_rowid = live.table.next_rowid.max(new_next_rowid);
-        }
     }
 
     /// Strictly monotonic timestamp version for table `name` so create/mutate/drop/recreate
@@ -6679,6 +6664,8 @@ fn decode_sst_block_buf(
         buf
     };
     let raw = lz4::decompress(comp)?;
+    #[cfg(test)]
+    add_snapshot_scan_bytes_read(raw.len());
     decode_entries_raw(&raw)
 }
 
@@ -12986,13 +12973,107 @@ mod tests {
         assert_eq!(seen.len(), n_tables);
         assert!(chunks >= n_tables, "expected paging across 3 MiB tables, got {chunks} pages");
         assert!(
+            read_bytes >= total_ns_bytes,
+            "snapshot read counter must observe real SST block reads: read_bytes={read_bytes}, total_ns_bytes={total_ns_bytes}"
+        );
+        assert!(
             read_bytes <= total_ns_bytes * 2 + (payload_len as u64 * 2),
             "keyed snapshot read amplified: read_bytes={read_bytes}, total_ns_bytes={total_ns_bytes}, ratio={:.2}x",
             read_bytes as f64 / total_ns_bytes as f64
         );
 
         drop(lsm);
+
+        // Also verify dirty (unflushed) cached UserTables are encoded O(1) times per table across
+        // paged keyed-snapshot scans rather than re-encoding the entire dirty cache on every page.
+        let dir_dirty = std::env::temp_dir().join(format!(
+            "tdb_snapshot_ut_dirty_bounded_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir_dirty);
+        let mut lsm_dirty = EvalLsmStore::open(dir_dirty.join("eval_lsm"), 4 * 1024 * 1024).unwrap();
+        let n_dirty = 12usize;
+        let dirty_payload = "y".repeat(2_500_000);
+        for i in 0..n_dirty {
+            let name = format!("dirty_ut_{i:02}");
+            let ver = 2000 + (i as u64) * 2;
+            lsm_dirty
+                .apply_user_table_delta(
+                    &UserTableDeltaOp::CreateTable {
+                        table: name.clone(),
+                        columns: vec![ColumnDef {
+                            name: "v".into(),
+                            col_type: "TEXT".into(),
+                            primary_key: false,
+                            not_null: false,
+                        }],
+                        created_ns: ver,
+                    },
+                    ver,
+                    0,
+                    false,
+                )
+                .unwrap();
+            lsm_dirty
+                .apply_user_table_delta(
+                    &UserTableDeltaOp::InsertRows {
+                        table: name,
+                        rows: vec![BTreeMap::from([
+                            ("_rowid".into(), JsonValue::Int(1)),
+                            ("v".into(), JsonValue::String(dirty_payload.clone())),
+                        ])],
+                        next_rowid: 2,
+                    },
+                    ver + 1,
+                    0,
+                    false,
+                )
+                .unwrap();
+        }
+        crate::storage::relations::reset_user_table_snapshot_encode_bytes();
+        let mut dirty_chunks = 0usize;
+        let mut dirty_cursor = None;
+        let mut dirty_seen = Vec::new();
+        let mut dirty_total_bytes = 0u64;
+        loop {
+            let (rows, next) = lsm_dirty
+                .scan_keyed_snapshot_namespace_page(
+                    LsmNamespace::UserTable,
+                    dirty_cursor.as_deref(),
+                    KEYED_SNAPSHOT_PAGE_KEYS,
+                    KEYED_SNAPSHOT_PAGE_SOURCE_BYTES,
+                )
+                .unwrap();
+            dirty_chunks += 1;
+            for r in rows {
+                dirty_total_bytes += r.payload.as_ref().map_or(0, Vec::len) as u64;
+                dirty_seen.push(r.key);
+            }
+            match next {
+                Some(n) => dirty_cursor = Some(n),
+                None => break,
+            }
+        }
+        let dirty_enc_bytes = crate::storage::relations::get_user_table_snapshot_encode_bytes();
+        assert_eq!(dirty_seen.len(), n_dirty);
+        assert!(
+            dirty_chunks >= n_dirty,
+            "expected paging across dirty 2.5 MiB tables, got {dirty_chunks} pages"
+        );
+        assert!(
+            dirty_enc_bytes >= dirty_total_bytes,
+            "dirty encode counter must observe real snapshot encodings: enc={dirty_enc_bytes}, total={dirty_total_bytes}"
+        );
+        assert!(
+            dirty_enc_bytes <= dirty_total_bytes * 2,
+            "dirty user table snapshot encoding amplified: enc={dirty_enc_bytes}, total={dirty_total_bytes}, ratio={:.2}x",
+            dirty_enc_bytes as f64 / dirty_total_bytes as f64
+        );
+
+        drop(lsm_dirty);
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_dirty);
     }
 }
 

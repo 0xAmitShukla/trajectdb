@@ -4,10 +4,18 @@
 //! and Postgres-style Table Statistics (`ANALYZE` -> `table_stats`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::codec::json::{self, JsonValue};
 use crate::error::{DbError, Result};
 use crate::model::ids::now_unix_nanos;
+
+static NEXT_LIVE_ROW_UID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn alloc_live_row_uid() -> u64 {
+    NEXT_LIVE_ROW_UID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
@@ -306,7 +314,10 @@ impl UserTable {
     /// Encode whole-table snapshot without node-local `last_wal_lsn` (for Multi-Raft snapshot
     /// streaming so a leader's local LSN never leaks into a follower's LSN space).
     pub fn encode_bin_for_snapshot(&self) -> Vec<u8> {
-        self.to_json_inner(false).to_canonical_string().into_bytes()
+        let bytes = self.to_json_inner(false).to_canonical_string().into_bytes();
+        #[cfg(test)]
+        add_user_table_snapshot_encode_bytes(bytes.len());
+        bytes
     }
 
     pub fn decode_bin(data: &[u8]) -> Result<Self> {
@@ -703,6 +714,10 @@ pub struct LiveUserTable {
     pub table: UserTable,
     /// `_rowid -> index(es) in table.rows` (preserves duplicates verbatim)
     pub rowid_index: HashMap<i64, RowIdEntry>,
+    /// Stable per-row in-memory identity parallel 1:1 to `table.rows`.
+    pub row_uids: Vec<u64>,
+    /// `row_uid -> current index in table.rows`
+    uid_index: HashMap<u64, usize>,
     /// `pk_col_name -> (PkKey -> count of live rows with that value)`
     pub(crate) pk_counts: HashMap<String, HashMap<PkKey, usize>>,
 }
@@ -710,6 +725,8 @@ pub struct LiveUserTable {
 impl LiveUserTable {
     pub fn from_user_table(mut table: UserTable) -> Self {
         let mut rowid_index: HashMap<i64, RowIdEntry> = HashMap::with_capacity(table.rows.len());
+        let mut row_uids: Vec<u64> = Vec::with_capacity(table.rows.len());
+        let mut uid_index: HashMap<u64, usize> = HashMap::with_capacity(table.rows.len());
         let pk_cols: Vec<String> = table
             .columns
             .iter()
@@ -717,26 +734,31 @@ impl LiveUserTable {
             .map(|c| c.name.clone())
             .collect();
         let mut pk_counts: HashMap<String, HashMap<PkKey, usize>> = HashMap::new();
-        let mut max_next = table.next_rowid.max(1);
+        let mut next_rowid = table.next_rowid.max(1);
         for (idx, row) in table.rows.iter_mut().enumerate() {
-            let rid = match row.get("_rowid").and_then(|v| v.as_i64()) {
-                Some(r) => {
-                    if r >= 0 {
-                        max_next = max_next.max((r as u64).saturating_add(1));
-                    }
-                    r
-                }
+            let rid_opt = match row.get("_rowid").and_then(|v| v.as_i64()) {
+                Some(r) => Some(r),
                 None => {
-                    let r = max_next as i64;
-                    max_next = max_next.saturating_add(1);
-                    row.insert("_rowid".into(), JsonValue::Int(r));
-                    r
+                    if row.contains_key("_rowid") {
+                        // Preserve explicit non-integer `_rowid` verbatim.
+                        None
+                    } else {
+                        let r = next_rowid as i64;
+                        next_rowid = next_rowid.saturating_add(1);
+                        row.insert("_rowid".into(), JsonValue::Int(r));
+                        Some(r)
+                    }
                 }
             };
-            rowid_index
-                .entry(rid)
-                .and_modify(|e| e.push(idx))
-                .or_insert(RowIdEntry::One(idx));
+            if let Some(rid) = rid_opt {
+                rowid_index
+                    .entry(rid)
+                    .and_modify(|e| e.push(idx))
+                    .or_insert(RowIdEntry::One(idx));
+            }
+            let uid = alloc_live_row_uid();
+            row_uids.push(uid);
+            uid_index.insert(uid, idx);
             for pk in &pk_cols {
                 let val = row.get(pk).unwrap_or(&JsonValue::Null);
                 if let Some(key) = PkKey::from_json(val) {
@@ -748,12 +770,24 @@ impl LiveUserTable {
                 }
             }
         }
-        table.next_rowid = max_next;
+        table.next_rowid = next_rowid;
         Self {
             table,
             rowid_index,
+            row_uids,
+            uid_index,
             pk_counts,
         }
+    }
+
+    #[inline]
+    pub fn uid_pos(&self, uid: u64) -> Option<usize> {
+        self.uid_index.get(&uid).copied()
+    }
+
+    #[inline]
+    pub fn row_uid_at(&self, idx: usize) -> Option<u64> {
+        self.row_uids.get(idx).copied()
     }
 
     #[inline]
@@ -806,6 +840,7 @@ impl LiveUserTable {
 
     fn rebuild_rowid_index(&mut self) {
         let mut new_idx: HashMap<i64, RowIdEntry> = HashMap::with_capacity(self.table.rows.len());
+        let mut new_uid_idx: HashMap<u64, usize> = HashMap::with_capacity(self.row_uids.len());
         for (pos, row) in self.table.rows.iter().enumerate() {
             if let Some(rid) = row.get("_rowid").and_then(|v| v.as_i64()) {
                 new_idx
@@ -813,8 +848,12 @@ impl LiveUserTable {
                     .and_modify(|e| e.push(pos))
                     .or_insert(RowIdEntry::One(pos));
             }
+            if let Some(&uid) = self.row_uids.get(pos) {
+                new_uid_idx.insert(uid, pos);
+            }
         }
         self.rowid_index = new_idx;
+        self.uid_index = new_uid_idx;
     }
 
     fn dec_pk_all(&mut self, pk_cols: &[String], row: &BTreeMap<String, JsonValue>) {
@@ -927,12 +966,11 @@ impl LiveUserTable {
                 self.inc_pk_all(&pk_cols, &row);
             }
             self.table.rows.push(row);
+            let uid = alloc_live_row_uid();
+            self.row_uids.push(uid);
+            self.uid_index.insert(uid, idx);
             if let Some(rid) = rid_opt {
                 self.rowid_insert(rid, idx);
-                if rid >= 0 {
-                    self.table.next_rowid =
-                        self.table.next_rowid.max((rid as u64).saturating_add(1));
-                }
             }
         }
         self.table.next_rowid = self.table.next_rowid.max(next_rowid);
@@ -982,10 +1020,6 @@ impl LiveUserTable {
                     }
                     if let Some(nr) = new_rid {
                         self.rowid_insert(nr, idx);
-                        if nr >= 0 {
-                            self.table.next_rowid =
-                                self.table.next_rowid.max((nr as u64).saturating_add(1));
-                        }
                     }
                 }
             } else if positions.is_none() && !self.rowid_index.contains_key(&rid) {
@@ -998,12 +1032,11 @@ impl LiveUserTable {
                     self.inc_pk_all(&pk_cols, &new_row);
                 }
                 self.table.rows.push(new_row);
+                let uid = alloc_live_row_uid();
+                self.row_uids.push(uid);
+                self.uid_index.insert(uid, idx);
                 if let Some(nr) = new_rid {
                     self.rowid_insert(nr, idx);
-                    if nr >= 0 {
-                        self.table.next_rowid =
-                            self.table.next_rowid.max((nr as u64).saturating_add(1));
-                    }
                 }
             }
         }
@@ -1025,6 +1058,9 @@ impl LiveUserTable {
             if !pos_list.is_empty() {
                 if pos_list.len() == 1 && pos_list[0] + 1 == self.table.rows.len() {
                     if let Some(old_row) = self.table.rows.pop() {
+                        if let Some(old_uid) = self.row_uids.pop() {
+                            self.uid_index.remove(&old_uid);
+                        }
                         if let Some(old_rid) = old_row.get("_rowid").and_then(|v| v.as_i64()) {
                             self.rowid_remove(old_rid, pos_list[0]);
                         }
@@ -1034,19 +1070,23 @@ impl LiveUserTable {
                     }
                 } else {
                     let to_del: HashSet<usize> = pos_list.iter().copied().collect();
-                    let mut kept =
-                        Vec::with_capacity(self.table.rows.len().saturating_sub(to_del.len()));
+                    let cap = self.table.rows.len().saturating_sub(to_del.len());
+                    let mut kept = Vec::with_capacity(cap);
+                    let mut kept_uids = Vec::with_capacity(cap);
                     let old_rows = std::mem::take(&mut self.table.rows);
-                    for (pos, row) in old_rows.into_iter().enumerate() {
+                    let old_uids = std::mem::take(&mut self.row_uids);
+                    for (pos, (row, uid)) in old_rows.into_iter().zip(old_uids).enumerate() {
                         if to_del.contains(&pos) {
                             if !pk_cols.is_empty() {
                                 self.dec_pk_all(&pk_cols, &row);
                             }
                         } else {
                             kept.push(row);
+                            kept_uids.push(uid);
                         }
                     }
                     self.table.rows = kept;
+                    self.row_uids = kept_uids;
                     self.rebuild_rowid_index();
                 }
             }
@@ -1056,6 +1096,9 @@ impl LiveUserTable {
                 && idx + 1 == self.table.rows.len()
             {
                 if let Some(old_row) = self.table.rows.pop() {
+                    if let Some(old_uid) = self.row_uids.pop() {
+                        self.uid_index.remove(&old_uid);
+                    }
                     self.rowid_remove(rowids[0], idx);
                     if !pk_cols.is_empty() {
                         self.dec_pk_all(&pk_cols, &old_row);
@@ -1063,10 +1106,12 @@ impl LiveUserTable {
                 }
             } else {
                 let to_del: HashSet<i64> = rowids.iter().copied().collect();
-                let mut kept =
-                    Vec::with_capacity(self.table.rows.len().saturating_sub(to_del.len()));
+                let cap = self.table.rows.len().saturating_sub(to_del.len());
+                let mut kept = Vec::with_capacity(cap);
+                let mut kept_uids = Vec::with_capacity(cap);
                 let old_rows = std::mem::take(&mut self.table.rows);
-                for row in old_rows {
+                let old_uids = std::mem::take(&mut self.row_uids);
+                for (row, uid) in old_rows.into_iter().zip(old_uids) {
                     let rid_opt = row.get("_rowid").and_then(|v| v.as_i64());
                     if rid_opt.is_some_and(|rid| to_del.contains(&rid)) {
                         if !pk_cols.is_empty() {
@@ -1074,9 +1119,11 @@ impl LiveUserTable {
                         }
                     } else {
                         kept.push(row);
+                        kept_uids.push(uid);
                     }
                 }
                 self.table.rows = kept;
+                self.row_uids = kept_uids;
                 self.rebuild_rowid_index();
             }
         }
@@ -1088,7 +1135,9 @@ impl LiveUserTable {
 
     pub fn apply_truncate(&mut self, updated_ns: u64, wal_lsn: u64) {
         self.table.rows.clear();
+        self.row_uids.clear();
         self.rowid_index.clear();
+        self.uid_index.clear();
         self.pk_counts.clear();
         self.table.updated_ns = self.table.updated_ns.max(updated_ns);
         if wal_lsn > 0 {
@@ -1242,22 +1291,29 @@ impl ColumnStat {
 }
 
 /// Stable row identity inside an active transaction, decoupling staged inserts from committed
-/// `_rowid` values so concurrent autocommit inserts and explicit duplicate `_rowid` values can
-/// never collide with a transaction's staged rows.
+/// rows and remaining invariant under concurrent autocommit deletes, row shifts, `_rowid`
+/// mutations, and duplicate or non-integer `_rowid` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TxRowKey {
-    /// Committed row whose `_rowid` was unique when read.
-    CommittedRowid(i64),
-    /// Committed row whose `_rowid` was duplicated or non-integer when read.
-    CommittedPos(usize),
+    /// Committed row identified by its stable in-memory `row_uid` in `LiveUserTable`.
+    Committed(u64),
     /// Row inserted earlier in the same transaction (tx-local monotonic ID).
     Staged(u64),
+}
+
+#[derive(Debug, Clone)]
+pub struct TxInsertEntry {
+    pub local_id: u64,
+    /// `true` when `_rowid` was auto-assigned rather than explicitly supplied by the caller.
+    pub auto_rowid: bool,
+    pub row: BTreeMap<String, JsonValue>,
 }
 
 #[derive(Debug, Clone)]
 pub struct TxUpdateEntry {
     pub target: TxRowKey,
     pub orig_rid: i64,
+    pub rowid_modified: bool,
     pub row: BTreeMap<String, JsonValue>,
 }
 
@@ -1288,8 +1344,7 @@ pub enum TxDelta {
     },
     InsertRows {
         table: String,
-        rows: Vec<(u64, BTreeMap<String, JsonValue>)>,
-        next_rowid: u64,
+        rows: Vec<TxInsertEntry>,
     },
     UpdateRows {
         table: String,
@@ -1354,11 +1409,6 @@ impl StagedTableOverlay {
                 let r = ov.next_rowid.unwrap_or(1) as i64;
                 ov.next_rowid = Some((r as u64).saturating_add(1));
                 row.insert("_rowid".into(), JsonValue::Int(r));
-            } else if let Some(r) = row.get("_rowid").and_then(|v| v.as_i64())
-                && r >= 0
-            {
-                let cur = ov.next_rowid.unwrap_or(1);
-                ov.next_rowid = Some(cur.max((r as u64).saturating_add(1)));
             }
             ov.inc_added_pk_all(&pk_cols, &row);
             let local_id = ov.next_local_id;
@@ -1485,25 +1535,22 @@ impl StagedTableOverlay {
     ) -> Option<&BTreeMap<String, JsonValue>> {
         let c = committed?;
         match key {
-            TxRowKey::CommittedRowid(rid) => c
-                .rowid_unique(rid)
-                .and_then(|idx| c.table.rows.get(idx)),
-            TxRowKey::CommittedPos(idx) => c.table.rows.get(idx),
+            TxRowKey::Committed(uid) => c.uid_pos(uid).and_then(|idx| c.table.rows.get(idx)),
             TxRowKey::Staged(_) => None,
         }
     }
 
-    /// Validate and stage an `INSERT` batch in O(batch_len) time without cloning committed rows.
-    /// Auto-assigned `_rowid` values allocate from `committed.next_rowid` (caller should reserve
-    /// the returned `new_next_rowid` on `committed.table.next_rowid` so concurrent autocommit
-    /// inserts never receive the same `_rowid`). Explicit `_rowid` values are preserved verbatim.
-    #[allow(clippy::type_complexity)]
+    /// Validate and stage an `INSERT` batch in O(batch_len) time without cloning committed rows
+    /// or mutating committed `next_rowid` (so rollbacks and savepoint rollbacks never leak
+    /// rowid numbers). Auto-assigned `_rowid` values receive provisional values for intra-tx
+    /// visibility and finalize from committed `next_rowid` at `COMMIT`; explicit `_rowid` values
+    /// are preserved verbatim and always advance `next_rowid` by 1.
     pub fn stage_insert(
         &mut self,
         committed: Option<&LiveUserTable>,
         table_name: &str,
         rows: Vec<BTreeMap<String, JsonValue>>,
-    ) -> Result<(Vec<(u64, BTreeMap<String, JsonValue>)>, u64)> {
+    ) -> Result<Vec<TxInsertEntry>> {
         let cols = self
             .effective_columns(committed.map(|c| c.table.columns.as_slice()))
             .ok_or_else(|| DbError::NotFound(format!("table '{table_name}' not found")))?;
@@ -1545,17 +1592,12 @@ impl StagedTableOverlay {
             for col in &cols {
                 row.entry(col.name.clone()).or_insert(JsonValue::Null);
             }
-            if !row.contains_key("_rowid") {
+            let auto_rowid = !row.contains_key("_rowid");
+            if auto_rowid {
                 row.insert("_rowid".into(), JsonValue::Int(next_rowid as i64));
-                next_rowid = next_rowid.saturating_add(1);
-            } else if let Some(r) = row.get("_rowid").and_then(|v| v.as_i64())
-                && r >= 0
-            {
-                next_rowid = next_rowid.max((r as u64).saturating_add(1));
-            } else {
-                next_rowid = next_rowid.saturating_add(1);
             }
-            prepared.push(row);
+            next_rowid = next_rowid.saturating_add(1);
+            prepared.push((auto_rowid, row));
         }
         let pk_cols: Vec<String> = cols
             .iter()
@@ -1563,17 +1605,21 @@ impl StagedTableOverlay {
             .map(|c| c.name.clone())
             .collect();
         let mut out = Vec::with_capacity(prepared.len());
-        for row in prepared {
+        for (auto_rowid, row) in prepared {
             let local_id = self.next_local_id;
             self.next_local_id = self.next_local_id.saturating_add(1);
             if !pk_cols.is_empty() {
                 self.inc_added_pk_all(&pk_cols, &row);
             }
             self.inserted_rows.insert(local_id, row.clone());
-            out.push((local_id, row));
+            out.push(TxInsertEntry {
+                local_id,
+                auto_rowid,
+                row,
+            });
         }
         self.next_rowid = Some(next_rowid);
-        Ok((out, next_rowid))
+        Ok(out)
     }
 
     pub fn stage_update(&mut self, committed: Option<&LiveUserTable>, updates: &[TxUpdateEntry]) {
@@ -1690,10 +1736,10 @@ impl StagedTableOverlay {
             let mut merged = Vec::with_capacity(base.rows.len());
             keys.reserve(base.rows.len() + self.inserted_rows.len());
             for (idx, row) in base.rows.drain(..).enumerate() {
-                let key = match row.get("_rowid").and_then(|v| v.as_i64()) {
-                    Some(rid) if comm.rowid_unique(rid).is_some() => TxRowKey::CommittedRowid(rid),
-                    _ => TxRowKey::CommittedPos(idx),
-                };
+                let uid = comm
+                    .row_uid_at(idx)
+                    .expect("LiveUserTable::row_uids invariant matches rows.len()");
+                let key = TxRowKey::Committed(uid);
                 if self.deleted_rows.contains(&key) {
                     continue;
                 }
@@ -1724,11 +1770,17 @@ impl StagedTableOverlay {
         Some((base, keys))
     }
 
+    /// Materialize the effective table visible to the owning transaction against a live cached
+    /// table (preserving exact `row_uid` matching for staged updates and deletes).
+    pub fn materialize_over_live(&self, committed: Option<&LiveUserTable>) -> Option<UserTable> {
+        self.materialize_over_with_keys(committed)
+            .map(|(tbl, _)| tbl)
+    }
+
     /// Materialize the effective table visible to the owning transaction (for `SELECT`, etc.).
     pub fn materialize_over(&self, committed: Option<&UserTable>) -> Option<UserTable> {
         let live = committed.map(|t| LiveUserTable::from_user_table(t.clone()));
-        self.materialize_over_with_keys(live.as_ref())
-            .map(|(tbl, _)| tbl)
+        self.materialize_over_live(live.as_ref())
     }
 }
 
@@ -1840,17 +1892,16 @@ mod tests {
             .overlays
             .entry("agents".into())
             .or_insert_with(StagedTableOverlay::new_for_existing);
-        let (pre_rows, pre_next_rid) = ov
+        let pre_rows = ov
             .stage_insert(Some(&committed), "agents", vec![r_pre])
             .unwrap();
         tx.deltas.push(TxDelta::InsertRows {
             table: "agents".into(),
             rows: pre_rows,
-            next_rowid: pre_next_rid,
         });
         assert_eq!(
             tx.overlays["agents"]
-                .materialize_over(Some(&committed.table))
+                .materialize_over_live(Some(&committed))
                 .unwrap()
                 .rows
                 .len(),
@@ -1862,17 +1913,16 @@ mod tests {
         r_post.insert("id".into(), JsonValue::Int(3));
         r_post.insert("name".into(), JsonValue::String("Gamma".into()));
         let ov = tx.overlays.get_mut("agents").unwrap();
-        let (post_rows, post_next_rid) = ov
+        let post_rows = ov
             .stage_insert(Some(&committed), "agents", vec![r_post])
             .unwrap();
         tx.deltas.push(TxDelta::InsertRows {
             table: "agents".into(),
             rows: post_rows,
-            next_rowid: post_next_rid,
         });
         assert_eq!(
             tx.overlays["agents"]
-                .materialize_over(Some(&committed.table))
+                .materialize_over_live(Some(&committed))
                 .unwrap()
                 .rows
                 .len(),
@@ -1881,7 +1931,7 @@ mod tests {
         tx.rollback_to_savepoint("sp1").unwrap();
         assert_eq!(tx.deltas.len(), 1);
         let after_rb = tx.overlays["agents"]
-            .materialize_over(Some(&committed.table))
+            .materialize_over_live(Some(&committed))
             .unwrap();
         assert_eq!(after_rb.rows.len(), 2);
         let ids: Vec<i64> = after_rb
@@ -2088,4 +2138,56 @@ mod tests {
             assert_eq!(decoded, rec);
         }
     }
+
+    #[test]
+    fn test_explicit_rowid_preserves_next_rowid_parity() {
+        let cols = vec![ColumnDef {
+            name: "id".into(),
+            col_type: "INT".into(),
+            primary_key: true,
+            not_null: true,
+        }];
+        let mut live = LiveUserTable::from_user_table(UserTable::new("t".into(), cols));
+        let (prep1, next1) = live
+            .prepare_insert_batch(vec![BTreeMap::from([
+                ("_rowid".into(), JsonValue::Int(1000)),
+                ("id".into(), JsonValue::Int(5)),
+            ])])
+            .unwrap();
+        assert_eq!(next1, 2);
+        live.apply_insert_rows(prep1, next1, 10, 1);
+        assert_eq!(live.table.next_rowid, 2);
+
+        let (prep2, next2) = live
+            .prepare_insert_batch(vec![BTreeMap::from([("id".into(), JsonValue::Int(6))])])
+            .unwrap();
+        assert_eq!(prep2[0].get("_rowid"), Some(&JsonValue::Int(2)));
+        assert_eq!(next2, 3);
+        live.apply_insert_rows(prep2, next2, 11, 2);
+        assert_eq!(live.table.next_rowid, 3);
+
+        // Reloading via from_user_table must not raise next_rowid to 1001.
+        let reloaded = LiveUserTable::from_user_table(live.table.clone());
+        assert_eq!(reloaded.table.next_rowid, 3);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static USER_TABLE_SNAPSHOT_ENCODE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_user_table_snapshot_encode_bytes() {
+    USER_TABLE_SNAPSHOT_ENCODE_BYTES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn get_user_table_snapshot_encode_bytes() -> u64 {
+    USER_TABLE_SNAPSHOT_ENCODE_BYTES.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn add_user_table_snapshot_encode_bytes(n: usize) {
+    USER_TABLE_SNAPSHOT_ENCODE_BYTES.with(|c| c.set(c.get().saturating_add(n as u64)));
 }

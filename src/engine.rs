@@ -159,8 +159,8 @@ use crate::storage::merkle_dag::{
 };
 use crate::storage::object_store::ObjectStore;
 use crate::storage::relations::{
-    ColumnDef, ColumnStat, PkKey, SecondaryIndexDef, StagedTableOverlay,
-    TransactionState, TxDeleteEntry, TxDelta, TxRowKey, TxUpdateEntry, UserTable,
+    ColumnDef, ColumnStat, LiveUserTable, PkKey, SecondaryIndexDef, StagedTableOverlay,
+    TransactionState, TxDeleteEntry, TxDelta, TxInsertEntry, TxRowKey, TxUpdateEntry, UserTable,
     UserTableDeltaOp, UserTableWalRecord,
 };
 use crate::storage::scrubber::{scrub_directory_with_keyring_cancellable, ScrubReport};
@@ -18573,6 +18573,9 @@ impl TrajectDb {
             let mut table_live_len: HashMap<String, usize> = HashMap::new();
             let mut table_deleted_orig: HashMap<String, Vec<usize>> = HashMap::new();
             let mut table_staged_pos: HashMap<String, HashMap<u64, usize>> = HashMap::new();
+            let mut table_staged_final_rowid: HashMap<String, HashMap<u64, Option<JsonValue>>> =
+                HashMap::new();
+            let mut table_rowid_mutated_uids: HashMap<String, HashSet<u64>> = HashMap::new();
             let mut table_ambiguous_rids: HashMap<String, HashSet<i64>> = HashMap::new();
             let mut table_seen_rids: HashMap<String, HashSet<i64>> = HashMap::new();
             let mut finalized: Vec<UserTableDeltaOp> = Vec::with_capacity(tx.deltas.len());
@@ -18640,6 +18643,8 @@ impl TrajectDb {
                         table_live_len.insert(table.clone(), 0);
                         table_deleted_orig.remove(&table);
                         table_staged_pos.remove(&table);
+                        table_staged_final_rowid.remove(&table);
+                        table_rowid_mutated_uids.remove(&table);
                         table_ambiguous_rids.remove(&table);
                         table_seen_rids.remove(&table);
                         finalized.push(UserTableDeltaOp::CreateTable {
@@ -18660,6 +18665,8 @@ impl TrajectDb {
                         table_live_len.remove(&table);
                         table_deleted_orig.remove(&table);
                         table_staged_pos.remove(&table);
+                        table_staged_final_rowid.remove(&table);
+                        table_rowid_mutated_uids.remove(&table);
                         table_ambiguous_rids.remove(&table);
                         table_seen_rids.remove(&table);
                         finalized.push(UserTableDeltaOp::DropTable { table });
@@ -18682,6 +18689,8 @@ impl TrajectDb {
                         table_live_len.insert(table.clone(), 0);
                         table_deleted_orig.remove(&table);
                         table_staged_pos.remove(&table);
+                        table_staged_final_rowid.remove(&table);
+                        table_rowid_mutated_uids.remove(&table);
                         table_ambiguous_rids.remove(&table);
                         table_seen_rids.remove(&table);
                         finalized.push(UserTableDeltaOp::TruncateTable { table });
@@ -18689,7 +18698,6 @@ impl TrajectDb {
                     TxDelta::InsertRows {
                         table,
                         rows: staged_rows,
-                        next_rowid: staged_next_rowid,
                     } => {
                         touched_tables.insert(table.clone());
                         let uses_committed = !created_tables.contains_key(&table)
@@ -18729,11 +18737,25 @@ impl TrajectDb {
                         let mut cur_next = *next_rowid_map.entry(table.clone()).or_insert_with(|| {
                             committed.map_or(1, |c| c.table.next_rowid).max(1)
                         });
-                        cur_next = cur_next.max(staged_next_rowid);
                         let mut out_rows = Vec::with_capacity(staged_rows.len());
-                        for (local_id, row) in staged_rows {
-                            // Never remap `_rowid`: auto-assigned rowids were reserved at stage
-                            // time and explicit `_rowid` values must append verbatim.
+                        for TxInsertEntry {
+                            local_id,
+                            auto_rowid,
+                            mut row,
+                        } in staged_rows
+                        {
+                            // Assign auto `_rowid` at COMMIT from committed `next_rowid` so
+                            // rolled-back transactions never leak rowids and concurrent autocommit
+                            // inserts never collide; preserve explicit `_rowid` verbatim and
+                            // always advance `next_rowid` by 1.
+                            if auto_rowid {
+                                row.insert("_rowid".into(), JsonValue::Int(cur_next as i64));
+                            }
+                            cur_next = cur_next.saturating_add(1);
+                            table_staged_final_rowid
+                                .entry(table.clone())
+                                .or_default()
+                                .insert(local_id, row.get("_rowid").cloned());
                             if let Some(rid) = row.get("_rowid").and_then(|v| v.as_i64()) {
                                 let exists_in_committed = !ignore_committed
                                     && committed.is_some_and(|c| c.rowid_index.contains_key(&rid));
@@ -18746,9 +18768,6 @@ impl TrajectDb {
                                         .entry(table.clone())
                                         .or_default()
                                         .insert(rid);
-                                }
-                                if rid >= 0 {
-                                    cur_next = cur_next.max((rid as u64).saturating_add(1));
                                 }
                             }
                             if !pk_cols.is_empty() {
@@ -18829,48 +18848,106 @@ impl TrajectDb {
                             Vec::with_capacity(rows.len());
                         let mut out_positions: Vec<usize> = Vec::with_capacity(rows.len());
                         let mut need_positions = false;
-                        for upd in rows {
-                            let resolved_pos: Option<usize> = match upd.target {
-                                TxRowKey::Staged(local_id) => {
-                                    need_positions = true;
-                                    table_staged_pos
-                                        .get(&table)
-                                        .and_then(|m| m.get(&local_id).copied())
-                                }
-                                TxRowKey::CommittedPos(orig_idx) => {
-                                    need_positions = true;
-                                    Some(cur_pos_for_orig(deleted_orig, orig_idx))
-                                }
-                                TxRowKey::CommittedRowid(rid) => {
-                                    let is_ambig = table_ambiguous_rids
-                                        .get(&table)
-                                        .is_some_and(|s| s.contains(&rid))
-                                        || committed.is_some_and(|c| c.rowid_is_ambiguous(rid));
-                                    if is_ambig {
+                        for mut upd in rows {
+                            let (resolved_pos, orig_idx_opt): (usize, Option<usize>) =
+                                match upd.target {
+                                    TxRowKey::Staged(local_id) => {
                                         need_positions = true;
+                                        if !upd.rowid_modified {
+                                            if let Some(Some(final_rid_val)) =
+                                                table_staged_final_rowid
+                                                    .get(&table)
+                                                    .and_then(|m| m.get(&local_id))
+                                            {
+                                                upd.row
+                                                    .insert("_rowid".into(), final_rid_val.clone());
+                                            }
+                                        } else {
+                                            table_staged_final_rowid
+                                                .entry(table.clone())
+                                                .or_default()
+                                                .insert(local_id, upd.row.get("_rowid").cloned());
+                                            if let Some(new_rid) =
+                                                upd.row.get("_rowid").and_then(|v| v.as_i64())
+                                            {
+                                                let exists_in_committed = !ignore_committed
+                                                    && committed.is_some_and(|c| {
+                                                        c.rowid_index.contains_key(&new_rid)
+                                                    });
+                                                let exists_in_tx = !table_seen_rids
+                                                    .entry(table.clone())
+                                                    .or_default()
+                                                    .insert(new_rid);
+                                                if exists_in_committed || exists_in_tx {
+                                                    table_ambiguous_rids
+                                                        .entry(table.clone())
+                                                        .or_default()
+                                                        .insert(new_rid);
+                                                }
+                                            }
+                                        }
+                                        let pos = table_staged_pos
+                                            .get(&table)
+                                            .and_then(|m| m.get(&local_id).copied())
+                                            .ok_or_else(|| {
+                                                DbError::InvalidArgument(format!(
+                                                    "serialization conflict on '{table}': target row no longer exists before COMMIT"
+                                                ))
+                                            })?;
+                                        (pos, None)
                                     }
-                                    committed
-                                        .and_then(|c| c.rowid_unique(rid))
-                                        .map(|orig_idx| cur_pos_for_orig(deleted_orig, orig_idx))
-                                }
-                            };
-                            if let Some(new_rid) = upd.row.get("_rowid").and_then(|v| v.as_i64())
-                                && new_rid != upd.orig_rid
-                            {
-                                let exists_in_committed = !ignore_committed
-                                    && committed
-                                        .is_some_and(|c| c.rowid_index.contains_key(&new_rid));
-                                let exists_in_tx = !table_seen_rids
-                                    .entry(table.clone())
-                                    .or_default()
-                                    .insert(new_rid);
-                                if exists_in_committed || exists_in_tx {
-                                    table_ambiguous_rids
-                                        .entry(table.clone())
-                                        .or_default()
-                                        .insert(new_rid);
-                                }
-                            }
+                                    TxRowKey::Committed(uid) => {
+                                        let comm = committed.ok_or_else(|| {
+                                            DbError::NotFound(format!(
+                                                "table '{table}' not found"
+                                            ))
+                                        })?;
+                                        let orig_idx = comm.uid_pos(uid).ok_or_else(|| {
+                                            DbError::InvalidArgument(format!(
+                                                "serialization conflict on '{table}': target row was concurrently deleted before COMMIT"
+                                            ))
+                                        })?;
+                                        let cur_rid_opt = comm.table.rows[orig_idx]
+                                            .get("_rowid")
+                                            .and_then(|v| v.as_i64());
+                                        let rid_is_unique = cur_rid_opt.is_some_and(|r| {
+                                            r == upd.orig_rid
+                                                && comm.rowid_unique(r) == Some(orig_idx)
+                                                && !table_ambiguous_rids
+                                                    .get(&table)
+                                                    .is_some_and(|s| s.contains(&r))
+                                                && !table_rowid_mutated_uids
+                                                    .get(&table)
+                                                    .is_some_and(|s| s.contains(&uid))
+                                        });
+                                        if !rid_is_unique {
+                                            need_positions = true;
+                                        }
+                                        if upd.rowid_modified {
+                                            table_rowid_mutated_uids
+                                                .entry(table.clone())
+                                                .or_default()
+                                                .insert(uid);
+                                            if let Some(new_rid) =
+                                                upd.row.get("_rowid").and_then(|v| v.as_i64())
+                                            {
+                                                let exists_in_committed = !ignore_committed
+                                                    && comm.rowid_index.contains_key(&new_rid);
+                                                let exists_in_tx = !table_seen_rids
+                                                    .entry(table.clone())
+                                                    .or_default()
+                                                    .insert(new_rid);
+                                                if exists_in_committed || exists_in_tx {
+                                                    table_ambiguous_rids
+                                                        .entry(table.clone())
+                                                        .or_default()
+                                                        .insert(new_rid);
+                                                }
+                                            }
+                                        }
+                                        (cur_pos_for_orig(deleted_orig, orig_idx), Some(orig_idx))
+                                    }
+                                };
                             if !pk_cols.is_empty() {
                                 let new_pks = collect_pks(&pk_cols, &upd.row);
                                 if let Some(prev_pks) =
@@ -18882,37 +18959,21 @@ impl TrajectDb {
                                         tx_row_pks.insert((table.clone(), upd.target), new_pks);
                                     }
                                 } else {
-                                    if !ignore_committed {
-                                        let orig_row = match upd.target {
-                                            TxRowKey::CommittedRowid(rid) => committed
-                                                .and_then(|c| c.rowid_unique(rid))
-                                                .and_then(|i| {
-                                                    committed.and_then(|c| c.table.rows.get(i))
-                                                }),
-                                            TxRowKey::CommittedPos(i) => {
-                                                committed.and_then(|c| c.table.rows.get(i))
-                                            }
-                                            TxRowKey::Staged(_) => None,
-                                        };
-                                        if let Some(orig) = orig_row {
-                                            let orig_pks = collect_pks(&pk_cols, orig);
-                                            inc_map(&mut removed_pks, &table, &orig_pks);
-                                        }
+                                    if !ignore_committed
+                                        && let Some(orig) = orig_idx_opt
+                                            .and_then(|i| committed.and_then(|c| c.table.rows.get(i)))
+                                    {
+                                        let orig_pks = collect_pks(&pk_cols, orig);
+                                        inc_map(&mut removed_pks, &table, &orig_pks);
                                     }
                                     inc_map(&mut added_pks, &table, &new_pks);
                                     tx_row_pks.insert((table.clone(), upd.target), new_pks);
                                 }
                             }
-                            if let Some(p) = resolved_pos {
-                                out_positions.push(p);
-                            }
+                            out_positions.push(resolved_pos);
                             out_rows.push((upd.orig_rid, upd.row));
                         }
-                        let positions = if need_positions && out_positions.len() == out_rows.len() {
-                            Some(out_positions)
-                        } else {
-                            None
-                        };
+                        let positions = need_positions.then_some(out_positions);
                         finalized.push(UserTableDeltaOp::UpdateRows {
                             table,
                             rows: out_rows,
@@ -18951,58 +19012,66 @@ impl TrajectDb {
                         let mut new_deleted_orig: Vec<usize> = Vec::new();
                         let mut need_positions = false;
                         for del in rows {
-                            let resolved_pos: Option<usize> = match del.target {
-                                TxRowKey::Staged(local_id) => {
-                                    need_positions = true;
-                                    table_staged_pos
-                                        .get(&table)
-                                        .and_then(|m| m.get(&local_id).copied())
-                                }
-                                TxRowKey::CommittedPos(orig_idx) => {
-                                    need_positions = true;
-                                    new_deleted_orig.push(orig_idx);
-                                    Some(cur_pos_for_orig(deleted_orig_slice, orig_idx))
-                                }
-                                TxRowKey::CommittedRowid(rid) => {
-                                    let is_ambig = table_ambiguous_rids
-                                        .get(&table)
-                                        .is_some_and(|s| s.contains(&rid))
-                                        || committed.is_some_and(|c| c.rowid_is_ambiguous(rid));
-                                    if is_ambig {
+                            let (resolved_pos, orig_idx_opt): (usize, Option<usize>) =
+                                match del.target {
+                                    TxRowKey::Staged(local_id) => {
                                         need_positions = true;
+                                        let Some(pos) = table_staged_pos
+                                            .get(&table)
+                                            .and_then(|m| m.get(&local_id).copied())
+                                        else {
+                                            continue;
+                                        };
+                                        (pos, None)
                                     }
-                                    committed.and_then(|c| c.rowid_unique(rid)).map(|orig_idx| {
+                                    TxRowKey::Committed(uid) => {
+                                        let comm = committed.ok_or_else(|| {
+                                            DbError::NotFound(format!(
+                                                "table '{table}' not found"
+                                            ))
+                                        })?;
+                                        let Some(orig_idx) = comm.uid_pos(uid) else {
+                                            // Target row was already concurrently deleted; skip
+                                            // so we never delete a different row sharing `_rowid`.
+                                            continue;
+                                        };
+                                        let cur_rid_opt = comm.table.rows[orig_idx]
+                                            .get("_rowid")
+                                            .and_then(|v| v.as_i64());
+                                        let rid_is_unique = cur_rid_opt.is_some_and(|r| {
+                                            r == del.orig_rid
+                                                && comm.rowid_unique(r) == Some(orig_idx)
+                                                && !table_ambiguous_rids
+                                                    .get(&table)
+                                                    .is_some_and(|s| s.contains(&r))
+                                                && !table_rowid_mutated_uids
+                                                    .get(&table)
+                                                    .is_some_and(|s| s.contains(&uid))
+                                        });
+                                        if !rid_is_unique {
+                                            need_positions = true;
+                                        }
                                         new_deleted_orig.push(orig_idx);
-                                        cur_pos_for_orig(deleted_orig_slice, orig_idx)
-                                    })
-                                }
-                            };
+                                        (
+                                            cur_pos_for_orig(deleted_orig_slice, orig_idx),
+                                            Some(orig_idx),
+                                        )
+                                    }
+                                };
                             if !pk_cols.is_empty() {
                                 if let Some(prev_pks) =
                                     tx_row_pks.remove(&(table.clone(), del.target))
                                 {
                                     dec_added(&mut added_pks, &table, &prev_pks);
-                                } else if !ignore_committed {
-                                    let orig_row = match del.target {
-                                        TxRowKey::CommittedRowid(rid) => committed
-                                            .and_then(|c| c.rowid_unique(rid))
-                                            .and_then(|i| {
-                                                committed.and_then(|c| c.table.rows.get(i))
-                                            }),
-                                        TxRowKey::CommittedPos(i) => {
-                                            committed.and_then(|c| c.table.rows.get(i))
-                                        }
-                                        TxRowKey::Staged(_) => None,
-                                    };
-                                    if let Some(orig) = orig_row {
-                                        let orig_pks = collect_pks(&pk_cols, orig);
-                                        inc_map(&mut removed_pks, &table, &orig_pks);
-                                    }
+                                } else if !ignore_committed
+                                    && let Some(orig) = orig_idx_opt
+                                        .and_then(|i| committed.and_then(|c| c.table.rows.get(i)))
+                                {
+                                    let orig_pks = collect_pks(&pk_cols, orig);
+                                    inc_map(&mut removed_pks, &table, &orig_pks);
                                 }
                             }
-                            if let Some(p) = resolved_pos {
-                                out_positions.push(p);
-                            }
+                            out_positions.push(resolved_pos);
                             out_rowids.push(del.orig_rid);
                         }
                         if !out_positions.is_empty() {
@@ -19027,17 +19096,14 @@ impl TrajectDb {
                                 .or_default()
                                 .extend(new_deleted_orig);
                         }
-                        let positions =
-                            if need_positions && out_positions.len() == out_rowids.len() {
-                                Some(out_positions)
-                            } else {
-                                None
-                            };
-                        finalized.push(UserTableDeltaOp::DeleteRows {
-                            table,
-                            rowids: out_rowids,
-                            positions,
-                        });
+                        if !out_rowids.is_empty() {
+                            let positions = need_positions.then_some(out_positions);
+                            finalized.push(UserTableDeltaOp::DeleteRows {
+                                table,
+                                rowids: out_rowids,
+                                positions,
+                            });
+                        }
                     }
                 }
             }
@@ -19289,47 +19355,36 @@ impl TrajectDb {
             if need_committed {
                 let _ = db.eval_lsm.ensure_user_table_cached(&key)?;
             }
-            let reserve_next = {
-                let DbInner {
-                    ref mut active_txs,
-                    ref eval_lsm,
-                    ..
-                } = *db;
-                let tx = active_txs
-                    .get_mut(session_id)
-                    .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
-                let committed = if need_committed {
-                    eval_lsm.get_cached_live_user_table(&key)
-                } else {
-                    None
-                };
-                if let Some(ov) = tx.overlays.get(&key) {
-                    if ov.is_dropped() {
-                        return Err(DbError::NotFound(format!("table '{name}' not found")));
-                    }
-                } else if committed.is_none() {
+            let DbInner {
+                ref mut active_txs,
+                ref eval_lsm,
+                ..
+            } = *db;
+            let tx = active_txs
+                .get_mut(session_id)
+                .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+            let committed = if need_committed {
+                eval_lsm.get_cached_live_user_table(&key)
+            } else {
+                None
+            };
+            if let Some(ov) = tx.overlays.get(&key) {
+                if ov.is_dropped() {
                     return Err(DbError::NotFound(format!("table '{name}' not found")));
                 }
-                if !rows.is_empty() {
-                    let ov = tx
-                        .overlays
-                        .entry(key.clone())
-                        .or_insert_with(StagedTableOverlay::new_for_existing);
-                    let (prepared, next_rowid) = ov.stage_insert(committed, name, rows)?;
-                    tx.deltas.push(TxDelta::InsertRows {
-                        table: key.clone(),
-                        rows: prepared,
-                        next_rowid,
-                    });
-                    Some(next_rowid)
-                } else {
-                    None
-                }
-            };
-            if need_committed
-                && let Some(next_rowid) = reserve_next
-            {
-                db.eval_lsm.reserve_user_table_next_rowid(&key, next_rowid);
+            } else if committed.is_none() {
+                return Err(DbError::NotFound(format!("table '{name}' not found")));
+            }
+            if !rows.is_empty() {
+                let ov = tx
+                    .overlays
+                    .entry(key.clone())
+                    .or_insert_with(StagedTableOverlay::new_for_existing);
+                let prepared = ov.stage_insert(committed, name, rows)?;
+                tx.deltas.push(TxDelta::InsertRows {
+                    table: key,
+                    rows: prepared,
+                });
             }
         } else {
             let (prepared, next_rowid) = {
@@ -19436,12 +19491,14 @@ impl TrajectDb {
             for (idx, row) in effective.rows.iter().enumerate() {
                 if let Some(mut next_row) = update_row(&state, row)? {
                     let orig_rid = row.get("_rowid").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let rowid_modified = next_row.get("_rowid") != row.get("_rowid");
                     if !next_row.contains_key("_rowid") {
                         next_row.insert("_rowid".into(), JsonValue::Int(orig_rid));
                     }
                     updates.push(TxUpdateEntry {
                         target: row_keys[idx],
                         orig_rid,
+                        rowid_modified,
                         row: next_row,
                     });
                 }
@@ -19653,12 +19710,15 @@ impl TrajectDb {
             .write()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let key = name.to_ascii_lowercase();
-        let before = load_effective_table_in(&db, session_id, &key)?
-            .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
+        let (before, before_keys) =
+            load_effective_table_with_keys_in(&mut db, session_id, &key)?
+                .ok_or_else(|| DbError::NotFound(format!("table '{name}' not found")))?;
         let mut after = before.clone();
         let affected = f(&mut after)?;
         // Compute minimal O(delta) operations by diffing schema and `_rowid` rows.
         let mut ops: Vec<UserTableDeltaOp> = Vec::new();
+        let mut tx_updates: Vec<TxUpdateEntry> = Vec::new();
+        let mut tx_deletes: Vec<TxDeleteEntry> = Vec::new();
         for col in &after.columns {
             if !before.columns.iter().any(|c| c.name == col.name) {
                 ops.push(UserTableDeltaOp::AlterAddColumn {
@@ -19670,11 +19730,11 @@ impl TrajectDb {
         if !before.rows.is_empty() && after.rows.is_empty() {
             ops.push(UserTableDeltaOp::TruncateTable { table: key.clone() });
         } else {
-            let mut before_by_rid: HashMap<i64, &BTreeMap<String, JsonValue>> =
+            let mut before_by_rid: HashMap<i64, (TxRowKey, &BTreeMap<String, JsonValue>)> =
                 HashMap::with_capacity(before.rows.len());
-            for row in &before.rows {
+            for (row, &row_key) in before.rows.iter().zip(before_keys.iter()) {
                 if let Some(rid) = row.get("_rowid").and_then(|v| v.as_i64()) {
-                    before_by_rid.insert(rid, row);
+                    before_by_rid.insert(rid, (row_key, row));
                 }
             }
             let mut seen_rids: HashSet<i64> = HashSet::with_capacity(after.rows.len());
@@ -19692,23 +19752,32 @@ impl TrajectDb {
                     }
                 };
                 seen_rids.insert(rid);
-                if let Some(&old) = before_by_rid.get(&rid) {
+                if let Some(&(row_key, old)) = before_by_rid.get(&rid) {
                     if old != &row {
+                        tx_updates.push(TxUpdateEntry {
+                            target: row_key,
+                            orig_rid: rid,
+                            rowid_modified: false,
+                            row: row.clone(),
+                        });
                         updated_rows.push((rid, row));
                     }
                 } else {
-                    if rid >= 0 {
-                        next_rid = next_rid.max((rid as u64).saturating_add(1));
-                    }
                     inserted_rows.push(row);
                 }
             }
-            let deleted_rowids: Vec<i64> = before
-                .rows
-                .iter()
-                .filter_map(|r| r.get("_rowid").and_then(|v| v.as_i64()))
-                .filter(|rid| !seen_rids.contains(rid))
-                .collect();
+            let mut deleted_rowids: Vec<i64> = Vec::new();
+            for (row, &row_key) in before.rows.iter().zip(before_keys.iter()) {
+                if let Some(rid) = row.get("_rowid").and_then(|v| v.as_i64())
+                    && !seen_rids.contains(&rid)
+                {
+                    deleted_rowids.push(rid);
+                    tx_deletes.push(TxDeleteEntry {
+                        target: row_key,
+                        orig_rid: rid,
+                    });
+                }
+            }
             if !deleted_rowids.is_empty() {
                 ops.push(UserTableDeltaOp::DeleteRows {
                     table: key.clone(),
@@ -19746,84 +19815,69 @@ impl TrajectDb {
                 if need_committed {
                     let _ = db.eval_lsm.ensure_user_table_cached(&key)?;
                 }
-                let reserve_next = {
-                    let DbInner {
-                        ref mut active_txs,
-                        ref eval_lsm,
-                        ..
-                    } = *db;
-                    let committed = if need_committed {
-                        eval_lsm.get_cached_live_user_table(&key)
-                    } else {
-                        None
-                    };
-                    let tx = active_txs
-                        .get_mut(session_id)
-                        .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
-                    let ov = tx
-                        .overlays
-                        .entry(key.clone())
-                        .or_insert_with(StagedTableOverlay::new_for_existing);
-                    let mut reserve_next: Option<u64> = None;
-                    for op in ops {
-                        match op {
-                            UserTableDeltaOp::AlterAddColumn { table, column } => {
-                                let _ = ov.stage_alter_add_column(
-                                    committed.map(|c| c.table.columns.as_slice()),
-                                    column.clone(),
-                                )?;
-                                tx.deltas.push(TxDelta::AlterAddColumn { table, column });
-                            }
-                            UserTableDeltaOp::TruncateTable { table } => {
-                                ov.stage_truncate();
-                                tx.deltas.push(TxDelta::TruncateTable { table });
-                            }
-                            UserTableDeltaOp::DeleteRows { table, rowids, .. } => {
-                                let entries: Vec<TxDeleteEntry> = rowids
-                                    .into_iter()
-                                    .map(|rid| TxDeleteEntry {
-                                        target: TxRowKey::CommittedRowid(rid),
-                                        orig_rid: rid,
-                                    })
-                                    .collect();
+                let DbInner {
+                    ref mut active_txs,
+                    ref eval_lsm,
+                    ..
+                } = *db;
+                let committed = if need_committed {
+                    eval_lsm.get_cached_live_user_table(&key)
+                } else {
+                    None
+                };
+                let tx = active_txs
+                    .get_mut(session_id)
+                    .ok_or_else(|| DbError::InvalidArgument("no active transaction".into()))?;
+                let ov = tx
+                    .overlays
+                    .entry(key.clone())
+                    .or_insert_with(StagedTableOverlay::new_for_existing);
+                let mut tx_deletes_opt = Some(tx_deletes);
+                let mut tx_updates_opt = Some(tx_updates);
+                for op in ops {
+                    match op {
+                        UserTableDeltaOp::AlterAddColumn { table, column } => {
+                            let _ = ov.stage_alter_add_column(
+                                committed.map(|c| c.table.columns.as_slice()),
+                                column.clone(),
+                            )?;
+                            tx.deltas.push(TxDelta::AlterAddColumn { table, column });
+                        }
+                        UserTableDeltaOp::TruncateTable { table } => {
+                            ov.stage_truncate();
+                            tx.deltas.push(TxDelta::TruncateTable { table });
+                        }
+                        UserTableDeltaOp::DeleteRows { table, .. } => {
+                            if let Some(entries) = tx_deletes_opt.take()
+                                && !entries.is_empty()
+                            {
                                 ov.stage_delete(committed, &entries);
                                 tx.deltas.push(TxDelta::DeleteRows {
                                     table,
                                     rows: entries,
                                 });
                             }
-                            UserTableDeltaOp::UpdateRows { table, rows, .. } => {
-                                let entries: Vec<TxUpdateEntry> = rows
-                                    .into_iter()
-                                    .map(|(rid, row)| TxUpdateEntry {
-                                        target: TxRowKey::CommittedRowid(rid),
-                                        orig_rid: rid,
-                                        row,
-                                    })
-                                    .collect();
+                        }
+                        UserTableDeltaOp::UpdateRows { table, .. } => {
+                            if let Some(entries) = tx_updates_opt.take()
+                                && !entries.is_empty()
+                            {
                                 ov.stage_update(committed, &entries);
                                 tx.deltas.push(TxDelta::UpdateRows {
                                     table,
                                     rows: entries,
                                 });
                             }
-                            UserTableDeltaOp::InsertRows { table, rows, .. } => {
-                                let (staged, next_rid) = ov.stage_insert(committed, name, rows)?;
-                                reserve_next =
-                                    Some(reserve_next.map_or(next_rid, |p| p.max(next_rid)));
-                                tx.deltas.push(TxDelta::InsertRows {
-                                    table,
-                                    rows: staged,
-                                    next_rowid: next_rid,
-                                });
-                            }
-                            _ => {}
                         }
+                        UserTableDeltaOp::InsertRows { table, rows, .. } => {
+                            let staged = ov.stage_insert(committed, name, rows)?;
+                            tx.deltas.push(TxDelta::InsertRows {
+                                table,
+                                rows: staged,
+                            });
+                        }
+                        _ => {}
                     }
-                    reserve_next
-                };
-                if need_committed && let Some(next_rid) = reserve_next {
-                    db.eval_lsm.reserve_user_table_next_rowid(&key, next_rid);
                 }
             } else {
                 let mut prev_ver = db.eval_lsm.next_user_table_version(&key)?;
@@ -19861,8 +19915,15 @@ impl TrajectDb {
             .collect();
         if let Some(tx) = db.active_txs.get(session_id) {
             for (k, ov) in &tx.overlays {
-                let committed = map.get(k);
-                match ov.materialize_over(committed) {
+                let effective = if ov.created_or_dropped.is_some() {
+                    ov.materialize_over_live(None)
+                } else if let Some(live) = db.eval_lsm.get_cached_live_user_table(k) {
+                    ov.materialize_over_live(Some(live))
+                } else {
+                    let live = map.get(k).cloned().map(LiveUserTable::from_user_table);
+                    ov.materialize_over_live(live.as_ref())
+                };
+                match effective {
                     Some(t) => {
                         map.insert(k.clone(), t);
                     }
@@ -30627,14 +30688,10 @@ pub(crate) fn load_effective_table_with_keys_in(
         return Ok(None);
     };
     let keys = live
-        .table
-        .rows
+        .row_uids
         .iter()
-        .enumerate()
-        .map(|(idx, row)| match row.get("_rowid").and_then(|v| v.as_i64()) {
-            Some(rid) if live.rowid_unique(rid).is_some() => TxRowKey::CommittedRowid(rid),
-            _ => TxRowKey::CommittedPos(idx),
-        })
+        .copied()
+        .map(TxRowKey::Committed)
         .collect();
     Ok(Some((live.table.clone(), keys)))
 }
@@ -30651,10 +30708,14 @@ pub(crate) fn load_effective_table_in(
             return Ok(None);
         }
         if ov.created_or_dropped.is_some() {
-            return Ok(ov.materialize_over(None));
+            return Ok(ov.materialize_over_live(None));
+        }
+        if let Some(live) = db.eval_lsm.get_cached_live_user_table(key) {
+            return Ok(ov.materialize_over_live(Some(live)));
         }
         let committed = db.eval_lsm.get_user_table(key)?;
-        return Ok(ov.materialize_over(committed.as_ref()));
+        let live = committed.map(LiveUserTable::from_user_table);
+        return Ok(ov.materialize_over_live(live.as_ref()));
     }
     db.eval_lsm.get_user_table(key)
 }
