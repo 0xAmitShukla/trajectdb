@@ -16328,6 +16328,9 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
+        let is_replicated =
+            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        self.ensure_no_wan_peers_for_erasure("DELETE USER", is_replicated)?;
         self.require_audit_intent(None, "gdpr.delete")?;
         self.sync_secondary_indexes();
         let _s3_pub = self
@@ -16341,8 +16344,6 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
-        let is_replicated =
-            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         if db.columnar.has_pending_cold() {
             let msg = "cannot complete GDPR purge while cold segment(s) are detached; attach cold object store first".to_string();
             return Err(if is_replicated {
@@ -17070,9 +17071,12 @@ impl TrajectDb {
         trace_id: &TraceId,
         qctx: Option<&crate::query::executor::QueryExecutionContext>,
     ) -> Result<JsonValue> {
+        let is_replicated =
+            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         let labels = audit::AuditLabels::current(None, None);
         let result = self
-            .require_audit_intent(None, "trace.purge")
+            .ensure_no_wan_peers_for_erasure("PURGE TRACE", is_replicated)
+            .and_then(|()| self.require_audit_intent(None, "trace.purge"))
             .and_then(|()| self.purge_trace_except_with_ctx(trace_id, None, qctx));
         let action = if in_replicated_apply() {
             "trace.purge.apply"
@@ -17093,6 +17097,11 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
+        let is_replicated =
+            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        if snapshot_keys.is_none() {
+            self.ensure_no_wan_peers_for_erasure("PURGE TRACE", is_replicated)?;
+        }
         self.sync_secondary_indexes();
         let _s3_pub = self
             .s3_publish_lock
@@ -17105,8 +17114,6 @@ impl TrajectDb {
         if let Some(qc) = qctx {
             qc.check()?;
         }
-        let is_replicated =
-            in_replicated_apply() || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
         if db.columnar.has_pending_cold() {
             let msg = "cannot complete trace purge while cold segment(s) are detached; attach cold object store first".to_string();
             return Err(if is_replicated {
@@ -41283,6 +41290,34 @@ impl TrajectDb {
     /// Return the currently attached [`WanReplicationMesh`], if WAN replication is active.
     pub fn attached_wan_mesh(&self) -> Option<Arc<WanReplicationMesh>> {
         self.wan_mesh.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Fail closed for GDPR erasure statements when outbound WAN peers are configured,
+    /// because erasure records are not shipped to WAN peers. Returns `DbError::Storage`
+    /// during replicated apply so a replica halts rather than skipping the erasure.
+    pub(crate) fn ensure_no_wan_peers_for_erasure(
+        &self,
+        op: &str,
+        is_replicated: bool,
+    ) -> Result<()> {
+        let mesh = self
+            .wan_mesh
+            .read()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?
+            .clone();
+        if let Some(mesh) = mesh
+            && mesh.has_peers()
+        {
+            let msg = format!(
+                "{op} refused while WAN peers are configured: GDPR erasure is not replicated to WAN peers"
+            );
+            return Err(if is_replicated {
+                DbError::Storage(msg)
+            } else {
+                DbError::InvalidArgument(msg)
+            });
+        }
+        Ok(())
     }
 
     pub fn geo_replication_status(&self) -> Result<JsonValue> {

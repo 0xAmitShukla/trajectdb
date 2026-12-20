@@ -4404,6 +4404,14 @@ impl WanReplicationStream {
         self.require_hmac
     }
 
+    /// Return `true` when at least one outbound WAN peer is registered on this stream.
+    pub fn has_peers(&self) -> bool {
+        self.state
+            .lock()
+            .map(|st| !st.peers.is_empty())
+            .unwrap_or(true)
+    }
+
     /// Register a remote peer region for residency-filtered outbound WAN shipping.
     ///
     /// With a durable outbound log, a peer that has a persisted cursor resumes from it: its
@@ -6653,6 +6661,12 @@ impl WanReplicationMesh {
 
     pub fn stream(&self) -> &Arc<WanReplicationStream> {
         &self.stream
+    }
+
+    /// Return `true` when at least one outbound WAN peer is configured on this mesh.
+    pub fn has_peers(&self) -> bool {
+        let mesh_peers = self.peers.read().map(|p| !p.is_empty()).unwrap_or(true);
+        mesh_peers || self.stream.has_peers()
     }
 
     /// Add a remote active-active peer region endpoint.
@@ -9451,6 +9465,90 @@ mod tests {
             ROUNDS,
             "every stateless append is queued for the peer, and no peer record is queued back"
         );
+        drop(mesh);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gdpr_delete_and_purge_fail_closed_when_wan_peers_configured() {
+        let dir = tra85_dir("gdpr_wan_fail_closed");
+        let db = Arc::new(TrajectDb::open(crate::DbConfig::new(&dir)).unwrap());
+        let us = RegionId::new("us-east-1").unwrap();
+        let eu = RegionId::new("eu-west-1").unwrap();
+        let mesh = Arc::new(
+            WanReplicationMesh::start(
+                "127.0.0.1:0",
+                Arc::clone(&db),
+                tra85_registry(&us, &eu),
+                WanStreamConfig::new(us.clone()),
+                WanAuthConfig::default(),
+            )
+            .unwrap(),
+        );
+        db.attach_wan_mesh(Arc::clone(&mesh)).unwrap();
+        assert!(!mesh.has_peers());
+
+        // With a WAN mesh attached but zero peers configured, erasures succeed unchanged.
+        let mut alice_trace_span = tra85_span(1, false);
+        alice_trace_span.user_id = "alice".into();
+        let alice_tid = alice_trace_span.trace_id;
+        db.ingest_spans(vec![alice_trace_span]).unwrap();
+        db.purge_trace(&alice_tid).unwrap();
+        assert!(db.get_trace_spans_hydrated(&alice_tid).unwrap().is_empty());
+
+        let mut alice_user_span = tra85_span(1, false);
+        alice_user_span.user_id = "alice".into();
+        let alice_user_tid = alice_user_span.trace_id;
+        db.ingest_spans(vec![alice_user_span]).unwrap();
+        db.delete_user_data("alice").unwrap();
+        assert!(
+            db.get_trace_spans_hydrated(&alice_user_tid)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Once a WAN peer is configured, GDPR erasures fail closed with HTTP 400 and leave data intact.
+        let mut bob_span = tra85_span(1, false);
+        bob_span.user_id = "bob".into();
+        let bob_tid = bob_span.trace_id;
+        let bob_tid_hex = bob_tid.to_hex();
+        db.ingest_spans(vec![bob_span]).unwrap();
+        mesh.add_peer(eu.clone(), "127.0.0.1:9", WanAuthConfig::default())
+            .unwrap();
+        assert!(mesh.has_peers());
+
+        let assert_refused = |err: DbError| {
+            assert!(
+                matches!(err, DbError::InvalidArgument(_)),
+                "expected InvalidArgument, got {err:?}"
+            );
+            assert_eq!(err.http_status(), 400);
+            let msg = err.to_string();
+            assert!(
+                msg.contains("not replicated to WAN peers"),
+                "expected clear WAN replication refusal message, got: {msg}"
+            );
+        };
+
+        assert_refused(db.delete_user_data("bob").unwrap_err());
+        assert_refused(db.purge_trace(&bob_tid).unwrap_err());
+        assert_refused(db.query("DELETE USER 'bob'").unwrap_err());
+        assert_refused(
+            db.query(&format!("PURGE TRACE '{bob_tid_hex}'"))
+                .unwrap_err(),
+        );
+        assert_eq!(
+            db.get_trace_spans_hydrated(&bob_tid).unwrap().len(),
+            1,
+            "refused erasures must leave the user's spans intact"
+        );
+
+        // Snapshot reconciliation (`snapshot_keys = Some(...)`) is not blocked.
+        db.purge_trace_except(&bob_tid, Some(&HashSet::new()))
+            .unwrap();
+        assert!(db.get_trace_spans_hydrated(&bob_tid).unwrap().is_empty());
+
         drop(mesh);
         drop(db);
         let _ = fs::remove_dir_all(&dir);
