@@ -17770,6 +17770,19 @@ impl TrajectDb {
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         self.require_audit_intent(Some(actor), "kms.rotate")?;
+        if mgr.has_external_keyring()? {
+            let _ = self.audit_logger.log_event(
+                actor,
+                "admin",
+                "*",
+                "kms.rotate",
+                "static_key_ring_configured",
+                "deny",
+            );
+            return Err(DbError::InvalidArgument(
+                "KMS key rotation is not supported when a static key ring (--kms-key-file, --kms-key-env, or TRAJECTDB_KMS_KEYS) is configured; use two-stage static ring rotation instead".into(),
+            ));
+        }
         let report = mgr.rotate_active_key()?;
         self.tde_required.store(true, Ordering::Release);
         self.sync_stateless_kms_state()?;

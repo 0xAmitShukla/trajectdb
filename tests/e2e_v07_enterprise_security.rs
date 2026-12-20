@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use trajectdb::codec::base64::{base64_decode, base64_encode};
 use trajectdb::codec::json::{self, JsonValue};
-use trajectdb::crypto::aead::{decrypt_aead, derive_key_from_secret, encrypt_aead_with_kid};
+use trajectdb::crypto::aead::{decrypt_aead, derive_key_from_secret, encrypt_aead_with_kid, KeyRing};
 use trajectdb::crypto::tls::{connect_tls_client, TlsClientConfig, TlsServerConfig};
 use trajectdb::engine::{DbConfig, TrajectDb};
 use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
@@ -1466,5 +1466,229 @@ fn test_5_audit_p0_p1_security_and_buffered_audit_regressions() {
     assert!(verify_rep.total_entries >= 20);
 
     srv.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_static_key_file_plus_local_provider_refuses_kms_rotate_and_preserves_restart() {
+    let dir = temp_dir("kms_static_and_provider");
+    let key_file = dir.join("kms-keys");
+    fs::write(&key_file, "11".repeat(32)).unwrap();
+
+    // 1. Node opened with BOTH a static key file and a local KMS provider must refuse live
+    //    envelope rotation, leaving envelopes.json, active_kid, and SHOW ENCRYPTION STATUS
+    //    unchanged while auditing a "deny" event and keeping all rows readable across restarts.
+    let combo_dir = dir.join("combo_db");
+    let env_path = combo_dir.join("kms").join("envelopes.json");
+    let t1 = TraceId::new_random();
+    let t2 = TraceId::new_random();
+    {
+        let mut cfg = DbConfig::new(&combo_dir);
+        cfg.api_keys = vec!["admin_combo_key".into()];
+        cfg.key_ring = Some(KeyRing::from_file(&key_file).unwrap());
+        cfg.kms_provider = Some(Arc::new(LocalKmsProvider::from_secret(
+            "local-static-combo-secret",
+        )));
+        cfg.kms_key_id = Some("trajectdb-combo".into());
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.ingest_span(Span {
+            trace_id: t1,
+            span_id: SpanId::new_random(),
+            user_id: "combo_user".into(),
+            name: "span_before_refused_rotate".into(),
+            kind: SpanKind::Llm,
+            start_ns: 1_740_200_000_000_000_000,
+            end_ns: 1_740_200_000_100_000_000,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        let envelopes_before = fs::read(&env_path).unwrap();
+        let mgr_kid_before = db
+            .kms_envelope_manager()
+            .expect("KMS manager attached")
+            .active_kid()
+            .unwrap();
+        assert_eq!(mgr_kid_before, 1);
+        let status_before = db.query("SHOW ENCRYPTION STATUS").unwrap().rows;
+
+        let srv =
+            spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+        let (st, rot_body) = http_req(
+            &srv.addr,
+            "POST",
+            "/api/v1/security/kms/rotate",
+            &[("X-Api-Key", "admin_combo_key")],
+            b"{}",
+        );
+        assert!(
+            (400..500).contains(&st),
+            "expected 4xx when rotating with static key ring + provider, got {st}: {}",
+            String::from_utf8_lossy(&rot_body)
+        );
+
+        assert_eq!(
+            fs::read(&env_path).unwrap(),
+            envelopes_before,
+            "kms/envelopes.json must remain byte-for-byte unchanged after refused rotation"
+        );
+        assert_eq!(
+            db.kms_envelope_manager().unwrap().active_kid().unwrap(),
+            mgr_kid_before,
+            "in-memory KMS active_kid must remain unchanged after refused rotation"
+        );
+        assert_eq!(
+            db.query("SHOW ENCRYPTION STATUS").unwrap().rows,
+            status_before,
+            "SHOW ENCRYPTION STATUS must remain unchanged after refused rotation"
+        );
+
+        let (audit_st, audit_bytes) = http_req(
+            &srv.addr,
+            "GET",
+            "/api/v1/audit/logs?limit=100&format=json",
+            &[("X-Api-Key", "admin_combo_key")],
+            &[],
+        );
+        assert_eq!(audit_st, 200);
+        let audit_doc = json::parse(std::str::from_utf8(&audit_bytes).unwrap()).unwrap();
+        let entries = audit_doc.get("entries").and_then(|v| v.as_array()).unwrap();
+        let saw_deny = entries.iter().any(|e| {
+            e.get("action").and_then(|v| v.as_str()) == Some("kms.rotate")
+                && e.get("outcome").and_then(|v| v.as_str()) == Some("deny")
+                && e.get("resource").and_then(|v| v.as_str()) == Some("static_key_ring_configured")
+        });
+        assert!(
+            saw_deny,
+            "expected kms.rotate deny audit event for static key ring: {entries:?}"
+        );
+
+        srv.stop();
+
+        db.ingest_span(Span {
+            trace_id: t2,
+            span_id: SpanId::new_random(),
+            user_id: "combo_user".into(),
+            name: "span_after_refused_rotate".into(),
+            kind: SpanKind::Llm,
+            start_ns: 1_740_200_001_000_000_000,
+            end_ns: 1_740_200_001_100_000_000,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    // Reopen with BOTH static key file and local provider -> all acked rows readable.
+    {
+        let mut cfg = DbConfig::new(&combo_dir);
+        cfg.key_ring = Some(KeyRing::from_file(&key_file).unwrap());
+        cfg.kms_provider = Some(Arc::new(LocalKmsProvider::from_secret(
+            "local-static-combo-secret",
+        )));
+        cfg.kms_key_id = Some("trajectdb-combo".into());
+        let db = TrajectDb::open(cfg).unwrap();
+        let qr = db
+            .query("SELECT name FROM spans ORDER BY start_ns ASC")
+            .unwrap();
+        assert_eq!(qr.rows.len(), 2);
+        assert_eq!(qr.rows[0][0].as_str(), Some("span_before_refused_rotate"));
+        assert_eq!(qr.rows[1][0].as_str(), Some("span_after_refused_rotate"));
+    }
+
+    // Reopen with static key file only -> all acked rows readable.
+    {
+        let mut cfg = DbConfig::new(&combo_dir);
+        cfg.key_ring = Some(KeyRing::from_file(&key_file).unwrap());
+        let db = TrajectDb::open(cfg).unwrap();
+        let qr = db
+            .query("SELECT name FROM spans ORDER BY start_ns ASC")
+            .unwrap();
+        assert_eq!(qr.rows.len(), 2);
+        assert_eq!(qr.rows[0][0].as_str(), Some("span_before_refused_rotate"));
+        assert_eq!(qr.rows[1][0].as_str(), Some("span_after_refused_rotate"));
+    }
+
+    // 2. Provider-only node still rotates cleanly (kid=1 -> kid=2) and restarts cleanly.
+    let provider_dir = dir.join("provider_only_db");
+    let p1 = TraceId::new_random();
+    let p2 = TraceId::new_random();
+    {
+        let mut cfg = DbConfig::new(&provider_dir);
+        cfg.api_keys = vec!["admin_provider_key".into()];
+        cfg.kms_provider = Some(Arc::new(LocalKmsProvider::from_secret(
+            "local-provider-only-secret",
+        )));
+        cfg.kms_key_id = Some("trajectdb-provider-only".into());
+        let db = TrajectDb::open(cfg).unwrap();
+
+        db.ingest_span(Span {
+            trace_id: p1,
+            span_id: SpanId::new_random(),
+            user_id: "provider_user".into(),
+            name: "provider_span_kid1".into(),
+            kind: SpanKind::Llm,
+            start_ns: 1_740_300_000_000_000_000,
+            end_ns: 1_740_300_000_100_000_000,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+
+        let srv =
+            spawn_server_with_config(db.clone(), HttpServerConfig::new("127.0.0.1:0")).unwrap();
+        let (st, rot_body) = http_req(
+            &srv.addr,
+            "POST",
+            "/api/v1/security/kms/rotate",
+            &[("X-Api-Key", "admin_provider_key")],
+            b"{}",
+        );
+        assert_eq!(
+            st,
+            200,
+            "provider-only KMS rotate must succeed: {}",
+            String::from_utf8_lossy(&rot_body)
+        );
+        let rv = json::parse(std::str::from_utf8(&rot_body).unwrap()).unwrap();
+        assert_eq!(rv.get("old_kid").and_then(|x| x.as_i64()), Some(1));
+        assert_eq!(rv.get("new_kid").and_then(|x| x.as_i64()), Some(2));
+        srv.stop();
+
+        db.ingest_span(Span {
+            trace_id: p2,
+            span_id: SpanId::new_random(),
+            user_id: "provider_user".into(),
+            name: "provider_span_kid2".into(),
+            kind: SpanKind::Llm,
+            start_ns: 1_740_300_001_000_000_000,
+            end_ns: 1_740_300_001_100_000_000,
+            status: SpanStatus::Ok,
+            ..Span::default()
+        })
+        .unwrap();
+        db.flush().unwrap();
+    }
+
+    {
+        let mut cfg = DbConfig::new(&provider_dir);
+        cfg.kms_provider = Some(Arc::new(LocalKmsProvider::from_secret(
+            "local-provider-only-secret",
+        )));
+        cfg.kms_key_id = Some("trajectdb-provider-only".into());
+        let db = TrajectDb::open(cfg).unwrap();
+        let qr = db
+            .query("SELECT name FROM spans ORDER BY start_ns ASC")
+            .unwrap();
+        assert_eq!(qr.rows.len(), 2);
+        assert_eq!(qr.rows[0][0].as_str(), Some("provider_span_kid1"));
+        assert_eq!(qr.rows[1][0].as_str(), Some("provider_span_kid2"));
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }
