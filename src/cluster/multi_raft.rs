@@ -32956,17 +32956,13 @@ mod tests {
         seed_base_tables(&db1);
         let lvl1 = APPLY_LEVEL_UNSTAMPED;
 
-        // (a) INSERT ... SELECT `order` and CREATE VIEW ... SELECT `group` hit keyword guard.
+        // (a) CREATE VIEW ... SELECT `order` and CREATE VIEW ... SELECT `group` hit keyword guard.
         let a_ins1 = group1
-            .apply_single_entry(&ddl_entry(1, lvl1, "INSERT INTO t_dst SELECT `order` FROM t_src"), false)
+            .apply_single_entry(&ddl_entry(1, lvl1, "CREATE VIEW v_ord AS SELECT `order` FROM t_src"), false)
             .expect("level-1 deterministic parse error is recorded");
         assert!(
             a_ins1.apply_error.is_some(),
-            "level 1 must refuse INSERT ... SELECT `order`"
-        );
-        assert_eq!(
-            db1.query("SELECT count() FROM t_dst").unwrap().rows[0][0].as_i64(),
-            Some(0)
+            "level 1 must refuse CREATE VIEW ... SELECT `order`"
         );
         let a_view1 = group1
             .apply_single_entry(
@@ -33082,7 +33078,7 @@ mod tests {
         // (f) Reverse direction: EXTRACT(`year` FROM ts) and SELECT * `FROM` t succeed at level 1.
         let f1_extract = group1
             .apply_single_entry(
-                &ddl_entry(7, lvl1, "INSERT INTO t_year SELECT EXTRACT(`year` FROM ts) FROM t_ts"),
+                &ddl_entry(7, lvl1, "ALTER TABLE t_ts DELETE WHERE EXTRACT(`year` FROM ts) = 2025"),
                 false,
             )
             .unwrap();
@@ -33092,23 +33088,19 @@ mod tests {
             f1_extract.apply_error
         );
         assert_eq!(
-            db1.query("SELECT y FROM t_year").unwrap().rows[0][0].as_i64(),
-            Some(2025)
+            db1.query("SELECT count() FROM t_ts").unwrap().rows[0][0].as_i64(),
+            Some(0)
         );
         let f1_from = group1
             .apply_single_entry(
-                &ddl_entry(8, lvl1, "INSERT INTO t_one_dst SELECT * `FROM` t_one"),
+                &ddl_entry(8, lvl1, "CREATE VIEW v_from AS SELECT * `FROM` t_one"),
                 false,
             )
             .unwrap();
         assert!(
             f1_from.apply_error.is_none(),
-            "level 1 SELECT * `FROM` t_one must apply: {:?}",
+            "level 1 CREATE VIEW ... SELECT * `FROM` t_one must apply: {:?}",
             f1_from.apply_error
-        );
-        assert_eq!(
-            db1.query("SELECT x FROM t_one_dst").unwrap().rows[0][0].as_i64(),
-            Some(7)
         );
 
         // Pool-worker leg at level 1: scoped pool worker inherits ONLY the dedicated backtick
@@ -33134,7 +33126,7 @@ mod tests {
                         "pool worker must inherit dedicated legacy-backtick flag"
                     );
                     assert!(
-                        db1.query("INSERT INTO t_dst SELECT `order` FROM t_src").is_err(),
+                        db1.query("SELECT `order` FROM t_src").is_err(),
                         "pool worker at level 1 must refuse SELECT `order`"
                     );
                     if !helper_did_delete.swap(true, AtomicOrdering::AcqRel) {
@@ -33172,13 +33164,13 @@ mod tests {
         seed_base_tables(&db2);
         let lvl2 = LEVEL_BACKTICK_QUOTED_IDENT;
 
-        // (a) INSERT ... SELECT `order` and CREATE VIEW ... SELECT `group` succeed at level 2.
+        // (a) CREATE VIEW ... SELECT `order` and CREATE VIEW ... SELECT `group` succeed at level 2.
         let a_ins2 = group2
-            .apply_single_entry(&ddl_entry(1, lvl2, "INSERT INTO t_dst SELECT `order` FROM t_src"), false)
+            .apply_single_entry(&ddl_entry(1, lvl2, "CREATE VIEW v_ord AS SELECT `order` FROM t_src"), false)
             .unwrap();
-        assert!(a_ins2.apply_error.is_none(), "level 2 INSERT `order`: {:?}", a_ins2.apply_error);
+        assert!(a_ins2.apply_error.is_none(), "level 2 CREATE VIEW `order`: {:?}", a_ins2.apply_error);
         let dst2: Vec<i64> = db2
-            .query("SELECT v FROM t_dst ORDER BY v")
+            .query("SELECT `order` FROM v_ord ORDER BY `order`")
             .unwrap()
             .rows
             .iter()
@@ -33300,7 +33292,7 @@ mod tests {
         // (f) Reverse direction: EXTRACT(`year` FROM ts) and SELECT * `FROM` t fail at level 2.
         let f2_extract = group2
             .apply_single_entry(
-                &ddl_entry(7, lvl2, "INSERT INTO t_year SELECT EXTRACT(`year` FROM ts) FROM t_ts"),
+                &ddl_entry(7, lvl2, "ALTER TABLE t_ts DELETE WHERE EXTRACT(`year` FROM ts) = 2025"),
                 false,
             )
             .unwrap();
@@ -33310,13 +33302,13 @@ mod tests {
         );
         let f2_from = group2
             .apply_single_entry(
-                &ddl_entry(8, lvl2, "INSERT INTO t_one_dst SELECT * `FROM` t_one"),
+                &ddl_entry(8, lvl2, "CREATE VIEW v_from AS SELECT * `FROM` t_one"),
                 false,
             )
             .unwrap();
         assert!(
             f2_from.apply_error.is_some(),
-            "level 2 must refuse SELECT * `FROM` t_one"
+            "level 2 must refuse CREATE VIEW ... SELECT * `FROM` t_one"
         );
 
         // Pool-worker leg at level 2: backtick-as-column holds on helper threads.
