@@ -1475,7 +1475,7 @@ fn apply_index_work_items(idx: &mut SecondaryIndexes, items: Vec<IndexWorkItem>)
 struct PendingStatelessPurge {
     record_type: WalRecordType,
     dataset_payloads: Vec<Vec<u8>>,
-    v4_payload: Vec<u8>,
+    wal_payload: Vec<u8>,
 }
 
 pub(crate) struct DbInner {
@@ -4823,11 +4823,12 @@ impl TrajectDb {
                         columnar.verify_pending_legacy_segments_before_replay()?;
                     }
                     let ver = purge.floor.unwrap_or_else(now_unix_nanos);
-                    // Legacy V1/V2 records and `dev`/level-1 V3 records preserve exact `dev`
-                    // semantics. Only a self-contained `V4\0\xFF` frame enables level-2 semantics.
+                    // Legacy V1/V2 records and `dev`/level-1 V3 records (containing only legacy
+                    // namespaces) preserve exact `dev` semantics. A V3 record carrying extended
+                    // tombstones (`3:`, `4:`, `6:`, `8:`, `9:`) enables level-2 semantics.
                     let purge_target = PurgeTarget::legacy_user(uid);
                     let include_trace_linked =
-                        purge.is_v4 && purge.include_trace_linked && purge.plan.is_some() && !uid.is_empty();
+                        purge.include_trace_linked && purge.plan.is_some() && !uid.is_empty();
                     let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
                     let mut ext_to_apply = Vec::new();
                     let mut has_checkpoint_ext = false;
@@ -4916,8 +4917,7 @@ impl TrajectDb {
                     }
                     let (tid, _) = TraceId::parse_lossless(purge.target);
                     if !tid.is_zero() {
-                        let include_trace_linked = purge.is_v4
-                            && purge.include_trace_linked
+                        let include_trace_linked = purge.include_trace_linked
                             && purge.plan.is_some()
                             && purge.floor != Some(0);
                         let purge_target = if include_trace_linked {
@@ -5010,10 +5010,19 @@ impl TrajectDb {
                             &keys,
                             Some((&eval_latest_writes, entry.lsn)),
                         )?;
-                        let has_checkpoint_ext = keys.iter().any(|(k, _)| k.starts_with("4:"));
-                        eval_lsm.apply_purge(keys)?;
-                        if has_checkpoint_ext {
-                            eval_lsm.flush()?;
+                        let mut filtered = Vec::new();
+                        let mut has_checkpoint_ext = false;
+                        for (k, v) in keys {
+                            if !eval_latest_writes.get(&k).is_some_and(|&lsn| lsn > entry.lsn) {
+                                has_checkpoint_ext |= k.starts_with("4:");
+                                filtered.push((k, v));
+                            }
+                        }
+                        if !filtered.is_empty() {
+                            eval_lsm.apply_purge(filtered)?;
+                            if has_checkpoint_ext {
+                                eval_lsm.flush()?;
+                            }
                         }
                     }
                 }
@@ -16431,12 +16440,11 @@ impl TrajectDb {
                     let ds = DatasetSnapshot::decode_bin(payload)?;
                     db.eval_lsm.put_dataset(&ds)?;
                 }
-                let Some(mut purge) = decode_gdpr_wal_payload(&item.v4_payload)? else {
+                let Some(mut purge) = decode_gdpr_wal_payload(&item.wal_payload)? else {
                     return Ok(());
                 };
                 let ver = purge.floor.unwrap_or_else(now_unix_nanos);
-                let include_trace_linked =
-                    purge.is_v4 && purge.include_trace_linked && purge.plan.is_some();
+                let include_trace_linked = purge.include_trace_linked && purge.plan.is_some();
                 let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
                 if !ext_tombstones.is_empty() {
                     merkle_purge::queue_extended_blobs_for_keys(
@@ -16591,7 +16599,7 @@ impl TrajectDb {
             && score_bound == 0
         {
             // Legacy fast path below `LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE` (and legacy empty-user
-            // erasure-ledger replay): byte-for-byte `dev` V3 WAL without `V4\0\xFF`.
+            // erasure-ledger replay): byte-for-byte `dev` V3 WAL.
             let purge_target = PurgeTarget::legacy_user(user_id);
             let eval_plan = db.eval_lsm.plan_purge_with_scope(
                 &purge_target,
@@ -16713,9 +16721,8 @@ impl TrajectDb {
             } else {
                 (Vec::new(), Vec::new())
             };
-            let (mut v3_tombstones, mut ext_tombstones) =
-                split_v3_and_extended_tombstones(&eval_plan.tombstones);
-            v3_tombstones.extend(score_tombstones.iter().cloned());
+            let mut logged_tombstones = eval_plan.tombstones.clone();
+            logged_tombstones.extend(score_tombstones.iter().cloned());
             let mut has_checkpoint_ext = false;
             if include_trace_linked {
                 let extra_links = merkle_links
@@ -16733,7 +16740,7 @@ impl TrajectDb {
                     extra_links,
                 )?;
                 has_checkpoint_ext = !cp_tombstones.is_empty();
-                ext_tombstones.extend(cp_tombstones);
+                logged_tombstones.extend(cp_tombstones);
             }
             let rewritten_datasets = db
                 .eval_lsm
@@ -16742,43 +16749,26 @@ impl TrajectDb {
                 .iter()
                 .map(DatasetSnapshot::encode_bin)
                 .collect();
-            let wal_payload = encode_gdpr_wal_payload(ver, user_id, &v3_tombstones)?;
-            // Emit a self-contained `V4\0\xFF` `GdprPurgeUser` frame carrying the durable level-2
-            // marker and all extended tombstones (including remote-span checkpoints) ahead of the
-            // `dev`-compatible `V3\0` frame. Never emit `RebalancePruneAux` (record type 36), which
-            // v1.12.0 does not define.
-            let v4_wal_payload = if include_trace_linked {
-                Some(encode_gdpr_v4_wal_payload(
-                    ver,
-                    user_id,
-                    true,
-                    &v3_tombstones,
-                    &ext_tombstones,
-                )?)
-            } else {
-                None
-            };
+            let wal_payload = encode_gdpr_wal_payload(ver, user_id, &logged_tombstones)?;
             self.begin_span_view_rebuild(&db)?;
             // Commit all WAL frames in ONE atomic write+sync ordered
-            // `[DatasetSnapshot*?, GdprPurgeUser(V4)?, GdprPurgeUser(V3)]` BEFORE any destructive
-            // remote S3 rewrite or local mutation.
+            // `[DatasetSnapshot*?, GdprPurgeUser(V3)]` BEFORE any destructive remote S3 rewrite
+            // or local mutation. When `include_trace_linked` is false (level 1), `logged_tombstones`
+            // holds only legacy V3 namespaces (`dev`-identical bytes). When extended tombstones are
+            // present, carrying them in the single `V3\0` record avoids unknown record types on
+            // v1.12.0 while failing closed on `dev` WAL followers rather than silently dropping them.
             let mut wal_records: Vec<(WalRecordType, &[u8])> =
-                Vec::with_capacity(1 + usize::from(v4_wal_payload.is_some()) + dataset_payloads.len());
+                Vec::with_capacity(1 + dataset_payloads.len());
             for payload in &dataset_payloads {
                 wal_records.push((WalRecordType::DatasetSnapshot, payload.as_slice()));
             }
-            if let Some(ref v4_payload) = v4_wal_payload {
-                wal_records.push((WalRecordType::GdprPurgeUser, v4_payload.as_slice()));
-            }
             wal_records.push((WalRecordType::GdprPurgeUser, wal_payload.as_slice()));
             let (_, purge_lsn) = db.wal.append_records_atomic(&wal_records, true)?;
-            if self.is_stateless_s3()
-                && let Some(v4_payload) = v4_wal_payload
-            {
+            if self.is_stateless_s3() && include_trace_linked {
                 db.pending_stateless_purges.push(PendingStatelessPurge {
                     record_type: WalRecordType::GdprPurgeUser,
                     dataset_payloads: dataset_payloads.clone(),
-                    v4_payload,
+                    wal_payload,
                 });
             }
             db.columnar.record_tape_user_purge(user_id, purge_lsn)?;
@@ -16826,8 +16816,9 @@ impl TrajectDb {
             })?;
         let seg_removed = seg_removed + remote_removed;
 
+        let has_dataset_rewrites = !eval_plan.dataset_rewrites.is_empty();
         lsm_deleted += db.eval_lsm.apply_purge_plan(eval_plan)?;
-        if include_trace_linked && (lsm_deleted > 0 || has_checkpoint_ext) {
+        if include_trace_linked && (lsm_deleted > 0 || has_checkpoint_ext || has_dataset_rewrites) {
             db.eval_lsm.flush()?;
         }
         if self.is_stateless_s3() {
@@ -17541,8 +17532,7 @@ impl TrajectDb {
                 .tombstones
                 .iter()
                 .any(|(key, _)| key.starts_with(crate::storage::eval_lsm::SCORE_NS_PREFIX));
-        let (v3_tombstones, mut ext_tombstones) =
-            split_v3_and_extended_tombstones(&eval_plan.tombstones);
+        let mut logged_tombstones = eval_plan.tombstones.clone();
         let mut has_checkpoint_ext = false;
         if include_trace_linked {
             let cp_tombstones = merkle_purge::plan_checkpoint_tombstones(
@@ -17554,7 +17544,7 @@ impl TrajectDb {
                 None,
             )?;
             has_checkpoint_ext = !cp_tombstones.is_empty();
-            ext_tombstones.extend(cp_tombstones);
+            logged_tombstones.extend(cp_tombstones);
         }
         let rewritten_datasets = db
             .eval_lsm
@@ -17563,41 +17553,23 @@ impl TrajectDb {
             .iter()
             .map(DatasetSnapshot::encode_bin)
             .collect();
-        let wal_payload = encode_gdpr_wal_payload(ver, &hex, &v3_tombstones)?;
-        let v4_wal_payload = if include_trace_linked
-            && (snapshot_keys.is_none() || !ext_tombstones.is_empty())
-        {
-            Some(encode_gdpr_v4_wal_payload(
-                ver,
-                &hex,
-                true,
-                &v3_tombstones,
-                &ext_tombstones,
-            )?)
-        } else {
-            None
-        };
+        let wal_payload = encode_gdpr_wal_payload(ver, &hex, &logged_tombstones)?;
         let retry = self.mv_catalog.span_rebuild_pending();
         self.begin_span_view_rebuild(&db)?;
         let mut wal_records: Vec<(WalRecordType, &[u8])> =
-            Vec::with_capacity(1 + usize::from(v4_wal_payload.is_some()) + dataset_payloads.len());
+            Vec::with_capacity(1 + dataset_payloads.len());
         for payload in &dataset_payloads {
             wal_records.push((WalRecordType::DatasetSnapshot, payload.as_slice()));
-        }
-        if let Some(ref v4_payload) = v4_wal_payload {
-            wal_records.push((WalRecordType::GdprPurgeTrace, v4_payload.as_slice()));
         }
         wal_records.push((WalRecordType::GdprPurgeTrace, wal_payload.as_slice()));
         // Single atomic write+sync BEFORE destructive remote S3 segment rewrites so `GdprPurgeTrace`
         // (V3) is the final commit frame and a torn ledger append can be cut on reopen against retained WAL.
         let (_, purge_lsn) = db.wal.append_records_atomic(&wal_records, true)?;
-        if self.is_stateless_s3()
-            && let Some(v4_payload) = v4_wal_payload
-        {
+        if self.is_stateless_s3() && include_trace_linked {
             db.pending_stateless_purges.push(PendingStatelessPurge {
                 record_type: WalRecordType::GdprPurgeTrace,
                 dataset_payloads: dataset_payloads.clone(),
-                v4_payload,
+                wal_payload,
             });
         }
         db.columnar.record_tape_trace_purge(*trace_id, purge_lsn)?;
@@ -17645,9 +17617,9 @@ impl TrajectDb {
         } else {
             Vec::new()
         };
+        let has_dataset_rewrites = !eval_plan.dataset_rewrites.is_empty();
         lsm_deleted += db.eval_lsm.apply_purge_plan(eval_plan)?;
-        if include_trace_linked && snapshot_keys.is_none() && (lsm_deleted > 0 || has_checkpoint_ext)
-        {
+        if include_trace_linked && (lsm_deleted > 0 || has_checkpoint_ext || has_dataset_rewrites) {
             db.eval_lsm.flush()?;
         }
         if self.is_stateless_s3() {
@@ -20630,15 +20602,13 @@ impl TrajectDb {
                                     .insert(pack_ivf_id(sp.trace_id, sp.span_id));
                             }
                         }
-                        // Legacy V1/V2 leader records and `dev`/level-1 V3 records keep exact `dev`
-                        // semantics on the follower. Only a self-contained `V4\0\xFF` frame
-                        // enables level-2 semantics and carries extended + checkpoint tombstones.
+                        // Legacy V1/V2 leader records and `dev`/level-1 V3 records (no extended
+                        // keys) keep exact `dev` semantics on the follower. A V3 record carrying
+                        // extended/checkpoint tombstones enables level-2 semantics self-contained.
                         let target = PurgeTarget::legacy_user(uid);
                         let include_trace_linked =
-                            purge.is_v4 && purge.include_trace_linked && purge.plan.is_some() && !uid.is_empty();
+                            purge.include_trace_linked && purge.plan.is_some() && !uid.is_empty();
                         let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
-                        let has_checkpoint_ext =
-                            ext_tombstones.iter().any(|(k, _)| k.starts_with("4:"));
                         record_ivf_exclusions_durable(
                             &db.config.data_dir,
                             &replicated_ivf_excluded_ids,
@@ -20675,9 +20645,7 @@ impl TrajectDb {
                         db.columnar.purge_user_during_replay_at_lsn(uid, wal_lsn)?;
                         if !ext_tombstones.is_empty() {
                             db.eval_lsm.apply_purge(ext_tombstones)?;
-                            if has_checkpoint_ext {
-                                db.eval_lsm.flush()?;
-                            }
+                            db.eval_lsm.flush()?;
                         }
                         // A leader logs linked score keys inside this record instead of
                         // separate `EvalDelete` records.
@@ -20691,8 +20659,7 @@ impl TrajectDb {
                     if let Some(mut purge) = decode_gdpr_wal_payload(&entry.payload)?
                         && let Ok(tid) = TraceId::parse_flexible(purge.target)
                     {
-                        let include_trace_linked = purge.is_v4
-                            && purge.include_trace_linked
+                        let include_trace_linked = purge.include_trace_linked
                             && purge.plan.is_some()
                             && purge.floor != Some(0)
                             && !tid.is_zero();
@@ -20702,8 +20669,6 @@ impl TrajectDb {
                             PurgeTarget::legacy_trace(tid)
                         };
                         let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
-                        let has_checkpoint_ext =
-                            ext_tombstones.iter().any(|(k, _)| k.starts_with("4:"));
                         replicated_ivf_excluded_traces.insert(tid);
                         record_ivf_exclusions_durable(
                             &db.config.data_dir,
@@ -20739,9 +20704,7 @@ impl TrajectDb {
                         db.columnar.purge_trace_during_replay_at_lsn(tid, wal_lsn)?;
                         if !ext_tombstones.is_empty() {
                             db.eval_lsm.apply_purge(ext_tombstones)?;
-                            if has_checkpoint_ext {
-                                db.eval_lsm.flush()?;
-                            }
+                            db.eval_lsm.flush()?;
                         }
                         purge.replay(&mut db.eval_lsm, &target, None, false)?;
                         deleted_scores = true;
@@ -29961,8 +29924,6 @@ fn collect_post_purge_eval_writes(wal_entries: &[WalEntry]) -> Result<PostPurgeW
 }
 
 const EVAL_KEY_DELETES_WAL_MAGIC: &[u8; 16] = b"TDB_EVAL_DEL_V1\0";
-const GDPR_WAL_V4_MAGIC: &[u8; 4] = b"V4\0\xFF";
-const GDPR_WAL_V4_FLAG_TRACE_LINKED: u64 = 1;
 
 fn is_v3_tombstone_key(key: &str) -> bool {
     matches!(
@@ -29973,64 +29934,6 @@ fn is_v3_tombstone_key(key: &str) -> bool {
 
 fn is_extended_tombstone_key(key: &str) -> bool {
     matches!(key.split_once(':'), Some(("3" | "4" | "6" | "8" | "9", _)))
-}
-
-type KeyedTombstones = Vec<(String, u64)>;
-
-fn split_v3_and_extended_tombstones(
-    tombstones: &[(String, u64)],
-) -> (KeyedTombstones, KeyedTombstones) {
-    let mut v3 = Vec::new();
-    let mut ext = Vec::new();
-    for (k, v) in tombstones {
-        if is_v3_tombstone_key(k) {
-            v3.push((k.clone(), *v));
-        } else {
-            ext.push((k.clone(), *v));
-        }
-    }
-    (v3, ext)
-}
-
-/// Encode a self-contained level-2 `GdprPurgeUser`/`GdprPurgeTrace` payload (`V4\0\xFF`).
-/// The `0xFF` byte guarantees `v1.12.0` and `dev` fail UTF-8 fallback and skip it cleanly
-/// without erroring on an unknown `WalRecordType`, while carrying the durable trace-linked
-/// flag, all V3 keys, and all extended tombstones (including remote-span checkpoints).
-fn encode_gdpr_v4_wal_payload(
-    ver: u64,
-    target: &str,
-    include_trace_linked: bool,
-    v3_keys: &[(String, u64)],
-    ext_keys: &[(String, u64)],
-) -> Result<Vec<u8>> {
-    use crate::codec::varint::encode_u64;
-    let total = v3_keys.len() + ext_keys.len();
-    let mut out = Vec::with_capacity(32 + total * 32);
-    out.extend_from_slice(GDPR_WAL_V4_MAGIC);
-    let flags = if include_trace_linked {
-        GDPR_WAL_V4_FLAG_TRACE_LINKED
-    } else {
-        0
-    };
-    encode_u64(flags, &mut out);
-    encode_u64(ver, &mut out);
-    encode_u64(target.len() as u64, &mut out);
-    out.extend_from_slice(target.as_bytes());
-    encode_u64(total as u64, &mut out);
-    for (key, version) in v3_keys.iter().chain(ext_keys.iter()) {
-        if !is_v3_tombstone_key(key) && !is_extended_tombstone_key(key) {
-            return Err(DbError::Corruption(
-                "invalid GDPR V4 tombstone namespace".into(),
-            ));
-        }
-        let delta = version
-            .checked_sub(ver)
-            .ok_or_else(|| DbError::Corruption("purge version below WAL floor".into()))?;
-        encode_u64(delta, &mut out);
-        encode_u64(key.len() as u64, &mut out);
-        out.extend_from_slice(key.as_bytes());
-    }
-    Ok(out)
 }
 
 fn decode_eval_key_deletes_wal(payload: &[u8]) -> Result<Option<Vec<(String, u64)>>> {
@@ -30071,8 +29974,10 @@ fn decode_eval_key_deletes_wal(payload: &[u8]) -> Result<Option<Vec<(String, u64
 }
 
 // A replay can already see SSTs containing writes *after* this purge. Persist the
-// winning V3 key/version pairs rather than raising tombstones over those later writes.
-// Always emits V3\0 so older builds decode GdprPurgeUser/GdprPurgeTrace and erase spans cleanly.
+// winning key/version pairs rather than raising tombstones over those later writes.
+// Uses the single `V3\0` wire format: level-1 purges carry only legacy namespaces (`dev`-identical),
+// while direct and level-2 purges append extended namespaces (`3:`, `4:`, `6:`, `8:`, `9:`) so
+// earlier builds that validate the legacy `V3\0` key whitelist fail closed instead of dropping them.
 fn encode_gdpr_wal_payload(ver: u64, target: &str, keys: &[(String, u64)]) -> Result<Vec<u8>> {
     use crate::codec::varint::encode_u64;
     let mut out = Vec::new();
@@ -30081,6 +29986,11 @@ fn encode_gdpr_wal_payload(ver: u64, target: &str, keys: &[(String, u64)]) -> Re
     encode_u64(target.len() as u64, &mut out);
     out.extend_from_slice(target.as_bytes());
     for (key, version) in keys {
+        if !is_v3_tombstone_key(key) && !is_extended_tombstone_key(key) {
+            return Err(DbError::Corruption(
+                "invalid GDPR V3 tombstone namespace".into(),
+            ));
+        }
         let delta = version
             .checked_sub(ver)
             .ok_or_else(|| DbError::Corruption("purge version below WAL floor".into()))?;
@@ -30097,7 +30007,6 @@ struct GdprWal<'a> {
     plan: Option<PurgePlan>,
     ext_tombstones: Vec<(String, u64)>,
     include_trace_linked: bool,
-    is_v4: bool,
 }
 
 impl GdprWal<'_> {
@@ -30180,19 +30089,13 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
         *pos = end;
         std::str::from_utf8(bytes).map_err(|_| invalid())
     }
-    if let Some(data) = payload.strip_prefix(GDPR_WAL_V4_MAGIC) {
+    if let Some(data) = payload.strip_prefix(b"V3\0") {
         let mut pos = 0;
-        let flags = read_u64(data, &mut pos)?;
-        if flags & !GDPR_WAL_V4_FLAG_TRACE_LINKED != 0 {
-            return Err(invalid());
-        }
-        let include_trace_linked = (flags & GDPR_WAL_V4_FLAG_TRACE_LINKED) != 0;
         let floor = read_u64(data, &mut pos)?;
         let target = read_str(data, &mut pos)?;
-        let count = usize::try_from(read_u64(data, &mut pos)?).map_err(|_| invalid())?;
         let mut tombstones = Vec::new();
         let mut ext_tombstones = Vec::new();
-        for _ in 0..count {
+        while pos < data.len() {
             let version = floor
                 .checked_add(read_u64(data, &mut pos)?)
                 .ok_or_else(invalid)?;
@@ -30205,9 +30108,7 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
                 return Err(invalid());
             }
         }
-        if pos != data.len() {
-            return Err(invalid());
-        }
+        let include_trace_linked = !ext_tombstones.is_empty();
         return Ok(Some(GdprWal {
             target,
             floor: Some(floor),
@@ -30217,37 +30118,9 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
             }),
             ext_tombstones,
             include_trace_linked,
-            is_v4: true,
         }));
     }
-    if let Some(data) = payload.strip_prefix(b"V3\0") {
-        let mut pos = 0;
-        let floor = read_u64(data, &mut pos)?;
-        let target = read_str(data, &mut pos)?;
-        let mut tombstones = Vec::new();
-        while pos < data.len() {
-            let version = floor
-                .checked_add(read_u64(data, &mut pos)?)
-                .ok_or_else(invalid)?;
-            let key = read_str(data, &mut pos)?;
-            if !is_v3_tombstone_key(key) {
-                return Err(invalid());
-            }
-            tombstones.push((key.to_owned(), version));
-        }
-        return Ok(Some(GdprWal {
-            target,
-            floor: Some(floor),
-            plan: Some(PurgePlan {
-                tombstones,
-                dataset_rewrites: Vec::new(),
-            }),
-            ext_tombstones: Vec::new(),
-            include_trace_linked: false,
-            is_v4: false,
-        }));
-    }
-    // Keep skipping undecodable legacy records. A malformed V3/V4 key list above
+    // Keep skipping undecodable legacy records. A malformed V3 key list above
     // must instead fail as a unit; silently skipping it could resurrect data.
     let (floor, raw) = if let Some(data) = payload.strip_prefix(b"V2\0") {
         let Some((version, raw)) = data.split_first_chunk::<8>() else {
@@ -30263,7 +30136,6 @@ fn decode_gdpr_wal_payload(payload: &[u8]) -> Result<Option<GdprWal<'_>>> {
         plan: None,
         ext_tombstones: Vec::new(),
         include_trace_linked: false,
-        is_v4: false,
     }))
 }
 
@@ -44745,24 +44617,25 @@ mod tests {
         Ok(())
     }
 
-    /// Durable `V4\0\xFF` marker on followers: (1) a fault in `record_ivf_exclusions_durable`
-    /// followed by retry preserves level-2 semantics (future checkpoint erased, sensor-frame blob
-    /// unreadable), and (2) dropping/reopening the follower between the `V4` and `V3` pages
-    /// preserves the exact same state.
+    /// Follower durability for self-contained extended `V3\0` GDPR purges:
+    /// (1) failing once at `record_ivf_exclusions_durable` and retrying applies the exact same
+    /// level-2 semantics (future-dated checkpoint erased, Alice's sensor-frame Merkle blob
+    /// unreadable), and (2) dropping/reopening the follower between the `DatasetSnapshot` page
+    /// and the `GdprPurgeUser` page preserves the exact same state.
     #[test]
     fn follower_v4_purge_survives_fault_retry_and_restart_between_pages() -> Result<()> {
-        use crate::model::eval::ReplayCheckpoint;
+        use crate::model::eval::{DatasetItem, ReplayCheckpoint};
         use crate::robotics::SensorFrame;
 
         const FUTURE_NS: u64 = 4_102_444_800_000_000_000;
 
         for restart_between_pages in [false, true] {
             let leader_dir = std::env::temp_dir().join(format!(
-                "gdpr_v4_leader_{restart_between_pages}_{}",
+                "gdpr_ext_v3_leader_{restart_between_pages}_{}",
                 SpanId::new_random().to_hex()
             ));
             let follower_dir = std::env::temp_dir().join(format!(
-                "gdpr_v4_follower_{restart_between_pages}_{}",
+                "gdpr_ext_v3_follower_{restart_between_pages}_{}",
                 SpanId::new_random().to_hex()
             ));
             let leader = TrajectDb::open(DbConfig::new(&leader_dir))?;
@@ -44777,6 +44650,22 @@ mod tests {
                 user_id: "alice".into(),
                 name: "op".into(),
                 ..Span::default()
+            })?;
+            leader.put_dataset(DatasetSnapshot {
+                name: "ds_page_split".into(),
+                version: 1,
+                parent_version: None,
+                description: String::new(),
+                created_ns: now,
+                items: vec![DatasetItem {
+                    item_id: "i-alice-page".into(),
+                    input: Some(JsonValue::String("secret".into())),
+                    expected: None,
+                    source_trace_id: Some(tid),
+                    source_span_id: Some(sid),
+                    metadata: BTreeMap::new(),
+                    tags: Vec::new(),
+                }],
             })?;
             let blob = leader
                 .inner
@@ -44819,10 +44708,14 @@ mod tests {
             let before = leader.wal_last_lsn();
             leader.delete_user_data("alice")?;
             let purge_entries = leader.wal_entries_since(before, 100)?;
-            assert!(
-                purge_entries.len() >= 2,
-                "level-2 DELETE USER must emit V4 + V3 frames"
+            assert_eq!(
+                purge_entries.len(),
+                2,
+                "level-2 DELETE USER with dataset rewrite must emit [DatasetSnapshot, GdprPurgeUser(V3)]"
             );
+            assert_eq!(purge_entries[0].record_type, WalRecordType::DatasetSnapshot);
+            assert_eq!(purge_entries[1].record_type, WalRecordType::GdprPurgeUser);
+            assert!(purge_entries[1].payload.starts_with(b"V3\0"));
             assert!(
                 !purge_entries.iter().any(|e| e.record_type == WalRecordType::RebalancePruneAux),
                 "must not emit RebalancePruneAux"
@@ -44864,7 +44757,7 @@ mod tests {
         Ok(())
     }
 
-    /// Atomic GDPR WAL batch (`[DatasetSnapshot*?, GdprPurgeUser/Trace(V4)?, GdprPurgeUser/Trace(V3)]`):
+    /// Atomic GDPR WAL batch (`[DatasetSnapshot*?, GdprPurgeUser/Trace(V3)]`):
     /// injecting a WAL failure on ANY frame in the batch must leave WAL LSN, spans, plans,
     /// shared dataset snapshots, sensor frames, and RL signals completely untouched, and a
     /// subsequent retry must erase all of them cleanly and survive reopen.

@@ -15,7 +15,8 @@ use trajectdb::model::rl::RlSignal;
 use trajectdb::model::span::Span;
 use trajectdb::multimodal::MediaTrack;
 use trajectdb::robotics::{PlanGraph, PlanStep, SensorFrame};
-use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
+use trajectdb::storage::eval_lsm::EvalLsmStore;
+use trajectdb::storage::object_store::{InMemoryObjectStore, LocalFsObjectStore, ObjectStore};
 use trajectdb::storage::stateless_ingest::StatelessS3Config;
 use trajectdb::storage::wal::{SyncMode, WalEntry, WalRecordType, WriteAheadLog};
 
@@ -445,7 +446,7 @@ fn purge_trace_erases_future_sst_plans_shared_dataset_items_experiments_sensor_f
     assert_eq!(res.rows[0][3].as_i64(), Some(6), "lsm_records_purged");
     assert_alice_gone_and_bob_intact(&db, alice_tid, bob_tid)?;
 
-    // Crash-like reopen BEFORE VACUUM (WAL replay of V4 + V3 + DatasetSnapshot).
+    // Crash-like reopen BEFORE VACUUM (WAL replay of single-frame V3 + DatasetSnapshot).
     drop(db);
     let db = dir.open()?;
     assert_alice_gone_and_bob_intact(&db, alice_tid, bob_tid)?;
@@ -808,24 +809,40 @@ fn replay_old_v1_v2_wal_erases_pre_purge_high_version_legacy_rows_while_keeping_
         }])?;
         assert!(db.query("SELECT memory_id FROM memories WHERE user_id = 'alice'")?.rows.is_empty());
 
-        // Malformed V4 GDPR payload (truncated) must fail closed without advancing WAL.
-        let before_v4 = db.wal_last_lsn();
-        let mut bad_v4 = b"V4\0\xFF".to_vec();
-        trajectdb::codec::varint::encode_u64(1, &mut bad_v4);
-        trajectdb::codec::varint::encode_u64(FUTURE, &mut bad_v4);
-        trajectdb::codec::varint::encode_u64(5, &mut bad_v4);
-        bad_v4.extend_from_slice(b"alice");
-        trajectdb::codec::varint::encode_u64(1, &mut bad_v4);
-        bad_v4.extend_from_slice(&[0u8, 10u8, b'9', b':']);
+        // Malformed extended V3 GDPR payload (truncated key and unknown namespace) must fail
+        // closed without advancing WAL.
+        let before_bad_v3 = db.wal_last_lsn();
+        let mut bad_v3_trunc = b"V3\0".to_vec();
+        trajectdb::codec::varint::encode_u64(FUTURE, &mut bad_v3_trunc);
+        trajectdb::codec::varint::encode_u64(5, &mut bad_v3_trunc);
+        bad_v3_trunc.extend_from_slice(b"alice");
+        bad_v3_trunc.extend_from_slice(&[0u8, 10u8, b'9', b':']);
         let err = db
             .apply_replicated_wal_entries(vec![WalEntry {
-                lsn: before_v4 + 1,
+                lsn: before_bad_v3 + 1,
                 record_type: WalRecordType::GdprPurgeUser,
-                payload: bad_v4.clone(),
+                payload: bad_v3_trunc,
             }])
-            .expect_err("truncated V4 GDPR payload must be rejected");
+            .expect_err("truncated extended V3 GDPR payload must be rejected");
         assert!(matches!(err, DbError::Corruption(_)), "expected Corruption, got {err:?}");
-        assert_eq!(db.wal_last_lsn(), before_v4);
+        assert_eq!(db.wal_last_lsn(), before_bad_v3);
+
+        let mut bad_v3_ns = b"V3\0".to_vec();
+        trajectdb::codec::varint::encode_u64(FUTURE, &mut bad_v3_ns);
+        trajectdb::codec::varint::encode_u64(5, &mut bad_v3_ns);
+        bad_v3_ns.extend_from_slice(b"alice");
+        trajectdb::codec::varint::encode_u64(0, &mut bad_v3_ns);
+        trajectdb::codec::varint::encode_u64(6, &mut bad_v3_ns);
+        bad_v3_ns.extend_from_slice(b"99:bad");
+        let err = db
+            .apply_replicated_wal_entries(vec![WalEntry {
+                lsn: before_bad_v3 + 1,
+                record_type: WalRecordType::GdprPurgeUser,
+                payload: bad_v3_ns,
+            }])
+            .expect_err("unknown namespace in V3 GDPR payload must be rejected");
+        assert!(matches!(err, DbError::Corruption(_)), "expected Corruption, got {err:?}");
+        assert_eq!(db.wal_last_lsn(), before_bad_v3);
 
         // Malformed extended Eval delete payload (truncated TDB_EVAL_DEL_V1) must fail closed without advancing WAL.
         let before = db.wal_last_lsn();
@@ -888,18 +905,18 @@ fn replicated_follower_applies_v3_backward_compatible_purge_and_shared_dataset_i
         Some(WalRecordType::GdprPurgeUser),
         "GdprPurgeUser must be the final commit frame in the atomic GDPR WAL batch"
     );
-    assert!(
-        purge_entries
-            .iter()
-            .any(|e| e.record_type == WalRecordType::GdprPurgeUser && e.payload.starts_with(b"V3\0")),
-        "DELETE USER must keep backward-compatible V3 GdprPurgeUser payload"
+    let gdpr_frames: Vec<_> = purge_entries
+        .iter()
+        .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+        .collect();
+    assert_eq!(
+        gdpr_frames.len(),
+        1,
+        "DELETE USER must emit exactly one self-contained V3 GdprPurgeUser commit frame"
     );
     assert!(
-        purge_entries.iter().any(|e| {
-            e.record_type == WalRecordType::GdprPurgeUser
-                && e.payload.starts_with(b"V4\0\xFF")
-        }),
-        "trace-linked tombstones and durable marker must be logged in self-contained V4 GdprPurgeUser payload"
+        gdpr_frames[0].payload.starts_with(b"V3\0"),
+        "DELETE USER must emit V3 GdprPurgeUser payload carrying both legacy and extended tombstones"
     );
     assert!(
         purge_entries
@@ -1470,27 +1487,27 @@ fn literal_dev_format_v3_and_24byte_rebalance_prune_aux_wal_preserve_dev_semanti
         let before = leader.wal_last_lsn();
         leader.purge_trace(&l_tid)?;
         let purge_entries = leader.wal_entries_since(before, 100)?;
-        assert!(
-            purge_entries.len() >= 2,
-            "level-2 PURGE TRACE must emit self-contained V4 + dev-compatible V3 records"
+        assert_eq!(
+            purge_entries.len(),
+            1,
+            "level-2 PURGE TRACE without dataset rewrites must emit one self-contained V3 record"
         );
         assert!(
-            purge_entries.iter().any(|e| {
-                e.record_type == WalRecordType::GdprPurgeTrace && e.payload.starts_with(b"V4\0\xFF")
-            }),
-            "level-2 PURGE TRACE must emit V4 payload"
+            purge_entries[0].record_type == WalRecordType::GdprPurgeTrace
+                && purge_entries[0].payload.starts_with(b"V3\0"),
+            "level-2 PURGE TRACE must emit single V3 payload carrying checkpoint tombstone"
         );
         assert!(
             !purge_entries.iter().any(|e| e.record_type == WalRecordType::RebalancePruneAux),
             "level-2 PURGE TRACE must not emit RebalancePruneAux"
         );
-        // Ship ONE entry per page to prove self-contained V4 record works across pagination!
+        // Ship ONE entry per page to prove self-contained extended V3 record works across pagination!
         for entry in purge_entries {
             follower.apply_replicated_wal_entries(vec![entry])?;
         }
         assert!(
             follower.query("SELECT checkpoint_id FROM checkpoints")?.rows.is_empty(),
-            "follower receiving self-contained V4 record must erase future checkpoint"
+            "follower receiving self-contained extended V3 record must erase future checkpoint"
         );
     }
     Ok(())
@@ -1685,6 +1702,220 @@ fn dev_zero_trace_gdpr_purge_trace_wal_matches_dev_on_replay_and_later_erase() -
         db.query("SELECT score_id FROM scores")?.rows.len(),
         1,
         "zero-trace GdprPurgeTrace replay must keep score, matching dev"
+    );
+    drop(db);
+
+    // LaterErase sub-case (object-store primary mount): a zero-trace GdprPurgeTrace following a
+    // segment FlushMarker must NOT exempt an uncovered zero-trace span from the LSN-reuse guard
+    // (matching dev's `.filter(|tid| !tid.is_zero())`), whereas a non-zero trace purge does.
+    let le_dir = TestDir::new("dev_zero_trace_later_erase");
+    let le_objects = le_dir.root.join("objects");
+    let mut le_cfg = DbConfig::new(&le_dir.data);
+    le_cfg.object_store_primary = true;
+    le_cfg.node_id = "zero-trace-le-writer".into();
+    le_cfg.cold_store = Some(Arc::new(LocalFsObjectStore::new(&le_objects)?));
+    let covered_tid = TraceId::new_random();
+    let covered_sid = SpanId::new_random();
+    {
+        let db = TrajectDb::open(le_cfg.clone())?;
+        let mut batch = Vec::with_capacity(100);
+        batch.push(make_span(covered_tid, covered_sid, "alice", "covered-op"));
+        for i in 1..100 {
+            batch.push(make_span(
+                TraceId::new_random(),
+                SpanId::new_random(),
+                "alice",
+                &format!("pad-{i}"),
+            ));
+        }
+        db.ingest_spans(batch)?;
+        db.flush()?;
+    }
+    fs::rename(le_dir.data.join("wal"), le_dir.root.join("initial-wal"))?;
+    {
+        let (mut wal, _, _) =
+            WriteAheadLog::open(le_dir.data.join("wal"), 65536, SyncMode::Always)?;
+        wal.checkpoint_and_prune(50)?;
+        // Covered span present in the mounted segment.
+        wal.append(
+            WalRecordType::Span,
+            &make_span(covered_tid, covered_sid, "alice", "covered-op").encode_bin(),
+        )?;
+        // Uncovered zero-trace span that a later zero-trace GdprPurgeTrace must NOT exempt.
+        wal.append(
+            WalRecordType::Span,
+            &make_span(TraceId::ZERO, SpanId::new_random(), "alice", "uncovered-zero")
+                .encode_bin(),
+        )?;
+        let mut v3_zero_le = b"V3\0".to_vec();
+        trajectdb::codec::varint::encode_u64(floor, &mut v3_zero_le);
+        trajectdb::codec::varint::encode_u64(zero_hex.len() as u64, &mut v3_zero_le);
+        v3_zero_le.extend_from_slice(zero_hex.as_bytes());
+        wal.append(WalRecordType::GdprPurgeTrace, &v3_zero_le)?;
+        // Cross the local flushed_lsn=100 watermark so the FlushMarker LaterErase check runs.
+        wal.fast_forward_lsn(120);
+        wal.append(
+            WalRecordType::Span,
+            &make_span(TraceId::new_random(), SpanId::new_random(), "alice", "tail-op")
+                .encode_bin(),
+        )?;
+    }
+    let err = match TrajectDb::open(le_cfg) {
+        Ok(_) => panic!("zero-trace GdprPurgeTrace must not exempt zero-trace spans in LaterErase"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("WAL LSN reuse detected"),
+        "expected WAL LSN reuse refusal matching dev, got: {err}"
+    );
+    Ok(())
+}
+
+/// Verify single-frame extended `V3\0` GDPR WAL compatibility invariants:
+/// 1. Direct `DELETE USER` emits ONE `V3\0` `GdprPurgeUser` frame (no `V4\0\xFF`, no type-36 Aux)
+///    and immediately flushes Eval LSM tombstones into `.tsst` so a rollback reader that skips
+///    `V3\0` WAL records (e.g. v1.12.0) still sees zero Alice rows with no manual `db.flush()`.
+/// 2. A strict legacy `dev` V3 decoder (allowing only `1|7|10|11|18|19|20|21`) rejects extended
+///    `V3\0` records with `Corruption` (failing closed on `dev` WAL followers rather than silently
+///    dropping extended erasures).
+/// 3. Archived extended `V3\0` records in `wal_archive/` survive tape-ledger backfill cleanly.
+/// 4. Level-1 Multi-Raft apply emits strictly legacy V3 keys accepted by the `dev` V3 decoder.
+#[test]
+fn extended_v3_wal_format_flushes_sst_for_rollback_fails_closed_on_dev_v3_decoder_and_survives_wal_archive_backfill()
+-> Result<()> {
+    use trajectdb::cluster::apply_level::{ApplyLevelScope, LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE};
+
+    fn strict_dev_v3_accepts(payload: &[u8]) -> Result<bool> {
+        let Some(data) = payload.strip_prefix(b"V3\0") else {
+            return Ok(false);
+        };
+        let mut pos = 0usize;
+        let floor = trajectdb::codec::varint::decode_u64(data, &mut pos)?;
+        let target_len = usize::try_from(trajectdb::codec::varint::decode_u64(data, &mut pos)?)
+            .map_err(|_| DbError::Corruption("len".into()))?;
+        let target_end = pos + target_len;
+        std::str::from_utf8(
+            data.get(pos..target_end)
+                .ok_or_else(|| DbError::Corruption("target".into()))?,
+        )
+        .map_err(|_| DbError::Corruption("utf8".into()))?;
+        pos = target_end;
+        while pos < data.len() {
+            let delta = trajectdb::codec::varint::decode_u64(data, &mut pos)?;
+            let _ver = floor
+                .checked_add(delta)
+                .ok_or_else(|| DbError::Corruption("overflow".into()))?;
+            let klen = usize::try_from(trajectdb::codec::varint::decode_u64(data, &mut pos)?)
+                .map_err(|_| DbError::Corruption("klen".into()))?;
+            let kend = pos + klen;
+            let key = std::str::from_utf8(
+                data.get(pos..kend)
+                    .ok_or_else(|| DbError::Corruption("key".into()))?,
+            )
+            .map_err(|_| DbError::Corruption("kutf8".into()))?;
+            pos = kend;
+            if !matches!(
+                key.split_once(':'),
+                Some(("1" | "7" | "10" | "11" | "18" | "19" | "20" | "21", _))
+            ) {
+                return Err(DbError::Corruption("invalid GDPR WAL payload".into()));
+            }
+        }
+        Ok(true)
+    }
+
+    let dir = TestDir::new("ext_v3_rollback_and_backfill");
+    let alice_tid = TraceId::new_random();
+    let bob_tid = TraceId::new_random();
+    let db = dir.open()?;
+    seed_alice_and_bob_sst_state(&db, alice_tid, bob_tid, FUTURE)?;
+
+    let before = db.wal_last_lsn();
+    // Run DELETE USER with NO manual `db.flush()` afterwards.
+    db.delete_user_data("alice")?;
+    let purge_entries = db.wal_entries_since(before, 100)?;
+    assert!(
+        purge_entries.iter().all(|e| (e.record_type as u8) <= 33),
+        "must only emit v1.12.0-known record types (<= 33)"
+    );
+    let gdpr_entries: Vec<_> = purge_entries
+        .iter()
+        .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+        .collect();
+    assert_eq!(gdpr_entries.len(), 1, "must emit exactly one GdprPurgeUser record");
+    assert!(gdpr_entries[0].payload.starts_with(b"V3\0"));
+
+    // A strict dev V3 decoder must fail closed with Corruption on extended keys rather than
+    // silently returning None and keeping Alice's plan/frame/signal/experiment rows.
+    let dev_err = strict_dev_v3_accepts(&gdpr_entries[0].payload)
+        .expect_err("dev V3 decoder must fail closed on extended tombstone keys");
+    assert!(matches!(dev_err, DbError::Corruption(_)));
+
+    // Drop without calling `db.flush()` and inspect on-disk `.tsst` SSTs directly (simulating a
+    // v1.12.0 rollback reader that skips V3 WAL records and reads Eval LSM SSTs).
+    drop(db);
+    let sst_only = EvalLsmStore::open(dir.data.join("eval_lsm"), 64 * 1024 * 1024)?;
+    assert_eq!(
+        sst_only.all_plans()?.iter().map(|p| p.plan_id.as_str()).collect::<Vec<_>>(),
+        vec!["plan-bob"]
+    );
+    assert_eq!(
+        sst_only
+            .all_sensor_frames()?
+            .iter()
+            .map(|f| f.frame_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["frame-bob"]
+    );
+    assert_eq!(
+        sst_only
+            .all_rl_signals()?
+            .iter()
+            .map(|s| s.signal_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sig-bob"]
+    );
+    let mut sst_exps: Vec<String> = sst_only
+        .all_experiments()?
+        .into_iter()
+        .map(|e| e.experiment_id)
+        .collect();
+    sst_exps.sort_unstable();
+    assert_eq!(sst_exps, vec!["exp-bob-linked", "exp-shared-unlinked"]);
+    drop(sst_only);
+
+    // Force WAL archive rotation + tape-ledger backfill over the archived extended V3 purge.
+    let db = dir.open()?;
+    db.ingest_span(make_span(TraceId::new_random(), SpanId::new_random(), "bob", "archive-trigger"))?;
+    db.flush()?;
+    drop(db);
+    let backfill_marker = dir.data.join("segments").join("tape_purges.span_delete_backfilled");
+    if backfill_marker.exists() {
+        fs::remove_file(&backfill_marker)?;
+    }
+    let reopened = dir.open()?;
+    assert_alice_gone_and_bob_intact(&reopened, alice_tid, bob_tid)?;
+    drop(reopened);
+
+    // Level-1 apply must emit ONLY legacy V3 keys accepted by strict dev V3 decoder.
+    let l1_dir = TestDir::new("l1_dev_v3_accepts");
+    let l1_db = l1_dir.open()?;
+    let l1_tid = TraceId::new_random();
+    seed_alice_and_bob_sst_state(&l1_db, l1_tid, bob_tid, FUTURE)?;
+    let before_l1 = l1_db.wal_last_lsn();
+    {
+        let _level = ApplyLevelScope::enter(LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE - 1);
+        l1_db.delete_user_data("alice")?;
+    }
+    let l1_entries = l1_db.wal_entries_since(before_l1, 100)?;
+    let l1_gdpr: Vec<_> = l1_entries
+        .iter()
+        .filter(|e| e.record_type == WalRecordType::GdprPurgeUser)
+        .collect();
+    assert_eq!(l1_gdpr.len(), 1);
+    assert!(
+        strict_dev_v3_accepts(&l1_gdpr[0].payload)?,
+        "level-1 DELETE USER must emit literal dev-accepted V3 payload"
     );
     Ok(())
 }

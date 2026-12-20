@@ -35,7 +35,7 @@ pub(super) struct MerkleExtraLinks<'a> {
 }
 
 /// Plan composite `4:<lsm_key>` checkpoint tombstones matching `target` (including remote-only
-/// stateless spans passed via `extra_links`). Called before logging the durable `V4\0\xFF` GDPR
+/// stateless spans passed via `extra_links`). Called before logging the durable `V3\0` GDPR
 /// WAL record so crash replay and followers erase the exact same checkpoints as the live leader.
 pub(super) fn plan_checkpoint_tombstones(
     lsm: &EvalLsmStore,
