@@ -148,6 +148,10 @@ impl LivePostgresGuard {
                 "-c",
                 "max_wal_senders=8",
                 "-c",
+                "max_prepared_transactions=8",
+                "-c",
+                "logical_decoding_work_mem=64kB",
+                "-c",
                 "listen_addresses=127.0.0.1",
                 "-c",
                 "ssl=off",
@@ -1376,5 +1380,318 @@ fn test_live_pg_retype_using_and_drop_readd_buffered_batch_race() {
         1,
         "post-ADD UPDATE must land cleanly"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Same-transaction `DROP COLUMN` + `ADD COLUMN` under the same name with a different destination
+/// type (e.g. `text` -> `int`): the re-copy drops and re-adds the column with its live type
+/// because `pg_attribute.attnum` changed, instead of failing the in-place type-equality check.
+#[test]
+fn test_live_pg_same_tx_drop_readd_different_type() {
+    let dir = temp_dir("same_tx_drop_readd_diff_type");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        if require_live_pg() {
+            panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
+        }
+        eprintln!("SKIPPING test_live_pg_same_tx_drop_readd_different_type: local postgres unavailable");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    pg.exec_sql(
+        r#"
+        CREATE TABLE s_readd_int(id int PRIMARY KEY, status text, note text);
+        INSERT INTO s_readd_int SELECT g, 'old', '' FROM generate_series(1, 20) g;
+        CREATE PUBLICATION p_readd_int FOR TABLE s_readd_int;
+        "#,
+    );
+    let (db, shutdown, handle) = start_retype_mirror(
+        &pg,
+        &dir,
+        "slot_readd_int",
+        "p_readd_int",
+        "s_readd_int",
+        Duration::from_millis(50),
+    );
+
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE s_readd_int SET status = 'x' WHERE id = 5; \
+         ALTER TABLE s_readd_int DROP COLUMN status; \
+         ALTER TABLE s_readd_int ADD COLUMN status int; \
+         UPDATE s_readd_int SET status = 42, note = 'post' WHERE id = 1; \
+         COMMIT;",
+    );
+    pg.exec_sql("INSERT INTO s_readd_int (id, status, note) VALUES (21, 99, 'after');");
+
+    wait_until(Duration::from_secs(30), "post-DDL insert applied", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `s_readd_int` FINAL WHERE `id` = 21") == 1
+    });
+    assert!(
+        !handle.is_finished(),
+        "mirror stopped unexpectedly on same-transaction DROP text + ADD int"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT `status` FROM `s_readd_int` FINAL WHERE `id` = 1"),
+        42,
+        "re-added int column must hold copied value 42 on row 1"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT `status` FROM `s_readd_int` FINAL WHERE `id` = 21"),
+        99,
+        "post-DDL insert must carry the new int column value"
+    );
+    assert_eq!(
+        query_i64(
+            &db,
+            "SELECT COUNT(*) FROM `s_readd_int` FINAL WHERE `id` = 5 AND `status` IS NULL"
+        ),
+        1,
+        "pre-DROP update on row 5 must not populate the re-added int column"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// With `--pgoutput-streaming` and `--pgoutput-two-phase` enabled (and `logical_decoding_work_mem`
+/// set to 64kB so large transactions stream while in progress), uncommitted DDL is deferred until
+/// `StreamCommit` / `CommitPrepared`, when PostgreSQL catalogs reflect the committed transaction:
+///   1. Streamed same-tx UPDATE + DROP + ADD (same type) never leaks pre-DROP values.
+///   2. Streamed same-tx DROP (text) + ADD (int) re-copies cleanly with the new Int64 column.
+///   3. Prepared (2PC) same-tx UPDATE + DROP + ADD (same type) reconciles on `COMMIT PREPARED`.
+///   4. Prepared (2PC) same-tx UPDATE + `ALTER COLUMN TYPE ... USING` reconciles on `COMMIT PREPARED`
+///      without deadlocking against the prepared transaction's `ACCESS EXCLUSIVE` lock.
+///   5. Prepared (2PC) `ADD COLUMN` followed by `ROLLBACK PREPARED` never mutates the destination.
+#[test]
+fn test_live_pg_streaming_and_two_phase_drop_readd_and_retype() {
+    let dir = temp_dir("stream_2pc_ddl");
+    let Some(pg) = LivePostgresGuard::try_spawn(&dir) else {
+        if require_live_pg() {
+            panic!("TDB_REQUIRE_LIVE_PG=1 is set but local postgres/initdb binaries are unavailable");
+        }
+        eprintln!(
+            "SKIPPING test_live_pg_streaming_and_two_phase_drop_readd_and_retype: local postgres unavailable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+
+    pg.exec_sql(
+        r#"
+        CREATE TABLE s_str(id int PRIMARY KEY, status text, note text);
+        INSERT INTO s_str SELECT g, 'old', '' FROM generate_series(1, 20) g;
+        CREATE TABLE s_str_int(id int PRIMARY KEY, status text, note text);
+        INSERT INTO s_str_int SELECT g, 'old', '' FROM generate_series(1, 20) g;
+        CREATE TABLE s_2pc(id int PRIMARY KEY, status text, note text);
+        INSERT INTO s_2pc SELECT g, 'old', '' FROM generate_series(1, 20) g;
+        CREATE TABLE o_2pc(id int PRIMARY KEY, amount int, note text);
+        INSERT INTO o_2pc SELECT g, 10, '' FROM generate_series(1, 20) g;
+        CREATE TABLE filler_stream(id int PRIMARY KEY, pad text);
+        CREATE PUBLICATION p_s2pc_ddl FOR TABLE s_str, s_str_int, s_2pc, o_2pc, filler_stream;
+        "#,
+    );
+
+    let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("tdb"))).unwrap());
+    let sink = Arc::new(LocalTrajectDbSink::new(Arc::clone(&db)));
+    let mut cfg = PgMirrorConfig::new(
+        "127.0.0.1",
+        pg.port,
+        "postgres",
+        &pg.user,
+        &pg.password,
+        "slot_s2pc_ddl",
+        "p_s2pc_ddl",
+        dir.join("slot_s2pc_ddl.pgcd"),
+    );
+    cfg.pg_tls_mode = PgTlsMode::Disable;
+    cfg.network_policy = NetworkEndpointPolicy {
+        allow_private_endpoints_for_test: true,
+    };
+    cfg.tables = vec![
+        "public.s_str".into(),
+        "public.s_str_int".into(),
+        "public.s_2pc".into(),
+        "public.o_2pc".into(),
+        "public.filler_stream".into(),
+    ];
+    cfg.compat_columns = PgCdcCompatColumns::PeerDb;
+    cfg.pgoutput_proto_version = 4;
+    cfg.pgoutput_streaming = true;
+    cfg.pgoutput_two_phase = true;
+    cfg.flush_interval = Duration::from_millis(50);
+    cfg.status_interval = Duration::from_millis(250);
+
+    let runner = Arc::new(PgMirrorRunner::new(cfg, sink).unwrap());
+    let metrics = runner.metrics();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let r_bg = Arc::clone(&runner);
+    let s_bg = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || r_bg.run_until_shutdown(s_bg));
+
+    wait_until(Duration::from_secs(20), "initial snapshot complete", || {
+        metrics.snapshot_complete.load(Ordering::Acquire)
+    });
+    pg.exec_sql(
+        "UPDATE s_str SET note = 'prime' WHERE id = 20; \
+         UPDATE s_str_int SET note = 'prime' WHERE id = 20; \
+         UPDATE s_2pc SET note = 'prime' WHERE id = 20; \
+         UPDATE o_2pc SET note = 'prime' WHERE id = 20;",
+    );
+    wait_until(Duration::from_secs(20), "prime rows replicated", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `o_2pc` FINAL WHERE `note` = 'prime'") == 1
+    });
+    assert!(!handle.is_finished(), "mirror stopped during priming");
+
+    // 1. Streamed tx (>64kB) with pre-DROP UPDATE + DROP + ADD (same type) + post-ADD UPDATE.
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE s_str SET status = 'x' WHERE id = 5; \
+         INSERT INTO filler_stream SELECT g, repeat('a', 512) FROM generate_series(1, 300) g; \
+         ALTER TABLE s_str DROP COLUMN status; \
+         ALTER TABLE s_str ADD COLUMN status text; \
+         UPDATE s_str SET note = 'post' WHERE id = 1; \
+         COMMIT;",
+    );
+
+    // 2. Streamed tx (>64kB) with DROP text + ADD int.
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE s_str_int SET status = 'x' WHERE id = 5; \
+         INSERT INTO filler_stream SELECT g, repeat('b', 512) FROM generate_series(301, 600) g; \
+         ALTER TABLE s_str_int DROP COLUMN status; \
+         ALTER TABLE s_str_int ADD COLUMN status int; \
+         UPDATE s_str_int SET status = 42, note = 'post' WHERE id = 1; \
+         COMMIT;",
+    );
+
+    // 3. 2PC tx: pre-DROP UPDATE + DROP + ADD (same type) + post-ADD UPDATE.
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE s_2pc SET status = 'x' WHERE id = 5; \
+         ALTER TABLE s_2pc DROP COLUMN status; \
+         ALTER TABLE s_2pc ADD COLUMN status text; \
+         UPDATE s_2pc SET note = 'post' WHERE id = 1; \
+         PREPARE TRANSACTION 'gid_s2pc_b2b';",
+    );
+    thread::sleep(Duration::from_millis(200));
+    pg.exec_sql("COMMIT PREPARED 'gid_s2pc_b2b';");
+
+    // 4. 2PC tx: pre-ALTER UPDATE + ALTER COLUMN TYPE ... USING + post-ALTER UPDATE.
+    pg.exec_sql(
+        "BEGIN; \
+         UPDATE o_2pc SET amount = 77 WHERE id = 5; \
+         ALTER TABLE o_2pc ALTER COLUMN amount TYPE bigint USING amount::bigint * 100; \
+         UPDATE o_2pc SET note = 'post' WHERE id = 1; \
+         PREPARE TRANSACTION 'gid_o2pc_retype';",
+    );
+    thread::sleep(Duration::from_millis(200));
+    pg.exec_sql("COMMIT PREPARED 'gid_o2pc_retype';");
+
+    // 5. 2PC tx with ADD COLUMN followed by ROLLBACK PREPARED must not mutate destination.
+    pg.exec_sql(
+        "BEGIN; \
+         ALTER TABLE o_2pc ADD COLUMN rolled_back_col text; \
+         UPDATE o_2pc SET rolled_back_col = 'nope' WHERE id = 2; \
+         PREPARE TRANSACTION 'gid_o2pc_abort';",
+    );
+    thread::sleep(Duration::from_millis(200));
+    pg.exec_sql("ROLLBACK PREPARED 'gid_o2pc_abort';");
+
+    pg.exec_sql("INSERT INTO o_2pc (id, amount, note) VALUES (21, 900, 'sentinel');");
+    wait_until(Duration::from_secs(30), "all streaming and 2PC tx applied", || {
+        handle.is_finished()
+            || query_i64(&db, "SELECT COUNT(*) FROM `o_2pc` FINAL WHERE `id` = 21") == 1
+    });
+    assert!(
+        !handle.is_finished(),
+        "mirror stopped unexpectedly during streaming/2PC DDL transactions"
+    );
+    assert!(
+        metrics.streamed_tx_committed_total.load(Ordering::Acquire) >= 2,
+        "expected >= 2 streamed transactions to commit, saw {}",
+        metrics.streamed_tx_committed_total.load(Ordering::Acquire)
+    );
+    assert!(
+        metrics.two_phase_committed_total.load(Ordering::Acquire) >= 2,
+        "expected >= 2 two-phase transactions to commit, saw {}",
+        metrics.two_phase_committed_total.load(Ordering::Acquire)
+    );
+
+    // Leg 1 assertions (streamed DROP+ADD same type)
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_str` FINAL WHERE `status` = 'x'"),
+        0,
+        "streamed pre-DROP update must not survive StreamCommit"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_str` FINAL WHERE `status` = 'old'"),
+        0
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_str` FINAL WHERE `note` = 'post'"),
+        1
+    );
+
+    // Leg 2 assertions (streamed DROP text + ADD int)
+    assert_eq!(
+        query_i64(&db, "SELECT `status` FROM `s_str_int` FINAL WHERE `id` = 1"),
+        42
+    );
+    assert_eq!(
+        query_i64(
+            &db,
+            "SELECT COUNT(*) FROM `s_str_int` FINAL WHERE `id` = 5 AND `status` IS NULL"
+        ),
+        1
+    );
+
+    // Leg 3 assertions (2PC DROP+ADD same type)
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_2pc` FINAL WHERE `status` = 'x'"),
+        0,
+        "2PC pre-DROP update must not survive CommitPrepared"
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_2pc` FINAL WHERE `status` = 'old'"),
+        0
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `s_2pc` FINAL WHERE `note` = 'post'"),
+        1
+    );
+
+    // Leg 4 assertions (2PC ALTER COLUMN TYPE ... USING)
+    assert_eq!(
+        query_i64(&db, "SELECT `amount` FROM `o_2pc` FINAL WHERE `id` = 5"),
+        7700
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `o_2pc` FINAL WHERE `amount` = 1000"),
+        19
+    );
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM `o_2pc` FINAL WHERE `note` = 'post'"),
+        1
+    );
+
+    // Leg 5 assertions (rolled-back 2PC ADD COLUMN)
+    let o_2pc_cols: Vec<String> = db
+        .custom_tables()
+        .describe_table("o_2pc")
+        .unwrap()
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    assert!(
+        !o_2pc_cols.iter().any(|c| c == "rolled_back_col"),
+        "rolled-back 2PC ADD COLUMN must not exist on destination: {o_2pc_cols:?}"
+    );
+
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
