@@ -930,3 +930,280 @@ fn trajectory_rls_parity_over_pgwire_and_clickhouse_protocols() {
     }
     drop(pg);
 }
+
+fn with_session_and_env(mut sp: Span, session_id: &str, env: &str) -> Span {
+    sp.session_id = session_id.into();
+    sp.attributes
+        .insert("environment".into(), JsonValue::String(env.into()));
+    sp
+}
+
+/// Deferred RLS trajectory evaluation must apply the exact same trace-scoped prefilter
+/// (`project_id`/`org_id`/`workspace_id`/`user_id`/`session_id`/`conversation_id` + ±1h time
+/// bounds) as the columnar matcher so admin, promoted-column RLS roles, and deferred RLS roles
+/// agree on fully visible spans and never flip answers across CDC-offload, LWW, or flush states.
+#[test]
+fn trajectory_deferred_and_columnar_prefilter_parity_across_roles_and_storage_states() {
+    let dir = TempDirGuard::new("deferred_columnar_prefilter_parity");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.enable_query_cache = false;
+    let db = TrajectDb::open(cfg).unwrap();
+    setup_roles_and_policies(&db);
+
+    // Additional promoted-column RLS role (`environment` is promoted and CDC-offloadable).
+    db.query("CREATE ROLE te").unwrap();
+    db.query("GRANT SELECT ON spans TO te").unwrap();
+    db.query("GRANT SELECT ON traces TO te").unwrap();
+    db.query("CREATE POLICY te_p ON spans FOR te USING (environment = 'prod')")
+        .unwrap();
+
+    let base_ns = 1_700_000_000_000_000_000u64;
+    let two_hours_ns = 2 * 3_600_000_000_000u64;
+
+    // Trace 1: all spans visible to admin and `tt` (tenant_id='A'), but middle TOOL has project_id='B'.
+    // `WHERE project_id = 'A' AND TRAJECTORY 'LLM -> LLM'` must match identically for admin and `tt`.
+    let tid_proj = TraceId([0xa1; 16]);
+    db.ingest_spans(vec![
+        with_session_and_env(
+            make_span(
+                tid_proj,
+                1,
+                0,
+                base_ns,
+                SpanKind::Llm,
+                "p-llm1",
+                "",
+                SpanStatus::Ok,
+                "A",
+                "A",
+            ),
+            "P1",
+            "prod",
+        ),
+        with_session_and_env(
+            make_span(
+                tid_proj,
+                2,
+                1,
+                base_ns + 10_000_000,
+                SpanKind::Tool,
+                "p-tool",
+                "p-tool",
+                SpanStatus::Ok,
+                "B",
+                "A",
+            ),
+            "P1",
+            "prod",
+        ),
+        with_session_and_env(
+            make_span(
+                tid_proj,
+                3,
+                2,
+                base_ns + 20_000_000,
+                SpanKind::Llm,
+                "p-llm2",
+                "",
+                SpanStatus::Ok,
+                "A",
+                "A",
+            ),
+            "P1",
+            "prod",
+        ),
+    ])
+    .unwrap();
+
+    // Trace 2: all spans visible to admin, `ta` (project_id='A'), `te` (environment='prod'),
+    // and `tt` (tenant_id='A'), but middle TOOL has session_id='S2' while outer LLMs have 'S1'.
+    let tid_sess = TraceId([0xa2; 16]);
+    db.ingest_spans(vec![
+        with_session_and_env(
+            make_span(
+                tid_sess,
+                11,
+                0,
+                base_ns,
+                SpanKind::Llm,
+                "s-llm1",
+                "",
+                SpanStatus::Ok,
+                "A",
+                "A",
+            ),
+            "S1",
+            "prod",
+        ),
+        with_session_and_env(
+            make_span(
+                tid_sess,
+                12,
+                1,
+                base_ns + 10_000_000,
+                SpanKind::Tool,
+                "s-tool",
+                "s-tool",
+                SpanStatus::Ok,
+                "A",
+                "A",
+            ),
+            "S2",
+            "prod",
+        ),
+        with_session_and_env(
+            make_span(
+                tid_sess,
+                13,
+                2,
+                base_ns + 20_000_000,
+                SpanKind::Llm,
+                "s-llm2",
+                "",
+                SpanStatus::Ok,
+                "A",
+                "A",
+            ),
+            "S1",
+            "prod",
+        ),
+    ])
+    .unwrap();
+
+    // Trace 3: all spans visible to all roles, with LLM at `base_ns` and TOOL 2 hours later
+    // (> 1h grace window of `build_trajectory_prefilter`) under session_id='T1'.
+    // With `start_ns <= base_ns + 10_000_000`, both columnar and deferred prefilters drop the
+    // TOOL span (`base_ns + 2h > cutoff + 1h`), so `TRAJECTORY 'LLM -> TOOL'` returns 0 for all roles.
+    let tid_time = TraceId([0xa3; 16]);
+    db.ingest_spans(vec![
+        with_session_and_env(
+            make_span(
+                tid_time,
+                21,
+                0,
+                base_ns,
+                SpanKind::Llm,
+                "t-llm1",
+                "",
+                SpanStatus::Ok,
+                "A",
+                "A",
+            ),
+            "T1",
+            "prod",
+        ),
+        with_session_and_env(
+            make_span(
+                tid_time,
+                22,
+                1,
+                base_ns + two_hours_ns,
+                SpanKind::Tool,
+                "t-tool",
+                "t-tool",
+                SpanStatus::Ok,
+                "A",
+                "A",
+            ),
+            "T1",
+            "prod",
+        ),
+    ])
+    .unwrap();
+
+    let proj_tid_hex = tid_proj.to_hex();
+    let time_cutoff = base_ns + 10_000_000;
+    let assert_all_parity = |stage: &str| {
+        // Case A: WHERE project_id = 'A' AND TRAJECTORY 'LLM -> LLM' on Trace 1.
+        let sql_proj_spans = format!(
+            "SELECT span_id FROM spans WHERE trace_id = '{proj_tid_hex}' AND project_id = 'A' AND TRAJECTORY 'LLM -> LLM'"
+        );
+        for role in [None, Some("ta"), Some("te"), Some("tt")] {
+            assert_eq!(
+                row_count(&db, &sql_proj_spans, role),
+                2,
+                "{stage} role={role:?}: spans project_id='A' AND LLM->LLM must match identically"
+            );
+        }
+
+        // Case B: WHERE session_id = 'S1' AND TRAJECTORY 'LLM -> LLM' on Trace 2.
+        let sql_sess_spans =
+            "SELECT span_id FROM spans WHERE session_id = 'S1' AND TRAJECTORY 'LLM -> LLM'";
+        let sql_sess_traces =
+            "SELECT trace_id FROM traces WHERE session_id = 'S1' AND TRAJECTORY 'LLM -> LLM'";
+        for role in [None, Some("ta"), Some("te"), Some("tt")] {
+            assert_eq!(
+                row_count(&db, sql_sess_spans, role),
+                2,
+                "{stage} role={role:?}: spans session_id='S1' AND LLM->LLM must match identically"
+            );
+            assert_eq!(
+                row_count(&db, sql_sess_traces, role),
+                1,
+                "{stage} role={role:?}: traces session_id='S1' AND LLM->LLM must match identically"
+            );
+        }
+
+        // Case C: ±1h time-window prefilter parity on Trace 3.
+        let sql_time_spans = format!(
+            "SELECT span_id FROM spans WHERE session_id = 'T1' AND start_ns <= {time_cutoff} AND TRAJECTORY 'LLM -> TOOL'"
+        );
+        for role in [None, Some("ta"), Some("te"), Some("tt")] {
+            assert_eq!(
+                row_count(&db, &sql_time_spans, role),
+                0,
+                "{stage} role={role:?}: ±1h time-bound prefilter parity must match identically"
+            );
+        }
+    };
+
+    // 1. Clean memtable (ta/te take columnar fast path; tt takes deferred path).
+    assert_all_parity("clean_memtable");
+
+    // 2. Unrelated CDC-offloaded `environment` attribute in memtable forces `te` onto the
+    //    deferred path (`memtable_has_cdc_attr_key("environment")` / `deferred_policy_value`).
+    let mut cdc_span = make_span(
+        TraceId([0xa4; 16]),
+        31,
+        0,
+        base_ns,
+        SpanKind::Custom,
+        "cdc-noise",
+        "",
+        SpanStatus::Ok,
+        "OTHER",
+        "OTHER",
+    );
+    cdc_span
+        .attributes
+        .insert("environment".into(), JsonValue::String("x".repeat(4096)));
+    db.ingest_span(cdc_span).unwrap();
+    assert_all_parity("cdc_memtable_deferred");
+
+    // 3. Flush to columnar segments (including the CDC-offloaded attribute).
+    db.flush().unwrap();
+    assert_all_parity("post_flush");
+
+    // 4. Unrelated LWW-versioned span forces ALL roles (including `ta` on `project_id = 'A'`)
+    //    onto the deferred `evaluate_trajectory_patterns_over_spans` path (`lww_active = true`).
+    let mut lww_span = make_span(
+        TraceId([0xa5; 16]),
+        41,
+        0,
+        base_ns,
+        SpanKind::Custom,
+        "lww-noise",
+        "",
+        SpanStatus::Ok,
+        "OTHER",
+        "OTHER",
+    );
+    lww_span
+        .attributes
+        .insert("_version".into(), JsonValue::Int(1));
+    db.ingest_span(lww_span).unwrap();
+    assert_all_parity("lww_forced_deferred_memtable");
+
+    db.flush().unwrap();
+    assert_all_parity("lww_forced_deferred_flushed");
+}

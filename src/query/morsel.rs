@@ -67,6 +67,11 @@ thread_local! {
     static IN_SCOPED_POOL_WORKER: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(test)]
+pub(crate) fn in_scoped_pool_worker() -> bool {
+    IN_SCOPED_POOL_WORKER.with(Cell::get)
+}
+
 struct JobInner {
     num_tasks: usize,
     max_helpers: usize,
@@ -417,13 +422,14 @@ pub fn run_scoped<F>(num_tasks: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
-    // Pool workers evaluate custom-table aggregates and subqueries for the caller, so they inherit
-    // whether the caller applies a replicated log entry and its active apply level.
+    // Pool workers evaluate custom-table aggregates and trajectory subqueries for the caller, so
+    // they inherit the dedicated legacy flags from the calling thread without altering unrelated
+    // apply-level gates on workers.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
-    let apply_ctx = crate::cluster::apply_level::capture_worker_apply_context();
+    let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
         crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
-            crate::cluster::apply_level::with_worker_apply_context(apply_ctx, || f(idx))
+            crate::query::executor::with_trajectory_prefilter_legacy(traj_legacy, || f(idx))
         })
     });
 }
@@ -439,10 +445,10 @@ where
 {
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
-    let apply_ctx = crate::cluster::apply_level::capture_worker_apply_context();
+    let traj_legacy = crate::query::executor::trajectory_prefilter_legacy();
     let task = |idx: usize| {
         crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
-            crate::cluster::apply_level::with_worker_apply_context(apply_ctx, || f(idx))
+            crate::query::executor::with_trajectory_prefilter_legacy(traj_legacy, || f(idx))
         })
     };
     let cpu_pool = ScopedWorkerPool::global();

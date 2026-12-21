@@ -3461,6 +3461,38 @@ fn visible_and_matches(
     row_satisfies_rls(row, policies) && terms.iter().all(|term| eval_bool(term, row, ctx))
 }
 
+thread_local! {
+    /// Worker-side copy of whether the calling thread keeps legacy (apply-level-1) `TRAJECTORY`
+    /// evaluation semantics during replicated apply, forwarded exclusively for this gate by
+    /// `morsel::run_scoped` and `morsel::run_scoped_limited`.
+    static WORKER_TRAJECTORY_PREFILTER_LEGACY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// `true` while this thread (or the caller that dispatched this scoped pool worker) must keep
+/// level-1 `TRAJECTORY` prefilter, fast-path, and visibility semantics during replicated apply
+/// (`LEVEL_TRAJECTORY_PREFILTER_ORDER`).
+pub(crate) fn trajectory_prefilter_legacy() -> bool {
+    WORKER_TRAJECTORY_PREFILTER_LEGACY.with(std::cell::Cell::get)
+        || crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_TRAJECTORY_PREFILTER_ORDER,
+        )
+}
+
+/// Run `f` with this thread's [`WORKER_TRAJECTORY_PREFILTER_LEGACY`] worker flag set to `legacy`,
+/// restoring the previous value afterwards (including on unwind).
+pub(crate) fn with_trajectory_prefilter_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0;
+            WORKER_TRAJECTORY_PREFILTER_LEGACY.with(|c| c.set(prev));
+        }
+    }
+    let _restore = Restore(WORKER_TRAJECTORY_PREFILTER_LEGACY.with(|c| c.replace(legacy)));
+    f()
+}
+
 /// A policy on an offloaded attribute must see the decoded value. Inspect
 /// only its keys and extension aliases, rather than walking the entire row.
 fn deferred_policy_value(
@@ -29134,7 +29166,17 @@ fn execute_select_leaf_inner(
         },
         _ => false,
     });
-    let traj_rls_fast_ok = all_hints.trajectory_patterns.is_empty()
+    // Keep replicated-apply `TRAJECTORY` reads (both policy-free and RLS-scoped) identical to
+    // earlier releases below `LEVEL_TRAJECTORY_PREFILTER_ORDER` so every replica observes the same
+    // pruning, fast-path, visibility, and memory-charge behaviour during a mixed-version window.
+    let legacy_traj_eval = trajectory_prefilter_legacy();
+    let traj_rls_policies: &[RlsPolicy] = if legacy_traj_eval {
+        &[]
+    } else {
+        &span_rls_policies
+    };
+    let traj_rls_fast_ok = legacy_traj_eval
+        || all_hints.trajectory_patterns.is_empty()
         || span_rls_policies.is_empty()
         || (!guard.columnar.segments.iter().any(|seg| {
             seg.attrs_may_require_hydration()
@@ -29419,13 +29461,6 @@ fn execute_select_leaf_inner(
             );
         }
     }
-    // Keep policy-free replicated-apply `TRAJECTORY` reads identical to earlier releases below
-    // `LEVEL_TRAJECTORY_PREFILTER_ORDER` so every replica observes the same pruning, fast-path
-    // behaviour, results, and memory charges during a mixed-version window.
-    let legacy_policy_free_traj_prune = span_rls_policies.is_empty()
-        && crate::cluster::apply_level::replicated_apply_below(
-            crate::cluster::apply_level::LEVEL_TRAJECTORY_PREFILTER_ORDER,
-        );
     // ULTRA-FAST LOCK-FREE COLUMNAR + SHREDDED-ATTRIBUTE PATH for `FROM spans`!
     if use_span_fast_path {
         // Snapshot Arc segment handles + memtable under brief read lock, then DROP `guard` BEFORE I/O!
@@ -29443,8 +29478,7 @@ fn execute_select_leaf_inner(
         } else {
             0
         };
-        let span_seg_prune =
-            all_hints.trajectory_patterns.is_empty() || legacy_policy_free_traj_prune;
+        let span_seg_prune = all_hints.trajectory_patterns.is_empty() || legacy_traj_eval;
         let mut matching_segs: Vec<Arc<ColumnarSegment>> = if stmt_uses_bm25 {
             for seg in &g.columnar.segments {
                 seg.verify_legacy_crc()?;
@@ -29555,7 +29589,7 @@ fn execute_select_leaf_inner(
                 &all_hints.trajectory_patterns,
                 &matching_segs,
                 &memtable_snap,
-                &span_rls_policies,
+                traj_rls_policies,
                 &span_extensions,
                 stmt.where_clause.as_ref(),
                 &plan.hints,
@@ -29567,7 +29601,7 @@ fn execute_select_leaf_inner(
                     plan.segments_scanned = matching_segs.len();
                     plan.segments_pruned = plan.segments_total.saturating_sub(matching_segs.len());
                 }
-            } else if !legacy_policy_free_traj_prune {
+            } else if !legacy_traj_eval {
                 fast_traj_fallback = true;
             }
         }
@@ -30011,14 +30045,14 @@ fn execute_select_leaf_inner(
         let fst_plan = if is_span_table
             && stmt.joins.is_empty()
             && !stmt_uses_bm25
-            && (all_hints.trajectory_patterns.is_empty() || legacy_policy_free_traj_prune)
+            && (all_hints.trajectory_patterns.is_empty() || legacy_traj_eval)
         {
             extract_fst_where_plan_excluding(stmt.where_clause.as_ref(), &no_prefilter_ext_cols)
         } else {
             FstPushdownPlan::default()
         };
         let (time_min_ns, time_max_ns) = if stmt_uses_bm25
-            || (!all_hints.trajectory_patterns.is_empty() && !legacy_policy_free_traj_prune)
+            || (!all_hints.trajectory_patterns.is_empty() && !legacy_traj_eval)
         {
             (None, None)
         } else {
@@ -30320,7 +30354,7 @@ fn execute_select_leaf_inner(
                     && needs_scores_for_entity;
 
                 let span_seg_prune = is_span_table
-                    && (all_hints.trajectory_patterns.is_empty() || legacy_policy_free_traj_prune);
+                    && (all_hints.trajectory_patterns.is_empty() || legacy_traj_eval);
                 let mut matching_segs: Vec<Arc<ColumnarSegment>> = {
                     let mut kept = Vec::with_capacity(g.columnar.segments.len());
                     for seg in &g.columnar.segments {
@@ -30415,7 +30449,7 @@ fn execute_select_leaf_inner(
             };
         let merkle_handle = merkle_handle_opt.as_ref().unwrap();
 
-        let (mut fst_cand_map, mut fst_part_map) = if legacy_policy_free_traj_prune {
+        let (mut fst_cand_map, mut fst_part_map) = if legacy_traj_eval {
             let fst_plan =
                 if is_span_table && stmt.joins.is_empty() && !lww_active && !stmt_uses_bm25 {
                     extract_fst_where_plan_excluding(
@@ -30445,7 +30479,7 @@ fn execute_select_leaf_inner(
                 &all_hints.trajectory_patterns,
                 &matching_segs,
                 &memtable_snap,
-                &span_rls_policies,
+                traj_rls_policies,
                 &span_extensions,
                 stmt.where_clause.as_ref(),
                 &plan.hints,
@@ -30457,9 +30491,9 @@ fn execute_select_leaf_inner(
             .trajectory_patterns
             .iter()
             .all(|p| ctx.trajectory_traces.contains_key(p));
-        let traj_filter_ready = traj_ready || legacy_policy_free_traj_prune;
+        let traj_filter_ready = traj_ready || legacy_traj_eval;
 
-        if !legacy_policy_free_traj_prune
+        if !legacy_traj_eval
             && traj_ready
             && !all_hints.trajectory_patterns.is_empty()
             && is_span_table
@@ -30503,7 +30537,7 @@ fn execute_select_leaf_inner(
         // Skips zero-hit segments with ZERO `.tseg`/Merkle I/O and seeks ONLY candidate `row_idx: u32`s.
         // Bypassed when read-time LWW is active or trajectory matching is still deferred so sibling
         // spans in the same trace cannot be pruned out before trajectory evaluation.
-        if !legacy_policy_free_traj_prune {
+        if !legacy_traj_eval {
             let fst_plan = if is_span_table
                 && stmt.joins.is_empty()
                 && !lww_active
@@ -31957,12 +31991,30 @@ fn execute_select_leaf_inner(
                 } else {
                     None
                 };
-            let fb_vec_pred = extract_pushable_vec_pred_excluding(
-                fb_where_owned.as_ref(),
-                &mut fb_filter_attrs,
-                Some(&ctx),
-                &no_prefilter_ext_cols,
-            );
+            let fb_vec_pred = if fb_where_owned.is_some() {
+                extract_pushable_vec_pred_excluding(
+                    fb_where_owned.as_ref(),
+                    &mut fb_filter_attrs,
+                    Some(&ctx),
+                    &no_prefilter_ext_cols,
+                )
+            } else if is_span_table
+                && !lww_active
+                && !stmt_uses_bm25
+                && !traj_filter_ready
+                && !legacy_traj_eval
+                && stmt.joins.is_empty()
+                && no_prefilter_ext_cols.is_empty()
+            {
+                build_trajectory_prefilter(
+                    stmt.where_clause.as_ref(),
+                    &plan.hints,
+                    &mut fb_filter_attrs,
+                    &ctx,
+                )
+            } else {
+                None
+            };
             let mut fb_filter_mask = crate::storage::columnar_seg::ColMask::default();
             if let Some(ref vp) = fb_vec_pred {
                 collect_vec_pred_col_mask(vp, &mut fb_filter_mask);
@@ -32161,14 +32213,16 @@ fn execute_select_leaf_inner(
         let mut invisible_traces: HashSet<TraceId> = HashSet::new();
         let mut kept: Vec<Span> = Vec::with_capacity(loaded_spans.len());
         for mut sp in loaded_spans {
-            let defer_policy = span_policy_needs_payload
-                || deferred_policy_value(&sp, &span_rls_policies, &span_extensions);
-            if defer_policy
-                && let Some(ref mh) = merkle_handle_opt
-            {
-                let hbytes = crate::engine::hydrate_span_with_handle(&mut sp, mh)?;
-                if hbytes > 0 {
-                    qctx.reserve_memory(hbytes)?;
+            if !legacy_traj_eval {
+                let defer_policy = span_policy_needs_payload
+                    || deferred_policy_value(&sp, &span_rls_policies, &span_extensions);
+                if defer_policy
+                    && let Some(ref mh) = merkle_handle_opt
+                {
+                    let hbytes = crate::engine::hydrate_span_with_handle(&mut sp, mh)?;
+                    if hbytes > 0 {
+                        qctx.reserve_memory(hbytes)?;
+                    }
                 }
             }
             let row = span_to_row(&sp);
@@ -32204,12 +32258,32 @@ fn execute_select_leaf_inner(
             .cloned()
             .collect();
         if !missing.is_empty() {
-            if !derived_span_rollup_rls && !span_rls_policies.is_empty() {
+            if !legacy_traj_eval {
+                let mut traj_prefilter_attrs: Vec<String> = Vec::new();
+                let traj_prefilter = build_trajectory_prefilter(
+                    stmt.where_clause.as_ref(),
+                    &plan.hints,
+                    &mut traj_prefilter_attrs,
+                    &ctx,
+                );
+                let check_span_rls = !derived_span_rollup_rls && !span_rls_policies.is_empty();
+                let needs_attr_hydrate = |sp: &Span| -> bool {
+                    traj_prefilter_attrs.iter().any(|k| {
+                        sp.attributes
+                            .get(k)
+                            .and_then(JsonValue::as_str)
+                            .is_some_and(|v| {
+                                v.starts_with(crate::engine::ATTR_CDC_STR_PREFIX)
+                                    || v.starts_with(crate::engine::ATTR_CDC_JSON_PREFIX)
+                            })
+                    })
+                };
                 if let Some(ref mh) = merkle_handle_opt {
                     for sp in &mut loaded_spans {
-                        if span_policy_needs_payload
-                            || deferred_policy_value(sp, &span_rls_policies, &span_extensions)
-                        {
+                        let hydrate_for_rls = check_span_rls
+                            && (span_policy_needs_payload
+                                || deferred_policy_value(sp, &span_rls_policies, &span_extensions));
+                        if hydrate_for_rls || needs_attr_hydrate(sp) {
                             let hbytes = crate::engine::hydrate_span_with_handle(sp, mh)?;
                             if hbytes > 0 {
                                 qctx.reserve_memory(hbytes)?;
@@ -32220,8 +32294,14 @@ fn execute_select_leaf_inner(
                 let visible_spans: Vec<&Span> = loaded_spans
                     .iter()
                     .filter(|sp| {
-                        let row = span_to_row_with_exts(sp, &span_extensions);
-                        row_satisfies_rls(&row, &span_rls_policies)
+                        let rls_ok = !check_span_rls || {
+                            let row = span_to_row_with_exts(sp, &span_extensions);
+                            row_satisfies_rls(&row, &span_rls_policies)
+                        };
+                        rls_ok
+                            && traj_prefilter
+                                .as_ref()
+                                .is_none_or(|p| eval_vec_pred_span(p, sp))
                     })
                     .collect();
                 evaluate_trajectory_patterns_over_spans(&missing, &visible_spans, &mut ctx)?;
@@ -102885,11 +102965,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Inside a Multi-Raft entry or migration guard, policy-free (admin) `TRAJECTORY` reads follow
-    /// the entry's apply level (`LEVEL_TRAJECTORY_PREFILTER_ORDER`), including when evaluated on
-    /// scoped pool workers. Below level 2 they keep the earlier segment, FST, and >64-filter
-    /// fast-path order; directly or at level 2 they evaluate `TRAJECTORY` before span-level
-    /// pruning and fall back from the fast path at 64 or more distinct name filters.
+    /// Inside a Multi-Raft entry or migration guard, `TRAJECTORY` reads (both policy-free and
+    /// RLS-scoped) follow the entry's apply level (`LEVEL_TRAJECTORY_PREFILTER_ORDER`), including
+    /// when evaluated on scoped pool helper threads. Below level 2 they keep the earlier segment,
+    /// FST, >64-filter fast-path, and RLS-visibility semantics without changing unrelated level-2
+    /// gates on pool workers; directly or at level 2 they scope `TRAJECTORY` strictly to
+    /// RLS-visible spans, evaluate `TRAJECTORY` before span-level pruning, and fall back from the
+    /// fast path when a query has more than 64 distinct name filters.
     #[test]
     fn trajectory_prefilter_order_follows_the_entry_apply_level() {
         use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_TRAJECTORY_PREFILTER_ORDER};
@@ -102900,26 +102982,52 @@ mod tests {
         cfg.enable_query_cache = false;
         let db = TrajectDb::open(cfg).unwrap();
 
+        db.query("CREATE ROLE ta").unwrap();
+        db.query("CREATE ROLE tt").unwrap();
+        for role in ["ta", "tt"] {
+            db.query(&format!("GRANT SELECT ON spans TO {role}"))
+                .unwrap();
+            db.query(&format!("GRANT SELECT ON traces TO {role}"))
+                .unwrap();
+        }
+        db.query("CREATE POLICY ta_p ON spans FOR ta USING (project_id = 'A')")
+            .unwrap();
+        db.query("CREATE POLICY tt_p ON spans FOR tt USING (tenant_id = 'A')")
+            .unwrap();
+        db.query("GRANT SELECT ON traj_dml_targets TO tt").unwrap();
+        db.query("GRANT INSERT, DELETE ON * TO tt").unwrap();
+        db.query_as_role(
+            "CREATE TABLE traj_dml_targets (trace_id String) ENGINE=MergeTree ORDER BY trace_id",
+            Some("tt"),
+        )
+        .unwrap();
+
         let tid = TraceId([0x91; 16]);
         let base_ns = 1_700_000_000_000_000_000u64;
-        // Segment 1: middle TOOL span with empty model and no "plan" text.
-        let tool_span = Span {
+        // Segment 1: middle TOOL span with empty model, no "plan" text, and hidden project/tenant 'B'.
+        let mut tool_span = Span {
             trace_id: tid,
             span_id: SpanId([2; 8]),
             step_index: 1,
             start_ns: base_ns + 10_000_000,
             end_ns: base_ns + 11_000_000,
             kind: SpanKind::Tool,
-            name: "helper".into(),
-            tool_name: "helper".into(),
-            status: SpanStatus::Ok,
+            name: "payroll-export".into(),
+            tool_name: "payroll-export".into(),
+            status: SpanStatus::Error,
             ..Default::default()
         };
+        tool_span
+            .attributes
+            .insert("project_id".into(), JsonValue::String("B".into()));
+        tool_span
+            .attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
         db.ingest_span(tool_span).unwrap();
         db.flush().unwrap();
 
-        // Segment 2: outer LLM spans with model='gpt-4' and name='plan'/'summarize'.
-        let llm1 = Span {
+        // Segment 2: outer LLM spans with model='gpt-4', name='plan'/'summarize', and project/tenant 'A'.
+        let mut llm1 = Span {
             trace_id: tid,
             span_id: SpanId([1; 8]),
             step_index: 0,
@@ -102932,7 +103040,11 @@ mod tests {
             status: SpanStatus::Ok,
             ..Default::default()
         };
-        let llm2 = Span {
+        llm1.attributes
+            .insert("project_id".into(), JsonValue::String("A".into()));
+        llm1.attributes
+            .insert("tenant_id".into(), JsonValue::String("A".into()));
+        let mut llm2 = Span {
             trace_id: tid,
             span_id: SpanId([3; 8]),
             step_index: 2,
@@ -102945,19 +103057,23 @@ mod tests {
             status: SpanStatus::Ok,
             ..Default::default()
         };
+        llm2.attributes
+            .insert("project_id".into(), JsonValue::String("A".into()));
+        llm2.attributes
+            .insert("tenant_id".into(), JsonValue::String("A".into()));
         db.ingest_spans(vec![llm1, llm2]).unwrap();
         db.flush().unwrap();
 
-        // (1) Fast path: model='gpt-4' prunes Segment 1 at level 1 -> 2 rows; direct/level 2 -> 0.
+        // (1) Fast path (admin): model='gpt-4' prunes Segment 1 at level 1 -> 2 rows; direct/level 2 -> 0.
         let sql_fast_seg =
             "SELECT span_id FROM spans WHERE model = 'gpt-4' AND TRAJECTORY 'LLM -> LLM'";
-        // (2) Standard path (output_text projection): FST SEARCH_TEXT('plan') prunes Segment 1
-        // before trajectory matching at level 1 -> 0 rows; direct/level 2 -> 1 row.
+        // (2) Standard path (admin, output_text projection): FST SEARCH_TEXT('plan') prunes
+        // Segment 1 before trajectory matching at level 1 -> 0 rows; direct/level 2 -> 1 row.
         let sql_std_fst = "SELECT span_id, output_text FROM spans WHERE SEARCH_TEXT('plan') AND TRAJECTORY 'LLM -> TOOL -> LLM'";
-        // (3) Fast path with 65 distinct step name filters: at level 1 the spans fast path skips
-        // `fast_traj_fallback` and continues with an unpopulated `ctx.trajectory_traces` -> 0;
-        // directly and at level 2 `fast_traj_fallback` routes into the deferred matcher which
-        // evaluates `LLM(plan)` across the trace -> 3.
+        // (3) Fast path (admin) with 65 distinct step name filters (>64): at level 1 the spans
+        // fast path skips `fast_traj_fallback` and continues with an unpopulated
+        // `ctx.trajectory_traces` -> 0; directly and at level 2 `fast_traj_fallback` routes into
+        // the deferred matcher which evaluates `LLM(plan)` across the trace -> 3.
         let mut or_terms = vec!["TRAJECTORY 'LLM(plan)'".to_string()];
         for i in 1..=64 {
             or_terms.push(format!("TRAJECTORY 'TOOL(filter_{i})'"));
@@ -102966,63 +103082,163 @@ mod tests {
             "SELECT count() FROM spans WHERE {}",
             or_terms.join(" OR ")
         );
+        // (4) RLS role `ta` (promoted project_id='A' on `traces`, where `dev` did not inject
+        // `project_id` into `stmt.where_clause`) and `tt` (non-promoted tenant_id='A' on `spans`):
+        // at level 1 replicated apply keeps earlier unfiltered matcher (sees hidden TOOL(payroll)
+        // -> 1 trace for `ta`, 2 spans for `tt`); directly and at level 2 hidden TOOL(payroll) is
+        // masked -> 0 rows for both.
+        let sql_rls_hidden_traces =
+            "SELECT trace_id FROM traces WHERE TRAJECTORY 'TOOL(payroll)'";
+        let sql_rls_hidden_spans =
+            "SELECT span_id FROM spans WHERE TRAJECTORY 'TOOL(payroll)'";
 
-        let eval_triple = || -> (usize, usize, i64) {
+        type TrajSuiteResult = (usize, usize, i64, usize, usize);
+        let eval_suite = || -> TrajSuiteResult {
             let r1 = db.query(sql_fast_seg).unwrap().rows.len();
             let r2 = db.query(sql_std_fst).unwrap().rows.len();
             let r3 = db.query(&sql_many_filters).unwrap().rows[0][0]
                 .as_i64()
                 .unwrap();
-            (r1, r2, r3)
+            let r4_ta = db
+                .query_as_role(sql_rls_hidden_traces, Some("ta"))
+                .unwrap()
+                .rows
+                .len();
+            let r5_tt = db
+                .query_as_role(sql_rls_hidden_spans, Some("tt"))
+                .unwrap()
+                .rows
+                .len();
+            (r1, r2, r3, r4_ta, r5_tt)
         };
-        let eval_pool = || -> Vec<(usize, usize, i64)> {
-            crate::query::morsel::run_scoped_map(4, 4, |_| eval_triple())
+        // Unrelated level-2 gate check (regex adjacent-empty-match skip): pool helper threads must
+        // keep their baseline `dev` behaviour (`["aaa", "", ""]`), proving only the dedicated
+        // PR-#74 trajectory worker flag is forwarded.
+        let direct_regex = vec!["aaa".to_string(), String::new(), String::new()];
+        let eval_on_real_helper = || -> TrajSuiteResult {
+            let helper_ran = std::sync::atomic::AtomicBool::new(false);
+            let helper_result: std::sync::Mutex<Option<TrajSuiteResult>> =
+                std::sync::Mutex::new(None);
+            let _ = crate::query::morsel::run_scoped_map(4, 4, |_| {
+                if crate::query::morsel::in_scoped_pool_worker() {
+                    let res = eval_suite();
+                    assert_eq!(
+                        extract_regex_matches("aaa-b", "(a*)", usize::MAX),
+                        direct_regex,
+                        "unrelated level-2 regex gate must stay unchanged on pool workers"
+                    );
+                    *helper_result.lock().unwrap() = Some(res);
+                    helper_ran.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !helper_ran.load(std::sync::atomic::Ordering::Acquire)
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            assert!(
+                helper_ran.load(std::sync::atomic::Ordering::Acquire),
+                "expected at least one real scoped pool helper thread to execute"
+            );
+            helper_result.into_inner().unwrap().unwrap()
         };
 
-        let modern = (0usize, 1usize, 3i64);
-        let legacy = (2usize, 0usize, 0i64);
+        let modern = (0usize, 1usize, 3i64, 0usize, 0usize);
+        let legacy = (2usize, 0usize, 0i64, 1usize, 2usize);
 
-        // Outside any entry: updated semantics on main thread and pool workers.
-        assert_eq!(eval_triple(), modern, "direct policy-free read");
-        assert_eq!(eval_pool(), vec![modern; 4], "direct read on pool workers");
+        // Outside any entry: updated semantics on main thread and real pool helper thread.
+        assert_eq!(eval_suite(), modern, "direct read");
+        assert_eq!(eval_on_real_helper(), modern, "direct read on pool helper");
 
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 31, || {
-            assert_eq!(eval_triple(), legacy, "unstamped entry keeps level-1 order");
+            assert_eq!(eval_suite(), legacy, "unstamped entry keeps level-1 semantics");
             assert_eq!(
-                eval_pool(),
-                vec![legacy; 4],
-                "unstamped entry on pool workers keeps level-1 order"
+                eval_on_real_helper(),
+                legacy,
+                "unstamped entry on pool helper keeps level-1 semantics"
             );
             {
                 let _l1 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER - 1);
-                assert_eq!(eval_triple(), legacy, "level 1 keeps earlier order");
+                assert_eq!(eval_suite(), legacy, "level 1 keeps earlier semantics");
                 assert_eq!(
-                    eval_pool(),
-                    vec![legacy; 4],
-                    "level 1 on pool workers keeps earlier order"
+                    eval_on_real_helper(),
+                    legacy,
+                    "level 1 on pool helper keeps earlier semantics"
                 );
             }
             {
                 let _l2 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER);
-                assert_eq!(eval_triple(), modern, "level 2 adopts updated order");
+                assert_eq!(eval_suite(), modern, "level 2 adopts updated semantics");
                 assert_eq!(
-                    eval_pool(),
-                    vec![modern; 4],
-                    "level 2 on pool workers adopts updated order"
+                    eval_on_real_helper(),
+                    modern,
+                    "level 2 on pool helper adopts updated semantics"
                 );
             }
         });
 
-        // Migration guard outside Raft also keeps level-1 behaviour on main thread and pool workers.
+        // Migration guard outside Raft also keeps level-1 semantics on main thread and pool helper.
         {
             let _migration = crate::engine::ReplicatedApplyGuard::enter(0);
-            assert_eq!(eval_triple(), legacy, "migration guard keeps level-1 order");
+            assert_eq!(eval_suite(), legacy, "migration guard keeps level-1 semantics");
             assert_eq!(
-                eval_pool(),
-                vec![legacy; 4],
-                "migration guard on pool workers keeps level-1 order"
+                eval_on_real_helper(),
+                legacy,
+                "migration guard on pool helper keeps level-1 semantics"
             );
         }
+
+        // End-to-end replicated DML subquery as RLS role `tt`:
+        // Level 1 matches hidden TOOL(payroll) and deletes the target row (identical to dev);
+        // level 2 / direct masks hidden TOOL(payroll) and preserves the target row.
+        let tid_hex = tid.to_hex();
+        let seed_target = || {
+            db.query("DELETE FROM traj_dml_targets WHERE 1 = 1").unwrap();
+            db.query(&format!(
+                "INSERT INTO traj_dml_targets VALUES ('{tid_hex}')"
+            ))
+            .unwrap();
+        };
+        let remaining_targets = || -> usize {
+            db.query("SELECT trace_id FROM traj_dml_targets")
+                .unwrap()
+                .rows
+                .len()
+        };
+        let dml_sql = "DELETE FROM traj_dml_targets WHERE trace_id IN (SELECT trace_id FROM spans WHERE TRAJECTORY 'TOOL(payroll)')";
+
+        seed_target();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 32, || {
+            let _l1 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER - 1);
+            db.query_as_role_replicated_apply(dml_sql, Some("tt")).unwrap();
+        });
+        assert_eq!(
+            remaining_targets(),
+            0,
+            "level-1 replicated DML subquery as tt keeps prior visibility semantics"
+        );
+
+        seed_target();
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 33, || {
+            let _l2 = ApplyLevelScope::enter(LEVEL_TRAJECTORY_PREFILTER_ORDER);
+            db.query_as_role_replicated_apply(dml_sql, Some("tt")).unwrap();
+        });
+        assert_eq!(
+            remaining_targets(),
+            1,
+            "level-2 replicated DML subquery as tt scopes TRAJECTORY to visible spans"
+        );
+
+        seed_target();
+        db.query_as_role(dml_sql, Some("tt")).unwrap();
+        assert_eq!(
+            remaining_targets(),
+            1,
+            "direct DML subquery as tt scopes TRAJECTORY to visible spans"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
