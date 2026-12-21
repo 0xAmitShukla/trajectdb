@@ -16595,11 +16595,16 @@ impl TrajectDb {
         // Raw score keys erased below, retracted from score MVs after the inner lock is
         // released (`TRA-310`).
         let mut mv_score_deletes: Vec<(String, u64)> = Vec::new();
-        let (remote_removed, plan, eval_plan, merkle_links, has_checkpoint_ext) = if !include_trace_linked
+        let needs_trace_links =
+            include_trace_linked && db.eval_lsm.has_trace_linked_purge_candidates()?;
+        let (remote_removed, plan, eval_plan, merkle_links, has_checkpoint_ext) = if !needs_trace_links
             && score_bound == 0
         {
-            // Legacy fast path below `LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE` (and legacy empty-user
-            // erasure-ledger replay): byte-for-byte `dev` V3 WAL.
+            // Fast path when no span-link lookup is required before WAL commit (below
+            // `LEVEL_GDPR_TRACE_LINKED_LSM_ERASURE`, legacy empty-user erasure replay, or when no
+            // live score/trace-linked Eval LSM candidate exists). Committing `GdprPurgeUser`
+            // before scanning cold columnar segments preserves deferred cold purge on transient
+            // cold-store read failures while emitting identical V3 WAL bytes.
             let purge_target = PurgeTarget::legacy_user(user_id);
             let eval_plan = db.eval_lsm.plan_purge_with_scope(
                 &purge_target,
@@ -16613,12 +16618,21 @@ impl TrajectDb {
             let (_, purge_lsn) = db
                 .wal
                 .append_records_atomic(&[(WalRecordType::GdprPurgeUser, &wal_payload)], true)?;
+            if self.is_stateless_s3() && include_trace_linked {
+                db.pending_stateless_purges.push(PendingStatelessPurge {
+                    record_type: WalRecordType::GdprPurgeUser,
+                    dataset_payloads: Vec::new(),
+                    wal_payload,
+                });
+            }
             db.columnar.record_tape_user_purge(user_id, purge_lsn)?;
             let remote_removed = if self.is_stateless_s3() {
                 self.begin_user_erasure(&mut db, user_id)?
             } else {
                 0
             };
+            #[cfg(test)]
+            check_stateless_post_commit_fault()?;
             let mem_spans = db.span_memtable.snapshot_all();
             for sp in &mem_spans {
                 if target.matches(sp) {

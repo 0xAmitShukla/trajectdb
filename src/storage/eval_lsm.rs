@@ -3112,6 +3112,88 @@ impl EvalLsmStore {
         Ok(())
     }
 
+    /// Returns `true` when any live Eval LSM entry could require trace/span-link resolution
+    /// (or extended-namespace tombstones / dataset rewrites) during `DELETE USER`.
+    /// When this returns `false` alongside `score_count_bound_for_purge() == 0`, the purge plan
+    /// depends solely on `user_id` equality over legacy namespaces, so `DELETE USER` can commit
+    /// its durable `GdprPurgeUser` WAL record before scanning cold columnar segments.
+    pub(crate) fn has_trace_linked_purge_candidates(&self) -> Result<bool> {
+        for ns in [
+            LsmNamespace::Experiment,
+            LsmNamespace::Checkpoint,
+            LsmNamespace::RlSignal,
+            LsmNamespace::SensorFrame,
+            LsmNamespace::PlanGraph,
+        ] {
+            if self
+                .merged_prefix(Self::composite_key(ns, ""), None)?
+                .values()
+                .any(|e| !e.deleted)
+            {
+                return Ok(true);
+            }
+        }
+        for (_, entry) in self.merged_prefix(DATASET_NS_PREFIX.to_owned(), None)? {
+            if entry.deleted {
+                continue;
+            }
+            let ds = DatasetSnapshot::decode_bin(&entry.payload)?;
+            if ds
+                .items
+                .iter()
+                .any(|item| item.source_trace_id.is_some_and(|t| !t.is_zero()))
+            {
+                return Ok(true);
+            }
+        }
+        for ns in [
+            LsmNamespace::Memory,
+            LsmNamespace::MediaAsset,
+            LsmNamespace::ComputerAction,
+            LsmNamespace::VoiceSession,
+            LsmNamespace::VoiceTurn,
+            LsmNamespace::MediaTrack,
+        ] {
+            for (_, entry) in self.merged_prefix(Self::composite_key(ns, ""), None)? {
+                if entry.deleted {
+                    continue;
+                }
+                let bytes = &entry.payload;
+                let unattributed_trace_linked = match ns {
+                    LsmNamespace::Memory => {
+                        let m = MemoryRecord::decode_bin(bytes)?;
+                        m.user_id.is_empty() && m.source_trace_id.is_some_and(|t| !t.is_zero())
+                    }
+                    LsmNamespace::MediaAsset => {
+                        let a = MediaAsset::decode_bin(bytes)?;
+                        a.user_id.is_empty() && !a.trace_id.is_zero()
+                    }
+                    LsmNamespace::ComputerAction => {
+                        let c = ComputerAction::decode_bin(bytes)?;
+                        c.user_id.is_empty() && !c.trace_id.is_zero()
+                    }
+                    LsmNamespace::VoiceSession => {
+                        let s = VoiceSession::decode_bin(bytes)?;
+                        s.user_id.is_empty() && !s.trace_id.is_zero()
+                    }
+                    LsmNamespace::VoiceTurn => {
+                        let t = VoiceTurn::decode_bin(bytes)?;
+                        t.user_id.is_empty() && !t.trace_id.is_zero()
+                    }
+                    LsmNamespace::MediaTrack => {
+                        let t = MediaTrack::decode_bin(bytes)?;
+                        t.user_id.is_empty() && !t.trace_id.is_zero()
+                    }
+                    _ => unreachable!(),
+                };
+                if unattributed_trace_linked {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn plan_purge_with_scope(
         &self,
         target: &PurgeTarget<'_>,
