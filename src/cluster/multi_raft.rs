@@ -10652,7 +10652,10 @@ impl ShardRaftGroup {
                             }
                         }
                     } else if let Some(sql) = body_json.get("sql").and_then(|v| v.as_str()) {
-                        sql_pieces.extend(crate::storage::migrations::split_sql_statements(sql));
+                        sql_pieces.extend(crate::storage::migrations::split_migration_sql_at(
+                            self.apply_level(),
+                            sql,
+                        )?);
                     }
                     if let Some(down_arr) = body_json.get("down").and_then(|v| v.as_array()) {
                         for item in down_arr {
