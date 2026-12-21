@@ -1088,6 +1088,88 @@ fn custom_table_mv_reconciles_recreated_table_after_rename_away_and_drop_crash()
     let _ = fs::remove_dir_all(&dir2);
 }
 
+#[test]
+fn custom_table_mv_rust_api_drop_recreate_live_insert_and_crash_no_double_count() {
+    // Reproduces drop+recreate directly through the public `db.custom_tables()` Rust API (with no
+    // SQL DROP/CREATE MV hooks):
+    // 1. Live `db.insert_custom_rows` after direct drop+recreate must immediately detect the new
+    //    `table_uuid`, reset cursor to 0 -> 5, and NOT double-count those 5 rows on a clean reopen!
+    // 2. A subsequent crash-injected write before MV WAL on another direct drop+recreate must
+    //    still self-heal via `table_uuid` mismatch at open and reconcile all 5 rows!
+    let dir = temp_dir("mv_rust_api_recreate_uuid");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE ct (id UInt64, bucket UInt8, marker String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+             SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+        )
+        .unwrap();
+        db.insert_custom_rows("ct", make_ct_batch(1, 20)).unwrap();
+        let schema = db.custom_tables().describe_table("ct").unwrap();
+
+        // Direct Rust-API drop & recreate (no SQL hooks), then live insert of 5 rows.
+        db.custom_tables().drop_table("ct").unwrap();
+        db.custom_tables().create_table(schema, false).unwrap();
+        db.insert_custom_rows("ct", make_ct_batch(101, 5)).unwrap();
+
+        let mv_live: i64 = db
+            .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(mv_live, 25);
+    }
+
+    // Clean reopen MUST keep exact 25 (NOT 30 from double-counting the 5 live-folded rows!).
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let mv_after_clean_reopen: i64 = db
+            .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(
+            mv_after_clean_reopen, 25,
+            "clean reopen after Rust-API drop+recreate + live insert must not double-count"
+        );
+
+        // Now drop+recreate directly again and simulate a crash before MV WAL (5 rows committed
+        // to base table only).
+        let schema = db.custom_tables().describe_table("ct").unwrap();
+        db.custom_tables().drop_table("ct").unwrap();
+        db.custom_tables().create_table(schema, false).unwrap();
+        db.custom_tables()
+            .insert_rows("ct", make_ct_batch(201, 5))
+            .unwrap();
+    }
+
+    // Reopen detects the new `table_uuid`, resets cursor to 0, and reconciles all 5 rows (30 total).
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        let mv_after_crash_reopen: i64 = db
+            .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(
+            mv_after_crash_reopen, 30,
+            "reopen after Rust-API drop+recreate + crash before MV WAL must reconcile all 5 rows"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // =================================================================================================
 // 3. Branch-Pinned Segments Do Not Suspend Span Retention Expiry on Main
 // =================================================================================================

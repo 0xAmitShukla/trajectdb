@@ -13749,15 +13749,14 @@ impl CustomTableStore {
         op_id: Option<&str>,
         capture_coerced: bool,
     ) -> Result<(usize, bool, Vec<CustomRow>)> {
-        let (count, replayed, coerced, _) = self
-            .insert_rows_idempotent_returning_coerced_with_seq_in(
-                table,
-                database,
-                rows,
-                op_id,
-                capture_coerced,
-            )?;
-        Ok((count, replayed, coerced))
+        let res = self.insert_rows_idempotent_returning_coerced_with_seq_in(
+            table,
+            database,
+            rows,
+            op_id,
+            capture_coerced,
+        )?;
+        Ok((res.inserted, res.replayed, res.coerced))
     }
 
     pub(crate) fn insert_rows_idempotent_returning_coerced_with_seq_in(
@@ -13789,7 +13788,13 @@ impl CustomTableStore {
                     }
                 }
             }
-            return Ok((0, false, Vec::new(), None));
+            return Ok(CustomInsertWithSeq {
+                inserted: 0,
+                replayed: false,
+                coerced: Vec::new(),
+                seq_range: None,
+                table_uuid: None,
+            });
         }
         let lease = self.tables.lease(table, true)?;
         let _writer = lease.lock_append(table)?;
@@ -13798,6 +13803,8 @@ impl CustomTableStore {
             return Err(DbError::NotFound(format!("custom table '{table}' not found")));
         }
         let actual_table = state.schema.name.clone();
+        let table_uuid = (!state.schema.table_uuid.is_empty())
+            .then(|| state.schema.table_uuid.clone());
         let raft_step = crate::cluster::multi_raft::next_raft_apply_step();
         if let Some((shard_id, raft_index, step)) = raft_step
             && state.is_raft_step_applied(shard_id, raft_index, step)
@@ -13818,12 +13825,24 @@ impl CustomTableStore {
                 .and_then(|&(ridx, stp, s, e)| {
                     (ridx == raft_index && stp == step).then_some((s, e))
                 });
-            return Ok((0, false, coerced_out, recorded_seq_range));
+            return Ok(CustomInsertWithSeq {
+                inserted: 0,
+                replayed: false,
+                coerced: coerced_out,
+                seq_range: recorded_seq_range,
+                table_uuid,
+            });
         }
         if let Some(oid) = op_id
             && let Some(&orig_count) = state.applied_op_ids.get(oid)
         {
-            return Ok((orig_count, true, Vec::new(), None));
+            return Ok(CustomInsertWithSeq {
+                inserted: orig_count,
+                replayed: true,
+                coerced: Vec::new(),
+                seq_range: None,
+                table_uuid,
+            });
         }
         let kr = self.key_ring_clone();
         if (state.tde_encrypted_memtable || state.segments.iter().any(|s| s.tde_encrypted))
@@ -13902,7 +13921,13 @@ impl CustomTableStore {
             },
             |state| self.flush_state_locked(&actual_table, state, true),
         )?;
-        Ok((count, false, coerced_out, seq_range))
+        Ok(CustomInsertWithSeq {
+            inserted: count,
+            replayed: false,
+            coerced: coerced_out,
+            seq_range,
+            table_uuid,
+        })
     }
 
     /// Ephemeral offline bulk-ingest helper (skips WAL serialization/fsync) for parallel
@@ -19196,6 +19221,16 @@ impl CustomTableStore {
             .get(table)
             .ok()
             .map(|st| st.next_seq.saturating_sub(1))
+    }
+
+    /// Return the persistent per-instance `table_uuid` for `table`, or `None` if not found or
+    /// unset on legacy pre-UUID metadata.
+    pub fn table_uuid(&self, table: &str) -> Option<String> {
+        self.tables
+            .get(table)
+            .ok()
+            .map(|st| st.schema.table_uuid.clone())
+            .filter(|u| !u.is_empty())
     }
 
     /// Return the highest `write_seq` assigned by `INSERT` (excluding trailing ranges allocated
@@ -100612,6 +100647,11 @@ impl PinnedCustomTable {
         self.state.next_seq.saturating_sub(1)
     }
 
+    /// Persistent per-instance `table_uuid` of this pinned snapshot, if set.
+    pub fn table_uuid(&self) -> Option<&str> {
+        (!self.state.schema.table_uuid.is_empty()).then_some(self.state.schema.table_uuid.as_str())
+    }
+
     /// The pinned rows, with the same `apply_final` rules as [`CustomTableStore::scan_rows`].
     pub fn scan_rows(&self, apply_final: bool) -> Result<Vec<CustomRow>> {
         #[cfg(test)]
@@ -103349,9 +103389,14 @@ fn verify_ctseg_raw_checksums(
     Ok(())
 }
 
-/// Result tuple of [`CustomTableStore::insert_rows_idempotent_returning_coerced_with_seq_in`]:
-/// `(inserted_count, replayed, coerced_rows, assigned_write_seq_range)`.
-pub(crate) type CustomInsertWithSeq = (usize, bool, Vec<CustomRow>, Option<(u64, u64)>);
+/// Result of [`CustomTableStore::insert_rows_idempotent_returning_coerced_with_seq_in`].
+pub(crate) struct CustomInsertWithSeq {
+    pub(crate) inserted: usize,
+    pub(crate) replayed: bool,
+    pub(crate) coerced: Vec<CustomRow>,
+    pub(crate) seq_range: Option<(u64, u64)>,
+    pub(crate) table_uuid: Option<String>,
+}
 
 /// Deep integrity scrub of `<data_dir>/custom_tables`: verifies `catalog.json`, every table's
 /// `manifest.json` (and active segment presence), every `.ctseg` segment (header/dir CRC32C,

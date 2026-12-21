@@ -6108,15 +6108,17 @@ impl TrajectDb {
             }
         }
         // For pre-upgrade custom-table MVs loaded without a write_seq cursor, adopt the base
-        // table's current sequence (and persist when writable) so post-upgrade writes track
-        // forward without replaying old rows. Also self-heal any MV whose persisted cursor
-        // exceeds the table's current monotonic `max_write_seq` (e.g., crash between DROP/RENAME
-        // and MV cursor reset followed by table recreation).
+        // table's current sequence and table_uuid (and persist when writable) so post-upgrade
+        // writes track forward without replaying old rows. Also self-heal any MV whose persisted
+        // table_uuid differs from the current table instance (or legacy UUID-less cursor exceeding
+        // monotonic `max_write_seq`).
         for table_name in opened.mv_catalog.custom_table_names() {
             if let Some(max_seq) = opened.custom_tables.current_max_write_seq(&table_name) {
+                let table_uuid = opened.custom_tables.table_uuid(&table_name);
                 if let Err(e) = opened.mv_catalog.adopt_legacy_custom_seq(
                     &table_name,
                     max_seq,
+                    table_uuid.as_deref(),
                     !opened.read_only,
                 ) {
                     eprintln!(
@@ -6126,6 +6128,7 @@ impl TrajectDb {
                 if let Err(e) = opened.mv_catalog.heal_stale_custom_cursors(
                     &table_name,
                     max_seq,
+                    table_uuid.as_deref(),
                     !opened.read_only,
                 ) {
                     eprintln!(
@@ -8140,7 +8143,7 @@ impl TrajectDb {
             .mv_catalog
             .source_write(&MvSourceTable::Custom(resolved_table.into()))?;
         let has_mvs = self.mv_catalog.has_custom_mvs(resolved_table);
-        let (inserted, replayed, coerced_rows, seq_range) = self
+        let insert_res = self
             .custom_tables
             .insert_rows_idempotent_returning_coerced_with_seq_in(
                 resolved_table,
@@ -8149,6 +8152,11 @@ impl TrajectDb {
                 op_id,
                 has_mvs,
             )?;
+        let inserted = insert_res.inserted;
+        let replayed = insert_res.replayed;
+        let coerced_rows = insert_res.coerced;
+        let seq_range = insert_res.seq_range;
+        let table_uuid = insert_res.table_uuid;
         // In stateless S3 mode the rows survive the loss of this node only once a published
         // catalog bundle holds them, so every insert route publishes before it acknowledges,
         // whether or not a view reads the table, and an upload that kept the previous bundle
@@ -8165,6 +8173,7 @@ impl TrajectDb {
                     resolved_table,
                     &coerced_rows,
                     seq_range,
+                    table_uuid.as_deref(),
                 )?;
             }
             if !publish && has_mvs && !coerced_rows.is_empty() {

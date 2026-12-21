@@ -5267,11 +5267,7 @@ pub(crate) fn execute_statement_inner(
                         .with_owner_role(caller.role_name.clone())
                         .with_tenant_scope(caller.tenant_scope.clone());
                 }
-                let existed_before = resolve_custom_table_name(db, &name).is_some();
                 db.custom_tables().create_table_allow_traces(schema, false)?;
-                if !existed_before {
-                    let _ = db.mv_catalog().reset_custom_source_seq(&name);
-                }
                 db.bump_data_generation();
                 db.sync_catalog_to_stateless_s3()?;
                 return Ok(ok_status_res(&format!("CREATE TABLE {name}"), cnt as i64, start));
@@ -5505,16 +5501,12 @@ pub(crate) fn execute_statement_inner(
                     "SQL CREATE TABLE with ENCRYPTED columns requires a configured master KMS KeyRing so keys are sealed durably across restarts".into(),
                 ));
             }
-            let existed_before = resolve_custom_table_name(db, &name).is_some();
             db.custom_tables().create_table_inner(
                 schema,
                 if_not_exists,
                 is_physical_traces,
                 allow_shared_retry,
             )?;
-            if !existed_before {
-                let _ = db.mv_catalog().reset_custom_source_seq(&name);
-            }
             db.bump_data_generation();
             db.sync_catalog_to_stateless_s3()?;
             Ok(ok_status_res(&format!("CREATE TABLE {name}"), cnt as i64, start))
@@ -6296,9 +6288,12 @@ pub(crate) fn execute_statement_inner(
                 let _ = db.mv_catalog().reset_custom_source_seq(&actual_old);
             }
             if let Some(renamed_max_seq) = db.custom_tables().current_max_write_seq(&new_name) {
-                let _ = db
-                    .mv_catalog()
-                    .set_custom_source_seq(&new_name, renamed_max_seq);
+                let renamed_uuid = db.custom_tables().table_uuid(&new_name);
+                let _ = db.mv_catalog().set_custom_source_cursor(
+                    &new_name,
+                    renamed_max_seq,
+                    renamed_uuid,
+                );
             }
             db.bump_table_idempotency_generation(&actual_old);
             if !old_name.eq_ignore_ascii_case(&actual_old) {
@@ -8714,22 +8709,30 @@ pub(crate) fn execute_statement_inner(
             };
             let mut populated_rows = 0usize;
             if !populate {
-                let (initial_custom_seq, _cut) =
+                let (initial_custom_seq, initial_table_uuid, _cut) =
                     if let MvSourceTable::Custom(ref tbl) = def.source_table {
                         let cut = db.mv_catalog().source_cut(&def.source_table, qctx)?;
-                        let seq = resolve_custom_table_name(db, tbl)
-                            .and_then(|actual| db.custom_tables().current_max_write_seq(&actual))
+                        let actual = resolve_custom_table_name(db, tbl);
+                        let seq = actual
+                            .as_deref()
+                            .and_then(|a| db.custom_tables().current_max_write_seq(a))
                             .unwrap_or(0);
-                        (Some(seq), Some(cut))
+                        let uid = actual
+                            .as_deref()
+                            .and_then(|a| db.custom_tables().table_uuid(a));
+                        (Some(seq), uid, Some(cut))
                     } else {
-                        (None, None)
+                        (None, None, None)
                     };
-                let _ = db.mv_catalog().create_mv_with_status_at_step_and_custom_seq(
-                    def.clone(),
-                    if_not_exists,
-                    mv_raft_step,
-                    initial_custom_seq,
-                )?;
+                let _ = db
+                    .mv_catalog()
+                    .create_mv_with_status_at_step_and_custom_cursor(
+                        def.clone(),
+                        if_not_exists,
+                        mv_raft_step,
+                        initial_custom_seq,
+                        initial_table_uuid,
+                    )?;
             } else if !already_exists
                 && let Some(mut build) = db.mv_catalog().begin_population_at_step(
                     def.clone(),
@@ -8857,7 +8860,10 @@ pub(crate) fn execute_statement_inner(
                             let pinned = db.custom_tables().pin_table(&actual);
                             drop(cut);
                             let pinned = pinned?;
-                            build.set_custom_applied_seq(pinned.max_write_seq());
+                            build.set_custom_applied_cursor(
+                                pinned.max_write_seq(),
+                                pinned.table_uuid().map(str::to_string),
+                            );
                             let mut rows = pinned.scan_rows(true)?;
                             // Release the pinned files before folding and publishing.
                             drop(pinned);

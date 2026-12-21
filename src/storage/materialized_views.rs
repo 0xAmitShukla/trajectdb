@@ -3328,6 +3328,9 @@ struct LoadedMv {
     /// Sorted, disjoint, non-adjacent `(start_seq, end_seq)` custom-table write ranges applied
     /// ahead of `applied_custom_seq` during concurrent out-of-order inserts.
     applied_custom_ranges: Vec<(u64, u64)>,
+    /// Persistent per-instance UUID of the custom source table that `applied_custom_seq` tracks
+    /// (`None` for non-custom views, pre-tracking checkpoints, or before a table instance is bound).
+    applied_custom_table_uuid: Option<String>,
     // Older checkpoints could persist invalidated groups without erasing them.
     legacy_span_checkpoint: bool,
     /// Cached index of this MV's unconditional `COUNT(*)`/`COUNT(1)` aggregate (if any).
@@ -3399,6 +3402,7 @@ impl LoadedMv {
             applied_raft_steps: BTreeMap::new(),
             applied_custom_seq: None,
             applied_custom_ranges: Vec::new(),
+            applied_custom_table_uuid: None,
             legacy_span_checkpoint: false,
             uncond_count_idx,
             total_count_rows: 0,
@@ -3448,6 +3452,45 @@ impl LoadedMv {
     pub(super) fn init_custom_seq(&mut self, seq: u64) {
         self.applied_custom_seq = Some(seq);
         self.applied_custom_ranges.clear();
+    }
+
+    pub(super) fn init_custom_cursor(&mut self, seq: u64, table_uuid: Option<String>) {
+        self.applied_custom_seq = Some(seq);
+        self.applied_custom_ranges.clear();
+        self.applied_custom_table_uuid = table_uuid.filter(|s| !s.is_empty());
+    }
+
+    /// Advance this MV's custom-table cursor for a live batch `(start_seq, end_seq)` belonging to
+    /// `table_uuid`. If `table_uuid` differs from `self.applied_custom_table_uuid` (meaning the
+    /// source table was dropped/renamed and replaced by a new table instance via any SQL or Rust
+    /// API path), resets the cursor to `0` for the new table UUID before recording the batch.
+    pub(super) fn advance_custom_cursor_for_batch(
+        &mut self,
+        start_seq: u64,
+        end_seq: u64,
+        table_uuid: Option<&str>,
+    ) {
+        let cur_uid = table_uuid.filter(|s| !s.is_empty());
+        let table_replaced = match (self.applied_custom_table_uuid.as_deref(), cur_uid) {
+            (Some(prev_uid), Some(new_uid)) => prev_uid != new_uid,
+            _ => false,
+        };
+        if table_replaced {
+            self.init_custom_cursor(0, cur_uid.map(str::to_string));
+        } else {
+            if self.applied_custom_seq.is_none() {
+                // Pre-upgrade checkpoint loaded without `applied_custom_seq`: all rows before
+                // `start_seq` already existed prior to this batch, so seed the watermark at
+                // `start_seq - 1` instead of 0 to prevent replaying pre-upgrade rows on reopen.
+                self.init_custom_seq(start_seq.saturating_sub(1));
+            }
+            if self.applied_custom_table_uuid.is_none()
+                && let Some(new_uid) = cur_uid
+            {
+                self.applied_custom_table_uuid = Some(new_uid.to_string());
+            }
+        }
+        self.record_custom_seq_range(start_seq, end_seq);
     }
 
     pub(super) fn is_custom_seq_applied(&self, seq: u64) -> bool {
@@ -3964,6 +4007,12 @@ impl LoadedMv {
                 root.insert("applied_custom_ranges".into(), JsonValue::Array(ranges));
             }
         }
+        if let Some(ref uid) = self.applied_custom_table_uuid {
+            root.insert(
+                "applied_custom_table_uuid".into(),
+                JsonValue::String(uid.clone()),
+            );
+        }
         if !touched_seen.is_empty() {
             // TMVW v1 promises a JSON object. Older readers consume the exact
             // same group and removal records and skip this optional LWW index.
@@ -4158,6 +4207,13 @@ impl LoadedMv {
                 self.applied_custom_ranges.sort_unstable();
             }
         }
+        if let Some(uid) = parsed
+            .get("applied_custom_table_uuid")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.applied_custom_table_uuid = Some(uid.to_string());
+        }
         Ok(())
     }
 
@@ -4224,6 +4280,12 @@ impl LoadedMv {
                     .collect();
                 root.insert("applied_custom_ranges".into(), JsonValue::Array(ranges));
             }
+        }
+        if let Some(ref uid) = self.applied_custom_table_uuid {
+            root.insert(
+                "applied_custom_table_uuid".into(),
+                JsonValue::String(uid.clone()),
+            );
         }
         if self.def.source_table == MvSourceTable::Spans {
             root.insert("erasure_aware".into(), JsonValue::Bool(true));
@@ -4379,6 +4441,11 @@ impl LoadedMv {
         self.applied_custom_seq = parsed
             .get("applied_custom_seq")
             .and_then(JsonValue::as_u64);
+        self.applied_custom_table_uuid = parsed
+            .get("applied_custom_table_uuid")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         self.applied_custom_ranges.clear();
         if let Some(arr) = parsed
             .get("applied_custom_ranges")
@@ -5345,15 +5412,22 @@ impl MaterializedViewCatalog {
         if_not_exists: bool,
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<bool> {
-        self.create_mv_with_status_at_step_and_custom_seq(def, if_not_exists, raft_step, None)
+        self.create_mv_with_status_at_step_and_custom_cursor(
+            def,
+            if_not_exists,
+            raft_step,
+            None,
+            None,
+        )
     }
 
-    pub(crate) fn create_mv_with_status_at_step_and_custom_seq(
+    pub(crate) fn create_mv_with_status_at_step_and_custom_cursor(
         &self,
         def: MaterializedViewDef,
         if_not_exists: bool,
         raft_step: Option<(u32, u64, u32)>,
         initial_custom_seq: Option<u64>,
+        initial_table_uuid: Option<String>,
     ) -> Result<bool> {
         Self::validate_definition(&def)?;
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -5388,7 +5462,7 @@ impl MaterializedViewCatalog {
         let is_custom_mv = matches!(def.source_table, MvSourceTable::Custom(_));
         let mut loaded = LoadedMv::new(def);
         if is_custom_mv {
-            loaded.init_custom_seq(initial_custom_seq.unwrap_or(0));
+            loaded.init_custom_cursor(initial_custom_seq.unwrap_or(0), initial_table_uuid);
         }
         if let Some((sid, ridx, step)) = raft_step {
             loaded.record_raft_step(sid, ridx, step);
@@ -6028,17 +6102,19 @@ impl MaterializedViewCatalog {
     /// O(batch) real-time incremental update of all MVs sourced from a generic
     /// custom table (e.g. `tracer_eval_logger`) with O(batch) `.wal` persistence.
     pub fn on_custom_rows_ingested(&self, table_name: &str, rows: &[CustomRow]) -> Result<usize> {
-        self.on_custom_rows_ingested_with_seq(table_name, rows, None)
+        self.on_custom_rows_ingested_with_seq(table_name, rows, None, None)
     }
 
     /// O(batch) real-time incremental update of all MVs sourced from a custom table,
-    /// recording the table's durable `(start_seq, end_seq)` write range in the MV WAL/checkpoint
-    /// so startup recovery can replay any batch committed to the base table before a crash.
+    /// recording the table's durable `(start_seq, end_seq)` write range and `table_uuid` in the MV
+    /// WAL/checkpoint so startup recovery can replay any batch committed to the base table before
+    /// a crash and detect table recreation across every SQL and Rust API path.
     pub(crate) fn on_custom_rows_ingested_with_seq(
         &self,
         table_name: &str,
         rows: &[CustomRow],
         seq_range: Option<(u64, u64)>,
+        table_uuid: Option<&str>,
     ) -> Result<usize> {
         if rows.is_empty() {
             return Ok(0);
@@ -6047,7 +6123,7 @@ impl MaterializedViewCatalog {
         // persistence with concurrent feeds, DDL, and checkpoint replacement.
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         self.populations
-            .capture_rows_with_seq(table_name, rows, seq_range);
+            .capture_rows_with_seq(table_name, rows, seq_range, table_uuid);
         let raft_step = crate::cluster::multi_raft::current_raft_apply_step();
         let checkpoint_every = self.checkpoint_every.load(AtomicOrdering::Relaxed).max(1);
         let mut guard = self
@@ -6068,11 +6144,13 @@ impl MaterializedViewCatalog {
             prev_raft_steps: BTreeMap<u32, (u64, u32)>,
             prev_custom_seq: Option<u64>,
             prev_custom_ranges: Vec<(u64, u64)>,
+            prev_custom_table_uuid: Option<String>,
         }
         struct CursorRollback {
             name: String,
             prev_seq: Option<u64>,
             prev_ranges: Vec<(u64, u64)>,
+            prev_table_uuid: Option<String>,
         }
         let mut dirty_deltas: Vec<PendingMvDelta> = Vec::new();
         let mut unmatched_cursor_rollbacks: Vec<CursorRollback> = Vec::new();
@@ -6097,6 +6175,7 @@ impl MaterializedViewCatalog {
             let prev_raft_steps = mv.applied_raft_steps.clone();
             let prev_custom_seq = mv.applied_custom_seq;
             let prev_custom_ranges = mv.applied_custom_ranges.clone();
+            let prev_custom_table_uuid = mv.applied_custom_table_uuid.clone();
             let mut prev_groups = HashMap::new();
             let mut matched = 0usize;
             let mut touched_groups = HashSet::new();
@@ -6111,16 +6190,7 @@ impl MaterializedViewCatalog {
                 }
             }
             if let Some((start_seq, end_seq)) = seq_range {
-                if mv.applied_custom_seq.is_none() {
-                    // Pre-upgrade checkpoint loaded without `applied_custom_seq`: all rows before
-                    // `start_seq` already existed prior to this batch, so seed the watermark at
-                    // `start_seq - 1` instead of 0 to prevent replaying pre-upgrade rows on reopen.
-                    mv.init_custom_seq(start_seq.saturating_sub(1));
-                }
-                // Table drops/recreations/renames reset or advance the cursor explicitly via
-                // `reset_custom_source_seq` / `set_custom_source_seq`. Here, an already-covered
-                // `end_seq <= watermark` range is an idempotent no-op (never reset to 0).
-                mv.record_custom_seq_range(start_seq, end_seq);
+                mv.advance_custom_cursor_for_batch(start_seq, end_seq, table_uuid);
             }
             if matched > 0 {
                 if let Some((sid, ridx, step)) = raft_step {
@@ -6151,14 +6221,17 @@ impl MaterializedViewCatalog {
                     prev_raft_steps,
                     prev_custom_seq,
                     prev_custom_ranges,
+                    prev_custom_table_uuid,
                 });
             } else if mv.applied_custom_seq != prev_custom_seq
                 || mv.applied_custom_ranges != prev_custom_ranges
+                || mv.applied_custom_table_uuid != prev_custom_table_uuid
             {
                 unmatched_cursor_rollbacks.push(CursorRollback {
                     name: mv.def.name.clone(),
                     prev_seq: prev_custom_seq,
                     prev_ranges: prev_custom_ranges,
+                    prev_table_uuid: prev_custom_table_uuid,
                 });
             }
         }
@@ -6194,12 +6267,14 @@ impl MaterializedViewCatalog {
                             mv.applied_raft_steps = pending.prev_raft_steps;
                             mv.applied_custom_seq = pending.prev_custom_seq;
                             mv.applied_custom_ranges = pending.prev_custom_ranges;
+                            mv.applied_custom_table_uuid = pending.prev_custom_table_uuid;
                         }
                     }
                     for rb in unmatched_cursor_rollbacks.drain(..) {
                         if let Some(mv) = guard.views.get_mut(&rb.name) {
                             mv.applied_custom_seq = rb.prev_seq;
                             mv.applied_custom_ranges = rb.prev_ranges;
+                            mv.applied_custom_table_uuid = rb.prev_table_uuid;
                         }
                     }
                 }
@@ -6231,6 +6306,7 @@ impl MaterializedViewCatalog {
         &self,
         table_name: &str,
         max_seq: u64,
+        table_uuid: Option<&str>,
         persist: bool,
     ) -> Result<()> {
         let _io = self
@@ -6252,7 +6328,7 @@ impl MaterializedViewCatalog {
                 if let Some(mv) = views.get_mut(name)
                     && mv.applied_custom_seq.is_none()
                 {
-                    mv.init_custom_seq(max_seq);
+                    mv.init_custom_cursor(max_seq, table_uuid.map(str::to_string));
                     if persist {
                         let frame_seq = mv.wal_seq;
                         mv.wal_seq = mv.wal_seq.saturating_add(1);
@@ -6390,21 +6466,23 @@ impl MaterializedViewCatalog {
         Some(cols)
     }
 
-    /// Self-heal any custom-table MV whose persisted cursor exceeds the base table's current
-    /// monotonic `max_write_seq` (`next_seq - 1`), which can only happen after a table drop or
-    /// rename-away followed by a recreate (for example across a crash between table DDL and MV
-    /// cursor reset). Resets only those stale MVs to cursor `0` so startup reconciliation can
-    /// recover unapplied rows of the recreated table.
+    /// Self-heal any custom-table MV whose persisted `applied_custom_table_uuid` differs from the
+    /// base table's current `table_uuid` (or, for legacy UUID-less checkpoints, whose cursor
+    /// exceeds the base table's monotonic `max_write_seq`). Resets those stale MVs to cursor `0`
+    /// bound to `table_uuid` so startup reconciliation recovers unapplied rows of the recreated
+    /// table, and binds `applied_custom_table_uuid` on legacy cursors that match.
     pub(crate) fn heal_stale_custom_cursors(
         &self,
         table_name: &str,
         table_max_write_seq: u64,
+        table_uuid: Option<&str>,
         persist: bool,
     ) -> Result<()> {
         let _io = self
             .io_lock
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let cur_uid = table_uuid.filter(|s| !s.is_empty());
         let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
         {
             let mut guard = self
@@ -6427,8 +6505,24 @@ impl MaterializedViewCatalog {
                     .iter()
                     .map(|&(_, e)| e)
                     .fold(w, u64::max);
-                if mv_max > table_max_write_seq {
-                    mv.init_custom_seq(0);
+                let uuid_mismatch = match (mv.applied_custom_table_uuid.as_deref(), cur_uid) {
+                    (Some(prev_uid), Some(new_uid)) => prev_uid != new_uid,
+                    _ => false,
+                };
+                let legacy_seq_exceeds =
+                    mv.applied_custom_table_uuid.is_none() && mv_max > table_max_write_seq;
+                if uuid_mismatch || legacy_seq_exceeds {
+                    mv.init_custom_cursor(0, cur_uid.map(str::to_string));
+                    if persist {
+                        mv.wal_seq = mv.wal_seq.saturating_add(1);
+                        mv.checkpoint_wal_seq = mv.wal_seq;
+                        mv.batches_since_checkpoint = 0;
+                        snapshots.push((mv.def.name.clone(), mv.encode_state_bin()));
+                    }
+                } else if mv.applied_custom_table_uuid.is_none()
+                    && let Some(new_uid) = cur_uid
+                {
+                    mv.applied_custom_table_uuid = Some(new_uid.to_string());
                     if persist {
                         mv.wal_seq = mv.wal_seq.saturating_add(1);
                         mv.checkpoint_wal_seq = mv.wal_seq;
@@ -6480,16 +6574,21 @@ impl MaterializedViewCatalog {
         Some((mv.applied_custom_seq, mv.applied_custom_ranges.clone()))
     }
 
-    /// Reset custom-table sequence tracking on all MVs referencing `table_name` to `0` (used when
-    /// a custom table is dropped or recreated with a fresh sequence counter).
+    /// Reset custom-table sequence tracking on all MVs referencing `table_name` to `(0, None)`
+    /// (used when a custom table is dropped or renamed away from an MV's source name).
     pub(crate) fn reset_custom_source_seq(&self, table_name: &str) -> Result<()> {
-        self.set_custom_source_seq(table_name, 0)
+        self.set_custom_source_cursor(table_name, 0, None)
     }
 
-    /// Set and durably persist custom-table sequence tracking on all MVs referencing `table_name`
-    /// (case-insensitively) to `seq`, clearing any stale out-of-order ranges (used when a table
-    /// is dropped, recreated, truncated, or renamed into an MV's source name).
-    pub(crate) fn set_custom_source_seq(&self, table_name: &str, seq: u64) -> Result<()> {
+    /// Set and durably persist custom-table sequence tracking and `table_uuid` on all MVs
+    /// referencing `table_name` (case-insensitively), clearing any stale out-of-order ranges
+    /// (used when a table is dropped or renamed into an MV's source name).
+    pub(crate) fn set_custom_source_cursor(
+        &self,
+        table_name: &str,
+        seq: u64,
+        table_uuid: Option<String>,
+    ) -> Result<()> {
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let mut guard = self
             .mvs
@@ -6509,7 +6608,7 @@ impl MaterializedViewCatalog {
         let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
         for name in matching_names {
             if let Some(mv) = guard.views.get_mut(&name) {
-                mv.init_custom_seq(seq);
+                mv.init_custom_cursor(seq, table_uuid.clone());
                 mv.wal_seq = mv.wal_seq.saturating_add(1);
                 mv.checkpoint_wal_seq = mv.wal_seq;
                 mv.batches_since_checkpoint = 0;
