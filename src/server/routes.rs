@@ -3522,10 +3522,12 @@ fn store_memory_authorized(
             "memories",
         )?;
     }
-    db.ensure_writable()
-        .map_err(|e| (e.http_status(), e.to_string()))?;
-    db.enforce_geo_residency_for_memory(&mem)
-        .map_err(|e| (e.http_status(), e.to_string()))?;
+    if db.geo_route_gate_enabled() {
+        db.ensure_writable()
+            .map_err(|e| (e.http_status(), e.to_string()))?;
+        db.enforce_geo_residency_for_memory(&mem)
+            .map_err(|e| (e.http_status(), e.to_string()))?;
+    }
 
     let mut guard = db
         .inner
@@ -3566,7 +3568,9 @@ fn store_memory_authorized(
             .eval_lsm
             .get_memory(old_id)
             .map_err(|e| (e.http_status(), e.to_string()))?;
-        if let Some(ref existing_old) = old {
+        if db.geo_route_gate_enabled()
+            && let Some(ref existing_old) = old
+        {
             db.enforce_geo_residency_for_memory(existing_old)
                 .map_err(|e| (e.http_status(), e.to_string()))?;
         }
@@ -3647,7 +3651,8 @@ fn handle_put_computer_action(
             let _ = db.record_media_owner_for_principal(&acl_key, principal);
             HttpResponse::json(201, body)
         }
-        Err(e) => db_err_to_http_resp(e),
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
+        Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
 }
 
@@ -3727,50 +3732,69 @@ fn handle_put_rl_signal(
     if let Err((st, msg)) = check_acl_owner_for_overwrite(db, principal, &acl_key, "RL signal") {
         return HttpResponse::error_json(st, &msg);
     }
-    let body_tenants: Vec<String> = if principal.is_superuser {
-        let mut ts = Vec::new();
-        let mut push_val = |v: &JsonValue| match v {
-            JsonValue::String(s) => {
-                let t = s.trim();
-                if !t.is_empty() && !ts.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
-                    ts.push(t.to_string());
+    let explicit_tenant = if db.geo_route_gate_enabled() {
+        let body_tenants: Vec<String> = if principal.is_superuser {
+            let mut ts = Vec::new();
+            let mut push_val = |v: &JsonValue| match v {
+                JsonValue::String(s) => {
+                    let t = s.trim();
+                    if !t.is_empty() && !ts.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                        ts.push(t.to_string());
+                    }
                 }
-            }
-            JsonValue::Int(i) => {
-                let t = i.to_string();
-                if !ts.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
-                    ts.push(t);
+                JsonValue::Int(i) => {
+                    let t = i.to_string();
+                    if !ts.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
+                        ts.push(t);
+                    }
                 }
-            }
-            _ => {}
-        };
-        for key in ["tenant", "tenant_id", "project_id", "org_id", "workspace_id"] {
-            if let Some(v) = val.get(key) {
-                push_val(v);
-            }
-        }
-        if let Some(attrs) = val.get("attributes").and_then(|v| v.as_object()) {
-            for (k, v) in attrs {
-                let kl = k.trim().to_ascii_lowercase();
-                if matches!(
-                    kl.as_str(),
-                    "tenant" | "tenant_id" | "project_id" | "org_id" | "workspace_id"
-                ) {
+                _ => {}
+            };
+            for key in ["tenant", "tenant_id", "project_id", "org_id", "workspace_id"] {
+                if let Some(v) = val.get(key) {
                     push_val(v);
                 }
             }
+            if let Some(attrs) = val.get("attributes").and_then(|v| v.as_object()) {
+                for (k, v) in attrs {
+                    let kl = k.trim().to_ascii_lowercase();
+                    if matches!(
+                        kl.as_str(),
+                        "tenant" | "tenant_id" | "project_id" | "org_id" | "workspace_id"
+                    ) {
+                        push_val(v);
+                    }
+                }
+            }
+            ts
+        } else {
+            Vec::new()
+        };
+        if body_tenants.len() > 1
+            && let Err(e) = db.enforce_geo_residency_for_tenants(&body_tenants)
+        {
+            return db_err_to_http_resp(e);
         }
-        ts
-    } else {
-        Vec::new()
-    };
-    if body_tenants.len() > 1
-        && let Err(e) = db.enforce_geo_residency_for_tenants(&body_tenants)
-    {
-        return db_err_to_http_resp(e);
-    }
-    let explicit_tenant = if principal.is_superuser {
-        body_tenants.into_iter().next()
+        if principal.is_superuser {
+            body_tenants.into_iter().next()
+        } else {
+            ["tenant_id", "project_id", "org_id", "workspace_id"]
+                .iter()
+                .find_map(|k| {
+                    preds
+                        .iter()
+                        .find(|(col, _)| col == k)
+                        .map(|(_, v)| v.clone())
+                })
+                .or_else(|| {
+                    let scopes = extract_principal_tenant_scopes(principal, None);
+                    if scopes.len() == 1 {
+                        scopes.into_iter().next()
+                    } else {
+                        None
+                    }
+                })
+        }
     } else {
         ["tenant_id", "project_id", "org_id", "workspace_id"]
             .iter()
@@ -3781,9 +3805,15 @@ fn handle_put_rl_signal(
                     .map(|(_, v)| v.clone())
             })
             .or_else(|| {
-                let scopes = extract_principal_tenant_scopes(principal, None);
-                if scopes.len() == 1 {
-                    scopes.into_iter().next()
+                if principal.tenant_scopes.len() == 1 {
+                    principal.tenant_scopes.first().cloned()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if principal.is_superuser {
+                    json_opt_tenant(&val).ok().flatten()
                 } else {
                     None
                 }
@@ -3951,7 +3981,8 @@ fn handle_put_sensor_frame(
             let _ = db.record_media_owner_for_principal(&acl_key, principal);
             HttpResponse::json(201, body)
         }
-        Err(e) => db_err_to_http_resp(e),
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
+        Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
 }
 
@@ -4007,19 +4038,47 @@ fn handle_put_plan(
     {
         return HttpResponse::error_json(st, &msg);
     }
-    let pred_tenants: Vec<String> = ["tenant_id", "project_id", "org_id", "workspace_id"]
-        .iter()
-        .filter_map(|k| {
-            preds
-                .iter()
-                .find(|(col, _)| col == k)
-                .map(|(_, v)| v.clone())
-        })
-        .collect();
-    if !pred_tenants.is_empty()
-        && let Err(e) = db.enforce_geo_residency_for_tenants(&pred_tenants)
-    {
-        return db_err_to_http_resp(e);
+    if db.geo_route_gate_enabled() {
+        let mut plan_tenants: Vec<String> = ["tenant_id", "project_id", "org_id", "workspace_id"]
+            .iter()
+            .filter_map(|k| {
+                preds
+                    .iter()
+                    .find(|(col, _)| col == k)
+                    .map(|(_, v)| v.clone())
+            })
+            .collect();
+        if principal.is_superuser {
+            for key in ["tenant", "tenant_id", "project_id", "org_id", "workspace_id"] {
+                if let Some(JsonValue::String(s)) = val.get(key) {
+                    let t = s.trim();
+                    if !t.is_empty() && !plan_tenants.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        plan_tenants.push(t.to_string());
+                    }
+                }
+            }
+            if let Some(attrs) = val.get("attributes").and_then(|v| v.as_object()) {
+                for (k, v) in attrs {
+                    let kl = k.trim().to_ascii_lowercase();
+                    if matches!(
+                        kl.as_str(),
+                        "tenant" | "tenant_id" | "project_id" | "org_id" | "workspace_id"
+                    ) && let JsonValue::String(s) = v
+                    {
+                        let t = s.trim();
+                        if !t.is_empty() && !plan_tenants.iter().any(|x| x.eq_ignore_ascii_case(t))
+                        {
+                            plan_tenants.push(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if !plan_tenants.is_empty()
+            && let Err(e) = db.enforce_geo_residency_for_tenants(&plan_tenants)
+        {
+            return db_err_to_http_resp(e);
+        }
     }
     let body = plan.to_json().to_canonical_string();
     match db.put_plan(plan) {
@@ -4028,7 +4087,8 @@ fn handle_put_plan(
             let _ = db.record_media_owner_for_principal(&plan_id_acl_key, principal);
             HttpResponse::json(201, body)
         }
-        Err(e) => db_err_to_http_resp(e),
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
+        Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
 }
 
@@ -5056,7 +5116,8 @@ fn handle_put_voice_session(
             let _ = db.record_media_owner_for_principal(&acl_key, principal);
             HttpResponse::json(201, saved.to_json().to_canonical_string())
         }
-        Err(e) => db_err_to_http_resp(e),
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
+        Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
 }
 
@@ -5113,13 +5174,15 @@ fn handle_put_voice_turn(
                 Err((st, msg)) => return HttpResponse::error_json(st, &msg),
             }
         }
-        for turn in &validated {
-            if let Err(e) = db.enforce_geo_residency_for_record(
-                &turn.attributes,
-                &turn.user_id,
-                Some(&turn.trace_id),
-            ) {
-                return db_err_to_http_resp(e);
+        if db.geo_route_gate_enabled() {
+            for turn in &validated {
+                if let Err(e) = db.enforce_geo_residency_for_record(
+                    &turn.attributes,
+                    &turn.user_id,
+                    Some(&turn.trace_id),
+                ) {
+                    return db_err_to_http_resp(e);
+                }
             }
         }
         let mut saved = Vec::with_capacity(validated.len());
@@ -5130,7 +5193,8 @@ fn handle_put_voice_turn(
                     let _ = db.record_media_owner_for_principal(&turn_acl_key, principal);
                     saved.push(t.to_json());
                 }
-                Err(e) => return db_err_to_http_resp(e),
+                Err(e) if db.geo_route_gate_enabled() => return db_err_to_http_resp(e),
+                Err(e) => return HttpResponse::error_json(500, &e.to_string()),
             }
         }
         return HttpResponse::json(201, JsonValue::Array(saved).to_canonical_string());
@@ -5145,7 +5209,8 @@ fn handle_put_voice_turn(
             let _ = db.record_media_owner_for_principal(&turn_acl_key, principal);
             HttpResponse::json(201, saved.to_json().to_canonical_string())
         }
-        Err(e) => db_err_to_http_resp(e),
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
+        Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
 }
 
@@ -5261,7 +5326,11 @@ fn handle_create_media_track(
             }
             HttpResponse::json(201, saved.to_json().to_canonical_string())
         }
-        Err(e) => db_err_to_http_resp(e),
+        Err(e @ crate::error::DbError::Conflict(_)) => {
+            HttpResponse::error_json(409, &e.to_string())
+        }
+        Err(e) if db.geo_route_gate_enabled() => db_err_to_http_resp(e),
+        Err(e) => HttpResponse::error_json(500, &e.to_string()),
     }
 }
 

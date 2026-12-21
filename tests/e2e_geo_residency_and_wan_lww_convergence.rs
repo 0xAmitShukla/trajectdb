@@ -10,13 +10,14 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::cluster::geo_replication::{
-    GeoResidencyRegistry, RegionId, WanAuthConfig, WanCompression, WanReplicationMesh,
-    WanStreamConfig,
+    encode_wan_frame, GeoResidencyRegistry, LwwStamp, RegionId, RegionVectorClock, WanAuthConfig,
+    WanCompression, WanFrameMeta, WanFrameType, WanRecordOp, WanReplicationMesh, WanStreamConfig,
+    WanWalRecord,
 };
 use trajectdb::codec::json::JsonValue;
 use trajectdb::engine::{DbConfig, TrajectDb};
-use trajectdb::error::DbError;
 use trajectdb::model::ids::{now_unix_nanos, SpanId, TraceId};
 use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::server::http::HttpRequest;
@@ -466,18 +467,48 @@ fn test_geo_residency_multimodal_memory_rl_and_robotics_write_routes() {
                 r#"{{"trace_id":"{us_trace}","frame_id":"rf-us","attributes":{{"tenant_id":"us_co"}}}}"#
             ),
         ),
+        (
+            "/api/v1/robotics/plans",
+            format!(
+                r#"{{"trace_id":"{}","plan_id":"pl-uncached","goal":"navigate"}}"#,
+                TraceId::new_random().to_hex()
+            ),
+        ),
     ];
     for (path, payload) in &us_routes {
         let (st, resp) = http_post(&db, Some(admin_key), path, payload);
         assert_eq!(st, 201, "us_co write to {path} must succeed: {resp}");
     }
+    // Admin robotics plan carrying an explicit forbidden tenant must be refused with 403.
+    assert_denied(
+        "admin robotics/plans eu_bank",
+        admin_key,
+        "/api/v1/robotics/plans",
+        &format!(
+            r#"{{"trace_id":"{eu_trace}","tenant_id":"eu_bank","plan_id":"pl-eu","goal":"test"}}"#
+        ),
+    );
 
-    // 5. Flush and restart -> zero eu_bank rows persisted anywhere; us_co rows survived.
+    // 5. Flush and restart -> zero eu_bank rows persisted anywhere; us_co rows survived;
+    //    untagged valid robotics plans still succeed after restart when trace cache is empty.
     let (st, body) = http_post(&db, Some(admin_key), "/api/v1/admin/flush", "{}");
     assert_eq!(st, 200, "flush failed: {body}");
     drop(db);
 
     let db2 = open_db();
+    let (st, resp) = http_post(
+        &db2,
+        Some(admin_key),
+        "/api/v1/robotics/plans",
+        &format!(
+            r#"{{"trace_id":"{}","plan_id":"pl-post-restart","goal":"navigate"}}"#,
+            TraceId::new_random().to_hex()
+        ),
+    );
+    assert_eq!(
+        st, 201,
+        "valid robotics plan on cache miss after restart must succeed: {resp}"
+    );
     assert_eq!(table_row_count(&db2, "computer_actions"), 1);
     assert_eq!(table_row_count(&db2, "voice_sessions"), 1);
     assert_eq!(table_row_count(&db2, "voice_turns"), 1);
@@ -594,11 +625,56 @@ fn test_drop_last_geo_residency_policy_restores_tenantless_otlp_writes() {
         st, 403,
         "persisted default-deny must still deny tenantless OTLP after restart: {body}"
     );
+    drop(n1_restarted_dd);
+
+    // Default-deny enabled BEFORE dropping the last policy (and via DbConfig flag) stays enforced.
+    let dir3 = TempDataDir::new("drop_last_dd_before");
+    {
+        let mut cfg = DbConfig::new(dir3.path())
+            .with_region_id("us-east-1")
+            .with_geo_default_deny_unregistered(true);
+        cfg.api_keys = vec![admin_key.into()];
+        let n3 = TrajectDb::open(cfg).expect("open N3");
+        assert_eq!(
+            http_sql(
+                &n3,
+                Some(admin_key),
+                "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT",
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            http_sql(
+                &n3,
+                Some(admin_key),
+                "DROP GEO RESIDENCY POLICY IF EXISTS 'eu_bank'",
+            )
+            .0,
+            200
+        );
+        let (st, body) = send_tenantless_otlp(&n3, "0000000000000008");
+        assert_eq!(
+            st, 403,
+            "default-deny configured via DbConfig must deny tenantless OTLP after dropping last policy: {body}"
+        );
+    }
+    {
+        let mut cfg = DbConfig::new(dir3.path()).with_region_id("us-east-1");
+        cfg.api_keys = vec![admin_key.into()];
+        let n3_reopened = TrajectDb::open(cfg).expect("reopen N3");
+        let (st, body) = send_tenantless_otlp(&n3_reopened, "0000000000000009");
+        assert_eq!(
+            st, 403,
+            "persisted DbConfig default-deny must deny tenantless OTLP after restart: {body}"
+        );
+    }
 }
 
 // =================================================================================================
-// 3. Receiver refuses unauthorized replicated batches without advancing checkpoint, exposes
-//    violations and deny audit records, and receives all queued spans once its policy is widened.
+// 3. Receiver blocks unauthorized tenant records without stalling allowed tenants in mixed
+//    batches, deduplicates retry violation/audit writes, and delivers all deferred spans once
+//    the receiver's policy is widened.
 // =================================================================================================
 
 #[test]
@@ -620,42 +696,64 @@ fn test_wan_receiver_refuses_unauthorized_batch_and_delivers_after_widening() {
         .add_peer(ew.clone(), ew_mesh.local_addr().unwrap().to_string(), cli_auth)
         .unwrap();
 
-    // Initial policy on both regions excludes us-east-1.
+    // Global tenant is already allowed on both regions; eu_bank initially excludes us-east-1.
+    let global_policy =
+        "SET GEO RESIDENCY POLICY 'global_saas' REGION 'eu-west-1' ALLOWED 'us-east-1' MODE ACTIVE_ACTIVE";
     let init_policy =
         "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE ACTIVE_ACTIVE";
+    assert_eq!(http_sql(&ew_db, None, global_policy).0, 200);
+    assert_eq!(http_sql(&us_db, None, global_policy).0, 200);
     assert_eq!(http_sql(&ew_db, None, init_policy).0, 200);
     assert_eq!(http_sql(&us_db, None, init_policy).0, 200);
 
-    // Widen EW first (sender authorized to ship to us-east-1; receiver still excludes eu_bank).
+    // Widen EW first (sender authorized to ship eu_bank to us-east-1; receiver still excludes it).
     let widened_policy =
         "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1,us-east-1' MODE ACTIVE_ACTIVE";
     assert_eq!(http_sql(&ew_db, None, widened_policy).0, 200);
 
-    // Write Batch A (20 spans) on EW.
-    let mut batch_a = Vec::with_capacity(20);
-    for i in 0..20 {
-        batch_a.push(make_lww_span(
-            "eu_bank",
+    // Write a MIXED batch: 10 allowed `global_saas` spans + 20 `eu_bank` spans (Batch A) on EW.
+    let mut mixed_batch = Vec::with_capacity(30);
+    for i in 0..10 {
+        mixed_batch.push(make_lww_span(
+            "global_saas",
             TraceId::new_random(),
             SpanId::new_random(),
-            &format!("batch_a_{i}"),
+            &format!("global_a_{i}"),
             now_unix_nanos() + i as u64,
             false,
         ));
     }
-    ew_db.ingest_spans_lww(batch_a).expect("ingest batch A on EW");
+    for i in 0..20 {
+        mixed_batch.push(make_lww_span(
+            "eu_bank",
+            TraceId::new_random(),
+            SpanId::new_random(),
+            &format!("batch_a_{i}"),
+            now_unix_nanos() + 100 + i as u64,
+            false,
+        ));
+    }
+    ew_db
+        .ingest_spans_lww(mixed_batch)
+        .expect("ingest mixed batch A on EW");
 
-    // Attempt sync while US still excludes eu_bank -> US refuses the batch!
-    let sync_err = ew_mesh.sync_peer(&us).expect_err(
-        "receiver excluding eu_bank must refuse the batch instead of acknowledging and dropping",
-    );
-    assert!(
-        matches!(sync_err, DbError::PermissionDenied(ref m) if m.contains("geo_residency_violation")),
-        "expected PermissionDenied geo_residency_violation, got {sync_err:?}"
-    );
+    // Sync while US still excludes eu_bank: global_saas delivers immediately, eu_bank is blocked
+    // and deferred per-tenant on the sender!
+    let rep1 = ew_mesh.sync_peer(&us).expect("mixed batch sync must succeed for allowed tenant");
+    assert_eq!(rep1.records_applied_remote, 10);
+    assert_eq!(rep1.violations_blocked_remote, 20);
 
-    // Receiver stored 0 rows, recorded violations in geo status, and emitted a deny audit record.
-    assert_eq!(table_row_count(&us_db, "spans"), 0);
+    // Receiver stored 10 global_saas rows and 0 eu_bank rows, recorded violations in geo status,
+    // and emitted a deny audit record for eu_bank.
+    let us_names_1: Vec<String> = span_names_by_key(&us_db).into_values().collect();
+    assert_eq!(
+        us_names_1.iter().filter(|n| n.starts_with("global_")).count(),
+        10
+    );
+    assert_eq!(
+        us_names_1.iter().filter(|n| n.starts_with("batch_a_")).count(),
+        0
+    );
     let us_status = us_db.geo_replication_status().unwrap();
     let us_blocked = us_status
         .get("violations_blocked")
@@ -665,33 +763,72 @@ fn test_wan_receiver_refuses_unauthorized_batch_and_delivers_after_widening() {
         .get("audit_events_count")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    assert!(
-        us_blocked >= 20,
-        "receiver geo/status violations_blocked must reflect blocked records (got {us_blocked})"
-    );
-    assert!(
-        us_audit_cnt >= 20,
-        "receiver geo/status audit_events_count must reflect blocked records (got {us_audit_cnt})"
-    );
-    let has_rep_deny = us_db
+    assert_eq!(us_blocked, 20);
+    assert_eq!(us_audit_cnt, 20);
+    let rep_deny_count = us_db
         .audit_logger()
         .query_logs(1_000, Some("geo.residency.replicate"))
         .unwrap_or_default()
         .iter()
-        .any(|ev| ev.outcome == "deny" && ev.tenant == "eu_bank");
-    assert!(
-        has_rep_deny,
-        "receiver audit log must contain a geo.residency.replicate deny record for eu_bank"
-    );
+        .filter(|ev| ev.outcome == "deny" && ev.tenant == "eu_bank")
+        .count();
+    assert_eq!(rep_deny_count, 1);
 
-    // Sender did NOT count Batch A as shipped and retains non-zero pending lag.
+    // Sender counted ONLY the 10 delivered global_saas records as shipped (NOT eu_bank) and
+    // reports non-zero pending_batches, lag_bytes, and last_error.
     let ew_lag = ew_mesh.lag_report_for(&us).unwrap().unwrap();
-    assert_eq!(ew_lag.records_shipped, 0);
+    assert_eq!(ew_lag.records_shipped, 10);
     assert!(ew_lag.pending_batches >= 1);
     assert!(ew_lag.lag_bytes > 0);
     assert!(ew_lag.last_error.is_some());
+    assert_eq!(ew_lag.state, "streaming");
 
-    // Now widen US to match EW, write Batch B (20 spans) on EW, and sync.
+    // Repeated retries + additional `global_saas` writes while eu_bank stays blocked:
+    // (a) new global_saas spans keep delivering with zero head-of-line stall;
+    // (b) receiver deduplicates retry violation/audit writes (counts stay 20 and 1!).
+    let mut more_global = Vec::with_capacity(5);
+    for i in 0..5 {
+        more_global.push(make_lww_span(
+            "global_saas",
+            TraceId::new_random(),
+            SpanId::new_random(),
+            &format!("global_b_{i}"),
+            now_unix_nanos() + 500 + i as u64,
+            false,
+        ));
+    }
+    ew_db.ingest_spans_lww(more_global).unwrap();
+    for _ in 0..5 {
+        let _ = ew_mesh.sync_peer(&us).unwrap();
+    }
+    let us_names_2: Vec<String> = span_names_by_key(&us_db).into_values().collect();
+    assert_eq!(
+        us_names_2.iter().filter(|n| n.starts_with("global_")).count(),
+        15,
+        "allowed tenant must keep streaming without stalling behind blocked tenant"
+    );
+    assert_eq!(
+        us_db
+            .geo_replication_status()
+            .unwrap()
+            .get("violations_blocked")
+            .and_then(|v| v.as_u64()),
+        Some(20),
+        "retries of the same deferred range must not flood violation counters or rewrite TGEO01"
+    );
+    assert_eq!(
+        us_db
+            .audit_logger()
+            .query_logs(1_000, Some("geo.residency.replicate"))
+            .unwrap_or_default()
+            .iter()
+            .filter(|ev| ev.outcome == "deny" && ev.tenant == "eu_bank")
+            .count(),
+        1,
+        "retries of the same deferred range must not flood the audit log"
+    );
+
+    // Now widen US to match EW, write Batch B (20 eu_bank spans) on EW, and sync.
     assert_eq!(http_sql(&us_db, None, widened_policy).0, 200);
     let mut batch_b = Vec::with_capacity(20);
     for i in 0..20 {
@@ -712,17 +849,27 @@ fn test_wan_receiver_refuses_unauthorized_batch_and_delivers_after_widening() {
     assert_eq!(report.records_applied_remote, 40);
 
     let ew_lag_after = ew_mesh.lag_report_for(&us).unwrap().unwrap();
-    assert_eq!(ew_lag_after.records_shipped, 40);
+    assert_eq!(ew_lag_after.records_shipped, 55);
     assert_eq!(ew_lag_after.pending_batches, 0);
     assert_eq!(ew_lag_after.lag_bytes, 0);
     assert!(ew_lag_after.last_error.is_none());
 
-    // Verify all 20 spans from Batch A and all 20 spans from Batch B exist on US.
+    // Verify all 20 spans from Batch A, all 20 from Batch B, and all 15 global_saas exist on US.
     let us_names: Vec<String> = span_names_by_key(&us_db).into_values().collect();
-    let count_a = us_names.iter().filter(|n| n.starts_with("batch_a_")).count();
-    let count_b = us_names.iter().filter(|n| n.starts_with("batch_b_")).count();
-    assert_eq!(count_a, 20, "all 20 spans from Batch A must reach US");
-    assert_eq!(count_b, 20, "all 20 spans from Batch B must reach US");
+    assert_eq!(
+        us_names.iter().filter(|n| n.starts_with("batch_a_")).count(),
+        20,
+        "all 20 spans from Batch A must reach US"
+    );
+    assert_eq!(
+        us_names.iter().filter(|n| n.starts_with("batch_b_")).count(),
+        20,
+        "all 20 spans from Batch B must reach US"
+    );
+    assert_eq!(
+        us_names.iter().filter(|n| n.starts_with("global_")).count(),
+        15
+    );
 
     ew_mesh.shutdown();
     us_mesh.shutdown();
@@ -1016,4 +1163,406 @@ fn test_active_active_wan_concurrent_live_and_tombstone_converges_25_rounds() {
     ec_mesh.shutdown();
     let _ = ew_db.detach_wan_mesh();
     let _ = ec_db.detach_wan_mesh();
+}
+
+fn encode_peer_batch_frame(
+    source: &RegionId,
+    target: &RegionId,
+    batch_seq: u64,
+    records: &[WanWalRecord],
+    hmac_key: &[u8; 32],
+) -> Vec<u8> {
+    let mut root = BTreeMap::new();
+    root.insert(
+        "records".into(),
+        JsonValue::Array(records.iter().map(|r| r.to_json()).collect()),
+    );
+    let payload = JsonValue::Object(root).to_canonical_string().into_bytes();
+    let meta = WanFrameMeta {
+        msg_type: WanFrameType::WalBatch,
+        source_region: source.clone(),
+        target_region: target.clone(),
+        batch_seq,
+        min_lsn: records.first().map(|r| r.lsn).unwrap_or(0),
+        max_lsn: records.last().map(|r| r.lsn).unwrap_or(0),
+        timestamp_ns: now_unix_nanos(),
+    };
+    encode_wan_frame(&meta, &payload, WanCompression::None, Some(hmac_key))
+        .expect("encode peer TWAN01 frame")
+        .0
+}
+
+// =================================================================================================
+// 6. Post-restart empty conflict table must not let a stale peer record overwrite a newer local
+//    row or resurrect a locally deleted tombstone, while a genuinely newer peer stamp still wins.
+// =================================================================================================
+
+#[test]
+fn test_wan_post_restart_stale_peer_preserves_newer_local_row_and_tombstone() {
+    let dir_ew = TempDataDir::new("restart_stale_ew");
+    let hmac_key = [0x51u8; 32];
+    let ew = RegionId::new("eu-west-1").unwrap();
+    let ec = RegionId::new("eu-central-1").unwrap();
+
+    let live_tid = TraceId::new_random();
+    let live_sid = SpanId::new_random();
+    let del_tid = TraceId::new_random();
+    let del_sid = SpanId::new_random();
+
+    let t1 = now_unix_nanos();
+    let t2 = t1 + 50_000_000; // +50 ms newer local write/tombstone
+
+    // Phase 1: write newer local live span (t2) and local delete tombstone (t1 -> t2) without
+    // any peer registered, so outbound log is empty on restart and conflict_table starts cold.
+    {
+        let (ew_db, ew_mesh) = start_attached_wan_node(dir_ew.path(), "eu-west-1", hmac_key);
+        let policy =
+            "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE ACTIVE_ACTIVE";
+        assert_eq!(http_sql(&ew_db, None, policy).0, 200);
+
+        ew_db
+            .ingest_spans_lww(vec![
+                make_lww_span("eu_bank", live_tid, live_sid, "v2_newer", t2, false),
+                make_lww_span("eu_bank", del_tid, del_sid, "seed_to_delete", t1, false),
+            ])
+            .expect("ingest initial spans");
+        ew_db
+            .ingest_spans_lww(vec![make_lww_span(
+                "eu_bank", del_tid, del_sid, "del", t2, true,
+            )])
+            .expect("ingest local tombstone");
+
+        let before = span_names_by_key(&ew_db);
+        assert_eq!(
+            before.get(&(live_tid.to_hex(), live_sid.to_hex())).map(String::as_str),
+            Some("v2_newer")
+        );
+        assert_eq!(before.get(&(del_tid.to_hex(), del_sid.to_hex())), None);
+
+        ew_mesh.shutdown();
+        let _ = ew_db.detach_wan_mesh();
+    }
+
+    // Phase 2: reopen node cleanly (cold conflict_table) and feed stale peer records (t1 < t2).
+    {
+        let (ew_db, ew_mesh) = start_attached_wan_node(dir_ew.path(), "eu-west-1", hmac_key);
+        let stale_records = vec![
+            WanWalRecord {
+                lsn: 1,
+                tenant_id: "eu_bank".into(),
+                stamp: LwwStamp {
+                    hlc_ts_ns: t1,
+                    hlc_logical: 0,
+                    region_id: ec.clone(),
+                    lsn: 1,
+                    is_deleted: false,
+                },
+                vector_clock: RegionVectorClock::new(),
+                op: WanRecordOp::SpanUpsert {
+                    span: Box::new(make_lww_span(
+                        "eu_bank",
+                        live_tid,
+                        live_sid,
+                        "v1_stale_peer",
+                        t1,
+                        false,
+                    )),
+                },
+            },
+            WanWalRecord {
+                lsn: 2,
+                tenant_id: "eu_bank".into(),
+                stamp: LwwStamp {
+                    hlc_ts_ns: t1,
+                    hlc_logical: 1,
+                    region_id: ec.clone(),
+                    lsn: 2,
+                    is_deleted: false,
+                },
+                vector_clock: RegionVectorClock::new(),
+                op: WanRecordOp::SpanUpsert {
+                    span: Box::new(make_lww_span(
+                        "eu_bank",
+                        del_tid,
+                        del_sid,
+                        "v1_resurrect_stale",
+                        t1,
+                        false,
+                    )),
+                },
+            },
+        ];
+        let stale_frame = encode_peer_batch_frame(&ec, &ew, 1, &stale_records, &hmac_key);
+        let ack = ew_mesh
+            .stream()
+            .apply_incoming_frame(&stale_frame, true)
+            .expect("apply stale peer frame");
+        assert!(ack.accepted);
+
+        let after_stale = span_names_by_key(&ew_db);
+        assert_eq!(
+            after_stale
+                .get(&(live_tid.to_hex(), live_sid.to_hex()))
+                .map(String::as_str),
+            Some("v2_newer"),
+            "stale peer record must not overwrite newer local row after restart"
+        );
+        assert_eq!(
+            after_stale.get(&(del_tid.to_hex(), del_sid.to_hex())),
+            None,
+            "stale peer record must not resurrect locally deleted tombstone after restart"
+        );
+
+        // Now send a genuinely newer peer record (t3 > t2) and verify it still applies cleanly.
+        let t3 = t2 + 100_000_000;
+        let newer_records = vec![WanWalRecord {
+            lsn: 3,
+            tenant_id: "eu_bank".into(),
+            stamp: LwwStamp {
+                hlc_ts_ns: t3,
+                hlc_logical: 0,
+                region_id: ec.clone(),
+                lsn: 3,
+                is_deleted: false,
+            },
+            vector_clock: RegionVectorClock::new(),
+            op: WanRecordOp::SpanUpsert {
+                span: Box::new(make_lww_span(
+                    "eu_bank",
+                    live_tid,
+                    live_sid,
+                    "v3_newer_peer",
+                    t3,
+                    false,
+                )),
+            },
+        }];
+        let newer_frame = encode_peer_batch_frame(&ec, &ew, 2, &newer_records, &hmac_key);
+        let ack2 = ew_mesh
+            .stream()
+            .apply_incoming_frame(&newer_frame, true)
+            .expect("apply newer peer frame");
+        assert!(ack2.accepted);
+
+        let after_newer = span_names_by_key(&ew_db);
+        assert_eq!(
+            after_newer
+                .get(&(live_tid.to_hex(), live_sid.to_hex()))
+                .map(String::as_str),
+            Some("v3_newer_peer"),
+            "genuinely newer peer record must still apply after restart"
+        );
+
+        ew_mesh.shutdown();
+        let _ = ew_db.detach_wan_mesh();
+    }
+}
+
+// =================================================================================================
+// 7. A failing staged outbound drain must neither stall inbound peer replication nor requeue the
+//    failed staged batch forever once the outbound log recovers.
+// =================================================================================================
+
+#[test]
+fn test_wan_failed_staged_drain_does_not_stall_inbound_apply() {
+    let dir_ew = TempDataDir::new("drain_fail_ew");
+    let dir_ec = TempDataDir::new("drain_fail_ec");
+    let hmac_key = [0x72u8; 32];
+
+    let (ew_db, ew_mesh) = start_attached_wan_node(dir_ew.path(), "eu-west-1", hmac_key);
+    let (ec_db, ec_mesh) = start_attached_wan_node(dir_ec.path(), "eu-central-1", hmac_key);
+
+    let ew = RegionId::new("eu-west-1").unwrap();
+    let ec = RegionId::new("eu-central-1").unwrap();
+    let cli_auth = hmac_auth(hmac_key);
+    ew_mesh
+        .add_peer(ec.clone(), ec_mesh.local_addr().unwrap().to_string(), cli_auth.clone())
+        .unwrap();
+    ec_mesh
+        .add_peer(ew.clone(), ew_mesh.local_addr().unwrap().to_string(), cli_auth)
+        .unwrap();
+
+    let policy =
+        "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE ACTIVE_ACTIVE";
+    assert_eq!(http_sql(&ew_db, None, policy).0, 200);
+    assert_eq!(http_sql(&ec_db, None, policy).0, 200);
+
+    // Replace the empty outbound log directory with a regular file so the next staged drain fails.
+    let outbound_dir = dir_ew.path().join("cluster").join("wan_outbound");
+    std::fs::remove_dir_all(&outbound_dir).expect("remove empty outbound dir");
+    std::fs::write(&outbound_dir, b"block-dir").expect("place blocker file at outbound_dir");
+
+    // Stage a local span whose outbound append will fail when drained.
+    let poisoned_tid = TraceId::new_random();
+    let poisoned_sid = SpanId::new_random();
+    ew_mesh.stream().stage_local_spans(vec![make_lww_span(
+        "eu_bank",
+        poisoned_tid,
+        poisoned_sid,
+        "staged_fail",
+        now_unix_nanos(),
+        false,
+    )]);
+
+    // Inbound peer replication must still succeed even though draining the staged batch fails.
+    let peer_tid = TraceId::new_random();
+    let peer_sid = SpanId::new_random();
+    let peer_t = now_unix_nanos() + 10_000;
+    let peer_rec = WanWalRecord {
+        lsn: 1,
+        tenant_id: "eu_bank".into(),
+        stamp: LwwStamp {
+            hlc_ts_ns: peer_t,
+            hlc_logical: 0,
+            region_id: ec.clone(),
+            lsn: 1,
+            is_deleted: false,
+        },
+        vector_clock: RegionVectorClock::new(),
+        op: WanRecordOp::SpanUpsert {
+            span: Box::new(make_lww_span(
+                "eu_bank",
+                peer_tid,
+                peer_sid,
+                "inbound_ok",
+                peer_t,
+                false,
+            )),
+        },
+    };
+    let frame = encode_peer_batch_frame(&ec, &ew, 1, &[peer_rec], &hmac_key);
+    let ack = ew_mesh
+        .stream()
+        .apply_incoming_frame(&frame, true)
+        .expect("inbound peer apply must not stall when staged outbound drain fails");
+    assert!(ack.accepted);
+    assert_eq!(ack.applied_records, 1);
+    assert_eq!(
+        span_names_by_key(&ew_db)
+            .get(&(peer_tid.to_hex(), peer_sid.to_hex()))
+            .map(String::as_str),
+        Some("inbound_ok")
+    );
+
+    // Restore the outbound directory and verify subsequent local writes flush & replicate cleanly
+    // without re-tripping the previously failed staged batch.
+    std::fs::remove_file(&outbound_dir).expect("remove blocker file");
+    std::fs::create_dir_all(&outbound_dir).expect("restore outbound dir");
+
+    let healthy_tid = TraceId::new_random();
+    let healthy_sid = SpanId::new_random();
+    ew_db
+        .ingest_spans_lww(vec![make_lww_span(
+            "eu_bank",
+            healthy_tid,
+            healthy_sid,
+            "healthy_after_recovery",
+            now_unix_nanos() + 20_000,
+            false,
+        )])
+        .expect("ingest healthy span after recovery");
+    let rep = ew_mesh
+        .sync_peer(&ec)
+        .expect("sync healthy span to peer after recovery");
+    assert_eq!(rep.records_applied_remote, 1);
+    assert_eq!(
+        span_names_by_key(&ec_db)
+            .get(&(healthy_tid.to_hex(), healthy_sid.to_hex()))
+            .map(String::as_str),
+        Some("healthy_after_recovery")
+    );
+
+    ew_mesh.shutdown();
+    ec_mesh.shutdown();
+    let _ = ew_db.detach_wan_mesh();
+    let _ = ec_db.detach_wan_mesh();
+}
+
+// =================================================================================================
+// 8. Multi-Raft apply-level gating: level 1 preserves prior route and disk-backed drop semantics;
+//    level 2 activates structured-route geo-residency enforcement and policy-drop deactivation.
+// =================================================================================================
+
+#[test]
+fn test_multi_raft_apply_level_gates_geo_residency_semantics() {
+    let dir = TempDataDir::new("apply_level_geo");
+    let admin_key = "adm_apply_level_geo_01";
+    let mut cfg = DbConfig::new(dir.path()).with_region_id("us-east-1");
+    cfg.api_keys = vec![admin_key.into()];
+    let db = TrajectDb::open(cfg).expect("open db");
+
+    // Set eu_bank residency policy (restricted to EU regions; local node is us-east-1).
+    assert_eq!(
+        http_sql(
+            &db,
+            Some(admin_key),
+            "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT"
+        )
+        .0,
+        200
+    );
+
+    let cu_body = r#"{"action_type":"click","x":1,"y":2,"attributes":{"project_id":"eu_bank"}}"#;
+    let mem_body = r#"{"agent_id":"a1","namespace":"ns1","content":"hi","attributes":{"project_id":"eu_bank"}}"#;
+    let rl_body = r#"{"trace_id":"000000000000000000000000000000b1","tenant_id":"eu_bank","signal_id":"rl-lvl-1","outcome_reward":1.0}"#;
+
+    // Under apply level 1, prior route semantics remain unchanged during mixed-version rolling upgrades.
+    {
+        let _l1 = ApplyLevelScope::enter(1);
+        let (st_cu, body_cu) = http_post(&db, Some(admin_key), "/api/v1/computer-use", cu_body);
+        assert_eq!(st_cu, 201, "level 1 computer-use preserves prior behavior: {body_cu}");
+        let (st_mem, body_mem) = http_post(&db, Some(admin_key), "/api/v1/memories", mem_body);
+        assert_eq!(st_mem, 201, "level 1 memories preserves prior behavior: {body_mem}");
+        let (st_rl, body_rl) = http_post(&db, Some(admin_key), "/api/v1/rl/signals", rl_body);
+        assert_eq!(st_rl, 201, "level 1 rl/signals preserves prior behavior: {body_rl}");
+    }
+
+    // Under apply level 2, structured write routes enforce geo residency with 403.
+    {
+        let _l2 = ApplyLevelScope::enter(2);
+        let (st_cu, body_cu) = http_post(&db, Some(admin_key), "/api/v1/computer-use", cu_body);
+        assert_eq!(st_cu, 403, "level 2 computer-use enforces geo residency: {body_cu}");
+        assert!(body_cu.contains("geo_residency_violation"));
+        let (st_mem, body_mem) = http_post(&db, Some(admin_key), "/api/v1/memories", mem_body);
+        assert_eq!(st_mem, 403, "level 2 memories enforces geo residency: {body_mem}");
+        assert!(body_mem.contains("geo_residency_violation"));
+        let (st_rl, body_rl) = http_post(&db, Some(admin_key), "/api/v1/rl/signals", rl_body);
+        assert_eq!(st_rl, 403, "level 2 rl/signals enforces geo residency: {body_rl}");
+        assert!(body_rl.contains("geo_residency_violation"));
+    }
+
+    // Drop the last policy (leaving geo_residency.tgeo on disk with 0 policies and default-deny off).
+    assert_eq!(
+        http_sql(
+            &db,
+            Some(admin_key),
+            "DROP GEO RESIDENCY POLICY 'eu_bank'"
+        )
+        .0,
+        200
+    );
+
+    let otlp_payload = |sid: &str| {
+        format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"000000000000000000000000000000aa","spanId":"{sid}","name":"lvl_test","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000001000000"}}]}}]}}]}}"#
+        )
+    };
+
+    // Level 1 keeps prior disk-backed enforcement after policy drop; level 2 deactivates it.
+    {
+        let _l1 = ApplyLevelScope::enter(1);
+        let (st1, body1) = http_post(&db, Some(admin_key), "/v1/traces", &otlp_payload("00000000000000a1"));
+        assert_eq!(
+            st1, 403,
+            "level 1 preserves disk-backed geo enforcement after dropping last policy: {body1}"
+        );
+    }
+    {
+        let _l2 = ApplyLevelScope::enter(2);
+        let (st2, body2) = http_post(&db, Some(admin_key), "/v1/traces", &otlp_payload("00000000000000a2"));
+        assert_eq!(
+            st2, 200,
+            "level 2 deactivates geo enforcement after dropping last policy: {body2}"
+        );
+    }
 }
