@@ -1763,17 +1763,27 @@ fn test_multi_raft_apply_level_gates_geo_residency_semantics() {
             .propose_cmd_local(cmd, None)
             .expect("propose level-2 plan write")
             .expect("leader present");
-        group
+        let receipt = group
             .wait_for_commit(idx, term, n, Duration::from_secs(5))
-            .expect("replicated untagged plan must not depend on node-local trace_tenant_cache");
+            .expect("replicated untagged plan must commit cleanly");
+        assert_eq!(
+            receipt.http_status,
+            Some(201),
+            "level-2 replicated untagged plan must return 201 without consulting node-local trace_tenant_cache (receipt={receipt:?})"
+        );
+        assert_eq!(
+            table_row_count(&shard_db, "plans"),
+            1,
+            "level-2 replicated untagged plan must be stored on disk"
+        );
         node.stop();
     }
 }
 
 // =================================================================================================
-// 9. Deferred residency retries reuse the same batch_seq across transport send failures so the
-//    receiver's checkpoint advances contiguously with zero seen_above_hwm gaps once the peer
-//    recovers.
+// 9. Unsequenced deferred residency retries (`deferred_retry: true, batch_seq: 0`) never burn
+//    `next_batch_seq` across transport send failures or sender restarts, so the receiver's
+//    checkpoint advances contiguously with zero `seen_above_hwm` gaps once the peer recovers.
 // =================================================================================================
 
 #[test]
@@ -1793,7 +1803,7 @@ fn test_wan_deferred_retry_reuses_batch_seq_across_send_failures() {
         .add_peer(us.clone(), us_addr.clone(), cli_auth.clone())
         .unwrap();
     us_mesh
-        .add_peer(ew.clone(), ew_mesh.local_addr().unwrap().to_string(), cli_auth)
+        .add_peer(ew.clone(), ew_mesh.local_addr().unwrap().to_string(), cli_auth.clone())
         .unwrap();
 
     let global_policy =
@@ -1843,7 +1853,7 @@ fn test_wan_deferred_retry_reuses_batch_seq_across_send_failures() {
     assert_eq!(ckpt1.high_water_seq, 1);
     assert!(ckpt1.seen_above_hwm.is_empty());
 
-    // Bring US mesh down (closing the TCP listener) and attempt 10 sync retries while US is unreachable.
+    // Phase A: Bring US mesh down and attempt 10 sync retries while US is unreachable.
     us_mesh.shutdown();
     let _ = us_db.detach_wan_mesh();
     drop(us_mesh);
@@ -1892,13 +1902,13 @@ fn test_wan_deferred_retry_reuses_batch_seq_across_send_failures() {
     let ckpt2 = us_mesh2.stream().peer_checkpoint(&ew).unwrap().unwrap();
     assert!(
         ckpt2.seen_above_hwm.is_empty(),
-        "reused deferred batch_seq must leave ZERO seen_above_hwm gap on receiver (got {:?}, hwm={})",
+        "unsequenced deferred retries must leave ZERO seen_above_hwm gap on receiver (got {:?}, hwm={})",
         ckpt2.seen_above_hwm,
         ckpt2.high_water_seq
     );
     assert_eq!(
-        ckpt2.high_water_seq, 3,
-        "checkpoint must advance contiguously from 1 -> 2 (deferred) -> 3 (new global) with no burned seqs"
+        ckpt2.high_water_seq, 2,
+        "checkpoint must advance contiguously from 1 -> 2 with zero seqs burned by deferred retries"
     );
 
     let us_names: Vec<String> = span_names_by_key(&us_db).into_values().collect();
@@ -1907,9 +1917,94 @@ fn test_wan_deferred_retry_reuses_batch_seq_across_send_failures() {
     assert!(us_names.iter().any(|n| n == "eu_deferred_1"));
     assert!(us_names.iter().any(|n| n == "eu_deferred_2"));
 
-    ew_mesh.shutdown();
+    // Phase B: Sender restart while a deferred retry is in flight and peer is unreachable must
+    // ALSO leave ZERO sequence gap on the receiver once both sides resume!
+    assert_eq!(http_sql(&us_db, None, eu_only_policy).0, 200);
+    ew_db
+        .ingest_spans_lww(vec![make_lww_span(
+            "eu_bank",
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "eu_deferred_before_sender_restart",
+            now_unix_nanos() + 200,
+            false,
+        )])
+        .unwrap();
+    let r3 = ew_mesh.sync_peer(&us).expect("defer eu_bank before outage");
+    assert_eq!(r3.violations_blocked_remote, 1);
+    let ckpt3 = us_mesh2.stream().peer_checkpoint(&ew).unwrap().unwrap();
+    assert_eq!(ckpt3.high_water_seq, 3);
+    assert!(ckpt3.seen_above_hwm.is_empty());
+
+    // Take US down, run failed deferred retries on EW, then RESTART EW!
     us_mesh2.shutdown();
+    let _ = us_db.detach_wan_mesh();
+    drop(us_mesh2);
+    for _ in 0..5 {
+        assert!(ew_mesh.sync_peer(&us).is_err());
+    }
+    ew_mesh.shutdown();
     let _ = ew_db.detach_wan_mesh();
+    drop(ew_mesh);
+    drop(ew_db);
+
+    // Reopen EW from disk (persisted outbound cursor) and bring US back up on the same addr.
+    let (ew_db2, ew_mesh2) = start_attached_wan_node(dir_ew.path(), "eu-west-1", hmac_key);
+    ew_mesh2
+        .add_peer(us.clone(), us_addr.clone(), cli_auth)
+        .unwrap();
+    let us_scfg3 = WanStreamConfig::new(us.clone())
+        .with_compression(WanCompression::Zstd)
+        .with_checkpoint(dir_us.path().join("cluster").join("wan_checkpoint.twnc"), None)
+        .with_outbound_log_dir(dir_us.path().join("cluster").join("wan_outbound"))
+        .with_hmac_secret(hmac_key, true);
+    let us_mesh3 = Arc::new(
+        WanReplicationMesh::start(
+            &us_addr,
+            Arc::clone(&us_db),
+            Arc::new(GeoResidencyRegistry::new()),
+            us_scfg3,
+            hmac_auth(hmac_key),
+        )
+        .expect("restart US WAN mesh for Phase B"),
+    );
+    us_db.attach_wan_mesh(Arc::clone(&us_mesh3)).unwrap();
+
+    ew_db2
+        .ingest_spans_lww(vec![make_lww_span(
+            "global_saas",
+            TraceId::new_random(),
+            SpanId::new_random(),
+            "g_after_sender_restart",
+            now_unix_nanos() + 300,
+            false,
+        )])
+        .unwrap();
+    let r4 = ew_mesh2
+        .sync_peer(&us)
+        .expect("sync after sender restart must succeed without checkpoint gap");
+    assert_eq!(r4.records_applied_remote, 1);
+
+    let ckpt4 = us_mesh3.stream().peer_checkpoint(&ew).unwrap().unwrap();
+    assert!(
+        ckpt4.seen_above_hwm.is_empty(),
+        "sender restart during deferred retry outage must leave ZERO seen_above_hwm gap (got {:?}, hwm={})",
+        ckpt4.seen_above_hwm,
+        ckpt4.high_water_seq
+    );
+    assert_eq!(
+        ckpt4.high_water_seq, 4,
+        "checkpoint must advance contiguously from 3 -> 4 after sender restart"
+    );
+    assert!(
+        span_names_by_key(&us_db)
+            .into_values()
+            .any(|n| n == "g_after_sender_restart")
+    );
+
+    ew_mesh2.shutdown();
+    us_mesh3.shutdown();
+    let _ = ew_db2.detach_wan_mesh();
     let _ = us_db.detach_wan_mesh();
 }
 
@@ -2098,5 +2193,238 @@ fn test_wan_3region_restart_preserves_newer_peer_winner_over_stale_third_peer() 
 
         ew_mesh.shutdown();
         let _ = ew_db.detach_wan_mesh();
+    }
+}
+
+// =================================================================================================
+// 11. 3-node level-2 Multi-Raft shard: memory/structured-route geo-residency checks never consult
+//     node-local `trace_tenant_cache`, deterministic 403 replies never halt followers, and a
+//     subsequent allowed write commits and replicates cleanly to all 3 replicas.
+// =================================================================================================
+
+#[test]
+fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() {
+    let dir = TempDataDir::new("mr3_l2_geo_det");
+    let admin_key = "adm_mr3_l2_geo_01";
+
+    // Bind 3 ephemeral ports up front and release right before spawning to minimize port races.
+    let listeners: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind free port"))
+        .collect();
+    let addrs: Vec<(u64, String)> = listeners
+        .iter()
+        .enumerate()
+        .map(|(i, l)| ((i + 1) as u64, l.local_addr().unwrap().to_string()))
+        .collect();
+    drop(listeners);
+
+    let mut nodes: Vec<Arc<MultiRaftClusterNode>> = Vec::with_capacity(3);
+    let mut dbs: Vec<Arc<TrajectDb>> = Vec::with_capacity(3);
+    for &(id, ref addr) in &addrs {
+        let node_dir = dir.path().join(format!("node_{id}"));
+        let db_dir = dir.path().join(format!("db_{id}"));
+        let mut db_cfg = DbConfig::new(&db_dir).with_region_id("us-east-1");
+        db_cfg.api_keys = vec![admin_key.into()];
+        let db = Arc::new(TrajectDb::open(db_cfg).expect("open replica db"));
+        assert_eq!(
+            http_sql(
+                &db,
+                Some(admin_key),
+                "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT"
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            http_sql(
+                &db,
+                Some(admin_key),
+                "SET GEO RESIDENCY POLICY 'us_co' REGION 'us-east-1' ALLOWED 'us-east-1' MODE STRICT"
+            )
+            .0,
+            200
+        );
+
+        let peers: HashMap<u64, String> = addrs
+            .iter()
+            .filter(|&&(pid, _)| pid != id)
+            .map(|(pid, paddr)| (*pid, paddr.clone()))
+            .collect();
+        let mut ncfg = MultiRaftNodeConfig::new(id, addr, &node_dir);
+        ncfg.heartbeat_ms = 35;
+        ncfg.election_timeout_ms = 240;
+        let node = MultiRaftClusterNode::spawn(ncfg).expect("spawn replica node");
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            id,
+            node.addr().to_string(),
+            peers,
+            node_dir,
+            Arc::clone(&db),
+        );
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 240;
+        node.add_shard_with_config(scfg).expect("attach shard 0");
+        nodes.push(node);
+        dbs.push(db);
+    }
+
+    // Wait for a leader and for all 3 replicas to adopt apply level 2.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let leader_idx = loop {
+        let mut leader: Option<usize> = None;
+        let mut all_l2 = true;
+        for (i, n) in nodes.iter().enumerate() {
+            if let Ok(st) = n.shard_status(0) {
+                if st.role == RaftRole::Leader {
+                    leader = Some(i);
+                }
+                if st.apply_level < 2 {
+                    all_l2 = false;
+                }
+            } else {
+                all_l2 = false;
+            }
+        }
+        if let Some(li) = leader
+            && all_l2
+        {
+            break li;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for 3-node level-2 shard leader"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    // Warm `trace_tenant_cache` for `cached_tid` -> `us_co` ONLY on node 0 (leaving nodes 1 and 2
+    // cold!). Under level-2 replicated apply, `enforce_geo_residency_for_memory` must NOT consult
+    // `trace_tenant_cache`, so an untenanted memory referencing `cached_tid` must return 403 on
+    // EVERY replica (including node 0!) with zero divergence and zero follower halts.
+    let cached_tid = TraceId::new_random();
+    dbs[0]
+        .ingest_spans_lww(vec![make_lww_span(
+            "us_co",
+            cached_tid,
+            SpanId::new_random(),
+            "cache_only_node0",
+            now_unix_nanos(),
+            false,
+        )])
+        .expect("warm node 0 trace_tenant_cache");
+
+    let leader_group = nodes[leader_idx].shard_group(0).expect("leader shard 0");
+    let propose_http = |path: &str, body: &str| {
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("content-type".into(), "application/json".into());
+        let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+            fencing_term: 0,
+            method: "POST".into(),
+            path: path.into(),
+            query: String::new(),
+            body_b64: base64_encode(body.as_bytes()),
+            headers: hdrs,
+            auth_token: Some(admin_key.into()),
+            principal: None,
+        };
+        let (idx, term, n) = leader_group
+            .propose_cmd_local(cmd, None)
+            .expect("propose ApplyLocalHttpWrite")
+            .expect("leader present");
+        let receipt = leader_group
+            .wait_for_commit(idx, term, n, Duration::from_secs(5))
+            .expect("commit ApplyLocalHttpWrite");
+        (idx, receipt)
+    };
+
+    let wait_all_applied_clean = |target_idx: u64, label: &str| {
+        let dl = Instant::now() + Duration::from_secs(8);
+        loop {
+            let mut ready = true;
+            for (i, n) in nodes.iter().enumerate() {
+                let st = n.shard_status(0).expect("shard status");
+                assert!(
+                    st.last_apply_error.is_none(),
+                    "{label}: replica {i} halted with apply error: {:?}",
+                    st.last_apply_error
+                );
+                assert!(
+                    st.apply_results_mismatch_peers.is_empty(),
+                    "{label}: replica {i} reported apply mismatch peers: {:?}",
+                    st.apply_results_mismatch_peers
+                );
+                if st.last_applied < target_idx {
+                    ready = false;
+                }
+            }
+            if ready {
+                return;
+            }
+            assert!(
+                Instant::now() < dl,
+                "{label}: timed out waiting for all 3 replicas to apply index {target_idx}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // 1. Untenanted memory referencing `cached_tid` (cached ONLY on node 0) -> deterministic 403,
+    //    zero divergence, zero follower halts!
+    let mem_cached_body = format!(
+        r#"{{"content":"mem-untenanted-cached","user_id":"u1","source_trace_id":"{}"}}"#,
+        cached_tid.to_hex()
+    );
+    let (idx1, rec1) = propose_http("/api/v1/memories", &mem_cached_body);
+    assert_eq!(rec1.http_status, Some(403), "untenanted memory must return 403: {rec1:?}");
+    wait_all_applied_clean(idx1, "untenanted memory with node-0 cache");
+
+    // 2. Misrouted memory carrying explicit `eu_bank` tenant -> deterministic 403, zero follower halts!
+    let (idx2, rec2) = propose_http(
+        "/api/v1/memories",
+        r#"{"content":"mem-eu-misrouted","user_id":"u1","attributes":{"tenant_id":"eu_bank"}}"#,
+    );
+    assert_eq!(rec2.http_status, Some(403), "misrouted eu_bank memory must return 403: {rec2:?}");
+    wait_all_applied_clean(idx2, "misrouted eu_bank memory");
+
+    // 3. Untenanted computer-use write -> deterministic 403, zero follower halts!
+    let (idx3, rec3) = propose_http(
+        "/api/v1/computer-use",
+        r#"{"action_type":"click","x":1,"y":2}"#,
+    );
+    assert_eq!(rec3.http_status, Some(403), "untenanted computer-use must return 403: {rec3:?}");
+    wait_all_applied_clean(idx3, "untenanted computer-use");
+
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(
+            table_row_count(db, "memories"),
+            0,
+            "replica {i} must have 0 memories after denied writes"
+        );
+        assert_eq!(
+            table_row_count(db, "computer_actions"),
+            0,
+            "replica {i} must have 0 computer_actions after denied writes"
+        );
+    }
+
+    // 4. Subsequent allowed write (`us_co`) must return 201 and replicate cleanly to ALL 3 replicas!
+    let (idx4, rec4) = propose_http(
+        "/api/v1/memories",
+        r#"{"content":"mem-us-ok","user_id":"u1","attributes":{"tenant_id":"us_co"}}"#,
+    );
+    assert_eq!(rec4.http_status, Some(201), "allowed us_co memory must return 201: {rec4:?}");
+    wait_all_applied_clean(idx4, "allowed us_co memory");
+
+    for (i, db) in dbs.iter().enumerate() {
+        assert_eq!(
+            table_row_count(db, "memories"),
+            1,
+            "replica {i} must store the allowed us_co memory after prior 403s"
+        );
+    }
+
+    for n in nodes {
+        n.stop();
     }
 }

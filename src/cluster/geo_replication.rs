@@ -3660,6 +3660,41 @@ impl WanCheckpointStore {
         Ok(hwm)
     }
 
+    /// Persist HLC / vector-clock advancement for an idempotent deferred residency retry batch
+    /// (`batch_seq == 0`, `deferred_retry == true`) WITHOUT mutating `high_water_seq` or
+    /// `seen_above_hwm`, and without touching disk when no records were applied.
+    fn record_deferred_hlc(
+        &mut self,
+        peer: &RegionId,
+        records: u64,
+        vc: &RegionVectorClock,
+        hlc: HlcTimestamp,
+    ) -> Result<u64> {
+        let hwm = self.peers.get(peer).map(|cp| cp.high_water_seq).unwrap_or(0);
+        if records == 0 {
+            return Ok(hwm);
+        }
+        let mut staged_peers = self.peers.clone();
+        if let Some(cp) = staged_peers.get_mut(peer) {
+            cp.records_applied = cp.records_applied.saturating_add(records);
+            cp.last_applied_ns = now_unix_nanos();
+        }
+        let mut staged_vc = self.vector_clock.clone();
+        staged_vc.merge(vc);
+        if staged_vc.entries.len() > MAX_VECTOR_CLOCK_ENTRIES {
+            return Err(DbError::PayloadTooLarge(format!(
+                "merged vector clock size {} exceeds MAX_VECTOR_CLOCK_ENTRIES ({MAX_VECTOR_CLOCK_ENTRIES})",
+                staged_vc.entries.len()
+            )));
+        }
+        let next_hlc = self.last_hlc.max(hlc);
+        self.save_snapshot(&staged_peers, &staged_vc, next_hlc)?;
+        self.peers = staged_peers;
+        self.vector_clock = staged_vc;
+        self.last_hlc = next_hlc;
+        Ok(hwm)
+    }
+
     fn save_snapshot(
         &self,
         peers: &BTreeMap<RegionId, PeerCheckpoint>,
@@ -3923,10 +3958,6 @@ struct DeferredTenantQueue {
     retry_backoff_ms: u64,
     next_retry_at: Option<Instant>,
     last_error: Option<String>,
-    /// Assigned batch (`sent_count`, encoded `TWAN01` frame) reused across transport retries and
-    /// `accepted: false` responses so a retry never burns a fresh `batch_seq` or creates a gap on
-    /// the receiver's in-order checkpoint.
-    in_flight: Option<(usize, QueuedWanBatch)>,
 }
 
 impl DeferredTenantQueue {
@@ -3939,7 +3970,6 @@ impl DeferredTenantQueue {
                 Instant::now() + Duration::from_millis(DEFERRED_RETRY_INITIAL_BACKOFF_MS),
             ),
             last_error,
-            in_flight: None,
         }
     }
 
@@ -4722,9 +4752,29 @@ impl WanReplicationStream {
         records: &[WanWalRecord],
         created_ns: u64,
     ) -> Result<QueuedWanBatch> {
+        self.encode_batch_with_flags(peer, batch_seq, records, created_ns, false)
+    }
+
+    fn encode_deferred_batch(
+        &self,
+        peer: &RegionId,
+        records: &[WanWalRecord],
+        created_ns: u64,
+    ) -> Result<QueuedWanBatch> {
+        self.encode_batch_with_flags(peer, 0, records, created_ns, true)
+    }
+
+    fn encode_batch_with_flags(
+        &self,
+        peer: &RegionId,
+        batch_seq: u64,
+        records: &[WanWalRecord],
+        created_ns: u64,
+        deferred_retry: bool,
+    ) -> Result<QueuedWanBatch> {
         let min_lsn = records.first().map(|r| r.lsn).unwrap_or(0);
         let max_lsn = records.last().map(|r| r.lsn).unwrap_or(0);
-        let raw_payload = serialize_wal_batch_payload(records);
+        let raw_payload = serialize_wal_batch_payload_with_flags(records, deferred_retry);
         let meta = WanFrameMeta {
             msg_type: WanFrameType::WalBatch,
             source_region: self.local_region.clone(),
@@ -5608,10 +5658,10 @@ impl WanReplicationStream {
         Ok(())
     }
 
-    /// Build or reuse the next retry batch for a per-tenant deferred queue that is due (or forced
-    /// on a direct `sync_peer` call). Re-checks the sender's current residency policy so revoked
-    /// tenants never leave the region, and reuses the same `batch_seq` across transport retries or
-    /// `accepted: false` responses so a transient failure never leaves a receiver checkpoint gap.
+    /// Build the next idempotent deferred residency retry batch (`batch_seq == 0`,
+    /// `deferred_retry == true`) for a due per-tenant queue (or forced on a direct `sync_peer`
+    /// call). Does NOT allocate or persist `next_batch_seq`, so transport failures, sender
+    /// restarts, or sender-side revocations can never leave a receiver checkpoint gap.
     fn next_deferred_retry_batch(
         &self,
         peer_region: &RegionId,
@@ -5626,71 +5676,24 @@ impl WanReplicationStream {
         let mut any_violation_audit = false;
         let now = Instant::now();
 
-        enum DeferredAction {
-            ReuseInFlight {
-                tenant: String,
-                count: usize,
-                batch: QueuedWanBatch,
-            },
-            EncodeNew {
-                tenant: String,
-                recs: Vec<WanWalRecord>,
-            },
-            SendEmptyRevokedPlaceholder {
-                tenant: String,
-                prev: QueuedWanBatch,
-            },
-        }
-
         let result: Result<Option<(String, usize, QueuedWanBatch)>> = (|| {
-            let mut revoked_without_inflight: Vec<String> = Vec::new();
-            let mut chosen: Option<DeferredAction> = None;
+            let mut revoked_tenants: Vec<String> = Vec::new();
+            let mut chosen: Option<(String, Vec<WanWalRecord>)> = None;
 
             if let Some(p) = st.peers.get(peer_region) {
                 if p.needs_resync {
                     return Ok(None);
                 }
                 for (tenant, q) in &p.deferred_by_tenant {
-                    if (q.records.is_empty() && q.in_flight.is_none())
-                        || attempted.contains(tenant)
-                    {
+                    if q.records.is_empty() || attempted.contains(tenant) {
                         continue;
                     }
-                    let allowed = self.replication_allowed(tenant, peer_region, transport_is_tls);
-                    if !allowed {
-                        if let Some((sent_count, prev)) = &q.in_flight {
-                            if *sent_count == 0 {
-                                // Already replaced with an empty placeholder; resend under its
-                                // existing batch_seq until acknowledged.
-                                if !force_due && q.next_retry_at.is_some_and(|due| now < due) {
-                                    continue;
-                                }
-                                chosen = Some(DeferredAction::ReuseInFlight {
-                                    tenant: tenant.clone(),
-                                    count: 0,
-                                    batch: prev.clone(),
-                                });
-                                break;
-                            }
-                            chosen = Some(DeferredAction::SendEmptyRevokedPlaceholder {
-                                tenant: tenant.clone(),
-                                prev: prev.clone(),
-                            });
-                            break;
-                        }
-                        revoked_without_inflight.push(tenant.clone());
+                    if !self.replication_allowed(tenant, peer_region, transport_is_tls) {
+                        revoked_tenants.push(tenant.clone());
                         continue;
                     }
                     if !force_due && q.next_retry_at.is_some_and(|due| now < due) {
                         continue;
-                    }
-                    if let Some((count, batch)) = &q.in_flight {
-                        chosen = Some(DeferredAction::ReuseInFlight {
-                            tenant: tenant.clone(),
-                            count: *count,
-                            batch: batch.clone(),
-                        });
-                        break;
                     }
                     let mut recs = Vec::new();
                     let mut raw_est = 32usize;
@@ -5708,19 +5711,16 @@ impl WanReplicationStream {
                         recs.push(rec.clone());
                     }
                     if !recs.is_empty() {
-                        chosen = Some(DeferredAction::EncodeNew {
-                            tenant: tenant.clone(),
-                            recs,
-                        });
+                        chosen = Some((tenant.clone(), recs));
                         break;
                     }
                 }
             }
 
-            if !revoked_without_inflight.is_empty()
+            if !revoked_tenants.is_empty()
                 && let Some(p) = st.peers.get_mut(peer_region)
             {
-                for t in revoked_without_inflight {
+                for t in revoked_tenants {
                     if let Some(q) = p.deferred_by_tenant.remove(&t) {
                         let dropped = q.records.len() as u64;
                         p.records_filtered_residency =
@@ -5734,73 +5734,12 @@ impl WanReplicationStream {
                 }
             }
 
-            match chosen {
-                None => Ok(None),
-                Some(DeferredAction::ReuseInFlight {
-                    tenant,
-                    count,
-                    batch,
-                }) => Ok(Some((tenant, count, batch))),
-                Some(DeferredAction::SendEmptyRevokedPlaceholder { tenant, prev }) => {
-                    // Sender revoked this tenant after allocating `prev.batch_seq`; drop all
-                    // queued records and send an empty batch under `prev.batch_seq` so the
-                    // receiver sees every batch number without a checkpoint gap.
-                    let empty_raw = serialize_wal_batch_payload(&[]);
-                    let meta = WanFrameMeta {
-                        msg_type: WanFrameType::WalBatch,
-                        source_region: self.local_region.clone(),
-                        target_region: peer_region.clone(),
-                        batch_seq: prev.batch_seq,
-                        min_lsn: prev.min_lsn,
-                        max_lsn: prev.max_lsn,
-                        timestamp_ns: now_unix_nanos(),
-                    };
-                    let (wire_frame, raw_len, comp_len) = encode_wan_frame(
-                        &meta,
-                        &empty_raw,
-                        self.compression,
-                        self.hmac_secret.as_ref(),
-                    )?;
-                    let placeholder = QueuedWanBatch {
-                        target_region: peer_region.clone(),
-                        batch_seq: prev.batch_seq,
-                        min_lsn: prev.min_lsn,
-                        max_lsn: prev.max_lsn,
-                        record_count: 0,
-                        raw_bytes: raw_len as u64,
-                        compressed_bytes: comp_len as u64,
-                        wire_frame,
-                        created_ns: meta.timestamp_ns,
-                    };
-                    if let Some(p) = st.peers.get_mut(peer_region)
-                        && let Some(q) = p.deferred_by_tenant.get_mut(&tenant)
-                    {
-                        let dropped = q.records.len() as u64;
-                        q.records.clear();
-                        q.bytes = 0;
-                        q.in_flight = Some((0, placeholder.clone()));
-                        p.records_filtered_residency =
-                            p.records_filtered_residency.saturating_add(dropped);
-                        p.violations_blocked = p.violations_blocked.saturating_add(dropped);
-                        any_violation_audit = true;
-                    }
-                    Ok(Some((tenant, 0, placeholder)))
-                }
-                Some(DeferredAction::EncodeNew { tenant, recs }) => {
-                    let count = recs.len();
-                    let batch_seq = st.peers.get(peer_region).unwrap().next_batch_seq;
-                    let batch =
-                        self.encode_batch(peer_region, batch_seq, &recs, now_unix_nanos())?;
-                    if let Some(p) = st.peers.get_mut(peer_region) {
-                        p.next_batch_seq = p.next_batch_seq.saturating_add(1);
-                        if let Some(q) = p.deferred_by_tenant.get_mut(&tenant) {
-                            q.in_flight = Some((count, batch.clone()));
-                        }
-                    }
-                    let _ = self.persist_outbound_cursor(&mut st, peer_region);
-                    Ok(Some((tenant, count, batch)))
-                }
-            }
+            let Some((tenant, recs)) = chosen else {
+                return Ok(None);
+            };
+            let count = recs.len();
+            let batch = self.encode_deferred_batch(peer_region, &recs, now_unix_nanos())?;
+            Ok(Some((tenant, count, batch)))
         })();
 
         if any_violation_audit {
@@ -5809,10 +5748,9 @@ impl WanReplicationStream {
         result
     }
 
-    /// Apply the peer's response for a per-tenant deferred retry batch: drain delivered records
-    /// on success, keep `in_flight` intact on `accepted: false` so the exact same `batch_seq` is
-    /// retried, or clear `in_flight` and back off when the receiver recorded the batch number
-    /// while refusing the tenant for residency.
+    /// Apply the peer's response for an unsequenced per-tenant deferred retry batch: drain
+    /// delivered records on success, or advance exponential backoff while keeping them queued if
+    /// still blocked or rejected.
     fn complete_deferred_retry_batch(
         &self,
         peer_region: &RegionId,
@@ -5828,32 +5766,15 @@ impl WanReplicationStream {
         let Some(p) = st.peers.get_mut(peer_region) else {
             return Ok(false);
         };
-        if !ack.accepted {
-            // Receiver did not record `batch.batch_seq`; preserve `q.in_flight` so the retry
-            // reuses this exact sequence number.
-            if let Some(q) = p.deferred_by_tenant.get_mut(tenant) {
-                q.retry_backoff_ms = q
-                    .retry_backoff_ms
-                    .saturating_mul(2)
-                    .clamp(DEFERRED_RETRY_INITIAL_BACKOFF_MS, DEFERRED_RETRY_MAX_BACKOFF_MS);
-                q.next_retry_at = Some(Instant::now() + Duration::from_millis(q.retry_backoff_ms));
-                q.last_error = ack.error.clone();
-            }
-            p.last_error = ack
-                .error
-                .clone()
-                .or_else(|| Some("remote peer rejected deferred WAN batch".into()));
-            return Ok(false);
-        }
-        let still_blocked = sent_count > 0
-            && (ack.violations_blocked > 0
-                || ack
-                    .blocked_tenants
-                    .iter()
-                    .any(|t| t.eq_ignore_ascii_case(tenant)));
+        let still_blocked = !ack.accepted
+            || ack.duplicate
+            || ack.violations_blocked > 0
+            || ack
+                .blocked_tenants
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(tenant));
         if still_blocked {
             if let Some(q) = p.deferred_by_tenant.get_mut(tenant) {
-                q.in_flight = None;
                 q.retry_backoff_ms = q
                     .retry_backoff_ms
                     .saturating_mul(2)
@@ -5861,7 +5782,6 @@ impl WanReplicationStream {
                 q.next_retry_at = Some(Instant::now() + Duration::from_millis(q.retry_backoff_ms));
                 q.last_error = ack.error.clone();
             }
-            p.high_water_acked_seq = p.high_water_acked_seq.max(batch.batch_seq);
             p.last_error = ack.error.clone().or_else(|| {
                 Some(format!(
                     "geo_residency_violation: peer '{peer_region}' refused tenant '{tenant}'"
@@ -5870,7 +5790,6 @@ impl WanReplicationStream {
             return Ok(false);
         }
         if let Some(q) = p.deferred_by_tenant.get_mut(tenant) {
-            q.in_flight = None;
             for _ in 0..sent_count {
                 if let Some((_, sz)) = q.records.pop_front() {
                     q.bytes = q.bytes.saturating_sub(sz);
@@ -5890,7 +5809,6 @@ impl WanReplicationStream {
             .bytes_shipped_compressed
             .saturating_add(batch.compressed_bytes);
         p.last_ack_ns = ack.ack_timestamp_ns.max(now_unix_nanos());
-        p.high_water_acked_seq = p.high_water_acked_seq.max(batch.batch_seq);
         if p.deferred_by_tenant.is_empty() {
             p.last_error = None;
         }
@@ -5932,9 +5850,6 @@ impl WanReplicationStream {
                 range.batch_seq = seq;
             }
             seq += 1;
-        }
-        for q in p.deferred_by_tenant.values_mut() {
-            q.in_flight = None;
         }
         p.next_batch_seq = seq;
         self.persist_outbound_cursor(st, peer)
@@ -6007,15 +5922,6 @@ impl WanReplicationStream {
                 header.target_region, self.local_region
             )));
         }
-        // RT4-P1-2 & RT4-P0-6: Reject batch_seq == 0 or > i64::MAX (and oversized LSN/timestamp)
-        // so u64 -> i64 JSON serialization can NEVER wrap/replay across TWNC01 restarts!
-        if header.batch_seq == 0 || header.batch_seq > i64::MAX as u64 {
-            return Err(DbError::InvalidArgument(format!(
-                "invalid TWAN01 batch_seq {} (must be in 1..={})",
-                header.batch_seq,
-                i64::MAX
-            )));
-        }
         if header.min_lsn > i64::MAX as u64
             || header.max_lsn > i64::MAX as u64
             || header.timestamp_ns > i64::MAX as u64
@@ -6025,7 +5931,25 @@ impl WanReplicationStream {
             ));
         }
 
-        let records = deserialize_wal_batch_payload(raw_payload)?;
+        let (records, is_deferred_retry) = deserialize_wal_batch_payload_with_flags(raw_payload)?;
+        if is_deferred_retry {
+            if header.batch_seq != 0 {
+                return Err(DbError::InvalidArgument(format!(
+                    "invalid TWAN01 deferred_retry batch_seq {} (must be 0)",
+                    header.batch_seq
+                )));
+            }
+        } else {
+            // RT4-P1-2 & RT4-P0-6: Reject batch_seq == 0 or > i64::MAX so u64 -> i64 JSON
+            // serialization can NEVER wrap/replay across TWNC01 restarts!
+            if header.batch_seq == 0 || header.batch_seq > i64::MAX as u64 {
+                return Err(DbError::InvalidArgument(format!(
+                    "invalid TWAN01 batch_seq {} (must be in 1..={})",
+                    header.batch_seq,
+                    i64::MAX
+                )));
+            }
+        }
 
         let mut st = self
             .state
@@ -6033,30 +5957,36 @@ impl WanReplicationStream {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
 
         // 1. Durable per-peer `(peer_region, high_water_seq)` checkpoint deduplication (`TWNC01`)!
-        if st
-            .checkpoints
-            .is_duplicate(&header.source_region, header.batch_seq)
-        {
-            let hwm = st.checkpoints.record_duplicate(&header.source_region)?;
-            st.conflict_stats.duplicates_ignored =
-                st.conflict_stats.duplicates_ignored.saturating_add(1);
-            return Ok(WanBatchAck {
-                accepted: true,
-                duplicate: true,
-                batch_seq: header.batch_seq,
-                applied_records: 0,
-                conflicts_resolved: 0,
-                violations_blocked: 0,
-                blocked_tenants: Vec::new(),
-                high_water_seq: hwm,
-                ack_timestamp_ns: now_unix_nanos(),
-                error: None,
-            });
-        }
+        //    Unsequenced deferred residency retries (`deferred_retry == true, batch_seq == 0`)
+        //    skip sequence-number tracking because LWW apply and violation deduplication are
+        //    idempotent by record key/stamp, avoiding sequence gaps across transport failures or
+        //    sender restarts.
+        if !is_deferred_retry {
+            if st
+                .checkpoints
+                .is_duplicate(&header.source_region, header.batch_seq)
+            {
+                let hwm = st.checkpoints.record_duplicate(&header.source_region)?;
+                st.conflict_stats.duplicates_ignored =
+                    st.conflict_stats.duplicates_ignored.saturating_add(1);
+                return Ok(WanBatchAck {
+                    accepted: true,
+                    duplicate: true,
+                    batch_seq: header.batch_seq,
+                    applied_records: 0,
+                    conflicts_resolved: 0,
+                    violations_blocked: 0,
+                    blocked_tenants: Vec::new(),
+                    high_water_seq: hwm,
+                    ack_timestamp_ns: now_unix_nanos(),
+                    error: None,
+                });
+            }
 
-        // RT4-P1-4: Pre-check checkpoint capacity & bounds BEFORE staging or mutating any state!
-        st.checkpoints
-            .can_record_applied(&header.source_region, header.batch_seq)?;
+            // RT4-P1-4: Pre-check checkpoint capacity & bounds BEFORE staging or mutating any state!
+            st.checkpoints
+                .can_record_applied(&header.source_region, header.batch_seq)?;
+        }
 
         // Phase A: Validate every record's tenant scope, residency policy, and header/vector-clock
         // bounds before acquiring the storage LWW import lock or mutating any state.
@@ -6412,14 +6342,23 @@ impl WanReplicationStream {
         }
 
         // 6. Atomically advance and persist `TWNC01` per-peer checkpoint & HLC watermark!
-        let hwm = st.checkpoints.record_applied_with_hlc(
-            &header.source_region,
-            header.batch_seq,
-            header.max_lsn,
-            applied_records,
-            &batch_vc,
-            staged_hlc.current(),
-        )?;
+        let hwm = if is_deferred_retry {
+            st.checkpoints.record_deferred_hlc(
+                &header.source_region,
+                applied_records,
+                &batch_vc,
+                staged_hlc.current(),
+            )?
+        } else {
+            st.checkpoints.record_applied_with_hlc(
+                &header.source_region,
+                header.batch_seq,
+                header.max_lsn,
+                applied_records,
+                &batch_vc,
+                staged_hlc.current(),
+            )?
+        };
 
         // 7. RT4-P1-4: Commit staged in-memory state ONLY AFTER both DB ingest & checkpoint succeed!
         st.hlc = staged_hlc;
@@ -6843,15 +6782,29 @@ fn apply_table_row_record(st: &mut WanStreamState, rec: &WanWalRecord) -> bool {
 }
 
 fn serialize_wal_batch_payload(records: &[WanWalRecord]) -> Vec<u8> {
+    serialize_wal_batch_payload_with_flags(records, false)
+}
+
+fn serialize_wal_batch_payload_with_flags(
+    records: &[WanWalRecord],
+    deferred_retry: bool,
+) -> Vec<u8> {
     let mut root = BTreeMap::new();
     root.insert(
         "records".into(),
         JsonValue::Array(records.iter().map(|r| r.to_json()).collect()),
     );
+    if deferred_retry {
+        root.insert("deferred_retry".into(), JsonValue::Bool(true));
+    }
     JsonValue::Object(root).to_canonical_string().into_bytes()
 }
 
 fn deserialize_wal_batch_payload(raw: &[u8]) -> Result<Vec<WanWalRecord>> {
+    deserialize_wal_batch_payload_with_flags(raw).map(|(recs, _)| recs)
+}
+
+fn deserialize_wal_batch_payload_with_flags(raw: &[u8]) -> Result<(Vec<WanWalRecord>, bool)> {
     let s = std::str::from_utf8(raw)
         .map_err(|_| DbError::Corruption("TWAN01 batch payload is not valid UTF-8".into()))?;
     let v = json::parse(s)?;
@@ -6863,7 +6816,11 @@ fn deserialize_wal_batch_payload(raw: &[u8]) -> Result<Vec<WanWalRecord>> {
     for item in arr {
         out.push(WanWalRecord::from_json(item)?);
     }
-    Ok(out)
+    let deferred_retry = v
+        .get("deferred_retry")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    Ok((out, deferred_retry))
 }
 
 // ============================================================================

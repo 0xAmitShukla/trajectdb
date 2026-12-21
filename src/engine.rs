@@ -12932,7 +12932,9 @@ impl TrajectDb {
                     let ts = sc.tenant_scope();
                     if !ts.is_empty() {
                         item_tenants.push(ts);
-                    } else if let Some(tid) = self.lookup_cached_trace_tenant(&sc.trace_id) {
+                    } else if !(self.geo_route_gate_enabled() && Self::is_in_replicated_apply())
+                        && let Some(tid) = self.lookup_cached_trace_tenant(&sc.trace_id)
+                    {
                         item_tenants.push(tid);
                     }
                 }
@@ -43084,6 +43086,7 @@ impl TrajectDb {
             tenants.push(mem.user_id.trim().to_ascii_lowercase());
         }
         if tenants.is_empty()
+            && !(self.geo_route_gate_enabled() && Self::is_in_replicated_apply())
             && let Some(ref tid) = mem.source_trace_id
             && let Some(t) = self.lookup_cached_trace_tenant(tid)
         {

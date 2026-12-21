@@ -5923,7 +5923,10 @@ fn classify_local_http_write_response(
                     || low.contains(crate::storage::custom_tables::CREATE_OWNER_SCOPE_ERR_SUFFIX)
                     || low.contains("cannot shadow materialized view")
                     || low.contains("cross-tenant ")
-                    || low.contains("belongs to another tenant"));
+                    || low.contains("belongs to another tenant")
+                    || (crate::cluster::apply_level::apply_semantics_at_least(
+                        crate::cluster::apply_level::LEVEL_GEO_RESIDENCY_ENFORCEMENT,
+                    ) && low.contains("geo_residency_violation")));
             let is_deterministic_404 = resp.status == 404
                 && (err_class.as_deref() == Some("deterministic_client")
                     || low.contains("route not found")
