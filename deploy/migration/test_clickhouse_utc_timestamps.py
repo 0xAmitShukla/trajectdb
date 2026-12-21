@@ -974,5 +974,455 @@ class TestShadowDiffTimestampVerification(unittest.TestCase):
         self.assertEqual(report["checks"]["sample_point_lookups"]["mismatches"], 1)
 
 
+class TestResumeUpgradeCursorGuardAndSpanTypeGating(unittest.TestCase):
+    """Verify `--resume` fails closed on legacy offset-less cursors and resumes cleanly on UTC `Z` cursors."""
+
+    def _make_sqlite_custom_ch(
+        self, ch_ts_type: str, rows: Sequence[Dict[str, Any]]
+    ) -> mig.ClickHouseClient:
+        class SqliteCustomResumeCH(mig.ClickHouseClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:8123", database="default")
+                self.queries: List[str] = []
+                self.conn = sqlite3.connect(":memory:")
+                self.conn.row_factory = sqlite3.Row
+
+                def ch_to_datetime64(lit: str, _scale: int, tz: str) -> int:
+                    if tz != "UTC":
+                        raise ValueError(f"expected UTC timezone, got {tz!r}")
+                    ns = mig.parse_timestamp_to_signed_ns(lit)
+                    if ns is None:
+                        raise ValueError(f"invalid DateTime64 literal: {lit!r}")
+                    return ns
+
+                self.conn.create_function("toDateTime64", 3, ch_to_datetime64)
+                self.conn.execute("CREATE TABLE `zoned_events` (`ts` INTEGER, `seq` INTEGER)")
+                self.conn.executemany(
+                    "INSERT INTO `zoned_events` (`ts`, `seq`) VALUES (?, ?)",
+                    [(mig.parse_timestamp_to_signed_ns(r["ts"]), r["seq"]) for r in rows],
+                )
+                self.conn.commit()
+
+            def close(self) -> None:
+                self.conn.close()
+
+            def query_json_each_row(self, sql: str) -> List[Dict[str, Any]]:
+                self.queries.append(sql)
+                if "FROM system.columns" in sql:
+                    return [
+                        {"name": "ts", "type": ch_ts_type, "default_kind": ""},
+                        {"name": "seq", "type": "UInt64", "default_kind": ""},
+                    ]
+                if "FROM system.tables" in sql:
+                    return [{"sorting_key": "ts"}]
+                if "FROM system.parts" in sql:
+                    cnt = self.conn.execute("SELECT COUNT(*) FROM `zoned_events`").fetchone()[0]
+                    return [{"partition_key": "all", "total_rows": cnt}]
+                sqlite_sql = re.sub(r"\bFINAL\b", "", sql)
+                out: List[Dict[str, Any]] = []
+                for row in self.conn.execute(sqlite_sql).fetchall():
+                    ts_iso = mig.format_ns_to_utc_ch_timestamp(row["ts"]).replace(" ", "T") + "Z"
+                    out.append({"ts": ts_iso, "seq": row["seq"]})
+                return out
+
+        return SqliteCustomResumeCH()
+
+    def _make_sqlite_spans_ch(
+        self, ch_ts_type: Optional[str], rows: Sequence[Dict[str, Any]]
+    ) -> mig.ClickHouseClient:
+        class SqliteSpansResumeCH(mig.ClickHouseClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:8123", database="default")
+                self.queries: List[str] = []
+                self.conn = sqlite3.connect(":memory:")
+                self.conn.row_factory = sqlite3.Row
+
+                def ch_to_datetime64(lit: str, _scale: int, tz: str) -> int:
+                    if tz != "UTC":
+                        raise ValueError(f"expected UTC timezone, got {tz!r}")
+                    ns = mig.parse_timestamp_to_signed_ns(lit)
+                    if ns is None:
+                        raise ValueError(f"invalid DateTime64 literal: {lit!r}")
+                    return ns
+
+                self.conn.create_function("toDateTime64", 3, ch_to_datetime64)
+                self.conn.execute(
+                    "CREATE TABLE `spans` (`id` TEXT, `trace_id` TEXT, `start_time` INTEGER)"
+                )
+                self.conn.executemany(
+                    "INSERT INTO `spans` (`id`, `trace_id`, `start_time`) VALUES (?, ?, ?)",
+                    [
+                        (r["id"], r["trace_id"], mig.parse_timestamp_to_signed_ns(r["start_time"]))
+                        for r in rows
+                    ],
+                )
+                self.conn.commit()
+
+            def close(self) -> None:
+                self.conn.close()
+
+            def query_json_each_row(self, sql: str) -> List[Dict[str, Any]]:
+                self.queries.append(sql)
+                if "FROM system.columns" in sql:
+                    if ch_ts_type is None:
+                        return []
+                    return [
+                        {"name": "id", "type": "String", "default_kind": ""},
+                        {"name": "trace_id", "type": "String", "default_kind": ""},
+                        {"name": "start_time", "type": ch_ts_type, "default_kind": ""},
+                    ]
+                if "FROM system.parts" in sql:
+                    cnt = self.conn.execute("SELECT COUNT(*) FROM `spans`").fetchone()[0]
+                    return [{"partition_key": "all", "total_rows": cnt}]
+                sqlite_sql = re.sub(r"\bFINAL\b", "", sql)
+                out: List[Dict[str, Any]] = []
+                for row in self.conn.execute(sqlite_sql).fetchall():
+                    ts_iso = (
+                        mig.format_ns_to_utc_ch_timestamp(row["start_time"]).replace(" ", "T")
+                        + "Z"
+                    )
+                    out.append(
+                        {"id": row["id"], "trace_id": row["trace_id"], "start_time": ts_iso}
+                    )
+                return out
+
+        return SqliteSpansResumeCH()
+
+    def test_resume_refuses_base_format_offsetless_custom_cursor_for_east_and_west_zones(self):
+        # Rows spanning UTC 00:00..04:00 (all inside the +05:30 and -08:00 offset windows).
+        rows = [
+            {"ts": f"2026-01-02T0{h}:00:00.123000000Z", "seq": h}
+            for h in range(5)
+        ]
+        # Base-format journals wrote offset-less local wall-clock cursors after batch 0 (rows 0..1):
+        # 01:00:00.123Z in Asia/Kolkata (+05:30) -> '2026-01-02 06:30:00.123'
+        # 01:00:00.123Z in America/Los_Angeles (-08:00) -> '2026-01-01 17:00:00.123'
+        cases = [
+            ("DateTime64(3, 'Asia/Kolkata')", "2026-01-02 06:30:00.123"),
+            ("DateTime64(3, 'America/Los_Angeles')", "2026-01-01 17:00:00.123"),
+        ]
+        for ch_ts_type, legacy_local_cursor in cases:
+            with self.subTest(ch_ts_type=ch_ts_type, legacy_local_cursor=legacy_local_cursor):
+                ch = self._make_sqlite_custom_ch(ch_ts_type, rows)
+                ingested: List[Dict[str, Any]] = []
+
+                class RecordingTDB(mig.TrajectDbClient):
+                    def __init__(self) -> None:
+                        super().__init__(base_url="http://127.0.0.1:4318")
+
+                    def insert_custom_rows_jsoneachrow(
+                        self,
+                        table: str,
+                        rows: Sequence[Dict[str, Any]],
+                        idempotency_key: str,
+                    ) -> Tuple[str, str]:
+                        ingested.extend(dict(r) for r in rows)
+                        return ("", "ok")
+
+                tdb = RecordingTDB()
+                try:
+                    with tempfile.TemporaryDirectory() as td:
+                        journal = mig.CheckpointJournal(Path(td) / "legacy_ckpt.sqlite")
+                        try:
+                            journal.bind_or_verify_scope("default", "", resume=False)
+                            journal.upsert_partition("zoned_events", "all", len(rows), "in_progress")
+                            legacy_cursor_json = json.dumps(
+                                {"k": [legacy_local_cursor], "s": 1}, separators=(",", ":")
+                            )
+                            journal.record_batch(
+                                "zoned_events",
+                                "all",
+                                0,
+                                2,
+                                "completed",
+                                "sha-legacy-b0",
+                                "idem-legacy-b0",
+                                last_ts="",
+                                last_id=legacy_cursor_json,
+                            )
+                            with self.assertRaises(ValueError) as ctx:
+                                mig.run_migration(
+                                    ch=ch,
+                                    tdb=tdb,
+                                    journal=journal,
+                                    tables=["zoned_events"],
+                                    batch_size=2,
+                                    workers=1,
+                                    resume=True,
+                                )
+                            self.assertIn("--resume", str(ctx.exception))
+                            self.assertIn("offset", str(ctx.exception).lower())
+                        finally:
+                            journal.close()
+                finally:
+                    ch.close()
+
+                # Fail closed before any data page SELECT or TrajectDB write.
+                page_queries = [q for q in ch.queries if q.startswith("SELECT * FROM")]
+                self.assertEqual(page_queries, [])
+                self.assertEqual(ingested, [])
+
+    def test_resume_refuses_base_format_offsetless_spans_cursor_for_east_and_west_zones(self):
+        rows = [
+            {
+                "id": f"000000000000000{h + 1}",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": f"2026-01-02T0{h}:00:00.123000000Z",
+            }
+            for h in range(5)
+        ]
+        cases: List[Tuple[Optional[str], str]] = [
+            ("DateTime64(3, 'Asia/Kolkata')", "2026-01-02 06:30:00.123"),
+            ("DateTime64(3, 'America/Los_Angeles')", "2026-01-01 17:00:00.123"),
+            (None, "2026-01-02 06:30:00.123"),
+        ]
+        for ch_ts_type, legacy_last_ts in cases:
+            with self.subTest(ch_ts_type=ch_ts_type, legacy_last_ts=legacy_last_ts):
+                ch = self._make_sqlite_spans_ch(ch_ts_type, rows)
+                ingested: List[Dict[str, Any]] = []
+
+                class RecordingSpanTDB(mig.TrajectDbClient):
+                    def __init__(self) -> None:
+                        super().__init__(base_url="http://127.0.0.1:4318")
+
+                    def ingest_spans_batch(
+                        self, spans: Sequence[Dict[str, Any]], idempotency_key: str
+                    ) -> Tuple[str, str]:
+                        ingested.extend(dict(s) for s in spans)
+                        return ("", "ok")
+
+                tdb = RecordingSpanTDB()
+                try:
+                    with tempfile.TemporaryDirectory() as td:
+                        journal = mig.CheckpointJournal(Path(td) / "legacy_spans.sqlite")
+                        try:
+                            journal.bind_or_verify_scope("default", "", resume=False)
+                            journal.upsert_partition("spans", "all", len(rows), "in_progress")
+                            journal.record_batch(
+                                "spans",
+                                "all",
+                                0,
+                                2,
+                                "completed",
+                                "sha-legacy-b0",
+                                "idem-legacy-b0",
+                                last_ts=legacy_last_ts,
+                                last_id="0000000000000002",
+                            )
+                            with self.assertRaises(ValueError) as ctx:
+                                mig.run_migration(
+                                    ch=ch,
+                                    tdb=tdb,
+                                    journal=journal,
+                                    tables=["spans"],
+                                    batch_size=2,
+                                    workers=1,
+                                    resume=True,
+                                )
+                            self.assertIn("--resume", str(ctx.exception))
+                            self.assertIn("offset", str(ctx.exception).lower())
+                        finally:
+                            journal.close()
+                finally:
+                    ch.close()
+
+                page_queries = [q for q in ch.queries if q.startswith("SELECT * FROM")]
+                self.assertEqual(page_queries, [])
+                self.assertEqual(ingested, [])
+
+    def test_resume_succeeds_with_new_format_utc_z_cursors_for_custom_and_spans(self):
+        # 1. Custom table (+05:30 and -08:00): crash on batch 2, verify stored cursor ends in 'Z', resume cleanly.
+        custom_rows = [
+            {"ts": f"2026-01-02T0{h}:00:00.123000000Z", "seq": h}
+            for h in range(5)
+        ]
+        for ch_ts_type in ("DateTime64(3, 'Asia/Kolkata')", "DateTime64(3, 'America/Los_Angeles')"):
+            with self.subTest(kind="custom", ch_ts_type=ch_ts_type):
+                ch = self._make_sqlite_custom_ch(ch_ts_type, custom_rows)
+                ingested: List[Dict[str, Any]] = []
+
+                class FailOnceCustomTDB(mig.TrajectDbClient):
+                    def __init__(self) -> None:
+                        super().__init__(base_url="http://127.0.0.1:4318")
+                        self.calls = 0
+
+                    def insert_custom_rows_jsoneachrow(
+                        self,
+                        table: str,
+                        rows: Sequence[Dict[str, Any]],
+                        idempotency_key: str,
+                    ) -> Tuple[str, str]:
+                        self.calls += 1
+                        if self.calls == 2:
+                            raise RuntimeError("injected crash on batch 2")
+                        ingested.extend(dict(r) for r in rows)
+                        return ("", "ok")
+
+                tdb = FailOnceCustomTDB()
+                try:
+                    with tempfile.TemporaryDirectory() as td:
+                        ckpt_path = Path(td) / "new_custom.sqlite"
+                        journal = mig.CheckpointJournal(ckpt_path)
+                        try:
+                            with self.assertRaisesRegex(RuntimeError, "injected crash"):
+                                mig.run_migration(
+                                    ch=ch,
+                                    tdb=tdb,
+                                    journal=journal,
+                                    tables=["zoned_events"],
+                                    batch_size=2,
+                                    workers=1,
+                                    resume=False,
+                                )
+                            batch0 = journal.get_batch("zoned_events", "all", 0)
+                            self.assertIsNotNone(batch0)
+                            stored_cursor = json.loads(batch0[4])
+                            self.assertTrue(stored_cursor["k"][0].endswith("Z"), stored_cursor)
+
+                            report = mig.run_migration(
+                                ch=ch,
+                                tdb=tdb,
+                                journal=journal,
+                                tables=["zoned_events"],
+                                batch_size=2,
+                                workers=1,
+                                resume=True,
+                            )
+                        finally:
+                            journal.close()
+                finally:
+                    ch.close()
+
+                self.assertEqual(report["rows_skipped"], 2)
+                self.assertEqual(report["rows_migrated"], 3)
+                self.assertEqual(
+                    Counter((r["ts"], r["seq"]) for r in ingested),
+                    Counter((r["ts"], r["seq"]) for r in custom_rows),
+                )
+
+        # 2. Spans table (+05:30): crash on batch 2, verify stored last_ts ends in 'Z', resume cleanly.
+        span_rows = [
+            {
+                "id": f"000000000000000{h + 1}",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": f"2026-01-02T0{h}:00:00.123000000Z",
+            }
+            for h in range(5)
+        ]
+        ch_spans = self._make_sqlite_spans_ch("DateTime64(3, 'Asia/Kolkata')", span_rows)
+        ingested_spans: List[Dict[str, Any]] = []
+
+        class FailOnceSpanTDB(mig.TrajectDbClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:4318")
+                self.calls = 0
+
+            def ingest_spans_batch(
+                self, spans: Sequence[Dict[str, Any]], idempotency_key: str
+            ) -> Tuple[str, str]:
+                self.calls += 1
+                if self.calls == 2:
+                    raise RuntimeError("injected span crash on batch 2")
+                ingested_spans.extend(dict(s) for s in spans)
+                return ("", "ok")
+
+        tdb_spans = FailOnceSpanTDB()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                journal = mig.CheckpointJournal(Path(td) / "new_spans.sqlite")
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "injected span crash"):
+                        mig.run_migration(
+                            ch=ch_spans,
+                            tdb=tdb_spans,
+                            journal=journal,
+                            tables=["spans"],
+                            batch_size=2,
+                            workers=1,
+                            resume=False,
+                        )
+                    batch0 = journal.get_batch("spans", "all", 0)
+                    self.assertIsNotNone(batch0)
+                    self.assertTrue(batch0[3].endswith("Z"), batch0)
+
+                    report = mig.run_migration(
+                        ch=ch_spans,
+                        tdb=tdb_spans,
+                        journal=journal,
+                        tables=["spans"],
+                        batch_size=2,
+                        workers=1,
+                        resume=True,
+                    )
+                finally:
+                    journal.close()
+        finally:
+            ch_spans.close()
+
+        self.assertEqual(report["rows_skipped"], 2)
+        self.assertEqual(report["rows_migrated"], 3)
+        self.assertEqual(
+            [(s["span_id"], s["start_ns"]) for s in ingested_spans],
+            [
+                (r["id"], mig.parse_timestamp_to_ns(r["start_time"]))
+                for r in span_rows
+            ],
+        )
+
+    def test_spans_non_datetime_start_time_column_is_not_wrapped_in_toDateTime64(self):
+        captured: List[str] = []
+
+        class StubCH(mig.ClickHouseClient):
+            def query_json_each_row(self, sql: str) -> List[Dict[str, Any]]:
+                captured.append(sql)
+                return []
+
+        ch = StubCH("http://127.0.0.1:8123")
+
+        captured.clear()
+        ch.fetch_batch_keyset(
+            table="spans",
+            partition_mode="all",
+            partition_key="all",
+            batch_size=50,
+            last_ts="1767312000000",
+            last_id="000000000000000a",
+            span_start_time_type="UInt64",
+        )
+        self.assertEqual(len(captured), 1)
+        self.assertIn("(start_time, id) > (1767312000000, '000000000000000a')", captured[0])
+        self.assertNotIn("toDateTime64", captured[0])
+
+        captured.clear()
+        ch.fetch_batch_keyset(
+            table="spans",
+            partition_mode="all",
+            partition_key="all",
+            batch_size=50,
+            last_ts="2026-01-02 05:30:00.123",
+            last_id="000000000000000a",
+            span_start_time_type="String",
+        )
+        self.assertEqual(len(captured), 1)
+        self.assertIn(
+            "(start_time, id) > ('2026-01-02 05:30:00.123', '000000000000000a')", captured[0]
+        )
+        self.assertNotIn("toDateTime64", captured[0])
+
+        # Direct DateTime64 cursor callers also fail closed on offset-less strings.
+        with self.assertRaises(ValueError):
+            ch.fetch_batch_keyset(
+                table="spans",
+                partition_mode="all",
+                partition_key="all",
+                batch_size=50,
+                last_ts="2026-01-02 05:30:00.123",
+                last_id="000000000000000a",
+                span_start_time_type="DateTime64(3, 'Asia/Kolkata')",
+            )
+        with self.assertRaises(ValueError):
+            mig._sql_literal_for_keyset("2026-01-02 05:30:00.123", "DateTime64(3, 'Asia/Kolkata')")
+
+
 if __name__ == "__main__":
     unittest.main()

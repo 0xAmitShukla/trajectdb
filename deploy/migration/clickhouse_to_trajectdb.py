@@ -120,6 +120,17 @@ def table_kind(table_name: str) -> str:
     return "custom"
 
 
+def _has_explicit_tz_offset(raw: str) -> bool:
+    """Return True when a datetime string carries an explicit timezone offset (`Z` or `±HH[:MM]`)."""
+    s = raw.strip()
+    if len(s) <= 10 or s[10] not in ("T", "t", " "):
+        return False
+    time_part = s[11:]
+    if time_part.endswith(("Z", "z")):
+        return True
+    return bool(re.search(r"[+-]\d{2}(?::?\d{2})?$", time_part))
+
+
 def _normalize_iso_datetime_str(s: str) -> Tuple[str, str, int]:
     """Split an ISO-8601 / ClickHouse datetime string into `(base_part, tz_suffix, frac_ns)`.
 
@@ -1463,6 +1474,7 @@ class ClickHouseClient:
         custom_order_cols: Sequence[str] = (),
         custom_tiebreak_cols: Sequence[Tuple[str, str]] = (),
         custom_order_col_types: Optional[Mapping[str, str]] = None,
+        span_start_time_type: str = "",
     ) -> List[Dict[str, Any]]:
         """Fetch the next batch using ClickHouse `FINAL` and drift-free keyset/deterministic pagination.
 
@@ -1488,12 +1500,42 @@ class ClickHouseClient:
         offset_clause = ""
         if kind == "spans":
             if last_ts or last_id:
-                ts_expr = _format_ch_utc_datetime64_expr(last_ts) if last_ts else None
                 id_lit = escape_sql_literal(last_id)
-                if ts_expr is not None:
-                    predicates.append(
-                        f"(start_time > {ts_expr} OR (start_time = {ts_expr} AND id > '{id_lit}'))"
+                span_ts_type = span_start_time_type.strip()
+                is_datetime_col = (
+                    bool(_CH_DATETIME_TYPE_RE.match(span_ts_type))
+                    if span_ts_type
+                    else bool(
+                        last_ts
+                        and not INT_STR_RE.match(last_ts.strip())
+                        and not DEC_STR_RE.match(last_ts.strip())
                     )
+                )
+                if is_datetime_col and last_ts:
+                    if (
+                        not _has_explicit_tz_offset(last_ts)
+                        and parse_timestamp_to_signed_ns(last_ts) is not None
+                    ):
+                        raise ValueError(
+                            f"Refusing offset-less DateTime/DateTime64 cursor {last_ts!r} for "
+                            f"{table!r}.start_time: cursors must carry an explicit UTC/timezone "
+                            "offset (e.g. 'Z'). Restart without --resume or with a fresh "
+                            "checkpoint DB."
+                        )
+                    ts_expr = _format_ch_utc_datetime64_expr(last_ts)
+                    if ts_expr is not None:
+                        predicates.append(
+                            f"(start_time > {ts_expr} OR (start_time = {ts_expr} AND id > '{id_lit}'))"
+                        )
+                    else:
+                        ts_lit = escape_sql_literal(last_ts)
+                        predicates.append(f"(start_time, id) > ('{ts_lit}', '{id_lit}')")
+                elif (
+                    span_ts_type
+                    and _CH_INT_TYPE_RE.match(span_ts_type)
+                    and INT_STR_RE.match(last_ts.strip())
+                ):
+                    predicates.append(f"(start_time, id) > ({int(last_ts.strip())}, '{id_lit}')")
                 else:
                     ts_lit = escape_sql_literal(last_ts)
                     predicates.append(f"(start_time, id) > ('{ts_lit}', '{id_lit}')")
@@ -1563,6 +1605,10 @@ _CH_TIEBREAK_COL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0
 _CH_DATETIME_TYPE_RE = re.compile(
     r"^(?:(?:Nullable|LowCardinality)\s*\(\s*)*DateTime(?:64)?\b"
 )
+# Scalar integer columns (including Nullable / LowCardinality wrappers).
+_CH_INT_TYPE_RE = re.compile(
+    r"^(?:(?:Nullable|LowCardinality)\s*\(\s*)*U?Int(?:8|16|32|64|128|256)\b"
+)
 
 
 def _render_tiebreak_order_term(name: str, ch_type: str) -> str:
@@ -1613,6 +1659,16 @@ def _sql_literal_for_keyset(val: Any, col_type: str = "") -> str:
         and col_type
         and _CH_DATETIME_TYPE_RE.match(col_type.strip())
     ):
+        if (
+            val.strip()
+            and not _has_explicit_tz_offset(val)
+            and parse_timestamp_to_signed_ns(val) is not None
+        ):
+            raise ValueError(
+                f"Refusing offset-less DateTime/DateTime64 cursor value {val!r} for type "
+                f"{col_type!r}: cursors must carry an explicit UTC/timezone offset (e.g. 'Z'). "
+                "Restart without --resume or with a fresh checkpoint DB."
+            )
         ts_expr = _format_ch_utc_datetime64_expr(val)
         if ts_expr is not None:
             return ts_expr
@@ -1868,6 +1924,60 @@ def _extract_row_cursor(
     return ("", row_id)
 
 
+def _validate_resumed_datetime_cursor(
+    *,
+    table: str,
+    partition_key: str,
+    kind: str,
+    cursor_ts: str,
+    cursor_id: str,
+    span_start_time_type: str = "",
+    custom_order_cols: Sequence[str] = (),
+    custom_order_col_types: Optional[Mapping[str, str]] = None,
+) -> None:
+    """Fail closed if `--resume` loads an offset-less DateTime/DateTime64 cursor from a legacy journal."""
+    if kind == "spans" and cursor_ts and cursor_ts.strip():
+        ts_type = span_start_time_type.strip()
+        is_dt = (
+            bool(_CH_DATETIME_TYPE_RE.match(ts_type))
+            if ts_type
+            else bool(
+                not INT_STR_RE.match(cursor_ts.strip())
+                and not DEC_STR_RE.match(cursor_ts.strip())
+                and parse_timestamp_to_signed_ns(cursor_ts) is not None
+            )
+        )
+        if is_dt and not _has_explicit_tz_offset(cursor_ts):
+            raise ValueError(
+                f"Cannot safely --resume table {table!r} partition {partition_key!r}: stored "
+                f"start_time cursor {cursor_ts!r} has no explicit UTC/timezone offset (written by "
+                "a pre-UTC migrator). Restart without --resume or use a fresh checkpoint DB to "
+                "avoid skipping or duplicating rows."
+            )
+        return
+
+    if kind == "custom" and custom_order_cols and cursor_id:
+        cursor_vals, _ = _parse_custom_order_cursor(cursor_id, len(custom_order_cols))
+        if cursor_vals is None:
+            return
+        types_map = custom_order_col_types or {}
+        for col, val in zip(custom_order_cols, cursor_vals):
+            col_type = types_map.get(col, "")
+            if (
+                isinstance(val, str)
+                and val.strip()
+                and col_type
+                and _CH_DATETIME_TYPE_RE.match(col_type.strip())
+                and not _has_explicit_tz_offset(val)
+            ):
+                raise ValueError(
+                    f"Cannot safely --resume table {table!r} partition {partition_key!r}: stored "
+                    f"DateTime/DateTime64 cursor for column {col!r} ({val!r}) has no explicit "
+                    "UTC/timezone offset (written by a pre-UTC migrator). Restart without "
+                    "--resume or use a fresh checkpoint DB to avoid skipping or duplicating rows."
+                )
+
+
 def migrate_partition(
     ch: ClickHouseClient,
     tdb: TrajectDbClient,
@@ -1884,6 +1994,7 @@ def migrate_partition(
     custom_order_cols: Sequence[str] = (),
     custom_tiebreak_cols: Sequence[Tuple[str, str]] = (),
     custom_order_col_types: Optional[Mapping[str, str]] = None,
+    span_start_time_type: str = "",
 ) -> Dict[str, int]:
     kind = table_kind(table)
     stats = {
@@ -1902,6 +2013,7 @@ def migrate_partition(
     batch_offset = 0
     cursor_ts = ""
     cursor_id = ""
+    resumed_from_journal = False
     while True:
         if resume:
             existing = journal.get_batch(table, partition_key, batch_offset)
@@ -1922,12 +2034,26 @@ def migrate_partition(
                 )
                 cursor_ts = prev_ts
                 cursor_id = prev_id
+                resumed_from_journal = True
                 batch_offset += prev_rows
                 # Never break early on `prev_rows < batch_size`: `--batch-size` may have increased
                 # across resumes! Always probe the next offset/cursor and let an empty fetch end cleanly.
                 if prev_rows <= 0:
                     break
                 continue
+
+        if resumed_from_journal:
+            _validate_resumed_datetime_cursor(
+                table=table,
+                partition_key=partition_key,
+                kind=kind,
+                cursor_ts=cursor_ts,
+                cursor_id=cursor_id,
+                span_start_time_type=span_start_time_type,
+                custom_order_cols=custom_order_cols,
+                custom_order_col_types=custom_order_col_types,
+            )
+            resumed_from_journal = False
 
         raw_rows = ch.fetch_batch_keyset(
             table=table,
@@ -1943,6 +2069,7 @@ def migrate_partition(
             custom_order_cols=custom_order_cols,
             custom_tiebreak_cols=custom_tiebreak_cols,
             custom_order_col_types=custom_order_col_types,
+            span_start_time_type=span_start_time_type,
         )
         if not raw_rows:
             break
@@ -2201,7 +2328,14 @@ def run_migration(
         custom_order_cols: List[str] = []
         custom_tiebreak_cols: List[Tuple[str, str]] = []
         custom_order_col_types: Dict[str, str] = {}
-        if kind == "custom":
+        span_start_time_type = ""
+        if kind == "spans":
+            span_col_info = ch.get_table_column_types(table)
+            for name, ch_type, _ in span_col_info:
+                if name == "start_time":
+                    span_start_time_type = ch_type
+                    break
+        elif kind == "custom":
             col_info = ch.get_table_column_types(table)
             cols = [name for name, _, _ in col_info]
             if "id" in cols:
@@ -2271,6 +2405,7 @@ def run_migration(
                     custom_order_cols=custom_order_cols,
                     custom_tiebreak_cols=custom_tiebreak_cols,
                     custom_order_col_types=custom_order_col_types,
+                    span_start_time_type=span_start_time_type,
                 )
                 t_rows_mig += st["rows_migrated"]
                 t_rows_skip += st["rows_skipped"]
@@ -2296,6 +2431,7 @@ def run_migration(
                         custom_order_cols,
                         custom_tiebreak_cols,
                         custom_order_col_types,
+                        span_start_time_type,
                     ): pk
                     for pk, nrows in partitions
                 }
