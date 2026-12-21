@@ -43059,8 +43059,8 @@ impl TrajectDb {
     /// (e.g., on sink registration/removal or graceful shutdown).
     pub fn notify_cdc_sink_worker(&self) {
         let (lock, cv) = &*self.cdc_worker_signal;
-        if let Ok(mut gen) = lock.lock() {
-            *gen = gen.wrapping_add(1);
+        if let Ok(mut epoch) = lock.lock() {
+            *epoch = epoch.wrapping_add(1);
         }
         cv.notify_all();
         self.notify_all_cdc_sink_queues();
@@ -43108,8 +43108,9 @@ impl TrajectDb {
             handles
                 .into_iter()
                 .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err(DbError::Internal("CDC sink worker panicked".into())))
+                    h.join().unwrap_or_else(|_| {
+                        Err(DbError::Storage("CDC sink worker panicked".into()))
+                    })
                 })
                 .collect()
         });
@@ -43699,14 +43700,14 @@ impl TrajectDb {
                     }
 
                     let (lock, cv) = &*db.cdc_worker_signal;
-                    if let Ok(gen) = lock.lock() {
-                        if *gen == observed_gen && !shutdown.load(Ordering::Acquire) {
+                    if let Ok(epoch) = lock.lock() {
+                        if *epoch == observed_gen && !shutdown.load(Ordering::Acquire) {
                             let (guard, _) = cv
-                                .wait_timeout(gen, std::time::Duration::from_millis(200))
+                                .wait_timeout(epoch, std::time::Duration::from_millis(200))
                                 .unwrap_or_else(|e| e.into_inner());
                             observed_gen = *guard;
                         } else {
-                            observed_gen = *gen;
+                            observed_gen = *epoch;
                         }
                     }
                 }
