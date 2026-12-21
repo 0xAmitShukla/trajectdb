@@ -9101,6 +9101,11 @@ fn format_ch_http_json_cell(v: &JsonValue, col_type: Option<&str>) -> JsonValue 
     {
         return JsonValue::String(date);
     }
+    if let Some(dt) =
+        col_type.and_then(|t| crate::server::clickhouse_tcp::ch_datetime_json_text_cell(v, t))
+    {
+        return JsonValue::String(dt);
+    }
     if let JsonValue::Bool(b) = v
         && col_type.is_some_and(|t| t.eq_ignore_ascii_case("UInt8"))
     {
