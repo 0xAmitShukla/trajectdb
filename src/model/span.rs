@@ -675,7 +675,8 @@ pub struct Span {
     /// Transient in-memory alert tenant override populated by `validate_span_write_scope` when
     /// a writer's enforced span policies include a non-empty-value empty-column policy (which is
     /// omitted from `__trajectdb_rls_scope` to preserve LWW key compatibility). Never serialized
-    /// to WAL, segments, or JSON and never affects `SpanLwwKey`.
+    /// to WAL, segments, public JSON, or `attributes`, and never affects `SpanLwwKey`; carried
+    /// only across trusted internal replication JSON (`to_internal_json` / `from_internal_json`).
     #[doc(hidden)]
     pub rls_alert_tenant_override: Option<Option<String>>,
 }
@@ -1550,36 +1551,56 @@ impl Span {
         val
     }
 
+    /// Internal-only top-level JSON key carrying [`Self::rls_alert_tenant_override`] across
+    /// trusted internal replication hops without altering persisted `.tseg`/WAL bytes,
+    /// `attributes`, or `SpanLwwKey`. Never emitted by [`Self::to_json`] and ignored by
+    /// [`Self::from_json`].
+    const INTERNAL_JSON_RLS_ALERT_TENANT_OVERRIDE: &'static str =
+        "__tdb_rls_alert_tenant_override";
+
     /// Serialize for trusted internal replication hops (Multi-Raft, WAL follower, shard rebalance
     /// export/import, geo-replication), preserving the server-stamped [`ATTR_RLS_TENANT_SCOPE`]
-    /// that [`Self::to_json`] intentionally hides from public API responses (`TRA-13`).
+    /// and any in-memory [`Self::rls_alert_tenant_override`] that [`Self::to_json`] intentionally
+    /// hides from public API responses.
     pub fn to_internal_json(&self) -> JsonValue {
         let mut val = self.to_json();
-        if let Some(rls_scope) = self.rls_tenant_scope()
-            && let JsonValue::Object(ref mut m) = val
-        {
-            match m.get_mut("attributes") {
-                Some(JsonValue::Object(attrs)) => {
-                    attrs.insert(
-                        ATTR_RLS_TENANT_SCOPE.into(),
-                        JsonValue::String(rls_scope.to_string()),
-                    );
+        if let JsonValue::Object(ref mut m) = val {
+            if let Some(rls_scope) = self.rls_tenant_scope() {
+                match m.get_mut("attributes") {
+                    Some(JsonValue::Object(attrs)) => {
+                        attrs.insert(
+                            ATTR_RLS_TENANT_SCOPE.into(),
+                            JsonValue::String(rls_scope.to_string()),
+                        );
+                    }
+                    _ => {
+                        let mut attrs = BTreeMap::new();
+                        attrs.insert(
+                            ATTR_RLS_TENANT_SCOPE.into(),
+                            JsonValue::String(rls_scope.to_string()),
+                        );
+                        m.insert("attributes".into(), JsonValue::Object(attrs));
+                    }
                 }
-                _ => {
-                    let mut attrs = BTreeMap::new();
-                    attrs.insert(
-                        ATTR_RLS_TENANT_SCOPE.into(),
-                        JsonValue::String(rls_scope.to_string()),
-                    );
-                    m.insert("attributes".into(), JsonValue::Object(attrs));
-                }
+            }
+            if let Some(ref alert_override) = self.rls_alert_tenant_override {
+                let wire_val = match alert_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(tenant) => JsonValue::String(tenant.to_string()),
+                    None => JsonValue::Null,
+                };
+                m.insert(Self::INTERNAL_JSON_RLS_ALERT_TENANT_OVERRIDE.into(), wire_val);
             }
         }
         val
     }
 
     /// Deserialize a span from a trusted internal replication hop, preserving server-stamped
-    /// [`ATTR_RLS_TENANT_SCOPE`] while public [`Self::from_json`] continues to strip it (`TRA-13`).
+    /// [`ATTR_RLS_TENANT_SCOPE`] and any [`Self::rls_alert_tenant_override`] while public
+    /// [`Self::from_json`] continues to strip or ignore them.
     pub fn from_internal_json(v: &JsonValue) -> Result<Self> {
         let rls_stamp = v
             .get("attributes")
@@ -1588,10 +1609,20 @@ impl Span {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let alert_override = v
+            .get(Self::INTERNAL_JSON_RLS_ALERT_TENANT_OVERRIDE)
+            .map(|ov| match ov {
+                JsonValue::String(s) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                }
+                _ => None,
+            });
         let mut sp = Self::from_json(v)?;
         if let Some(stamp) = rls_stamp {
             sp.stamp_rls_tenant_scope(&stamp);
         }
+        sp.rls_alert_tenant_override = alert_override;
         Ok(sp)
     }
 

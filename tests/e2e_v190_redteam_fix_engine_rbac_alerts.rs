@@ -2662,3 +2662,222 @@ fn test_http_e2e_rls_alert_routing_and_isolation() {
     srv.stop();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_wan_peer_empty_column_rls_alert_routing_and_wire_isolation() {
+    use std::sync::Arc;
+    use trajectdb::cluster::geo_replication::{
+        GeoResidencyPolicy, GeoResidencyRegistry, RegionId, WanAuthConfig, WanReplicationMesh,
+        WanStreamConfig,
+    };
+
+    // 1. Wire-format isolation: public JSON and binary storage stay unchanged; internal JSON
+    // preserves the override across replication hops while public Span::from_json ignores it.
+    let mut base_span = Span {
+        trace_id: TraceId::new_random(),
+        span_id: SpanId::new_random(),
+        name: "wire_isolation_check".into(),
+        start_ns: 1_000,
+        end_ns: 101_000_000,
+        ..Span::default()
+    };
+    base_span
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("B".into()));
+    let bin_none = base_span.encode_bin();
+
+    for expected_ov in [None, Some(Some("Y".to_string())), Some(None)] {
+        let mut sp = base_span.clone();
+        sp.rls_alert_tenant_override = expected_ov.clone();
+        assert_eq!(
+            sp.encode_bin(),
+            bin_none,
+            "persisted binary encoding must remain byte-identical regardless of override"
+        );
+        let pub_json = sp.to_json();
+        assert!(
+            pub_json.get("__tdb_rls_alert_tenant_override").is_none(),
+            "public to_json must never emit internal alert tenant override"
+        );
+        assert!(
+            sp.to_read_json()
+                .get("__tdb_rls_alert_tenant_override")
+                .is_none(),
+            "public to_read_json must never emit internal alert tenant override"
+        );
+
+        let internal_json = sp.to_internal_json();
+        let decoded_internal = Span::from_internal_json(&internal_json).unwrap();
+        assert_eq!(decoded_internal.rls_alert_tenant_override, expected_ov);
+        assert!(!decoded_internal
+            .attributes
+            .contains_key("__tdb_rls_alert_tenant_override"));
+        assert_eq!(decoded_internal.rls_tenant_scope(), None);
+
+        // External client JSON parsing ignores the internal override key completely.
+        let decoded_public = Span::from_json(&internal_json).unwrap();
+        assert_eq!(decoded_public.rls_alert_tenant_override, None);
+        assert!(!decoded_public
+            .attributes
+            .contains_key("__tdb_rls_alert_tenant_override"));
+    }
+
+    // 2. Multi-custom policy (`region = 'X'` + `'' = 'Y'`) keeps persisted `region=X` stamp
+    // unchanged while preserving the `Some(None)` skip override across internal JSON and peer LWW.
+    let dir_origin = temp_dir("wan_rls_origin");
+    let dir_peer = temp_dir("wan_rls_peer");
+    let db_origin = Arc::new(TrajectDb::open(DbConfig::new(&dir_origin)).unwrap());
+    let db_peer = Arc::new(TrajectDb::open(DbConfig::new(&dir_peer)).unwrap());
+
+    for (name, can_admin) in [("empty_only_role", false), ("region_and_empty_role", false)] {
+        db_origin
+            .create_role(RoleDef {
+                role_name: name.into(),
+                is_superuser: false,
+                can_write: true,
+                can_admin,
+                allowed_tables: HashSet::from(["*".into()]),
+                api_key: None,
+                created_ns: now_unix_nanos(),
+            })
+            .unwrap();
+    }
+    db_origin
+        .query("CREATE POLICY p_empty_only ON spans FOR empty_only_role USING ('' = 'Y')")
+        .unwrap();
+    db_origin
+        .query("CREATE POLICY p_re_region ON spans FOR region_and_empty_role USING (region = 'X')")
+        .unwrap();
+    db_origin
+        .query("CREATE POLICY p_re_empty ON spans FOR region_and_empty_role USING ('' = 'Y')")
+        .unwrap();
+
+    let mk_rule = |name: &str, tenant: &str| {
+        AlertRule::new(
+            name,
+            tenant,
+            "latency_ms",
+            AlertCondition::CusumDrift {
+                target_mean: 10.0,
+                slack_k: 0.0,
+                threshold_h: 5.0,
+                reset_on_fire: false,
+            },
+            AlertSeverity::Warning,
+            0,
+            AlertSinkConfig::SseBroadcast,
+        )
+    };
+    for db in [&db_origin, &db_peer] {
+        for (rname, tenant) in [("rule_b", "B"), ("rule_y", "Y"), ("rule_x", "X")] {
+            db.streaming_alerts
+                .create_rule(mk_rule(rname, tenant), true)
+                .unwrap();
+        }
+    }
+
+    let mut sp_multi = vec![base_span.clone()];
+    db_origin
+        .validate_span_write_scope(&mut sp_multi, Some("region_and_empty_role"))
+        .unwrap();
+    assert_eq!(sp_multi[0].rls_tenant_scope(), Some("region=X"));
+    assert_eq!(sp_multi[0].rls_alert_tenant_override, Some(None));
+    let wire_multi = sp_multi[0].to_internal_json();
+    let peer_multi = Span::from_internal_json(&wire_multi).unwrap();
+    assert_eq!(peer_multi.rls_tenant_scope(), Some("region=X"));
+    assert_eq!(peer_multi.rls_alert_tenant_override, Some(None));
+    db_peer.ingest_spans_lww(vec![peer_multi]).unwrap();
+    for tenant in ["B", "X", "Y"] {
+        assert!(
+            db_peer
+                .streaming_alerts
+                .alert_history(Some(tenant), 0, 10)
+                .is_empty(),
+            "peer must skip alerts for tenant {tenant} when region='X' + ''='Y' override is Some(None)"
+        );
+    }
+
+    // 3. Full two-region WAN mesh sync for sole `'' = 'Y'` writer with client `tenant_id = 'B'`.
+    let us = RegionId::new("us-east-1").unwrap();
+    let eu = RegionId::new("eu-west-1").unwrap();
+    let make_reg = || {
+        let reg = Arc::new(GeoResidencyRegistry::new());
+        reg.upsert_policy(
+            GeoResidencyPolicy::active_active("b", us.clone(), vec![eu.clone()]).unwrap(),
+        )
+        .unwrap();
+        reg
+    };
+    let mesh_origin = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_origin),
+            make_reg(),
+            WanStreamConfig::new(us.clone())
+                .with_outbound_log_dir(dir_origin.join("wan_outbound")),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    let mesh_peer = Arc::new(
+        WanReplicationMesh::start(
+            "127.0.0.1:0",
+            Arc::clone(&db_peer),
+            make_reg(),
+            WanStreamConfig::new(eu.clone()).with_outbound_log_dir(dir_peer.join("wan_outbound")),
+            WanAuthConfig::default(),
+        )
+        .unwrap(),
+    );
+    mesh_origin
+        .add_peer(
+            eu.clone(),
+            mesh_peer.local_addr().unwrap().to_string(),
+            WanAuthConfig::default(),
+        )
+        .unwrap();
+    db_origin.attach_wan_mesh(Arc::clone(&mesh_origin)).unwrap();
+    db_peer.attach_wan_mesh(Arc::clone(&mesh_peer)).unwrap();
+
+    let tid_wan = TraceId::new_random();
+    let mut sp_wan = Span {
+        trace_id: tid_wan,
+        span_id: SpanId::new_random(),
+        name: "wan_sole_empty_policy".into(),
+        start_ns: 1_000,
+        end_ns: 101_000_000,
+        ..Span::default()
+    };
+    sp_wan
+        .attributes
+        .insert("tenant_id".into(), JsonValue::String("B".into()));
+    db_origin
+        .ingest_spans_as_role(vec![sp_wan], Some("empty_only_role"))
+        .unwrap();
+    mesh_origin.sync_peer(&eu).unwrap();
+
+    let peer_stored = db_peer.get_trace_spans(&tid_wan).unwrap();
+    assert_eq!(peer_stored.len(), 1);
+    assert_eq!(peer_stored[0].rls_tenant_scope(), None);
+
+    for (region, db) in [("origin", &db_origin), ("peer", &db_peer)] {
+        assert!(
+            db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty(),
+            "{region}: tenant B alert rule must fire zero times"
+        );
+        assert_eq!(
+            db.streaming_alerts.alert_history(Some("Y"), 0, 10).len(),
+            1,
+            "{region}: tenant Y alert rule must fire once"
+        );
+    }
+
+    db_origin.detach_wan_mesh();
+    db_peer.detach_wan_mesh();
+    drop(mesh_origin);
+    drop(mesh_peer);
+    drop(db_origin);
+    drop(db_peer);
+    let _ = fs::remove_dir_all(&dir_origin);
+    let _ = fs::remove_dir_all(&dir_peer);
+}
