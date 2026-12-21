@@ -1112,7 +1112,6 @@ fn pitr_base_fails_closed_after_rollback_erasure_and_unsealed_chunks() -> Result
     let src_dir = f.0.join("src");
     let backup_before_u = f.0.join("backup_before_u");
     let restored_fail_1 = f.0.join("restored_fail_1");
-    let restored_fail_2 = f.0.join("restored_fail_2");
 
     let mut cfg = DbConfig::new(&src_dir);
     cfg.auto_sketch_embeddings = false;
@@ -1194,6 +1193,7 @@ fn pitr_base_fails_closed_after_rollback_erasure_and_unsealed_chunks() -> Result
     //     (invalidating `lww_reclaim.seal`). Even `x_v1` must NOT be merged from the backup.
     #[cfg(unix)]
     {
+        let restored_fail_2 = f.0.join("restored_fail_2");
         let chunks_dir = src_dir.join("chunks");
         let chunks_tmp = src_dir.join("chunks_replaced_tmp");
         let chunks_old = src_dir.join("chunks_old_ino");
