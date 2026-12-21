@@ -15980,6 +15980,19 @@ impl MultiRaftClusterNode {
             .store(kill_once, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub fn cleanup_after_test_kill(&self) {
+        let _ = TcpStream::connect(&self.addr);
+        self.manager.wake_peers();
+        self.manager.notify_applier();
+        if let Ok(mut g) = self.joins.lock() {
+            for j in g.drain(..) {
+                let _ = j.join();
+            }
+        }
+        self.manager.clear_groups();
+    }
+
     /// Test hook: stream this node's snapshots without `snapshot_format_version`, standing in for
     /// a leader on a build before the marker existed. Upgraded followers refuse such snapshots.
     #[doc(hidden)]
@@ -41944,13 +41957,30 @@ mod routed_replication_tests {
         assert_eq!(b_rpcs.load(Ordering::SeqCst), 2);
 
         // 5. ConnectionRefused proves nothing was sent, so failover preserves idempotency_replayed.
+        // Use a 5 s connect timeout so Windows (whose loopback TCP stack retries RST for ~1-2 s
+        // before reporting ConnectionRefused) surfaces ConnectionRefused instead of TimedOut.
         let closed_addr = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().to_string()
         };
-        let refused_router = two_replica_router(&closed_addr, &b);
+        let refused_tracker = Arc::new(ShardLeaderTracker::new());
+        refused_tracker.register_shard(
+            0,
+            vec![
+                ShardReplicaEndpoint::new(1, 0, &closed_addr, &closed_addr),
+                ShardReplicaEndpoint::new(2, 0, &b, &b),
+            ],
+        );
+        refused_tracker.update_leader(0, 1, &closed_addr, 1);
+        let refused_router = ShardLeaderRouter::new(
+            refused_tracker,
+            Arc::new(
+                MultiRaftTransport::plain()
+                    .with_timeouts(Duration::from_secs(5), Duration::from_secs(5)),
+            ),
+        );
         let receipt = refused_router
-            .propose_cmd_with_failover(0, &op_id_insert, None, Duration::from_secs(5))
+            .propose_cmd_with_failover(0, &op_id_insert, None, Duration::from_secs(10))
             .expect("refused connection fails over cleanly");
         assert!(
             receipt.idempotency_replayed,
@@ -42120,6 +42150,7 @@ mod routed_replication_tests {
             "new leader log must contain the concat UPDATE exactly once (never resent)"
         );
 
+        nodes[old_leader].cleanup_after_test_kill();
         for n in &nodes {
             n.stop();
         }
