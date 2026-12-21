@@ -5184,6 +5184,11 @@ fn propose_http_write_via_multiraft(
         {
             Ok(multiraft_outcome_unknown_reply(msg))
         }
+        Err(DbError::Timeout(msg))
+            if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_MSG) =>
+        {
+            Ok(multiraft_outcome_unknown_reply(msg))
+        }
         Err(
             DbError::InvalidArgument(msg)
             | DbError::QueryParse(msg)
@@ -5533,6 +5538,11 @@ fn map_multiraft_propose_err_to_http(sid: u32, err: DbError) -> (u16, Vec<u8>) {
         {
             multiraft_outcome_unknown_reply(msg)
         }
+        DbError::Timeout(msg)
+            if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_MSG) =>
+        {
+            multiraft_outcome_unknown_reply(msg)
+        }
         DbError::InvalidArgument(msg)
         | DbError::QueryParse(msg)
         | DbError::QueryExec(msg) => (400, msg.into_bytes()),
@@ -5562,7 +5572,15 @@ fn multiraft_not_found_reply(msg: String) -> (u16, Vec<u8>) {
 /// command may have committed. 500 with `retryable: false`, as for a committed write whose
 /// reply was lost; the message starts with `SQLSTATE 40003: `, which the SQL front ends decode.
 fn multiraft_outcome_unknown_reply(msg: String) -> (u16, Vec<u8>) {
-    let error = JsonValue::String(msg).to_canonical_string();
+    let prefixed = if msg.starts_with(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX) {
+        msg
+    } else {
+        format!(
+            "{}{msg}",
+            crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX
+        )
+    };
+    let error = JsonValue::String(prefixed).to_canonical_string();
     (500, format!(r#"{{"error":{error},"retryable":false}}"#).into_bytes())
 }
 
@@ -15465,16 +15483,23 @@ fn broadcast_cluster_ddl(
     let mut committed = Vec::new();
     let mut failed = Vec::new();
     let mut first_code = 502u16;
+    let mut any_outcome_unknown = false;
     let mut hints = ShardRetryHints::default();
     for (sid, res) in outcomes {
         match res {
             Ok((200..=299, _)) => committed.push(sid),
             Ok((code, body)) => {
+                let body_text = String::from_utf8_lossy(&body);
+                if code == 500
+                    && crate::server::clickhouse_tcp::is_outcome_unknown_message(&body_text)
+                {
+                    any_outcome_unknown = true;
+                }
                 if failed.is_empty() {
                     first_code = code;
                 }
                 hints.observe_body(&body);
-                failed.push((sid, format!("HTTP {code}: {}", String::from_utf8_lossy(&body))));
+                failed.push((sid, format!("HTTP {code}: {body_text}")));
             }
             Err(e) => {
                 hints.observe_error(&e);
@@ -15483,8 +15508,16 @@ fn broadcast_cluster_ddl(
         }
     }
     if !failed.is_empty() {
+        let (status, effective_hints) = if any_outcome_unknown {
+            (500, ShardRetryHints::default())
+        } else {
+            (first_code, hints)
+        };
         return Err(build_multi_shard_insert_error_response_with_hints(
-            first_code, &committed, &failed, &hints,
+            status,
+            &committed,
+            &failed,
+            &effective_hints,
         ));
     }
     Ok((committed.len(), shards.len()))
@@ -38546,6 +38579,106 @@ mod tests {
         assert!(text.contains(r#""retryable":false"#), "{text}");
         assert_eq!(pg_sqlstate(&envelope(status, body), false), "40003");
         assert_eq!(pg_sqlstate(&DbError::QueryExec(unknown), false), "40003");
+
+        // A non-retrying propose whose attempt had an unknown outcome maps to HTTP 500 with
+        // `retryable: false` and SQLSTATE 40003 on both direct DDL and HTTP write paths.
+        let mk_non_resend = || {
+            DbError::Timeout(format!(
+                "{} for shard 0: the command was not resent because it may already be in the log",
+                crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_MSG
+            ))
+        };
+        let non_resend = mk_non_resend();
+        assert!(ShardLeaderRouter::is_propose_outcome_unknown(&non_resend));
+        assert!(multiraft_propose_outcome_unknown(&non_resend));
+        assert_eq!(pg_sqlstate(&non_resend, false), "40003");
+        let (status, body) = map_direct_ddl_propose_err_to_http(
+            0,
+            "ALTER TABLE mvm_rows UPDATE label = concat(label, '_u') WHERE id = 16",
+            non_resend,
+        );
+        assert_eq!(status, 500);
+        let text = String::from_utf8(body.clone()).unwrap();
+        assert!(text.contains(r#""retryable":false"#), "{text}");
+        assert!(
+            text.contains(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX),
+            "{text}"
+        );
+        assert_eq!(pg_sqlstate(&envelope(status, body), false), "40003");
+        let (status, body) = map_multiraft_propose_err_to_http(0, mk_non_resend());
+        assert_eq!(status, 500);
+        assert!(String::from_utf8(body).unwrap().contains(r#""retryable":false"#));
+
+        // End-to-end through `propose_http_write_via_multiraft`: replica 1 reads the propose and
+        // closes without a reply; replica 2 would answer 200. Without an Idempotency-Key the
+        // coordinator must return 500 outcome-unknown and never contact replica 2.
+        let drop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap().to_string();
+        drop_listener.set_nonblocking(true).unwrap();
+        let drop_hits = Arc::new(AtomicUsize::new(0));
+        let drop_stop = Arc::new(AtomicBool::new(false));
+        let (drop_hits_bg, drop_stop_bg) = (drop_hits.clone(), drop_stop.clone());
+        let drop_thread = thread::spawn(move || {
+            while !drop_stop_bg.load(Ordering::Acquire) {
+                match drop_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 8192];
+                        if s.read(&mut buf).is_ok_and(|n| n > 0) {
+                            drop_hits_bg.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        let (standby_addr, standby_seen) = spawn_recording_json_http(
+            r#"{"committed":true,"shard_id":0,"index":9,"term":2,"leader_id":2,"http_status":200}"#
+                .to_string(),
+        );
+        let router = ShardLeaderRouter::with_replicas(
+            HashMap::from([(
+                0u32,
+                vec![
+                    ShardReplicaEndpoint::new(1, 0, drop_addr.clone(), drop_addr.clone()),
+                    ShardReplicaEndpoint::new(2, 0, standby_addr.clone(), standby_addr.clone()),
+                ],
+            )]),
+            None,
+            "localhost",
+        );
+        router.tracker().update_leader(0, 1, &drop_addr, 1);
+        for addr in [&drop_addr, &standby_addr] {
+            router.tracker().update_replica_supported_ops(
+                0,
+                addr,
+                vec!["apply_local_http_write".to_string()],
+            );
+        }
+        let (http_status, http_body) = propose_http_write_via_multiraft(
+            &router,
+            0,
+            "POST",
+            "/api/v1/query",
+            br#"{"query":"ALTER TABLE mvm_rows UPDATE label = concat(label, '_u') WHERE id = 16"}"#,
+            &[],
+        )
+        .expect("outcome-unknown maps to an HTTP error reply");
+        assert_eq!(http_status, 500, "{}", String::from_utf8_lossy(&http_body));
+        let http_text = String::from_utf8(http_body).unwrap();
+        assert!(http_text.contains(r#""retryable":false"#), "{http_text}");
+        assert!(
+            http_text.contains(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX),
+            "{http_text}"
+        );
+        assert_eq!(drop_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            standby_seen.lock().unwrap().is_empty(),
+            "standby replica must not receive a resent non-idempotent write"
+        );
+        drop_stop.store(true, Ordering::Release);
+        drop_thread.join().unwrap();
     }
 
     #[test]

@@ -3760,6 +3760,11 @@ pub fn pg_sqlstate(error: &DbError, cancelled: bool) -> &'static str {
             _ => pg_missing_object_state(msg),
         },
         DbError::PermissionDenied(msg) => pg_permission_state(msg),
+        DbError::Timeout(_)
+            if crate::cluster::multi_raft::ShardLeaderRouter::is_propose_outcome_unknown(error) =>
+        {
+            "40003"
+        }
         DbError::Timeout(_) => "57014",
         DbError::Conflict(_) => "40001",
         DbError::ResourceExhausted(_) => "53200",
