@@ -1118,6 +1118,10 @@ class CheckpointJournal:
                         f"cannot resume with (ch_database={ch_database!r}, effective_cutoff_ts={effective_cutoff_ts!r})"
                     )
             else:
+                has_progress = bool(
+                    self._conn.execute("SELECT 1 FROM partition_state LIMIT 1").fetchone()
+                    or self._conn.execute("SELECT 1 FROM checkpoints LIMIT 1").fetchone()
+                )
                 self._conn.execute(
                     "INSERT INTO checkpoint_meta (meta_key, meta_value) VALUES ('ch_database', ?) "
                     "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
@@ -1128,8 +1132,35 @@ class CheckpointJournal:
                     "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
                     (effective_cutoff_ts,),
                 )
+                if not resume or not has_progress:
+                    self._conn.execute(
+                        "INSERT INTO checkpoint_meta (meta_key, meta_value) "
+                        "VALUES ('timestamp_tz_mode', 'utc_iso_v1') "
+                        "ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value"
+                    )
                 self._conn.commit()
         self._harden_permissions()
+
+    def is_utc_journal(self) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT meta_value FROM checkpoint_meta WHERE meta_key = 'timestamp_tz_mode'"
+            ).fetchone()
+            return bool(row and row[0] == "utc_iso_v1")
+
+    def has_table_progress(self, table_name: str) -> bool:
+        with self._lock:
+            if self._conn.execute(
+                "SELECT 1 FROM partition_state WHERE table_name = ? LIMIT 1",
+                (table_name,),
+            ).fetchone():
+                return True
+            return bool(
+                self._conn.execute(
+                    "SELECT 1 FROM checkpoints WHERE table_name = ? LIMIT 1",
+                    (table_name,),
+                ).fetchone()
+            )
 
     def is_partition_completed(self, table_name: str, partition_key: str) -> bool:
         with self._lock:
@@ -1978,6 +2009,34 @@ def _validate_resumed_datetime_cursor(
                 )
 
 
+def _validate_resumed_date_partition_journal(
+    *,
+    journal: CheckpointJournal,
+    table: str,
+    kind: str,
+    partition_mode: str,
+) -> None:
+    """Fail closed if `--resume` runs in spans date-partition mode against a pre-UTC journal.
+
+    Date-partition mode computes day keys via `toDate(start_time)`, which depends on
+    `session_timezone` for zone-less `DateTime`/`DateTime64` and integer epoch columns. Resuming
+    a legacy (pre-`session_timezone=UTC`) journal could skip UTC day keys that were previously
+    marked completed under a server-local timezone.
+    """
+    if (
+        kind == "spans"
+        and partition_mode == "date"
+        and not journal.is_utc_journal()
+        and journal.has_table_progress(table)
+    ):
+        raise ValueError(
+            f"Cannot safely --resume table {table!r} in date-partition mode: checkpoint DB was "
+            "created without UTC session-timezone partition metadata (pre-UTC migrator), so "
+            "`toDate(start_time)` day keys may not match UTC day boundaries. Restart without "
+            "--resume or use a fresh checkpoint DB to avoid skipping or duplicating rows."
+        )
+
+
 def migrate_partition(
     ch: ClickHouseClient,
     tdb: TrajectDbClient,
@@ -2003,6 +2062,13 @@ def migrate_partition(
         "batches_completed": 0,
         "batches_skipped": 0,
     }
+    if resume:
+        _validate_resumed_date_partition_journal(
+            journal=journal,
+            table=table,
+            kind=kind,
+            partition_mode=partition_mode,
+        )
     if resume and journal.is_partition_completed(table, partition_key):
         LOG.info("Skipping completed partition %s/%s (%d rows)", table, partition_key, total_rows)
         stats["rows_skipped"] = total_rows
@@ -2373,6 +2439,13 @@ def run_migration(
             effective_cutoff_ts=effective_cutoff_ts,
             cutoff_ts_col=cutoff_ts_col,
         )
+        if resume:
+            _validate_resumed_date_partition_journal(
+                journal=journal,
+                table=table,
+                kind=kind,
+                partition_mode=partition_mode,
+            )
         LOG.info(
             "Table '%s' (kind=%s): discovered %d partition(s) via mode=%s%s",
             table,
@@ -3195,6 +3268,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             overlap_secs=args.overlap_secs,
             cutoff_ts_col=args.cutoff_ts_col,
         )
+    except ValueError as exc:
+        LOG.error("%s", exc)
+        return 1
     finally:
         journal.close()
 

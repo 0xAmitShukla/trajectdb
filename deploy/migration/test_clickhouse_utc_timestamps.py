@@ -1423,6 +1423,272 @@ class TestResumeUpgradeCursorGuardAndSpanTypeGating(unittest.TestCase):
         with self.assertRaises(ValueError):
             mig._sql_literal_for_keyset("2026-01-02 05:30:00.123", "DateTime64(3, 'Asia/Kolkata')")
 
+    def _make_sqlite_spans_date_partition_ch(
+        self,
+        ch_ts_type: Optional[str],
+        rows: Sequence[Dict[str, Any]],
+    ):
+        class SqliteSpansDatePartitionCH(mig.ClickHouseClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:8123", database="default")
+                self.queries: List[str] = []
+                self.conn = sqlite3.connect(":memory:")
+                self.conn.row_factory = sqlite3.Row
+                self.conn.create_function(
+                    "toDateTime64",
+                    3,
+                    lambda s, _p, _tz: mig.parse_timestamp_to_signed_ns(str(s) + "Z"),
+                )
+                self.conn.create_function(
+                    "toDate",
+                    1,
+                    lambda ns: mig.format_ns_to_utc_ch_timestamp(int(ns))[:10],
+                )
+                self.conn.create_function("toString", 1, lambda v: str(v))
+                self.conn.execute(
+                    "CREATE TABLE `spans` (`id` TEXT, `trace_id` TEXT, `start_time` INTEGER)"
+                )
+                self.conn.executemany(
+                    "INSERT INTO `spans` (`id`, `trace_id`, `start_time`) VALUES (?, ?, ?)",
+                    [
+                        (r["id"], r["trace_id"], mig.parse_timestamp_to_signed_ns(r["start_time"]))
+                        for r in rows
+                    ],
+                )
+                self.conn.commit()
+
+            def close(self) -> None:
+                self.conn.close()
+
+            def query_json_each_row(self, sql: str) -> List[Dict[str, Any]]:
+                self.queries.append(sql)
+                if "FROM system.columns" in sql:
+                    if ch_ts_type is None:
+                        return []
+                    return [
+                        {"name": "id", "type": "String", "default_kind": ""},
+                        {"name": "trace_id", "type": "String", "default_kind": ""},
+                        {"name": "start_time", "type": ch_ts_type, "default_kind": ""},
+                    ]
+                if "FROM system.parts" in sql:
+                    # Simulate Distributed/View/no-grant table -> fallback to date-partition mode.
+                    return []
+                sqlite_sql = re.sub(r"\bFINAL\b", "", sql).replace("count()", "COUNT(*)")
+                if "GROUP BY partition_key" in sqlite_sql:
+                    return [dict(r) for r in self.conn.execute(sqlite_sql).fetchall()]
+                out: List[Dict[str, Any]] = []
+                for row in self.conn.execute(sqlite_sql).fetchall():
+                    ts_iso = (
+                        mig.format_ns_to_utc_ch_timestamp(row["start_time"]).replace(" ", "T")
+                        + "Z"
+                    )
+                    out.append(
+                        {"id": row["id"], "trace_id": row["trace_id"], "start_time": ts_iso}
+                    )
+                return out
+
+        return SqliteSpansDatePartitionCH()
+
+    def test_resume_refuses_legacy_journal_for_spans_date_partition_mode_before_skip(self):
+        # Rows straddling Asia/Kolkata (+05:30) day boundary:
+        # 2026-01-02T19:00:00Z is UTC 2026-01-02, but Asia/Kolkata 2026-01-03 00:30:00!
+        rows = [
+            {
+                "id": "0000000000000001",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": "2026-01-02T10:00:00.000000000Z",
+            },
+            {
+                "id": "0000000000000002",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": "2026-01-02T19:00:00.000000000Z",
+            },
+            {
+                "id": "0000000000000003",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": "2026-01-03T01:00:00.000000000Z",
+            },
+        ]
+        for ch_ts_type in ("DateTime64(9)", "DateTime", None):
+            with self.subTest(ch_ts_type=ch_ts_type):
+                ch = self._make_sqlite_spans_date_partition_ch(ch_ts_type, rows)
+                ingested: List[Dict[str, Any]] = []
+
+                class RecordingSpanTDB(mig.TrajectDbClient):
+                    def __init__(self) -> None:
+                        super().__init__(base_url="http://127.0.0.1:4318")
+
+                    def ingest_spans_batch(
+                        self, spans: Sequence[Dict[str, Any]], idempotency_key: str
+                    ) -> Tuple[str, str]:
+                        ingested.extend(dict(s) for s in spans)
+                        return ("", "ok")
+
+                tdb = RecordingSpanTDB()
+                try:
+                    with tempfile.TemporaryDirectory() as td:
+                        ckpt = Path(td) / "legacy_date_mode.sqlite"
+                        journal = mig.CheckpointJournal(ckpt)
+                        try:
+                            # Seed an exact pre-UTC legacy journal: only ch_database & effective_cutoff_ts
+                            # in checkpoint_meta (no timestamp_tz_mode), local day 2026-01-02 marked
+                            # completed, and 2026-01-03 batch 0 failed (no completed cursor exists!).
+                            journal._conn.execute(
+                                "INSERT INTO checkpoint_meta (meta_key, meta_value) "
+                                "VALUES ('ch_database', 'default'), ('effective_cutoff_ts', '')"
+                            )
+                            journal._conn.commit()
+                            journal.upsert_partition("spans", "2026-01-02", 1, "completed")
+                            journal.record_batch(
+                                "spans",
+                                "2026-01-03",
+                                0,
+                                0,
+                                "failed",
+                                "sha-fail",
+                                "idem-fail",
+                            )
+                            self.assertFalse(journal.is_utc_journal())
+
+                            with self.assertRaises(ValueError) as ctx:
+                                mig.run_migration(
+                                    ch=ch,
+                                    tdb=tdb,
+                                    journal=journal,
+                                    tables=["spans"],
+                                    batch_size=10,
+                                    workers=1,
+                                    resume=True,
+                                )
+                            self.assertIn("--resume", str(ctx.exception))
+                            self.assertIn("date-partition", str(ctx.exception))
+
+                            # Direct migrate_partition call must also fail closed before is_partition_completed.
+                            with self.assertRaises(ValueError):
+                                mig.migrate_partition(
+                                    ch=ch,
+                                    tdb=tdb,
+                                    journal=journal,
+                                    table="spans",
+                                    partition_mode="date",
+                                    partition_key="2026-01-02",
+                                    total_rows=2,
+                                    batch_size=10,
+                                    resume=True,
+                                    span_start_time_type=ch_ts_type or "",
+                                )
+                        finally:
+                            journal.close()
+                finally:
+                    ch.close()
+
+                page_queries = [q for q in ch.queries if q.startswith("SELECT * FROM")]
+                self.assertEqual(page_queries, [])
+                self.assertEqual(ingested, [])
+
+    def test_resume_succeeds_for_new_utc_journal_in_spans_date_partition_mode(self):
+        rows = [
+            {
+                "id": "0000000000000001",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": "2026-01-02T10:00:00.000000000Z",
+            },
+            {
+                "id": "0000000000000002",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": "2026-01-02T19:00:00.000000000Z",
+            },
+            {
+                "id": "0000000000000003",
+                "trace_id": "00000000000000000000000000000001",
+                "start_time": "2026-01-03T01:00:00.000000000Z",
+            },
+        ]
+        ch = self._make_sqlite_spans_date_partition_ch("DateTime64(9)", rows)
+        ingested: List[Dict[str, Any]] = []
+
+        class FailDay2TDB(mig.TrajectDbClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:4318")
+                self.calls = 0
+
+            def ingest_spans_batch(
+                self, spans: Sequence[Dict[str, Any]], idempotency_key: str
+            ) -> Tuple[str, str]:
+                self.calls += 1
+                if self.calls == 2:
+                    raise RuntimeError("injected crash on UTC day 2")
+                ingested.extend(dict(s) for s in spans)
+                return ("", "ok")
+
+        tdb = FailDay2TDB()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                ckpt = Path(td) / "utc_date_mode.sqlite"
+                journal = mig.CheckpointJournal(ckpt)
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "injected crash on UTC day 2"):
+                        mig.run_migration(
+                            ch=ch,
+                            tdb=tdb,
+                            journal=journal,
+                            tables=["spans"],
+                            batch_size=10,
+                            workers=1,
+                            resume=False,
+                        )
+                    self.assertTrue(journal.is_utc_journal())
+                    self.assertTrue(journal.is_partition_completed("spans", "2026-01-02"))
+
+                    report = mig.run_migration(
+                        ch=ch,
+                        tdb=tdb,
+                        journal=journal,
+                        tables=["spans"],
+                        batch_size=10,
+                        workers=1,
+                        resume=True,
+                    )
+                finally:
+                    journal.close()
+        finally:
+            ch.close()
+
+        self.assertEqual(report["tables"]["spans"]["partition_mode"], "date")
+        self.assertEqual(report["rows_skipped"], 2)
+        self.assertEqual(report["rows_migrated"], 1)
+        self.assertEqual(
+            [(s["span_id"], s["start_ns"]) for s in ingested],
+            [(r["id"], mig.parse_timestamp_to_ns(r["start_time"])) for r in rows],
+        )
+
+    def test_main_handles_resume_refusal_value_error_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "legacy_main.sqlite"
+            orig = mig.run_migration
+
+            def _raise_val_err(*_args: Any, **_kwargs: Any) -> Dict[str, Any]:
+                raise ValueError("Cannot safely --resume table 'spans' in date-partition mode")
+
+            mig.run_migration = _raise_val_err
+            try:
+                rc = mig.main(
+                    [
+                        "--ch-url",
+                        "http://127.0.0.1:8123",
+                        "--tdb-url",
+                        "http://127.0.0.1:4318",
+                        "--table",
+                        "spans",
+                        "--checkpoint-db",
+                        str(ckpt),
+                        "--resume",
+                    ]
+                )
+            finally:
+                mig.run_migration = orig
+            self.assertEqual(rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
