@@ -902,7 +902,9 @@ pub fn handle_request_with_principal(
                 np.starts_with("/api/v1/dictionaries/") && np.ends_with("/rows")
             }
             || (req.path.starts_with("/api/v1/iceberg/v1/namespaces/")
-                && req.path.ends_with("/refs")));
+                && req.path.ends_with("/refs"))
+            || (req.path.starts_with("/api/v1/streaming/cdc-sinks/")
+                && req.path.ends_with("/replay-dlq")));
     let idemp_composite = if is_mutating_post
         && let Some(raw_key) = req
             .headers
@@ -1022,6 +1024,7 @@ fn is_read_only_rejected_rest_route(req: &HttpRequest) -> bool {
         || (p.starts_with("/api/v1/dictionaries/") && p.ends_with("/rows"))
         || p.starts_with("/v1/namespaces/")
         || p.starts_with("/api/v1/iceberg/v1/namespaces/")
+        || (p.starts_with("/api/v1/streaming/cdc-sinks/") && p.ends_with("/replay-dlq"))
 }
 
 fn dispatch_http_route(
@@ -1758,6 +1761,18 @@ fn handle_dynamic_routes(
     {
         let id = url_decode_path_segment(segs[4]);
         return handle_drop_cdc_sink(db, req, &id, principal);
+    }
+    //   POST /api/v1/streaming/cdc-sinks/{id}/replay-dlq
+    if segs.len() == 6
+        && req.method == "POST"
+        && segs[0] == "api"
+        && segs[1] == "v1"
+        && segs[2] == "streaming"
+        && segs[3] == "cdc-sinks"
+        && segs[5] == "replay-dlq"
+    {
+        let id = url_decode_path_segment(segs[4]);
+        return handle_replay_cdc_sink_dlq(db, &id, principal);
     }
     //   DELETE /api/v1/cluster/geo/policies/{tenant}
     if segs.len() == 6
@@ -21595,6 +21610,43 @@ fn handle_cdc_sink_stats(db: &TrajectDb, principal: &AuthenticatedPrincipal) -> 
     };
     match db.cdc_sink_stats() {
         Ok(stats) => HttpResponse::json(200, stats.to_canonical_string()),
+        Err(e) => db_err_to_http_resp(e),
+    }
+}
+
+fn handle_replay_cdc_sink_dlq(
+    db: &TrajectDb,
+    id: &str,
+    principal: &AuthenticatedPrincipal,
+) -> HttpResponse {
+    if !principal.is_superuser {
+        let _ = db.audit_logger().log_event(
+            &principal.actor,
+            principal.resolved_role.as_deref().unwrap_or("none"),
+            principal.tenant_label(),
+            "streaming.cdc_sinks.replay_dlq.denied",
+            format!("POST /api/v1/streaming/cdc-sinks/{id}/replay-dlq"),
+            "deny",
+        );
+        return HttpResponse::error_json(403, "forbidden: superuser privilege required");
+    }
+    let Some(_permit) =
+        global_query_governor().acquire_for_sql_timeout("", DEFAULT_QUERY_GOVERNOR_WAIT_TIMEOUT)
+    else {
+        return query_governor_busy_json();
+    };
+    match db.replay_cdc_sink_dlq(id) {
+        Ok((replayed_ok, remaining_failed)) => {
+            let mut m = BTreeMap::new();
+            m.insert("status".into(), JsonValue::String("ok".into()));
+            m.insert("sink_id".into(), JsonValue::String(id.to_string()));
+            m.insert("replayed_ok".into(), JsonValue::Int(replayed_ok as i64));
+            m.insert(
+                "remaining_failed".into(),
+                JsonValue::Int(remaining_failed as i64),
+            );
+            HttpResponse::json(200, JsonValue::Object(m).to_canonical_string())
+        }
         Err(e) => db_err_to_http_resp(e),
     }
 }

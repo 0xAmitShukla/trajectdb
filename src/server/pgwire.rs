@@ -744,6 +744,7 @@ fn handle_pg_session(
     // 1. Startup / SSLRequest / CancelRequest handshake
     let mut requested_user: Option<String> = None;
     let mut database_name = "trajectdb".to_string();
+    let mut active_database: Option<String> = None;
     let mut startup_gucs: Vec<(String, String)> = Vec::new();
     let mut saw_ssl_request = false;
     loop {
@@ -1186,6 +1187,7 @@ fn handle_pg_session(
                                 backend_pid,
                                 session_id: &session_guard.session_id,
                                 database_name: &database_name,
+                                active_database: active_database.as_deref(),
                                 described_types: &[],
                             },
                             &mut session_params,
@@ -1210,7 +1212,12 @@ fn handle_pg_session(
                             Ok(PgExecOutcome::Command {
                                 tag: tag_str,
                                 param_updates,
+                                database_update,
                             }) => {
+                                if let Some(new_db) = database_update {
+                                    database_name = new_db.clone();
+                                    active_database = Some(new_db);
+                                }
                                 for (pk, pv) in &param_updates {
                                     send_param(&mut stream, pk, pv)?;
                                 }
@@ -1353,10 +1360,11 @@ fn handle_pg_session(
                             // Only this call expands `SELECT *` over a JOIN from the catalog; the
                             // portal checks the executed names against `join_star`.
                             let mut join_star = None;
-                            if let Some((cols, oids)) = describe_prepared_statement(
+                            if let Some((cols, oids)) = describe_prepared_statement_in_database(
                                 &db,
                                 &ps.sql,
                                 role_name.as_deref(),
+                                active_database.as_deref(),
                                 Some(&mut join_star),
                             ) {
                                 send_row_description(&mut stream, &cols, &oids, &[])?;
@@ -1387,6 +1395,7 @@ fn handle_pg_session(
                                         backend_pid,
                                         session_id: &session_guard.session_id,
                                         database_name: &database_name,
+                                        active_database: active_database.as_deref(),
                                         described_types: &portal.col_types,
                                     },
                                     &mut session_params,
@@ -1406,10 +1415,11 @@ fn handle_pg_session(
                                             && portal.col_types.len() == columns.len()
                                             && portal.join_star_differs(&columns)
                                         {
-                                            infer_result_column_types_with_schema(
+                                            infer_result_column_types_with_schema_in_database(
                                                 &db,
                                                 &portal.bound_sql,
                                                 role_name.as_deref(),
+                                                active_database.as_deref(),
                                                 &columns,
                                                 &rows,
                                             )
@@ -1426,7 +1436,12 @@ fn handle_pg_session(
                                     Ok(PgExecOutcome::Command {
                                         tag: tag_str,
                                         param_updates,
+                                        database_update,
                                     }) => {
+                                        if let Some(new_db) = database_update {
+                                            database_name = new_db.clone();
+                                            active_database = Some(new_db);
+                                        }
                                         portal.executed = true;
                                         portal.returns_rows = false;
                                         portal.command_tag = tag_str;
@@ -1504,6 +1519,7 @@ fn handle_pg_session(
                             backend_pid,
                             session_id: &session_guard.session_id,
                             database_name: &database_name,
+                            active_database: active_database.as_deref(),
                             described_types: &portal.col_types,
                         },
                         &mut session_params,
@@ -1532,7 +1548,12 @@ fn handle_pg_session(
                         Ok(PgExecOutcome::Command {
                             tag: tag_str,
                             param_updates,
+                            database_update,
                         }) => {
+                            if let Some(new_db) = database_update {
+                                database_name = new_db.clone();
+                                active_database = Some(new_db);
+                            }
                             portal.executed = true;
                             portal.returns_rows = false;
                             portal.command_tag = tag_str;
@@ -3283,6 +3304,7 @@ enum PgExecOutcome {
     Command {
         tag: String,
         param_updates: Vec<(String, String)>,
+        database_update: Option<String>,
     },
 }
 
@@ -3292,6 +3314,7 @@ struct PgSessionCtx<'a> {
     backend_pid: u32,
     session_id: &'a str,
     database_name: &'a str,
+    active_database: Option<&'a str>,
     described_types: &'a [PgResultType],
 }
 
@@ -3299,7 +3322,82 @@ fn pg_command_ok(tag: impl Into<String>) -> PgExecOutcome {
     PgExecOutcome::Command {
         tag: tag.into(),
         param_updates: Vec::new(),
+        database_update: None,
     }
+}
+
+fn pg_command_with_params(
+    tag: impl Into<String>,
+    param_updates: Vec<(String, String)>,
+) -> PgExecOutcome {
+    PgExecOutcome::Command {
+        tag: tag.into(),
+        param_updates,
+        database_update: None,
+    }
+}
+
+fn extract_pg_use_database_target(sql: &str) -> Option<String> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let mut parts = trimmed.split_whitespace();
+    let kw = parts.next()?;
+    if !kw.eq_ignore_ascii_case("USE") {
+        return None;
+    }
+    let target = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let clean = target
+        .trim_matches(|c| c == '`' || c == '"' || c == '\'')
+        .trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
+fn is_traject_show_statement(p: &str) -> bool {
+    let matches_kw = |kw: &str| {
+        p == kw
+            || p.strip_prefix(kw)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    };
+    [
+        "tree",
+        "timeline",
+        "tables",
+        "databases",
+        "lineage",
+        "views",
+        "materialized views",
+        "dictionaries",
+        "tiers",
+        "roles",
+        "policies",
+        "triggers",
+        "indexes",
+        "queries",
+        "query_log",
+        "processes",
+        "create",
+        "encryption",
+        "external tables",
+        "rollup views",
+        "stream sources",
+        "cdc sinks",
+        "geo residency",
+        "replication status",
+        "attestation",
+        "training stream",
+        "branches",
+        "continuous alerts",
+        "alerts",
+        "alert history",
+    ]
+    .into_iter()
+    .any(matches_kw)
 }
 
 fn pg_read_only(value: &str) -> bool {
@@ -4650,10 +4748,7 @@ fn exec_pg_sql(
             } else if rest_norm_up.contains("READ COMMITTED") {
                 session_params.insert("default_transaction_isolation".into(), "read committed".into());
             }
-            return Ok(PgExecOutcome::Command {
-                tag: "SET".into(),
-                param_updates,
-            });
+            return Ok(pg_command_with_params("SET", param_updates));
         }
         if rest_norm_up.starts_with("TRANSACTION ")
             || rest_norm_up.starts_with("LOCAL TRANSACTION ")
@@ -4681,10 +4776,7 @@ fn exec_pg_sql(
                 pg_make_tx_read_only(db, ctx.session_id, tx_state)?;
             }
             apply_pg_tx_modifiers(&rest_norm_up, session_params, db_read_only);
-            return Ok(PgExecOutcome::Command {
-                tag: "SET".into(),
-                param_updates,
-            });
+            return Ok(pg_command_with_params("SET", param_updates));
         }
         let rest = if rest_norm_up.starts_with("SESSION ") {
             &rest["SESSION ".len()..]
@@ -4767,10 +4859,7 @@ fn exec_pg_sql(
             }
             session_params.insert(key, val);
         }
-        return Ok(PgExecOutcome::Command {
-            tag: "SET".into(),
-            param_updates,
-        });
+        return Ok(pg_command_with_params("SET", param_updates));
     }
 
     if upper == "DISCARD ALL" || upper == "RESET ALL" {
@@ -4801,14 +4890,14 @@ fn exec_pg_sql(
                 param_updates.push((wire_name.into(), def_v.into()));
             }
         }
-        return Ok(PgExecOutcome::Command {
-            tag: if upper == "DISCARD ALL" {
-                "DISCARD ALL".into()
+        return Ok(pg_command_with_params(
+            if upper == "DISCARD ALL" {
+                "DISCARD ALL"
             } else {
-                "RESET".into()
+                "RESET"
             },
             param_updates,
-        });
+        ));
     }
 
     // `RESET <single_param>` (NEVER bypass `RESET ROLE` or `RESET SESSION AUTHORIZATION`!)
@@ -4841,10 +4930,7 @@ fn exec_pg_sql(
         } else {
             session_params.remove(&key);
         }
-        return Ok(PgExecOutcome::Command {
-            tag: "RESET".into(),
-            param_updates,
-        });
+        return Ok(pg_command_with_params("RESET", param_updates));
     }
 
     if upper.starts_with("DEALLOCATE") {
@@ -4922,19 +5008,7 @@ fn exec_pg_sql(
                 command_tag: "SHOW".into(),
             });
         }
-        let is_traject_show = matches!(
-            p.as_str(),
-            "tables"
-                | "lineage"
-                | "views"
-                | "materialized views"
-                | "tiers"
-                | "roles"
-                | "policies"
-                | "triggers"
-                | "indexes"
-                | "query_log"
-        );
+        let is_traject_show = is_traject_show_statement(&p);
         if !is_traject_show {
             let val = session_params
                 .get(&p)
@@ -5018,12 +5092,13 @@ fn exec_pg_sql(
     };
 
     // 4. Execute against TrajectDB core engine with cooperative cancellation & PostgreSQL dialect!
-    let qr = match db.query_with_cancel_pg_dialect_and_mode(
+    let qr = match db.query_with_cancel_pg_dialect_and_mode_in_database(
         trimmed,
         ctx.role,
         ctx.session_id,
         Some(cancel_flag.clone()),
         read_only_request,
+        ctx.active_database,
     ) {
         Ok(r) => {
             crate::server::http::record_query_duration(exec_start.elapsed());
@@ -5046,6 +5121,19 @@ fn exec_pg_sql(
         session_params.insert("transaction_read_only".into(), idle_ro.into());
     }
 
+    if let Some(target_db) = extract_pg_use_database_target(trimmed) {
+        let canonical = db
+            .list_databases()
+            .into_iter()
+            .find(|d| d.eq_ignore_ascii_case(&target_db))
+            .unwrap_or(target_db);
+        return Ok(PgExecOutcome::Command {
+            tag: "USE".into(),
+            param_updates: Vec::new(),
+            database_update: Some(canonical),
+        });
+    }
+
     let returns_rows = stmt_returns_rows(&upper) && !qr.columns.is_empty();
     let tag = compute_command_tag(&upper, &qr);
     if returns_rows {
@@ -5054,7 +5142,14 @@ fn exec_pg_sql(
         // A description of another width cannot be reused: type the executed shape and let
         // the caller decide whether it may replace the description (Describe('P')) or not.
         let col_types = if ctx.described_types.len() != qr.columns.len() {
-            infer_result_column_types_with_schema(db, trimmed, ctx.role, &qr.columns, &qr.rows)
+            infer_result_column_types_with_schema_in_database(
+                db,
+                trimmed,
+                ctx.role,
+                ctx.active_database,
+                &qr.columns,
+                &qr.rows,
+            )
         } else {
             ctx.described_types.to_vec()
         };
@@ -9457,8 +9552,9 @@ fn build_pg_type_catalog_rows() -> Vec<Vec<JsonValue>> {
 // Execute the original SQL so that string literals retain their exact contents.
 fn stmt_returns_rows(upper: &str) -> bool {
     [
-        "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "MINE", "RECALL", "DIFF",
-        "FIND", "VERIFY", "EXECUTE",
+        "SELECT", "WITH", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "MINE", "RECALL", "DIFF",
+        "FIND", "VERIFY", "EXECUTE", "REPLAY", "ANALYZE", "DETECT", "CLUSTER", "PROVE",
+        "VALUES", "CHECK", "EXISTS",
     ]
     .iter()
     .any(|kw| pg_starts_with_kw(upper, kw).is_some())
@@ -9492,6 +9588,8 @@ fn compute_command_tag(up: &str, qr: &QueryResult) -> String {
         "RELEASE".into()
     } else if up.starts_with("SET ") {
         "SET".into()
+    } else if up.starts_with("USE ") {
+        "USE".into()
     } else if up.starts_with("RESET ") {
         "RESET".into()
     } else if up.starts_with("CREATE TABLE") {
@@ -9573,6 +9671,15 @@ fn resolve_table_pg_columns(
     table_raw: &str,
     catalog_access: &PgCatalogAccess,
 ) -> Option<Vec<(String, PgResultType)>> {
+    resolve_table_pg_columns_in_database(db, table_raw, None, catalog_access)
+}
+
+fn resolve_table_pg_columns_in_database(
+    db: &TrajectDb,
+    table_raw: &str,
+    active_database: Option<&str>,
+    catalog_access: &PgCatalogAccess,
+) -> Option<Vec<(String, PgResultType)>> {
     let low = table_raw.trim().trim_matches('"').to_ascii_lowercase();
     let short = low.rsplit('.').next().unwrap_or(&low);
 
@@ -9582,8 +9689,22 @@ fn resolve_table_pg_columns(
 
     // Live TrajectDB tables (built-in, user, custom, MVs)
     let rels = collect_pg_catalog_relations(db, catalog_access);
+    if let Some(adb) = active_database.filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("default"))
+        && !low.contains('.')
+    {
+        let qualified = format!("{}.{low}", adb.to_ascii_lowercase());
+        if let Some(found) = rels.iter().find(|r| r.name.eq_ignore_ascii_case(&qualified)) {
+            return Some(
+                found
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.clone(), PgResultType { oid: c.oid, scale: c.scale }))
+                    .collect(),
+            );
+        }
+    }
     rels.into_iter()
-        .find(|r| r.name.eq_ignore_ascii_case(short))
+        .find(|r| r.name.eq_ignore_ascii_case(&low) || r.name.eq_ignore_ascii_case(short))
         .map(|r| r.columns.into_iter().map(|c| (c.name, PgResultType { oid: c.oid, scale: c.scale })).collect())
 }
 
@@ -9679,10 +9800,22 @@ fn virtual_pg_columns(low: &str, short: &str) -> Option<Vec<(String, u32)>> {
     None
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn infer_result_column_types_with_schema(
     db: &TrajectDb,
     sql: &str,
     role: Option<&str>,
+    cols: &[String],
+    rows: &[Vec<JsonValue>],
+) -> Vec<PgResultType> {
+    infer_result_column_types_with_schema_in_database(db, sql, role, None, cols, rows)
+}
+
+fn infer_result_column_types_with_schema_in_database(
+    db: &TrajectDb,
+    sql: &str,
+    role: Option<&str>,
+    active_database: Option<&str>,
     cols: &[String],
     rows: &[Vec<JsonValue>],
 ) -> Vec<PgResultType> {
@@ -9695,10 +9828,17 @@ fn infer_result_column_types_with_schema(
     // (`x.*, y.*` lists the first table twice), so those positions must carry the executed
     // names too, or every column is typed from its values.
     let mut star_names = None;
-    let planned = describe_statement_columns(db, sql, role, false, Some(&mut star_names))
-        .map(|(_, types)| types)
-        .filter(|types| types.len() == cols.len())
-        .filter(|_| star_names.as_ref().is_none_or(|shape| shape.matches(cols)));
+    let planned = describe_statement_columns(
+        db,
+        sql,
+        role,
+        active_database,
+        false,
+        Some(&mut star_names),
+    )
+    .map(|(_, types)| types)
+    .filter(|types| types.len() == cols.len())
+    .filter(|_| star_names.as_ref().is_none_or(|shape| shape.matches(cols)));
 
     cols.iter()
         .enumerate()
@@ -9931,14 +10071,25 @@ fn describe_join_star_columns(
 /// joined table, as the executor expands them (see `describe_join_star_columns`), and the names
 /// announced for every `*` and `t.*` over a JOIN are stored there for the portal to check.
 /// Without it, `*` lists the first `FROM` table only.
+#[cfg_attr(not(test), allow(dead_code))]
 fn describe_prepared_statement(
     db: &TrajectDb,
     sql: &str,
     role: Option<&str>,
     join_star_out: Option<&mut Option<JoinStarShape>>,
 ) -> Option<(Vec<String>, Vec<PgResultType>)> {
+    describe_prepared_statement_in_database(db, sql, role, None, join_star_out)
+}
+
+fn describe_prepared_statement_in_database(
+    db: &TrajectDb,
+    sql: &str,
+    role: Option<&str>,
+    active_database: Option<&str>,
+    join_star_out: Option<&mut Option<JoinStarShape>>,
+) -> Option<(Vec<String>, Vec<PgResultType>)> {
     let expand_join_star = join_star_out.is_some();
-    describe_statement_columns(db, sql, role, expand_join_star, join_star_out)
+    describe_statement_columns(db, sql, role, active_database, expand_join_star, join_star_out)
 }
 
 /// The body of `describe_prepared_statement`. Only `expand_join_star` expands `*` and `t.*` over
@@ -9949,6 +10100,7 @@ fn describe_statement_columns(
     db: &TrajectDb,
     sql: &str,
     role: Option<&str>,
+    active_database: Option<&str>,
     expand_join_star: bool,
     join_star_out: Option<&mut Option<JoinStarShape>>,
 ) -> Option<(Vec<String>, Vec<PgResultType>)> {
@@ -9969,7 +10121,68 @@ fn describe_statement_columns(
                 vec![OID_TEXT.into(), OID_TEXT.into()],
             ));
         }
-        return Some((vec![p], vec![OID_TEXT.into()]));
+        if p == "tree" || p.starts_with("tree ") {
+            return Some((
+                vec![
+                    "trace_id".into(),
+                    "spans".into(),
+                    "depth".into(),
+                    "duration_ms".into(),
+                    "cost_usd".into(),
+                ],
+                vec![
+                    OID_TEXT.into(),
+                    OID_INT8.into(),
+                    OID_INT8.into(),
+                    OID_FLOAT8.into(),
+                    OID_FLOAT8.into(),
+                ],
+            ));
+        }
+        if p == "timeline" || p.starts_with("timeline ") {
+            return Some((
+                vec![
+                    "timestamp_ns".into(),
+                    "step_index".into(),
+                    "category".into(),
+                    "entity_id".into(),
+                    "summary".into(),
+                    "linked_media".into(),
+                ],
+                vec![
+                    OID_INT8.into(),
+                    OID_INT8.into(),
+                    OID_TEXT.into(),
+                    OID_TEXT.into(),
+                    OID_TEXT.into(),
+                    OID_TEXT.into(),
+                ],
+            ));
+        }
+        if p == "databases" {
+            return Some((vec!["name".into()], vec![OID_TEXT.into()]));
+        }
+        if !is_traject_show_statement(&p) {
+            return Some((vec![p], vec![OID_TEXT.into()]));
+        }
+    }
+    if pg_starts_with_kw(&up, "REPLAY").is_some() {
+        return Some((
+            vec![
+                "checkpoint_id".into(),
+                "step".into(),
+                "reconstructed_msgs".into(),
+                "remaining_cassettes".into(),
+                "fork_trace_id".into(),
+            ],
+            vec![
+                OID_TEXT.into(),
+                OID_INT8.into(),
+                OID_INT8.into(),
+                OID_INT8.into(),
+                OID_TEXT.into(),
+            ],
+        ));
     }
     if up.starts_with("EXPLAIN ") {
         return Some((vec!["QUERY PLAN".into()], vec![OID_TEXT.into()]));
@@ -10025,7 +10238,9 @@ fn describe_statement_columns(
     let mut table_schemas: Vec<(String, Vec<(String, PgResultType)>)> = Vec::new();
     let mut col_oid_map: HashMap<String, PgResultType> = HashMap::new();
     for tbl in &from_tables {
-        if let Some(tcols) = resolve_table_pg_columns(db, tbl, &catalog_access) {
+        if let Some(tcols) =
+            resolve_table_pg_columns_in_database(db, tbl, active_database, &catalog_access)
+        {
             for (cname, oid) in &tcols {
                 col_oid_map.entry(cname.to_ascii_lowercase()).or_insert(*oid);
             }
@@ -11396,6 +11611,7 @@ fn tra129_engine_transaction_mode_tracks_pgwire() {
                 backend_pid: 1,
                 session_id: sid,
                 database_name: "trajectdb",
+                active_database: None,
                 described_types: &[],
             },
             &mut settings,
@@ -11444,6 +11660,7 @@ fn tra15_multi_raft_replica_pg_guard_uses_parser_allow_list() {
                 backend_pid: 1,
                 session_id: "local_pg_tra15_guard",
                 database_name: "trajectdb",
+                active_database: None,
                 described_types: &[],
             },
             &mut settings,
@@ -11495,6 +11712,7 @@ fn pg_role_changes_that_cannot_apply_are_refused() {
                 backend_pid: 1,
                 session_id: "local_pg_role_change",
                 database_name: "trajectdb",
+                active_database: None,
                 described_types: &[],
             },
             settings,
@@ -11657,6 +11875,7 @@ fn tra129_and_no_chain_tx_end_keeps_wire_state_in_step_with_engine() {
                 backend_pid: 1,
                 session_id: sid,
                 database_name: "trajectdb",
+                active_database: None,
                 described_types: &[],
             },
             &mut settings,
@@ -11906,6 +12125,7 @@ fn pgwire_negative_numeric_params_never_form_sql_comment_or_break_precedence() {
                 backend_pid: 1,
                 session_id: sid,
                 database_name: "trajectdb",
+                active_database: None,
                 described_types: &[],
             },
             &mut settings,

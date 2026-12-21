@@ -579,7 +579,7 @@ Experiment diff and Pareto read the scores tagged with experiments. Score files 
 | `POST` | `/api/v1/security/verify-proof` | Any valid role | Verify a serialized trace or erasure proof payload. |
 | `GET` / `POST` | `/api/v1/streaming/rollups` | Read (list/query) / `can_write` (create/delete) | List, create, query (`/api/v1/streaming/rollups/<name>/query`), or delete incremental rollup views (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG`/`DDSketch`/`HLL++`). Ingest updates them per span; the snapshot save rewrites the whole state, once every 64 matching batches and on flush in local mode, and on each matching plain ingest batch in stateless S3 mode. See [streaming rollup views](../sql/statements-ddl.md#streaming-rollup-views) for group limits, retention and persistence. |
 | `GET` / `POST` | `/api/v1/streaming/sources` | Superuser | List, register, or remove native Kafka/Redpanda and NATS JetStream ingest sources and inspect their [delivery status](#stream-source-delivery). |
-| `GET` / `POST` | `/api/v1/streaming/cdc-sinks` | Superuser | List, register, inspect stats (`/api/v1/streaming/cdc-sinks/stats`), or remove SSRF-hardened outbound CDC sinks (Webhook + DLQ, Kafka, NATS). |
+| `GET` / `POST` | `/api/v1/streaming/cdc-sinks` | Superuser | List, register, inspect stats (`/api/v1/streaming/cdc-sinks/stats`), replay DLQ (`POST /api/v1/streaming/cdc-sinks/<id>/replay-dlq`), or remove SSRF-hardened outbound CDC sinks (Webhook + DLQ, Kafka, NATS). Committed spans are enqueued post-commit and delivered asynchronously in `batch_size` envelopes by the background delivery worker, with bounded retries, durable DLQ persistence, and automatic periodic DLQ retry after downstream recovery. |
 | `GET` / `POST` | `/api/v1/cluster/geo/{policies,status}` | Superuser | Manage tenant geo-residency policies (`DELETE /api/v1/cluster/geo/policies/<tenant>`). Use `GET /api/v1/cluster/geo/status` to inspect counters and, with [WAN span replication](../operations/enterprise-security.md#configure-wan-span-replication) enabled, cross-region peer queues and RPO lag. |
 | `GET` / `POST` | `/api/v1/lake/{external-tables,query}` | Read (list, registered-table queries) / Superuser (register, drop, raw URIs) | Register, list, drop, and query Zero-ETL external Parquet and Apache Iceberg v2 lakehouse tables with partition/row-group pruning. Use `POST /api/v1/lake/query` for reads. |
 | `GET` | `/api/v1/replication/wal` | Admin | Async WAL shipping stream (`?from_lsn=0`) for follower nodes. |
@@ -753,7 +753,12 @@ and local file publication can leave local status behind the broker.
 ### Continuous alert dedup {#continuous-alert-dedup}
 
 Continuous alert rules (`POST /api/v1/alerts`, the MCP `manage_continuous_alert` tool, or
-`CREATE CONTINUOUS ALERT`) evaluate each span version once per metric value. For every
+`CREATE CONTINUOUS ALERT`) evaluate each span version once per metric value.
+
+**Alert history and `seq_id` resumption across restarts:**
+Alert rules persist on disk, while the bounded alert history ring is kept in memory. Alert `seq_id` values do **not** restart at `1` when the database reopens: a writable node maintains a durable high-water mark in `alerts/.alert_seq_hwm` inside its data directory. Before issuing an alert `seq_id` above the reserved range, it durably writes `open:<ceiling>` (reserving the next 1,024 IDs); a clean stop writes `clean:<last_id>` so the next start continues at `<last_id> + 1`, while an unclean stop (`kill -9` / power loss) resumes strictly above `<ceiling>` without reusing pre-crash IDs (a malformed or unreadable mark starts at the current Unix time in microseconds). Consumers resuming `GET /api/v1/alerts/history?since_seq=`, `GET /api/v1/alerts/stream` (with `since_seq` or `Last-Event-ID`), or MCP `manage_continuous_alert` `action=history` with their last `seq_id` therefore receive every alert fired after a restart.
+
+For every
 span it evaluates, identified by tenant, `trace_id` and `span_id`, the node keeps one dedup
 record: the newest `_version` evaluated, the latest event time, and one fingerprint per
 metric that a rule reads. Rules on the same metric share that fingerprint. While that record

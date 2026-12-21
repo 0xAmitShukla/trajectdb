@@ -995,6 +995,42 @@ pub struct CdcDeliveryReport {
     pub last_error: Option<String>,
 }
 
+/// Read-only snapshot of an enabled CDC sink for off-lock delivery execution.
+#[derive(Debug, Clone)]
+pub struct EnabledCdcSinkSnapshot {
+    pub sink_id: String,
+    pub tenant_id: String,
+    pub batch_size: usize,
+    pub last_delivered_seq: u64,
+    pub target: CdcSinkTarget,
+}
+
+/// Completed off-lock DLQ replay attempt ready to commit back into [`CdcSinkManager`].
+#[derive(Debug, Clone)]
+pub struct CdcDlqReplayResult {
+    pub sink_id: String,
+    pub tenant_id: String,
+    pub delivery_id: String,
+    pub ok: bool,
+    pub attempts: u32,
+    pub http_status: Option<u16>,
+    pub last_error: Option<String>,
+}
+/// Completed off-lock delivery outcome ready to commit back into [`CdcSinkManager`].
+#[derive(Debug, Clone)]
+pub struct CdcUnlockedDeliveryOutcome {
+    pub delivery_id: String,
+    pub sink_id: String,
+    pub tenant_id: String,
+    pub batch_start_seq: u64,
+    pub batch_end_seq: u64,
+    pub records: Vec<CdcRecord>,
+    pub delivered: bool,
+    pub attempts: u32,
+    pub http_status: Option<u16>,
+    pub last_error: Option<String>,
+}
+
 // ============================================================================
 // Pure-Rust SSRF-Validated HTTP/1.1 Webhook Client
 // ============================================================================
@@ -1417,6 +1453,222 @@ impl CdcSinkManager {
             .iter()
             .filter(|e| e.sink_id == sink_id && e.tenant_id == tenant_id)
             .collect()
+    }
+
+    /// Return `true` when at least one registered sink is enabled.
+    pub fn has_enabled_sinks(&self) -> bool {
+        self.sinks.values().any(|s| s.def.enabled)
+    }
+
+    /// Return `true` when at least one entry is currently queued in the DLQ.
+    pub fn has_dlq_entries(&self) -> bool {
+        !self.dlq.is_empty()
+    }
+
+    /// Highest CDC record sequence number recorded across all sink cursors and DLQ entries,
+    /// so freshly opened engines assign post-restart sequence numbers strictly above all
+    /// previously delivered or dead-lettered batches.
+    pub fn max_seen_seq(&self) -> u64 {
+        let sink_max = self
+            .sinks
+            .values()
+            .map(|s| s.last_delivered_seq)
+            .max()
+            .unwrap_or(0);
+        let dlq_max = self
+            .dlq
+            .iter()
+            .map(|e| e.batch_end_seq)
+            .max()
+            .unwrap_or(0);
+        sink_max.max(dlq_max)
+    }
+
+    /// Snapshot all enabled sinks so network delivery can execute completely off-lock.
+    pub fn enabled_sink_snapshots(&self) -> Vec<EnabledCdcSinkSnapshot> {
+        self.sinks
+            .values()
+            .filter(|s| s.def.enabled)
+            .map(|s| EnabledCdcSinkSnapshot {
+                sink_id: s.def.sink_id.clone(),
+                tenant_id: s.def.tenant_id.clone(),
+                batch_size: s.def.batch_size.max(1),
+                last_delivered_seq: s.last_delivered_seq,
+                target: s.def.target.clone(),
+            })
+            .collect()
+    }
+
+    /// Execute one batch delivery against `snapshot.target` completely off-lock.
+    pub fn deliver_snapshot_batch_unlocked(
+        snapshot: &EnabledCdcSinkSnapshot,
+        records: &[CdcRecord],
+        tls_cfg: Option<&TlsClientConfig>,
+    ) -> Result<CdcUnlockedDeliveryOutcome> {
+        let delivery_id = format!(
+            "cdc-{}-{:x}-{}",
+            snapshot.sink_id,
+            now_unix_nanos(),
+            DELIVERY_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let batch_start_seq = records.iter().map(|r| r.seq).min().unwrap_or(0);
+        let batch_end_seq = records.iter().map(|r| r.seq).max().unwrap_or(0);
+        let (delivered, attempts, http_status, last_error) = Self::execute_target_delivery(
+            &snapshot.sink_id,
+            &snapshot.tenant_id,
+            &delivery_id,
+            batch_start_seq,
+            batch_end_seq,
+            records,
+            &snapshot.target,
+            tls_cfg,
+        )?;
+        Ok(CdcUnlockedDeliveryOutcome {
+            delivery_id,
+            sink_id: snapshot.sink_id.clone(),
+            tenant_id: snapshot.tenant_id.clone(),
+            batch_start_seq,
+            batch_end_seq,
+            records: records.to_vec(),
+            delivered,
+            attempts,
+            http_status,
+            last_error,
+        })
+    }
+
+    /// Apply a completed off-lock delivery outcome to sink stats, cursor, and DLQ.
+    /// Returns `None` if the sink was removed or replaced by a different tenant while in flight.
+    pub fn apply_delivery_outcome(
+        &mut self,
+        outcome: CdcUnlockedDeliveryOutcome,
+    ) -> Option<CdcDeliveryReport> {
+        let state_mut = self.sinks.get_mut(&outcome.sink_id)?;
+        if state_mut.def.tenant_id != outcome.tenant_id {
+            return None;
+        }
+        let mut dlq_enqueued = false;
+        let record_count = outcome.records.len();
+        if outcome.delivered {
+            state_mut.last_delivered_seq =
+                state_mut.last_delivered_seq.max(outcome.batch_end_seq);
+            state_mut.delivered_batches = state_mut.delivered_batches.saturating_add(1);
+            state_mut.delivered_records = state_mut
+                .delivered_records
+                .saturating_add(record_count as u64);
+        } else {
+            state_mut.failed_deliveries = state_mut.failed_deliveries.saturating_add(1);
+            state_mut.dlq_entries = state_mut.dlq_entries.saturating_add(1);
+            let entry = DlqEntry {
+                delivery_id: outcome.delivery_id.clone(),
+                sink_id: outcome.sink_id.clone(),
+                tenant_id: outcome.tenant_id.clone(),
+                failed_at_ns: now_unix_nanos(),
+                attempts: outcome.attempts,
+                http_status: outcome.http_status,
+                last_error: outcome
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "CDC delivery failed".into()),
+                batch_start_seq: outcome.batch_start_seq,
+                batch_end_seq: outcome.batch_end_seq,
+                records: outcome.records,
+            };
+            if self.dlq.len() >= self.max_dlq_entries {
+                self.dlq.pop_front();
+            }
+            self.dlq.push_back(entry);
+            dlq_enqueued = true;
+        }
+        Some(CdcDeliveryReport {
+            delivery_id: outcome.delivery_id,
+            sink_id: outcome.sink_id,
+            delivered: outcome.delivered,
+            records_sent: if outcome.delivered { record_count } else { 0 },
+            skipped_already_delivered: 0,
+            attempts: outcome.attempts,
+            http_status: outcome.http_status,
+            dlq_enqueued,
+            last_delivered_seq: state_mut.last_delivered_seq,
+            last_error: outcome.last_error,
+        })
+    }
+
+    /// Snapshot DLQ entries eligible for off-lock replay (optionally filtered to one `sink_id`).
+    pub fn snapshot_dlq_for_replay(
+        &self,
+        sink_id_filter: Option<&str>,
+    ) -> Result<Vec<(DlqEntry, CdcSinkTarget)>> {
+        if let Some(sid) = sink_id_filter
+            && !self.sinks.contains_key(sid)
+        {
+            return Err(DbError::NotFound(format!("CDC sink '{sid}' not found")));
+        }
+        let mut out = Vec::new();
+        for entry in &self.dlq {
+            if let Some(sid) = sink_id_filter
+                && entry.sink_id != sid
+            {
+                continue;
+            }
+            if let Some(st) = self.sinks.get(&entry.sink_id)
+                && st.def.enabled
+                && st.def.tenant_id == entry.tenant_id
+            {
+                out.push((entry.clone(), st.def.target.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Attempt off-lock delivery of a single DLQ entry.
+    pub fn replay_dlq_entry_unlocked(
+        entry: &DlqEntry,
+        target: &CdcSinkTarget,
+        tls_cfg: Option<&TlsClientConfig>,
+    ) -> Result<(bool, u32, Option<u16>, Option<String>)> {
+        Self::execute_target_delivery(
+            &entry.sink_id,
+            &entry.tenant_id,
+            &entry.delivery_id,
+            entry.batch_start_seq,
+            entry.batch_end_seq,
+            &entry.records,
+            target,
+            tls_cfg,
+        )
+    }
+
+    /// Apply the result of an off-lock DLQ replay attempt by `delivery_id`.
+    /// Returns `true` if a matching DLQ entry was found and updated/removed.
+    pub fn apply_dlq_replay_result(&mut self, res: CdcDlqReplayResult) -> bool {
+        let Some(pos) = self.dlq.iter().position(|e| {
+            e.delivery_id == res.delivery_id
+                && e.sink_id == res.sink_id
+                && e.tenant_id == res.tenant_id
+        }) else {
+            return false;
+        };
+        if res.ok {
+            if let Some(entry) = self.dlq.remove(pos)
+                && let Some(st) = self.sinks.get_mut(&res.sink_id)
+                && st.def.tenant_id == res.tenant_id
+            {
+                st.last_delivered_seq = st.last_delivered_seq.max(entry.batch_end_seq);
+                st.delivered_batches = st.delivered_batches.saturating_add(1);
+                st.delivered_records = st
+                    .delivered_records
+                    .saturating_add(entry.records.len() as u64);
+            }
+        } else if let Some(entry) = self.dlq.get_mut(pos) {
+            entry.attempts = entry.attempts.saturating_add(res.attempts);
+            entry.http_status = res.http_status;
+            if let Some(e) = res.last_error {
+                entry.last_error = e;
+            }
+            entry.failed_at_ns = now_unix_nanos();
+        }
+        true
     }
 
     pub fn contains_secrets(&self) -> bool {

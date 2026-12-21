@@ -115,7 +115,37 @@ If the two cache counts together exceed `input_tokens`, the estimator treats `in
 
 **Upgrade note:** The corrected calculation applies only to new estimates. Previously stored `cost_usd` values are not recalculated, so historical totals can still include the extra regular input charge for cache writes.
 
-**Upgrade note:** `gpt-4.1-nano` and `gpt-5-nano`, including dated and provider-prefixed names, are now estimated at their own rates instead of the `gpt-4.1`/`gpt-5` family rate (USD 2.50 input / USD 10.00 output per 1M tokens). Previously stored `cost_usd` values for those spans are not recalculated, so historical totals for nano traffic can still be too high.
+**Built-in per-model list rates (USD per 1M tokens, input / cached input / output):**
+
+Provider prefixes (`openai/`, `anthropic/`, `google/`, `us.anthropic.`, etc.) and dated/revision suffixes (`-2025-04-14`, `-20250514`, `-v1:0`, `-preview...`) are normalized before matching. Unrecognized model versions or tiers are left unestimated (`0.0`) rather than falling back to an older family rate. Rates follow published vendor standard text pricing:
+
+| Model | Input | Cached input | Output |
+| :--- | ---: | ---: | ---: |
+| `claude-opus-4-5`, `claude-opus-4-6` | $5.00 | $0.50 | $25.00 |
+| `claude-opus-4`, `claude-opus-4-1` | $15.00 | $1.50 | $75.00 |
+| `claude-sonnet-4` / `4-5` / `4-6` / `3-7` / `3-5` | $3.00 | $0.30 | $15.00 |
+| `claude-haiku-5-5` | $0.10 | $0.01 | $0.50 |
+| `claude-haiku-4-5` | $1.00 | $0.10 | $5.00 |
+| `claude-3-5-haiku` | $0.80 | $0.08 | $4.00 |
+| `claude-3-haiku` | $0.25 | $0.025 | $1.25 |
+| `gpt-5`, `gpt-5.1` | $1.25 | $0.125 | $10.00 |
+| `gpt-5-mini` | $0.25 | $0.025 | $2.00 |
+| `gpt-5-nano` | $0.05 | $0.005 | $0.40 |
+| `gpt-4.1` | $2.00 | $0.50 | $8.00 |
+| `gpt-4.1-mini` | $0.40 | $0.10 | $1.60 |
+| `gpt-4.1-nano` | $0.10 | $0.025 | $0.40 |
+| `gpt-4o` | $2.50 | $1.25 | $10.00 |
+| `gpt-4o-mini` | $0.15 | $0.075 | $0.60 |
+| `o3` | $2.00 | $0.50 | $8.00 |
+| `o1` | $15.00 | $7.50 | $60.00 |
+| `o3-mini`, `o4-mini`, `o1-mini` | $1.10 | $0.55 | $4.40 |
+| `gemini-2.5-flash` | $0.30 | $0.03 | $2.50 |
+| `gemini-2.5-flash-lite` | $0.10 | $0.01 | $0.40 |
+| `gemini-2.0-flash` | $0.10 | $0.025 | $0.40 |
+| `gemini-2.0-flash-lite`, `gemini-1.5-flash` | $0.075 | $0.01875 | $0.30 |
+| `gemini-2.5-pro`, `gemini-1.5-pro` | $1.25 | $0.3125 | $10.00 |
+
+**Upgrade note:** `gpt-4.1`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `o3`, `claude-opus-4-5`, `claude-opus-4-6`, `claude-haiku-4-5`, `claude-haiku-5-5`, and `gemini-2.5-flash` (including dated and provider-prefixed names) are now estimated at their individual list rates instead of older family fallback rates. Previously stored `cost_usd` values are not recalculated.
 
 In Multi-Raft, each replica calculates `cost_usd` itself when it applies a typed span batch or replays a replicated HTTP write with automatic estimation enabled and no nonzero cost supplied. A release that changes the pricing rules, such as the two changes above, changes only these automatic estimates. An explicit nonzero cost is preserved. The upgrade does not recalculate estimates a replica has already applied. During a rolling upgrade, replicas with different pricing rules can therefore store different values for the same span.
 
