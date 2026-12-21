@@ -499,21 +499,25 @@ impl Drop for RunningChild {
     }
 }
 
-/// Regression guard: a regex deadline trip or `KILL QUERY` inside a DML subquery at a silent
-/// vectorized site (`VecPred::CoreStrRegex` `NOT REGEXP` on `spans` and
-/// `CompiledCtTextPred::TokenRegex` `NOT arrayExists(x -> match(x, ...), tokens(lower(s)))` on custom
-/// MergeTree `.ctseg`) must never commit an inverted/wrong IN-set or disagree with the HTTP
-/// status and `sql.query` audit outcome.
+/// Regression guard: a regex deadline trip or `KILL QUERY` inside a DML `EXISTS` subquery at a
+/// silent vectorized site (`CompiledCtTextPred::TokenRegex` via
+/// `NOT arrayExists(x -> match(x, ...), tokens(lower(s)))` on a flushed `.ctseg` table, which
+/// returns through the single-int-column `load_typed_columns_filtered` fast path with no trailing
+/// `qctx.check()` and bypasses `NumericInKeys::build`) must fail closed in
+/// `precompute_dml_subqueries` before any DML commit — never committing an inverted `EXISTS`
+/// predicate or disagreeing with the HTTP status and `sql.query` audit outcome.
 #[test]
 fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
     let heavy_pat = format!("{}b", "a?".repeat(150));
     let matching_val = format!("{}b", "a".repeat(60_000));
 
-    // 1. Custom MergeTree ALTER DELETE (both `spans` NOT REGEXP and `custom_tables.rs`
-    // TokenRegex silent sites), legacy ALTER DELETE/UPDATE, and legacy DELETE FROM under a
-    // tight deadline. Every row in the subquery matches `heavy_pat` (oracle IN-set is empty),
-    // so a silent-site abort flips the negated predicate to `true` and would mutate rows if
-    // `precompute_dml_subqueries` did not fail closed on `is_tripped()`.
+    // 1. Custom MergeTree ALTER DELETE, legacy ALTER DELETE/UPDATE, and legacy DELETE FROM under
+    // a tight deadline. Every row in `p` matches `heavy_pat`, so the oracle `EXISTS (...)`
+    // subquery is empty (`EXISTS` is false). When the silent `TokenRegex` predicate trips, the
+    // negated predicate flips to `true`, `load_typed_columns_filtered` returns non-empty rows
+    // without a trailing `qctx.check()`, and `Expr::Exists` bypasses `NumericInKeys::build` —
+    // so removing the `precompute_dml_subqueries` `is_tripped()` / `qctx.check()` block would
+    // commit mutating all 21 rows before `execute_statement_inner` reports Timeout.
     {
         let dir = Dir::new("a1_dml_subq");
         let mut cfg = DbConfig::new(&dir.0);
@@ -524,54 +528,23 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
             db.query("CREATE TABLE p (id Int64, v Int64, s String) ENGINE = MergeTree ORDER BY id")
                 .unwrap();
             db.query("CREATE TABLE leg (id INT, v INT, s TEXT)").unwrap();
-            let mut spans = Vec::with_capacity(21);
             for i in 1..=20i64 {
                 db.query(&format!("INSERT INTO p VALUES ({i}, 10, '{matching_val}')"))
                     .unwrap();
                 db.query(&format!("INSERT INTO leg VALUES ({i}, 10, 'ctl_{i}')"))
                     .unwrap();
-                spans.push(Span {
-                    trace_id: TraceId::new_random(),
-                    span_id: SpanId::new_random(),
-                    name: matching_val.clone(),
-                    start_ns: 1_700_000_000_000_000_000 + i as u64,
-                    end_ns: 1_700_000_000_000_000_010 + i as u64,
-                    input_tokens: i as u64,
-                    ..Span::default()
-                });
             }
             db.query(&format!("INSERT INTO p VALUES (100, 10, '{matching_val}')"))
                 .unwrap();
             db.query("INSERT INTO leg VALUES (100, 10, 'ctl_100')")
                 .unwrap();
-            spans.push(Span {
-                trace_id: TraceId::new_random(),
-                span_id: SpanId::new_random(),
-                name: matching_val.clone(),
-                start_ns: 1_700_000_000_000_000_100,
-                end_ns: 1_700_000_000_000_000_110,
-                input_tokens: 100,
-                ..Span::default()
-            });
             db.custom_tables().flush_table("p").unwrap();
-            db.ingest_spans(spans).unwrap();
-            db.flush().unwrap();
 
-            // Positive oracle check: without timeout pressure, the matching strings are not
-            // selected by either silent negated predicate.
-            let oracle_spans = db
-                .query(&format!(
-                    "SELECT input_tokens FROM spans WHERE name NOT REGEXP '{heavy_pat}' LIMIT 1"
-                ))
-                .unwrap();
-            assert!(
-                oracle_spans.rows.is_empty(),
-                "oracle spans NOT REGEXP must be empty: {:?}",
-                oracle_spans.rows
-            );
+            // Positive oracle check: without timeout pressure, every row matches `heavy_pat`,
+            // so the negated silent predicate returns 0 rows (`EXISTS` is false).
             let oracle_ct = db
                 .query(&format!(
-                    "SELECT id FROM p WHERE NOT arrayExists(x -> match(x, '{heavy_pat}'), tokens(lower(s))) LIMIT 1"
+                    "SELECT id FROM p WHERE NOT arrayExists(x -> match(x, '{heavy_pat}'), tokens(lower(s)))"
                 ))
                 .unwrap();
             assert!(
@@ -584,41 +557,32 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         cfg.max_query_ms = Some(50);
         let db = TrajectDb::open(cfg.clone()).unwrap();
 
-        let spans_subq = format!(
-            "SELECT input_tokens FROM spans WHERE name NOT REGEXP '{heavy_pat}'"
-        );
-        let ct_silent_subq = format!(
+        let silent_exists_subq = format!(
             "SELECT id FROM p WHERE NOT arrayExists(x -> match(x, '{heavy_pat}'), tokens(lower(s)))"
         );
 
         let dml_cases = [
             (
-                "custom ALTER DELETE (spans NOT REGEXP silent site)",
-                format!("ALTER TABLE p DELETE WHERE id IN ({spans_subq})"),
+                "custom ALTER DELETE (silent TokenRegex EXISTS subquery)",
+                format!("ALTER TABLE p DELETE WHERE EXISTS ({silent_exists_subq})"),
                 "SELECT count(*) FROM p",
                 "SELECT sum(v) FROM p",
             ),
             (
-                "custom ALTER DELETE (custom_tables TokenRegex silent site)",
-                format!("ALTER TABLE p DELETE WHERE id IN ({ct_silent_subq})"),
-                "SELECT count(*) FROM p",
-                "SELECT sum(v) FROM p",
-            ),
-            (
-                "legacy ALTER DELETE (silent NOT REGEXP subquery)",
-                format!("ALTER TABLE leg DELETE WHERE id IN ({spans_subq})"),
+                "legacy ALTER DELETE (silent TokenRegex EXISTS subquery)",
+                format!("ALTER TABLE leg DELETE WHERE EXISTS ({silent_exists_subq})"),
                 "SELECT count(*) FROM leg",
                 "SELECT sum(v) FROM leg",
             ),
             (
-                "legacy ALTER UPDATE (silent NOT REGEXP subquery)",
-                format!("ALTER TABLE leg UPDATE v = 999 WHERE id IN ({spans_subq})"),
+                "legacy ALTER UPDATE (silent TokenRegex EXISTS subquery)",
+                format!("ALTER TABLE leg UPDATE v = 999 WHERE EXISTS ({silent_exists_subq})"),
                 "SELECT count(*) FROM leg",
                 "SELECT sum(v) FROM leg",
             ),
             (
-                "legacy DELETE FROM (silent NOT REGEXP subquery)",
-                format!("DELETE FROM leg WHERE id IN ({spans_subq})"),
+                "legacy DELETE FROM (silent TokenRegex EXISTS subquery)",
+                format!("DELETE FROM leg WHERE EXISTS ({silent_exists_subq})"),
                 "SELECT count(*) FROM leg",
                 "SELECT sum(v) FROM leg",
             ),
@@ -642,12 +606,12 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
             assert_eq!(
                 scalar_i64(&db, count_q),
                 21,
-                "{label}: row count changed after failed silent-site subquery"
+                "{label}: row count changed after failed silent-site EXISTS subquery"
             );
             assert_eq!(
                 scalar_i64(&db, sum_q),
                 210,
-                "{label}: row contents changed after failed silent-site subquery"
+                "{label}: row contents changed after failed silent-site EXISTS subquery"
             );
         }
 
@@ -655,7 +619,7 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
         let addr = srv.addr.to_string();
         let http_sql = format!(
-            "ALTER TABLE p DELETE WHERE id != -991234567 AND id IN ({spans_subq})"
+            "ALTER TABLE p DELETE WHERE id != -991234567 AND EXISTS ({silent_exists_subq})"
         );
         let payload = format!(r#"{{"query":"{http_sql}"}}"#);
         let (status, body) = http_post_json(&addr, "/api/v1/query", &payload);
@@ -681,8 +645,9 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         drop(db);
     }
 
-    // 2. Built-in spans ALTER DELETE using the silent-site VecPred::CoreStrRegex
-    // (`name NOT REGEXP ...`): must trip with deadline error and delete zero rows.
+    // 2. Built-in spans ALTER DELETE using the same silent-site EXISTS subquery (bypassing
+    // `NumericInKeys::build` and trailing `SELECT` checks): must trip with deadline error and
+    // delete zero spans.
     {
         let dir = Dir::new("a1_spans");
         let mut cfg = DbConfig::new(&dir.0);
@@ -690,18 +655,26 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         cfg.max_query_ms = Some(60_000);
         {
             let db = TrajectDb::open(cfg.clone()).unwrap();
+            db.query("CREATE TABLE sp_lkp (id Int64, s String) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
             let mut spans = Vec::with_capacity(21);
             for i in 0..21u64 {
+                db.query(&format!(
+                    "INSERT INTO sp_lkp VALUES ({}, '{matching_val}')",
+                    i + 1
+                ))
+                .unwrap();
                 spans.push(Span {
                     trace_id: TraceId::new_random(),
                     span_id: SpanId::new_random(),
-                    name: matching_val.clone(),
+                    name: format!("span_{i}"),
                     start_ns: 1_700_000_000_000_000_000 + i,
                     end_ns: 1_700_000_000_000_000_010 + i,
                     input_tokens: i + 1,
                     ..Span::default()
                 });
             }
+            db.custom_tables().flush_table("sp_lkp").unwrap();
             db.ingest_spans(spans).unwrap();
             db.flush().unwrap();
         }
@@ -711,9 +684,9 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         let t0 = Instant::now();
         let err = db
             .query(&format!(
-                "ALTER TABLE spans DELETE WHERE trace_id IN (SELECT trace_id FROM spans WHERE name NOT REGEXP '{heavy_pat}')"
+                "ALTER TABLE spans DELETE WHERE EXISTS (SELECT id FROM sp_lkp WHERE NOT arrayExists(x -> match(x, '{heavy_pat}'), tokens(lower(s))))"
             ))
-            .expect_err("silent-site spans ALTER DELETE subquery must hit deadline");
+            .expect_err("silent-site spans ALTER DELETE EXISTS subquery must hit deadline");
         let elapsed = t0.elapsed();
         let low = err.to_string().to_ascii_lowercase();
         assert!(
@@ -728,21 +701,21 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         assert_eq!(
             scalar_i64(&db_check, "SELECT count(*) FROM spans"),
             21,
-            "silent-site NOT REGEXP trip in spans ALTER DELETE subquery must never delete surviving rows"
+            "silent-site EXISTS trip in spans ALTER DELETE must never delete surviving rows"
         );
     }
 
     // 3. KILL QUERY during action 2 of a two-action ALTER (custom and legacy) using the
-    // silent-site `NOT REGEXP` IN-subquery: action 1 commits (+1 to v), action 2's subquery
-    // is killed before any deletion commits.
+    // silent-site `EXISTS` subquery: action 1 commits (+1 to v), action 2's subquery is killed
+    // mid-scan before any deletion commits.
     for (label, ddl, table) in [
         (
-            "custom two-action ALTER KILL (silent NOT REGEXP subquery)",
+            "custom two-action ALTER KILL (silent TokenRegex EXISTS subquery)",
             "CREATE TABLE k_ct (id Int64, v Int64, s String) ENGINE = MergeTree ORDER BY id",
             "k_ct",
         ),
         (
-            "legacy two-action ALTER KILL (silent NOT REGEXP subquery)",
+            "legacy two-action ALTER KILL (silent TokenRegex EXISTS subquery)",
             "CREATE TABLE k_leg (id INT, v INT, s TEXT)",
             "k_leg",
         ),
@@ -753,6 +726,8 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         cfg.max_query_ms = None;
         let db = Arc::new(TrajectDb::open(cfg).unwrap());
         db.query(ddl).unwrap();
+        db.query("CREATE TABLE k_lkp (id Int64, s String) ENGINE = MergeTree ORDER BY id")
+            .unwrap();
         for i in 1..=20i64 {
             db.query(&format!("INSERT INTO {table} VALUES ({i}, 10, 'ctl_{i}')"))
                 .unwrap();
@@ -762,25 +737,16 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         if table == "k_ct" {
             db.custom_tables().flush_table(table).unwrap();
         }
-        // Seed 120 spans so the unkilled silent NOT REGEXP scan runs several seconds, giving
-        // `SHOW PROCESSLIST` + `KILL QUERY` reliable time to cancel action 2 mid-scan.
-        let mut spans = Vec::with_capacity(120);
-        for i in 1..=120u64 {
-            spans.push(Span {
-                trace_id: TraceId::new_random(),
-                span_id: SpanId::new_random(),
-                name: matching_val.clone(),
-                start_ns: 1_700_000_000_000_000_000 + i,
-                end_ns: 1_700_000_000_000_000_010 + i,
-                input_tokens: ((i - 1) % 20) + 1,
-                ..Span::default()
-            });
+        // Seed 120 rows in `k_lkp` so the unkilled silent TokenRegex scan runs several seconds,
+        // giving `SHOW PROCESSLIST` + `KILL QUERY` reliable time to cancel action 2 mid-scan.
+        for i in 1..=120i64 {
+            db.query(&format!("INSERT INTO k_lkp VALUES ({i}, '{matching_val}')"))
+                .unwrap();
         }
-        db.ingest_spans(spans).unwrap();
-        db.flush().unwrap();
+        db.custom_tables().flush_table("k_lkp").unwrap();
 
         let alter_sql = format!(
-            "ALTER TABLE {table} UPDATE v = v + 1 WHERE id <= 20, DELETE WHERE id != -991234568 AND id IN (SELECT input_tokens FROM spans WHERE name NOT REGEXP '{heavy_pat}')"
+            "ALTER TABLE {table} UPDATE v = v + 1 WHERE id <= 20, DELETE WHERE id != -991234568 AND EXISTS (SELECT id FROM k_lkp WHERE NOT arrayExists(x -> match(x, '{heavy_pat}'), tokens(lower(s))))"
         );
         let db_bg = Arc::clone(&db);
         let started = Arc::new(AtomicBool::new(false));
