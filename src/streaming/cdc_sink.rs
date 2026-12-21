@@ -2723,21 +2723,23 @@ mod tests {
                 allow_private_endpoints_for_test: true,
             };
             let t0 = Instant::now();
-            let (ok, _attempts, _status, _err) = CdcSinkManager::replay_dlq_entry_unlocked(
-                &entry,
-                &target,
-                None,
-                None,
-                Some(Instant::now() + Duration::from_millis(30)),
-            )
-            .unwrap();
+            for _ in 0..4 {
+                let (ok, _attempts, _status, _err) = CdcSinkManager::replay_dlq_entry_unlocked(
+                    &entry,
+                    &target,
+                    None,
+                    None,
+                    Some(Instant::now() + Duration::from_millis(20)),
+                )
+                .unwrap();
+                assert!(!ok);
+            }
             let elapsed = t0.elapsed();
             stop.store(true, Ordering::Release);
             let _ = srv.join();
-            assert!(!ok);
             assert!(
-                elapsed < Duration::from_millis(95),
-                "sub-100ms remaining budget was floored at >=100ms: {elapsed:?}"
+                elapsed < Duration::from_millis(350),
+                "4 x 20ms budgets were floored at >=100ms each: {elapsed:?}"
             );
         }
 

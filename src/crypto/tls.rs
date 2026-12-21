@@ -741,6 +741,20 @@ impl TlsClientConfig {
                 }
             }
             if conn.wants_read() {
+                let read_slice = match next_io_slice(
+                    Some(deadline),
+                    cancel,
+                    "TLS client handshake deadline exceeded",
+                    "TLS client handshake cancelled",
+                ) {
+                    Ok(Some(dur)) => dur,
+                    Ok(None) => Duration::from_millis(1),
+                    Err(e) => {
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(1)));
+                        return Err(e);
+                    }
+                };
+                let _ = stream.set_read_timeout(Some(read_slice));
                 match conn.read_tls(&mut stream) {
                     Ok(0) => {
                         return Err(DbError::Http(
@@ -1238,6 +1252,122 @@ fn next_io_slice(
     }
 }
 
+fn tls_read_chunk_with_deadline_cancel<C, D>(
+    conn: &mut C,
+    sock: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<usize>
+where
+    C: std::ops::DerefMut<Target = rustls::ConnectionCommon<D>>,
+    D: rustls::SideData,
+{
+    if buf.is_empty() {
+        let _ = next_io_slice(
+            deadline,
+            cancel,
+            "stream read deadline exceeded",
+            "stream read cancelled",
+        )?;
+        return Ok(0);
+    }
+    loop {
+        let slice = match next_io_slice(
+            deadline,
+            cancel,
+            "stream read deadline exceeded",
+            "stream read cancelled",
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = sock.set_write_timeout(Some(Duration::from_millis(1)));
+                return Err(e);
+            }
+        };
+        match conn.reader().read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(DbError::Io(e)),
+        }
+        if conn.wants_write() {
+            if let Some(dur) = slice {
+                let _ = sock.set_write_timeout(Some(dur));
+            }
+            match conn.write_tls(sock) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if cancel.is_some() || deadline.is_some() {
+                        continue;
+                    }
+                    return Err(DbError::Timeout("stream read timed out".into()));
+                }
+                Err(e) => return Err(DbError::Io(e)),
+            }
+        }
+        if conn.wants_read() {
+            let read_slice = match next_io_slice(
+                deadline,
+                cancel,
+                "stream read deadline exceeded",
+                "stream read cancelled",
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = sock.set_write_timeout(Some(Duration::from_millis(1)));
+                    return Err(e);
+                }
+            };
+            if let Some(dur) = read_slice {
+                let _ = sock.set_read_timeout(Some(dur));
+            }
+            match conn.read_tls(sock) {
+                Ok(0) => {
+                    return match conn.reader().read(buf) {
+                        Ok(n) => Ok(n),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(DbError::Io(
+                            io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "peer closed connection without sending TLS close_notify",
+                            ),
+                        )),
+                        Err(e) => Err(DbError::Io(e)),
+                    };
+                }
+                Ok(_) => {
+                    conn.process_new_packets()
+                        .map_err(|e| DbError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if cancel.is_some() || deadline.is_some() {
+                        continue;
+                    }
+                    return Err(DbError::Timeout("stream read timed out".into()));
+                }
+                Err(e) => return Err(DbError::Io(e)),
+            }
+        } else if !conn.wants_write() {
+            return match conn.reader().read(buf) {
+                Ok(n) => Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
+                Err(e) => Err(DbError::Io(e)),
+            };
+        }
+    }
+}
+
 /// Unified stream abstraction supporting plaintext TCP or live TLS 1.3 / mTLS transparently.
 pub enum MaybeTlsStream {
     Plain(TcpStream),
@@ -1697,46 +1827,84 @@ impl MaybeTlsStream {
 
     /// Read up to `buf.len()` bytes while enforcing `deadline` and polling optional `cancel`
     /// in [`STREAM_CANCEL_POLL_SLICE`] (50 ms) slices.
+    ///
+    /// For TLS streams, drives `conn.read_tls` / `conn.write_tls` one syscall per deadline and
+    /// cancel check (instead of delegating to `rustls::StreamOwned::read`'s internal `complete_io`
+    /// loop) so a peer dripping partial TLS records faster than the slice cannot stall replay or
+    /// shutdown.
     pub fn read_chunk_with_deadline_cancel(
         &mut self,
         buf: &mut [u8],
         deadline: Option<Instant>,
         cancel: Option<&AtomicBool>,
     ) -> Result<usize> {
-        loop {
-            let slice = match next_io_slice(
-                deadline,
-                cancel,
-                "stream read deadline exceeded",
-                "stream read cancelled",
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = self.set_write_timeout(Some(Duration::from_millis(1)));
-                    return Err(e);
+        match self {
+            Self::Plain(sock) => {
+                if buf.is_empty() {
+                    let _ = next_io_slice(
+                        deadline,
+                        cancel,
+                        "stream read deadline exceeded",
+                        "stream read cancelled",
+                    )?;
+                    return Ok(0);
                 }
-            };
-            if let Some(dur) = slice {
-                let _ = self.set_read_timeout(Some(dur));
-                if self.is_tls() {
-                    let _ = self.set_write_timeout(Some(dur));
+                loop {
+                    let slice = match next_io_slice(
+                        deadline,
+                        cancel,
+                        "stream read deadline exceeded",
+                        "stream read cancelled",
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = sock.set_write_timeout(Some(Duration::from_millis(1)));
+                            return Err(e);
+                        }
+                    };
+                    if let Some(dur) = slice {
+                        let _ = sock.set_read_timeout(Some(dur));
+                    }
+                    match sock.read(buf) {
+                        Ok(n) => return Ok(n),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            if cancel.is_some() || deadline.is_some() {
+                                continue;
+                            }
+                            return Err(DbError::Timeout("stream read timed out".into()));
+                        }
+                        Err(e) => return Err(DbError::Io(e)),
+                    }
                 }
             }
-            match self.read(buf) {
-                Ok(n) => return Ok(n),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if cancel.is_some() || deadline.is_some() {
-                        continue;
-                    }
-                    return Err(DbError::Timeout("stream read timed out".into()));
-                }
-                Err(e) => return Err(DbError::Io(e)),
+            Self::TlsClient(g) => tls_read_chunk_with_deadline_cancel(
+                &mut g.0.conn,
+                &mut g.0.sock,
+                buf,
+                deadline,
+                cancel,
+            ),
+            Self::TlsServer(g) => tls_read_chunk_with_deadline_cancel(
+                &mut g.0.conn,
+                &mut g.0.sock,
+                buf,
+                deadline,
+                cancel,
+            ),
+            Self::Closed => {
+                let _ = next_io_slice(
+                    deadline,
+                    cancel,
+                    "stream read deadline exceeded",
+                    "stream read cancelled",
+                )?;
+                Ok(0)
             }
         }
     }
@@ -2091,6 +2259,238 @@ mod tests {
             .to_string();
         assert!(no_cert_msg.contains("contains no certificates"), "{no_cert_msg}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tls_read_enforces_wall_clock_deadline_and_cancel_on_dripping_record() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let (ca_cert, ca_key) = test_ca();
+        let leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let srv_cfg = TlsServerConfig::from_pem_bytes(
+            leaf.pem().as_bytes(),
+            leaf_key.serialize_pem().as_bytes(),
+            None,
+        )
+        .unwrap();
+        let cli_cfg = TlsClientConfig::from_pem_bytes(ca_cert.pem().as_bytes(), None).unwrap();
+
+        fn spawn_tls_server(
+            srv_cfg: TlsServerConfig,
+            drip_delay: Option<Duration>,
+            payload: Vec<u8>,
+            stop: Arc<AtomicBool>,
+            handshake_done: Arc<AtomicBool>,
+        ) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                let mut workers = Vec::new();
+                while !stop.load(Ordering::Acquire) {
+                    if let Ok((mut sock, _)) = listener.accept() {
+                        let cfg = srv_cfg.clone();
+                        let pay = payload.clone();
+                        let stop_w = Arc::clone(&stop);
+                        let done_w = Arc::clone(&handshake_done);
+                        workers.push(thread::spawn(move || {
+                            let _ = sock.set_nonblocking(false);
+                            let _ = sock.set_nodelay(true);
+                            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));
+                            let mut conn = ServerConnection::new(cfg.inner.clone()).unwrap();
+                            while conn.is_handshaking() || conn.wants_write() {
+                                while conn.wants_write() {
+                                    if conn.write_tls(&mut sock).is_err() {
+                                        return;
+                                    }
+                                }
+                                if conn.is_handshaking() {
+                                    match conn.read_tls(&mut sock) {
+                                        Ok(0) | Err(_) => return,
+                                        Ok(_) => {
+                                            if conn.process_new_packets().is_err() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = sock.flush();
+                            // Encrypt one 512-byte application-data TLS record in memory so we can
+                            // drip ciphertext 1 byte at a time faster than the 50 ms poll slice.
+                            if conn.writer().write_all(&pay).is_err() {
+                                return;
+                            }
+                            let mut ciphertext = Vec::new();
+                            while conn.wants_write() {
+                                if conn.write_tls(&mut ciphertext).is_err() {
+                                    return;
+                                }
+                            }
+                            done_w.store(true, Ordering::Release);
+                            if let Some(delay) = drip_delay {
+                                for b in &ciphertext {
+                                    if stop_w.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    if sock.write_all(&[*b]).is_err() {
+                                        break;
+                                    }
+                                    thread::sleep(delay);
+                                }
+                            } else {
+                                let _ = sock.write_all(&ciphertext);
+                                let _ = sock.flush();
+                            }
+                        }));
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                for w in workers {
+                    let _ = w.join();
+                }
+            });
+            (addr, handle)
+        }
+
+        // 1. Dripping TLS ciphertext (1 byte every 15 ms < 50 ms poll slice) must still fail on
+        //    the 140 ms wall-clock deadline instead of looping inside rustls for ~8 s.
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            let hs_done = Arc::new(AtomicBool::new(false));
+            let (addr, srv) = spawn_tls_server(
+                srv_cfg.clone(),
+                Some(Duration::from_millis(15)),
+                vec![b'A'; 512],
+                Arc::clone(&stop),
+                Arc::clone(&hs_done),
+            );
+            let tcp = TcpStream::connect(addr).unwrap();
+            let mut stream = cli_cfg
+                .connect_with_deadline_cancel(
+                    "localhost",
+                    tcp,
+                    Instant::now() + Duration::from_secs(5),
+                    None,
+                )
+                .unwrap();
+            let wait_hs = Instant::now();
+            while !hs_done.load(Ordering::Acquire) && wait_hs.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let mut buf = [0u8; 512];
+            let t0 = Instant::now();
+            let res = stream.read_chunk_with_deadline_cancel(
+                &mut buf,
+                Some(Instant::now() + Duration::from_millis(140)),
+                None,
+            );
+            let elapsed = t0.elapsed();
+            stop.store(true, Ordering::Release);
+            drop(stream);
+            let _ = srv.join();
+            assert!(
+                matches!(res, Err(DbError::Timeout(_))),
+                "expected Timeout on dripping TLS record, got {res:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(600),
+                "dripping TLS record stalled past wall-clock deadline: {elapsed:?}"
+            );
+        }
+
+        // 2. Shutdown cancel interrupts a dripping TLS record promptly under a 30 s deadline.
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            let hs_done = Arc::new(AtomicBool::new(false));
+            let (addr, srv) = spawn_tls_server(
+                srv_cfg.clone(),
+                Some(Duration::from_millis(15)),
+                vec![b'B'; 512],
+                Arc::clone(&stop),
+                Arc::clone(&hs_done),
+            );
+            let tcp = TcpStream::connect(addr).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
+            let mut stream = cli_cfg
+                .connect_with_deadline_cancel(
+                    "localhost",
+                    tcp,
+                    Instant::now() + Duration::from_secs(5),
+                    Some(&cancel),
+                )
+                .unwrap();
+            let wait_hs = Instant::now();
+            while !hs_done.load(Ordering::Acquire) && wait_hs.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let reader = thread::spawn(move || {
+                let mut buf = [0u8; 512];
+                stream.read_chunk_with_deadline_cancel(
+                    &mut buf,
+                    Some(Instant::now() + Duration::from_secs(30)),
+                    Some(&cancel_bg),
+                )
+            });
+            thread::sleep(Duration::from_millis(45));
+            let t_cancel = Instant::now();
+            cancel.store(true, Ordering::Release);
+            let res = reader.join().unwrap();
+            let after_cancel = t_cancel.elapsed();
+            stop.store(true, Ordering::Release);
+            let _ = srv.join();
+            assert!(
+                matches!(res, Err(DbError::QueryCancelled(_))),
+                "expected QueryCancelled on dripping TLS record, got {res:?}"
+            );
+            assert!(
+                after_cancel < Duration::from_millis(500),
+                "cancelled dripping TLS read took {after_cancel:?} after cancel"
+            );
+        }
+
+        // 3. Complete TLS record still reads cleanly with deadline + cancel enabled.
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            let hs_done = Arc::new(AtomicBool::new(false));
+            let expected = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+            let (addr, srv) = spawn_tls_server(
+                srv_cfg,
+                None,
+                expected.clone(),
+                Arc::clone(&stop),
+                Arc::clone(&hs_done),
+            );
+            let tcp = TcpStream::connect(addr).unwrap();
+            let cancel = AtomicBool::new(false);
+            let mut stream = cli_cfg
+                .connect_with_deadline_cancel(
+                    "localhost",
+                    tcp,
+                    Instant::now() + Duration::from_secs(5),
+                    Some(&cancel),
+                )
+                .unwrap();
+            let mut got = vec![0u8; expected.len()];
+            stream
+                .read_exact_with_deadline_cancel(
+                    &mut got,
+                    Some(Instant::now() + Duration::from_secs(5)),
+                    Some(&cancel),
+                )
+                .unwrap();
+            stop.store(true, Ordering::Release);
+            drop(stream);
+            let _ = srv.join();
+            assert_eq!(got, expected);
+        }
     }
 
     /// With no CA file, Windows trusts the roots in its certificate store: the store yields at
