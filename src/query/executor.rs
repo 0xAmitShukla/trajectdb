@@ -109844,11 +109844,15 @@ mod tests {
             .unwrap()
             .rows;
         assert_eq!(rows.len(), 3);
+        let l1_dir = rows.iter().find(|r| r[0] == JsonValue::String("l1_dir".into())).unwrap();
         let l1_sub = rows.iter().find(|r| r[0] == JsonValue::String("l1_sub".into())).unwrap();
         let l2_sub = rows.iter().find(|r| r[0] == JsonValue::String("l2_sub".into())).unwrap();
-        assert_ne!(l1_sub[1], JsonValue::String("Int128".into()));
-        assert_ne!(l1_sub[2], JsonValue::String("UInt128".into()));
-        assert_ne!(l1_sub[3], JsonValue::String("Int128".into()));
+        assert_eq!(l1_dir[1], JsonValue::String("UInt8".into()));
+        assert_eq!(l1_dir[2], JsonValue::String("UInt8".into()));
+        assert_eq!(l1_dir[3], JsonValue::String("UInt8".into()));
+        assert_eq!(l1_sub[1], JsonValue::String("UInt8".into()));
+        assert_eq!(l1_sub[2], JsonValue::String("UInt8".into()));
+        assert_eq!(l1_sub[3], JsonValue::String("UInt8".into()));
         assert_eq!(l2_sub[1], JsonValue::String("Int128".into()));
         assert_eq!(l2_sub[2], JsonValue::String("UInt128".into()));
         assert_eq!(l2_sub[3], JsonValue::String("Int128".into()));
@@ -109907,22 +109911,20 @@ mod tests {
         }
         db.custom_tables().insert_rows("fact_u64", fact_lo).unwrap();
         db.custom_tables().flush_table("fact_u64").unwrap();
-        let mut dim1_rows = Vec::with_capacity(2);
-        let mut dim2_rows = Vec::with_capacity(2);
+        // Flush `dim1_u64` across two segments (1 row each) so `compact_table` below actually
+        // merges multiple segments through `try_compact_mergetree_columnar_locked`.
         for i in 1..=2i64 {
             let mut m1 = BTreeMap::new();
             m1.insert("k1".into(), JsonValue::Int(i));
             m1.insert("u1".into(), JsonValue::String(big_u1.to_string()));
-            dim1_rows.push(m1);
+            db.custom_tables().insert_rows("dim1_u64", vec![m1]).unwrap();
+            db.custom_tables().flush_table("dim1_u64").unwrap();
             let mut m2 = BTreeMap::new();
             m2.insert("k2".into(), JsonValue::Int(i));
             m2.insert("u2".into(), JsonValue::String(big_u2.to_string()));
-            dim2_rows.push(m2);
+            db.custom_tables().insert_rows("dim2_u64", vec![m2]).unwrap();
+            db.custom_tables().flush_table("dim2_u64").unwrap();
         }
-        db.custom_tables().insert_rows("dim1_u64", dim1_rows).unwrap();
-        db.custom_tables().insert_rows("dim2_u64", dim2_rows).unwrap();
-        db.custom_tables().flush_table("dim1_u64").unwrap();
-        db.custom_tables().flush_table("dim2_u64").unwrap();
 
         let join_2way_sql =
             "SELECT sum(fact_u64.u) FROM fact_u64 INNER JOIN dim1_u64 ON fact_u64.k1 = dim1_u64.k1";
@@ -109933,8 +109935,8 @@ mod tests {
         let dim1_cols = vec!["k1".to_string(), "u1".to_string()];
 
         // 1. Level-1 replicated apply: zone-map selector must NOT bail out (matching dev), both
-        // directly on the apply thread and on scoped / pool workers, so the typed fast path reads
-        // the u64 bits as negative i64 instead of switching to the exact general path.
+        // directly on the apply thread and on scoped / pool workers, so the typed fast path keeps
+        // dev's exact behavior instead of switching to the exact general path.
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 61, || {
             let _lvl = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG - 1);
             assert!(
@@ -110047,6 +110049,126 @@ mod tests {
             db.query(join_3way_dim_sql).unwrap().rows[0][0],
             JsonValue::String(exact_2row_sum.to_string())
         );
+
+        // 4. Node-local columnar compaction rewrites all-string `UInt64 > i64::MAX` blocks with
+        // `zone_map: None`. Level-2 (and direct) queries MUST still bail out to the exact path so
+        // compacted and uncompacted replicas produce identical results, while level-1 still keeps
+        // dev's fast path, and `UInt64 <= i64::MAX` tables still use the fast path at level 2.
+        db.query(
+            "CREATE TABLE fact_u64_hi (k1 Int64, u UInt64) ENGINE = MergeTree ORDER BY k1",
+        )
+        .unwrap();
+        db.query(
+            "CREATE TABLE small_u64 (k1 Int64, u UInt64) ENGINE = MergeTree ORDER BY k1",
+        )
+        .unwrap();
+        for i in 1..=2i64 {
+            let mut m = BTreeMap::new();
+            m.insert("k1".into(), JsonValue::Int(i));
+            m.insert("u".into(), JsonValue::String(big_u1.to_string()));
+            db.custom_tables().insert_rows("fact_u64_hi", vec![m]).unwrap();
+            db.custom_tables().flush_table("fact_u64_hi").unwrap();
+        }
+        db.query("INSERT INTO small_u64 VALUES (1, 10)").unwrap();
+        db.custom_tables().flush_table("small_u64").unwrap();
+        db.query("INSERT INTO small_u64 VALUES (2, 20)").unwrap();
+        db.custom_tables().flush_table("small_u64").unwrap();
+
+        assert_eq!(
+            db.custom_tables().segment_col_has_zone_map("dim1_u64", "u1"),
+            Some(true),
+            "flushed dim1_u64 starts with UInt zone map"
+        );
+        assert_eq!(
+            db.custom_tables().segment_col_has_zone_map("fact_u64_hi", "u"),
+            Some(true),
+            "flushed fact_u64_hi starts with UInt zone map"
+        );
+
+        db.custom_tables().compact_table("dim1_u64").unwrap();
+        db.custom_tables().compact_table("dim2_u64").unwrap();
+        db.custom_tables().compact_table("fact_u64_hi").unwrap();
+        db.custom_tables().compact_table("small_u64").unwrap();
+
+        assert_eq!(
+            db.custom_tables().segment_col_has_zone_map("dim1_u64", "u1"),
+            Some(false),
+            "columnar-compacted string-encoded UInt64 > i64::MAX drops zone_map to None"
+        );
+        assert_eq!(
+            db.custom_tables().segment_col_has_zone_map("fact_u64_hi", "u"),
+            Some(false),
+            "columnar-compacted fact_u64_hi drops zone_map to None"
+        );
+
+        let compacted_2way_sql =
+            "SELECT sum(fact_u64_hi.u) FROM fact_u64_hi INNER JOIN dim1_u64 ON fact_u64_hi.k1 = dim1_u64.k1";
+
+        // Level-2 after compaction: BOTH selectors still bail out and joins match uncompacted sum!
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 63, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG);
+            assert!(
+                db.custom_tables()
+                    .load_typed_columns_filtered("dim1_u64", false, &[], &dim1_cols)
+                    .unwrap()
+                    .is_none(),
+                "level-2 load_typed_columns_filtered must still bail after compaction drops zone_map"
+            );
+            assert!(
+                !db.custom_tables()
+                    .scan_segment_tiles_for_join("fact_u64_hi", false, &[], &["k1", "u"], |_| Ok(()))
+                    .unwrap(),
+                "level-2 scan_segment_tiles_for_join must still bail after compaction drops zone_map"
+            );
+            assert_eq!(
+                db.query(compacted_2way_sql).unwrap().rows[0][0],
+                JsonValue::String(exact_2row_sum.to_string()),
+                "level-2 compacted 2-way join must match uncompacted exact UInt64 sum"
+            );
+            assert_eq!(
+                db.query(join_3way_dim_sql).unwrap().rows[0][0],
+                JsonValue::String(exact_2row_sum.to_string()),
+                "level-2 compacted 3-way join must match uncompacted exact UInt64 sum"
+            );
+            // Normal `UInt64 <= i64::MAX` table retains its UInt zone map and fast path at level 2.
+            let small_cols = vec!["k1".to_string(), "u".to_string()];
+            assert!(
+                db.custom_tables()
+                    .load_typed_columns_filtered("small_u64", false, &[], &small_cols)
+                    .unwrap()
+                    .is_some(),
+                "level-2 UInt64 <= i64::MAX table must keep typed fast path"
+            );
+            assert!(
+                db.custom_tables()
+                    .scan_segment_tiles_for_join("small_u64", false, &[], &["k1", "u"], |_| Ok(()))
+                    .unwrap(),
+                "level-2 UInt64 <= i64::MAX table must keep join tile scan fast path"
+            );
+        });
+
+        // Level-1 after compaction: still matches dev's typed fast path (no bail-out).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 64, || {
+            let _lvl = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG - 1);
+            assert!(
+                db.custom_tables()
+                    .load_typed_columns_filtered("dim1_u64", false, &[], &dim1_cols)
+                    .unwrap()
+                    .is_some(),
+                "level-1 compacted load_typed_columns_filtered must keep dev fast path"
+            );
+            assert!(
+                db.custom_tables()
+                    .scan_segment_tiles_for_join("fact_u64_hi", false, &[], &["k1", "u"], |_| Ok(()))
+                    .unwrap(),
+                "level-1 compacted scan_segment_tiles_for_join must keep dev fast path"
+            );
+            assert_eq!(
+                db.query(compacted_2way_sql).unwrap().rows[0][0],
+                JsonValue::Null,
+                "level-1 compacted 2-way join must keep dev behavior"
+            );
+        });
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
