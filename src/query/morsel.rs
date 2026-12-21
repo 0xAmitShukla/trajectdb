@@ -417,11 +417,15 @@ pub fn run_scoped<F>(num_tasks: usize, f: F)
 where
     F: Fn(usize) + Sync,
 {
-    // Pool workers evaluate custom-table aggregates for the caller, so they inherit whether the
-    // caller applies a replicated log entry (see `ct_int_expr_legacy`).
+    // Pool workers evaluate custom-table aggregates and row expressions for the caller, so they
+    // inherit whether the caller applies a replicated log entry below the relevant apply levels
+    // (see `ct_int_expr_legacy` and `join_exact_int_agg_legacy`).
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
+    let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
     ScopedWorkerPool::global().run_scoped(num_tasks, |idx| {
-        crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx))
+        crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
+            crate::query::executor::with_join_exact_int_agg_legacy(join_legacy, || f(idx))
+        })
     });
 }
 
@@ -436,7 +440,12 @@ where
 {
     // Same inheritance as `run_scoped`.
     let legacy = crate::storage::custom_tables::ct_int_expr_legacy();
-    let task = |idx: usize| crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || f(idx));
+    let join_legacy = crate::query::executor::join_exact_int_agg_legacy();
+    let task = |idx: usize| {
+        crate::storage::custom_tables::with_ct_int_expr_legacy(legacy, || {
+            crate::query::executor::with_join_exact_int_agg_legacy(join_legacy, || f(idx))
+        })
+    };
     let cpu_pool = ScopedWorkerPool::global();
     if max_workers > cpu_pool.worker_count.saturating_add(1)
         && num_tasks > cpu_pool.worker_count.saturating_add(1)

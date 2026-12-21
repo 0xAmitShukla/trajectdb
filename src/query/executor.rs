@@ -5007,6 +5007,7 @@ pub(crate) fn execute_statement_inner(
                     db: Some(db.clone()),
                     active_role: active_role.map(str::to_string),
                     normalize_otel_trace_id: false,
+                    join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
                     ..EvalContext::default()
                 };
                 if !merged_col_types.is_empty() {
@@ -5444,6 +5445,7 @@ pub(crate) fn execute_statement_inner(
                     ..Default::default()
                 },
                 extras: eval_ctx_extras_from_qctx(qctx),
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -6505,6 +6507,7 @@ pub(crate) fn execute_statement_inner(
                 normalize_otel_trace_id: false,
                 comparison_sources,
                 extras: eval_ctx_extras_from_qctx(qctx),
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
                 ..EvalContext::default()
             };
             if let (Some(actual_name), Some(schema)) = (custom_target.as_deref(), custom_schema.as_ref()) {
@@ -6638,6 +6641,7 @@ pub(crate) fn execute_statement_inner(
                 normalize_otel_trace_id: is_spans,
                 comparison_sources: ComparisonSources { bare_spans: is_spans, ..comparison_sources },
                 extras: eval_ctx_extras_from_qctx(qctx),
+                join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
                 ..EvalContext::default()
             };
             if let (Some(actual_name), Some(schema)) = (custom_target.as_deref(), custom_schema.as_ref()) {
@@ -12572,6 +12576,10 @@ pub(crate) struct EvalContext {
     db: Option<TrajectDb>,
     active_role: Option<String>,
     extras: Option<Box<EvalContextExtras>>,
+    /// Caller-captured `LEVEL_JOIN_EXACT_INT_AGG` legacy state so parallel scan/worker threads
+    /// evaluating row expressions match the caller's apply level even outside thread-locals.
+    /// `None` falls back to `join_exact_int_agg_legacy()` on the current thread.
+    join_exact_int_agg_legacy: Option<bool>,
 }
 
 impl Default for EvalContext {
@@ -12596,6 +12604,7 @@ impl Default for EvalContext {
             db: None,
             active_role: None,
             extras: None,
+            join_exact_int_agg_legacy: None,
         }
     }
 }
@@ -28806,6 +28815,7 @@ fn execute_select_leaf_inner(
         db: Some(db.clone()),
         active_role: active_role.map(str::to_string),
         extras,
+        join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
         ..EvalContext::default()
     };
     // Read the sources as `bind_select_map_subscripts` did above, before `FROM` is resolved
@@ -40679,42 +40689,60 @@ fn eval_expr_full(expr: &Expr, row: &RowMap, ctx: &EvalContext) -> JsonValue {
                 JsonValue::String(s)
             }
             "GREATEST" => {
-                let vals: Vec<JsonValue> = args
-                    .iter()
-                    .map(|a| eval_expr(a, row, ctx))
-                    .filter(|v| !matches!(v, JsonValue::Null))
-                    .collect();
-                let wide_unsigned = if join_exact_int_agg_legacy() {
+                let st = if ctx_join_exact_int_agg_legacy(ctx) {
                     None
                 } else {
-                    let st = infer_sort_expr_type(expr, ctx);
-                    resolve_wide_flag_from_sort_type(st.as_ref(), vals.iter())
+                    infer_sort_expr_type(expr, ctx)
                 };
-                vals.into_iter()
-                    .max_by(|a, b| match wide_unsigned {
-                        Some(u) => compare_wide_int_json(a, b, u),
-                        None => compare_json_total(a, b),
-                    })
-                    .unwrap_or(JsonValue::Null)
+                if is_wide_sort_type(st.as_ref()) {
+                    let vals: Vec<JsonValue> = args
+                        .iter()
+                        .map(|a| eval_expr(a, row, ctx))
+                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .collect();
+                    let wide_unsigned =
+                        resolve_wide_flag_from_sort_type(st.as_ref(), vals.iter());
+                    vals.into_iter()
+                        .max_by(|a, b| match wide_unsigned {
+                            Some(u) => compare_wide_int_json(a, b, u),
+                            None => compare_json_total(a, b),
+                        })
+                        .unwrap_or(JsonValue::Null)
+                } else {
+                    args.iter()
+                        .map(|a| eval_expr(a, row, ctx))
+                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .max_by(compare_json_total)
+                        .unwrap_or(JsonValue::Null)
+                }
             }
             "LEAST" => {
-                let vals: Vec<JsonValue> = args
-                    .iter()
-                    .map(|a| eval_expr(a, row, ctx))
-                    .filter(|v| !matches!(v, JsonValue::Null))
-                    .collect();
-                let wide_unsigned = if join_exact_int_agg_legacy() {
+                let st = if ctx_join_exact_int_agg_legacy(ctx) {
                     None
                 } else {
-                    let st = infer_sort_expr_type(expr, ctx);
-                    resolve_wide_flag_from_sort_type(st.as_ref(), vals.iter())
+                    infer_sort_expr_type(expr, ctx)
                 };
-                vals.into_iter()
-                    .min_by(|a, b| match wide_unsigned {
-                        Some(u) => compare_wide_int_json(a, b, u),
-                        None => compare_json_total(a, b),
-                    })
-                    .unwrap_or(JsonValue::Null)
+                if is_wide_sort_type(st.as_ref()) {
+                    let vals: Vec<JsonValue> = args
+                        .iter()
+                        .map(|a| eval_expr(a, row, ctx))
+                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .collect();
+                    let wide_unsigned =
+                        resolve_wide_flag_from_sort_type(st.as_ref(), vals.iter());
+                    vals.into_iter()
+                        .min_by(|a, b| match wide_unsigned {
+                            Some(u) => compare_wide_int_json(a, b, u),
+                            None => compare_json_total(a, b),
+                        })
+                        .unwrap_or(JsonValue::Null)
+                } else {
+                    args.iter()
+                        .map(|a| eval_expr(a, row, ctx))
+                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .min_by(compare_json_total)
+                        .unwrap_or(JsonValue::Null)
+                }
             }
             "CEIL" | "CEILING" => args
                 .first()
@@ -45625,14 +45653,47 @@ fn compare_json_ordered_maybe_wide(
     }
 }
 
-/// `true` while applying a replicated log entry below [`LEVEL_JOIN_EXACT_INT_AGG`], so
-/// committed DML statements (`INSERT INTO ... SELECT ... JOIN ...`) keep the earlier `Float64`
-/// JOIN aggregate behavior across rolling upgrades.
+std::thread_local! {
+    /// Worker-side copy of the caller's [`join_exact_int_agg_legacy`] state, set by the scoped
+    /// worker pool (`crate::query::morsel`) for each task it runs on behalf of a caller.
+    static WORKER_JOIN_EXACT_INT_AGG_LEGACY: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `true` while applying a replicated log entry below [`LEVEL_JOIN_EXACT_INT_AGG`], either on the
+/// apply thread itself or on a scoped worker-pool thread running on its behalf, so committed DML
+/// statements keep the earlier `Float64` JOIN aggregate, `ORDER BY`, `GREATEST`/`LEAST`, and
+/// subquery typing behavior across rolling upgrades.
 #[inline]
-fn join_exact_int_agg_legacy() -> bool {
+pub(crate) fn join_exact_int_agg_legacy() -> bool {
+    if let Some(legacy) = WORKER_JOIN_EXACT_INT_AGG_LEGACY.with(std::cell::Cell::get) {
+        return legacy;
+    }
     crate::cluster::apply_level::replicated_apply_below(
         crate::cluster::apply_level::LEVEL_JOIN_EXACT_INT_AGG,
     )
+}
+
+/// Run `f` with this thread's worker-inherited [`join_exact_int_agg_legacy`] state set to
+/// `legacy`, restoring the previous value afterwards (including on unwind).
+pub(crate) fn with_join_exact_int_agg_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0;
+            WORKER_JOIN_EXACT_INT_AGG_LEGACY.with(|c| c.set(prev));
+        }
+    }
+    let _restore = Restore(WORKER_JOIN_EXACT_INT_AGG_LEGACY.with(|c| c.replace(Some(legacy))));
+    f()
+}
+
+/// Resolve the active `LEVEL_JOIN_EXACT_INT_AGG` legacy flag for `ctx`, preferring the caller's
+/// captured flag when present and otherwise falling back to [`join_exact_int_agg_legacy`].
+#[inline]
+fn ctx_join_exact_int_agg_legacy(ctx: &EvalContext) -> bool {
+    ctx.join_exact_int_agg_legacy
+        .unwrap_or_else(join_exact_int_agg_legacy)
 }
 
 #[inline]
@@ -48830,9 +48891,10 @@ fn infer_select_sort_types(
         Vec<Option<SortExprType>>,
         Vec<String>,
         HashMap<String, SortExprType>,
+        HashMap<String, (HashMap<String, CustomColType>, HashMap<String, SortExprType>)>,
     ) {
         if depth > 16 {
-            return (Vec::new(), Vec::new(), HashMap::new());
+            return (Vec::new(), Vec::new(), HashMap::new(), HashMap::new());
         }
         let mut local_cte_types = parent_local_ctes.clone();
         for cte in &stmt.ctes {
@@ -48941,7 +49003,7 @@ fn infer_select_sort_types(
             pos.clear();
             proj_names.clear();
         }
-        (pos, proj_names, out_map)
+        (pos, proj_names, out_map, local_cte_types)
     }
 
     #[allow(clippy::type_complexity)]
@@ -48955,15 +49017,9 @@ fn infer_select_sort_types(
         >,
         depth: usize,
     ) -> (Vec<Option<SortExprType>>, HashMap<String, SortExprType>) {
-        let (mut pos, proj_names, mut out_map) =
+        let (mut pos, proj_names, mut out_map, local_cte_types) =
             infer_single(db, stmt, ctes, parent_local_ctes, depth);
         if !stmt.set_ops.is_empty() {
-            let mut local_cte_types = parent_local_ctes.clone();
-            for cte in &stmt.ctes {
-                let ct = infer_select_subscript_types(db, &cte.query, ctes, depth + 1);
-                let st = infer_inner(db, &cte.query, ctes, &local_cte_types, depth + 1).1;
-                local_cte_types.insert(cte.name.to_ascii_lowercase(), (ct, st));
-            }
             for (_, right_sel) in &stmt.set_ops {
                 let (r_pos, r_map) =
                     infer_inner(db, right_sel, ctes, &local_cte_types, depth + 1);
@@ -53094,7 +53150,8 @@ fn eval_agg_expr(
                 }
                 // Post-aggregate scalar function wrapping aggregates or group columns (e.g. `IF(COUNT(*) > 1, ...)`, `COALESCE(SUM(x), 0)`, `ROUND(AVG(x), 2)`)
                 let up_name = name.to_ascii_uppercase();
-                if !join_exact_int_agg_legacy() && matches!(up_name.as_str(), "GREATEST" | "LEAST")
+                if !ctx_join_exact_int_agg_legacy(ctx)
+                    && matches!(up_name.as_str(), "GREATEST" | "LEAST")
                 {
                     let st = infer_sort_expr_type(expr, ctx);
                     if is_wide_sort_type(st.as_ref()) {
@@ -57322,6 +57379,7 @@ fn try_custom_table_fast_agg(
         let hav_ctx = EvalContext {
             normalize_otel_trace_id: false,
             extras: hav_extras,
+            join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
             ..EvalContext::default()
         };
         let mut synth = BTreeMap::new();
@@ -57402,6 +57460,7 @@ fn try_custom_table_fast_agg(
         let proj_ctx = EvalContext {
             normalize_otel_trace_id: false,
             extras: proj_extras,
+            join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
             ..EvalContext::default()
         };
         let g_names: Vec<String> = (0..group_keys.len()).map(|i| format!("__fg_{i}")).collect();
@@ -58303,6 +58362,7 @@ fn try_custom_table_bm25_topk(
         db: ctx.db.clone(),
         active_role: ctx.active_role.clone(),
         extras: Some(Box::new(local_extras)),
+        join_exact_int_agg_legacy: ctx.join_exact_int_agg_legacy,
     };
 
     let default_cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
@@ -105981,6 +106041,169 @@ mod tests {
             run_sum()
         };
         assert_eq!(migration, legacy_sum, "migration outside Raft keeps legacy f64");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Parallel span scans and scoped pool workers inherit the caller's `LEVEL_JOIN_EXACT_INT_AGG`
+    /// apply level, so `GREATEST`/`LEAST` inside a multi-segment parallel `spans` `WHERE` clause
+    /// (and direct `morsel::run_scoped_map` / `EvalContext` evaluation on worker threads) matches
+    /// level-1 `compare_json_total` semantics during level-1 / unstamped / migration apply and
+    /// switches to exact wide-integer ordering at level 2 and on direct queries.
+    #[test]
+    fn join_exact_int_agg_greatest_least_pool_worker_follows_entry_apply_level() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_JOIN_EXACT_INT_AGG};
+        let dir = test_temp_dir("apply_level_greatest_least_pool_worker");
+        let mut cfg = DbConfig::new(&dir);
+        cfg.enable_query_cache = false;
+        let db = TrajectDb::open(cfg).unwrap();
+
+        // Flush 6 distinct columnar segments so `parallel_decode_segments_fast_rows` dispatches
+        // the `WHERE` predicate onto `morsel::run_scoped_map` pool workers (`worker_count = 6`).
+        const SEGS: usize = 6;
+        const PER_SEG: usize = 25;
+        let total_spans = SEGS * PER_SEG;
+        for seg in 0..SEGS {
+            let mut batch = Vec::with_capacity(PER_SEG);
+            for i in 0..PER_SEG {
+                let tid = TraceId::new_random();
+                let sid = SpanId::new_random();
+                let ts = 1_700_000_000_000_000_000u64 + ((seg * PER_SEG + i) as u64) * 1_000;
+                let raw = format!(
+                    r#"{{"trace_id":"{}","span_id":"{}","name":"0_seg{seg}_row{i}","kind":"INTERNAL","status":"OK","start_ns":{ts},"end_ns":{},"attributes":{{"big":"10000000000000000000","small":"9999999999999999999"}}}}"#,
+                    tid.to_hex(),
+                    sid.to_hex(),
+                    ts + 500,
+                );
+                batch.push(Span::from_json(&crate::codec::json::parse(&raw).unwrap()).unwrap());
+            }
+            db.ingest_spans(batch).unwrap();
+            db.flush().unwrap();
+        }
+        assert!(
+            db.inner.read().unwrap().columnar.segments.len() >= SEGS,
+            "expected at least {SEGS} flushed span segments for parallel worker scan"
+        );
+
+        // Non-constant `CAST(CASE WHEN start_ns = 0 THEN 0 ELSE NULL END AS UInt64)` cannot be
+        // constant-folded, triggers wide sort-type inference (`WideWithUnknown`), and evaluates to
+        // NULL on every span so the remaining decimal-string attributes compare:
+        // - Legacy (`compare_json_total`, lexicographic): GREATEST = `"999..."`, LEAST = `"100..."`.
+        // - Level 2 / direct (`compare_wide_int_json`, numeric): GREATEST = `"100..."`, LEAST = `"999..."`.
+        let greatest_legacy_sql = "SELECT span_id FROM spans WHERE \
+            GREATEST(CAST(CASE WHEN start_ns = 0 THEN 0 ELSE NULL END AS UInt64), \
+                     attributes->'big', attributes->'small') \
+            = '9999999999999999999'";
+        let least_legacy_sql = "SELECT span_id FROM spans WHERE \
+            LEAST(CAST(CASE WHEN start_ns = 0 THEN 0 ELSE NULL END AS UInt64), \
+                  attributes->'big', attributes->'small') \
+            = '10000000000000000000'";
+
+        let run_pair = || -> (usize, usize) {
+            let g = db.query(greatest_legacy_sql).unwrap().rows.len();
+            let l = db.query(least_legacy_sql).unwrap().rows.len();
+            (g, l)
+        };
+
+        // Direct pool-worker check with `EvalContext::default()` (proves `morsel::run_scoped_map`
+        // forwards `join_exact_int_agg_legacy` even without caller-cached `EvalContext` flags).
+        let greatest_expr = Expr::Function {
+            name: "GREATEST".into(),
+            args: vec![
+                Expr::Cast {
+                    expr: Box::new(Expr::Literal(Literal::Null)),
+                    target_type: "UInt64".into(),
+                },
+                Expr::Column("big".into()),
+                Expr::Column("small".into()),
+            ],
+        };
+        let mut wide_row = RowMap::new();
+        wide_row.insert("big".into(), JsonValue::String("10000000000000000000".into()));
+        wide_row.insert("small".into(), JsonValue::String("9999999999999999999".into()));
+        let default_ctx = EvalContext::default();
+        let eval_on_pool = || -> Vec<(bool, JsonValue)> {
+            crate::query::morsel::run_scoped_map(4, 32, |_| {
+                (
+                    join_exact_int_agg_legacy(),
+                    eval_expr(&greatest_expr, &wide_row, &default_ctx),
+                )
+            })
+        };
+
+        // 1. Unstamped Raft entry -> legacy on parallel span scan AND pool workers.
+        let (ug, ul) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 41, || {
+                let pool_vals = eval_on_pool();
+                assert!(
+                    pool_vals.iter().all(|(leg, v)| *leg && v == &JsonValue::String("9999999999999999999".into())),
+                    "unstamped pool workers must keep legacy GREATEST: {pool_vals:?}"
+                );
+                run_pair()
+            });
+        assert_eq!((ug, ul), (total_spans, total_spans), "unstamped Raft entry keeps legacy GREATEST/LEAST");
+
+        // 2. Apply level 1 -> legacy on parallel span scan, pool workers, AND `std::thread::scope`.
+        let (l1g, l1l) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+                let _level = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG - 1);
+                let pool_vals = eval_on_pool();
+                assert!(
+                    pool_vals.iter().all(|(leg, v)| *leg && v == &JsonValue::String("9999999999999999999".into())),
+                    "level-1 pool workers must keep legacy GREATEST: {pool_vals:?}"
+                );
+                // Also verify explicit `EvalContext` capture holds across raw `std::thread::scope`.
+                let captured_ctx = EvalContext {
+                    join_exact_int_agg_legacy: Some(join_exact_int_agg_legacy()),
+                    ..EvalContext::default()
+                };
+                let scoped_val = std::thread::scope(|s| {
+                    s.spawn(|| eval_expr(&greatest_expr, &wide_row, &captured_ctx))
+                        .join()
+                        .unwrap()
+                });
+                assert_eq!(
+                    scoped_val,
+                    JsonValue::String("9999999999999999999".into()),
+                    "captured EvalContext keeps level-1 legacy GREATEST across std::thread::scope"
+                );
+                run_pair()
+            });
+        assert_eq!((l1g, l1l), (total_spans, total_spans), "apply level 1 keeps legacy GREATEST/LEAST");
+
+        // 3. Migration outside Raft -> legacy on parallel span scan and pool workers.
+        let (mg, ml) = {
+            let _mig = crate::engine::ReplicatedApplyGuard::enter(0);
+            let pool_vals = eval_on_pool();
+            assert!(
+                pool_vals.iter().all(|(leg, v)| *leg && v == &JsonValue::String("9999999999999999999".into())),
+                "migration pool workers must keep legacy GREATEST: {pool_vals:?}"
+            );
+            run_pair()
+        };
+        assert_eq!((mg, ml), (total_spans, total_spans), "migration keeps legacy GREATEST/LEAST");
+
+        // 4. Apply level 2 -> exact wide-integer comparison on parallel span scan and pool workers.
+        let (l2g, l2l) =
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 43, || {
+                let _level = ApplyLevelScope::enter(LEVEL_JOIN_EXACT_INT_AGG);
+                let pool_vals = eval_on_pool();
+                assert!(
+                    pool_vals.iter().all(|(leg, v)| !*leg && v == &JsonValue::String("10000000000000000000".into())),
+                    "level-2 pool workers must use exact wide-integer GREATEST: {pool_vals:?}"
+                );
+                run_pair()
+            });
+        assert_eq!((l2g, l2l), (0, 0), "apply level 2 uses exact wide-integer GREATEST/LEAST");
+
+        // 5. Direct statement after level-1 runs -> exact wide-integer (proves zero worker TLS leak).
+        let direct_pool = eval_on_pool();
+        assert!(
+            direct_pool.iter().all(|(leg, v)| !*leg && v == &JsonValue::String("10000000000000000000".into())),
+            "direct pool workers must not leak prior level-1 state: {direct_pool:?}"
+        );
+        assert_eq!(run_pair(), (0, 0), "direct statement uses exact wide-integer GREATEST/LEAST");
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
