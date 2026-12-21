@@ -1884,6 +1884,14 @@ fn extended_v3_wal_format_flushes_sst_for_rollback_fails_closed_on_dev_v3_decode
     assert_eq!(sst_exps, vec!["exp-bob-linked", "exp-shared-unlinked"]);
     drop(sst_only);
 
+    // Read-only open over retained extended V3 WAL must succeed without flushing to disk and
+    // observe every extended erasure.
+    let mut ro_cfg = DbConfig::new(&dir.data);
+    ro_cfg.read_only = true;
+    let ro_db = TrajectDb::open(ro_cfg)?;
+    assert_alice_gone_and_bob_intact(&ro_db, alice_tid, bob_tid)?;
+    drop(ro_db);
+
     // Force WAL archive rotation + tape-ledger backfill over the archived extended V3 purge.
     let db = dir.open()?;
     db.ingest_span(make_span(TraceId::new_random(), SpanId::new_random(), "bob", "archive-trigger"))?;

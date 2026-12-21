@@ -4831,7 +4831,6 @@ impl TrajectDb {
                         purge.include_trace_linked && purge.plan.is_some() && !uid.is_empty();
                     let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
                     let mut ext_to_apply = Vec::new();
-                    let mut has_checkpoint_ext = false;
                     if !ext_tombstones.is_empty() {
                         merkle_purge::queue_extended_blobs_for_keys(
                             &eval_lsm,
@@ -4841,7 +4840,6 @@ impl TrajectDb {
                         )?;
                         for (k, v) in ext_tombstones {
                             if !eval_latest_writes.get(&k).is_some_and(|&lsn| lsn > entry.lsn) {
-                                has_checkpoint_ext |= k.starts_with("4:");
                                 ext_to_apply.push((k, v));
                             }
                         }
@@ -4892,14 +4890,15 @@ impl TrajectDb {
                         latest_write_lsn: &eval_latest_writes,
                         purge_lsn: entry.lsn,
                     };
-                    if !ext_to_apply.is_empty() {
+                    let had_ext = !ext_to_apply.is_empty();
+                    if had_ext {
                         eval_lsm.apply_purge(ext_to_apply)?;
-                        if has_checkpoint_ext {
-                            eval_lsm.flush()?;
-                        }
                     }
                     let purged_scores =
                         purge.replay(&mut eval_lsm, &purge_target, Some(&positions), false)?;
+                    if !read_only && had_ext {
+                        eval_lsm.flush()?;
+                    }
                     // The user purge record carries the linked score keys. Retract them from
                     // score MVs, gated like `EvalDelete` replay, to close the crash window
                     // before the live retraction.
@@ -4927,7 +4926,6 @@ impl TrajectDb {
                         };
                         let ext_tombstones = std::mem::take(&mut purge.ext_tombstones);
                         let mut ext_to_apply = Vec::new();
-                        let mut has_checkpoint_ext = false;
                         if !ext_tombstones.is_empty() {
                             merkle_purge::queue_extended_blobs_for_keys(
                                 &eval_lsm,
@@ -4937,7 +4935,6 @@ impl TrajectDb {
                             )?;
                             for (k, v) in ext_tombstones {
                                 if !eval_latest_writes.get(&k).is_some_and(|&lsn| lsn > entry.lsn) {
-                                    has_checkpoint_ext |= k.starts_with("4:");
                                     ext_to_apply.push((k, v));
                                 }
                             }
@@ -4979,14 +4976,15 @@ impl TrajectDb {
                             latest_write_lsn: &eval_latest_writes,
                             purge_lsn: entry.lsn,
                         };
-                        if !ext_to_apply.is_empty() {
+                        let had_ext = !ext_to_apply.is_empty();
+                        if had_ext {
                             eval_lsm.apply_purge(ext_to_apply)?;
-                            if has_checkpoint_ext {
-                                eval_lsm.flush()?;
-                            }
                         }
                         let purged_scores =
                             purge.replay(&mut eval_lsm, &purge_target, Some(&positions), false)?;
+                        if !read_only && had_ext {
+                            eval_lsm.flush()?;
+                        }
                         // Close the crash window between the purge WAL record and the live
                         // score-MV retraction, gated like `EvalDelete` replay (`TRA-310`).
                         if has_mvs_at_open && entry.lsn > mv_watermark_lsn {
@@ -5020,7 +5018,7 @@ impl TrajectDb {
                         }
                         if !filtered.is_empty() {
                             eval_lsm.apply_purge(filtered)?;
-                            if has_checkpoint_ext {
+                            if !read_only && has_checkpoint_ext {
                                 eval_lsm.flush()?;
                             }
                         }
@@ -20657,14 +20655,17 @@ impl TrajectDb {
                         )?;
                         db.span_memtable.retain_active(|s| !span_target.matches(s));
                         db.columnar.purge_user_during_replay_at_lsn(uid, wal_lsn)?;
-                        if !ext_tombstones.is_empty() {
+                        let had_ext = !ext_tombstones.is_empty();
+                        if had_ext {
                             db.eval_lsm.apply_purge(ext_tombstones)?;
-                            db.eval_lsm.flush()?;
                         }
                         // A leader logs linked score keys inside this record instead of
                         // separate `EvalDelete` records.
                         if !purge.replay(&mut db.eval_lsm, &target, None, false)?.is_empty() {
                             deleted_scores = true;
+                        }
+                        if had_ext {
+                            db.eval_lsm.flush()?;
                         }
                         applied += 1;
                     }
@@ -20716,11 +20717,14 @@ impl TrajectDb {
                         db.span_memtable
                             .retain_active_for_traces(&tset, |s| s.trace_id != tid);
                         db.columnar.purge_trace_during_replay_at_lsn(tid, wal_lsn)?;
-                        if !ext_tombstones.is_empty() {
+                        let had_ext = !ext_tombstones.is_empty();
+                        if had_ext {
                             db.eval_lsm.apply_purge(ext_tombstones)?;
-                            db.eval_lsm.flush()?;
                         }
                         purge.replay(&mut db.eval_lsm, &target, None, false)?;
+                        if had_ext {
+                            db.eval_lsm.flush()?;
+                        }
                         deleted_scores = true;
                         applied += 1;
                     }
@@ -44459,7 +44463,9 @@ mod tests {
 
     /// Stateless post-commit failure recovery: injecting a failure AFTER the remote S3 span
     /// rewrite and WAL commit must still erase plans, dataset items, sensor frames, remote-span
-    /// checkpoints, and Merkle blobs on BOTH reopen and in-process retry, leaving Bob intact.
+    /// checkpoints, and Merkle blobs on in-process retry (leaving Bob intact), while reopening a
+    /// fresh stateless S3 instance (which allocates a fresh ephemeral local scratch directory)
+    /// preserves the committed remote S3 span erasure with Bob's remote spans intact.
     #[test]
     fn stateless_s3_post_remote_rewrite_failure_recovers_on_reopen_and_retry() -> Result<()> {
         use crate::model::eval::{DatasetItem, ReplayCheckpoint};
@@ -44637,7 +44643,7 @@ mod tests {
     /// unreadable), and (2) dropping/reopening the follower between the `DatasetSnapshot` page
     /// and the `GdprPurgeUser` page preserves the exact same state.
     #[test]
-    fn follower_v4_purge_survives_fault_retry_and_restart_between_pages() -> Result<()> {
+    fn follower_extended_v3_purge_survives_fault_retry_and_restart_between_pages() -> Result<()> {
         use crate::model::eval::{DatasetItem, ReplayCheckpoint};
         use crate::robotics::SensorFrame;
 
@@ -44686,16 +44692,16 @@ mod tests {
                 .write()
                 .unwrap()
                 .merkle
-                .intern_blob(b"ALICE_V4_FOLLOWER_BLOB")?;
+                .intern_blob(b"ALICE_EXT_V3_FOLLOWER_BLOB")?;
             let mut frame = SensorFrame::from_json(&crate::codec::json::parse(&format!(
-                r#"{{"frame_id":"f-v4","embodiment_id":"arm-1","episode_id":"ep-v4",
-                    "trace_id":"{}","step_index":0,"timestamp_ns":{now},"task_instruction":"v4"}}"#,
+                r#"{{"frame_id":"f-ext-v3","embodiment_id":"arm-1","episode_id":"ep-ext-v3",
+                    "trace_id":"{}","step_index":0,"timestamp_ns":{now},"task_instruction":"ext-v3"}}"#,
                 tid.to_hex()
             ))?)?;
             frame.modal_blob_refs.insert("rgb".into(), blob);
             leader.put_sensor_frame(frame)?;
             let cp = ReplayCheckpoint {
-                checkpoint_id: "cp-v4-future".into(),
+                checkpoint_id: "cp-ext-v3-future".into(),
                 trace_id: tid,
                 span_id: sid,
                 step_index: 0,
@@ -44716,8 +44722,8 @@ mod tests {
                 .write()
                 .unwrap()
                 .merkle
-                .intern_blob(b"ALICE_V4_FOLLOWER_BLOB")?;
-            assert_eq!(follower.read_multimodal_blob(f_blob)?, b"ALICE_V4_FOLLOWER_BLOB");
+                .intern_blob(b"ALICE_EXT_V3_FOLLOWER_BLOB")?;
+            assert_eq!(follower.read_multimodal_blob(f_blob)?, b"ALICE_EXT_V3_FOLLOWER_BLOB");
 
             let before = leader.wal_last_lsn();
             leader.delete_user_data("alice")?;
