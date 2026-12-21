@@ -2662,8 +2662,9 @@ impl EvalLsmStore {
     /// Each SST and the memtable contribute at most `max_keys` keys, or fewer once
     /// `max_source_bytes` of key and payload has been read from that source. A source cut short
     /// ends the page at the last key read from it, so every key in the page was merged from
-    /// every revision any source holds. Sources merge in the order and with the tie rule of
-    /// [`Self::merged_prefix`], so the pages of one unchanged store list exactly its entries.
+    /// every revision any source holds. Sources merge with the exact LWW and newest-source tie
+    /// rule of [`Self::merged_prefix`] (newest SST wins equal-`version_ns` ties, and memtable
+    /// beats all SSTs), so the pages of one unchanged store list exactly its entries.
     fn merged_prefix_page(
         &self,
         full_prefix: &str,
@@ -2673,23 +2674,39 @@ impl EvalLsmStore {
     ) -> Result<(Vec<(String, LsmEntry)>, bool)> {
         let max_keys = max_keys.max(1);
         let max_source_bytes = max_source_bytes.max(1);
-        let mut merged: BTreeMap<String, LsmEntry> = BTreeMap::new();
+        // Track `(entry, source_rank)` where SSTs carry their index in `self.ssts` (oldest = 0,
+        // newest = `self.ssts.len() - 1`) and the active memtable carries `usize::MAX`. This lets
+        // us visit SSTs in `min_key` order for zero-I/O disjoint-SST early-stop while still
+        // breaking equal-`version_ns` ties identically to `merged_prefix`, `get_exact_revision`,
+        // and compaction's `HeapItem` (newest SST wins, memtable beats all SSTs).
+        let mut merged: BTreeMap<String, (LsmEntry, usize)> = BTreeMap::new();
         // Smallest last key over the sources that were cut short.
         let mut bound: Option<String> = None;
-        let merge = |merged: &mut BTreeMap<String, LsmEntry>, k: String, entry: LsmEntry| {
+        let merge = |merged: &mut BTreeMap<String, (LsmEntry, usize)>,
+                     k: String,
+                     entry: LsmEntry,
+                     source_rank: usize| {
             match merged.get(&k) {
-                Some(curr) if curr.version_ns > entry.version_ns => {}
+                Some((curr, curr_rank))
+                    if curr.version_ns > entry.version_ns
+                        || (curr.version_ns == entry.version_ns && *curr_rank > source_rank) => {}
                 _ => {
-                    merged.insert(k, entry);
+                    merged.insert(k, (entry, source_rank));
                 }
             }
         };
         let after = |k: &str| start_after.is_none_or(|a| k > a);
 
-        // Visit SSTs ordered by `min_key` so the earliest overlapping SST establishes the tightest
-        // `bound` first and later SSTs with `min_key > bound` are skipped with zero I/O.
+        // Visit SSTs ordered by `min_key` (breaking ties by oldest-to-newest `sst_idx`) so the
+        // earliest overlapping SST establishes the tightest `bound` first and later SSTs with
+        // `min_key > bound` are skipped with zero I/O.
         let mut sst_order: Vec<usize> = (0..self.ssts.len()).collect();
-        sst_order.sort_by(|&a, &b| self.ssts[a].min_key.cmp(&self.ssts[b].min_key));
+        sst_order.sort_by(|&a, &b| {
+            self.ssts[a]
+                .min_key
+                .cmp(&self.ssts[b].min_key)
+                .then_with(|| a.cmp(&b))
+        });
         let mut merged_bytes = 0usize;
         for sst_idx in sst_order {
             let sst = &self.ssts[sst_idx];
@@ -2775,7 +2792,7 @@ impl EvalLsmStore {
                         bytes = bytes.saturating_add(entry_bytes);
                         merged_bytes = merged_bytes.saturating_add(entry_bytes);
                         last = Some(k.clone());
-                        merge(&mut merged, k, entry);
+                        merge(&mut merged, k, entry, sst_idx);
                         Ok(true)
                     }
                 },
@@ -2812,7 +2829,7 @@ impl EvalLsmStore {
             #[cfg(test)]
             add_snapshot_scan_bytes_read(k.len() + entry.payload.len());
             last = Some(k.clone());
-            merge(&mut merged, k.clone(), entry.clone());
+            merge(&mut merged, k.clone(), entry.clone(), usize::MAX);
         }
         if cut
             && let Some(last) = last
@@ -2826,8 +2843,9 @@ impl EvalLsmStore {
             Some(b) => merged
                 .into_iter()
                 .take_while(|(k, _)| k.as_str() <= b.as_str())
+                .map(|(k, (e, _))| (k, e))
                 .collect(),
-            None => merged.into_iter().collect(),
+            None => merged.into_iter().map(|(k, (e, _))| (k, e)).collect(),
         };
         if page.len() > max_keys {
             page.truncate(max_keys);
@@ -7354,6 +7372,8 @@ fn decode_legacy_sst(sst: &SstMeta, data: &[u8]) -> Result<Vec<(String, LsmEntry
         return Err(DbError::Corruption("truncated SST body".into()));
     }
     let raw = lz4::decompress(&data[body_len_off + 4..body_end])?;
+    #[cfg(test)]
+    add_snapshot_scan_bytes_read(raw.len());
     decode_entries_raw(&raw)
 }
 
@@ -13146,6 +13166,130 @@ mod tests {
         drop(lsm_dirty);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_dirty);
+    }
+
+    #[test]
+    fn merged_prefix_page_equal_version_ns_resolves_to_newest_sst() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_merged_prefix_page_tie_{}_{}",
+            std::process::id(),
+            crate::model::ids::now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut lsm = EvalLsmStore::open(dir.join("eval_lsm"), 64 * 1024 * 1024).unwrap();
+        let prefix = EvalLsmStore::composite_key(LsmNamespace::UserTable, "");
+
+        // Older SST (sst_idx = 0) has a LARGER min_key ("ut:ut_k") than the newer SST below.
+        lsm.put_raw(LsmNamespace::UserTable, "ut_k", 500, b"stale_k".to_vec())
+            .unwrap();
+        lsm.put_raw(LsmNamespace::UserTable, "ut_del", 600, b"alive_del".to_vec())
+            .unwrap();
+        lsm.put_raw(LsmNamespace::UserTable, "ut_z", 500, b"val_z".to_vec())
+            .unwrap();
+        lsm.flush().unwrap();
+
+        // Newer SST (sst_idx = 1) has a SMALLER min_key ("ut:ut_a") and overwrites "ut_k" +
+        // tombstones "ut_del" at the EXACT SAME version_ns as SST 0.
+        lsm.put_raw(LsmNamespace::UserTable, "ut_a", 500, b"val_a".to_vec())
+            .unwrap();
+        lsm.put_raw(LsmNamespace::UserTable, "ut_k", 500, b"fresh_k".to_vec())
+            .unwrap();
+        lsm.delete_raw(LsmNamespace::UserTable, "ut_del", 600)
+            .unwrap();
+        lsm.flush().unwrap();
+
+        // Confirm SST 1 indeed has min_key < SST 0 min_key (the exact order that previously
+        // caused min_key sorting to overwrite newer SST entries with older SST entries).
+        assert_eq!(lsm.ssts.len(), 2);
+        assert!(
+            lsm.ssts[1].min_key < lsm.ssts[0].min_key,
+            "expected newer SST min_key ({}) < older SST min_key ({})",
+            lsm.ssts[1].min_key,
+            lsm.ssts[0].min_key
+        );
+
+        let expected = lsm.merged_prefix(prefix.clone(), None).unwrap();
+        assert_eq!(
+            expected.get(&format!("{prefix}ut_k")).unwrap().payload,
+            b"fresh_k"
+        );
+        assert!(
+            expected.get(&format!("{prefix}ut_del")).unwrap().deleted,
+            "newer SST tombstone must win equal-version_ns tie"
+        );
+
+        // Verify both full-page and 1-key-per-page / 1-byte-budget scans match `merged_prefix`
+        // and `get_exact_revision` identically (no stale revisions, no resurrected tombstones).
+        for &(max_keys, max_bytes) in &[(64usize, 64 * 1024usize), (1, 64 * 1024), (64, 1)] {
+            let mut collected: BTreeMap<String, LsmEntry> = BTreeMap::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let (page, more) = lsm
+                    .merged_prefix_page(&prefix, cursor.as_deref(), max_keys, max_bytes)
+                    .unwrap();
+                let last_k = page.last().map(|(k, _)| k.clone());
+                for (k, e) in page {
+                    collected.insert(k, e);
+                }
+                if !more {
+                    break;
+                }
+                cursor = last_k;
+            }
+            assert_eq!(
+                collected.len(),
+                expected.len(),
+                "page size ({max_keys}, {max_bytes}) key count mismatch"
+            );
+            for (k, exp) in &expected {
+                let got = collected.get(k).expect("missing key in paged scan");
+                assert_eq!(got.version_ns, exp.version_ns, "version_ns mismatch for {k}");
+                assert_eq!(got.deleted, exp.deleted, "deleted mismatch for {k}");
+                assert_eq!(got.payload, exp.payload, "payload mismatch for {k}");
+            }
+        }
+
+        // Verify snapshot page API also matches: "ut_k" has "fresh_k" and "ut_del" is deleted.
+        let (snap_rows, next) = lsm
+            .scan_keyed_snapshot_namespace_page(LsmNamespace::UserTable, None, 64, 64 * 1024)
+            .unwrap();
+        assert!(next.is_none());
+        let snap_map: BTreeMap<String, Option<Vec<u8>>> = snap_rows
+            .into_iter()
+            .map(|r| (r.key, r.payload))
+            .collect();
+        assert_eq!(
+            snap_map.get("ut_k").and_then(|p| p.as_deref()),
+            Some(b"fresh_k".as_slice())
+        );
+        assert_eq!(
+            snap_map.get("ut_del"),
+            Some(&None),
+            "deleted key must not be resurrected by older SST on equal version_ns"
+        );
+
+        // Equal version_ns in active memtable must also beat all SSTs.
+        lsm.put_raw(LsmNamespace::UserTable, "ut_k", 500, b"mem_k".to_vec())
+            .unwrap();
+        let (page_mem, more_mem) = lsm
+            .merged_prefix_page(&prefix, None, 64, 64 * 1024)
+            .unwrap();
+        assert!(!more_mem);
+        let mem_k = page_mem
+            .into_iter()
+            .find(|(k, _)| k == &format!("{prefix}ut_k"))
+            .expect("ut_k present");
+        assert_eq!(mem_k.1.payload, b"mem_k");
+        assert_eq!(
+            lsm.get_exact_revision(LsmNamespace::UserTable, "ut_k")
+                .unwrap()
+                .unwrap()
+                .payload,
+            b"mem_k"
+        );
+
+        drop(lsm);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
