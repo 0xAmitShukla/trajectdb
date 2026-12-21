@@ -11,6 +11,8 @@ mod adversarial_fuzz;
 mod ci_required_gate;
 #[path = "concurrency_stress.rs"]
 mod concurrency_stress;
+#[path = "e2e_alerts_cdc_atql_pgwire_pricing.rs"]
+mod e2e_alerts_cdc_atql_pgwire_pricing;
 #[cfg(unix)]
 #[path = "e2e_http_scale_admission.rs"]
 mod e2e_http_scale_admission;
