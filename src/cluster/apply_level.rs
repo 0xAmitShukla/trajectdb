@@ -115,9 +115,11 @@ pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
 
 /// First level at which Multi-Raft apply enforces source-table `SELECT` grants, ownership,
 /// source-table identity, and row policies on dictionary lookup functions (`dictGet*`, `dictHas`)
-/// inside replicated DML/DDL. Below it, replicated apply keeps the earlier permissive lookup
-/// behavior so mixed-version level-1 replicas never diverge, while leaders of this build refuse
-/// unauthorized or row-policy-scoped dictionary reads before proposing to the Raft log.
+/// inside replicated DML/DDL, and stops swallowing `NotFound` for non-default database
+/// `DROP DICTIONARY` statements on `ExecuteDdl` replay. Below it, replicated apply keeps the
+/// earlier level-1 behavior so mixed-version replicas never diverge or halt on older log entries,
+/// while leaders of this build refuse unauthorized or row-policy-scoped dictionary reads before
+/// proposing to the Raft log.
 pub const LEVEL_DICTIONARY_READ_ACCESS_CONTROL: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement

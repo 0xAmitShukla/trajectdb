@@ -5929,10 +5929,20 @@ fn is_idempotent_ddl_replay_applied_stmt(
                 })
         }
         Statement::DropDictionary { name, .. } => {
+            let is_not_found = matches!(err, DbError::NotFound(_))
+                || err_low.contains("not found")
+                || err_low.contains("does not exist");
             let Some(bare_name) = resolve_default_dict_name(&name, "default") else {
-                return false;
+                // Below LEVEL_DICTIONARY_READ_ACCESS_CONTROL (level-1 / dev parity),
+                // ExecuteDdl swallows NotFound for any DROP DICTIONARY — including
+                // non-default database qualifiers — so entries committed by an older/dev
+                // leader never halt apply. At or above LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+                // non-default qualifiers are not default-DB dictionary replays.
+                return crate::cluster::apply_level::current_apply_level()
+                    < crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL
+                    && is_not_found;
             };
-            let is_missing_or_denied = matches!(err, DbError::NotFound(_))
+            let is_missing_or_denied = is_not_found
                 || (matches!(err, DbError::PermissionDenied(_))
                     && !err_low.contains("unknown role")
                     && !err_low.contains("unknown caller_role"));
@@ -39591,8 +39601,14 @@ mod routed_replication_tests {
             assert_eq!(res.rows.len(), 1);
             let unauth = ldb.query_as_role("ALTER TABLE t REMOVE TTL", Some("ro_user"));
             assert!(
-                !matches!(unauth, Err(DbError::Unavailable { .. })),
-                "unauthorized ALTER TABLE on fault-latched node must fail with auth error, not 503: {unauth:?}"
+                matches!(
+                    unauth,
+                    Err(DbError::PermissionDenied(_)) | Err(DbError::InvalidArgument(_))
+                ) && unauth
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| e.to_string().to_ascii_lowercase().contains("permission denied")),
+                "unauthorized ALTER TABLE on fault-latched node must fail with permission denied, not 503 or Ok: {unauth:?}"
             );
         }
 
@@ -39655,6 +39671,183 @@ mod routed_replication_tests {
             assert_eq!(st.last_applied, 0, "503 on `{sql}` must halt before entry 1");
             assert!(st.last_apply_error.is_some(), "503 on `{sql}` must record last_apply_error");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_ddl_non_default_drop_dictionary_not_found_level_gating() {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_UNSTAMPED, ApplyLevelScope, LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+        };
+
+        let dir = temp_dir("exec_ddl_non_default_drop_dict_level_gate");
+        let db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("unit_db"))).unwrap());
+        db.query(
+            "CREATE DICTIONARY existing_dict (id UInt64, v String DEFAULT '') \
+             PRIMARY KEY id SOURCE(INLINE()) LIFETIME(0) LAYOUT(HASHED())",
+        )
+        .unwrap();
+
+        let non_default_nf = DbError::NotFound("object 'analytics.missing_dict' not found".into());
+        let non_default_pd = DbError::PermissionDenied("permission denied".into());
+
+        // Unit-level classifier check under explicit apply levels.
+        {
+            let _lvl1 = ApplyLevelScope::enter(APPLY_LEVEL_UNSTAMPED);
+            assert!(
+                is_idempotent_ddl_replay_applied(
+                    &db,
+                    "DROP DICTIONARY analytics.missing_dict",
+                    &non_default_nf,
+                ),
+                "level-1 ExecuteDdl must keep dev parity and swallow NotFound for non-default DROP DICTIONARY"
+            );
+            assert!(
+                !is_idempotent_ddl_replay_applied(
+                    &db,
+                    "DROP DICTIONARY analytics.missing_dict",
+                    &non_default_pd,
+                ),
+                "level-1 ExecuteDdl must never swallow PermissionDenied for non-default DROP DICTIONARY"
+            );
+            assert!(
+                !is_idempotent_ddl_replay_applied(
+                    &db,
+                    "DROP DICTIONARY default.existing_dict",
+                    &non_default_pd,
+                ),
+                "existing default dictionary must never be swallowed as replay"
+            );
+        }
+        {
+            let _lvl2 = ApplyLevelScope::enter(LEVEL_DICTIONARY_READ_ACCESS_CONTROL);
+            assert!(
+                !is_idempotent_ddl_replay_applied(
+                    &db,
+                    "DROP DICTIONARY analytics.missing_dict",
+                    &non_default_nf,
+                ),
+                "at LEVEL_DICTIONARY_READ_ACCESS_CONTROL, non-default DROP DICTIONARY NotFound is not replay"
+            );
+        }
+
+        // End-to-end follower apply at level 1 (both unstamped legacy log entry and stamped level-1
+        // entry): must keep applying subsequent entries without halting.
+        for (label, unstamped) in [("unstamped", true), ("stamped_l1", false)] {
+            let sub = dir.join(label);
+            let fdb = Arc::new(TrajectDb::open(DbConfig::new(sub.join("db"))).unwrap());
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:1".to_string());
+            let follower = ShardRaftGroup::open(ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:2",
+                peers,
+                sub.join("raft"),
+                fdb.clone(),
+            ))
+            .unwrap();
+            let drop_cmd = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: "DROP DICTIONARY analytics.missing_dict".into(),
+                caller_role: None,
+            };
+            let drop_bytes = if unstamped {
+                drop_cmd.to_json().to_string().into_bytes()
+            } else {
+                drop_cmd.to_log_bytes(APPLY_LEVEL_UNSTAMPED)
+            };
+            let follow_cmd = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: "CREATE TABLE after_drop (id UInt64) ENGINE = MergeTree() ORDER BY id".into(),
+                caller_role: None,
+            };
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![
+                    RaftLogEntry {
+                        index: 1,
+                        term: 1,
+                        command: drop_bytes,
+                    },
+                    RaftLogEntry {
+                        index: 2,
+                        term: 1,
+                        command: follow_cmd.to_log_bytes(APPLY_LEVEL_UNSTAMPED),
+                    },
+                ],
+                leader_commit: 2,
+            };
+            let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success);
+            follower.apply_committed().unwrap();
+            let st = follower.status().unwrap();
+            assert_eq!(
+                st.last_applied, 2,
+                "{label}: level-1 ExecuteDdl DROP DICTIONARY analytics.missing_dict must not halt apply"
+            );
+            assert!(
+                st.last_apply_error.is_none(),
+                "{label}: unexpected apply error: {:?}",
+                st.last_apply_error
+            );
+            assert!(
+                fdb.custom_tables().describe_table("after_drop").is_ok(),
+                "{label}: entry following non-default DROP DICTIONARY must apply"
+            );
+        }
+
+        // End-to-end follower apply at LEVEL_DICTIONARY_READ_ACCESS_CONTROL: non-default
+        // DROP DICTIONARY NotFound is no longer swallowed and halts before entry 1.
+        {
+            let sub = dir.join("stamped_l2");
+            let fdb = Arc::new(TrajectDb::open(DbConfig::new(sub.join("db"))).unwrap());
+            let mut peers = HashMap::new();
+            peers.insert(1u64, "127.0.0.1:1".to_string());
+            let mut cfg = ShardRaftConfig::new(
+                0,
+                2,
+                "127.0.0.1:2",
+                peers,
+                sub.join("raft"),
+                fdb.clone(),
+            );
+            cfg.apply_level_max_override = Some(LEVEL_DICTIONARY_READ_ACCESS_CONTROL);
+            let follower = ShardRaftGroup::open(cfg).unwrap();
+            let drop_cmd = MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: "DROP DICTIONARY analytics.missing_dict".into(),
+                caller_role: None,
+            };
+            let ae = AppendEntriesReq {
+                term: 1,
+                leader_id: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries: vec![RaftLogEntry {
+                    index: 1,
+                    term: 1,
+                    command: drop_cmd.to_log_bytes(LEVEL_DICTIONARY_READ_ACCESS_CONTROL),
+                }],
+                leader_commit: 1,
+            };
+            let (resp, _) = follower.handle_append_entries_deferred(&ae).unwrap();
+            assert!(resp.success);
+            let _ = follower.apply_committed();
+            let st = follower.status().unwrap();
+            assert_eq!(
+                st.last_applied, 0,
+                "level-2 ExecuteDdl DROP DICTIONARY analytics.missing_dict must halt before entry 1"
+            );
+            assert!(
+                st.last_apply_error.is_some(),
+                "level-2 ExecuteDdl DROP DICTIONARY analytics.missing_dict must record last_apply_error"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 
