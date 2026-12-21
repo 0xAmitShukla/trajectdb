@@ -11560,16 +11560,28 @@ fn handle_vectors_search(
                 .ok()
                 .flatten()
                 .unwrap_or("ivf_not_attached");
-            HttpResponse::error_json(
-                503,
-                &format!(
-                    "IVF vector index unavailable ({reason}): require_index is \"ivf\", so the \
-                     search was not answered from HNSW. Build an IVF index, or attach one built \
-                     after the latest deletes, or omit require_index to accept the HNSW answer. \
-                     Do not attach a remote index again after it was detached for deletes: it \
-                     still holds the deleted vectors and can serve them"
-                ),
-            )
+            if db.is_stateless_s3() {
+                HttpResponse::error_json(
+                    503,
+                    &format!(
+                        "vector index unavailable ({reason}): stateless S3 nodes do not build an \
+                         in-memory HNSW index or run unbounded full-store scans on this endpoint. \
+                         Attach an IVF index built after the latest deletes, or run SQL \
+                         COSINE_DISTANCE(embedding, ...) for an exact scan."
+                    ),
+                )
+            } else {
+                HttpResponse::error_json(
+                    503,
+                    &format!(
+                        "IVF vector index unavailable ({reason}): require_index is \"ivf\", so the \
+                         search was not answered from HNSW. Build an IVF index, or attach one built \
+                         after the latest deletes, or omit require_index to accept the HNSW answer. \
+                         Do not attach a remote index again after it was detached for deletes: it \
+                         still holds the deleted vectors and can serve them"
+                    ),
+                )
+            }
         }
         Ok(Some(outcome)) => {
             let crate::engine::VectorSearchOutcome {
