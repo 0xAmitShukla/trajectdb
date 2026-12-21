@@ -1370,6 +1370,14 @@ impl GeoResidencyRegistry {
         Ok(())
     }
 
+    /// Return whether tenants without an explicit registered policy are denied by default.
+    pub fn default_deny_unregistered(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| g.default_deny_unregistered)
+            .unwrap_or(true)
+    }
+
     /// Insert or update a validated [`GeoResidencyPolicy`] and atomically persist `TGEO01`
     /// BEFORE swapping in-memory state (fail-closed on persistence errors).
     pub fn upsert_policy(&self, mut policy: GeoResidencyPolicy) -> Result<GeoResidencyPolicy> {
@@ -1448,7 +1456,7 @@ impl GeoResidencyRegistry {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_violation_inner(
+    pub(crate) fn record_violation_inner(
         &self,
         operation: GeoOperation,
         tenant_id: &str,
@@ -4198,6 +4206,10 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.drain_staged_locked(&mut st)
+    }
+
+    fn drain_staged_locked(&self, st: &mut WanStreamState) -> Result<usize> {
         let staged = match self.staged.lock() {
             Ok(mut q) => std::mem::take(&mut *q),
             Err(e) => std::mem::take(&mut *e.into_inner()),
@@ -4205,7 +4217,20 @@ impl WanReplicationStream {
         if staged.is_empty() {
             return Ok(0);
         }
-        self.enqueue_local_spans_locked(&mut st, &staged)
+        match self.enqueue_local_spans_locked(st, &staged) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                match self.staged.lock() {
+                    Ok(mut q) => {
+                        q.splice(0..0, staged);
+                    }
+                    Err(pe) => {
+                        pe.into_inner().splice(0..0, staged);
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     fn enqueue_local_spans_locked(&self, st: &mut WanStreamState, spans: &[Span]) -> Result<usize> {
@@ -4231,6 +4256,7 @@ impl WanReplicationStream {
             {
                 continue;
             }
+            let stored_ver = raw_span.lww_version();
             let mut span = raw_span.clone();
             if span.trace_id.is_zero() {
                 span.trace_id = TraceId::new_random();
@@ -4271,6 +4297,16 @@ impl WanReplicationStream {
                 &mut staged_stats,
                 &record,
             )?;
+            // Preserve the local storage `_version` so a later winning peer record always
+            // derives a strictly higher storage version even if the local client supplied a
+            // version ahead of the node's HLC clock.
+            let ckey = record.conflict_key();
+            if let Some(entry) = staged_conflicts.get_mut(&ckey) {
+                entry.local_db_version = entry
+                    .local_db_version
+                    .max(stored_ver)
+                    .min(i64::MAX as u64);
+            }
             next_lsn = next_lsn.saturating_add(1);
             if queue {
                 records.push(record);
@@ -4724,6 +4760,7 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.drain_staged_locked(&mut st)?;
         let lsn = st.next_local_lsn;
         let mut staged_hlc = st.hlc.clone();
         let hlc_ts = match explicit_hlc_ts_ns {
@@ -4816,6 +4853,7 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.drain_staged_locked(&mut st)?;
         let lsn = st.next_local_lsn;
         let mut staged_hlc = st.hlc.clone();
         let hlc_ts = match explicit_hlc_ts_ns {
@@ -5425,6 +5463,17 @@ impl WanReplicationStream {
                 "self-region TWAN01 replication frame rejected",
                 true,
             );
+            self.db.record_wan_residency_violations(
+                &header.source_region,
+                &self.local_region,
+                header.batch_seq,
+                &[(
+                    GeoOperation::Replicate,
+                    "_frame".into(),
+                    "self_region_loop".into(),
+                    "self-region TWAN01 replication frame rejected".into(),
+                )],
+            );
             return Err(DbError::PermissionDenied(format!(
                 "geo_residency_violation: TWAN01 frame source_region '{}' equals local_region '{}'",
                 header.source_region, self.local_region
@@ -5486,22 +5535,14 @@ impl WanReplicationStream {
         st.checkpoints
             .can_record_applied(&header.source_region, header.batch_seq)?;
 
-        // Stage ALL in-memory state mutations so any failure leaves `st` 100% untouched!
-        let mut staged_hlc = st.hlc.clone();
-        let mut staged_vc = st.vector_clock.clone();
-        let mut staged_conflicts: HashMap<ConflictKey, ResolvedEntry> = HashMap::new();
-        let mut staged_table_ops: Vec<StagedTableOp> = Vec::new();
-        let mut staged_stats = st.conflict_stats.clone();
-
-        let mut spans_to_ingest: Vec<Span> = Vec::new();
-        let mut applied_records = 0u64;
-        let mut conflicts_resolved = 0u64;
+        // Phase A: Validate every record's tenant scope, residency policy, and header/vector-clock
+        // bounds before acquiring the storage LWW import lock or mutating any state.
         let mut violations_blocked = 0u64;
-        let mut batch_vc = RegionVectorClock::new();
         let mut any_violation_audit = false;
-        let now_ns = now_unix_nanos();
+        let mut blocked_residency: Vec<(GeoOperation, String, String)> = Vec::new();
+        let mut fatal_violation: Option<(GeoOperation, String, RegionId, String, String)> = None;
 
-        let loop_res: Result<()> = (|| {
+        let validation_res: Result<()> = (|| {
             for rec in &records {
                 let rec_tenant = validate_tenant_id(&rec.tenant_id)?;
 
@@ -5510,51 +5551,76 @@ impl WanReplicationStream {
                     match extract_canonical_span_tenant(span) {
                         Ok(ref span_tenant) if span_tenant == &rec_tenant => {}
                         Ok(span_tenant) if span_tenant.is_empty() => {
+                            let reason = "inbound SpanUpsert missing tenant attribute scope".to_string();
                             self.registry.record_violation_inner(
                                 GeoOperation::Replicate,
                                 &rec_tenant,
                                 Some(header.source_region.clone()),
                                 &self.local_region,
                                 "inbound_span_tenant_missing",
-                                "inbound SpanUpsert missing tenant attribute scope",
+                                &reason,
                                 false,
                             );
                             any_violation_audit = true;
+                            fatal_violation = Some((
+                                GeoOperation::Replicate,
+                                rec_tenant.clone(),
+                                header.source_region.clone(),
+                                "inbound_span_tenant_missing".into(),
+                                reason,
+                            ));
                             return Err(DbError::PermissionDenied(format!(
                                 "geo_residency_violation: inbound SpanUpsert missing tenant scope for WAL record tenant '{}'",
                                 rec_tenant
                             )));
                         }
                         Ok(span_tenant) => {
+                            let reason = format!(
+                                "inbound SpanUpsert tenant '{}' mismatches WAL record tenant '{}'",
+                                span_tenant, rec_tenant
+                            );
                             self.registry.record_violation_inner(
                                 GeoOperation::Replicate,
                                 &rec_tenant,
                                 Some(header.source_region.clone()),
                                 &self.local_region,
                                 "inbound_span_tenant_mismatch",
-                                &format!(
-                                    "inbound SpanUpsert tenant '{}' mismatches WAL record tenant '{}'",
-                                    span_tenant, rec_tenant
-                                ),
+                                &reason,
                                 false,
                             );
                             any_violation_audit = true;
+                            fatal_violation = Some((
+                                GeoOperation::Replicate,
+                                rec_tenant.clone(),
+                                header.source_region.clone(),
+                                "inbound_span_tenant_mismatch".into(),
+                                reason,
+                            ));
                             return Err(DbError::PermissionDenied(format!(
                                 "geo_residency_violation: inbound SpanUpsert tenant '{}' does not match WAL record tenant '{}'",
                                 span_tenant, rec_tenant
                             )));
                         }
                         Err(e) => {
+                            let reason =
+                                format!("inbound SpanUpsert ambiguous tenant attributes: {e}");
                             self.registry.record_violation_inner(
                                 GeoOperation::Replicate,
                                 &rec_tenant,
                                 Some(header.source_region.clone()),
                                 &self.local_region,
                                 "inbound_span_tenant_ambiguous",
-                                &format!("inbound SpanUpsert ambiguous tenant attributes: {e}"),
+                                &reason,
                                 false,
                             );
                             any_violation_audit = true;
+                            fatal_violation = Some((
+                                GeoOperation::Replicate,
+                                rec_tenant.clone(),
+                                header.source_region.clone(),
+                                "inbound_span_tenant_ambiguous".into(),
+                                reason,
+                            ));
                             return Err(DbError::PermissionDenied(format!(
                                 "geo_residency_violation: {e}"
                             )));
@@ -5563,24 +5629,27 @@ impl WanReplicationStream {
                 }
 
                 // 2. Inbound defense-in-depth residency fence (batched audit persistence outside loop).
-                let rep_ok = self
-                    .registry
-                    .authorize_replicate_with_transport_inner(
+                let denial = match self.registry.authorize_replicate_with_transport_inner(
+                    &rec_tenant,
+                    &header.source_region,
+                    &self.local_region,
+                    transport_is_tls,
+                    false,
+                ) {
+                    Err(e) => Some((GeoOperation::Replicate, e.to_string())),
+                    Ok(()) => match self.registry.authorize_write_inner(
                         &rec_tenant,
-                        &header.source_region,
                         &self.local_region,
-                        transport_is_tls,
                         false,
-                    )
-                    .is_ok();
-                let write_ok = rep_ok
-                    && self
-                        .registry
-                        .authorize_write_inner(&rec_tenant, &self.local_region, false)
-                        .is_ok();
-                if !write_ok {
+                    ) {
+                        Err(e) => Some((GeoOperation::Write, e.to_string())),
+                        Ok(()) => None,
+                    },
+                };
+                if let Some((op, reason)) = denial {
                     violations_blocked += 1;
                     any_violation_audit = true;
+                    blocked_residency.push((op, rec_tenant, reason));
                     continue;
                 }
 
@@ -5588,16 +5657,25 @@ impl WanReplicationStream {
                 if let Some(pol) = self.registry.get_policy(&rec_tenant)?
                     && !pol.allows_region(&rec.stamp.region_id)
                 {
+                    let reason =
+                        "inbound WAL record stamp.region_id is unauthorized for tenant".to_string();
                     self.registry.record_violation_inner(
                         GeoOperation::Replicate,
                         &rec_tenant,
                         Some(rec.stamp.region_id.clone()),
                         &self.local_region,
                         pol.mode.mode_label(),
-                        "inbound WAL record stamp.region_id is unauthorized for tenant",
+                        &reason,
                         false,
                     );
                     any_violation_audit = true;
+                    fatal_violation = Some((
+                        GeoOperation::Replicate,
+                        rec_tenant.clone(),
+                        rec.stamp.region_id.clone(),
+                        pol.mode.mode_label().into(),
+                        reason,
+                    ));
                     return Err(DbError::PermissionDenied(format!(
                         "geo_residency_violation: WAL record stamp.region_id '{}' is not authorized for tenant '{}'",
                         rec.stamp.region_id, rec_tenant
@@ -5621,54 +5699,6 @@ impl WanReplicationStream {
                         ));
                     }
                 }
-
-                // 3. Validate & advance staged HLC (strictly bounded future drift + <= i64::MAX)
-                //    and causal vector clock.
-                let _ = staged_hlc.try_receive_at(now_ns, rec.stamp.hlc())?;
-                staged_vc.merge(&rec.vector_clock);
-                staged_vc.observe(&rec.stamp.region_id, rec.stamp.lsn);
-                if staged_vc.entries.len() > MAX_VECTOR_CLOCK_ENTRIES {
-                    return Err(DbError::PayloadTooLarge(format!(
-                        "merged vector_clock size {} exceeds MAX_VECTOR_CLOCK_ENTRIES ({MAX_VECTOR_CLOCK_ENTRIES})",
-                        staged_vc.entries.len()
-                    )));
-                }
-                batch_vc.merge(&rec.vector_clock);
-                batch_vc.observe(&rec.stamp.region_id, rec.stamp.lsn);
-
-                // 4. Deterministic active-active LWW conflict resolution into staged state.
-                let prev_won = staged_stats.conflicts_won;
-                let prev_lost = staged_stats.conflicts_lost;
-                match &rec.op {
-                    WanRecordOp::SpanUpsert { .. } | WanRecordOp::SpanDelete { .. } => {
-                        self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, rec);
-                        if let Some(sp) = resolve_and_prepare_span_staged(
-                            &st.conflict_table,
-                            &mut staged_conflicts,
-                            &mut staged_stats,
-                            rec,
-                        )? {
-                            spans_to_ingest.push(sp);
-                            applied_records += 1;
-                        }
-                    }
-                    WanRecordOp::TableRowUpsert { .. } | WanRecordOp::TableRowDelete { .. } => {
-                        if resolve_and_stage_table_row(
-                            &st.conflict_table,
-                            &mut staged_conflicts,
-                            &mut staged_stats,
-                            &mut staged_table_ops,
-                            rec,
-                        ) {
-                            applied_records += 1;
-                        }
-                    }
-                }
-                if staged_stats.conflicts_won > prev_won
-                    || staged_stats.conflicts_lost > prev_lost
-                {
-                    conflicts_resolved += 1;
-                }
             }
             Ok(())
         })();
@@ -5677,13 +5707,146 @@ impl WanReplicationStream {
         if any_violation_audit {
             let _ = self.registry.save();
         }
-        loop_res?;
+        if let Err(err) = validation_res {
+            drop(st);
+            if let Some((op, tenant, src, mode, reason)) = fatal_violation {
+                self.db.record_wan_residency_violations(
+                    &src,
+                    &self.local_region,
+                    header.batch_seq,
+                    &[(op, tenant, mode, reason)],
+                );
+            }
+            return Err(err);
+        }
+        if violations_blocked > 0 {
+            let current_hwm = st
+                .checkpoints
+                .get_peer(&header.source_region)
+                .map(|c| c.high_water_seq)
+                .unwrap_or(0);
+            drop(st);
+            let db_violations: Vec<(GeoOperation, String, String, String)> = blocked_residency
+                .iter()
+                .map(|(op, tenant, reason)| {
+                    (*op, tenant.clone(), "residency_policy".into(), reason.clone())
+                })
+                .collect();
+            self.db.record_wan_residency_violations(
+                &header.source_region,
+                &self.local_region,
+                header.batch_seq,
+                &db_violations,
+            );
+            let first_reason = blocked_residency
+                .first()
+                .map(|(_, _, r)| r.as_str())
+                .unwrap_or("geo_residency_violation: receiver policy forbids tenant");
+            return Ok(WanBatchAck {
+                accepted: false,
+                duplicate: false,
+                batch_seq: header.batch_seq,
+                applied_records: 0,
+                conflicts_resolved: 0,
+                violations_blocked,
+                high_water_seq: current_hwm,
+                ack_timestamp_ns: now_unix_nanos(),
+                error: Some(format!(
+                    "{first_reason} ({violations_blocked} record(s) blocked in batch {})",
+                    header.batch_seq
+                )),
+            });
+        }
+
+        // Phase B: Serialize inbound peer conflict resolution and storage apply against local
+        // LWW writes (`state -> dedup_import_lock` lock order), draining any already-committed
+        // local LWW changes first so storage commit order and conflict-table stamp order never
+        // invert under concurrent writes.
+        let dedup_guard = self.db.lock_dedup_import()?;
+        self.drain_staged_locked(&mut st)?;
+
+        // Stage ALL in-memory state mutations so any failure leaves `st` 100% untouched!
+        let mut staged_hlc = st.hlc.clone();
+        let mut staged_vc = st.vector_clock.clone();
+        let mut staged_conflicts: HashMap<ConflictKey, ResolvedEntry> = HashMap::new();
+        let mut staged_table_ops: Vec<StagedTableOp> = Vec::new();
+        let mut staged_stats = st.conflict_stats.clone();
+
+        let mut spans_to_ingest: Vec<Span> = Vec::new();
+        let mut applied_records = 0u64;
+        let mut conflicts_resolved = 0u64;
+        let mut batch_vc = RegionVectorClock::new();
+        let now_ns = now_unix_nanos();
+
+        for rec in &records {
+            // 3. Validate & advance staged HLC (strictly bounded future drift + <= i64::MAX)
+            //    and causal vector clock.
+            let _ = staged_hlc.try_receive_at(now_ns, rec.stamp.hlc())?;
+            staged_vc.merge(&rec.vector_clock);
+            staged_vc.observe(&rec.stamp.region_id, rec.stamp.lsn);
+            if staged_vc.entries.len() > MAX_VECTOR_CLOCK_ENTRIES {
+                return Err(DbError::PayloadTooLarge(format!(
+                    "merged vector_clock size {} exceeds MAX_VECTOR_CLOCK_ENTRIES ({MAX_VECTOR_CLOCK_ENTRIES})",
+                    staged_vc.entries.len()
+                )));
+            }
+            batch_vc.merge(&rec.vector_clock);
+            batch_vc.observe(&rec.stamp.region_id, rec.stamp.lsn);
+
+            // 4. Deterministic active-active LWW conflict resolution into staged state.
+            let prev_won = staged_stats.conflicts_won;
+            let prev_lost = staged_stats.conflicts_lost;
+            match &rec.op {
+                WanRecordOp::SpanUpsert { .. } | WanRecordOp::SpanDelete { .. } => {
+                    self.hydrate_span_conflict_entry(&st, &mut staged_conflicts, rec);
+                    if let Some(sp) = resolve_and_prepare_span_staged(
+                        &st.conflict_table,
+                        &mut staged_conflicts,
+                        &mut staged_stats,
+                        rec,
+                    )? {
+                        spans_to_ingest.push(sp);
+                        applied_records += 1;
+                    }
+                }
+                WanRecordOp::TableRowUpsert { .. } | WanRecordOp::TableRowDelete { .. } => {
+                    if resolve_and_stage_table_row(
+                        &st.conflict_table,
+                        &mut staged_conflicts,
+                        &mut staged_stats,
+                        &mut staged_table_ops,
+                        rec,
+                    ) {
+                        applied_records += 1;
+                    }
+                }
+            }
+            if staged_stats.conflicts_won > prev_won || staged_stats.conflicts_lost > prev_lost {
+                conflicts_resolved += 1;
+            }
+        }
 
         // 5. Commit all winning spans atomically into local `TrajectDb` BEFORE advancing checkpoint!
         //    A peer's records are never queued for WAN shipping again (no echo back to the peer).
         if !spans_to_ingest.is_empty() {
             let _no_feed = WanFeedSuppressGuard::new();
-            self.db.ingest_spans_lww(spans_to_ingest)?;
+            let applied_versions = self
+                .db
+                .apply_wan_winning_spans_locked(&dedup_guard, spans_to_ingest)?;
+            for (lww_key, eff_ver) in applied_versions {
+                for (ck, entry) in staged_conflicts.iter_mut() {
+                    let matches = match ck {
+                        ConflictKey::ScopedSpan { key, .. } => key == &lww_key,
+                        ConflictKey::Span {
+                            trace_id, span_id, ..
+                        } => *trace_id == lww_key.trace_id && *span_id == lww_key.span_id,
+                        ConflictKey::TableRow { .. } => false,
+                    };
+                    if matches {
+                        entry.local_db_version = entry.local_db_version.max(eff_ver);
+                    }
+                }
+            }
         }
 
         // 6. Atomically advance and persist `TWNC01` per-peer checkpoint & HLC watermark!
@@ -5714,6 +5877,7 @@ impl WanReplicationStream {
             }
         }
         self.bound_conflict_table(&mut st);
+        drop(dedup_guard);
 
         Ok(WanBatchAck {
             accepted: true,
@@ -5989,12 +6153,14 @@ fn resolve_and_prepare_span_staged(
                 "_version".into(),
                 JsonValue::Int(db_version.min(i64::MAX as u64) as i64),
             );
+            sp.attributes.remove("_peerdb_version");
             // Full-identity tombstones travel with the original span fields.
             // The older ID-only SpanDelete operation remains unscoped.
             if rec.stamp.is_deleted {
                 sp.attributes.insert("is_deleted".into(), JsonValue::Bool(true));
             } else {
                 sp.attributes.remove("is_deleted");
+                sp.attributes.remove("_peerdb_is_deleted");
             }
             Ok(Some(sp))
         }
