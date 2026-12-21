@@ -9,7 +9,7 @@
  */
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import http from "node:http";
 import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
@@ -68,6 +68,126 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Discover the detached browser process(es) and process group(s) launched by Playwright's
+ * `launchPersistentContext(trialDir, ...)` inside `workerPid`.
+ *
+ * Playwright spawns browser binaries with `detached: true` on non-Windows, so each browser leads
+ * its own process group outside `-workerPid`. Identifying browser processes by their unique
+ * `trialDir` profile path (plus all descendants in those trees) lets the sweep SIGKILL the actual
+ * browser process group directly.
+ */
+function findBrowserProcesses(trialDir, workerPid) {
+  if (process.platform === "win32") {
+    return { pids: [], pgids: [] };
+  }
+  let out = "";
+  try {
+    out = execFileSync("ps", ["-eo", "pid=,ppid=,pgid=,args="], {
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch {
+    return { pids: [], pgids: [] };
+  }
+
+  const rows = [];
+  let selfPgid = null;
+  for (const rawLine of out.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = /^(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    const pgid = Number(m[3]);
+    const args = m[4];
+    if (pid === process.pid) selfPgid = pgid;
+    rows.push({ pid, ppid, pgid, args });
+  }
+
+  const seedPids = new Set();
+  for (const row of rows) {
+    if (row.pid === process.pid || row.pid === workerPid) continue;
+    if (row.args.includes(trialDir)) {
+      seedPids.add(row.pid);
+    }
+  }
+
+  // Expand to all descendants of matched browser processes (renderer, utility, GPU helpers).
+  const matchedPids = new Set(seedPids);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const row of rows) {
+      if (row.pid === process.pid || row.pid === workerPid) continue;
+      if (!matchedPids.has(row.pid) && matchedPids.has(row.ppid)) {
+        matchedPids.add(row.pid);
+        grew = true;
+      }
+    }
+  }
+
+  const pgids = new Set();
+  for (const row of rows) {
+    if (!matchedPids.has(row.pid)) continue;
+    if (row.pgid > 0 && row.pgid !== selfPgid && row.pgid !== workerPid) {
+      pgids.add(row.pgid);
+    }
+  }
+  return { pids: [...matchedPids], pgids: [...pgids] };
+}
+
+function sigkillProcessOrGroup(id, asGroup) {
+  const target = asGroup ? -id : id;
+  try {
+    process.kill(target, "SIGKILL");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sigkillBrowserAndWorker(targets, workerPid) {
+  let killedBrowser = 0;
+  if (process.platform !== "win32") {
+    for (const pgid of targets.pgids) {
+      if (sigkillProcessOrGroup(pgid, true)) {
+        killedBrowser += 1;
+      }
+    }
+    for (const pid of targets.pids) {
+      if (sigkillProcessOrGroup(pid, false)) {
+        killedBrowser += 1;
+      }
+    }
+    if (!sigkillProcessOrGroup(workerPid, true)) {
+      sigkillProcessOrGroup(workerPid, false);
+    }
+  } else {
+    sigkillProcessOrGroup(workerPid, false);
+  }
+  return killedBrowser;
+}
+
+async function waitPidsExited(pids, timeoutMs = 5000) {
+  if (process.platform === "win32" || pids.length === 0) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    let anyAlive = false;
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 0);
+        anyAlive = true;
+      } catch (err) {
+        if (err && err.code === "EPERM") anyAlive = true;
+      }
+    }
+    if (!anyAlive) return;
+    await sleep(20);
+  }
+}
+
 async function runKillWorker(browserName, baseUrl, userDataDir, dbName, extraRows, payloadBytes) {
   const pw = await loadPlaywright();
   const browserType = pw[browserName];
@@ -77,6 +197,7 @@ async function runKillWorker(browserName, baseUrl, userDataDir, dbName, extraRow
   await page.exposeFunction("__signalSaveStart", () => {
     process.stdout.write("SAVE_START\n");
   });
+  process.stdout.write("BROWSER_READY\n");
 
   await page.evaluate(
     async ({ dbName: name, extraRows: count, payloadBytes: bytesPerRow }) => {
@@ -162,6 +283,8 @@ async function runKillSweepForBrowser(browserName, baseUrl) {
 
     const expectedTotal = 20 + extraRows;
     const outcomes = [];
+    let killedMidSaveCount = 0;
+    let killedBrowserMidSaveCount = 0;
     for (let idx = 0; idx < delays.length; idx++) {
       const delayMs = delays[idx];
       const trialDir = path.join(rootTmp, `trial-${idx}-${delayMs}ms`);
@@ -188,16 +311,27 @@ async function runKillSweepForBrowser(browserName, baseUrl) {
 
       let stderr = "";
       let saveDone = false;
+      let browserTargets = { pids: [], pgids: [] };
       child.stderr.on("data", (chunk) => {
         stderr += String(chunk);
       });
 
       const started = await new Promise((resolve, reject) => {
         let buf = "";
+        let discovered = false;
         child.stdout.on("data", (chunk) => {
           buf += String(chunk);
+          if (!discovered && buf.includes("BROWSER_READY")) {
+            discovered = true;
+            browserTargets = findBrowserProcesses(trialDir, child.pid);
+          }
           if (buf.includes("SAVE_DONE")) saveDone = true;
-          if (buf.includes("SAVE_START")) resolve(true);
+          if (buf.includes("SAVE_START")) {
+            if (browserTargets.pids.length === 0) {
+              browserTargets = findBrowserProcesses(trialDir, child.pid);
+            }
+            resolve(true);
+          }
         });
         child.once("exit", (code, sig) => {
           if (!buf.includes("SAVE_START")) {
@@ -210,18 +344,29 @@ async function runKillSweepForBrowser(browserName, baseUrl) {
         });
       });
       assert.equal(started, true);
+      if (process.platform !== "win32") {
+        assert.ok(
+          browserTargets.pids.length >= 1,
+          `${browserName} SIGKILL@${delayMs}ms: failed to discover detached browser process for ${trialDir}`
+        );
+      }
 
       let killedMidSave = false;
+      let killedBrowser = 0;
       await sleep(delayMs);
       if (child.exitCode === null && !saveDone) {
         killedMidSave = true;
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          try {
-            process.kill(child.pid, "SIGKILL");
-          } catch {
-            // Already exited.
+        killedMidSaveCount += 1;
+        killedBrowser = sigkillBrowserAndWorker(browserTargets, child.pid);
+        if (killedBrowser > 0) {
+          killedBrowserMidSaveCount += 1;
+        }
+        // Catch any helper process spawned after BROWSER_READY.
+        const stragglers = findBrowserProcesses(trialDir, child.pid);
+        if (stragglers.pids.length > 0 || stragglers.pgids.length > 0) {
+          sigkillBrowserAndWorker(stragglers, child.pid);
+          for (const pid of stragglers.pids) {
+            if (!browserTargets.pids.includes(pid)) browserTargets.pids.push(pid);
           }
         }
       }
@@ -229,6 +374,7 @@ async function runKillSweepForBrowser(browserName, baseUrl) {
         if (child.exitCode !== null || child.signalCode !== null) resolve();
         else child.once("exit", () => resolve());
       });
+      await waitPidsExited(browserTargets.pids);
 
       // Reopen the killed profile and assert either 20 base rows or all 140 rows survive (never 0).
       const checkCtx = await browserType.launchPersistentContext(trialDir, { headless: true });
@@ -255,13 +401,26 @@ async function runKillSweepForBrowser(browserName, baseUrl) {
           20,
           `${browserName} SIGKILL@${delayMs}ms: all 20 base rows must survive`
         );
-        outcomes.push(`${delayMs}ms(${killedMidSave ? "killed" : "done"})->${res.spans}`);
+        const mode = killedMidSave ? `killed(browser=${killedBrowser})` : "done";
+        outcomes.push(`${delayMs}ms(${mode})->${res.spans}`);
       } finally {
         await checkCtx.close();
         await rm(trialDir, { recursive: true, force: true }).catch(() => {});
       }
     }
-    console.log(`[PASS] ${browserName}: SIGKILL kill-sweep (${outcomes.join(", ")})`);
+    assert.ok(
+      killedMidSaveCount >= 1,
+      `${browserName}: kill-sweep must kill at least one trial mid-save (got 0/${delays.length})`
+    );
+    if (process.platform !== "win32") {
+      assert.ok(
+        killedBrowserMidSaveCount >= 1,
+        `${browserName}: kill-sweep must SIGKILL a live detached browser process mid-save in at least one trial (got 0/${delays.length})`
+      );
+    }
+    console.log(
+      `[PASS] ${browserName}: SIGKILL kill-sweep (${outcomes.join(", ")}; mid-save kills=${killedMidSaveCount}/${delays.length}, browser SIGKILLs=${killedBrowserMidSaveCount}/${delays.length})`
+    );
   } finally {
     await rm(rootTmp, { recursive: true, force: true }).catch(() => {});
   }
