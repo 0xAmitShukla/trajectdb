@@ -121,13 +121,69 @@ pub(crate) fn is_allowlisted_mutating_rest_post(norm_path: &str) -> bool {
             && norm_path.ends_with("/refs"))
 }
 
+/// Legacy level-1 allowlist of mutating REST `POST` paths matching `dev`, matched on raw
+/// `req.path`. Used inside level-1 replicated apply so mixed-version replicas apply identical
+/// receipt rules before apply level 2 is adopted.
+fn is_legacy_level1_mutating_rest_post(raw_path: &str) -> bool {
+    matches!(
+        raw_path,
+        "/v1/traces"
+            | "/api/v1/spans"
+            | "/api/v1/spans/batch"
+            | "/api/v1/scores"
+            | "/api/v1/annotations"
+            | "/api/v1/memories"
+            | "/api/v1/blobs"
+            | "/api/v1/media"
+            | "/api/v1/media/image"
+            | "/api/v1/computer-use"
+            | "/api/v1/voice/sessions"
+            | "/api/v1/voice/turns"
+            | "/api/v1/robotics/frames"
+            | "/api/v1/robotics/plans"
+            | "/api/v1/robotics/mcap"
+            | "/api/v1/robotics/video/ingest"
+            | "/api/v1/robotics/spatial/ingest"
+            | "/api/v1/training/per/priorities"
+            | "/api/v1/rl/signals"
+            | "/api/v1/edge/sync"
+            | "/api/v1/compaction/record"
+            | "/api/v1/branches"
+            | "/api/v1/branches/merge"
+            | "/api/v1/iceberg/schedules"
+            | "/api/v1/admin/retention/policy"
+            | "/api/v1/alerts"
+            | "/api/v1/streaming/rollups"
+            | "/api/v1/streaming/sources"
+            | "/api/v1/streaming/cdc-sinks"
+            | "/api/v1/cluster/geo/policies"
+            | "/api/v1/lake/external-tables"
+    ) || raw_path.starts_with("/api/v1/media/tracks")
+        || {
+            let np = raw_path.trim_end_matches('/');
+            np.starts_with("/api/v1/dictionaries/") && np.ends_with("/rows")
+        }
+        || (raw_path.starts_with("/api/v1/branches/") && raw_path.ends_with("/spans"))
+        || (raw_path.starts_with("/api/v1/iceberg/v1/namespaces/")
+            && raw_path.ends_with("/refs"))
+}
+
+/// Whether the current thread is executing inside replicated state-machine apply.
+#[inline]
+fn in_replicated_http_apply() -> bool {
+    crate::engine::in_replicated_apply()
+        || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+}
+
 /// Whether replicated apply should bypass the process-local in-memory HTTP receipt cache.
 /// Gated by [`crate::cluster::apply_level::LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS`] so level-1
-/// entries keep exact legacy semantics during mixed-version rolling upgrades.
+/// entries keep exact legacy semantics during mixed-version rolling upgrades, and direct
+/// non-replicated HTTP requests (including on guarded Multi-Raft nodes) keep process-local
+/// receipts.
 #[inline]
-pub(crate) fn skip_process_local_http_receipt(db: &TrajectDb) -> bool {
-    (db.is_multi_raft_replica_guard() || crate::engine::in_replicated_apply())
-        && crate::cluster::apply_level::apply_semantics_at_least(
+pub(crate) fn skip_process_local_http_receipt() -> bool {
+    in_replicated_http_apply()
+        && !crate::cluster::apply_level::replicated_apply_below(
             crate::cluster::apply_level::LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS,
         )
 }
@@ -883,7 +939,7 @@ pub fn handle_request_with_principal(
     // skipped inside Multi-Raft replicas/replicated apply so committed Raft entries always execute
     // deterministically across restarts and snapshots (proposer-side receipts deduplicate retries).
     if req.method == "POST" && req.path == "/mcp" {
-        let mcp_idemp = if !skip_process_local_http_receipt(db) {
+        let mcp_idemp = if !skip_process_local_http_receipt() {
             req.headers
                 .get("idempotency-key")
                 .map(|s| s.trim())
@@ -1076,10 +1132,23 @@ pub fn handle_request_with_principal(
 
     // Supported mutating POSTs share a bounded in-memory receipt cache with
     // SQL writes and MCP. Receipts are neither replicated nor persisted.
-    let norm_path = req.path.trim_end_matches('/');
-    let is_mutating_post = req.method == "POST" && is_allowlisted_mutating_rest_post(norm_path);
+    // Inside level-1 replicated apply, preserve dev's exact original REST allowlist
+    // and raw `req.path` keying so mixed-version replicas never diverge.
+    let legacy_level1_replicated =
+        in_replicated_http_apply() && !skip_process_local_http_receipt();
+    let receipt_path = if legacy_level1_replicated {
+        req.path.as_str()
+    } else {
+        req.path.trim_end_matches('/')
+    };
+    let is_mutating_post = req.method == "POST"
+        && if legacy_level1_replicated {
+            is_legacy_level1_mutating_rest_post(receipt_path)
+        } else {
+            is_allowlisted_mutating_rest_post(receipt_path)
+        };
     let idemp_composite = if is_mutating_post
-        && !skip_process_local_http_receipt(db)
+        && !skip_process_local_http_receipt()
         && let Some(raw_key) = req
             .headers
             .get("idempotency-key")
@@ -1087,7 +1156,7 @@ pub fn handle_request_with_principal(
             .filter(|s| !s.is_empty() && s.len() <= 256)
     {
         let role_tag = resolved_role.as_deref().unwrap_or("_");
-        let ck = format!("{role_tag}|{}|{}|{raw_key}", req.method, norm_path);
+        let ck = format!("{role_tag}|{}|{}|{raw_key}", req.method, receipt_path);
         match db.begin_idempotency(&ck) {
             IdempCheck::Replay(cached) => {
                 // Reusing an OTLP receipt across encodings must neither ingest again
@@ -5785,7 +5854,7 @@ impl<'a> SqlWriteReceipt<'a> {
         };
         if req.method != "POST"
             || db.is_multi_raft_replica_guard()
-            || skip_process_local_http_receipt(db)
+            || skip_process_local_http_receipt()
             || request_is_read_only(req)
         {
             return Ok(receipt);
@@ -9480,7 +9549,7 @@ fn handle_clickhouse_http(
         }
 
         let table_gen = db.table_idempotency_generation(&target);
-        let idemp_ck = if !skip_process_local_http_receipt(db) {
+        let idemp_ck = if !skip_process_local_http_receipt() {
             req.headers
                 .get("idempotency-key")
                 .map(|s| s.trim())

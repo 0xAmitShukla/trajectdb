@@ -5198,18 +5198,12 @@ fn propose_http_write_via_multiraft(
             Ok((400, b))
         }
         Err(DbError::NotFound(msg)) => Ok(multiraft_not_found_reply(msg)),
-        Err(DbError::Conflict(msg)) => {
+        Err(DbError::Conflict(msg)) if msg.contains("Idempotency-Key") => {
             let b = if msg.trim().starts_with('{') {
                 msg.into_bytes()
-            } else if msg.contains("Idempotency-Key") {
-                format!(
-                    r#"{{"error":{},"retry_after_ms":1000}}"#,
-                    JsonValue::String(msg).to_canonical_string()
-                )
-                .into_bytes()
             } else {
                 format!(
-                    r#"{{"error":{}}}"#,
+                    r#"{{"error":{},"retry_after_ms":1000}}"#,
                     JsonValue::String(msg).to_canonical_string()
                 )
                 .into_bytes()

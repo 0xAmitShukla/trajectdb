@@ -12,7 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use trajectdb::cluster::apply_level::{
-    encode_apply_level_state, APPLY_LEVEL_STATE_FILE, LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS,
+    encode_apply_level_state, APPLY_LEVEL_MIN, APPLY_LEVEL_STATE_FILE,
+    LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS,
 };
 use trajectdb::cluster::multi_raft::{
     MultiRaftClusterNode, MultiRaftNodeConfig, ShardLeaderRouter, ShardRaftConfig,
@@ -1408,5 +1409,310 @@ fn multi_raft_retried_allowlisted_non_idempotent_routes_deduplicate_to_single_ef
     for n in &nodes {
         n.stop();
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_raft_level1_newly_added_routes_do_not_cache_local_receipts_while_direct_requests_do() {
+    let dir = std::env::temp_dir().join(format!(
+        "mr_idemp_level1_parity_{}",
+        SpanId::new_random().to_hex()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create level-1 parity test dir");
+
+    // 1. Spawn a 3-node Multi-Raft shard held at apply level 1 (preserve_downgrade = true)
+    //    so every committed entry applies at APPLY_LEVEL_MIN (1), matching a rolling upgrade.
+    let mut nodes = Vec::new();
+    let mut dbs = Vec::new();
+    for i in 1..=3u64 {
+        let mr_dir = dir.join(format!("mr_{i}"));
+        let mut cfg = MultiRaftNodeConfig::new(i, "127.0.0.1:0", &mr_dir);
+        cfg.heartbeat_ms = 35;
+        cfg.election_timeout_ms = 240;
+        cfg.snapshot_threshold = 0;
+        nodes.push(MultiRaftClusterNode::spawn(cfg).expect("spawn raft node"));
+    }
+    for (idx, node) in nodes.iter().enumerate() {
+        let nid = (idx + 1) as u64;
+        let db = Arc::new(
+            TrajectDb::open(DbConfig::new(dir.join(format!("db_{nid}")))).expect("open node db"),
+        );
+        dbs.push(db.clone());
+        let peers: HashMap<u64, String> = nodes
+            .iter()
+            .filter(|n| n.node_id() != nid)
+            .map(|n| (n.node_id(), n.addr().to_string()))
+            .collect();
+        let mut scfg = ShardRaftConfig::new(
+            0,
+            nid,
+            node.addr(),
+            peers,
+            dir.join(format!("mr_{nid}")),
+            db,
+        );
+        scfg.preserve_downgrade = true;
+        scfg.heartbeat_ms = 35;
+        scfg.election_timeout_ms = 240;
+        scfg.snapshot_threshold = 0;
+        node.add_shard_with_config(scfg)
+            .expect("add shard 0 at apply level 1");
+    }
+
+    let mut topology: HashMap<u32, Vec<ShardReplicaEndpoint>> = HashMap::new();
+    topology.insert(
+        0,
+        nodes
+            .iter()
+            .map(|n| ShardReplicaEndpoint {
+                node_id: n.node_id(),
+                shard_id: 0,
+                raft_addr: n.addr().to_string(),
+                http_addr: n.addr().to_string(),
+            })
+            .collect(),
+    );
+    let router = ShardLeaderRouter::with_replicas(topology, None, "localhost");
+
+    let mut leader_idx = None;
+    wait_until(Duration::from_secs(10), "level-1 leader elected", || {
+        leader_idx = nodes.iter().position(|n| {
+            n.shard_status(0).is_ok_and(|s| {
+                s.role == RaftRole::Leader
+                    && s.commit_index >= 1
+                    && s.apply_level == APPLY_LEVEL_MIN
+            })
+        });
+        leader_idx.is_some()
+    });
+    let leader_idx = leader_idx.expect("leader index");
+
+    let trace_id = TraceId::new_random().to_hex();
+    let span_id = SpanId::new_random().to_hex();
+    let span_body = format!(
+        r#"{{"trace_id":"{trace_id}","span_id":"{span_id}","name":"l1_step","kind":"LLM","step_index":0,"start_ns":1000,"end_ns":2000,"status":"OK"}}"#
+    );
+    let mut base_headers = BTreeMap::new();
+    base_headers.insert("content-type".to_string(), "application/json".to_string());
+    let span_receipt = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/spans".into(),
+            String::new(),
+            span_body.as_bytes(),
+            base_headers.clone(),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("propose initial span");
+    wait_until(Duration::from_secs(10), "all replicas apply span", || {
+        nodes.iter().all(|n| {
+            n.shard_status(0)
+                .is_ok_and(|s| s.last_applied >= span_receipt.index)
+        })
+    });
+
+    // Propose keyed POST /api/v1/datasets/promote and POST /api/v1/experiments at level 1.
+    let promote_body = format!(
+        r#"{{"name":"l1_golden","trace_ids":["{trace_id}"],"description":"l1"}}"#
+    );
+    let mut promote_headers = base_headers.clone();
+    promote_headers.insert("idempotency-key".to_string(), "l1-promote-key-1".to_string());
+    let p1 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/datasets/promote".into(),
+            String::new(),
+            promote_body.as_bytes(),
+            promote_headers.clone(),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("first level-1 promote");
+    assert_eq!(p1.http_status, Some(201));
+
+    let exp_body = r#"{"name":"l1_exp","dataset_name":"l1_golden","model":"gpt-5"}"#;
+    let mut exp_headers = base_headers;
+    exp_headers.insert("idempotency-key".to_string(), "l1-exp-key-1".to_string());
+    let e1 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/experiments".into(),
+            String::new(),
+            exp_body.as_bytes(),
+            exp_headers.clone(),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("first level-1 experiment");
+    assert_eq!(e1.http_status, Some(201));
+
+    wait_until(Duration::from_secs(10), "all 3 replicas apply level-1 writes", || {
+        nodes.iter().all(|n| {
+            n.shard_status(0)
+                .is_ok_and(|s| s.last_applied >= e1.index && s.apply_level == APPLY_LEVEL_MIN)
+        })
+    });
+
+    // Neither newly added route may have populated any replica's process-local db.idempotency!
+    for (idx, db) in dbs.iter().enumerate() {
+        for ck in [
+            "_|POST|/api/v1/datasets/promote|l1-promote-key-1",
+            "_|POST|/api/v1/experiments|l1-exp-key-1",
+        ] {
+            assert!(
+                matches!(db.begin_idempotency(ck), IdempCheck::Proceed),
+                "replica {idx} must not cache level-1 receipt for newly added route key {ck}"
+            );
+            db.finish_idempotency(ck, None);
+        }
+    }
+
+    // Fail over the leader so the new leader has an empty proposer cache and commits a second
+    // level-1 entry with the same Idempotency-Key. Every surviving replica must advance
+    // identically to dataset version 2 (matching dev/v1.12.0 replicas).
+    let old_leader = nodes.remove(leader_idx);
+    old_leader.stop();
+    drop(old_leader);
+    drop(dbs.remove(leader_idx));
+
+    wait_until(Duration::from_secs(10), "new level-1 leader elected", || {
+        nodes.iter().any(|n| {
+            n.shard_status(0).is_ok_and(|s| {
+                s.role == RaftRole::Leader
+                    && s.current_term > e1.term
+                    && s.apply_level == APPLY_LEVEL_MIN
+            })
+        })
+    });
+
+    let p2 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/datasets/promote".into(),
+            String::new(),
+            promote_body.as_bytes(),
+            promote_headers,
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("second level-1 promote after failover");
+    assert_eq!(p2.http_status, Some(201));
+    let e2 = router
+        .propose_local_http_write_quorum(
+            0,
+            "POST".into(),
+            "/api/v1/experiments".into(),
+            String::new(),
+            exp_body.as_bytes(),
+            exp_headers,
+            None,
+            Duration::from_secs(10),
+        )
+        .expect("second level-1 experiment after failover");
+    assert_eq!(e2.http_status, Some(201));
+
+    let ds_version = |db: &Arc<TrajectDb>| -> Option<u32> {
+        db.get_dataset("l1_golden", None)
+            .ok()
+            .flatten()
+            .map(|d| d.version)
+    };
+    wait_until(Duration::from_secs(10), "surviving replicas reach version 2 at level 1", || {
+        nodes.iter().all(|n| {
+            n.shard_status(0)
+                .is_ok_and(|s| s.last_applied >= e2.index && s.apply_level == APPLY_LEVEL_MIN)
+        }) && dbs.iter().all(|db| ds_version(db) == Some(2))
+    });
+    assert_eq!(
+        dbs.iter().map(ds_version).collect::<Vec<_>>(),
+        vec![Some(2), Some(2)]
+    );
+    for n in &nodes {
+        n.stop();
+    }
+
+    // 2. Direct (non-replicated) standalone HTTP requests on the exact same newly added routes
+    //    must still deduplicate cleanly via X-Idempotency-Replayed: true.
+    let standalone_db =
+        TrajectDb::open(DbConfig::new(dir.join("standalone_db"))).expect("open standalone db");
+    let server = spawn_server(standalone_db.clone(), "127.0.0.1:0", 2).expect("spawn standalone");
+    let addr = server.addr.to_string();
+
+    let (st, _, _) = http_request(
+        &addr,
+        "POST",
+        "/api/v1/spans",
+        Some("application/json"),
+        None,
+        &span_body,
+    );
+    assert!(st == 200 || st == 201);
+
+    let (st1, h1, _) = http_request(
+        &addr,
+        "POST",
+        "/api/v1/datasets/promote",
+        Some("application/json"),
+        Some("direct-promote-key-1"),
+        &promote_body,
+    );
+    assert_eq!(st1, 201);
+    assert!(!h1.to_ascii_lowercase().contains("x-idempotency-replayed"));
+    let (st2, h2, _) = http_request(
+        &addr,
+        "POST",
+        "/api/v1/datasets/promote",
+        Some("application/json"),
+        Some("direct-promote-key-1"),
+        &promote_body,
+    );
+    assert_eq!(st2, 201);
+    assert!(
+        h2.to_ascii_lowercase()
+            .contains("x-idempotency-replayed: true"),
+        "direct POST /api/v1/datasets/promote must deduplicate; headers: {h2}"
+    );
+    assert_eq!(
+        standalone_db
+            .get_dataset("l1_golden", None)
+            .expect("get standalone dataset")
+            .expect("dataset exists")
+            .version,
+        1
+    );
+
+    let (es1, eh1, _) = http_request(
+        &addr,
+        "POST",
+        "/api/v1/experiments",
+        Some("application/json"),
+        Some("direct-exp-key-1"),
+        exp_body,
+    );
+    assert_eq!(es1, 201);
+    assert!(!eh1.to_ascii_lowercase().contains("x-idempotency-replayed"));
+    let (es2, eh2, _) = http_request(
+        &addr,
+        "POST",
+        "/api/v1/experiments",
+        Some("application/json"),
+        Some("direct-exp-key-1"),
+        exp_body,
+    );
+    assert_eq!(es2, 201);
+    assert!(
+        eh2.to_ascii_lowercase()
+            .contains("x-idempotency-replayed: true"),
+        "direct POST /api/v1/experiments must deduplicate; headers: {eh2}"
+    );
+
+    server.stop();
+    drop(standalone_db);
     let _ = fs::remove_dir_all(&dir);
 }

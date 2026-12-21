@@ -41830,11 +41830,22 @@ mod routed_replication_tests {
         let dir = temp_dir("replicated_http_receipt_level_gate");
         let db = TrajectDb::open(DbConfig::new(dir.join("db"))).unwrap();
 
-        // 1. Standalone (non-replicated) never skips process-local HTTP receipts.
-        assert!(!skip_process_local_http_receipt(&db));
+        // 1. Standalone (and guarded Multi-Raft nodes outside replicated apply) never skip
+        //    process-local HTTP receipts.
+        assert!(!skip_process_local_http_receipt());
+        db.set_multi_raft_replica_guard(true);
+        assert!(!skip_process_local_http_receipt());
+        db.set_multi_raft_replica_guard(false);
 
-        // 2. Inside replicated apply: level 1 preserves legacy `dev` receipt check;
-        //    level 2 (`LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS`) skips `db.idempotency`.
+        // 2. Inside replicated apply:
+        //    - Level 1 preserves exact `dev` receipt semantics: newly added routes
+        //      (`/api/v1/datasets/promote`, `/api/v1/experiments`) and trailing-slash legacy
+        //      paths (`/api/v1/annotations/`) do NOT write or replay `db.idempotency`, while
+        //      dev's original allowlist (matched on raw `req.path`), MCP, SQL, and CH insert
+        //      keep legacy receipt checks.
+        //    - Level 2 (`LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS`) skips `db.idempotency` on all
+        //      replicated HTTP writes.
+        //    - Direct (non-replicated) requests still deduplicate newly added routes cleanly.
         let trace_id = TraceId::new_random().to_hex();
         let body = format!(
             r#"{{"name":"gate_ds","trace_ids":["{trace_id}"],"description":"v"}}"#
@@ -41862,47 +41873,132 @@ mod routed_replication_tests {
             forwarding_credential: None,
         };
 
-        // Level 1: first apply creates version 1 & populates db.idempotency;
-        // second apply at level 1 hits db.idempotency and replays version 1.
+        let is_replayed = |r: &HttpResponse| {
+            r.extra_headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-idempotency-replayed") && v == "true")
+        };
+
+        let mut exp_headers = HashMap::new();
+        exp_headers.insert("content-type".to_string(), "application/json".to_string());
+        exp_headers.insert("idempotency-key".to_string(), "gate-exp-1".to_string());
+        let exp_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/experiments".into(),
+            query: String::new(),
+            headers: exp_headers,
+            body: br#"{"name":"gate_exp","dataset_name":"gate_ds","model":"gpt-5"}"#.to_vec(),
+        };
+
+        let mut slash_ann_headers = HashMap::new();
+        slash_ann_headers.insert("content-type".to_string(), "application/json".to_string());
+        slash_ann_headers.insert("idempotency-key".to_string(), "gate-ann-slash-1".to_string());
+        let slash_ann_req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/v1/annotations/".into(),
+            query: String::new(),
+            headers: slash_ann_headers,
+            body: format!(
+                r#"{{"trace_id":"{trace_id}","label":"good","annotator":"a1","annotation_id":"ann_slash_1"}}"#
+            )
+            .into_bytes(),
+        };
+
+        // Level 1: newly added routes (/datasets/promote, /experiments) and trailing-slash
+        // paths (/annotations/) must NOT write or replay process-local receipts, matching dev.
         {
             let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
             let _l1 = ApplyLevelScope::enter(APPLY_LEVEL_MIN);
-            assert!(!skip_process_local_http_receipt(&db));
+            assert!(!skip_process_local_http_receipt());
             let r1 = handle_request_with_principal(&db, &req, mk_principal());
             assert_eq!(r1.status, 201);
+            assert!(!is_replayed(&r1));
             let r2 = handle_request_with_principal(&db, &req, mk_principal());
             assert_eq!(r2.status, 201);
             assert!(
-                r2.extra_headers
-                    .iter()
-                    .any(|(k, v)| k.eq_ignore_ascii_case("x-idempotency-replayed") && v == "true"),
-                "level-1 apply must preserve legacy receipt replay"
+                !is_replayed(&r2),
+                "level-1 apply must not replay newly added /api/v1/datasets/promote"
+            );
+
+            let e1 = handle_request_with_principal(&db, &exp_req, mk_principal());
+            assert_eq!(e1.status, 201);
+            assert!(!is_replayed(&e1));
+            let e2 = handle_request_with_principal(&db, &exp_req, mk_principal());
+            assert_eq!(e2.status, 201);
+            assert!(
+                !is_replayed(&e2),
+                "level-1 apply must not replay newly added /api/v1/experiments"
+            );
+
+            // Pre-seed a receipt under the normalized path `/api/v1/annotations`:
+            // at level 1, `/api/v1/annotations/` (trailing slash) matches raw `req.path`
+            // against dev's legacy allowlist and must NOT replay the normalized receipt.
+            assert!(matches!(
+                db.begin_idempotency("_|POST|/api/v1/annotations|gate-ann-slash-1"),
+                crate::engine::IdempCheck::Proceed
+            ));
+            db.finish_idempotency(
+                "_|POST|/api/v1/annotations|gate-ann-slash-1",
+                Some(crate::engine::CachedIdempResponse {
+                    status: 201,
+                    content_type: "application/json",
+                    body: br#"{"cached":true}"#.to_vec(),
+                }),
+            );
+            let sa1 = handle_request_with_principal(&db, &slash_ann_req, mk_principal());
+            assert_eq!(sa1.status, 404);
+            assert!(
+                !is_replayed(&sa1),
+                "level-1 apply must match raw req.path like dev (no trailing-slash normalization)"
             );
         }
         assert_eq!(
             db.get_dataset("gate_ds", None).unwrap().unwrap().version,
-            1
+            2,
+            "level-1 apply of two keyed promotes must advance dataset to version 2 like dev"
         );
 
-        // Level 2: even though `gate-key-1` is already sitting in `db.idempotency`,
-        // replicated apply at `LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS` bypasses it
-        // so restarted and non-restarted replicas execute deterministically -> version 2.
+        // Direct (non-replicated) requests on newly added routes still deduplicate cleanly!
+        let d1 = handle_request_with_principal(&db, &req, mk_principal());
+        assert_eq!(d1.status, 201);
+        assert!(!is_replayed(&d1));
+        let d2 = handle_request_with_principal(&db, &req, mk_principal());
+        assert_eq!(d2.status, 201);
+        assert!(
+            is_replayed(&d2),
+            "direct non-replicated /api/v1/datasets/promote must deduplicate"
+        );
+        assert_eq!(
+            db.get_dataset("gate_ds", None).unwrap().unwrap().version,
+            3
+        );
+        let de1 = handle_request_with_principal(&db, &exp_req, mk_principal());
+        assert_eq!(de1.status, 201);
+        assert!(!is_replayed(&de1));
+        let de2 = handle_request_with_principal(&db, &exp_req, mk_principal());
+        assert_eq!(de2.status, 201);
+        assert!(
+            is_replayed(&de2),
+            "direct non-replicated /api/v1/experiments must deduplicate"
+        );
+
+        // Level 2: even though `gate-key-1` is now sitting in `db.idempotency` from the direct
+        // call above, replicated apply at `LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS` bypasses it
+        // so restarted and non-restarted replicas execute deterministically -> version 4.
         {
             let _rep = crate::engine::ReplicatedApplyGuard::enter(0);
             let _l2 = ApplyLevelScope::enter(LEVEL_REPLICATED_HTTP_RECEIPT_BYPASS);
-            assert!(skip_process_local_http_receipt(&db));
+            assert!(skip_process_local_http_receipt());
             let r3 = handle_request_with_principal(&db, &req, mk_principal());
             assert_eq!(r3.status, 201);
             assert!(
-                !r3.extra_headers
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("x-idempotency-replayed")),
+                !is_replayed(&r3),
                 "level-2 apply must bypass process-local receipt cache"
             );
         }
         assert_eq!(
             db.get_dataset("gate_ds", None).unwrap().unwrap().version,
-            2
+            4
         );
 
         // 2b. Verify all four receipt-gated sites (REST /api/v1/annotations, POST /mcp,
@@ -41919,11 +42015,6 @@ mod routed_replication_tests {
                 headers: h,
                 body: body.into_bytes(),
             }
-        };
-        let is_replayed = |r: &HttpResponse| {
-            r.extra_headers
-                .iter()
-                .any(|(k, v)| k.eq_ignore_ascii_case("x-idempotency-replayed") && v == "true")
         };
         let ddl_req = HttpRequest {
             method: "POST".into(),
