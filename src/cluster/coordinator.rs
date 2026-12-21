@@ -26406,7 +26406,7 @@ fn register_dremel_leaf_agg(
                 let expr_sql = if is_sum_if_zero && args.len() == 2 {
                     let val_sql = format_expr_sql(&args[0])?;
                     let cond_sql = format_expr_sql(&args[1])?;
-                    format!("SUMORNULLIF({val_sql}, {cond_sql})")
+                    format!("SUM_IF({val_sql}, {cond_sql})")
                 } else {
                     format_expr_sql(expr)?
                 };
@@ -26435,7 +26435,7 @@ fn register_dremel_leaf_agg(
                     "SUM" => format!("sum:{}", canonical_expr_key(args.first()?)?),
                     "SUM_IF" | "SUMIF" if args.len() == 2 => {
                         format!(
-                            "sumornullif:{}:{}",
+                            "sumif:{}:{}",
                             canonical_expr_key(&args[0])?,
                             canonical_expr_key(&args[1])?
                         )
