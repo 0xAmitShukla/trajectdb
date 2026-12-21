@@ -1850,6 +1850,9 @@ impl DictionaryStore {
     }
 
     /// Auto-refresh a `JsonFile` dictionary outside locks if its `LIFETIME` TTL expired.
+    /// Passive wall-clock refreshes preserve `has_raw_rls_values = false` on pre-upgrade
+    /// dictionaries so local reads never silently change level-2 Multi-Raft row-policy
+    /// eligibility on one replica ahead of unrefreshed followers.
     fn maybe_auto_refresh_file(&self, dict_name: &str) {
         if self.is_read_only() {
             return;
@@ -1863,7 +1866,7 @@ impl DictionaryStore {
             })
         };
         if needs_refresh {
-            let _ = self.reload_dictionary(dict_name);
+            let _ = self.reload_dictionary_inner(dict_name, true);
         }
     }
 
@@ -1968,11 +1971,13 @@ impl DictionaryStore {
         let policies = loaded.authorize_read(dict_name, scope)?;
         if allow_file_refresh
             && !self.is_read_only()
+            && !crate::engine::in_replicated_apply()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
             && matches!(loaded.def.source, DictionarySource::JsonFile(_))
             && loaded.is_expired()
         {
             drop(guard);
-            let _ = self.reload_dictionary(dict_name);
+            let _ = self.reload_dictionary_inner(dict_name, true);
             return self.dict_get_authorized_inner(dict_name, attr_name, key, scope, false);
         }
         if !loaded.attr_index.contains_key(attr_name) {
@@ -2026,11 +2031,13 @@ impl DictionaryStore {
         let policies = loaded.authorize_read(dict_name, scope)?;
         if allow_file_refresh
             && !self.is_read_only()
+            && !crate::engine::in_replicated_apply()
+            && crate::cluster::multi_raft::current_raft_apply_entry().is_none()
             && matches!(loaded.def.source, DictionarySource::JsonFile(_))
             && loaded.is_expired()
         {
             drop(guard);
-            let _ = self.reload_dictionary(dict_name);
+            let _ = self.reload_dictionary_inner(dict_name, true);
             return self.dict_has_authorized_inner(dict_name, key, scope, false);
         }
         let canon = loaded.canonicalize_lookup_key(key)?;
@@ -2208,6 +2215,14 @@ impl DictionaryStore {
     ///   atomically (P0 #8)!
     /// - `Inline` / `Table`: updates reload timestamp.
     pub fn reload_dictionary(&self, dict_name: &str) -> Result<usize> {
+        self.reload_dictionary_inner(dict_name, false)
+    }
+
+    fn reload_dictionary_inner(
+        &self,
+        dict_name: &str,
+        preserve_legacy_rls_flag: bool,
+    ) -> Result<usize> {
         self.ensure_writable()?;
         let def_snapshot = {
             let guard = self
@@ -2236,6 +2251,14 @@ impl DictionaryStore {
             let loaded = guard
                 .get_mut(dict_name)
                 .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
+            // Passive LIFETIME auto-refresh is driven by local wall-clock reads and must never
+            // flip a pre-upgrade (`!has_raw_rls_values`) dictionary to `true`, because that would
+            // let a refreshed Multi-Raft leader allow a level-2 row-policy `dictGet` that an
+            // unrefreshed follower still denies. Only explicit `RELOAD DICTIONARY` /
+            // `SYSTEM RELOAD DICTIONARIES` (replicated via Multi-Raft) upgrades `has_raw_rls_values`.
+            if preserve_legacy_rls_flag && !loaded.has_raw_rls_values {
+                fresh.has_raw_rls_values = false;
+            }
             self.persist_dict_file(&fresh)?;
             let count = fresh.entries.len();
             *loaded = fresh;

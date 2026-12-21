@@ -42850,6 +42850,267 @@ mod routed_replication_tests {
     }
 
     #[test]
+    fn level_2_legacy_file_dict_passive_refresh_never_diverges_leader_and_follower() {
+        let dir = temp_dir("lvl2_legacy_file_dict_passive_refresh");
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("file_dict_src.jsonl");
+        fs::write(
+            &file_path,
+            "{\"id\":1,\"project_id\":\"proj_a\",\"secret\":\"a_v1\"}\n\
+             {\"id\":2,\"project_id\":\"proj_b\",\"secret\":\"b_v1\"}\n",
+        )
+        .unwrap();
+        let file_path_sql = file_path.to_string_lossy().replace('\\', "/");
+
+        // Seed identical pre-upgrade state (raw_rls_v omitted + expired LIFETIME) on all 3 nodes
+        // before starting the Multi-Raft group so every replica opens with
+        // `has_raw_rls_values = false` and `is_expired() = true`.
+        for nid in 1..=3u64 {
+            let db_dir = dir.join(format!("db_{nid}"));
+            let mut cfg = DbConfig::new(&db_dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            let db = TrajectDb::open(cfg).unwrap();
+            db.dictionaries()
+                .set_allowed_file_dirs(vec![dir.clone()])
+                .unwrap();
+            db.query("CREATE ROLE writer WRITE API_KEY 'k-lvl2-file-writer'")
+                .unwrap();
+            db.query("GRANT WRITE ON out_tbl TO writer").unwrap();
+            db.query("GRANT SELECT ON file_dict TO writer").unwrap();
+            db.query("CREATE POLICY p_spans ON spans FOR writer USING (project_id = 'proj_a')")
+                .unwrap();
+            db.query("CREATE TABLE out_tbl (id UInt64, v String) ENGINE = MergeTree() ORDER BY id")
+                .unwrap();
+            db.query(&format!(
+                "CREATE DICTIONARY file_dict (id UInt64, project_id String DEFAULT '', secret String DEFAULT '') \
+                 PRIMARY KEY id SOURCE(FILE(path '{file_path_sql}' format 'JSONEachRow')) \
+                 LIFETIME(60) LAYOUT(HASHED())"
+            ))
+            .unwrap();
+            drop(db);
+
+            // Rewrite persisted dictionary JSON to simulate pre-upgrade state (`raw_rls_v` absent)
+            // with an already-expired `last_loaded_epoch_secs = 1`.
+            let dict_json_path = db_dir.join("dictionaries").join("file_dict.json");
+            let raw = fs::read_to_string(&dict_json_path).unwrap();
+            let mut val = json::parse(&raw).unwrap();
+            if let JsonValue::Object(ref mut root) = val {
+                root.remove("raw_rls_v");
+                if let Some(JsonValue::Object(def_map)) = root.get_mut("def") {
+                    def_map.insert("last_loaded_epoch_secs".into(), JsonValue::Int(1));
+                }
+            }
+            fs::write(&dict_json_path, val.to_canonical_string()).unwrap();
+        }
+
+        // Update the source file so we can verify passive auto-refresh genuinely reloaded it on
+        // the leader without upgrading `has_raw_rls_values`.
+        fs::write(
+            &file_path,
+            "{\"id\":1,\"project_id\":\"proj_a\",\"secret\":\"a_v2\"}\n\
+             {\"id\":2,\"project_id\":\"proj_b\",\"secret\":\"b_v2\"}\n",
+        )
+        .unwrap();
+
+        let mut dbs = Vec::new();
+        for nid in 1..=3u64 {
+            let mut cfg = DbConfig::new(dir.join(format!("db_{nid}")));
+            cfg.auto_sketch_embeddings = false;
+            cfg.async_secondary_indexing = false;
+            let db = Arc::new(TrajectDb::open(cfg).unwrap());
+            db.dictionaries()
+                .set_allowed_file_dirs(vec![dir.clone()])
+                .unwrap();
+            assert!(
+                db.dictionaries().is_expired("file_dict").unwrap(),
+                "node {nid} must start with expired pre-upgrade file_dict"
+            );
+            dbs.push(db);
+        }
+
+        let mut nodes = Vec::new();
+        for nid in 1..=3u64 {
+            let mut ncfg =
+                MultiRaftNodeConfig::new(nid, "127.0.0.1:0", dir.join(format!("node_{nid}")));
+            ncfg.heartbeat_ms = 25;
+            ncfg.election_timeout_ms = 120;
+            nodes.push(MultiRaftClusterNode::spawn(ncfg).unwrap());
+        }
+        let mut groups = Vec::new();
+        for (n, db) in nodes.iter().zip(&dbs) {
+            let peers: HashMap<u64, String> = nodes
+                .iter()
+                .filter(|p| p.node_id() != n.node_id())
+                .map(|p| (p.node_id(), p.addr().to_string()))
+                .collect();
+            groups.push(n.add_shard(0, peers, db.clone(), None).unwrap());
+        }
+
+        // Wait until a leader is elected and the shard has adopted live apply level 2.
+        let wait_level2_leader = || -> usize {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for shard to elect leader and adopt apply level 2"
+                );
+                if let Some(idx) = groups.iter().position(|g| {
+                    g.status().is_ok_and(|s| {
+                        s.role == RaftRole::Leader
+                            && s.apply_level
+                                >= crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL
+                    })
+                }) {
+                    return idx;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        };
+        let leader = wait_level2_leader();
+        let follower = (leader + 1) % 3;
+
+        // Trigger passive LIFETIME auto-refresh ONLY on the leader via a local superuser read.
+        let su_val = dbs[leader]
+            .query("SELECT dictGet('file_dict','secret',toUInt64(1))")
+            .unwrap();
+        assert_eq!(
+            su_val.rows[0][0],
+            JsonValue::String("a_v2".into()),
+            "passive LIFETIME auto-refresh must still serve fresh file data to superuser"
+        );
+        assert!(
+            !dbs[leader].dictionaries().is_expired("file_dict").unwrap(),
+            "leader must have refreshed file_dict locally"
+        );
+        assert!(
+            dbs[follower].dictionaries().is_expired("file_dict").unwrap(),
+            "follower must remain unrefreshed"
+        );
+
+        // Even after the leader's local passive refresh, a level-2 replicated write by `writer`
+        // (with an applicable row policy) MUST still be refused deterministically on the leader
+        // instead of entering Raft and halting the unrefreshed follower.
+        let dml_sql =
+            "INSERT INTO out_tbl VALUES (1, dictGet('file_dict','secret',toUInt64(1))), (2, dictGet('file_dict','secret',toUInt64(2)))";
+        let exec_res = groups[leader].propose_cmd_local(
+            MultiRaftCmd::ExecuteDdl {
+                fencing_term: 0,
+                sql: dml_sql.into(),
+                caller_role: Some("writer".into()),
+            },
+            None,
+        );
+        assert!(
+            matches!(exec_res, Err(DbError::PermissionDenied(_))),
+            "passive local refresh must not make leader admit legacy FILE dict under row policy (ExecuteDdl): {exec_res:?}"
+        );
+        let http_body = format!(r#"{{"query":"{dml_sql}"}}"#);
+        let http_res = groups[leader].propose_cmd_local(
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: "/api/v1/query".into(),
+                query: String::new(),
+                body_b64: crate::codec::base64::base64_encode(http_body.as_bytes()),
+                headers: BTreeMap::from([(
+                    "x-api-key".to_string(),
+                    "k-lvl2-file-writer".to_string(),
+                )]),
+                auth_token: Some("k-lvl2-file-writer".into()),
+                principal: None,
+            },
+            None,
+        );
+        assert!(
+            matches!(http_res, Err(DbError::PermissionDenied(_))),
+            "passive local refresh must not make leader admit legacy FILE dict under row policy (HTTP): {http_res:?}"
+        );
+
+        // Explicit replicated `RELOAD DICTIONARY file_dict` upgrades ALL replicas atomically at
+        // the same Raft log index, after which the level-2 row-policy write commits and applies
+        // identically on every replica with zero halts.
+        let commit_cmd = |cmd: MultiRaftCmd| -> u64 {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(Instant::now() < deadline, "commit_cmd timed out");
+                let l = wait_level2_leader();
+                match groups[l].propose_cmd_local(cmd.clone(), None) {
+                    Ok(Ok((idx, term, _))) => {
+                        if groups[l]
+                            .wait_for_commit(idx, term, 0, Duration::from_secs(10))
+                            .is_ok()
+                        {
+                            return idx;
+                        }
+                    }
+                    Ok(Err(_))
+                    | Err(DbError::Unavailable { .. })
+                    | Err(DbError::Timeout(_))
+                    | Err(DbError::ResourceExhausted(_)) => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => panic!("unexpected propose error: {e:?}"),
+                }
+            }
+        };
+        let wait_all_applied = |target_idx: u64| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "followers did not apply index {target_idx}"
+                );
+                if groups
+                    .iter()
+                    .all(|g| g.status().is_ok_and(|s| s.last_applied >= target_idx))
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let reload_idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: "RELOAD DICTIONARY file_dict".into(),
+            caller_role: None,
+        });
+        wait_all_applied(reload_idx);
+        let write_idx = commit_cmd(MultiRaftCmd::ExecuteDdl {
+            fencing_term: 0,
+            sql: dml_sql.into(),
+            caller_role: Some("writer".into()),
+        });
+        assert!(write_idx > reload_idx);
+        wait_all_applied(write_idx);
+
+        for (i, (g, db)) in groups.iter().zip(&dbs).enumerate() {
+            let st = g.status().unwrap();
+            assert!(
+                st.last_apply_error.is_none(),
+                "replica {i} halted after replicated reload: {:?}",
+                st.last_apply_error
+            );
+            let rows = db.query("SELECT id, v FROM out_tbl ORDER BY id").unwrap().rows;
+            assert_eq!(
+                rows,
+                vec![
+                    vec![JsonValue::Int(1), JsonValue::String("a_v2".into())],
+                    vec![JsonValue::Int(2), JsonValue::String(String::new())],
+                ],
+                "replica {i} must apply identical RLS-filtered FILE dictionary values at level 2"
+            );
+        }
+
+        for n in &nodes {
+            n.stop();
+        }
+        drop(groups);
+        drop(dbs);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn snapshot_install_preserves_live_dictionary_source_table_binding() {
         let dir = temp_dir("snap_dict_binding");
         let src_db = Arc::new(TrajectDb::open(DbConfig::new(dir.join("src"))).unwrap());
