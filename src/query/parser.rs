@@ -565,7 +565,9 @@ impl Parser<'_> {
             crate::storage::branching::validate_branch_name(&b)?;
             return Ok((None, Some(b)));
         }
-        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+        if self.peek_kw("BRANCH")
+            && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_) | Token::QuotedIdent(_))
+        {
             self.advance(); // BRANCH
             let b = self.expect_str_or_ident()?;
             crate::storage::branching::validate_branch_name(&b)?;
@@ -2852,7 +2854,10 @@ impl Parser<'_> {
                 let (tt, br) = self.parse_optional_branch_clause()?;
                 time_travel = tt;
                 branch = br;
-            } else if branch.is_none() && self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+            } else if branch.is_none()
+                && self.peek_kw("BRANCH")
+                && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_) | Token::QuotedIdent(_))
+            {
                 self.advance();
                 let b = self.expect_str_or_ident()?;
                 crate::storage::branching::validate_branch_name(&b)?;
@@ -3600,7 +3605,9 @@ impl Parser<'_> {
         {
             return Ok(None);
         }
-        if self.peek_kw("BRANCH") && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_)) {
+        if self.peek_kw("BRANCH")
+            && matches!(self.peek_at(1), Token::StringLit(_) | Token::Ident(_) | Token::QuotedIdent(_))
+        {
             return Ok(None);
         }
         if matches!(self.peek(), Token::QuotedIdent(_)) {
@@ -9517,5 +9524,27 @@ mod p1_parser_depth_tests {
         // Normal depth chains (e.g. 32 terms) still parse cleanly
         let ok_add = format!("SELECT {}", vec!["1"; 32].join(" + "));
         assert!(parse_query(&ok_add).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod branch_clause_quoted_name_tests {
+    use super::*;
+
+    fn branch_of(sql: &str) -> Option<String> {
+        match parse_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}")) {
+            Statement::Select(sel) => sel.branch,
+            other => panic!("{sql}: expected SELECT, got {other:?}"),
+        }
+    }
+
+    /// A backtick-quoted branch name lexes as `Token::QuotedIdent` outside level-1 replicated
+    /// apply; `BRANCH` must still be read as the branch clause, not as a table alias.
+    #[test]
+    fn backtick_quoted_branch_name_is_a_branch_clause() {
+        assert_eq!(branch_of("SELECT * FROM spans BRANCH `feature`").as_deref(), Some("feature"));
+        assert_eq!(branch_of("SELECT * FROM spans BRANCH 'feature'").as_deref(), Some("feature"));
+        assert_eq!(branch_of("SELECT * FROM spans BRANCH feature").as_deref(), Some("feature"));
+        assert_eq!(branch_of("SELECT * FROM spans").as_deref(), None);
     }
 }
