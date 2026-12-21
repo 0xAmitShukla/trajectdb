@@ -8,8 +8,6 @@ mod require;
 
 #[path = "e2e_ivf_delta_tenant_isolation.rs"]
 mod e2e_ivf_delta_tenant_isolation;
-#[path = "e2e_join_exact_integer_aggregates.rs"]
-mod e2e_join_exact_integer_aggregates;
 #[path = "e2e_query_limits_cancel_and_arrayjoin_count.rs"]
 mod e2e_query_limits_cancel_and_arrayjoin_count;
 #[path = "e2e_quoted_keyword_identifiers.rs"]

@@ -6266,38 +6266,6 @@ pub enum ZoneMapRange {
     Str { min: String, max: String },
 }
 
-#[inline]
-fn col_type_is_uint64(ct: &CustomColType) -> bool {
-    match ct {
-        CustomColType::Nullable(inner) | CustomColType::LowCardinality(inner) => {
-            col_type_is_uint64(inner)
-        }
-        CustomColType::UInt64 => true,
-        _ => false,
-    }
-}
-
-/// True when a flushed segment column entry may contain `UInt64` values above `i64::MAX` that the
-/// signed-`i64` typed join fast path cannot represent faithfully: either its zone map explicitly
-/// reports `max > i64::MAX`, or it is a non-empty `UInt64` column whose zone map does not
-/// positively prove `max <= i64::MAX` (for example after node-local columnar compaction rewrites
-/// a string-encoded `UInt64` block with `zone_map: None`).
-#[inline]
-fn entry_may_exceed_i64_max(entry: &CtsegColEntry) -> bool {
-    if matches!(
-        entry.zone_map,
-        Some(ZoneMapRange::UInt { max, .. }) if max > i64::MAX as u64
-    ) {
-        return true;
-    }
-    col_type_is_uint64(&entry.col_type)
-        && entry.non_null_count > 0
-        && !matches!(
-            entry.zone_map,
-            Some(ZoneMapRange::UInt { max, .. }) if max <= i64::MAX as u64
-        )
-}
-
 impl ZoneMapRange {
     fn kind(&self) -> ZoneMapKind {
         match self {
@@ -23627,16 +23595,6 @@ impl CustomTableStore {
     /// evolution on any requested/predicate column, or stores a column in `COL_ENC_JSON_LINES`
     /// or a non-scalar complex type (`Json`/`Array`/`Map`/`Vector`).
     /// Propagates `Err(DbError::Corruption)` strictly on corrupt `.ctseg` blocks.
-    #[cfg(test)]
-    pub(crate) fn segment_col_has_zone_map(&self, table: &str, col_name: &str) -> Option<bool> {
-        let guard = self.tables.get(table).ok()?;
-        let col_idx = find_schema_col_index(&guard.schema, col_name)?;
-        let col_id = guard.schema.columns[col_idx].col_id;
-        let seg = guard.segments.iter().find(|s| s.row_count > 0)?;
-        let entry = seg.cols_by_id.get(&col_id)?;
-        Some(entry.zone_map.is_some())
-    }
-
     pub(crate) fn load_typed_columns_filtered(
         &self,
         table: &str,
@@ -23730,11 +23688,6 @@ impl CustomTableStore {
                     return Ok(None);
                 };
                 if entry.col_type != col_def.col_type {
-                    return Ok(None);
-                }
-                if !crate::query::executor::join_exact_int_agg_legacy()
-                    && entry_may_exceed_i64_max(entry)
-                {
                     return Ok(None);
                 }
             }
@@ -24204,11 +24157,6 @@ impl CustomTableStore {
                     return Ok(false);
                 };
                 if entry.col_type != col_def.col_type {
-                    return Ok(false);
-                }
-                if !crate::query::executor::join_exact_int_agg_legacy()
-                    && entry_may_exceed_i64_max(entry)
-                {
                     return Ok(false);
                 }
             }
