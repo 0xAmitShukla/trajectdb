@@ -13543,6 +13543,25 @@ impl CustomTableStore {
         op_id: Option<&str>,
         capture_coerced: bool,
     ) -> Result<(usize, bool, Vec<CustomRow>)> {
+        let (count, replayed, coerced, _) = self
+            .insert_rows_idempotent_returning_coerced_with_seq_in(
+                table,
+                database,
+                rows,
+                op_id,
+                capture_coerced,
+            )?;
+        Ok((count, replayed, coerced))
+    }
+
+    pub(crate) fn insert_rows_idempotent_returning_coerced_with_seq_in(
+        &self,
+        table: &str,
+        database: Option<&str>,
+        rows: Vec<CustomRow>,
+        op_id: Option<&str>,
+        capture_coerced: bool,
+    ) -> Result<CustomInsertWithSeq> {
         if rows.is_empty() {
             if let Some((shard_id, raft_index, step)) =
                 crate::cluster::multi_raft::next_raft_apply_step()
@@ -13564,7 +13583,7 @@ impl CustomTableStore {
                     }
                 }
             }
-            return Ok((0, false, Vec::new()));
+            return Ok((0, false, Vec::new(), None));
         }
         let lease = self.tables.lease(table, true)?;
         let _writer = lease.lock_append(table)?;
@@ -13587,12 +13606,12 @@ impl CustomTableStore {
             } else {
                 Vec::new()
             };
-            return Ok((0, false, coerced_out));
+            return Ok((0, false, coerced_out, None));
         }
         if let Some(oid) = op_id
             && let Some(&orig_count) = state.applied_op_ids.get(oid)
         {
-            return Ok((orig_count, true, Vec::new()));
+            return Ok((orig_count, true, Vec::new(), None));
         }
         let kr = self.key_ring_clone();
         if (state.tde_encrypted_memtable || state.segments.iter().any(|s| s.tde_encrypted))
@@ -13606,7 +13625,8 @@ impl CustomTableStore {
         validate_schema_write_keys(&state.schema, kr.as_ref())?;
 
         let coerced_rows = coerce_custom_rows_for_schema(&state.schema, rows)?;
-        let mut next_seq = state.next_seq;
+        let start_seq = state.next_seq;
+        let mut next_seq = start_seq;
         let mut prepared = Vec::with_capacity(coerced_rows.len());
         for row in coerced_rows {
             let seq = next_seq;
@@ -13616,6 +13636,10 @@ impl CustomTableStore {
                 data: Arc::new(row),
             });
         }
+        let seq_range = prepared
+            .first()
+            .zip(prepared.last())
+            .map(|(first, last)| (first.write_seq, last.write_seq));
 
         let wal_path = self.wal_path(&actual_table);
         let raft_op = op_id.map(|oid| (oid, prepared.len()));
@@ -13663,7 +13687,7 @@ impl CustomTableStore {
             },
             |state| self.flush_state_locked(&actual_table, state, true),
         )?;
-        Ok((count, false, coerced_out))
+        Ok((count, false, coerced_out, seq_range))
     }
 
     /// Ephemeral offline bulk-ingest helper (skips WAL serialization/fsync) for parallel
@@ -18787,6 +18811,52 @@ impl CustomTableStore {
         validate_table_read_access(&state, None, key_ring.as_ref())?;
         verify_tde_access_on_segments(&state.segments, &state.schema, key_ring.as_ref())?;
         Ok(PinnedCustomTable { state, key_ring })
+    }
+
+    /// Return the highest assigned `write_seq` in `table` (0 if empty), or `None` if not found.
+    pub fn current_max_write_seq(&self, table: &str) -> Option<u64> {
+        self.tables
+            .get(table)
+            .ok()
+            .map(|st| st.next_seq.saturating_sub(1))
+    }
+
+    /// Scan rows in `table` whose `write_seq > after_seq`, returning `(write_seq, CustomRow)`
+    /// pairs sorted by `write_seq` ascending. Skips `.ctseg` segments whose `max_write_seq <= after_seq`.
+    pub fn scan_rows_after_write_seq(
+        &self,
+        table: &str,
+        after_seq: u64,
+    ) -> Result<Vec<(u64, CustomRow)>> {
+        let state = self.tables.get(table)?;
+        if state.next_seq.saturating_sub(1) <= after_seq {
+            return Ok(Vec::new());
+        }
+        check_state_healthy(&state)?;
+        let kr = self.key_ring_clone();
+        validate_table_read_access(&state, None, kr.as_ref())?;
+        verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
+        let mut out = Vec::new();
+        for seg in &state.segments {
+            if seg.max_write_seq <= after_seq {
+                continue;
+            }
+            for sr in read_segment_rows_evolved(seg, &state.schema, None, true, kr.as_ref())? {
+                if sr.write_seq > after_seq {
+                    let row = Arc::try_unwrap(sr.data).unwrap_or_else(|a| (*a).clone());
+                    out.push((sr.write_seq, row));
+                }
+            }
+        }
+        for mr in &state.memtable {
+            if mr.write_seq > after_seq {
+                let mat = materialize_memtable_row(mr, &state.schema, None);
+                let row = Arc::try_unwrap(mat.data).unwrap_or_else(|a| (*a).clone());
+                out.push((mat.write_seq, row));
+            }
+        }
+        out.sort_by_key(|(seq, _)| *seq);
+        Ok(out)
     }
 
     /// Scan rows from `table` (owned clone helper; prefer [`Self::scan_rows_arc`]
@@ -99203,6 +99273,11 @@ thread_local! {
 }
 
 impl PinnedCustomTable {
+    /// Highest `write_seq` included in this pinned snapshot (0 if the table is empty).
+    pub fn max_write_seq(&self) -> u64 {
+        self.state.next_seq.saturating_sub(1)
+    }
+
     /// The pinned rows, with the same `apply_final` rules as [`CustomTableStore::scan_rows`].
     pub fn scan_rows(&self, apply_final: bool) -> Result<Vec<CustomRow>> {
         #[cfg(test)]
@@ -99944,12 +100019,84 @@ fn check_remote_ctidx_integrity(
     }
 }
 
+fn validate_shredded_ctseg_block_structure(
+    version: u32,
+    comp: &[u8],
+    uncompressed_len: usize,
+) -> std::result::Result<(), String> {
+    if version != CTSEG_VERSION_V2 {
+        return Err(format!("expected V2 encrypted block, got version {version}"));
+    }
+    let Some((&codec, payload)) = comp.split_first() else {
+        return Err("empty encrypted column block".to_string());
+    };
+    match codec {
+        CTSEG_CODEC_AEAD_WRAP => {
+            if !is_aead_envelope(payload) {
+                return Err("shredded column block is not a valid AEAD envelope".to_string());
+            }
+            Ok(())
+        }
+        CTSEG_CODEC_TILED_ZSTD_AEAD => {
+            let parsed = ParsedTiledZstdFrames::parse(payload, uncompressed_len)
+                .map_err(|e| format!("corrupt tiled AEAD frame layout: {e}"))?;
+            for (idx, (_, sealed)) in parsed.frames.iter().enumerate() {
+                if !is_aead_envelope(sealed) {
+                    return Err(format!(
+                        "tiled AEAD frame {idx} is not a valid AEAD envelope"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        CTSEG_CODEC_STRING_TILED_AEAD => {
+            let parsed = ParsedEncryptedStringTiles::parse(payload)
+                .map_err(|e| format!("corrupt tiled string AEAD layout: {e}"))?;
+            if !is_aead_envelope(parsed.sealed_hdr) {
+                return Err("tiled string AEAD header is not a valid AEAD envelope".to_string());
+            }
+            for (idx, tile) in parsed.sealed_tiles.iter().enumerate() {
+                if !is_aead_envelope(tile) {
+                    return Err(format!(
+                        "tiled string AEAD tile {idx} is not a valid AEAD envelope"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unencrypted or unrecognized codec {other} on encrypted column"
+        )),
+    }
+}
+
 fn check_ctseg_file_integrity(
     path: &Path,
     expected_seg_id: u64,
     expected_rows: u64,
     schema: &CustomTableSchema,
     key_ring: Option<&KeyRing>,
+) -> TableCheckPartReport {
+    let empty = HashSet::new();
+    check_ctseg_file_integrity_with_shredded(
+        path,
+        expected_seg_id,
+        expected_rows,
+        schema,
+        key_ring,
+        &empty,
+        None,
+    )
+}
+
+fn check_ctseg_file_integrity_with_shredded(
+    path: &Path,
+    expected_seg_id: u64,
+    expected_rows: u64,
+    schema: &CustomTableSchema,
+    key_ring: Option<&KeyRing>,
+    shredded_keys: &HashSet<String>,
+    mut shredded_columns: Option<&mut Vec<String>>,
 ) -> TableCheckPartReport {
     let part_name = path
         .file_name()
@@ -100150,6 +100297,38 @@ fn check_ctseg_file_integrity(
             // Column was dropped via `ALTER TABLE ... DROP COLUMN`: block CRC32C is verified
             // above, and decryption is skipped because the column's schema & named key metadata
             // are no longer active.
+            continue;
+        }
+        if let (BlockEncPolicy::NamedKey(key_name), true) =
+            read_policy_for_col(schema, entry.col_id)
+            && shredded_keys.contains(key_name)
+            && !key_ring.is_some_and(|kr| kr.has_named_key(key_name).unwrap_or(false))
+        {
+            // Column is protected by a named key recorded as retired in the authenticated
+            // erasure ledger. Full-file CRC32C and per-column block CRC32C have already been
+            // verified above; also verify the encrypted block framing stays intact.
+            if let Err(err) = validate_shredded_ctseg_block_structure(
+                version,
+                comp,
+                entry.uncompressed_len as usize,
+            ) {
+                return TableCheckPartReport {
+                    part_name,
+                    passed: false,
+                    rows: row_count,
+                    bytes: file_len,
+                    message: format!(
+                        "column '{}' (id {}) shredded ciphertext structure invalid: {err}",
+                        entry.col_name, entry.col_id
+                    ),
+                };
+            }
+            if let Some(ref mut out) = shredded_columns {
+                out.push(format!(
+                    "custom_tables/{}/{}: column '{}' (id {}) protected by shredded key '{}'",
+                    schema.name, part_name, entry.col_name, entry.col_id, key_name
+                ));
+            }
             continue;
         }
         let raw = match decompress_ctseg_block_with_crypto(
@@ -101456,11 +101635,41 @@ fn verify_ctseg_raw_checksums(
 /// and offline `trajectdb scrub` NEVER report healthy over a tampered custom table!
 ///
 /// Returns `true` when `cancel` was observed between tables or segments.
+/// Result tuple of [`CustomTableStore::insert_rows_idempotent_returning_coerced_with_seq_in`]:
+/// `(inserted_count, replayed, coerced_rows, assigned_write_seq_range)`.
+pub(crate) type CustomInsertWithSeq = (usize, bool, Vec<CustomRow>, Option<(u64, u64)>);
+
+/// Scrub every custom table under `data_dir/custom_tables/`.
+#[cfg(test)]
 pub(crate) fn scrub_custom_tables_dir(
     data_dir: &Path,
     key_ring: Option<&KeyRing>,
     segments_checked: &mut usize,
     corruptions_found: &mut Vec<String>,
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    let empty_shredded = HashSet::new();
+    let mut ignored_shredded = Vec::new();
+    scrub_custom_tables_dir_with_shredded(
+        data_dir,
+        key_ring,
+        &empty_shredded,
+        segments_checked,
+        corruptions_found,
+        &mut ignored_shredded,
+        cancel,
+    )
+}
+
+/// Scrub every custom table under `data_dir/custom_tables/`, recognizing columns whose named
+/// encryption key is recorded as retired in the authenticated erasure ledger.
+pub(crate) fn scrub_custom_tables_dir_with_shredded(
+    data_dir: &Path,
+    key_ring: Option<&KeyRing>,
+    shredded_keys: &HashSet<String>,
+    segments_checked: &mut usize,
+    corruptions_found: &mut Vec<String>,
+    shredded_columns: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
 ) -> bool {
     let custom_root = data_dir.join("custom_tables");
@@ -101600,7 +101809,15 @@ pub(crate) fn scrub_custom_tables_dir(
             }
             *segments_checked += 1;
             if let Some(schema) = schema_opt {
-                let rep = check_ctseg_file_integrity(&seg_path, seg_id, 0, schema, key_ring);
+                let rep = check_ctseg_file_integrity_with_shredded(
+                    &seg_path,
+                    seg_id,
+                    0,
+                    schema,
+                    key_ring,
+                    shredded_keys,
+                    Some(shredded_columns),
+                );
                 if !rep.passed {
                     corruptions_found.push(format!(
                         "custom_tables/{table_name}/{}: {}",

@@ -670,16 +670,51 @@ pub fn discover_migrations(dir: &Path) -> Result<Vec<DiscoveredMigration>> {
     Ok(out)
 }
 
-/// Split a multi-statement SQL script into individual non-empty executable statements.
+/// Skip a `/* ... */` block comment starting at `bytes[i..i+2] == b"/*"`,
+/// tracking nested `/* ... */` depth. Returns `(next_index, terminated)`.
+fn skip_nested_block_comment(bytes: &[u8], start: usize) -> (usize, bool) {
+    let len = bytes.len();
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i < len && depth > 0 {
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    (i, depth == 0)
+}
+
+/// Split a multi-statement SQL script into individual non-empty executable statements,
+/// returning a parse error if any `/* ... */` block comment (including nested comments)
+/// is unterminated.
 ///
 /// Correctly handles:
 /// - `-- ...` single-line comments (including comments at EOF without newline)
-/// - `/* ... */` multi-line block comments
+/// - `/* ... */` multi-line and nested block comments (tracking nesting depth)
 /// - Single-quoted `'...'`, double-quoted `"..."`, and backtick-quoted `` `...` ``
 ///   literals/identifiers with both doubled (`''`, `""`, `` `` ``) and backslash
 ///   (`\'`, `\"`, `\\`) escape sequences
 /// - Empty or comment-only statements (stripped cleanly).
+pub fn split_sql_statements_checked(sql: &str) -> Result<Vec<String>> {
+    split_sql_statements_impl(sql, true)
+}
+
+/// Split a multi-statement SQL script into individual non-empty executable statements.
+///
+/// Tracks nested `/* ... */` block comment depth so statements inside nested block
+/// comments are never extracted. Callers that must reject unterminated block comments
+/// before executing any statement should use [`split_sql_statements_checked`].
 pub fn split_sql_statements(sql: &str) -> Vec<String> {
+    split_sql_statements_impl(sql, false).unwrap_or_default()
+}
+
+fn split_sql_statements_impl(sql: &str, strict_comments: bool) -> Result<Vec<String>> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut statements = Vec::new();
@@ -705,11 +740,11 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
                 continue;
             }
             if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
+                let (next_i, terminated) = skip_nested_block_comment(bytes, i);
+                if strict_comments && !terminated {
+                    return Err(DbError::QueryParse("unterminated block comment".into()));
                 }
-                i = (i + 2).min(len);
+                i = next_i;
                 continue;
             }
             if b == b';' {
@@ -729,11 +764,11 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
             continue;
         }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            let (next_i, terminated) = skip_nested_block_comment(bytes, i);
+            if strict_comments && !terminated {
+                return Err(DbError::QueryParse("unterminated block comment".into()));
             }
-            i = (i + 2).min(len);
+            i = next_i;
             continue;
         }
         if b == b'\'' || b == b'"' || b == b'`' {
@@ -781,7 +816,7 @@ pub fn split_sql_statements(sql: &str) -> Vec<String> {
         }
     }
 
-    statements
+    Ok(statements)
 }
 
 fn strip_trailing_comments(s: &str) -> &str {
@@ -898,5 +933,44 @@ mod progress_tests {
         fs::remove_file(dir.join(MIGRATION_PROGRESS_FILE)).unwrap();
         assert!(MigrationStore::open(&dir).unwrap().progress("v").unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_sql_statements_tracks_nested_block_comments() {
+        let dashdash_nested = "\
+CREATE TABLE note (id UInt64) ENGINE = MergeTree ORDER BY id;
+/* disabled: /* old */ DROP TABLE keep;
+-- */
+INSERT INTO note VALUES (1);
+";
+        let stmts = split_sql_statements_checked(dashdash_nested).unwrap();
+        assert_eq!(stmts.len(), 2, "got: {stmts:?}");
+        assert!(stmts[0].starts_with("CREATE TABLE note"));
+        assert!(stmts[1].starts_with("INSERT INTO note VALUES (1)"));
+        assert!(stmts.iter().all(|s| !s.contains("DROP TABLE")));
+
+        let multiline_nested = "\
+CREATE TABLE note (id UInt64) ENGINE = MergeTree ORDER BY id;
+/* disabled for now:
+ /* old: rebuild keep */
+ DROP TABLE keep;
+*/
+INSERT INTO note VALUES (1);
+";
+        let stmts2 = split_sql_statements_checked(multiline_nested).unwrap();
+        assert_eq!(stmts2.len(), 2, "got: {stmts2:?}");
+        assert!(stmts2.iter().all(|s| !s.contains("DROP TABLE")));
+
+        let deep_nested = "SELECT /* a /* b /* c */ still b */ still a */ 1; SELECT 2;";
+        let stmts3 = split_sql_statements_checked(deep_nested).unwrap();
+        assert_eq!(stmts3.len(), 2, "got: {stmts3:?}");
+
+        let unterminated_nested = "CREATE TABLE keep (id UInt64) ENGINE = MergeTree ORDER BY id;\n/* outer /* inner */";
+        let err = split_sql_statements_checked(unterminated_nested).unwrap_err();
+        assert!(matches!(err, DbError::QueryParse(_)), "{err}");
+
+        let unterminated_plain = "SELECT 1; /* unclosed comment";
+        let err2 = split_sql_statements_checked(unterminated_plain).unwrap_err();
+        assert!(matches!(err2, DbError::QueryParse(_)), "{err2}");
     }
 }

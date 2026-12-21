@@ -13450,10 +13450,15 @@ fn handle_admin_record_migration(
             }
             Some(stmts)
         } else {
-            parsed
+            match parsed
                 .get("sql")
                 .and_then(|v| v.as_str())
-                .map(crate::storage::migrations::split_sql_statements)
+                .map(crate::storage::migrations::split_sql_statements_checked)
+                .transpose()
+            {
+                Ok(stmts) => stmts,
+                Err(e) => return db_err_to_http_resp(e),
+            }
         };
 
     let checksum = match parsed

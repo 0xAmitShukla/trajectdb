@@ -7218,19 +7218,22 @@ fn extract_complete_shell_statements(buf: &mut String) -> Vec<String> {
             }
             continue;
         }
-        // Block comment `/* ... */`
+        // Block comment `/* ... */` (tracks nested depth)
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i += 2;
-            let mut closed = false;
-            while i + 1 < len {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
                     i += 2;
-                    closed = true;
-                    break;
+                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
                 }
-                i += 1;
             }
-            if !closed {
+            if depth > 0 {
                 // Still inside unclosed block comment
                 break;
             }
@@ -8068,7 +8071,14 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                 if !plan.pending.is_empty() {
                     println!("Pending migrations:");
                     for p in &plan.pending {
-                        let stmts = trajectdb::storage::migrations::split_sql_statements(&p.sql);
+                        let stmts =
+                            trajectdb::storage::migrations::split_sql_statements_checked(&p.sql)
+                                .map_err(|e| {
+                                    DbError::QueryParse(format!(
+                                        "migration '{}' parse failed: {e}",
+                                        p.version
+                                    ))
+                                })?;
                         println!(
                             "  [PENDING] {} ({} statement(s), blake3:{}..)",
                             p.version,
@@ -8193,13 +8203,18 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                     ]);
                 }
                 for p in &plan.pending {
+                    let stmts =
+                        trajectdb::storage::migrations::split_sql_statements_checked(&p.sql)
+                            .map_err(|e| {
+                                DbError::QueryParse(format!(
+                                    "migration '{}' parse failed: {e}",
+                                    p.version
+                                ))
+                            })?;
                     rows.push(vec![
                         JsonValue::String(p.version.clone()),
                         JsonValue::String("PENDING".to_string()),
-                        JsonValue::Int(
-                            trajectdb::storage::migrations::split_sql_statements(&p.sql).len()
-                                as i64,
-                        ),
+                        JsonValue::Int(stmts.len() as i64),
                         JsonValue::Int(0),
                         JsonValue::String(short_checksum(&p.checksum, 12)),
                     ]);
@@ -8316,6 +8331,15 @@ fn cmd_migrate(args: &[String]) -> Result<()> {
                         plan.applied.len()
                     );
                     return Ok(());
+                }
+                for mig in &view.to_apply {
+                    trajectdb::storage::migrations::split_sql_statements_checked(&mig.sql)
+                        .map_err(|e| {
+                            DbError::QueryParse(format!(
+                                "migration '{}' parse failed: {e}",
+                                mig.version
+                            ))
+                        })?;
                 }
                 let mut applied_count = 0usize;
                 for mig in view.to_apply {

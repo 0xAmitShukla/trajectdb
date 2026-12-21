@@ -13,6 +13,8 @@ mod audit_recovery;
 mod audit_upgrade;
 #[path = "clickhouse_http_readonly_enforcement.rs"]
 mod clickhouse_http_readonly_enforcement;
+#[path = "e2e_compliance_strict_schema_and_shred.rs"]
+mod e2e_compliance_strict_schema_and_shred;
 #[path = "e2e_gdpr_vacuum_purge_visibility.rs"]
 mod e2e_gdpr_vacuum_purge_visibility;
 #[cfg(feature = "full")]

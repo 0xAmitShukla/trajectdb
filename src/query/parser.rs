@@ -124,9 +124,24 @@ fn skip_ws_and_comments(mut s: &str) -> &str {
                 None => return "",
             }
         } else if let Some(rest) = s.strip_prefix("/*") {
-            match rest.find("*/") {
-                Some(idx) => s = &rest[idx + 2..],
-                None => return "",
+            let bytes = rest.as_bytes();
+            let mut i = 0usize;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth == 0 {
+                s = &rest[i..];
+            } else {
+                return "";
             }
         } else {
             return s;

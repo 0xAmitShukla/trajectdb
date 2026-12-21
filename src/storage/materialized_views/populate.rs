@@ -81,7 +81,7 @@ enum Delta {
     Spans(Vec<Span>),
     Scores(Vec<EvalScore>),
     ScoreDeletes(Vec<(String, u64)>),
-    Rows(Vec<CustomRow>),
+    Rows(Vec<CustomRow>, Option<(u64, u64)>),
 }
 
 struct Queue {
@@ -272,7 +272,12 @@ impl Populations {
         );
     }
 
-    pub(super) fn capture_rows<R: std::borrow::Borrow<CustomRow>>(&self, table: &str, rows: &[R]) {
+    pub(super) fn capture_rows_with_seq<R: std::borrow::Borrow<CustomRow>>(
+        &self,
+        table: &str,
+        rows: &[R],
+        seq_range: Option<(u64, u64)>,
+    ) {
         if self.active.load(AtomicOrdering::Acquire) {
             self.capture(
                 &MvSourceTable::Custom(table.into()),
@@ -286,7 +291,7 @@ impl Populations {
                         })
                         .sum()
                 },
-                || Delta::Rows(rows.iter().map(|r| r.borrow().clone()).collect()),
+                || Delta::Rows(rows.iter().map(|r| r.borrow().clone()).collect(), seq_range),
             );
         }
     }
@@ -554,6 +559,12 @@ impl<'a> Population<'a> {
         Ok(matched)
     }
 
+    pub(crate) fn set_custom_applied_seq(&mut self, seq: u64) {
+        if let Some(mv) = self.mv.as_mut() {
+            mv.init_custom_seq(seq);
+        }
+    }
+
     pub(crate) fn rows(&mut self, rows: &[CustomRow]) -> Result<usize> {
         #[cfg(test)]
         fold_hook(self.ctx);
@@ -562,6 +573,9 @@ impl<'a> Population<'a> {
         for chunk in rows.chunks(256) {
             self.ctx.check()?;
             for row in chunk {
+                if !mv.def.custom_row_matches_live_scope(row) {
+                    continue;
+                }
                 count += usize::from(
                     mv.ingest_row_returning_key(&CustomRowAccessor(row))
                         .is_some(),
@@ -598,7 +612,15 @@ impl<'a> Population<'a> {
                 Delta::Spans(rows) => self.spans(&rows, false)?,
                 Delta::Scores(rows) => self.scores(&rows)?,
                 Delta::ScoreDeletes(deletes) => self.score_deletes(&deletes)?,
-                Delta::Rows(rows) => self.rows(&rows)?,
+                Delta::Rows(rows, seq_range) => {
+                    let count = self.rows(&rows)?;
+                    if let Some((start_seq, end_seq)) = seq_range
+                        && let Some(mv) = self.mv.as_mut()
+                    {
+                        mv.record_custom_seq_range(start_seq, end_seq);
+                    }
+                    count
+                }
             };
         }
         self.spill()?;

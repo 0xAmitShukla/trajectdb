@@ -3320,6 +3320,12 @@ struct LoadedMv {
     applied_raft_indices: BTreeMap<u32, u64>,
     /// Highest `(raft_index, step_ordinal)` durably applied per `shard_id` to this MV (`TRA-396`).
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
+    /// Contiguous `write_seq` watermark durably applied from a custom source table (`None` for
+    /// non-custom views or pre-tracking checkpoints).
+    applied_custom_seq: Option<u64>,
+    /// Sorted, disjoint, non-adjacent `(start_seq, end_seq)` custom-table write ranges applied
+    /// ahead of `applied_custom_seq` during concurrent out-of-order inserts.
+    applied_custom_ranges: Vec<(u64, u64)>,
     // Older checkpoints could persist invalidated groups without erasing them.
     legacy_span_checkpoint: bool,
     /// Cached index of this MV's unconditional `COUNT(*)`/`COUNT(1)` aggregate (if any).
@@ -3389,6 +3395,8 @@ impl LoadedMv {
             state_corrupt: false,
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
+            applied_custom_seq: None,
+            applied_custom_ranges: Vec::new(),
             legacy_span_checkpoint: false,
             uncond_count_idx,
             total_count_rows: 0,
@@ -3433,6 +3441,56 @@ impl LoadedMv {
             .entry(shard_id)
             .and_modify(|v| *v = (*v).max(raft_index))
             .or_insert(raft_index);
+    }
+
+    pub(super) fn init_custom_seq(&mut self, seq: u64) {
+        self.applied_custom_seq = Some(seq);
+        self.applied_custom_ranges.clear();
+    }
+
+    pub(super) fn is_custom_seq_applied(&self, seq: u64) -> bool {
+        let Some(watermark) = self.applied_custom_seq else {
+            return false;
+        };
+        if seq <= watermark {
+            return true;
+        }
+        self.applied_custom_ranges
+            .iter()
+            .any(|&(s, e)| seq >= s && seq <= e)
+    }
+
+    pub(super) fn record_custom_seq_range(&mut self, start: u64, end: u64) {
+        if start == 0 || end < start {
+            return;
+        }
+        let mut watermark = self.applied_custom_seq.unwrap_or(0);
+        if end <= watermark {
+            return;
+        }
+        let eff_start = start.max(watermark.saturating_add(1));
+        self.applied_custom_ranges.push((eff_start, end));
+        self.applied_custom_ranges.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.applied_custom_ranges.len());
+        for (s, e) in self.applied_custom_ranges.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((s, e));
+            }
+        }
+        let mut remaining = Vec::with_capacity(merged.len());
+        for (s, e) in merged {
+            if s <= watermark.saturating_add(1) {
+                watermark = watermark.max(e);
+            } else {
+                remaining.push((s, e));
+            }
+        }
+        self.applied_custom_seq = Some(watermark);
+        self.applied_custom_ranges = remaining;
     }
 
     /// Recompute both O(1) group summaries from the groups: `total_count_rows` and
@@ -3888,6 +3946,22 @@ impl LoadedMv {
             }
             root.insert("applied_raft_steps".into(), JsonValue::Object(sm));
         }
+        if let Some(seq) = self.applied_custom_seq {
+            root.insert("applied_custom_seq".into(), JsonValue::Int(seq as i64));
+            if !self.applied_custom_ranges.is_empty() {
+                let ranges = self
+                    .applied_custom_ranges
+                    .iter()
+                    .map(|&(s, e)| {
+                        JsonValue::Array(vec![
+                            JsonValue::Int(s as i64),
+                            JsonValue::Int(e as i64),
+                        ])
+                    })
+                    .collect();
+                root.insert("applied_custom_ranges".into(), JsonValue::Array(ranges));
+            }
+        }
         if !touched_seen.is_empty() {
             // TMVW v1 promises a JSON object. Older readers consume the exact
             // same group and removal records and skip this optional LWW index.
@@ -4060,6 +4134,28 @@ impl LoadedMv {
                 }
             }
         }
+        if let Some(seq) = parsed.get("applied_custom_seq").and_then(JsonValue::as_u64) {
+            self.applied_custom_seq = Some(seq);
+            self.applied_custom_ranges.clear();
+            if let Some(arr) = parsed
+                .get("applied_custom_ranges")
+                .and_then(|x| x.as_array())
+            {
+                for item in arr {
+                    if let Some(pair) = item.as_array()
+                        && let (Some(s), Some(e)) = (
+                            pair.first().and_then(JsonValue::as_u64),
+                            pair.get(1).and_then(JsonValue::as_u64),
+                        )
+                        && s > 0
+                        && e >= s
+                    {
+                        self.applied_custom_ranges.push((s, e));
+                    }
+                }
+                self.applied_custom_ranges.sort_unstable();
+            }
+        }
         Ok(())
     }
 
@@ -4110,6 +4206,22 @@ impl LoadedMv {
                 );
             }
             root.insert("applied_raft_steps".into(), JsonValue::Object(sm));
+        }
+        if let Some(seq) = self.applied_custom_seq {
+            root.insert("applied_custom_seq".into(), JsonValue::Int(seq as i64));
+            if !self.applied_custom_ranges.is_empty() {
+                let ranges = self
+                    .applied_custom_ranges
+                    .iter()
+                    .map(|&(s, e)| {
+                        JsonValue::Array(vec![
+                            JsonValue::Int(s as i64),
+                            JsonValue::Int(e as i64),
+                        ])
+                    })
+                    .collect();
+                root.insert("applied_custom_ranges".into(), JsonValue::Array(ranges));
+            }
         }
         if self.def.source_table == MvSourceTable::Spans {
             root.insert("erasure_aware".into(), JsonValue::Bool(true));
@@ -4262,6 +4374,28 @@ impl LoadedMv {
                 .unwrap_or(false);
         self.applied_raft_indices.clear();
         self.applied_raft_steps.clear();
+        self.applied_custom_seq = parsed
+            .get("applied_custom_seq")
+            .and_then(JsonValue::as_u64);
+        self.applied_custom_ranges.clear();
+        if let Some(arr) = parsed
+            .get("applied_custom_ranges")
+            .and_then(|x| x.as_array())
+        {
+            for item in arr {
+                if let Some(pair) = item.as_array()
+                    && let (Some(s), Some(e)) = (
+                        pair.first().and_then(JsonValue::as_u64),
+                        pair.get(1).and_then(JsonValue::as_u64),
+                    )
+                    && s > 0
+                    && e >= s
+                {
+                    self.applied_custom_ranges.push((s, e));
+                }
+            }
+            self.applied_custom_ranges.sort_unstable();
+        }
         if let Some(obj) = parsed
             .get("applied_raft_steps")
             .and_then(|x| x.as_object())
@@ -5209,6 +5343,16 @@ impl MaterializedViewCatalog {
         if_not_exists: bool,
         raft_step: Option<(u32, u64, u32)>,
     ) -> Result<bool> {
+        self.create_mv_with_status_at_step_and_custom_seq(def, if_not_exists, raft_step, None)
+    }
+
+    pub(crate) fn create_mv_with_status_at_step_and_custom_seq(
+        &self,
+        def: MaterializedViewDef,
+        if_not_exists: bool,
+        raft_step: Option<(u32, u64, u32)>,
+        initial_custom_seq: Option<u64>,
+    ) -> Result<bool> {
         Self::validate_definition(&def)?;
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         let _scores = self.score_io.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -5239,7 +5383,11 @@ impl MaterializedViewCatalog {
         }
         drop(guard);
         let is_spans_mv = def.source_table == MvSourceTable::Spans;
+        let is_custom_mv = matches!(def.source_table, MvSourceTable::Custom(_));
         let mut loaded = LoadedMv::new(def);
+        if is_custom_mv {
+            loaded.init_custom_seq(initial_custom_seq.unwrap_or(0));
+        }
         if let Some((sid, ridx, step)) = raft_step {
             loaded.record_raft_step(sid, ridx, step);
         }
@@ -5878,13 +6026,26 @@ impl MaterializedViewCatalog {
     /// O(batch) real-time incremental update of all MVs sourced from a generic
     /// custom table (e.g. `tracer_eval_logger`) with O(batch) `.wal` persistence.
     pub fn on_custom_rows_ingested(&self, table_name: &str, rows: &[CustomRow]) -> Result<usize> {
+        self.on_custom_rows_ingested_with_seq(table_name, rows, None)
+    }
+
+    /// O(batch) real-time incremental update of all MVs sourced from a custom table,
+    /// recording the table's durable `(start_seq, end_seq)` write range in the MV WAL/checkpoint
+    /// so startup recovery can replay any batch committed to the base table before a crash.
+    pub(crate) fn on_custom_rows_ingested_with_seq(
+        &self,
+        table_name: &str,
+        rows: &[CustomRow],
+        seq_range: Option<(u64, u64)>,
+    ) -> Result<usize> {
         if rows.is_empty() {
             return Ok(0);
         }
         // An I/O failure must undo only this batch. Serialize through
         // persistence with concurrent feeds, DDL, and checkpoint replacement.
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        self.populations.capture_rows(table_name, rows);
+        self.populations
+            .capture_rows_with_seq(table_name, rows, seq_range);
         let raft_step = crate::cluster::multi_raft::current_raft_apply_step();
         let checkpoint_every = self.checkpoint_every.load(AtomicOrdering::Relaxed).max(1);
         let mut guard = self
@@ -5903,6 +6064,8 @@ impl MaterializedViewCatalog {
             prev_batches: usize,
             prev_raft_indices: BTreeMap<u32, u64>,
             prev_raft_steps: BTreeMap<u32, (u64, u32)>,
+            prev_custom_seq: Option<u64>,
+            prev_custom_ranges: Vec<(u64, u64)>,
         }
         let mut dirty_deltas: Vec<PendingMvDelta> = Vec::new();
 
@@ -5924,6 +6087,8 @@ impl MaterializedViewCatalog {
             let prev_batches = mv.batches_since_checkpoint;
             let prev_raft_indices = mv.applied_raft_indices.clone();
             let prev_raft_steps = mv.applied_raft_steps.clone();
+            let prev_custom_seq = mv.applied_custom_seq;
+            let prev_custom_ranges = mv.applied_custom_ranges.clone();
             let mut prev_groups = HashMap::new();
             let mut matched = 0usize;
             let mut touched_groups = HashSet::new();
@@ -5936,6 +6101,14 @@ impl MaterializedViewCatalog {
                     touched_groups.insert(gk);
                     matched += 1;
                 }
+            }
+            if let Some((start_seq, end_seq)) = seq_range {
+                // If the base table was dropped and recreated with a fresh sequence counter
+                // starting below our old watermark, reset the cursor before recording this batch.
+                if mv.applied_custom_seq.is_some_and(|w| end_seq <= w) {
+                    mv.init_custom_seq(0);
+                }
+                mv.record_custom_seq_range(start_seq, end_seq);
             }
             if matched > 0 {
                 if let Some((sid, ridx, step)) = raft_step {
@@ -5964,6 +6137,8 @@ impl MaterializedViewCatalog {
                     prev_batches,
                     prev_raft_indices,
                     prev_raft_steps,
+                    prev_custom_seq,
+                    prev_custom_ranges,
                 });
             }
         }
@@ -5979,7 +6154,7 @@ impl MaterializedViewCatalog {
             };
             if let Err(err) = write_res {
                 // Roll back in-memory state of this and all subsequent unpersisted MVs so an
-                // in-process retry applies and persists them exactly once (`TRA-63`).
+                // in-process retry applies and persists them exactly once.
                 if let Ok(mut guard) = self.mvs.write() {
                     for pending in dirty_deltas.drain(idx..) {
                         if let Some(mv) = guard.views.get_mut(&pending.name) {
@@ -5996,6 +6171,8 @@ impl MaterializedViewCatalog {
                             mv.batches_since_checkpoint = pending.prev_batches;
                             mv.applied_raft_indices = pending.prev_raft_indices;
                             mv.applied_raft_steps = pending.prev_raft_steps;
+                            mv.applied_custom_seq = pending.prev_custom_seq;
+                            mv.applied_custom_ranges = pending.prev_custom_ranges;
                         }
                     }
                 }
@@ -6003,6 +6180,192 @@ impl MaterializedViewCatalog {
             }
         }
         Ok(total_updates)
+    }
+
+    /// Return `(table_name, min_applied_custom_seq)` for each custom source table that has
+    /// at least one incremental MV tracking `applied_custom_seq`.
+    pub(crate) fn custom_table_watermarks(&self) -> Vec<(String, u64)> {
+        let Ok(guard) = self.mvs.read() else {
+            return Vec::new();
+        };
+        let mut by_table: BTreeMap<String, u64> = BTreeMap::new();
+        for (source, names) in &guard.by_source {
+            let MvSourceTable::Custom(table_name) = source else {
+                continue;
+            };
+            for name in names {
+                if let Some(mv) = guard.views.get(name)
+                    && let Some(seq) = mv.applied_custom_seq
+                {
+                    by_table
+                        .entry(table_name.clone())
+                        .and_modify(|min_seq| *min_seq = (*min_seq).min(seq))
+                        .or_insert(seq);
+                }
+            }
+        }
+        by_table.into_iter().collect()
+    }
+
+    /// Reset custom-table sequence tracking on all MVs referencing `table_name` (used when
+    /// a custom table is dropped or recreated with a fresh sequence counter).
+    pub(crate) fn reset_custom_source_seq(&self, table_name: &str) -> Result<()> {
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let mut guard = self
+            .mvs
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let Some(names) = guard
+            .by_source
+            .get(&MvSourceTable::Custom(table_name.to_owned()))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let mut snapshots: Vec<(String, Vec<u8>)> = Vec::new();
+        for name in names {
+            if let Some(mv) = guard.views.get_mut(&name) {
+                mv.init_custom_seq(0);
+                mv.wal_seq = mv.wal_seq.saturating_add(1);
+                mv.checkpoint_wal_seq = mv.wal_seq;
+                mv.batches_since_checkpoint = 0;
+                snapshots.push((mv.def.name.clone(), mv.encode_state_bin()));
+            }
+        }
+        drop(guard);
+        for (name, payload) in snapshots {
+            self.write_mv_state_file(&name, &payload)?;
+            self.reset_wal(&name)?;
+        }
+        Ok(())
+    }
+
+    /// Replay custom-table rows with `write_seq` not yet applied to each custom-table MV,
+    /// persisting reconciled MV deltas when `persist` is true. Used during startup recovery
+    /// to close any gap left by a crash between base-table WAL commit and MV WAL commit.
+    pub(crate) fn reconcile_custom_table_rows(
+        &self,
+        table_name: &str,
+        rows: &[(u64, CustomRow)],
+        persist: bool,
+    ) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let checkpoint_every = self.checkpoint_every.load(AtomicOrdering::Relaxed).max(1);
+        let mut guard = self
+            .mvs
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        let MvRegistry { views, by_source, .. } = &mut *guard;
+        let Some(names) = by_source.get(&MvSourceTable::Custom(table_name.to_owned())) else {
+            return Ok(0);
+        };
+        struct PendingReconcile {
+            name: String,
+            frame_seq: u64,
+            payload: Vec<u8>,
+            is_checkpoint: bool,
+            prev_groups: HashMap<String, Option<MvGroupEntry>>,
+            prev_wal_seq: u64,
+            prev_checkpoint_wal_seq: u64,
+            prev_batches: usize,
+            prev_custom_seq: Option<u64>,
+            prev_custom_ranges: Vec<(u64, u64)>,
+        }
+        let mut dirty: Vec<PendingReconcile> = Vec::new();
+        let mut total_reconciled = 0usize;
+        for name in names {
+            let mv = views.get_mut(name).expect("indexed MV exists");
+            if mv.applied_custom_seq.is_none() {
+                continue;
+            }
+            let prev_wal_seq = mv.wal_seq;
+            let prev_checkpoint_wal_seq = mv.checkpoint_wal_seq;
+            let prev_batches = mv.batches_since_checkpoint;
+            let prev_custom_seq = mv.applied_custom_seq;
+            let prev_custom_ranges = mv.applied_custom_ranges.clone();
+            let mut prev_groups = HashMap::new();
+            let mut touched_groups = HashSet::new();
+            let mut matched = 0usize;
+            for (seq, row) in rows {
+                if mv.is_custom_seq_applied(*seq) {
+                    continue;
+                }
+                if mv.def.custom_row_matches_live_scope(row) {
+                    let accessor = CustomRowAccessor(row);
+                    if let Some((gk, _)) = mv.ingest_row_with_undo(&accessor, Some(&mut prev_groups))
+                    {
+                        touched_groups.insert(gk);
+                        matched += 1;
+                    }
+                }
+                mv.record_custom_seq_range(*seq, *seq);
+            }
+            if matched > 0 {
+                total_reconciled += matched;
+                if persist {
+                    let frame_seq = mv.wal_seq;
+                    mv.wal_seq = mv.wal_seq.saturating_add(1);
+                    mv.batches_since_checkpoint += 1;
+                    let needs_checkpoint = mv.batches_since_checkpoint >= checkpoint_every;
+                    let payload = if needs_checkpoint {
+                        mv.checkpoint_wal_seq = mv.wal_seq;
+                        mv.batches_since_checkpoint = 0;
+                        mv.encode_state_bin()
+                    } else {
+                        mv.encode_wal_delta_payload(&touched_groups, &[])
+                    };
+                    dirty.push(PendingReconcile {
+                        name: mv.def.name.clone(),
+                        frame_seq,
+                        payload,
+                        is_checkpoint: needs_checkpoint,
+                        prev_groups,
+                        prev_wal_seq,
+                        prev_checkpoint_wal_seq,
+                        prev_batches,
+                        prev_custom_seq,
+                        prev_custom_ranges,
+                    });
+                }
+            }
+        }
+        drop(guard);
+
+        for idx in 0..dirty.len() {
+            let d = &dirty[idx];
+            let write_res = if d.is_checkpoint {
+                self.write_mv_state_file(&d.name, &d.payload)
+                    .and_then(|()| self.reset_wal(&d.name))
+            } else {
+                self.append_mv_wal_delta(&d.name, d.frame_seq, &d.payload, true)
+            };
+            if let Err(err) = write_res {
+                if let Ok(mut guard) = self.mvs.write() {
+                    for pending in dirty.drain(idx..) {
+                        if let Some(mv) = guard.views.get_mut(&pending.name) {
+                            for (key, prev) in pending.prev_groups {
+                                if let Some(group) = prev {
+                                    mv.groups.insert(key, group);
+                                } else {
+                                    mv.groups.remove(&key);
+                                }
+                            }
+                            mv.recompute_total_count_rows();
+                            mv.wal_seq = pending.prev_wal_seq;
+                            mv.checkpoint_wal_seq = pending.prev_checkpoint_wal_seq;
+                            mv.batches_since_checkpoint = pending.prev_batches;
+                            mv.applied_custom_seq = pending.prev_custom_seq;
+                            mv.applied_custom_ranges = pending.prev_custom_ranges;
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        }
+        Ok(total_reconciled)
     }
 
     /// Targeted backfill for `CREATE MATERIALIZED VIEW ... POPULATE` over `spans`

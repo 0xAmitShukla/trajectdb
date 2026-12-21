@@ -6160,6 +6160,7 @@ pub(crate) fn execute_statement_inner(
                     return Err(DbError::NotFound(format!("table '{database}.{name}' not found")));
                 }
                 if dropped {
+                    let _ = db.mv_catalog().reset_custom_source_seq(&actual_name);
                     db.bump_table_idempotency_generation(&actual_name);
                     if !name.eq_ignore_ascii_case(&actual_name) {
                         db.bump_table_idempotency_generation(&name);
@@ -8494,10 +8495,21 @@ pub(crate) fn execute_statement_inner(
             };
             let mut populated_rows = 0usize;
             if !populate {
-                let _ = db.mv_catalog().create_mv_with_status_at_step(
+                let (initial_custom_seq, _cut) =
+                    if let MvSourceTable::Custom(ref tbl) = def.source_table {
+                        let cut = db.mv_catalog().source_cut(&def.source_table, qctx)?;
+                        let seq = resolve_custom_table_name(db, tbl)
+                            .and_then(|actual| db.custom_tables().current_max_write_seq(&actual))
+                            .unwrap_or(0);
+                        (Some(seq), Some(cut))
+                    } else {
+                        (None, None)
+                    };
+                let _ = db.mv_catalog().create_mv_with_status_at_step_and_custom_seq(
                     def.clone(),
                     if_not_exists,
                     mv_raft_step,
+                    initial_custom_seq,
                 )?;
             } else if !already_exists
                 && let Some(mut build) = db.mv_catalog().begin_population_at_step(
@@ -8626,6 +8638,7 @@ pub(crate) fn execute_statement_inner(
                             let pinned = db.custom_tables().pin_table(&actual);
                             drop(cut);
                             let pinned = pinned?;
+                            build.set_custom_applied_seq(pinned.max_write_seq());
                             let mut rows = pinned.scan_rows(true)?;
                             // Release the pinned files before folding and publishing.
                             drop(pinned);
@@ -8984,12 +8997,20 @@ pub(crate) fn execute_statement_inner(
                     "moved_cold".into(),
                     "moved_tape".into(),
                     "expired".into(),
+                    "pinned_expired_segments".into(),
+                    "pinned_expired_bytes".into(),
                 ],
                 rows: vec![vec![
                     res.get("moved_warm").cloned().unwrap_or(JsonValue::Int(0)),
                     res.get("moved_cold").cloned().unwrap_or(JsonValue::Int(0)),
                     res.get("moved_tape").cloned().unwrap_or(JsonValue::Int(0)),
                     res.get("expired").cloned().unwrap_or(JsonValue::Int(0)),
+                    res.get("pinned_expired_segments")
+                        .cloned()
+                        .unwrap_or(JsonValue::Int(0)),
+                    res.get("pinned_expired_bytes")
+                        .cloned()
+                        .unwrap_or(JsonValue::Int(0)),
                 ]],
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
                 segments_scanned: 0,
