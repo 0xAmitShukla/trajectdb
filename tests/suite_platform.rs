@@ -16,6 +16,8 @@ mod e2e_alerts_cdc_atql_pgwire_pricing;
 #[cfg(unix)]
 #[path = "e2e_http_scale_admission.rs"]
 mod e2e_http_scale_admission;
+#[path = "e2e_branch_writes_lake_refresh_retention.rs"]
+mod e2e_branch_writes_lake_refresh_retention;
 #[cfg(unix)]
 #[path = "e2e_tra01_soak_vm_isolation.rs"]
 mod e2e_tra01_soak_vm_isolation;
