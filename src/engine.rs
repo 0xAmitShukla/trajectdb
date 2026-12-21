@@ -23524,15 +23524,8 @@ impl TrajectDb {
     /// from `DbConfig` plus an optional external cancellation flag (e.g., PGwire `CancelRequest`).
     pub fn default_query_ctx(&self, cancel: Option<Arc<AtomicBool>>) -> QueryExecutionContext {
         if let Ok(db) = self.inner.read() {
-            let effective_max_query_ms = if in_replicated_apply()
-                || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
-            {
-                None
-            } else {
-                db.config.max_query_ms
-            };
             let mut qctx = QueryExecutionContext::new(
-                effective_max_query_ms,
+                db.config.max_query_ms,
                 db.config.max_query_memory_bytes,
                 cancel,
             );
@@ -24080,19 +24073,12 @@ impl TrajectDb {
                 }
 
                 let cancel_flag = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-                let effective_max_query_ms = if in_replicated_apply()
-                    || crate::cluster::multi_raft::current_raft_apply_entry().is_some()
-                {
-                    None
-                } else {
-                    max_query_ms
-                };
                 let mut qctx = QueryExecutionContext::new(
-                    effective_max_query_ms,
+                    max_query_ms,
                     max_query_memory_bytes,
                     Some(cancel_flag.clone()),
                 )
-                .with_start_deadline(q_start, effective_max_query_ms);
+                .with_start_deadline(q_start, max_query_ms);
                 if let Some(db_name) = active_database {
                     qctx = qctx.with_active_database(db_name);
                 }

@@ -499,15 +499,21 @@ impl Drop for RunningChild {
     }
 }
 
-/// Regression guard: a regex deadline trip or `KILL QUERY` inside a DML subquery (including
-/// silent vectorized predicates and post-commit multi-action `ALTER`) must never commit an
-/// inverted/wrong IN-set or disagree with the HTTP status and `sql.query` audit outcome.
+/// Regression guard: a regex deadline trip or `KILL QUERY` inside a DML subquery at a silent
+/// vectorized site (`VecPred::CoreStrRegex` `NOT REGEXP` on `spans` and
+/// `CompiledCtTextPred::TokenRegex` `NOT arrayExists(x -> match(x, ...), tokens(lower(s)))` on custom
+/// MergeTree `.ctseg`) must never commit an inverted/wrong IN-set or disagree with the HTTP
+/// status and `sql.query` audit outcome.
 #[test]
 fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
-    let long_a = "a".repeat(30_000);
+    let heavy_pat = format!("{}b", "a?".repeat(150));
+    let matching_val = format!("{}b", "a".repeat(60_000));
 
-    // 1. Custom MergeTree ALTER DELETE, legacy ALTER DELETE/UPDATE, and legacy DELETE FROM
-    // under max_query_ms=500 with a 30,000-char row plus 20 control rows.
+    // 1. Custom MergeTree ALTER DELETE (both `spans` NOT REGEXP and `custom_tables.rs`
+    // TokenRegex silent sites), legacy ALTER DELETE/UPDATE, and legacy DELETE FROM under a
+    // tight deadline. Every row in the subquery matches `heavy_pat` (oracle IN-set is empty),
+    // so a silent-site abort flips the negated predicate to `true` and would mutate rows if
+    // `precompute_dml_subqueries` did not fail closed on `is_tripped()`.
     {
         let dir = Dir::new("a1_dml_subq");
         let mut cfg = DbConfig::new(&dir.0);
@@ -518,45 +524,101 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
             db.query("CREATE TABLE p (id Int64, v Int64, s String) ENGINE = MergeTree ORDER BY id")
                 .unwrap();
             db.query("CREATE TABLE leg (id INT, v INT, s TEXT)").unwrap();
+            let mut spans = Vec::with_capacity(21);
             for i in 1..=20i64 {
-                db.query(&format!("INSERT INTO p VALUES ({i}, 10, 'ctl_{i}')"))
+                db.query(&format!("INSERT INTO p VALUES ({i}, 10, '{matching_val}')"))
                     .unwrap();
                 db.query(&format!("INSERT INTO leg VALUES ({i}, 10, 'ctl_{i}')"))
                     .unwrap();
+                spans.push(Span {
+                    trace_id: TraceId::new_random(),
+                    span_id: SpanId::new_random(),
+                    name: matching_val.clone(),
+                    start_ns: 1_700_000_000_000_000_000 + i as u64,
+                    end_ns: 1_700_000_000_000_000_010 + i as u64,
+                    input_tokens: i as u64,
+                    ..Span::default()
+                });
             }
-            db.query(&format!("INSERT INTO p VALUES (100, 10, '{long_a}')"))
+            db.query(&format!("INSERT INTO p VALUES (100, 10, '{matching_val}')"))
                 .unwrap();
-            db.query(&format!("INSERT INTO leg VALUES (100, 10, '{long_a}')"))
+            db.query("INSERT INTO leg VALUES (100, 10, 'ctl_100')")
                 .unwrap();
+            spans.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: matching_val.clone(),
+                start_ns: 1_700_000_000_000_000_100,
+                end_ns: 1_700_000_000_000_000_110,
+                input_tokens: 100,
+                ..Span::default()
+            });
             db.custom_tables().flush_table("p").unwrap();
+            db.ingest_spans(spans).unwrap();
             db.flush().unwrap();
+
+            // Positive oracle check: without timeout pressure, the matching strings are not
+            // selected by either silent negated predicate.
+            let oracle_spans = db
+                .query(&format!(
+                    "SELECT input_tokens FROM spans WHERE name NOT REGEXP '{heavy_pat}' LIMIT 1"
+                ))
+                .unwrap();
+            assert!(
+                oracle_spans.rows.is_empty(),
+                "oracle spans NOT REGEXP must be empty: {:?}",
+                oracle_spans.rows
+            );
+            let oracle_ct = db
+                .query(&format!(
+                    "SELECT id FROM p WHERE NOT arrayExists(x -> match(x, '{heavy_pat}'), tokens(lower(s))) LIMIT 1"
+                ))
+                .unwrap();
+            assert!(
+                oracle_ct.rows.is_empty(),
+                "oracle custom TokenRegex NOT arrayExists must be empty: {:?}",
+                oracle_ct.rows
+            );
         }
 
-        cfg.max_query_ms = Some(500);
-        let db = TrajectDb::open(cfg).unwrap();
+        cfg.max_query_ms = Some(50);
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        let spans_subq = format!(
+            "SELECT input_tokens FROM spans WHERE name NOT REGEXP '{heavy_pat}'"
+        );
+        let ct_silent_subq = format!(
+            "SELECT id FROM p WHERE NOT arrayExists(x -> match(x, '{heavy_pat}'), tokens(lower(s)))"
+        );
 
         let dml_cases = [
             (
-                "custom ALTER DELETE",
-                "ALTER TABLE p DELETE WHERE id IN (SELECT id FROM p WHERE replaceRegexpAll(s, 'a(?:.*z)?', 'b') != 'sentinel')",
+                "custom ALTER DELETE (spans NOT REGEXP silent site)",
+                format!("ALTER TABLE p DELETE WHERE id IN ({spans_subq})"),
                 "SELECT count(*) FROM p",
                 "SELECT sum(v) FROM p",
             ),
             (
-                "legacy ALTER DELETE",
-                "ALTER TABLE leg DELETE WHERE id IN (SELECT id FROM leg WHERE replaceRegexpAll(s, 'a(?:.*z)?', 'b') != 'sentinel')",
+                "custom ALTER DELETE (custom_tables TokenRegex silent site)",
+                format!("ALTER TABLE p DELETE WHERE id IN ({ct_silent_subq})"),
+                "SELECT count(*) FROM p",
+                "SELECT sum(v) FROM p",
+            ),
+            (
+                "legacy ALTER DELETE (silent NOT REGEXP subquery)",
+                format!("ALTER TABLE leg DELETE WHERE id IN ({spans_subq})"),
                 "SELECT count(*) FROM leg",
                 "SELECT sum(v) FROM leg",
             ),
             (
-                "legacy ALTER UPDATE",
-                "ALTER TABLE leg UPDATE v = 999 WHERE id IN (SELECT id FROM leg WHERE replaceRegexpAll(s, 'a(?:.*z)?', 'b') != 'sentinel')",
+                "legacy ALTER UPDATE (silent NOT REGEXP subquery)",
+                format!("ALTER TABLE leg UPDATE v = 999 WHERE id IN ({spans_subq})"),
                 "SELECT count(*) FROM leg",
                 "SELECT sum(v) FROM leg",
             ),
             (
-                "legacy DELETE FROM",
-                "DELETE FROM leg WHERE id IN (SELECT id FROM leg WHERE replaceRegexpAll(s, 'a(?:.*z)?', 'b') != 'sentinel')",
+                "legacy DELETE FROM (silent NOT REGEXP subquery)",
+                format!("DELETE FROM leg WHERE id IN ({spans_subq})"),
                 "SELECT count(*) FROM leg",
                 "SELECT sum(v) FROM leg",
             ),
@@ -565,7 +627,7 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         for (label, sql, count_q, sum_q) in dml_cases {
             let t0 = Instant::now();
             let err = db
-                .query(sql)
+                .query(&sql)
                 .expect_err(&format!("{label}: expected deadline error"));
             let elapsed = t0.elapsed();
             let low = err.to_string().to_ascii_lowercase();
@@ -580,19 +642,21 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
             assert_eq!(
                 scalar_i64(&db, count_q),
                 21,
-                "{label}: row count changed after failed subquery"
+                "{label}: row count changed after failed silent-site subquery"
             );
             assert_eq!(
                 scalar_i64(&db, sum_q),
                 210,
-                "{label}: row contents changed after failed subquery"
+                "{label}: row contents changed after failed silent-site subquery"
             );
         }
 
-        // HTTP status + sql.query audit outcome agreement on failed custom ALTER DELETE.
+        // HTTP status + sql.query audit outcome agreement on silent-site custom ALTER DELETE.
         let srv = spawn_server(db.clone(), "127.0.0.1:0", 4).unwrap();
         let addr = srv.addr.to_string();
-        let http_sql = "ALTER TABLE p DELETE WHERE id IN (SELECT id FROM p WHERE replaceRegexpAll(s, 'a(?:.*z)?', 'b') != 'http_sentinel')";
+        let http_sql = format!(
+            "ALTER TABLE p DELETE WHERE id != -991234567 AND id IN ({spans_subq})"
+        );
         let payload = format!(r#"{{"query":"{http_sql}"}}"#);
         let (status, body) = http_post_json(&addr, "/api/v1/query", &payload);
         assert_eq!(status, 504, "expected HTTP 504 timeout, got {status}: {body}");
@@ -606,7 +670,7 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
             .query_logs(200, Some("sql.query"))
             .unwrap()
             .into_iter()
-            .filter(|e| e.resource.contains("http_sentinel"))
+            .filter(|e| e.resource.contains("991234567"))
             .map(|e| e.outcome)
             .collect();
         assert!(
@@ -614,10 +678,11 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
             "sql.query audit outcome must agree with failed HTTP 504: {logged:?}"
         );
         drop(srv);
+        drop(db);
     }
 
-    // 2. Built-in spans ALTER DELETE: both replaceRegexpAll subquery and silent-site
-    // VecPred::CoreStrRegex (`name NOT REGEXP ...`) must never delete surviving control rows.
+    // 2. Built-in spans ALTER DELETE using the silent-site VecPred::CoreStrRegex
+    // (`name NOT REGEXP ...`): must trip with deadline error and delete zero rows.
     {
         let dir = Dir::new("a1_spans");
         let mut cfg = DbConfig::new(&dir.0);
@@ -625,54 +690,37 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         cfg.max_query_ms = Some(60_000);
         {
             let db = TrajectDb::open(cfg.clone()).unwrap();
-            let mut spans = Vec::new();
-            for i in 0..20u64 {
+            let mut spans = Vec::with_capacity(21);
+            for i in 0..21u64 {
                 spans.push(Span {
                     trace_id: TraceId::new_random(),
                     span_id: SpanId::new_random(),
-                    name: format!("{}b", "a".repeat(60_000)),
+                    name: matching_val.clone(),
                     start_ns: 1_700_000_000_000_000_000 + i,
                     end_ns: 1_700_000_000_000_000_010 + i,
-                    output_text: format!("ctl_{i}"),
+                    input_tokens: i + 1,
                     ..Span::default()
                 });
             }
-            spans.push(Span {
-                trace_id: TraceId::new_random(),
-                span_id: SpanId::new_random(),
-                name: format!("{}b", "a".repeat(60_000)),
-                start_ns: 1_700_000_000_000_000_100,
-                end_ns: 1_700_000_000_000_000_110,
-                output_text: long_a.clone(),
-                ..Span::default()
-            });
             db.ingest_spans(spans).unwrap();
             db.flush().unwrap();
         }
 
-        cfg.max_query_ms = Some(500);
+        cfg.max_query_ms = Some(50);
         let db = TrajectDb::open(cfg.clone()).unwrap();
         let t0 = Instant::now();
         let err = db
-            .query("ALTER TABLE spans DELETE WHERE trace_id IN (SELECT trace_id FROM spans WHERE replaceRegexpAll(output_text, 'a(?:.*z)?', 'b') != 'sentinel')")
-            .expect_err("spans ALTER DELETE subquery must hit deadline");
-        assert!(t0.elapsed() < Duration::from_secs(8));
+            .query(&format!(
+                "ALTER TABLE spans DELETE WHERE trace_id IN (SELECT trace_id FROM spans WHERE name NOT REGEXP '{heavy_pat}')"
+            ))
+            .expect_err("silent-site spans ALTER DELETE subquery must hit deadline");
+        let elapsed = t0.elapsed();
         let low = err.to_string().to_ascii_lowercase();
-        assert!(low.contains("deadline") || low.contains("timeout"), "got: {err}");
-        assert_eq!(scalar_i64(&db, "SELECT count(*) FROM spans"), 21);
-        drop(db);
-
-        // Silent-site VecPred::CoreStrRegex variant: every span's `name` matches the pattern
-        // (ends in 'b'), so `name NOT REGEXP ...` is false for all 21 rows in the oracle.
-        // Whether the tight 50ms budget completes Ok or trips Err(Timeout), zero rows may be deleted.
-        cfg.max_query_ms = Some(50);
-        let db = TrajectDb::open(cfg.clone()).unwrap();
-        let heavy_pat = format!("{}b", "a?".repeat(80));
-        let t0 = Instant::now();
-        let _res = db.query(&format!(
-            "ALTER TABLE spans DELETE WHERE trace_id IN (SELECT trace_id FROM spans WHERE name NOT REGEXP '{heavy_pat}')"
-        ));
-        assert!(t0.elapsed() < Duration::from_secs(8));
+        assert!(
+            low.contains("deadline") || low.contains("timeout"),
+            "spans ALTER DELETE: expected deadline error, got: {err}"
+        );
+        assert!(elapsed < Duration::from_secs(8));
         drop(db);
 
         cfg.max_query_ms = Some(60_000);
@@ -684,16 +732,17 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         );
     }
 
-    // 3. KILL QUERY during action 2 of a two-action ALTER (custom and legacy):
-    // action 1 commits (+1 to v), action 2's subquery is killed before any deletion commits.
+    // 3. KILL QUERY during action 2 of a two-action ALTER (custom and legacy) using the
+    // silent-site `NOT REGEXP` IN-subquery: action 1 commits (+1 to v), action 2's subquery
+    // is killed before any deletion commits.
     for (label, ddl, table) in [
         (
-            "custom two-action ALTER KILL",
+            "custom two-action ALTER KILL (silent NOT REGEXP subquery)",
             "CREATE TABLE k_ct (id Int64, v Int64, s String) ENGINE = MergeTree ORDER BY id",
             "k_ct",
         ),
         (
-            "legacy two-action ALTER KILL",
+            "legacy two-action ALTER KILL (silent NOT REGEXP subquery)",
             "CREATE TABLE k_leg (id INT, v INT, s TEXT)",
             "k_leg",
         ),
@@ -708,14 +757,30 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
             db.query(&format!("INSERT INTO {table} VALUES ({i}, 10, 'ctl_{i}')"))
                 .unwrap();
         }
-        db.query(&format!("INSERT INTO {table} VALUES (100, 10, '{long_a}')"))
+        db.query(&format!("INSERT INTO {table} VALUES (100, 10, 'ctl_100')"))
             .unwrap();
         if table == "k_ct" {
             db.custom_tables().flush_table(table).unwrap();
         }
+        // Seed 120 spans so the unkilled silent NOT REGEXP scan runs several seconds, giving
+        // `SHOW PROCESSLIST` + `KILL QUERY` reliable time to cancel action 2 mid-scan.
+        let mut spans = Vec::with_capacity(120);
+        for i in 1..=120u64 {
+            spans.push(Span {
+                trace_id: TraceId::new_random(),
+                span_id: SpanId::new_random(),
+                name: matching_val.clone(),
+                start_ns: 1_700_000_000_000_000_000 + i,
+                end_ns: 1_700_000_000_000_000_010 + i,
+                input_tokens: ((i - 1) % 20) + 1,
+                ..Span::default()
+            });
+        }
+        db.ingest_spans(spans).unwrap();
+        db.flush().unwrap();
 
         let alter_sql = format!(
-            "ALTER TABLE {table} UPDATE v = v + 1 WHERE id <= 20, DELETE WHERE id IN (SELECT id FROM {table} WHERE replaceRegexpAll(s, 'a(?:.*z)?', 'b') != 'kill_sentinel')"
+            "ALTER TABLE {table} UPDATE v = v + 1 WHERE id <= 20, DELETE WHERE id != -991234568 AND id IN (SELECT input_tokens FROM spans WHERE name NOT REGEXP '{heavy_pat}')"
         );
         let db_bg = Arc::clone(&db);
         let started = Arc::new(AtomicBool::new(false));
@@ -727,7 +792,7 @@ fn dml_subquery_regex_deadline_and_kill_never_commit_wrong_rows() {
         while !started.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let kill_at = kill_matching_query_in_processlist(&db, "kill_sentinel");
+        let kill_at = kill_matching_query_in_processlist(&db, "991234568");
         let res = handle.join().expect("alter thread panicked");
         let err = res.expect_err(&format!("{label}: expected cancellation error"));
         assert!(
@@ -939,26 +1004,45 @@ fn insert_values_regex_deadline_and_kill_never_commit_partial_row() {
     }
 }
 
-/// Replicated log apply must remain exempt from node-local `max_query_ms` deadlines across
-/// DML paths (`ALTER TABLE` custom/spans/legacy, legacy `DELETE FROM`, and `INSERT ... VALUES`)
-/// so mixed-timing replicas never diverge on committed entries.
+/// Replicated log apply must not gain new deadline failures from the regex abort hook or the
+/// `precompute_dml_subqueries` post-precompute check when a subquery or `INSERT ... VALUES`
+/// regex runs past `max_query_ms`, while preserving `dev`'s existing statement-entry
+/// `qctx.check()` behavior during level-1 replicated apply.
 #[test]
-fn replicated_apply_dml_exempt_from_node_local_deadline() {
+fn replicated_apply_preserves_dev_deadline_and_precompute_behavior() {
+    let slow_a = "a".repeat(16_000);
+    let slow_b = "b".repeat(16_000);
+    // Single-column `.ctseg` fast-path subquery (`load_typed_columns_filtered` + `TokenRegex`)
+    // runs without a trailing `qctx.check()` inside `SELECT`, so the only post-subquery deadline
+    // check on `ALTER`/`DELETE` is the new one in `precompute_dml_subqueries`.
+    let rep_pat = format!("{}b", "a?".repeat(200));
+    let matching_val = format!("{}b", "a".repeat(120_000));
     let dir = Dir::new("replicated_apply");
     let mut cfg = DbConfig::new(&dir.0);
     cfg.auto_sketch_embeddings = false;
     cfg.max_query_ms = Some(60_000);
     {
         let db = TrajectDb::open(cfg.clone()).unwrap();
+        db.query(
+            "CREATE TABLE rep_lookup (k Int64, val Int64, s String) ENGINE = MergeTree ORDER BY k",
+        )
+        .unwrap();
         db.query("CREATE TABLE rep_ct (id Int64, v Int64, s String) ENGINE = MergeTree ORDER BY id")
             .unwrap();
         db.query("CREATE TABLE rep_leg (id INT, v INT, s TEXT)").unwrap();
+        for (k, val) in [(1i64, 77i64), (2, 2), (3, 3)] {
+            db.query(&format!(
+                "INSERT INTO rep_lookup VALUES ({k}, {val}, '{matching_val}')"
+            ))
+            .unwrap();
+        }
         for i in 1..=4i64 {
             db.query(&format!("INSERT INTO rep_ct VALUES ({i}, 10, 'r{i}')"))
                 .unwrap();
             db.query(&format!("INSERT INTO rep_leg VALUES ({i}, 10, 'r{i}')"))
                 .unwrap();
         }
+        db.custom_tables().flush_table("rep_lookup").unwrap();
         db.custom_tables().flush_table("rep_ct").unwrap();
         let spans = vec![
             Span {
@@ -967,6 +1051,7 @@ fn replicated_apply_dml_exempt_from_node_local_deadline() {
                 name: "rep_del".into(),
                 start_ns: 1_700_000_000_000_000_001,
                 end_ns: 1_700_000_000_000_000_002,
+                input_tokens: 3,
                 ..Span::default()
             },
             Span {
@@ -975,6 +1060,7 @@ fn replicated_apply_dml_exempt_from_node_local_deadline() {
                 name: "rep_keep".into(),
                 start_ns: 1_700_000_000_000_000_003,
                 end_ns: 1_700_000_000_000_000_004,
+                input_tokens: 99,
                 ..Span::default()
             },
         ];
@@ -982,34 +1068,155 @@ fn replicated_apply_dml_exempt_from_node_local_deadline() {
         db.flush().unwrap();
     }
 
-    // Reopen with a 0ms node-local deadline so every non-exempt qctx.check() expires immediately.
-    cfg.max_query_ms = Some(0);
+    // Part 1: Budget large enough for statement-entry `qctx.check()` at t=0, but shorter than
+    // the regex evaluation inside each subquery / `INSERT VALUES`. The deadline expires before
+    // `precompute_dml_subqueries` finishes; replicated apply must still succeed without tripping
+    // the new regex abort hook or the new post-precompute check.
+    cfg.max_query_ms = Some(100);
     let db = TrajectDb::open(cfg.clone()).unwrap();
-    for sql in [
-        "ALTER TABLE rep_ct UPDATE v = 77 WHERE id = 1",
-        "ALTER TABLE rep_ct DELETE WHERE id = 2",
-        "ALTER TABLE spans DELETE WHERE name = 'rep_del'",
-        "ALTER TABLE rep_leg UPDATE v = 77 WHERE id = 1",
-        "ALTER TABLE rep_leg DELETE WHERE id = 2",
-        "DELETE FROM rep_leg WHERE id = 3",
-        "INSERT INTO rep_ct (id, v, s) VALUES (10, 10, replaceRegexpAll('aaaa', 'a', 'b'))",
-    ] {
+    let cases = [
+        format!(
+            "ALTER TABLE rep_ct UPDATE v = (SELECT val FROM rep_lookup WHERE k = 1 AND arrayExists(x -> match(x, '{rep_pat}'), tokens(lower(s)))) WHERE id = 1"
+        ),
+        format!(
+            "ALTER TABLE rep_ct DELETE WHERE id IN (SELECT val FROM rep_lookup WHERE k = 2 AND arrayExists(x -> match(x, '{rep_pat}'), tokens(lower(s))))"
+        ),
+        format!(
+            "ALTER TABLE spans DELETE WHERE input_tokens IN (SELECT val FROM rep_lookup WHERE k = 3 AND arrayExists(x -> match(x, '{rep_pat}'), tokens(lower(s))))"
+        ),
+        format!(
+            "ALTER TABLE rep_leg UPDATE v = (SELECT val FROM rep_lookup WHERE k = 1 AND arrayExists(x -> match(x, '{rep_pat}'), tokens(lower(s)))) WHERE id = 1"
+        ),
+        format!(
+            "ALTER TABLE rep_leg DELETE WHERE id IN (SELECT val FROM rep_lookup WHERE k = 2 AND arrayExists(x -> match(x, '{rep_pat}'), tokens(lower(s))))"
+        ),
+        format!(
+            "DELETE FROM rep_leg WHERE id IN (SELECT val FROM rep_lookup WHERE k = 3 AND arrayExists(x -> match(x, '{rep_pat}'), tokens(lower(s))))"
+        ),
+        format!(
+            "INSERT INTO rep_ct (id, v, s) VALUES (10, 10, replaceRegexpAll('{slow_a}', 'a(?:.*z)?', 'b'))"
+        ),
+    ];
+    for sql in &cases {
+        let t0 = Instant::now();
         db.query_as_role_replicated_apply(sql, None)
-            .unwrap_or_else(|e| panic!("replicated apply failed on `{sql}` under max_query_ms=0: {e}"));
+            .unwrap_or_else(|e| panic!("replicated apply failed on `{sql}`: {e}"));
+        assert!(
+            t0.elapsed() >= Duration::from_millis(100),
+            "replicated apply case `{sql}` finished in {:?} < 100ms; deadline did not expire during eval",
+            t0.elapsed()
+        );
     }
     drop(db);
+
+    // Part 2: `dev` parity — level-1 replicated apply still carries `db.config.max_query_ms`
+    // and enforces existing statement-entry `qctx.check()` when `max_query_ms = Some(0)`.
+    cfg.max_query_ms = Some(0);
+    let db_zero = TrajectDb::open(cfg.clone()).unwrap();
+    let zero_err = db_zero
+        .query_as_role_replicated_apply("ALTER TABLE rep_ct UPDATE v = 88 WHERE id = 4", None)
+        .expect_err("level-1 replicated apply must preserve dev statement-entry deadline check under max_query_ms=0");
+    let low = zero_err.to_string().to_ascii_lowercase();
+    assert!(
+        low.contains("deadline") || low.contains("timeout"),
+        "expected timeout under max_query_ms=0, got: {zero_err}"
+    );
+    drop(db_zero);
 
     cfg.max_query_ms = Some(60_000);
     let verify = TrajectDb::open(cfg).unwrap();
     assert_eq!(scalar_i64(&verify, "SELECT count(*) FROM rep_ct"), 4);
     assert_eq!(scalar_i64(&verify, "SELECT v FROM rep_ct WHERE id = 1"), 77);
+    assert_eq!(scalar_i64(&verify, "SELECT v FROM rep_ct WHERE id = 4"), 10);
     assert_eq!(
         verify.query("SELECT s FROM rep_ct WHERE id = 10").unwrap().rows,
-        vec![vec![JsonValue::String("bbbb".into())]]
+        vec![vec![JsonValue::String(slow_b)]]
     );
     assert_eq!(scalar_i64(&verify, "SELECT count(*) FROM spans"), 1);
     assert_eq!(scalar_i64(&verify, "SELECT count(*) FROM rep_leg"), 2);
     assert_eq!(scalar_i64(&verify, "SELECT v FROM rep_leg WHERE id = 1"), 77);
+}
+
+/// Regression guard: constant column defaults in `CREATE TABLE` (custom and built-in extension)
+/// and `CREATE DICTIONARY` must preserve `dev` behavior for non-abort eval errors (both directly
+/// and in replicated apply), while still aborting before creation when a regex deadline trips
+/// outside replicated apply.
+#[test]
+fn create_table_and_dictionary_constant_defaults_preserve_dev_eval_errors_and_abort_on_deadline() {
+    let dir = Dir::new("create_defaults");
+    let mut cfg = DbConfig::new(&dir.0);
+    cfg.auto_sketch_embeddings = false;
+    cfg.max_query_ms = Some(60_000);
+    {
+        let db = TrajectDb::open(cfg.clone()).unwrap();
+
+        // Non-abort eval errors accepted on `dev` / v1.12.0 (invalid regex pattern and
+        // unsupported `dateAdd` unit) must remain accepted both directly and in replicated apply.
+        for sql in [
+            "CREATE TABLE ct_bad_re (id Int64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE ct_bad_date (id Int64, s String DEFAULT toString(dateAdd('bogus_unit', 1, '2026-01-01'))) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE IF NOT EXISTS spans (ext_bad_re String DEFAULT replaceRegexpAll('x', '(', 'y'))",
+            "CREATE DICTIONARY dict_bad_re (id UInt64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) PRIMARY KEY id LAYOUT(HASHED())",
+        ] {
+            db.query(sql)
+                .unwrap_or_else(|e| panic!("direct DDL must preserve dev acceptance on `{sql}`: {e}"));
+        }
+        for sql in [
+            "CREATE TABLE ct_bad_re_rep (id Int64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) ENGINE = MergeTree ORDER BY id",
+            "CREATE TABLE IF NOT EXISTS spans (ext_bad_re_rep String DEFAULT replaceRegexpAll('x', '(', 'y'))",
+            "CREATE DICTIONARY dict_bad_re_rep (id UInt64, s String DEFAULT replaceRegexpAll('x', '(', 'y')) PRIMARY KEY id LAYOUT(HASHED())",
+        ] {
+            db.query_as_role_replicated_apply(sql, None)
+                .unwrap_or_else(|e| panic!("replicated apply DDL must preserve dev acceptance on `{sql}`: {e}"));
+        }
+    }
+
+    // Outside replicated apply, a regex deadline trip in a constant default still aborts
+    // cleanly before creating the table or dictionary.
+    cfg.max_query_ms = Some(500);
+    let db = TrajectDb::open(cfg.clone()).unwrap();
+    let long_a = "a".repeat(30_000);
+    {
+        let sql = format!(
+            "CREATE TABLE ct_slow_re (id Int64, s String DEFAULT replaceRegexpAll('{long_a}', 'a(?:.*z)?', 'b')) ENGINE = MergeTree ORDER BY id"
+        );
+        let t0 = Instant::now();
+        let err = db
+            .query(&sql)
+            .expect_err("custom CREATE TABLE slow regex default: expected deadline error");
+        assert!(t0.elapsed() < Duration::from_secs(8));
+        let low = err.to_string().to_ascii_lowercase();
+        assert!(
+            low.contains("deadline") || low.contains("timeout"),
+            "custom CREATE TABLE slow regex default: expected deadline error, got: {err}"
+        );
+        assert!(
+            db.query("SELECT count(*) FROM ct_slow_re").is_err(),
+            "custom CREATE TABLE slow regex default: aborted DDL must not have created the table"
+        );
+    }
+    {
+        let sql = format!(
+            "CREATE DICTIONARY dict_slow_re (id UInt64, s String DEFAULT replaceRegexpAll('{long_a}', 'a(?:.*z)?', 'b')) PRIMARY KEY id LAYOUT(HASHED())"
+        );
+        let t0 = Instant::now();
+        let err = db
+            .query(&sql)
+            .expect_err("CREATE DICTIONARY slow regex default: expected deadline error");
+        assert!(t0.elapsed() < Duration::from_secs(8));
+        let low = err.to_string().to_ascii_lowercase();
+        assert!(
+            low.contains("deadline") || low.contains("timeout"),
+            "CREATE DICTIONARY slow regex default: expected deadline error, got: {err}"
+        );
+        assert!(
+            db.dictionaries()
+                .get_dictionary("dict_slow_re")
+                .unwrap()
+                .is_none(),
+            "CREATE DICTIONARY slow regex default: aborted DDL must not have created the dictionary"
+        );
+    }
 }
 
 fn seed_guardrail_spans(db: &TrajectDb) {

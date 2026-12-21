@@ -5162,7 +5162,6 @@ fn execute_statement_inner_body(
                         dictionaries: Some(Arc::clone(db.dictionaries())),
                         caller_tenant: caller.tenant_scope.clone(),
                         is_admin: caller.is_admin,
-                        extras: eval_ctx_extras_from_qctx(qctx),
                         ..EvalContext::default()
                     };
                     let empty_row = BTreeMap::new();
@@ -5174,9 +5173,6 @@ fn execute_statement_inner_body(
                             }
                             Some(ref dexpr) => {
                                 let val = eval_expr(dexpr, &empty_row, &empty_ctx);
-                                if let Some(err) = empty_ctx.take_eval_error() {
-                                    return Err(err);
-                                }
                                 if !in_replicated_apply_context()
                                     && crate::query::regex::is_tripped()
                                 {
@@ -5232,7 +5228,6 @@ fn execute_statement_inner_body(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
-                extras: eval_ctx_extras_from_qctx(qctx),
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -5245,9 +5240,6 @@ fn execute_statement_inner_body(
                         def = def.with_default_expr(expr_to_sql(dexpr));
                     } else {
                         let val = eval_expr(dexpr, &empty_row, &empty_ctx);
-                        if let Some(err) = empty_ctx.take_eval_error() {
-                            return Err(err);
-                        }
                         if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
                             return Err(regex_abort_error(qctx));
                         }
@@ -8841,7 +8833,6 @@ fn execute_statement_inner_body(
                 dictionaries: Some(Arc::clone(db.dictionaries())),
                 caller_tenant: caller.tenant_scope.clone(),
                 is_admin: caller.is_admin,
-                extras: eval_ctx_extras_from_qctx(qctx),
                 ..EvalContext::default()
             };
             let empty_row = BTreeMap::new();
@@ -8853,9 +8844,6 @@ fn execute_statement_inner_body(
                 let attr_type = DictionaryAttrType::parse(&col.ch_type)?;
                 let default_value = if let Some(ref dexpr) = col.default_expr {
                     let jv = eval_expr(dexpr, &empty_row, &empty_ctx);
-                    if let Some(err) = empty_ctx.take_eval_error() {
-                        return Err(err);
-                    }
                     if !in_replicated_apply_context() && crate::query::regex::is_tripped() {
                         return Err(regex_abort_error(qctx));
                     }
