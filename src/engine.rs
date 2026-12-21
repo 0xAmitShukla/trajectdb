@@ -34593,6 +34593,7 @@ fn detect_existing_tde_files(storage_root: &Path) -> bool {
         storage_root.join("cluster").join("geo_residency.tgeo"),
         storage_root.join("streaming").join("incremental_mvs.timv"),
         storage_root.join("streaming").join("stream_sources.tsof"),
+        storage_root.join("streaming").join("stream_generations.tsof"),
         storage_root.join("streaming").join("cdc_sinks.tcdc"),
         storage_root.join("external_tables.text01"),
     ] {
@@ -42554,7 +42555,7 @@ impl TrajectDb {
     /// Poll all enabled registrations once. Snapshot the catalog before broker
     /// I/O, then report outcomes only if the same registration is still live.
     pub fn poll_stream_sources_once(&self) -> Result<StreamPollSummary> {
-        use crate::streaming::kafka_nats::{StreamSourceCatalog, StreamSourceKind};
+        use crate::streaming::kafka_nats::StreamSourceKind;
 
         if self.read_only || self.is_multi_raft_replica_guard() {
             return Ok(StreamPollSummary::default());
@@ -42577,17 +42578,15 @@ impl TrajectDb {
                     }
                 }
             }
-            let mut worker = StreamSourceCatalog::new();
             let parts: &[i32] = match &original.kind {
                 StreamSourceKind::Kafka { partitions, .. } if !partitions.is_empty() => partitions,
                 _ => &[0],
             };
-            let registration = worker.register_source(def);
-            worker.merge_source_checkpoints(id, snapshot.checkpoints());
+            let mut worker_res = snapshot.spawn_poll_worker(id, def);
             for &part in parts {
-                let result = match (&registration, &original.kind) {
+                let result = match (&mut worker_res, &original.kind) {
                     (Err(e), _) => Err(DbError::InvalidArgument(e.to_string())),
-                    (_, StreamSourceKind::Kafka { .. }) => {
+                    (Ok(worker), StreamSourceKind::Kafka { .. }) => {
                         worker.poll_kafka_staged(
                             id, part, 1024 * 1024, None, true,
                             |spans| self.ingest_stream_batch(spans),
@@ -42599,7 +42598,7 @@ impl TrajectDb {
                             }
                         })
                     }
-                    (_, StreamSourceKind::NatsJetStream { .. }) => {
+                    (Ok(worker), StreamSourceKind::NatsJetStream { .. }) => {
                         worker.poll_nats_staged(
                             id, 256, 200_000_000, None,
                             |spans| self.ingest_stream_batch(spans),

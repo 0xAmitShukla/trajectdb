@@ -769,6 +769,33 @@ ingested before the commit attempt, so delivery is at least once; retries use
 deterministic span IDs. A crash between broker acknowledgement and local file
 publication can leave local status behind the broker.
 
+Re-registering an existing `source_id` preserves local checkpoints, registration
+generation, and deterministic ID scope when only consumer identity changes
+(`consumer_group` for Kafka, `consumer` for NATS JetStream). Changing the target
+(`brokers`, `topic`, `addr`, `stream`, `subject_filter`, or source type) resets
+local checkpoints and advances the registration generation so new messages derive
+distinct IDs.
+
+Compressed Kafka RecordBatch v2 payloads are stream-decoded record by record,
+bounded to `16 MiB` per returned record and `128 MiB` of decompression work per
+fetch (with a `100,000`-record return cap per fetch). A single record above
+`16 MiB`, a compressed zero-record batch exceeding `128 MiB`, or a single batch
+whose decompressed prefix before emitting the next record exceeds `128 MiB`
+returns `PayloadTooLarge` and stalls that partition (`stalled: true`).
+
+NATS JetStream sources detect stream delete/recreate via `STREAM.INFO`
+(`created`, `first_seq`, `last_seq`) and broker timestamps, resetting the local
+checkpoint and advancing `stream_epoch`. Legacy checkpoints written without
+`stream_created` are re-validated against `STREAM.INFO` on first use; if
+`STREAM.INFO` is unavailable or the broker clock lags local `updated_ns` and the
+recreated stream has already grown past the old sequence, the recreate cannot be
+distinguished from a redelivery. Kafka deterministic IDs currently use
+`stream_epoch = 0` and do not automatically detect topic delete/recreate
+(re-register with a changed target or `DELETE` and re-register to advance the
+registration generation). Registration generations and stream epochs are also
+stored in a companion `stream_generations.tsof` file so they survive a rollback
+round trip to v1.12.0.
+
 ### Continuous alert dedup {#continuous-alert-dedup}
 
 Continuous alert rules (`POST /api/v1/alerts`, the MCP `manage_continuous_alert` tool, or
