@@ -124,21 +124,54 @@ fn make_lww_span(
     }
 }
 
+fn sibling_lww_journal_bytes(data_dir: &Path) -> u64 {
+    let mut total = 0u64;
+    for name in [
+        "lww_reclaim.pending",
+        "lww_reclaim.repacked",
+        "lww_reclaim.epoch",
+        "lww_reclaim.seal",
+        "lww_reclaim.dropped",
+        "legacy_uploads.refs",
+        "legacy_uploads.migrated",
+    ] {
+        if let Ok(meta) = fs::metadata(data_dir.join(name)) {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
 #[test]
 fn lww_100_rounds_2000_keys_reclaims_after_wal_rollover_and_purge_never_grows() -> Result<()> {
     // Re-exec this test in a child process with the documented `TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS=1`
     // knob so parallel tests never race on process-global env vars and NO archive/pitr_base files
-    // are deleted manually.
+    // are deleted manually. Use `module_path!()` so `--exact` matches inside `suite_storage`.
     if std::env::var("TRAJECTDB_LWW_CHILD_RUN").ok().as_deref() != Some("1") {
+        let exact = match module_path!().split_once("::") {
+            Some((_, module)) => format!(
+                "{module}::lww_100_rounds_2000_keys_reclaims_after_wal_rollover_and_purge_never_grows"
+            ),
+            None => {
+                "lww_100_rounds_2000_keys_reclaims_after_wal_rollover_and_purge_never_grows"
+                    .to_string()
+            }
+        };
         let exe = std::env::current_exe()?;
-        let status = std::process::Command::new(exe)
-            .arg("--exact")
-            .arg("lww_100_rounds_2000_keys_reclaims_after_wal_rollover_and_purge_never_grows")
-            .arg("--nocapture")
+        let out = std::process::Command::new(exe)
+            .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
             .env("TRAJECTDB_LWW_CHILD_RUN", "1")
             .env("TRAJECTDB_WAL_ARCHIVE_MAX_SEGMENTS", "1")
-            .status()?;
-        assert!(status.success(), "child test exited with {status}");
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success()
+                && stdout.contains("1 passed")
+                && stdout.contains("LWW_100X2000_CHILD_VERIFIED_OK"),
+            "child test must actually execute and pass (filter={exact}): status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
         return Ok(());
     }
 
@@ -210,9 +243,19 @@ fn lww_100_rounds_2000_keys_reclaims_after_wal_rollover_and_purge_never_grows() 
     );
 
     let post_reclaim_bytes = dir_size_bytes(&chunks_dir);
+    let sibling_bytes = sibling_lww_journal_bytes(&f.0);
     assert!(
-        post_reclaim_bytes <= baseline_bytes.saturating_mul(3).saturating_add(64 * 1024),
-        "chunks/ after 100x2000 OPTIMIZE + VACUUM ({post_reclaim_bytes} B) must stay bounded near one round's live payload ({baseline_bytes} B)"
+        !f.0.join("lww_reclaim.dropped").exists(),
+        "unbounded lww_reclaim.dropped file must not exist"
+    );
+    assert!(
+        sibling_bytes <= 1024,
+        "sibling LWW journals must remain O(1) bounded after 100x2000 VACUUM, got {sibling_bytes} B"
+    );
+    assert!(
+        post_reclaim_bytes.saturating_add(sibling_bytes)
+            <= baseline_bytes.saturating_mul(3).saturating_add(64 * 1024),
+        "chunks/ + sibling LWW journals after 100x2000 OPTIMIZE + VACUUM ({post_reclaim_bytes} + {sibling_bytes} B) must stay bounded near one round's live payload ({baseline_bytes} B)"
     );
     assert!(
         post_reclaim_bytes.saturating_mul(10) < pre_reclaim_bytes,
@@ -285,6 +328,7 @@ fn lww_100_rounds_2000_keys_reclaims_after_wal_rollover_and_purge_never_grows() 
         report.is_healthy(),
         "integrity check failed after reopen: {report:?}"
     );
+    println!("LWW_100X2000_CHILD_VERIFIED_OK");
     Ok(())
 }
 
@@ -390,6 +434,32 @@ fn lagging_wal_pull_follower_catches_up_across_lww_rewrite_and_vacuum() -> Resul
     let got_b = follower.get_trace_spans_hydrated(&tid_b)?;
     assert_eq!(got_b.len(), 1);
     assert_eq!(got_b[0].output_text, b_span.output_text);
+
+    // Now roll WAL archive past a_v1 so leader performs a REAL LWW drop (`reclaimed_local`),
+    // ingest a follow-up span `c_span`, and verify the caught-up follower pulls & applies the
+    // WAL delta across the real drop cleanly.
+    let lsn_before_drop = leader.wal_last_lsn();
+    roll_over_wal_archive(&leader_dir)?;
+    let vac_dropped = leader.vacuum()?;
+    assert_eq!(
+        vac_dropped.get("merkle_reclaim").and_then(JsonValue::as_str),
+        Some("reclaimed_local")
+    );
+    let tid_c = TraceId::new_random();
+    let c_span = make_lww_span(tid_c, SpanId::new_random(), 3, 1, 24, 12);
+    leader.ingest_spans_lww(vec![c_span.clone()])?;
+    leader.flush()?;
+    let delta_entries = leader.wal_entries_since(lsn_before_drop, 5000)?;
+    assert!(!delta_entries.is_empty());
+    follower.apply_replicated_wal_entries(delta_entries)?;
+    assert_eq!(
+        follower.get_trace_spans_hydrated(&tid_a)?[0].output_text,
+        a_v2.output_text
+    );
+    assert_eq!(
+        follower.get_trace_spans_hydrated(&tid_c)?[0].output_text,
+        c_span.output_text
+    );
 
     // Explicit GDPR PURGE TRACE + VACUUM must still sweep & redact erased trace B on WAL pull!
     leader.query(&format!("PURGE TRACE '{}'", tid_b.to_hex()))?;
@@ -909,8 +979,9 @@ fn pitr_base_backup_after_past_gdpr_erasure_and_lww_vacuum() -> Result<()> {
         vac_b.get("merkle_reclaim").and_then(JsonValue::as_str),
         Some("reclaimed_local")
     );
-    assert!(src_dir.join("lww_reclaim.dropped").is_file());
+    assert!(src_dir.join("lww_reclaim.epoch").is_file());
     assert!(src_dir.join("lww_reclaim.seal").is_file());
+    assert!(!src_dir.join("lww_reclaim.dropped").exists());
 
     // 5. Positive control: RESTORE PITR ... BASE must recover user B v1 + C + D even though
     // `src/chunks/repacked` exists from the historical GDPR erasure of user A!
@@ -986,7 +1057,7 @@ fn pitr_base_succeeds_after_unjournaled_v112_erasure_and_plain_pitr_copy() -> Re
     let mut cfg = DbConfig::new(&src_dir);
     cfg.auto_sketch_embeddings = false;
     cfg.copy_allowed_dir = Some(f.0.clone());
-    let db = TrajectDb::open(cfg)?;
+    let db = TrajectDb::open(cfg.clone())?;
 
     let tid_g = TraceId::new_random();
     let sid_g = SpanId::new_random();
@@ -997,7 +1068,8 @@ fn pitr_base_succeeds_after_unjournaled_v112_erasure_and_plain_pitr_copy() -> Re
     let tid_post = TraceId::new_random();
     let sid_post = SpanId::new_random();
 
-    // (a) Run PURGE TRACE + VACUUM to simulate a v1.12.0 erasure (`chunks/repacked`, no LWW journal).
+    // (a) Run PURGE TRACE + VACUUM to simulate a v1.12.0 erasure (`chunks/repacked`, no LWW journal),
+    // then reopen on this release (simulating upgrading from v1.12.0).
     db.ingest_spans_lww(vec![make_lww_span(tid_g, sid_g, 1, 1, 16, 8)])?;
     db.flush()?;
     db.query(&format!("PURGE TRACE '{}'", tid_g.to_hex()))?;
@@ -1006,11 +1078,15 @@ fn pitr_base_succeeds_after_unjournaled_v112_erasure_and_plain_pitr_copy() -> Re
         Some("reclaimed_local")
     );
     assert!(src_dir.join("chunks").join("repacked").is_file());
-    for stale in [src_dir.join("lww_reclaim.dropped"), src_dir.join("lww_reclaim.seal")] {
+    drop(db);
+    for stale in [src_dir.join("lww_reclaim.epoch"), src_dir.join("lww_reclaim.seal")] {
         if stale.exists() {
             fs::remove_file(stale)?;
         }
     }
+    let db = TrajectDb::open(cfg)?;
+    assert!(src_dir.join("lww_reclaim.epoch").is_file());
+    assert!(src_dir.join("lww_reclaim.seal").is_file());
 
     let x_v1 = make_lww_span(tid_x, sid_x, 2, 1, 24, 12);
     let x_v2 = make_lww_span(tid_x, sid_x, 2, 2, 24, 12);
@@ -1089,7 +1165,7 @@ fn pitr_base_succeeds_after_unjournaled_v112_erasure_and_plain_pitr_copy() -> Re
         pdb.vacuum()?.get("merkle_reclaim").and_then(JsonValue::as_str),
         Some("reclaimed_local")
     );
-    assert!(plain_copy.join("lww_reclaim.dropped").is_file());
+    assert!(plain_copy.join("lww_reclaim.epoch").is_file());
     assert!(plain_copy.join("lww_reclaim.seal").is_file());
     TrajectDb::restore_point_in_time_from_backup_with_keyring(
         &plain_copy,
@@ -1118,7 +1194,7 @@ fn pitr_base_fails_closed_after_rollback_erasure_and_unsealed_chunks() -> Result
     cfg.copy_allowed_dir = Some(f.0.clone());
     let db = TrajectDb::open(cfg.clone())?;
 
-    // First run a routine LWW sweep so `lww_reclaim.dropped` and `lww_reclaim.seal` exist.
+    // First run a routine LWW sweep so `lww_reclaim.epoch` and `lww_reclaim.seal` exist.
     let tid_x = TraceId::new_random();
     let sid_x = SpanId::new_random();
     let tid_u = TraceId::new_random();
@@ -1157,20 +1233,18 @@ fn pitr_base_fails_closed_after_rollback_erasure_and_unsealed_chunks() -> Result
         db.vacuum()?.get("merkle_reclaim").and_then(JsonValue::as_str),
         Some("reclaimed_local")
     );
-    let saved_dropped_path = f.0.join("saved_lww_reclaim.dropped");
+    let saved_epoch_path = f.0.join("saved_lww_reclaim.epoch");
+    let saved_epoch_bytes = fs::read(src_dir.join("lww_reclaim.epoch"))?;
     let saved_seal = fs::read(src_dir.join("lww_reclaim.seal"))?;
-    #[cfg(unix)]
-    fs::hard_link(src_dir.join("lww_reclaim.dropped"), &saved_dropped_path)?;
-    #[cfg(not(unix))]
-    fs::copy(src_dir.join("lww_reclaim.dropped"), &saved_dropped_path)?;
+    fs::hard_link(src_dir.join("lww_reclaim.epoch"), &saved_epoch_path)?;
 
-    // (a) Simulate a 1.12.0 erasure that leaves `lww_reclaim.dropped` (same inode) and `.seal` stale.
+    // (a) Simulate a 1.12.0 erasure that leaves `lww_reclaim.epoch` (same file ID) and `.seal` stale.
     db.delete_user_data("erased-u")?;
     assert_eq!(
         db.vacuum()?.get("merkle_reclaim").and_then(JsonValue::as_str),
         Some("reclaimed_local")
     );
-    fs::rename(&saved_dropped_path, src_dir.join("lww_reclaim.dropped"))?;
+    fs::rename(&saved_epoch_path, src_dir.join("lww_reclaim.epoch"))?;
     fs::write(src_dir.join("lww_reclaim.seal"), &saved_seal)?;
     drop(db);
 
@@ -1189,9 +1263,46 @@ fn pitr_base_fails_closed_after_rollback_erasure_and_unsealed_chunks() -> Result
     );
     assert!(!restored_fail_1.exists());
 
-    // (b) Simulate an in-place `chunks/` replacement leaving `lww_reclaim.dropped` untouched
-    //     (invalidating `lww_reclaim.seal`). Even `x_v1` must NOT be merged from the backup.
-    #[cfg(unix)]
+    // (b) Even copying the entire dirty directory (`cp -r` / `robocopy`) after a rolled-back
+    //     1.12.0 erasure must STILL fail closed (caught by `had_repacked` + content fingerprints).
+    let copied_dirty = f.0.join("copied_dirty");
+    let restored_fail_copy = f.0.join("restored_fail_copy");
+    fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            let to = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_recursive(&entry.path(), &to)?;
+            } else if ty.is_file() {
+                fs::copy(entry.path(), &to)?;
+            }
+        }
+        Ok(())
+    }
+    copy_dir_recursive(&src_dir, &copied_dirty)?;
+    let err_copy = TrajectDb::restore_point_in_time_from_backup_with_keyring(
+        &copied_dirty,
+        &backup_before_u,
+        &restored_fail_copy,
+        target_before_u,
+        None,
+    )
+    .unwrap_err();
+    let msg_copy = err_copy.to_string().to_lowercase();
+    assert!(
+        msg_copy.contains("chunk")
+            || msg_copy.contains("blob")
+            || msg_copy.contains("not found")
+            || msg_copy.contains("missing"),
+        "expected missing chunk/blob error even after copying rollback-erased dir, got: {err_copy}"
+    );
+    assert!(!restored_fail_copy.exists());
+
+    // (c) Simulate an in-place `chunks/` replacement leaving `lww_reclaim.epoch` untouched
+    //     (invalidating `lww_reclaim.seal` on both Unix AND Windows). Even `x_v1` must NOT be
+    //     merged from the backup, and writable reopen must rotate `lww_reclaim.epoch`.
     {
         let restored_fail_2 = f.0.join("restored_fail_2");
         let chunks_dir = src_dir.join("chunks");
@@ -1221,9 +1332,13 @@ fn pitr_base_fails_closed_after_rollback_erasure_and_unsealed_chunks() -> Result
             "expected missing chunk/blob error after unsealed chunks/ replacement, got: {err2}"
         );
         assert!(!restored_fail_2.exists());
-        // Opening writable must wipe the unsealed journal cleanly.
+        // Opening writable must detect the invalidated seal and rotate to a fresh epoch.
         let reopened = TrajectDb::open(cfg)?;
-        assert!(!src_dir.join("lww_reclaim.dropped").exists());
+        let rotated_epoch_bytes = fs::read(src_dir.join("lww_reclaim.epoch"))?;
+        assert_ne!(
+            rotated_epoch_bytes, saved_epoch_bytes,
+            "writable open after invalidated seal must rotate lww_reclaim.epoch"
+        );
         drop(reopened);
     }
     Ok(())
@@ -1313,7 +1428,7 @@ fn pitr_base_assembled_source_outside_retention_fails_closed_characterization() 
         }
     }
     for name in [
-        "lww_reclaim.dropped",
+        "lww_reclaim.epoch",
         "lww_reclaim.seal",
         "lww_reclaim.repacked",
         "legacy_uploads.refs",
@@ -1374,7 +1489,7 @@ fn rolled_back_v112_base_restore_refuses_backup_older_than_lww_sweep() -> Result
     drop(db);
 
     // Simulate 1.12.0 `RESTORE PITR ... BASE`: restore backup into `stage`, unconditionally
-    // replace `stage/chunks` with `src/chunks` without merging `lww_reclaim.dropped`.
+    // replace `stage/chunks` with `src/chunks` without merging missing chunks from the backup.
     fs::create_dir_all(&stage)?;
     trajectdb::storage::backup::restore_backup(&backup_v1, &stage)?;
     fs::remove_dir_all(stage.join("chunks"))?;
@@ -1517,5 +1632,219 @@ fn pre_upgrade_superseded_spans_reclaimed_while_raw_orphan_upload_survives() -> 
         assert!(pdb.read_multimodal_blob(*h).is_err());
     }
     assert_eq!(pdb.read_multimodal_blob(raw_hash)?, raw_bytes);
+    Ok(())
+}
+
+#[test]
+fn pre_upgrade_v112_already_compacted_store_reclaims_superseded_payloads_on_upgrade() -> Result<()> {
+    // Variant A: a v1.12.0 store ALREADY compacted by `OPTIMIZE TABLE spans` before upgrade
+    // (segments contain only round 10, no `lww_reclaim.pending` existed on v1.12.0, while
+    // `wal_archive/` / `pitr_base/` still held historical rounds 1..9). On upgrade, the
+    // migration must queue rounds 1..9 into `lww_reclaim.pending` so once WAL retention rolls
+    // over, `VACUUM` reclaims ALL superseded outputs AND DAG nodes while preserving true
+    // unreferenced orphan uploads.
+    {
+        let f = Fixture::new("merkle_lww_v112_already_compacted_a");
+        let src_dir = f.0.join("src");
+        let chunks_dir = src_dir.join("chunks");
+        let src_cfg = || {
+            let mut cfg = DbConfig::new(&src_dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg
+        };
+        const KEYS: usize = 15;
+        const ROUNDS: u64 = 10;
+        let keys: Vec<(TraceId, SpanId)> = (0..KEYS)
+            .map(|_| (TraceId::new_random(), SpanId::new_random()))
+            .collect();
+        let mut old_outputs = Vec::new();
+        let mut old_heads = Vec::new();
+        let baseline_bytes;
+        let raw_bytes = b"pre-upgrade independent orphan upload in already-compacted v112 store";
+
+        {
+            let db = TrajectDb::open(src_cfg())?;
+            let r1: Vec<Span> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, &(tid, sid))| make_lww_span(tid, sid, i, 1, 24, 12))
+                .collect();
+            db.ingest_spans_lww(r1)?;
+            db.flush()?;
+            baseline_bytes = dir_size_bytes(&chunks_dir);
+            for &(tid, _) in &keys {
+                let sp = &db.get_trace_spans(&tid)?[0];
+                old_outputs.push(sp.output_blob_ref.unwrap());
+                old_heads.push(sp.context_dag_head.unwrap());
+            }
+            for round in 2..=ROUNDS {
+                let batch: Vec<Span> = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(tid, sid))| make_lww_span(tid, sid, i, round, 24, 12))
+                    .collect();
+                db.ingest_spans_lww(batch)?;
+                db.flush()?;
+                if round < ROUNDS {
+                    for &(tid, _) in &keys {
+                        let sp = &db.get_trace_spans(&tid)?[0];
+                        old_outputs.push(sp.output_blob_ref.unwrap());
+                        old_heads.push(sp.context_dag_head.unwrap());
+                    }
+                }
+            }
+            // Compact BEFORE upgrade (simulating v1.12.0 `OPTIMIZE` / auto-compactor LWW merge).
+            db.query("OPTIMIZE TABLE spans")?;
+            drop(db);
+        }
+
+        let raw_hash = {
+            let mut store = MerkleDagStore::open(&chunks_dir)?;
+            let h = store.intern_blob(raw_bytes)?;
+            store.flush_local_batch(true)?;
+            h
+        };
+        // Strip all new-release markers to reproduce an exact v1.12.0 post-OPTIMIZE disk state.
+        for stale in [
+            src_dir.join("lww_reclaim.pending"),
+            src_dir.join("lww_reclaim.repacked"),
+            src_dir.join("lww_reclaim.epoch"),
+            src_dir.join("lww_reclaim.seal"),
+            src_dir.join("legacy_uploads.migrated"),
+            src_dir.join("legacy_uploads.refs"),
+            chunks_dir.join("standalone.refs"),
+        ] {
+            if stale.exists() {
+                fs::remove_file(stale)?;
+            }
+        }
+
+        // Upgrade open: must queue pre-upgrade superseded payloads without pinning them as legacy uploads.
+        let db = TrajectDb::open(src_cfg())?;
+        assert!(src_dir.join("legacy_uploads.migrated").is_file());
+        assert!(
+            src_dir.join("lww_reclaim.pending").is_file(),
+            "upgrade open of already-compacted v1.12.0 store must queue historical superseded payloads"
+        );
+
+        roll_over_wal_archive(&src_dir)?;
+        let vac = db.vacuum()?;
+        assert_eq!(
+            vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+        let post_bytes = dir_size_bytes(&chunks_dir);
+        let sibling_bytes = sibling_lww_journal_bytes(&src_dir);
+        assert!(
+            post_bytes.saturating_add(sibling_bytes)
+                <= baseline_bytes.saturating_mul(3).saturating_add(64 * 1024),
+            "already-compacted v1.12.0 store must reclaim superseded rounds: post={post_bytes}, sibling={sibling_bytes}, baseline={baseline_bytes}"
+        );
+        for h in &old_outputs {
+            assert!(
+                db.read_multimodal_blob(*h).is_err(),
+                "superseded v1.12.0 output {h:?} must be reclaimed"
+            );
+        }
+        for h in &old_heads {
+            assert!(
+                db.reconstruct_messages(*h).is_err(),
+                "superseded v1.12.0 DAG head {h:?} must be reclaimed"
+            );
+        }
+        assert_eq!(db.read_multimodal_blob(raw_hash)?, raw_bytes);
+        for (i, &(tid, sid)) in keys.iter().enumerate() {
+            let expected = make_lww_span(tid, sid, i, ROUNDS, 24, 12);
+            assert_eq!(
+                db.get_trace_spans_hydrated(&tid)?[0].output_text,
+                expected.output_text
+            );
+        }
+        assert!(db.verify_integrity()?.is_healthy());
+    }
+
+    // Variant B: v1.12.0 store ALREADY compacted AND whose WAL archive + pitr_base ALSO rotated
+    // before upgrade — unreachable pre-upgrade `dag_nodes.log` entries and their message chunks
+    // must still be queued and reclaimed on upgrade while preserving unreferenced orphan blobs.
+    {
+        let f = Fixture::new("merkle_lww_v112_already_compacted_b");
+        let src_dir = f.0.join("src");
+        let chunks_dir = src_dir.join("chunks");
+        let src_cfg = || {
+            let mut cfg = DbConfig::new(&src_dir);
+            cfg.auto_sketch_embeddings = false;
+            cfg
+        };
+        const KEYS: usize = 8;
+        const ROUNDS: u64 = 6;
+        let keys: Vec<(TraceId, SpanId)> = (0..KEYS)
+            .map(|_| (TraceId::new_random(), SpanId::new_random()))
+            .collect();
+        let mut old_heads = Vec::new();
+        let raw_bytes = b"pre-upgrade raw orphan upload after wal rotation";
+
+        {
+            let db = TrajectDb::open(src_cfg())?;
+            for round in 1..=ROUNDS {
+                let batch: Vec<Span> = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(tid, sid))| make_lww_span(tid, sid, i, round, 16, 12))
+                    .collect();
+                db.ingest_spans_lww(batch)?;
+                db.flush()?;
+                if round < ROUNDS {
+                    for &(tid, _) in &keys {
+                        old_heads.push(db.get_trace_spans(&tid)?[0].context_dag_head.unwrap());
+                    }
+                }
+            }
+            db.query("OPTIMIZE TABLE spans")?;
+            drop(db);
+        }
+
+        let raw_hash = {
+            let mut store = MerkleDagStore::open(&chunks_dir)?;
+            let h = store.intern_blob(raw_bytes)?;
+            store.flush_local_batch(true)?;
+            h
+        };
+        roll_over_wal_archive(&src_dir)?;
+        for stale in [
+            src_dir.join("lww_reclaim.pending"),
+            src_dir.join("lww_reclaim.repacked"),
+            src_dir.join("lww_reclaim.epoch"),
+            src_dir.join("lww_reclaim.seal"),
+            src_dir.join("legacy_uploads.migrated"),
+            src_dir.join("legacy_uploads.refs"),
+            chunks_dir.join("standalone.refs"),
+        ] {
+            if stale.exists() {
+                fs::remove_file(stale)?;
+            }
+        }
+
+        let db = TrajectDb::open(src_cfg())?;
+        let vac = db.vacuum()?;
+        assert_eq!(
+            vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+        for h in &old_heads {
+            assert!(
+                db.reconstruct_messages(*h).is_err(),
+                "unreachable pre-upgrade DAG head {h:?} must be reclaimed even after WAL rotation"
+            );
+        }
+        assert_eq!(db.read_multimodal_blob(raw_hash)?, raw_bytes);
+        for (i, &(tid, sid)) in keys.iter().enumerate() {
+            let expected = make_lww_span(tid, sid, i, ROUNDS, 16, 12);
+            assert_eq!(
+                db.get_trace_spans_hydrated(&tid)?[0].output_text,
+                expected.output_text
+            );
+        }
+        assert!(db.verify_integrity()?.is_healthy());
+    }
     Ok(())
 }

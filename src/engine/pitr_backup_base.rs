@@ -128,14 +128,19 @@ impl TrajectDb {
     /// `chunks/` and `kms/` are replaced with the source's top-level files, as
     /// [`Self::restore_point_in_time_with_keyring`] copies them, so payloads and key envelopes
     /// written after the backup are available. Missing chunks and DAG nodes from the backup are
-    /// merged back into the staged store ONLY when they appear in the source's sealed
-    /// `lww_reclaim.dropped` allowlist (hashes physically dropped by routine LWW `VACUUM` on
-    /// this release) and are NOT in `chunks/purge.pending`. Hashes dropped by GDPR erasure and
-    /// `VACUUM` (or any source whose `lww_reclaim.dropped` seal was invalidated by an in-place
-    /// rollback to an earlier build) are never merged, and a routine LWW `VACUUM` of payloads
-    /// outside the local retention roots (`wal/`, `wal_archive/`, `pitr_base/`, local `backups/`)
-    /// can also make an assembled-source restore fail closed when the needed payload is absent
-    /// from both the backup and the source. The staged copy is opened, the source's WAL
+    /// merged back into the staged store ONLY when `src` has run a routine LWW sweep
+    /// (`lww_reclaim.repacked`), neither `src` nor `backup` has a pending GDPR purge
+    /// (`chunks/purge.pending`), `src`'s fixed-size `lww_reclaim.epoch` is sealed to `src/chunks`
+    /// via `lww_reclaim.seal` (checked on both Unix and Windows via OS file identity,
+    /// `chunks/repacked` consistency, and pack/DAG prefix fingerprints), and either
+    /// `backup/lww_reclaim.epoch` matches `src/lww_reclaim.epoch` (zero GDPR erasures or GDPR
+    /// sweeps since the backup) or the backup predates this release and neither side has ever run
+    /// a GDPR repack (`chunks/repacked` absent on both). Any GDPR erasure or GDPR sweep advances
+    /// `lww_reclaim.epoch` (and an in-place rollback replacement of `chunks/` invalidates
+    /// `lww_reclaim.seal`), so erased payloads are never merged back; a routine LWW `VACUUM` of
+    /// payloads outside the local retention roots (`wal/`, `wal_archive/`, `pitr_base/`, local
+    /// `backups/`) can also make an assembled-source restore fail closed when the needed payload
+    /// is absent from both the backup and the source. The staged copy is opened, the source's WAL
     /// records after the backup's LSN are replayed through `target_lsn`, every span and media
     /// payload is read back, and only then is the staging directory renamed to `target_dir`,
     /// which must be new or empty.
@@ -211,14 +216,13 @@ impl TrajectDb {
                 }
             }
             // Stash the backup's own `chunks/` before replacing with the source's current
-            // `chunks/` when the source's sealed `lww_reclaim.dropped` allowlist is non-empty.
-            // Only hashes dropped by routine LWW `VACUUM` on this release (and not in
-            // `chunks/purge.pending`) may be merged back from the backup.
-            let (lww_allowed, purge_pending) =
-                crate::storage::merkle_dag::MerkleDagStore::load_lww_dropped_hashes(
-                    &src.join("chunks"),
+            // `chunks/` when `src` and `stage` (the verified backup) share a sealed GDPR-clean
+            // epoch across routine LWW sweeps (`can_merge_base_backup_chunks`).
+            let can_merge_backup_chunks =
+                crate::storage::merkle_dag::MerkleDagStore::can_merge_base_backup_chunks(
+                    &src, &stage,
                 )?;
-            let stashed_backup_chunks = !lww_allowed.is_empty() && stage.join("chunks").is_dir();
+            let stashed_backup_chunks = can_merge_backup_chunks && stage.join("chunks").is_dir();
             if stashed_backup_chunks {
                 fs::rename(stage.join("chunks"), &backup_chunks)?;
             }
@@ -246,16 +250,12 @@ impl TrajectDb {
                         stage.join("chunks"),
                         key_ring.clone(),
                     )?;
-                staged_merkle.merge_missing_from_allowlist(
-                    &backup_chunks,
-                    Some(&lww_allowed),
-                    &purge_pending,
-                )?;
+                staged_merkle.merge_missing_from_excluding(&backup_chunks, &HashSet::new())?;
                 drop(staged_merkle);
                 let _ = fs::remove_dir_all(&backup_chunks);
             }
             // Sync edge-sync chunk owners and routine LWW / legacy-upload journals from `src`
-            // (re-sealing `lww_reclaim.dropped` for `stage/chunks`, or dropping it if unsealed).
+            // (re-sealing `lww_reclaim.epoch` for `stage/chunks`, or dropping it if unsealed).
             stage_pitr_edge_chunk_owners(&src, &stage)?;
             crate::storage::merkle_dag::MerkleDagStore::stage_lww_reclaim_journals(&src, &stage)?;
             let mut cfg = DbConfig::new(&stage);

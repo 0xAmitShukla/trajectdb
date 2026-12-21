@@ -12,12 +12,14 @@ const REPACKED: &str = "repacked";
 /// `edge_chunk_owners.refs` and tape inventories) so earlier builds ignore them on rollback.
 const RECLAIM_PENDING: &str = "lww_reclaim.pending";
 const LWW_REPACKED: &str = "lww_reclaim.repacked";
-const LWW_DROPPED: &str = "lww_reclaim.dropped";
+const LWW_EPOCH: &str = "lww_reclaim.epoch";
 const LWW_SEAL: &str = "lww_reclaim.seal";
 const LEGACY_UPLOADS: &str = "legacy_uploads.refs";
 const LEGACY_UPLOADS_MIGRATED: &str = "legacy_uploads.migrated";
-#[cfg(unix)]
-const LWW_SEAL_LEN: usize = 36;
+const LWW_EPOCH_LEN: usize = 20;
+const LWW_SEAL_MAGIC: &[u8; 4] = b"LWS2";
+const LWW_SEAL_LEN: usize = 144;
+const LWW_FP_SAMPLE_BYTES: usize = 4096;
 
 fn known_chunk_file(name: &str) -> bool {
     matches!(name, "dag_nodes.log" | "compaction_edges.log" | PENDING | STANDALONE | REPACKED)
@@ -312,46 +314,240 @@ fn mark_manifest(raw: &[u8], marked: &mut HashSet<Hash256>) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn write_lww_dropped_seal(chunks_dir: &Path) -> Result<()> {
+fn path_file_identity(path: &Path) -> std::io::Result<[u8; 24]> {
     use std::os::unix::fs::MetadataExt;
-    let dropped_path = chunks_dir.with_file_name(LWW_DROPPED);
+    let m = fs::metadata(path)?;
+    let mut id = [0u8; 24];
+    id[0..8].copy_from_slice(&m.dev().to_le_bytes());
+    id[8..16].copy_from_slice(&m.ino().to_le_bytes());
+    Ok(id)
+}
+
+#[cfg(windows)]
+fn path_file_identity(path: &Path) -> std::io::Result<[u8; 24]> {
+    use std::ffi::c_void;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ID_INFO_CLASS: i32 = 18;
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial_number: u64,
+        file_id: [u8; 16],
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut u32) -> i32;
+        fn GetFileInformationByHandleEx(
+            file: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    // `FILE_FLAG_BACKUP_SEMANTICS` allows opening both directories and regular files read-only.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut info = FileIdInfo {
+        volume_serial_number: 0,
+        file_id: [0; 16],
+    };
+    // SAFETY: `file` keeps the handle open for the call, and `info` is a writable `FileIdInfo`
+    // whose exact byte length is passed as the buffer size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_ID_INFO_CLASS,
+            (&raw mut info).cast::<c_void>(),
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    };
+    let mut id = [0u8; 24];
+    if ok != 0 && info.file_id != [0; 16] {
+        id[0..8].copy_from_slice(&info.volume_serial_number.to_le_bytes());
+        id[8..24].copy_from_slice(&info.file_id);
+        return Ok(id);
+    }
+    let mut by_handle = [0u32; 13];
+    // SAFETY: `file` keeps the handle open for the call, and `by_handle` is a writable, 4-byte
+    // aligned buffer matching `BY_HANDLE_FILE_INFORMATION` (13 DWORDs).
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), by_handle.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file_index = (u64::from(by_handle[11]) << 32) | u64::from(by_handle[12]);
+    id[0..8].copy_from_slice(&u64::from(by_handle[7]).to_le_bytes());
+    id[8..16].copy_from_slice(&file_index.to_le_bytes());
+    Ok(id)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_file_identity(_path: &Path) -> std::io::Result<[u8; 24]> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "file identity is unsupported on this platform",
+    ))
+}
+
+/// Fast O(1) prefix fingerprint over `[0..prefix_len]` of an append-only file (first, middle,
+/// and last 4 KiB slices ending at `prefix_len`). Normal appends at offsets `>= prefix_len`
+/// never alter this digest, whereas a repack that omits bytes changes either the file length
+/// or the sampled prefix.
+fn file_prefix_fingerprint(path: &Path, prefix_len: u64) -> Result<Option<[u8; 32]>> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let actual_len = file.metadata()?.len();
+    if actual_len < prefix_len {
+        return Ok(None);
+    }
+    let mut h = Blake3Hasher::new();
+    h.update(b"trajectdb-lww-prefix-fp-v1\0");
+    h.update(&prefix_len.to_le_bytes());
+    if prefix_len > 0 {
+        let mut buf = vec![0u8; LWW_FP_SAMPLE_BYTES];
+        let mut hash_slice = |offset: u64, len: usize| -> Result<()> {
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut buf[..len])?;
+            h.update(&offset.to_le_bytes());
+            h.update(&buf[..len]);
+            Ok(())
+        };
+        if prefix_len <= (LWW_FP_SAMPLE_BYTES as u64) * 3 {
+            let mut rem = prefix_len as usize;
+            let mut off = 0u64;
+            while rem > 0 {
+                let take = rem.min(LWW_FP_SAMPLE_BYTES);
+                hash_slice(off, take)?;
+                off += take as u64;
+                rem -= take;
+            }
+        } else {
+            let s = LWW_FP_SAMPLE_BYTES as u64;
+            hash_slice(0, LWW_FP_SAMPLE_BYTES)?;
+            hash_slice((prefix_len - s) / 2, LWW_FP_SAMPLE_BYTES)?;
+            hash_slice(prefix_len - s, LWW_FP_SAMPLE_BYTES)?;
+        }
+    }
+    Ok(Some(h.finalize()))
+}
+
+fn read_lww_epoch(epoch_path: &Path) -> Result<Option<[u8; 16]>> {
+    let raw = match fs::read(epoch_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if raw.len() != LWW_EPOCH_LEN || crc32c(&raw[..16]).to_le_bytes() != raw[16..20] {
+        return Ok(None);
+    }
+    let mut epoch = [0u8; 16];
+    epoch.copy_from_slice(&raw[..16]);
+    Ok(Some(epoch))
+}
+
+fn new_lww_epoch() -> [u8; 16] {
+    TraceId::new_random().0
+}
+
+fn write_lww_epoch_seal(chunks_dir: &Path) -> Result<()> {
+    let epoch_path = chunks_dir.with_file_name(LWW_EPOCH);
     let seal_path = chunks_dir.with_file_name(LWW_SEAL);
-    if !dropped_path.try_exists()? {
+    if !epoch_path.try_exists()? {
         if seal_path.try_exists()? {
             fs::remove_file(&seal_path)?;
         }
         return Ok(());
     }
-    let c = fs::metadata(chunks_dir)?;
-    let d = fs::metadata(&dropped_path)?;
+    let chunks_id = match path_file_identity(chunks_dir) {
+        Ok(id) => id,
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            if seal_path.try_exists()? {
+                fs::remove_file(&seal_path)?;
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let epoch_id = path_file_identity(&epoch_path)?;
+    let had_repacked = u8::from(chunks_dir.join(REPACKED).try_exists()?);
+    let mut anchor_present = 0u8;
+    let mut anchor_pack_id = 0u32;
+    let mut anchor_pack_len = 0u64;
+    let mut anchor_pack_fp = [0u8; 32];
+    let mut pack_ids = list_pack_ids(chunks_dir)?;
+    pack_ids.sort_unstable();
+    if let Some(&id) = pack_ids.last() {
+        let p = pack_path(chunks_dir, id);
+        let len = fs::metadata(&p)?.len();
+        if let Some(fp) = file_prefix_fingerprint(&p, len)? {
+            anchor_present |= 1;
+            anchor_pack_id = id;
+            anchor_pack_len = len;
+            anchor_pack_fp = fp;
+        }
+    }
+    let mut dag_len = 0u64;
+    let mut dag_fp = [0u8; 32];
+    let dag_path = chunks_dir.join("dag_nodes.log");
+    if dag_path.try_exists()? {
+        let len = fs::metadata(&dag_path)?.len();
+        if let Some(fp) = file_prefix_fingerprint(&dag_path, len)? {
+            anchor_present |= 2;
+            dag_len = len;
+            dag_fp = fp;
+        }
+    }
     let mut rec = [0u8; LWW_SEAL_LEN];
-    rec[0..8].copy_from_slice(&c.dev().to_le_bytes());
-    rec[8..16].copy_from_slice(&c.ino().to_le_bytes());
-    rec[16..24].copy_from_slice(&d.dev().to_le_bytes());
-    rec[24..32].copy_from_slice(&d.ino().to_le_bytes());
-    let crc = crc32c(&rec[..32]);
-    rec[32..36].copy_from_slice(&crc.to_le_bytes());
+    rec[0..4].copy_from_slice(LWW_SEAL_MAGIC);
+    rec[4] = had_repacked;
+    rec[5] = anchor_present;
+    rec[8..32].copy_from_slice(&chunks_id);
+    rec[32..56].copy_from_slice(&epoch_id);
+    rec[56..60].copy_from_slice(&anchor_pack_id.to_le_bytes());
+    rec[60..68].copy_from_slice(&anchor_pack_len.to_le_bytes());
+    rec[68..100].copy_from_slice(&anchor_pack_fp);
+    rec[100..108].copy_from_slice(&dag_len.to_le_bytes());
+    rec[108..140].copy_from_slice(&dag_fp);
+    let crc = crc32c(&rec[..140]);
+    rec[140..144].copy_from_slice(&crc.to_le_bytes());
     atomic_write_bytes(&seal_path, &rec)
 }
 
-#[cfg(not(unix))]
-fn write_lww_dropped_seal(_chunks_dir: &Path) -> Result<()> {
-    Ok(())
+fn write_lww_epoch_and_seal(chunks_dir: &Path, epoch: [u8; 16]) -> Result<()> {
+    let epoch_path = chunks_dir.with_file_name(LWW_EPOCH);
+    let mut rec = [0u8; LWW_EPOCH_LEN];
+    rec[..16].copy_from_slice(&epoch);
+    let crc = crc32c(&epoch);
+    rec[16..20].copy_from_slice(&crc.to_le_bytes());
+    atomic_write_bytes(&epoch_path, &rec)?;
+    write_lww_epoch_seal(chunks_dir)
 }
 
-/// Returns `true` when `lww_reclaim.dropped` (if present) is trusted to reflect only routine
-/// LWW drops since the last repack on this release.
+/// Returns `true` when `lww_reclaim.epoch` is present and sealed to `chunks/`.
 ///
-/// On Unix, detects an in-place replacement of `chunks/` by an earlier build (which leaves
-/// `lww_reclaim.dropped` at its original `(dev, ino)` while replacing `chunks/` with a new
-/// `(dev, ino)`). A full copy of the data directory (`cp -r` / `rsync` / `RESTORE PITR`)
-/// assigns new `(dev, ino)` to both `chunks/` and `lww_reclaim.dropped` and remains trusted.
-#[cfg(unix)]
-fn lww_dropped_seal_valid(chunks_dir: &Path) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let dropped_path = chunks_dir.with_file_name(LWW_DROPPED);
-    if !dropped_path.try_exists()? {
-        return Ok(true);
+/// Enforces three independent checks on both Unix and Windows (and fails closed on platforms
+/// without stable file IDs):
+/// 1. OS file identity (`(dev, ino)` on Unix; `FILE_ID_INFO` / `GetFileInformationByHandle` on
+///    Windows) detects an in-place replacement of `chunks/` by an earlier build while
+///    `lww_reclaim.epoch` stays at its original identity, while allowing full-directory copies
+///    (`cp -r` / `robocopy` / `RESTORE PITR`) where both `chunks/` and `lww_reclaim.epoch` get
+///    new identities.
+/// 2. `chunks/repacked` presence must not transition from absent to present without re-sealing.
+/// 3. The sampled prefix fingerprint of the anchor pack and `dag_nodes.log` must remain intact
+///    (invariant under normal appends and copies, invalidated by an earlier build's repack even
+///    after a full-directory copy).
+fn lww_epoch_seal_valid(chunks_dir: &Path) -> Result<bool> {
+    let epoch_path = chunks_dir.with_file_name(LWW_EPOCH);
+    if read_lww_epoch(&epoch_path)?.is_none() {
+        return Ok(false);
     }
     let seal_path = chunks_dir.with_file_name(LWW_SEAL);
     let raw = match fs::read(&seal_path) {
@@ -359,48 +555,75 @@ fn lww_dropped_seal_valid(chunks_dir: &Path) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    if raw.len() != LWW_SEAL_LEN || crc32c(&raw[..32]).to_le_bytes() != raw[32..36] {
+    if raw.len() != LWW_SEAL_LEN
+        || &raw[0..4] != LWW_SEAL_MAGIC
+        || crc32c(&raw[..140]).to_le_bytes() != raw[140..144]
+    {
         return Ok(false);
     }
-    let seal_c_dev = u64::from_le_bytes(raw[0..8].try_into().unwrap());
-    let seal_c_ino = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-    let seal_d_dev = u64::from_le_bytes(raw[16..24].try_into().unwrap());
-    let seal_d_ino = u64::from_le_bytes(raw[24..32].try_into().unwrap());
-    let c = match fs::metadata(chunks_dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+    let had_repacked = raw[4] != 0;
+    let anchor_present = raw[5];
+    let seal_chunks_id = &raw[8..32];
+    let seal_epoch_id = &raw[32..56];
+    let anchor_pack_id = u32::from_le_bytes(raw[56..60].try_into().unwrap());
+    let anchor_pack_len = u64::from_le_bytes(raw[60..68].try_into().unwrap());
+    let anchor_pack_fp = &raw[68..100];
+    let dag_len = u64::from_le_bytes(raw[100..108].try_into().unwrap());
+    let dag_fp = &raw[108..140];
+
+    let chunks_id = match path_file_identity(chunks_dir) {
+        Ok(id) => id,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            return Ok(false);
+        }
         Err(e) => return Err(e.into()),
     };
-    let d = fs::metadata(&dropped_path)?;
-    if c.dev() == seal_c_dev && c.ino() == seal_c_ino {
-        return Ok(d.dev() == seal_d_dev && d.ino() == seal_d_ino);
+    let epoch_id = match path_file_identity(&epoch_path) {
+        Ok(id) => id,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // In-place replacement of `chunks/` leaves `epoch_id == seal_epoch_id` while changing
+    // `chunks_id`. A full directory copy changes both IDs.
+    let id_ok = if chunks_id == seal_chunks_id {
+        epoch_id == seal_epoch_id
+    } else {
+        epoch_id != seal_epoch_id
+    };
+    if !id_ok {
+        return Ok(false);
     }
-    Ok(d.dev() != seal_d_dev || d.ino() != seal_d_ino)
-}
-
-#[cfg(not(unix))]
-fn lww_dropped_seal_valid(_chunks_dir: &Path) -> Result<bool> {
+    // A GDPR repack on an earlier build creates `chunks/repacked` without updating the seal.
+    if !had_repacked && chunks_dir.join(REPACKED).try_exists()? {
+        return Ok(false);
+    }
+    if anchor_present & 1 != 0 {
+        let p = pack_path(chunks_dir, anchor_pack_id);
+        match file_prefix_fingerprint(&p, anchor_pack_len)? {
+            Some(fp) if fp == anchor_pack_fp => {}
+            _ => return Ok(false),
+        }
+    }
+    if anchor_present & 2 != 0 {
+        let dag_path = chunks_dir.join("dag_nodes.log");
+        match file_prefix_fingerprint(&dag_path, dag_len)? {
+            Some(fp) if fp == dag_fp => {}
+            _ => return Ok(false),
+        }
+    }
     Ok(true)
-}
-
-fn write_lww_dropped_set(chunks_dir: &Path, hashes: &HashSet<Hash256>) -> Result<()> {
-    let dropped_path = chunks_dir.with_file_name(LWW_DROPPED);
-    let seal_path = chunks_dir.with_file_name(LWW_SEAL);
-    if hashes.is_empty() {
-        if dropped_path.try_exists()? {
-            fs::remove_file(&dropped_path)?;
-        }
-        if seal_path.try_exists()? {
-            fs::remove_file(&seal_path)?;
-        }
-        if let Some(parent) = dropped_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            crate::storage::kernel_io::sync_dir(parent)?;
-        }
-        return Ok(());
-    }
-    let bytes: Vec<u8> = hashes.iter().copied().flat_map(hash_record).collect();
-    atomic_write_bytes(&dropped_path, &bytes)?;
-    write_lww_dropped_seal(chunks_dir)
 }
 
 impl MerkleDagStore {
@@ -486,11 +709,13 @@ impl MerkleDagStore {
 
     /// Capture pre-existing unreferenced ("orphan") chunks in an older store into the sibling
     /// `legacy_uploads.refs` journal once on first writable open so routine LWW sweeps never
-    /// delete true independent legacy uploads, while still allowing pre-upgrade span payloads
-    /// to be reclaimed once superseded and compacted.
+    /// delete true independent legacy uploads, while queueing pre-upgrade superseded span payloads
+    /// (referenced only by retained WAL/`pitr_base`/local backups or unreachable `dag_nodes.log`
+    /// records, e.g. from a store already compacted on an earlier release) into `lww_reclaim.pending`.
     pub(crate) fn migrate_legacy_uploads_if_needed(
         &mut self,
-        mut known_roots: MerkleRoots,
+        mut live_roots: MerkleRoots,
+        historical_roots: MerkleRoots,
         media_acl_hashes: &HashSet<Hash256>,
     ) -> Result<()> {
         let marker = self.dir.with_file_name(LEGACY_UPLOADS_MIGRATED);
@@ -501,25 +726,75 @@ impl MerkleDagStore {
             return Ok(());
         }
         self.sync_local_only()?;
-        self.mark_store_roots(&mut known_roots)?;
-        known_roots.chunks.extend(media_acl_hashes.iter().copied());
+        self.mark_store_roots(&mut live_roots)?;
+        live_roots.chunks.extend(media_acl_hashes.iter().copied());
         let handle = self.read_handle();
-        let mut known_live = known_roots.expand_with(&handle)?;
-        // Also expand any FastCDC manifest or FD01 delta base reachable from known roots
-        // so live dependency frames are never misclassified as orphan independent uploads.
-        let mut queue: Vec<Hash256> = known_live.iter().copied().collect();
-        while let Some(hash) = queue.pop() {
-            if let Some(raw) = handle.read_blob_optional(hash)? {
-                let mut deps = HashSet::new();
-                LocalRepack::protect_dependencies(hash, &raw, &mut deps)?;
-                for dep in deps {
-                    if dep != Hash256::ZERO && known_live.insert(dep) {
-                        queue.push(dep);
+        let expand_with_deps = |roots: MerkleRoots| -> Result<HashSet<Hash256>> {
+            let mut expanded = roots.expand_with(&handle)?;
+            let mut queue: Vec<Hash256> = expanded.iter().copied().collect();
+            while let Some(hash) = queue.pop() {
+                if let Some(raw) = handle.read_blob_optional(hash)? {
+                    let mut deps = HashSet::new();
+                    LocalRepack::protect_dependencies(hash, &raw, &mut deps)?;
+                    for dep in deps {
+                        if dep != Hash256::ZERO && expanded.insert(dep) {
+                            queue.push(dep);
+                        }
+                    }
+                }
+            }
+            Ok(expanded)
+        };
+        let live_expanded = expand_with_deps(live_roots)?;
+        let historical_expanded = expand_with_deps(historical_roots)?;
+
+        // Any `DagNode` in `dag_nodes.log` unreachable from live roots belongs to a superseded
+        // span's `input_messages` (independent uploads never create `DagNode` records). Queue
+        // unreachable DAG nodes and their unshared message chunks for reclamation even if the
+        // pre-upgrade WAL archive already rotated past them.
+        let mut unreachable_dag_nodes = HashSet::new();
+        let mut unreachable_dag_chunks = HashSet::new();
+        let dag_path = self.dir.join("dag_nodes.log");
+        if dag_path.is_file() {
+            let dag_len = fs::metadata(&dag_path)?.len();
+            let complete = dag_len / 109;
+            let file = File::open(&dag_path)?;
+            let mut reader = std::io::BufReader::new(file);
+            let mut rec = [0u8; 109];
+            for _ in 0..complete {
+                reader.read_exact(&mut rec)?;
+                if let Ok(node) = decode_remote_dag_record_any(&rec)
+                    && !live_expanded.contains(&node.node_hash)
+                    && !self.reclaim.pending.contains(&node.node_hash)
+                {
+                    unreachable_dag_nodes.insert(node.node_hash);
+                    if node.chunk_hash != Hash256::ZERO
+                        && !live_expanded.contains(&node.chunk_hash)
+                        && !self.reclaim.pending.contains(&node.chunk_hash)
+                    {
+                        unreachable_dag_chunks.insert(node.chunk_hash);
                     }
                 }
             }
         }
+
         let mut legacy_buf = Vec::new();
+        let mut to_queue_reclaim: HashSet<Hash256> = unreachable_dag_nodes;
+        let mut classify_chunk = |hash: Hash256,
+                                  legacy_uploads: &mut HashSet<Hash256>,
+                                  pending: &HashSet<Hash256>| {
+            if hash == Hash256::ZERO
+                || live_expanded.contains(&hash)
+                || pending.contains(&hash)
+            {
+                return;
+            }
+            if historical_expanded.contains(&hash) || unreachable_dag_chunks.contains(&hash) {
+                to_queue_reclaim.insert(hash);
+            } else if legacy_uploads.insert(hash) {
+                legacy_buf.extend_from_slice(&hash_record(hash));
+            }
+        };
         for id in list_pack_ids(&self.dir)? {
             let path = pack_path(&self.dir, id);
             let len = fs::metadata(&path)?.len();
@@ -532,22 +807,16 @@ impl MerkleDagStore {
             read_raw_pack_records(file.take(len), &mut blocks, &mut chunks)?;
             for block in blocks {
                 for (hash, _, _) in block.toc_entries {
-                    if !known_live.contains(&hash)
-                        && !self.reclaim.pending.contains(&hash)
-                        && self.reclaim.legacy_uploads.insert(hash)
-                    {
-                        legacy_buf.extend_from_slice(&hash_record(hash));
-                    }
+                    classify_chunk(hash, &mut self.reclaim.legacy_uploads, &self.reclaim.pending);
                 }
             }
             for (hash, _) in chunks {
-                if !known_live.contains(&hash)
-                    && !self.reclaim.pending.contains(&hash)
-                    && self.reclaim.legacy_uploads.insert(hash)
-                {
-                    legacy_buf.extend_from_slice(&hash_record(hash));
-                }
+                classify_chunk(hash, &mut self.reclaim.legacy_uploads, &self.reclaim.pending);
             }
+        }
+        if !to_queue_reclaim.is_empty() {
+            self.queue_reclaim_hashes(to_queue_reclaim)?;
+            self.flush_pins()?;
         }
         if !legacy_buf.is_empty() {
             let legacy_path = self.dir.with_file_name(LEGACY_UPLOADS);
@@ -565,26 +834,23 @@ impl MerkleDagStore {
         Ok(self.dir.with_file_name(LWW_REPACKED).try_exists()?)
     }
 
-    /// Remove `lww_reclaim.dropped` on writable open if its seal shows `chunks/` was replaced
-    /// in place by an earlier build that did not maintain the journal (fail closed).
-    pub(crate) fn invalidate_lww_dropped_if_unsealed(chunks_dir: &Path) -> Result<()> {
-        let dropped_path = chunks_dir.with_file_name(LWW_DROPPED);
-        if dropped_path.try_exists()? && !lww_dropped_seal_valid(chunks_dir)? {
-            let seal_path = chunks_dir.with_file_name(LWW_SEAL);
-            fs::remove_file(&dropped_path)?;
-            if seal_path.try_exists()? {
-                fs::remove_file(&seal_path)?;
-            }
-            if let Some(parent) = dropped_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                crate::storage::kernel_io::sync_dir(parent)?;
-            }
+    /// Initialize or validate `lww_reclaim.epoch` + `lww_reclaim.seal` on writable open.
+    /// If the existing seal is invalid (e.g., `chunks/` was replaced in place during a rollback
+    /// to an earlier build), rotates to a fresh 128-bit GDPR epoch (failing closed against any
+    /// backup taken prior to the replacement) and seals it to the current `chunks/`.
+    pub(crate) fn sync_lww_epoch_on_open(chunks_dir: &Path) -> Result<()> {
+        if !chunks_dir.is_dir() {
+            return Ok(());
         }
-        Ok(())
+        if lww_epoch_seal_valid(chunks_dir)? {
+            return Ok(());
+        }
+        write_lww_epoch_and_seal(chunks_dir, new_lww_epoch())
     }
 
     /// Copy routine LWW reclamation and legacy-upload journals from `src` to a staged PITR
-    /// directory and refresh `lww_reclaim.seal` for `stage/chunks`. Drops `lww_reclaim.dropped`
-    /// if the source journal is unsealed (fail closed).
+    /// directory and refresh `lww_reclaim.seal` for `stage/chunks`. Drops `lww_reclaim.epoch`
+    /// and `lww_reclaim.seal` if the source journal is unsealed (fail closed).
     pub(crate) fn stage_lww_reclaim_journals(src: &Path, stage: &Path) -> Result<()> {
         for name in [LWW_REPACKED, LEGACY_UPLOADS, LEGACY_UPLOADS_MIGRATED] {
             let from = src.join(name);
@@ -596,16 +862,16 @@ impl MerkleDagStore {
                 fs::remove_file(&to)?;
             }
         }
-        let src_dropped = src.join(LWW_DROPPED);
-        let stage_dropped = stage.join(LWW_DROPPED);
+        let src_epoch = src.join(LWW_EPOCH);
+        let stage_epoch = stage.join(LWW_EPOCH);
         let stage_seal = stage.join(LWW_SEAL);
-        if src_dropped.try_exists()? && lww_dropped_seal_valid(&src.join("chunks"))? {
-            fs::copy(&src_dropped, &stage_dropped)?;
-            crate::storage::kernel_io::open_file_for_sync(&stage_dropped)?.sync_all()?;
-            write_lww_dropped_seal(&stage.join("chunks"))?;
+        if src_epoch.try_exists()? && lww_epoch_seal_valid(&src.join("chunks"))? {
+            fs::copy(&src_epoch, &stage_epoch)?;
+            crate::storage::kernel_io::open_file_for_sync(&stage_epoch)?.sync_all()?;
+            write_lww_epoch_seal(&stage.join("chunks"))?;
         } else {
-            if stage_dropped.try_exists()? {
-                fs::remove_file(&stage_dropped)?;
+            if stage_epoch.try_exists()? {
+                fs::remove_file(&stage_epoch)?;
             }
             if stage_seal.try_exists()? {
                 fs::remove_file(&stage_seal)?;
@@ -614,44 +880,59 @@ impl MerkleDagStore {
         Ok(())
     }
 
-    /// Load `(allowed_lww_dropped, purge_pending)` for `BASE` backup PITR. Only hashes dropped
-    /// by routine LWW reclamation on this release (and not in `chunks/purge.pending`) may be
-    /// merged from a base backup. Returns an empty allowlist if the journal is absent or unsealed.
-    pub(crate) fn load_lww_dropped_hashes(
-        chunks_dir: &Path,
-    ) -> Result<(HashSet<Hash256>, HashSet<Hash256>)> {
-        let purge_pending = read_hashes(&chunks_dir.join(PENDING))?;
-        let dropped_path = chunks_dir.with_file_name(LWW_DROPPED);
-        if !dropped_path.try_exists()? || !lww_dropped_seal_valid(chunks_dir)? {
-            return Ok((HashSet::new(), purge_pending));
+    /// Decide whether `RESTORE PITR ... BASE` may merge missing chunks and DAG nodes from
+    /// `backup` into `stage/chunks`.
+    ///
+    /// Returns `true` ONLY when:
+    /// 1. `src` has run a routine LWW sweep (`lww_reclaim.repacked` is present),
+    /// 2. Neither `src` nor `backup` has a pending GDPR purge (`chunks/purge.pending`),
+    /// 3. `src`'s `lww_reclaim.epoch` is sealed to `src/chunks` (valid OS file identity,
+    ///    `chunks/repacked` consistency, and anchor pack/DAG prefix fingerprints), and
+    /// 4. Either `backup/lww_reclaim.epoch` matches `src/lww_reclaim.epoch` (proving zero GDPR
+    ///    erasures or GDPR sweeps occurred between `backup` and `src`), OR `backup` predates this
+    ///    release (no `backup/lww_reclaim.epoch`) and neither `src` nor `backup` has ever run a
+    ///    GDPR repack (`chunks/repacked` absent on both).
+    pub(crate) fn can_merge_base_backup_chunks(src: &Path, backup: &Path) -> Result<bool> {
+        if !src.join(LWW_REPACKED).try_exists()? {
+            return Ok(false);
         }
-        let mut allowed = read_pins(&dropped_path, false)?;
-        allowed.retain(|h| !purge_pending.contains(h));
-        Ok((allowed, purge_pending))
+        let src_chunks = src.join("chunks");
+        let bak_chunks = backup.join("chunks");
+        if src_chunks.join(PENDING).try_exists()? {
+            return Ok(false);
+        }
+        if !lww_epoch_seal_valid(&src_chunks)? {
+            return Ok(false);
+        }
+        let Some(src_epoch) = read_lww_epoch(&src.join(LWW_EPOCH))? else {
+            return Ok(false);
+        };
+        match read_lww_epoch(&backup.join(LWW_EPOCH))? {
+            Some(bak_epoch) => Ok(bak_epoch == src_epoch),
+            None => Ok(!bak_chunks.join(PENDING).try_exists()?
+                && !src_chunks.join(REPACKED).try_exists()?
+                && !bak_chunks.join(REPACKED).try_exists()?),
+        }
     }
 
     /// Merge any chunks and DAG nodes present in `other_dir` that are missing from this store.
     /// Used by purge-free tape restore when live packs were repacked by routine LWW reclamation.
     pub(crate) fn merge_missing_from(&mut self, other_dir: &Path) -> Result<usize> {
-        self.merge_missing_from_allowlist(other_dir, None, &HashSet::new())
+        self.merge_missing_from_excluding(other_dir, &HashSet::new())
     }
 
     /// Merge chunks and DAG nodes present in `other_dir` that are missing from this store,
-    /// restricted to `allowed` (when `Some`) and never merging anything in `excluded`.
-    /// Used by base-backup PITR so only routine LWW-reclaimed hashes recorded in
-    /// `lww_reclaim.dropped` can be restored from the backup.
-    pub(crate) fn merge_missing_from_allowlist(
+    /// never merging any hash present in `other_dir/purge.pending` or `excluded`.
+    pub(crate) fn merge_missing_from_excluding(
         &mut self,
         other_dir: &Path,
-        allowed: Option<&HashSet<Hash256>>,
-        excluded: &HashSet<Hash256>,
+        extra_excluded: &HashSet<Hash256>,
     ) -> Result<usize> {
         if !other_dir.is_dir() {
             return Ok(0);
         }
-        let may_merge = |h: &Hash256| {
-            !excluded.contains(h) && allowed.is_none_or(|allow| allow.contains(h))
-        };
+        let mut excluded = read_hashes(&other_dir.join(PENDING))?;
+        excluded.extend(extra_excluded.iter().copied());
         let other = Self::open_with_pin_recovery(
             other_dir,
             self.key_ring.clone(),
@@ -673,7 +954,7 @@ impl MerkleDagStore {
             read_raw_pack_records(file.take(len), &mut blocks, &mut chunks)?;
             for block in blocks {
                 for (hash, _, _) in block.toc_entries {
-                    if !may_merge(&hash) {
+                    if excluded.contains(&hash) {
                         continue;
                     }
                     if !self.contains_chunk(&hash)? {
@@ -684,7 +965,7 @@ impl MerkleDagStore {
                 }
             }
             for (hash, record) in chunks {
-                if !may_merge(&hash) {
+                if excluded.contains(&hash) {
                     continue;
                 }
                 if !self.contains_chunk(&hash)? {
@@ -708,10 +989,7 @@ impl MerkleDagStore {
             for _ in 0..dag_len / 109 {
                 reader.read_exact(&mut rec)?;
                 let node = decode_remote_dag_record_any(&rec)?;
-                if !may_merge(&node.node_hash)
-                    || excluded.contains(&node.chunk_hash)
-                    || (allowed.is_some() && !self.contains_chunk(&node.chunk_hash)?)
-                {
+                if excluded.contains(&node.node_hash) || excluded.contains(&node.chunk_hash) {
                     continue;
                 }
                 if !self.contains_node(&node.node_hash)? {
@@ -1025,6 +1303,14 @@ impl MerkleDagStore {
         })
     }
 
+    pub(crate) fn has_reclaim_watch(&self) -> bool {
+        self.reclaim.reclaim_watch.is_some()
+    }
+
+    pub(crate) fn needs_reference_tracking(&self) -> bool {
+        self.has_erased_payloads() || self.has_reclaim_watch()
+    }
+
     pub(crate) fn has_erased_payloads(&self) -> bool {
         !self.reclaim.erased.is_empty()
     }
@@ -1125,20 +1411,8 @@ impl MerkleDagStore {
             atomic_write_bytes(&self.dir.join(PENDING), &bytes)?;
             self.reclaim.pending = Arc::new(hashes);
         }
-        // Any hash entering GDPR erasure must never remain eligible for BASE backup merge.
-        let dropped_path = self.dir.with_file_name(LWW_DROPPED);
-        if dropped_path.try_exists()? {
-            if !lww_dropped_seal_valid(&self.dir)? {
-                write_lww_dropped_set(&self.dir, &HashSet::new())?;
-            } else {
-                let mut allowed = read_pins(&dropped_path, true)?;
-                let before = allowed.len();
-                allowed.retain(|h| !self.reclaim.pending.contains(h));
-                if allowed.len() != before {
-                    write_lww_dropped_set(&self.dir, &allowed)?;
-                }
-            }
-        }
+        // Advance the O(1) GDPR epoch so no backup taken before this erasure can ever merge
+        // erased payloads back during `RESTORE PITR ... BASE`.
         if !remove.is_empty() {
             // Even a trace with only opaque compaction hashes can retire a log
             // prefix without adding a physical pack candidate.
@@ -1166,6 +1440,7 @@ impl MerkleDagStore {
             }
             self.rewrite_compaction_edges_log_atomic()?;
         }
+        write_lww_epoch_and_seal(&self.dir, new_lww_epoch())?;
         Ok(())
     }
 
@@ -1242,7 +1517,7 @@ pub(crate) struct LocalRepack {
     active_kid: Option<u32>,
     candidates: HashSet<Hash256>,
     reclaim_roots: HashSet<Hash256>,
-    // GDPR purge hashes omitted during this sweep (removed from `lww_reclaim.dropped`).
+    // GDPR purge hashes omitted during this sweep (triggers GDPR epoch rotation at publish).
     dropped_purge: HashSet<Hash256>,
     // Non-GDPR hashes omitted during routine LWW reclamation (disjoint from `candidates`).
     dropped_reclaim: HashSet<Hash256>,
@@ -1256,6 +1531,14 @@ pub(crate) struct LocalRepack {
 impl LocalRepack {
     pub(crate) fn has_reclaim_roots(&self) -> bool {
         !self.reclaim_roots.is_empty()
+    }
+
+    pub(crate) fn has_purge_pending(&self) -> bool {
+        self.has_purge_pending
+    }
+
+    pub(crate) fn clear_reclaim_roots(&mut self) {
+        self.reclaim_roots.clear();
     }
 
     pub(crate) fn dropped_reclaim_set(&self) -> &HashSet<Hash256> {
@@ -1882,7 +2165,16 @@ impl LocalRepack {
 }
 
 impl MerkleDagStore {
+    #[cfg(test)]
     pub(crate) fn prepare_repack(&mut self, roots: &mut MerkleRoots) -> Result<LocalRepack> {
+        self.prepare_repack_with_lww(roots, true)
+    }
+
+    pub(crate) fn prepare_repack_with_lww(
+        &mut self,
+        roots: &mut MerkleRoots,
+        include_lww_reclaim: bool,
+    ) -> Result<LocalRepack> {
         self.sync_local_only()?;
         self.mark_store_roots(roots)?;
         let dir = &self.dir;
@@ -1902,7 +2194,11 @@ impl MerkleDagStore {
             erased_count: self.reclaim.erased.len(),
             active_kid: self.key_ring.as_ref().map(KeyRing::active_kid).transpose()?,
             candidates: self.reclaim.erased.iter().filter(|h| self.purge_candidate(h)).copied().collect(),
-            reclaim_roots: self.reclaim.reclaim_pending.clone(),
+            reclaim_roots: if include_lww_reclaim {
+                self.reclaim.reclaim_pending.clone()
+            } else {
+                HashSet::new()
+            },
             dropped_purge: HashSet::new(),
             dropped_reclaim: HashSet::new(),
             retained_reclaim: HashSet::new(),
@@ -1950,8 +2246,11 @@ impl MerkleDagStore {
         let cache_bytes = self.index.read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?.max_solid_cache_bytes;
         let mark_lww_repacked = !plan.dropped_reclaim.is_empty();
-        let dropped_reclaim = std::mem::take(&mut plan.dropped_reclaim);
-        let dropped_purge = std::mem::take(&mut plan.dropped_purge);
+        // Rotate the GDPR epoch whenever this sweep physically omits any GDPR purge candidate
+        // or retains any pending purge dependency; a no-op purge journal of already-absent hashes
+        // (e.g. from replaying a historical purge during `RESTORE PITR`) dropped zero GDPR bytes
+        // and does not invalidate the GDPR-clean epoch.
+        let swept_gdpr_purge = !plan.dropped_purge.is_empty();
         let mut next_reclaim = plan.retained_reclaim.clone();
         next_reclaim.extend(
             self.reclaim
@@ -1960,26 +2259,18 @@ impl MerkleDagStore {
                 .copied(),
         );
         drop(plan);
-        let seal_valid_before_rename = lww_dropped_seal_valid(&dir)?;
-        let dropped_path = dir.with_file_name(LWW_DROPPED);
-        let had_dropped_before = dropped_path.try_exists()?;
-        let mut next_lww_dropped = if had_dropped_before && seal_valid_before_rename {
-            read_pins(&dropped_path, true)?
+        // O(1) GDPR epoch update: a purge-free routine LWW sweep preserves the sealed epoch
+        // so backups taken in the same GDPR-clean epoch can merge LWW-dropped chunks, whereas
+        // any GDPR purge sweep (or an unsealed/missing prior epoch) rotates to a fresh 128-bit
+        // epoch (fail closed).
+        let next_purge_pending_exists = next.join(PENDING).try_exists()?;
+        let next_epoch = if swept_gdpr_purge || next_purge_pending_exists {
+            new_lww_epoch()
+        } else if lww_epoch_seal_valid(&dir)? {
+            read_lww_epoch(&dir.with_file_name(LWW_EPOCH))?.unwrap_or_else(new_lww_epoch)
         } else {
-            HashSet::new()
+            new_lww_epoch()
         };
-        let next_purge_pending = read_hashes(&next.join(PENDING))?;
-        if !dropped_purge.is_empty() {
-            next_lww_dropped.retain(|h| !dropped_purge.contains(h));
-        }
-        if !next_purge_pending.is_empty() {
-            next_lww_dropped.retain(|h| !next_purge_pending.contains(h));
-        }
-        for h in dropped_reclaim {
-            if !dropped_purge.contains(&h) && !next_purge_pending.contains(&h) {
-                next_lww_dropped.insert(h);
-            }
-        }
         if mark_lww_repacked {
             let lww_marker = dir.with_file_name(LWW_REPACKED);
             if !lww_marker.try_exists()? {
@@ -1996,9 +2287,7 @@ impl MerkleDagStore {
             work_dir.sync_all()?;
             parent.sync_all()?;
             fs::rename(&next, &dir)?;
-            if had_dropped_before || !next_lww_dropped.is_empty() {
-                write_lww_dropped_set(&dir, &next_lww_dropped)?;
-            }
+            write_lww_epoch_and_seal(&dir, next_epoch)?;
             let reclaim_path = dir.with_file_name(RECLAIM_PENDING);
             if next_reclaim.is_empty() {
                 if reclaim_path.try_exists()? {

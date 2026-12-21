@@ -5901,10 +5901,10 @@ impl TrajectDb {
             _ephemeral_dirs: Arc::new(EphemeralDirsGuard(ephemeral_dirs_to_clean)),
         };
         if !opened.read_only {
-            if let Err(e) = MerkleDagStore::invalidate_lww_dropped_if_unsealed(
+            if let Err(e) = MerkleDagStore::sync_lww_epoch_on_open(
                 &opened.storage_root.join("chunks"),
             ) {
-                eprintln!("[trajectdb] non-fatal LWW dropped journal validation error: {e}");
+                eprintln!("[trajectdb] non-fatal LWW epoch seal sync error: {e}");
             }
             if !opened.storage_root.join("legacy_uploads.migrated").exists()
                 && let Err(e) = opened.run_legacy_upload_migration_if_needed()
@@ -13622,7 +13622,7 @@ impl TrajectDb {
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
         db.wal.append(WalRecordType::SensorFrame, &frame.encode_bin())?;
         db.eval_lsm.put_sensor_frame(&frame)?;
-        if db.merkle.has_erased_payloads() {
+        if db.merkle.needs_reference_tracking() {
             for hash in frame.modal_blob_refs.values() {
                 db.merkle.reference_payload(hash);
             }
@@ -14161,7 +14161,7 @@ impl TrajectDb {
             .append(WalRecordType::MediaTrack, &track.encode_bin())?;
         db.eval_lsm
             .put_media_track_at_version(&track, replicated_media_version())?;
-        if db.merkle.has_erased_payloads() {
+        if db.merkle.needs_reference_tracking() {
             db.reference_track(&track);
         }
         db.data_generation.fetch_add(1, Ordering::Relaxed);
@@ -19961,7 +19961,7 @@ impl TrajectDb {
                             }
                             *dirty = true;
                         }
-                        if db.merkle.has_erased_payloads() {
+                        if db.merkle.needs_reference_tracking() {
                             db.reference_span(&sp);
                         }
                         db.span_memtable.insert_one(sp, lsn, wal_bin.len());
@@ -20027,7 +20027,7 @@ impl TrajectDb {
                         // stores the entry's leader timestamp, as the HTTP media writes do.
                         db.eval_lsm
                             .put_media_track_at_version(&mt, replicated_media_version())?;
-                        if db.merkle.has_erased_payloads() {
+                        if db.merkle.needs_reference_tracking() {
                             db.reference_track(&mt);
                         }
                         applied += 1;
@@ -20302,7 +20302,7 @@ impl TrajectDb {
                     if let Ok(f) = SensorFrame::decode_bin(&entry.payload) {
                         db.wal.append(WalRecordType::SensorFrame, &entry.payload)?;
                         db.eval_lsm.put_sensor_frame(&f)?;
-                        if db.merkle.has_erased_payloads() {
+                        if db.merkle.needs_reference_tracking() {
                             for hash in f.modal_blob_refs.values() {
                                 db.merkle.reference_payload(hash);
                             }
