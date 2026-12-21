@@ -156,7 +156,9 @@ use crate::storage::eval_lsm::{EvalLsmStore, PurgeTarget, PurgeVersion};
 use crate::storage::fulltext::{FullTextIndex, SearchHit};
 use crate::storage::materialized_views::{MaterializedViewCatalog, MvSourceTable};
 use crate::storage::memtable::{FlushingSpanMemTable, StripedSpanMemTable};
-use crate::storage::migrations::{split_sql_statements_checked, MigrationRecord, MigrationStore};
+use crate::storage::migrations::{
+    split_sql_statements, split_sql_statements_checked, MigrationRecord, MigrationStore,
+};
 use crate::storage::merkle_dag::{
     CompactionEdge, MerkleDagStats, MerkleDagStore, PromptCacheReport, StoredBlobInfo,
     StoredImageInfo,
@@ -6105,25 +6107,56 @@ impl TrajectDb {
                 );
             }
         }
+        // For pre-upgrade custom-table MVs loaded without a write_seq cursor, adopt the base
+        // table's current sequence so post-upgrade writes track forward without replaying old rows.
+        for table_name in opened.mv_catalog.custom_table_names() {
+            if let Some(max_seq) = opened.custom_tables.current_max_write_seq(&table_name) {
+                opened
+                    .mv_catalog
+                    .adopt_legacy_custom_seq(&table_name, max_seq);
+            }
+        }
         // Reconcile any incremental custom-table materialized views whose durable write_seq
         // cursor lags behind rows already committed to the base custom table (e.g., crash
-        // between base-table WAL commit and MV WAL commit).
+        // between base-table WAL commit and MV WAL commit). Never fail database open when a
+        // table is unavailable, locked under TDE, or holds a shredded column; log and continue.
         for (table_name, min_seq) in opened.mv_catalog.custom_table_watermarks() {
-            let Some(max_seq) = opened.custom_tables.current_max_write_seq(&table_name) else {
+            let Some(max_seq) = opened
+                .custom_tables
+                .current_insert_max_write_seq(&table_name)
+            else {
                 continue;
             };
             if max_seq <= min_seq {
                 continue;
             }
-            let missing = opened
-                .custom_tables
-                .scan_rows_after_write_seq(&table_name, min_seq)?;
-            if !missing.is_empty() {
-                opened.mv_catalog.reconcile_custom_table_rows(
-                    &table_name,
-                    &missing,
-                    !opened.read_only,
-                )?;
+            let needed_cols = opened
+                .mv_catalog
+                .needed_columns_for_custom_table(&table_name);
+            let table_raft_steps = opened.custom_tables.applied_raft_steps(&table_name);
+            match opened.custom_tables.scan_rows_after_write_seq(
+                &table_name,
+                min_seq,
+                needed_cols.as_ref(),
+            ) {
+                Ok(missing) if !missing.is_empty() => {
+                    if let Err(e) = opened.mv_catalog.reconcile_custom_table_rows(
+                        &table_name,
+                        &missing,
+                        &table_raft_steps,
+                        !opened.read_only,
+                    ) {
+                        eprintln!(
+                            "[trajectdb] custom-table MV startup reconciliation failed for '{table_name}': {e}"
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!(
+                        "[trajectdb] custom-table MV startup reconciliation skipped for '{table_name}': {e}"
+                    );
+                }
             }
         }
         // Rollup views whose saved totals miss pruned write-ahead log, or whose earlier
@@ -6283,12 +6316,17 @@ impl TrajectDb {
                 missing_versions.join(", ")
             )));
         }
+        let legacy_migration_split = crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_NESTED_MIGRATION_COMMENTS,
+        );
         // Pre-validate block comment termination across all pending migrations before executing
         // any statement so a malformed comment never leaves a partial migration applied.
-        for mig in &plan.pending {
-            split_sql_statements_checked(&mig.sql).map_err(|e| {
-                DbError::QueryParse(format!("migration '{}' parse failed: {e}", mig.version))
-            })?;
+        if !legacy_migration_split {
+            for mig in &plan.pending {
+                split_sql_statements_checked(&mig.sql).map_err(|e| {
+                    DbError::QueryParse(format!("migration '{}' parse failed: {e}", mig.version))
+                })?;
+            }
         }
         // The statements below run as replicated apply, which skips the group key and aggregate
         // argument check of an incremental view body. Check every pending statement first, so a
@@ -6336,7 +6374,11 @@ impl TrajectDb {
             // each migration takes one intent before its first statement (`TRA-88`).
             self.require_audit_intent(role, &format!("migration.apply:{}", mig.version))?;
             let t0 = Instant::now();
-            let stmts = split_sql_statements_checked(&mig.sql)?;
+            let stmts = if legacy_migration_split {
+                split_sql_statements(&mig.sql)
+            } else {
+                split_sql_statements_checked(&mig.sql)?
+            };
             // The statements read the stored `media_tracks` storage statistics. Refuse, before
             // any statement runs, one that would expose them to a caller who reads them as NULL.
             if !in_replicated_apply() {
@@ -15654,6 +15696,9 @@ impl TrajectDb {
         self.flush()?;
         let now = now_ns.unwrap_or_else(now_unix_nanos);
 
+        let legacy_branch_pinned_retention = crate::cluster::apply_level::replicated_apply_below(
+            crate::cluster::apply_level::LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+        );
         // Phase 0 (Audit #8b): Reclaim `.tdv` soft-deleted rows BEFORE Cold S3 offload or
         // `.ttape` archival so GDPR/TTL-deleted rows can NEVER resurrect in Cold/ArchiveTape!
         // Zero-live segments are dropped directly; partially-deleted Cold/Tape segments are
@@ -15684,21 +15729,23 @@ impl TrajectDb {
                     StorageTier::Cold | StorageTier::ArchiveTape
                 )
             })?;
-            let zero_live_cold: Vec<u64> = db
-                .columnar
-                .segments
-                .iter()
-                .filter(|s| {
-                    s.is_cold_remote()
-                        && s.live_row_count() == 0
-                        && !self.branches.is_segment_pinned(s.zonemap.segment_id)
-                })
-                .map(|s| s.zonemap.segment_id)
-                .collect();
-            for sid in zero_live_cold {
-                let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
-                db.tier_manager.records.remove(&sid);
-                reclaimed += 1;
+            if !legacy_branch_pinned_retention {
+                let zero_live_cold: Vec<u64> = db
+                    .columnar
+                    .segments
+                    .iter()
+                    .filter(|s| {
+                        s.is_cold_remote()
+                            && s.live_row_count() == 0
+                            && !self.branches.is_segment_pinned(s.zonemap.segment_id)
+                    })
+                    .map(|s| s.zonemap.segment_id)
+                    .collect();
+                for sid in zero_live_cold {
+                    let _ = db.columnar.remove_segment_by_id_ex(sid, true)?;
+                    db.tier_manager.records.remove(&sid);
+                    reclaimed += 1;
+                }
             }
             if reclaimed > 0 {
                 db.tier_manager.save()?;
@@ -15801,10 +15848,12 @@ impl TrajectDb {
                     }
                 }
                 StorageTier::Expired => {
-                    if policy.rules.is_empty() {
-                        expire_sids.push(sid);
-                    } else {
-                        rule_eval_expire_sids.push(sid);
+                    if !legacy_branch_pinned_retention || !is_pinned {
+                        if policy.rules.is_empty() {
+                            expire_sids.push(sid);
+                        } else {
+                            rule_eval_expire_sids.push(sid);
+                        }
                     }
                 }
             }
@@ -15916,6 +15965,10 @@ impl TrajectDb {
         }
 
         for sid in rule_eval_expire_sids {
+            let is_pinned = self.branches.is_segment_pinned(sid);
+            if legacy_branch_pinned_retention && is_pinned {
+                continue;
+            }
             let Some(seg) = db
                 .columnar
                 .segments
@@ -15925,7 +15978,6 @@ impl TrajectDb {
             else {
                 continue;
             };
-            let is_pinned = self.branches.is_segment_pinned(sid);
             let max_start_seg = seg.zonemap.max_start_ns;
             let min_lsn = seg.zonemap.min_lsn;
             let max_lsn = seg.zonemap.max_lsn;
@@ -15996,7 +16048,9 @@ impl TrajectDb {
                 continue;
             }
             if self.branches.is_segment_pinned(sid) {
-                expire_soft_sids.push(sid);
+                if !legacy_branch_pinned_retention {
+                    expire_soft_sids.push(sid);
+                }
             } else {
                 expire_unlink_sids.push(sid);
             }
@@ -47712,6 +47766,87 @@ mod tests {
         assert_eq!(qr.rows[0][0].as_i64().unwrap(), 100);
 
         drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_mv_multi_raft_reapply_after_open_reconcile_does_not_double_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_mv_raft_reapply_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let make_rows = |start_id: i64, n: i64| -> Vec<BTreeMap<String, JsonValue>> {
+            (start_id..start_id + n)
+                .map(|id| {
+                    let mut r = BTreeMap::new();
+                    r.insert("id".into(), JsonValue::Int(id));
+                    r.insert("bucket".into(), JsonValue::Int(id % 3));
+                    r
+                })
+                .collect()
+        };
+
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query("CREATE TABLE ct (id UInt64, bucket UInt8) ENGINE = MergeTree ORDER BY id")
+                .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+                 SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+            )
+            .unwrap();
+            db.insert_custom_rows("ct", make_rows(1, 5)).unwrap();
+
+            // Simulate a crash during Multi-Raft apply of `(shard_id=0, raft_index=42)`:
+            // base table commits the WAL batch with its raft step, then process dies before MV WAL.
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+                let (cnt, _) = db
+                    .custom_tables
+                    .insert_rows_idempotent("ct", make_rows(6, 10), None)
+                    .unwrap();
+                assert_eq!(cnt, 10);
+            });
+        }
+
+        // Reopen: startup reconciliation folds the 10 missing rows AND syncs `applied_raft_steps`.
+        // Then Multi-Raft replays `(shard_id=0, raft_index=42)`: MV MUST skip it (zero double count).
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            let mv_before: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            assert_eq!(mv_before, 15);
+
+            crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 42, || {
+                db.insert_custom_rows_idempotent("ct", make_rows(6, 10), None)
+                    .unwrap();
+            });
+
+            let mv_after: i64 = db
+                .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+                .unwrap()
+                .rows
+                .iter()
+                .map(|r| r[1].as_i64().unwrap_or(0))
+                .sum();
+            let base_after: i64 = db
+                .query("SELECT count() FROM ct")
+                .unwrap()
+                .rows[0][0]
+                .as_i64()
+                .unwrap();
+            assert_eq!(base_after, 15);
+            assert_eq!(
+                mv_after, 15,
+                "Multi-Raft re-apply after open-time reconcile must not double-count"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

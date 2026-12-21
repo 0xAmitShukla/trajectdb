@@ -8,6 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use trajectdb::cluster::apply_level::ApplyLevelScope;
 use trajectdb::codec::json::{self, JsonValue};
 use trajectdb::crypto::aead::KeyRing;
 use trajectdb::engine::TrajectDb;
@@ -16,7 +17,7 @@ use trajectdb::model::span::{Span, SpanKind, SpanStatus};
 use trajectdb::security::{RlsPolicy, RoleDef};
 use trajectdb::server::http::HttpRequest;
 use trajectdb::server::routes::handle_request;
-use trajectdb::storage::migrations::split_sql_statements_checked;
+use trajectdb::storage::migrations::{split_sql_statements, split_sql_statements_checked};
 use trajectdb::storage::tiering::RetentionPolicy;
 use trajectdb::DbConfig;
 
@@ -137,15 +138,29 @@ INSERT INTO note2 VALUES (2);
     assert_eq!(applied[1].statements_count, 2);
     assert_eq!(applied[2].statements_count, 2);
 
-    // `keep` must remain intact with all 3 rows, and inline nested block comments must parse.
-    let keep_cnt = db
-        .query("SELECT /* outer /* inner */ ignored */ count() FROM keep")
-        .unwrap();
+    // `keep` must remain intact with all 3 rows, and general queries with `/*` globs inside
+    // standard flat block comments continue to work identically.
+    let keep_cnt = db.query("SELECT count() FROM keep").unwrap();
     assert_eq!(keep_cnt.rows[0][0], JsonValue::Int(3));
+    let glob_query = db.query("SELECT 1 /* logs/*.json */").unwrap();
+    assert_eq!(glob_query.rows[0][0], JsonValue::Int(1));
+    assert_eq!(
+        split_sql_statements("SELECT 1; /* logs/*.json */ SELECT 2;"),
+        vec!["SELECT 1".to_string(), "SELECT 2".to_string()]
+    );
     let note_cnt = db.query("SELECT count() FROM note").unwrap();
     assert_eq!(note_cnt.rows[0][0], JsonValue::Int(1));
     let note2_cnt = db.query("SELECT count() FROM note2").unwrap();
     assert_eq!(note2_cnt.rows[0][0], JsonValue::Int(1));
+
+    // Inline nested comment inside a migration statement executes cleanly.
+    let inline_nested_sql = "CREATE TABLE /* outer /* inner */ */ inline_note (id UInt64) ENGINE = MergeTree ORDER BY id;\nINSERT INTO inline_note VALUES (9);";
+    fs::write(mig_dir.join("003b_inline_nested.sql"), inline_nested_sql).unwrap();
+    db.apply_migrations_dir(&mig_dir, None).unwrap();
+    assert_eq!(
+        db.query("SELECT count() FROM inline_note").unwrap().rows[0][0],
+        JsonValue::Int(1)
+    );
 
     // Online HTTP route must also preserve `keep` when applying nested block comments.
     let online_sql = "\
@@ -215,6 +230,26 @@ INSERT INTO should_not_exist VALUES (1);
         String::from_utf8_lossy(&bad_resp.body)
     );
     assert!(db.query("SELECT count() FROM should_not_exist").is_err());
+
+    // Apply-level gate: level 1 keeps legacy non-nested splitting in replicated apply, while
+    // level 2 enforces nested block-comment depth and unterminated-comment rejection.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let mut bad_lvl2 = BTreeMap::new();
+        bad_lvl2.insert("version".into(), JsonValue::String("006_lvl2_bad".into()));
+        bad_lvl2.insert("name".into(), JsonValue::String("lvl2_bad".into()));
+        bad_lvl2.insert("sql".into(), JsonValue::String(bad_sql.into()));
+        let r2 = handle_request(
+            &db,
+            &http_req(
+                "POST",
+                "/api/v1/admin/migrations/record",
+                "admin_mig_key",
+                JsonValue::Object(bad_lvl2).to_canonical_string().into_bytes(),
+            ),
+        );
+        assert_eq!(r2.status, 400, "level 2 must reject unterminated nested comment");
+    }
 
     drop(db);
     let _ = fs::remove_dir_all(&data_dir);
@@ -395,6 +430,186 @@ fn custom_table_non_populate_mv_does_not_replay_pre_creation_rows_on_restart() {
     );
     drop(db);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_table_mv_upgrade_from_pre_cursor_checkpoint_does_not_double_count() {
+    let dir = temp_dir("mv_upgrade_no_double_count");
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        db.query(
+            "CREATE TABLE ct (id UInt64, bucket UInt8, marker String, secret String) ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.insert_custom_rows("ct", make_ct_batch(1, 20)).unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+             SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+        )
+        .unwrap();
+        assert_mv_equals_base(&db, 20);
+    }
+
+    // Rewrite the MV state file to strip `applied_custom_seq`, simulating a pre-upgrade checkpoint.
+    let state_path = dir.join("mv_states").join("mv_ct.bin");
+    let raw = fs::read(&state_path).unwrap();
+    assert_eq!(&raw[0..4], b"TMVS");
+    let version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+    let hdr_len = if version >= 2 { 28usize } else { 20usize };
+    let payload_str = std::str::from_utf8(&raw[hdr_len..]).unwrap();
+    let mut parsed = json::parse(payload_str).unwrap();
+    if let JsonValue::Object(ref mut m) = parsed {
+        m.remove("applied_custom_seq");
+        m.remove("applied_custom_ranges");
+    }
+    let new_payload = parsed.to_canonical_string().into_bytes();
+    let new_crc = trajectdb::crypto::crc32c::crc32c(&new_payload);
+    let mut rebuilt = Vec::with_capacity(hdr_len + new_payload.len());
+    rebuilt.extend_from_slice(&raw[..16]);
+    if version >= 2 {
+        rebuilt.extend_from_slice(&(new_payload.len() as u64).to_le_bytes());
+    }
+    rebuilt.extend_from_slice(&new_crc.to_le_bytes());
+    rebuilt.extend_from_slice(&new_payload);
+    fs::write(&state_path, &rebuilt).unwrap();
+
+    // Open upgraded DB, insert 10 new rows, then restart again: pre-upgrade 20 rows must NOT be replayed.
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_mv_equals_base(&db, 20);
+        db.insert_custom_rows("ct", make_ct_batch(21, 10)).unwrap();
+        assert_mv_equals_base(&db, 30);
+    }
+    {
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+        assert_mv_equals_base(&db, 30);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_table_mv_alter_table_update_does_not_inflate_across_restart() {
+    for (label, engine_ddl) in [
+        ("mergetree", "ENGINE = MergeTree ORDER BY id"),
+        ("replacing", "ENGINE = ReplacingMergeTree ORDER BY id"),
+    ] {
+        let dir = temp_dir(&format!("mv_update_{label}"));
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            db.query(&format!(
+                "CREATE TABLE ct (id UInt64, bucket UInt8, marker String, secret String) {engine_ddl}"
+            ))
+            .unwrap();
+            db.query(
+                "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+                 SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+            )
+            .unwrap();
+            db.insert_custom_rows("ct", make_ct_batch(1, 20)).unwrap();
+            assert_mv_equals_base(&db, 20);
+
+            // In-place UPDATE rewrites rows with fresh write_seq values; MV must not inflate on restart.
+            db.query("ALTER TABLE ct UPDATE marker = 'edited' WHERE id <= 5")
+                .unwrap();
+        }
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            assert_mv_equals_base(&db, 20);
+
+            // A subsequent crash-interrupted insert after UPDATE still reconciles accurately.
+            db.custom_tables()
+                .insert_rows("ct", make_ct_batch(21, 5))
+                .unwrap();
+        }
+        {
+            let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+            assert_mv_equals_base(&db, 25);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn custom_table_mv_reconcile_projects_columns_and_never_bricks_open() {
+    let dir = temp_dir("mv_open_avail");
+    let master_key = [0x6Bu8; 32];
+    {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.key_ring = Some(KeyRing::new(1, master_key));
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE ENCRYPTION KEY 'k1'").unwrap();
+        db.query(
+            "CREATE TABLE ct (id UInt64, bucket UInt8, marker String, secret String ENCRYPTED WITH KEY 'k1') \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_ct ENGINE = AggregatingMergeTree ORDER BY bucket POPULATE AS \
+             SELECT bucket, countState() AS c FROM ct GROUP BY bucket",
+        )
+        .unwrap();
+        db.insert_custom_rows("ct", make_ct_batch(1, 10)).unwrap();
+        // Inject an un-reconciled batch and flush, then shred 'k1' (which MV does not read).
+        db.custom_tables()
+            .insert_rows("ct", make_ct_batch(11, 5))
+            .unwrap();
+        db.custom_tables().flush_table("ct").unwrap();
+        db.query("SHRED ENCRYPTION KEY 'k1'").unwrap();
+    }
+
+    // Opening WITH master key succeeds AND reconciles `bucket` via column projection even though
+    // `secret`'s named key 'k1' is shredded.
+    {
+        let mut cfg = DbConfig::new(&dir);
+        cfg.key_ring = Some(KeyRing::new(1, master_key));
+        let db = TrajectDb::open(cfg).unwrap();
+        let mv_total: i64 = db
+            .query("SELECT bucket, countMerge(c) FROM mv_ct GROUP BY bucket")
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r[1].as_i64().unwrap_or(0))
+            .sum();
+        assert_eq!(mv_total, 15);
+    }
+
+    // Even when an MV directly references a column whose key is shredded (so reconciling that MV
+    // cannot decrypt the column), TrajectDb::open MUST still succeed instead of bricking startup.
+    let dir2 = temp_dir("mv_open_avail_shredded_mv_col");
+    {
+        let mut cfg = DbConfig::new(&dir2);
+        cfg.key_ring = Some(KeyRing::new(1, master_key));
+        let db = TrajectDb::open(cfg).unwrap();
+        db.query("CREATE ENCRYPTION KEY 'k2'").unwrap();
+        db.query(
+            "CREATE TABLE ct2 (id UInt64, bucket UInt8, marker String, secret String ENCRYPTED WITH KEY 'k2') \
+             ENGINE = MergeTree ORDER BY id",
+        )
+        .unwrap();
+        db.query(
+            "CREATE MATERIALIZED VIEW mv_secret ENGINE = AggregatingMergeTree ORDER BY secret POPULATE AS \
+             SELECT secret, countState() AS c FROM ct2 GROUP BY secret",
+        )
+        .unwrap();
+        db.insert_custom_rows("ct2", make_ct_batch(1, 5)).unwrap();
+        db.custom_tables()
+            .insert_rows("ct2", make_ct_batch(6, 5))
+            .unwrap();
+        db.custom_tables().flush_table("ct2").unwrap();
+        db.query("SHRED ENCRYPTION KEY 'k2'").unwrap();
+    }
+    {
+        let mut cfg = DbConfig::new(&dir2);
+        cfg.key_ring = Some(KeyRing::new(1, master_key));
+        let db = TrajectDb::open(cfg).unwrap();
+        // Base table non-shredded column remains readable and database opened cleanly.
+        let cnt = db.query("SELECT count(id) FROM ct2").unwrap();
+        assert_eq!(cnt.rows[0][0], JsonValue::Int(10));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
 }
 
 // =================================================================================================
@@ -587,5 +802,59 @@ fn branch_pinned_expired_segments_hide_rows_on_main_and_report_pinned_retention(
         );
     }
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn branch_pinned_retention_respects_apply_level_gate() {
+    let dir = temp_dir("branch_retention_apply_level");
+    let now = now_unix_nanos();
+    let day_ns = 86_400u64 * 1_000_000_000;
+    let old_ns = now.saturating_sub(400 * day_ns);
+    let cutoff_ns = now.saturating_sub(365 * day_ns);
+
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+    db.ingest_spans(vec![make_span("t-A", "OLDA", old_ns)]).unwrap();
+    db.flush().unwrap();
+    db.create_branch("pin1", None, "t-A", "pin").unwrap();
+    db.set_retention_policy(RetentionPolicy {
+        policy_id: "default_retention".into(),
+        warm_after_secs: Some(7 * 86_400),
+        cold_after_secs: Some(30 * 86_400),
+        tape_after_secs: Some(90 * 86_400),
+        expire_after_secs: Some(365 * 86_400),
+        keep_eval_scores_forever: true,
+        rules: Vec::new(),
+        created_ns: now,
+    })
+    .unwrap();
+
+    // Level-1 replicated apply preserves pre-level-2 skip of pinned expired segments.
+    {
+        let _lvl1 = ApplyLevelScope::enter(1);
+        let r1 = db.apply_retention(None, None, Some(now)).unwrap();
+        assert_eq!(r1.get("expired").and_then(JsonValue::as_i64), Some(0));
+        let cnt = db
+            .query(&format!("SELECT count() FROM spans WHERE start_ns < {cutoff_ns}"))
+            .unwrap();
+        assert_eq!(cnt.rows[0][0], JsonValue::Int(1));
+    }
+
+    // Level-2 replicated apply activates pinned-segment soft-deletion on main.
+    {
+        let _lvl2 = ApplyLevelScope::enter(2);
+        let r2 = db.apply_retention(None, None, Some(now)).unwrap();
+        assert_eq!(r2.get("expired").and_then(JsonValue::as_i64), Some(1));
+        assert_eq!(
+            r2.get("pinned_expired_segments").and_then(JsonValue::as_i64),
+            Some(1)
+        );
+        let cnt = db
+            .query(&format!("SELECT count() FROM spans WHERE start_ns < {cutoff_ns}"))
+            .unwrap();
+        assert_eq!(cnt.rows[0][0], JsonValue::Int(0));
+    }
+
+    drop(db);
     let _ = fs::remove_dir_all(&dir);
 }

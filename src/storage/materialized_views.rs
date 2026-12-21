@@ -6103,9 +6103,14 @@ impl MaterializedViewCatalog {
                 }
             }
             if let Some((start_seq, end_seq)) = seq_range {
-                // If the base table was dropped and recreated with a fresh sequence counter
-                // starting below our old watermark, reset the cursor before recording this batch.
-                if mv.applied_custom_seq.is_some_and(|w| end_seq <= w) {
+                if mv.applied_custom_seq.is_none() {
+                    // Pre-upgrade checkpoint loaded without `applied_custom_seq`: all rows before
+                    // `start_seq` already existed prior to this batch, so seed the watermark at
+                    // `start_seq - 1` instead of 0 to prevent replaying pre-upgrade rows on reopen.
+                    mv.init_custom_seq(start_seq.saturating_sub(1));
+                } else if mv.applied_custom_seq.is_some_and(|w| end_seq <= w) {
+                    // If the base table was dropped and recreated with a fresh sequence counter
+                    // starting below our old watermark, reset the cursor before recording this batch.
                     mv.init_custom_seq(0);
                 }
                 mv.record_custom_seq_range(start_seq, end_seq);
@@ -6182,6 +6187,121 @@ impl MaterializedViewCatalog {
         Ok(total_updates)
     }
 
+    /// Return the distinct custom source table names that have at least one registered MV.
+    pub(crate) fn custom_table_names(&self) -> Vec<String> {
+        let Ok(guard) = self.mvs.read() else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for source in guard.by_source.keys() {
+            if let MvSourceTable::Custom(table_name) = source {
+                names.push(table_name.clone());
+            }
+        }
+        names
+    }
+
+    /// For pre-upgrade custom-table MVs loaded with `applied_custom_seq == None`, adopt the base
+    /// table's current `max_seq` in memory so post-upgrade inserts track from `max_seq` forward
+    /// without replaying pre-upgrade rows on reopen.
+    pub(crate) fn adopt_legacy_custom_seq(&self, table_name: &str, max_seq: u64) {
+        let Ok(mut guard) = self.mvs.write() else {
+            return;
+        };
+        let MvRegistry { views, by_source, .. } = &mut *guard;
+        let Some(names) = by_source.get(&MvSourceTable::Custom(table_name.to_owned())) else {
+            return;
+        };
+        for name in names {
+            if let Some(mv) = views.get_mut(name)
+                && mv.applied_custom_seq.is_none()
+            {
+                mv.init_custom_seq(max_seq);
+            }
+        }
+    }
+
+    /// Return the union of column names referenced by all MVs on `table_name`, or `None` if any
+    /// MV uses a general expression that could reference arbitrary columns.
+    pub(crate) fn needed_columns_for_custom_table(
+        &self,
+        table_name: &str,
+    ) -> Option<HashSet<String>> {
+        fn collect_filter_cols(f: &MvFilter, out: &mut HashSet<String>) {
+            match f {
+                MvFilter::IsNotNull(c)
+                | MvFilter::IsNotEmpty(c)
+                | MvFilter::Equals { field: c, .. }
+                | MvFilter::NotEquals { field: c, .. }
+                | MvFilter::GreaterThan { field: c, .. }
+                | MvFilter::GreaterOrEqual { field: c, .. }
+                | MvFilter::LessThan { field: c, .. }
+                | MvFilter::LessOrEqual { field: c, .. } => {
+                    out.insert(c.clone());
+                }
+                MvFilter::And(items) | MvFilter::Or(items) => {
+                    for item in items {
+                        collect_filter_cols(item, out);
+                    }
+                }
+                MvFilter::Not(inner) => collect_filter_cols(inner, out),
+            }
+        }
+        fn is_simple_ident(s: &str) -> bool {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+        let guard = self.mvs.read().ok()?;
+        let names = guard
+            .by_source
+            .get(&MvSourceTable::Custom(table_name.to_owned()))?;
+        let mut cols = HashSet::new();
+        for name in names {
+            let mv = guard.views.get(name)?;
+            if !mv.def.const_array_joins.is_empty() {
+                return None;
+            }
+            for gk in &mv.def.group_by_keys {
+                match gk {
+                    MvGroupKey::Column(c) => {
+                        if !is_simple_ident(c.trim()) {
+                            return None;
+                        }
+                        cols.insert(c.trim().to_string());
+                    }
+                    MvGroupKey::TimeBucket { column, .. } => {
+                        if !is_simple_ident(column.trim()) {
+                            return None;
+                        }
+                        cols.insert(column.trim().to_string());
+                    }
+                    MvGroupKey::Attribute { .. } | MvGroupKey::Expr { .. } => return None,
+                }
+            }
+            if let Some(ref wf) = mv.def.where_filter {
+                collect_filter_cols(wf, &mut cols);
+            }
+            for (rls_col, _) in &mv.def.rls_filters {
+                cols.insert(rls_col.clone());
+            }
+            for agg in &mv.def.aggregates {
+                if let Some(ref cond) = agg.condition {
+                    collect_filter_cols(cond, &mut cols);
+                }
+                let expr = agg.expr.trim();
+                if expr.is_empty() || expr == "*" || expr == "1" {
+                    continue;
+                }
+                if !is_simple_ident(expr) {
+                    return None;
+                }
+                cols.insert(expr.to_string());
+            }
+        }
+        Some(cols)
+    }
+
     /// Return `(table_name, min_applied_custom_seq)` for each custom source table that has
     /// at least one incremental MV tracking `applied_custom_seq`.
     pub(crate) fn custom_table_watermarks(&self) -> Vec<(String, u64)> {
@@ -6241,15 +6361,17 @@ impl MaterializedViewCatalog {
     }
 
     /// Replay custom-table rows with `write_seq` not yet applied to each custom-table MV,
-    /// persisting reconciled MV deltas when `persist` is true. Used during startup recovery
-    /// to close any gap left by a crash between base-table WAL commit and MV WAL commit.
+    /// syncing the base table's durably applied Multi-Raft steps so subsequent Raft replay does
+    /// not double-count reconciled batches, and persisting reconciled MV deltas when `persist`
+    /// is true.
     pub(crate) fn reconcile_custom_table_rows(
         &self,
         table_name: &str,
         rows: &[(u64, CustomRow)],
+        table_raft_steps: &BTreeMap<u32, (u64, u32)>,
         persist: bool,
     ) -> Result<usize> {
-        if rows.is_empty() {
+        if rows.is_empty() && table_raft_steps.is_empty() {
             return Ok(0);
         }
         let _io = self.io_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
@@ -6271,6 +6393,8 @@ impl MaterializedViewCatalog {
             prev_wal_seq: u64,
             prev_checkpoint_wal_seq: u64,
             prev_batches: usize,
+            prev_raft_indices: BTreeMap<u32, u64>,
+            prev_raft_steps: BTreeMap<u32, (u64, u32)>,
             prev_custom_seq: Option<u64>,
             prev_custom_ranges: Vec<(u64, u64)>,
         }
@@ -6284,6 +6408,8 @@ impl MaterializedViewCatalog {
             let prev_wal_seq = mv.wal_seq;
             let prev_checkpoint_wal_seq = mv.checkpoint_wal_seq;
             let prev_batches = mv.batches_since_checkpoint;
+            let prev_raft_indices = mv.applied_raft_indices.clone();
+            let prev_raft_steps = mv.applied_raft_steps.clone();
             let prev_custom_seq = mv.applied_custom_seq;
             let prev_custom_ranges = mv.applied_custom_ranges.clone();
             let mut prev_groups = HashMap::new();
@@ -6303,7 +6429,14 @@ impl MaterializedViewCatalog {
                 }
                 mv.record_custom_seq_range(*seq, *seq);
             }
-            if matched > 0 {
+            let mut raft_steps_advanced = false;
+            for (&sid, &(ridx, step)) in table_raft_steps {
+                if !mv.is_raft_step_applied(sid, ridx, step) {
+                    mv.record_raft_step(sid, ridx, step);
+                    raft_steps_advanced = true;
+                }
+            }
+            if matched > 0 || raft_steps_advanced {
                 total_reconciled += matched;
                 if persist {
                     let frame_seq = mv.wal_seq;
@@ -6326,6 +6459,8 @@ impl MaterializedViewCatalog {
                         prev_wal_seq,
                         prev_checkpoint_wal_seq,
                         prev_batches,
+                        prev_raft_indices,
+                        prev_raft_steps,
                         prev_custom_seq,
                         prev_custom_ranges,
                     });
@@ -6357,6 +6492,8 @@ impl MaterializedViewCatalog {
                             mv.wal_seq = pending.prev_wal_seq;
                             mv.checkpoint_wal_seq = pending.prev_checkpoint_wal_seq;
                             mv.batches_since_checkpoint = pending.prev_batches;
+                            mv.applied_raft_indices = pending.prev_raft_indices;
+                            mv.applied_raft_steps = pending.prev_raft_steps;
                             mv.applied_custom_seq = pending.prev_custom_seq;
                             mv.applied_custom_ranges = pending.prev_custom_ranges;
                         }

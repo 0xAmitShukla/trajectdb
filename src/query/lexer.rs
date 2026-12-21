@@ -154,22 +154,19 @@ pub fn tokenize_query_with_dialect(input: &str, dialect: SqlDialect) -> Result<V
             }
             continue;
         }
-        // Block comment /* ... */ (supports nested block comments)
+        // Block comment /* ... */
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
+            let mut closed = false;
+            while i + 1 < len {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
                     i += 2;
-                } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
+                    closed = true;
+                    break;
                 }
+                i += 1;
             }
-            if depth > 0 {
+            if !closed {
                 return Err(DbError::QueryParse("unterminated block comment".into()));
             }
             continue;

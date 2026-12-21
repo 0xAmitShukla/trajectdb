@@ -2349,7 +2349,8 @@ pub fn verify_compliance_bundle_json(
     verify_compliance_bundle(&bundle, public_key)
 }
 
-const COMPLIANCE_ENVELOPE_SIGNATURE_SCHEME: &str = "ML-DSA-65+Ed25519";
+/// Signature scheme label included in `/api/v1/security/compliance-report` envelopes.
+pub const COMPLIANCE_SIGNATURE_SCHEME: &str = "ML-DSA-65+Ed25519";
 
 /// Build the canonical unsigned top-level summary fields of a `/api/v1/security/compliance-report`
 /// HTTP envelope from a verified [`ComplianceEvidenceBundle`].
@@ -2388,7 +2389,7 @@ pub fn canonical_compliance_envelope_fields(
     );
     m.insert(
         "signature_scheme".into(),
-        JsonValue::String(COMPLIANCE_ENVELOPE_SIGNATURE_SCHEME.into()),
+        JsonValue::String(COMPLIANCE_SIGNATURE_SCHEME.into()),
     );
     m.insert(
         "controls_count".into(),

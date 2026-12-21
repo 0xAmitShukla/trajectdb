@@ -10396,6 +10396,32 @@ struct TableManifest {
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
     /// Recently applied idempotent operation IDs `(op_id, row_count)` durably recorded with rows.
     applied_op_ids: Vec<(String, usize)>,
+    /// Sorted, disjoint `(start_seq, end_seq)` write_seq ranges allocated by in-place
+    /// `ALTER TABLE ... UPDATE` rewrites rather than new `INSERT`s.
+    update_seq_ranges: Vec<(u64, u64)>,
+}
+
+fn record_coalesced_seq_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if start == 0 || end < start {
+        return;
+    }
+    ranges.push((start, end));
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    *ranges = merged;
+}
+
+fn seq_in_ranges(ranges: &[(u64, u64)], seq: u64) -> bool {
+    ranges.iter().any(|&(s, e)| seq >= s && seq <= e)
 }
 
 impl TableManifest {
@@ -10452,6 +10478,16 @@ impl TableManifest {
                 })
                 .collect();
             m.insert("applied_op_ids".into(), JsonValue::Array(arr));
+        }
+        if !self.update_seq_ranges.is_empty() {
+            let arr = self
+                .update_seq_ranges
+                .iter()
+                .map(|&(s, e)| {
+                    JsonValue::Array(vec![JsonValue::Int(s as i64), JsonValue::Int(e as i64)])
+                })
+                .collect();
+            m.insert("update_seq_ranges".into(), JsonValue::Array(arr));
         }
         JsonValue::Object(m)
     }
@@ -10541,6 +10577,19 @@ impl TableManifest {
                 }
             }
         }
+        let mut update_seq_ranges = Vec::new();
+        if let Some(arr) = v.get("update_seq_ranges").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(pair) = item.as_array()
+                    && let (Some(s), Some(e)) = (
+                        pair.first().and_then(JsonValue::as_u64),
+                        pair.get(1).and_then(JsonValue::as_u64),
+                    )
+                {
+                    record_coalesced_seq_range(&mut update_seq_ranges, s, e);
+                }
+            }
+        }
         Ok(Self {
             active_seg_ids,
             next_seg_id: next_seg_id.max(1),
@@ -10549,6 +10598,7 @@ impl TableManifest {
             applied_raft_indices,
             applied_raft_steps,
             applied_op_ids,
+            update_seq_ranges,
         })
     }
 }
@@ -10584,6 +10634,7 @@ struct TableState {
     applied_raft_steps: BTreeMap<u32, (u64, u32)>,
     applied_op_ids: HashMap<String, usize>,
     applied_op_id_order: VecDeque<String>,
+    update_seq_ranges: Vec<(u64, u64)>,
     wal_frames: usize,
     wal_bytes: u64,
     last_scan_segments_total: Arc<AtomicU64>,
@@ -10653,6 +10704,7 @@ impl TableState {
             applied_raft_steps: BTreeMap::new(),
             applied_op_ids: HashMap::new(),
             applied_op_id_order: VecDeque::new(),
+            update_seq_ranges: Vec::new(),
             wal_frames,
             wal_bytes,
             last_scan_segments_total: Arc::new(AtomicU64::new(0)),
@@ -10752,6 +10804,7 @@ impl TableState {
             applied_raft_indices,
             applied_raft_steps,
             applied_op_ids: self.applied_op_ids_vec(),
+            update_seq_ranges: self.update_seq_ranges.clone(),
         }
     }
 }
@@ -11770,6 +11823,7 @@ impl CustomTableStore {
                 mut applied_raft_indices,
                 mut applied_raft_steps,
                 mut applied_op_ids_list,
+                update_seq_ranges,
             ) = load_table_segments(&table_dir, &schema, key_ring.as_ref())?;
 
             let mut flushed_through_seq = catalog_flushed_seq.max(manifest_flushed_seq).max(1);
@@ -11811,6 +11865,7 @@ impl CustomTableStore {
                     applied_raft_indices: applied_raft_indices.clone(),
                     applied_raft_steps: applied_raft_steps.clone(),
                     applied_op_ids: applied_op_ids_list.clone(),
+                    update_seq_ranges: update_seq_ranges.clone(),
                 };
                 write_table_manifest(&table_dir, &schema.name, &manifest, key_ring.as_ref())?;
                 remove_file_if_exists(&snap_path)?;
@@ -11884,6 +11939,7 @@ impl CustomTableStore {
             );
             st.applied_raft_indices = applied_raft_indices;
             st.applied_raft_steps = applied_raft_steps;
+            st.update_seq_ranges = update_seq_ranges;
             // Only the catalog value counts: a table flushed by an older binary has a manifest
             // above 1 and a catalog entry at 1, and needs a catalog record at its next flush.
             st.catalog_records_flush = catalog_flushed_seq > 1;
@@ -14527,6 +14583,7 @@ impl CustomTableStore {
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
+            update_seq_ranges: state.update_seq_ranges.clone(),
         };
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
@@ -18891,12 +18948,40 @@ impl CustomTableStore {
             .map(|st| st.next_seq.saturating_sub(1))
     }
 
-    /// Scan rows in `table` whose `write_seq > after_seq`, returning `(write_seq, CustomRow)`
-    /// pairs sorted by `write_seq` ascending. Skips `.ctseg` segments whose `max_write_seq <= after_seq`.
+    /// Return the highest `write_seq` assigned by `INSERT` (excluding trailing ranges allocated
+    /// by in-place `ALTER TABLE ... UPDATE` rewrites), or `None` if `table` does not exist.
+    pub fn current_insert_max_write_seq(&self, table: &str) -> Option<u64> {
+        self.tables.get(table).ok().map(|st| {
+            let mut max_seq = st.next_seq.saturating_sub(1);
+            for &(s, e) in st.update_seq_ranges.iter().rev() {
+                if max_seq >= s && max_seq <= e {
+                    max_seq = s.saturating_sub(1);
+                } else if e < max_seq {
+                    break;
+                }
+            }
+            max_seq
+        })
+    }
+
+    /// Return the Multi-Raft `(shard_id -> (raft_index, step_ordinal))` cursors durably recorded
+    /// by `table`.
+    pub fn applied_raft_steps(&self, table: &str) -> BTreeMap<u32, (u64, u32)> {
+        self.tables
+            .get(table)
+            .map(|st| st.applied_raft_steps.clone())
+            .unwrap_or_default()
+    }
+
+    /// Scan inserted rows in `table` whose `write_seq > after_seq` (excluding `write_seq` values
+    /// allocated by in-place `ALTER TABLE ... UPDATE` rewrites), returning `(write_seq, CustomRow)`
+    /// pairs sorted by `write_seq` ascending. Skips `.ctseg` segments whose `max_write_seq <= after_seq`
+    /// and projects only `needed_cols` when provided.
     pub fn scan_rows_after_write_seq(
         &self,
         table: &str,
         after_seq: u64,
+        needed_cols: Option<&HashSet<String>>,
     ) -> Result<Vec<(u64, CustomRow)>> {
         let state = self.tables.get(table)?;
         if state.next_seq.saturating_sub(1) <= after_seq {
@@ -18904,23 +18989,29 @@ impl CustomTableStore {
         }
         check_state_healthy(&state)?;
         let kr = self.key_ring_clone();
-        validate_table_read_access(&state, None, kr.as_ref())?;
+        validate_table_read_access(&state, needed_cols, kr.as_ref())?;
         verify_tde_access_on_segments(&state.segments, &state.schema, kr.as_ref())?;
         let mut out = Vec::new();
         for seg in &state.segments {
             if seg.max_write_seq <= after_seq {
                 continue;
             }
-            for sr in read_segment_rows_evolved(seg, &state.schema, None, true, kr.as_ref())? {
-                if sr.write_seq > after_seq {
+            for sr in
+                read_segment_rows_evolved(seg, &state.schema, needed_cols, true, kr.as_ref())?
+            {
+                if sr.write_seq > after_seq
+                    && !seq_in_ranges(&state.update_seq_ranges, sr.write_seq)
+                {
                     let row = Arc::try_unwrap(sr.data).unwrap_or_else(|a| (*a).clone());
                     out.push((sr.write_seq, row));
                 }
             }
         }
         for mr in &state.memtable {
-            if mr.write_seq > after_seq {
-                let mat = materialize_memtable_row(mr, &state.schema, None);
+            if mr.write_seq > after_seq
+                && !seq_in_ranges(&state.update_seq_ranges, mr.write_seq)
+            {
+                let mat = materialize_memtable_row(mr, &state.schema, needed_cols);
                 let row = Arc::try_unwrap(mat.data).unwrap_or_else(|a| (*a).clone());
                 out.push((mat.write_seq, row));
             }
@@ -26555,14 +26646,27 @@ impl CustomTableStore {
                 if updated_count == 0 {
                     return Ok(0);
                 }
+                let update_start_seq = state.next_seq;
+                let update_end_seq = next_seq.saturating_sub(1);
+                let prev_update_ranges = state.update_seq_ranges.clone();
+                let prev_next_seq = state.next_seq;
+                record_coalesced_seq_range(
+                    &mut state.update_seq_ranges,
+                    update_start_seq,
+                    update_end_seq,
+                );
                 state.next_seq = next_seq;
-                self.replace_all_data_locked_with_raft_step(
+                if let Err(err) = self.replace_all_data_locked_with_raft_step(
                     table,
                     state,
                     &updated_rows,
                     false,
                     raft_step,
-                )?;
+                ) {
+                    state.update_seq_ranges = prev_update_ranges;
+                    state.next_seq = prev_next_seq;
+                    return Err(err);
+                }
                 self.persist_entry(state, None)?;
                 updated_count
             }
@@ -26657,9 +26761,16 @@ impl CustomTableStore {
                     return Ok(0);
                 }
 
+                let update_start_seq = state.next_seq;
+                let update_end_seq = next_seq.saturating_sub(1);
                 let upd_clean = !state.schema.engine.has_final_merge_semantics()
                     && state.schema.order_by.is_empty();
                 let mut new_manifest = state.manifest_with_raft_step(raft_step);
+                record_coalesced_seq_range(
+                    &mut new_manifest.update_seq_ranges,
+                    update_start_seq,
+                    update_end_seq,
+                );
                 new_manifest.active_seg_ids = new_segments.iter().map(|s| s.seg_id).collect();
                 new_manifest.next_seg_id = next_seg_id;
                 new_manifest.flushed_through_seq = next_seq;
@@ -26681,6 +26792,7 @@ impl CustomTableStore {
                 state.next_seq = next_seq;
                 state.flushed_through_seq = next_seq;
                 state.clean_deduped = upd_clean;
+                state.update_seq_ranges = new_manifest.update_seq_ranges;
                 self.block_cache.invalidate_table(table);
                 state.retired_files.extend(old_paths_to_remove);
                 updated_count
@@ -27271,6 +27383,7 @@ impl CustomTableStore {
         state.shredded_memtable_col_ids.clear();
         state.segments.clear();
         state.flushed_through_seq = state.next_seq;
+        state.update_seq_ranges.clear();
         state.clean_deduped = true;
         state.wal_frames = 0;
         state.wal_bytes = WAL_HEADER_LEN as u64;
@@ -28867,6 +28980,7 @@ impl CustomTableStore {
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
+            update_seq_ranges: state.update_seq_ranges.clone(),
         };
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr_ref)
@@ -30166,6 +30280,7 @@ impl CustomTableStore {
                 applied_raft_indices: state.applied_raft_indices.clone(),
                 applied_raft_steps: state.applied_raft_steps.clone(),
                 applied_op_ids: state.applied_op_ids_vec(),
+                update_seq_ranges: state.update_seq_ranges.clone(),
             };
             if let Err(err) =
                 write_table_manifest(&table_dir, &state.schema.name, &manifest, kr.as_ref())
@@ -30353,6 +30468,7 @@ impl CustomTableStore {
             applied_raft_indices: state.applied_raft_indices.clone(),
             applied_raft_steps: state.applied_raft_steps.clone(),
             applied_op_ids: state.applied_op_ids_vec(),
+            update_seq_ranges: state.update_seq_ranges.clone(),
         };
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
@@ -32414,6 +32530,7 @@ fn load_table_segments(
     BTreeMap<u32, u64>,
     BTreeMap<u32, (u64, u32)>,
     Vec<(String, usize)>,
+    Vec<(u64, u64)>,
 )> {
     let table_name = schema.name.as_str();
     if !path_exists_checked(table_dir)? {
@@ -32425,6 +32542,7 @@ fn load_table_segments(
             Vec::new(),
             BTreeMap::new(),
             BTreeMap::new(),
+            Vec::new(),
             Vec::new(),
         ));
     }
@@ -32457,6 +32575,7 @@ fn load_table_segments(
     let mut applied_raft_indices = BTreeMap::new();
     let mut applied_raft_steps = BTreeMap::new();
     let mut applied_op_ids = Vec::new();
+    let mut update_seq_ranges = Vec::new();
 
     if let Some(m) = manifest {
         flushed_seq = m.flushed_through_seq;
@@ -32465,6 +32584,7 @@ fn load_table_segments(
         applied_raft_indices = m.applied_raft_indices;
         applied_raft_steps = m.applied_raft_steps;
         applied_op_ids = m.applied_op_ids;
+        update_seq_ranges = m.update_seq_ranges;
         let active_set: HashSet<u64> = m.active_seg_ids.iter().copied().collect();
         let seg_paths: Vec<(u64, PathBuf)> = m
             .active_seg_ids
@@ -32552,6 +32672,7 @@ fn load_table_segments(
         applied_raft_indices,
         applied_raft_steps,
         applied_op_ids,
+        update_seq_ranges,
     ))
 }
 
@@ -33168,6 +33289,7 @@ mod local_segment_open_tests {
             applied_raft_indices: BTreeMap::new(),
             applied_raft_steps: BTreeMap::new(),
             applied_op_ids: Vec::new(),
+            update_seq_ranges: Vec::new(),
         };
         write_table_manifest(table_dir, &schema.name, &manifest, key_ring).unwrap();
     }
@@ -100142,7 +100264,7 @@ fn validate_shredded_ctseg_block_structure(
                 return Err("tiled string AEAD header is not a valid AEAD envelope".to_string());
             }
             for (idx, tile) in parsed.sealed_tiles.iter().enumerate() {
-                if !is_aead_envelope(tile) {
+                if !tile.is_empty() && !is_aead_envelope(tile) {
                     return Err(format!(
                         "tiled string AEAD tile {idx} is not a valid AEAD envelope"
                     ));

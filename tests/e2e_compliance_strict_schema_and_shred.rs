@@ -230,6 +230,24 @@ fn compliance_verification_rejects_unexpected_unsigned_fields_at_every_level() {
         String::from_utf8_lossy(&good_env_out.stderr)
     );
 
+    let pretty_bundle_path = dir.join("pretty_bundle.json");
+    fs::write(&pretty_bundle_path, format_pretty_reordered(&bundle_json)).unwrap();
+    let pretty_out = Command::new(cli_bin)
+        .args([
+            "verify-compliance",
+            "--bundle",
+            pretty_bundle_path.to_str().unwrap(),
+            "--public-key",
+            pk_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pretty_out.status.success(),
+        "CLI verify-compliance must accept reformatted key-reordered bundle: stderr={}",
+        String::from_utf8_lossy(&pretty_out.stderr)
+    );
+
     for (label, bad_val) in &cases {
         let bad_str = bad_val.to_canonical_string();
         let parse_err = ComplianceEvidenceBundle::from_json(&bad_str).unwrap_err();
@@ -429,5 +447,70 @@ fn compliance_and_integrity_succeed_after_shred_encryption_key_and_still_catch_b
         assert_eq!(corrupt_resp.status, 500);
     }
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compliance_and_integrity_succeed_after_shred_with_all_null_string_tiles() {
+    let dir = temp_dir("shred_all_null_tile");
+    let master_key = [0x4Du8; 32];
+
+    let mut cfg = DbConfig::new(&dir);
+    cfg.api_keys = vec!["admin_shred_null_key".into()];
+    cfg.key_ring = Some(KeyRing::new(1, master_key));
+    let db = TrajectDb::open(cfg).unwrap();
+
+    db.query("CREATE ENCRYPTION KEY 'k1'").unwrap();
+    db.query(
+        "CREATE TABLE enc_null (id Int64, s Nullable(String) ENCRYPTED WITH KEY 'k1') \
+         ENGINE = MergeTree ORDER BY id",
+    )
+    .unwrap();
+
+    // Insert 33,000 rows: first 32,768 rows have NULL `s` (producing an entire empty sealed tile
+    // in CTSEG_CODEC_STRING_TILED_AEAD), followed by 232 non-NULL strings in tile 1.
+    let mut rows = Vec::with_capacity(33_000);
+    for id in 0..33_000i64 {
+        let mut r = std::collections::BTreeMap::new();
+        r.insert("id".into(), JsonValue::Int(id));
+        if id < 32_768 {
+            r.insert("s".into(), JsonValue::Null);
+        } else {
+            r.insert("s".into(), JsonValue::String(format!("secret_val_{id}")));
+        }
+        rows.push(r);
+    }
+    db.insert_custom_rows("enc_null", rows).unwrap();
+    db.flush().unwrap();
+    db.custom_tables().flush_table("enc_null").unwrap();
+
+    db.query("SHRED ENCRYPTION KEY 'k1'").unwrap();
+    let scrub = db.verify_integrity().unwrap();
+    assert!(
+        scrub.is_healthy(),
+        "all-NULL sealed tile on shredded Nullable(String) must pass scrub: {:?}",
+        scrub.corruptions_found
+    );
+    assert!(
+        scrub
+            .shredded_columns
+            .iter()
+            .any(|c| c.contains("enc_null") && c.contains("'s'") && c.contains("'k1'")),
+        "expected shredded_columns entry for enc_null.s, got {:?}",
+        scrub.shredded_columns
+    );
+    db.query("VERIFY COMPLIANCE").unwrap();
+    let resp = handle_request(
+        &db,
+        &http_req(
+            "GET",
+            "/api/v1/security/compliance-report",
+            "admin_shred_null_key",
+            Vec::new(),
+        ),
+    );
+    assert_eq!(resp.status, 200);
+
+    drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
