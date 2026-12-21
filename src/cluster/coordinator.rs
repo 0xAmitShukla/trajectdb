@@ -42971,8 +42971,9 @@ mod tests {
         let mut target_ring = ring.clone();
         target_ring.add_shard(3, vec![target_ep.clone()]);
 
-        // Pick a trace_id that migrates to shard 3 in `target_ring`.
-        let migrating_tid = (0..1000u32)
+        // Pick a non-zero trace_id that migrates to shard 3 in `target_ring`
+        // (TraceId::ZERO is treated as absent by `span_partition_key` and falls back to random).
+        let migrating_tid = (1..1000u32)
             .map(|i| format!("{i:032x}"))
             .find(|tid| {
                 let key = canonical_shard_key(tid);
