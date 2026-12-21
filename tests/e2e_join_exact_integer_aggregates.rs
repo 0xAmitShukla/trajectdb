@@ -1791,8 +1791,12 @@ fn vectorized_ctseg_join_empty_sum_if_matches_generic_memtable_path() {
         sumIf(1, a.k > 999) AS s_lit, \
         sumIf(a.u, a.k > 999) AS s_u64_col, \
         sumIf(a.u * 2, a.k > 999) AS s_u64_mul, \
+        sumIf(b.v, a.k > 999) AS s_right_col, \
+        sumIf(b.v * 2, a.k > 999) AS s_right_mul, \
         sumOrNullIf(a.k, a.k > 999) AS s_null \
         FROM sumif_l a INNER JOIN sumif_r b ON a.id = b.id";
+
+    let ungrouped_left_sql = ungrouped_sql.replace("INNER JOIN", "LEFT JOIN");
 
     let grouped_sql = "SELECT \
         a.g, \
@@ -1803,25 +1807,35 @@ fn vectorized_ctseg_join_empty_sum_if_matches_generic_memtable_path() {
         FROM sumif_l a INNER JOIN sumif_r b ON a.id = b.id \
         GROUP BY a.g ORDER BY a.g";
 
-    // Memtable phase (generic eval_agg_expr path).
+    let grouped_left_sql = grouped_sql.replace("INNER JOIN", "LEFT JOIN");
+
+    // Memtable phase.
     let mem_ungrouped = db.query(ungrouped_sql).unwrap();
     let mem_grouped = db.query(grouped_sql).unwrap();
 
-    // Flush tables so the join takes the vectorized ctseg join path.
+    // Flush tables so INNER JOIN takes the vectorized ctseg join path while LEFT JOIN runs generic eval_agg_expr.
     db.flush().unwrap();
 
     let fl_ungrouped = db.query(ungrouped_sql).unwrap();
+    let fl_ungrouped_generic = db.query(&ungrouped_left_sql).unwrap();
     let fl_grouped = db.query(grouped_sql).unwrap();
+    let fl_grouped_generic = db.query(&grouped_left_sql).unwrap();
 
     assert_eq!(
         mem_ungrouped.rows, fl_ungrouped.rows,
         "ungrouped memtable vs flushed mismatch"
     );
     assert_eq!(
+        fl_ungrouped.rows, fl_ungrouped_generic.rows,
+        "ungrouped vectorized INNER JOIN vs generic LEFT JOIN mismatch"
+    );
+    assert_eq!(
         fl_ungrouped.rows[0],
         vec![
             JsonValue::Int(0),
             JsonValue::Float(0.0),
+            JsonValue::Float(0.0),
+            JsonValue::Int(0),
             JsonValue::Float(0.0),
             JsonValue::Int(0),
             JsonValue::Float(0.0),
@@ -1832,6 +1846,10 @@ fn vectorized_ctseg_join_empty_sum_if_matches_generic_memtable_path() {
     assert_eq!(
         mem_grouped.rows, fl_grouped.rows,
         "grouped memtable vs flushed mismatch"
+    );
+    assert_eq!(
+        fl_grouped.rows, fl_grouped_generic.rows,
+        "grouped vectorized INNER JOIN vs generic LEFT JOIN mismatch"
     );
     assert_eq!(
         fl_grouped.rows,
@@ -1850,6 +1868,93 @@ fn vectorized_ctseg_join_empty_sum_if_matches_generic_memtable_path() {
                 JsonValue::Float(0.0),
                 JsonValue::Float(0.0),
             ],
+        ]
+    );
+
+    drop(db);
+}
+
+#[test]
+fn vectorized_ctseg_join_case_mixed_uint64_sum_and_sum_if_match_generic_path() {
+    let dir = make_temp_dir("vj_case_mixed_u64_sum");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    db.query(
+        "CREATE TABLE case_l (id Int64, g String, k Int64, u UInt64) ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+    db.query("CREATE TABLE case_r (id Int64, v Int64) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+
+    // Two rows with g = 'x' and u = 5_000_000_000_000_000_001 so their sum exceeds i64::MAX
+    // (10_000_000_000_000_000_002), plus a third row with g = 'y' and k = -1 to exercise
+    // both `THEN a.u ELSE 5` (UInt64 + nonzero unsigned literal -> UInt64) and
+    // `THEN a.u ELSE a.k` (UInt64 + signed Int64 -> Int128).
+    db.query(
+        "INSERT INTO case_l (id, g, k, u) VALUES \
+         (1, 'x', 1, 5000000000000000001), \
+         (2, 'x', 2, 5000000000000000001), \
+         (3, 'y', -1, 7)",
+    )
+    .unwrap();
+    db.query("INSERT INTO case_r (id, v) VALUES (1, 10), (2, 20), (3, 30)")
+        .unwrap();
+
+    db.flush().unwrap();
+
+    // 1. SUM_IF(CASE WHEN a.g = 'x' THEN a.u ELSE 5 END, a.k > 0):
+    //    rows 1,2 match (k > 0) -> 5000000000000000001 + 5000000000000000001 = 10000000000000000002.
+    //    Also test when ELSE 5 contributes (a.k != 0): 10000000000000000002 + 5 = 10000000000000000007.
+    // 2. SUM(CASE WHEN a.g = 'x' THEN a.u ELSE a.k END):
+    //    5000000000000000001 + 5000000000000000001 + (-1) = 10000000000000000001 (exact String).
+    // 3. SUM_IF(CASE WHEN a.g = 'x' THEN a.u ELSE a.k END, a.k != 0):
+    //    same exact String "10000000000000000001".
+    let inner_sql = "SELECT \
+        sumIf(CASE WHEN a.g = 'x' THEN a.u ELSE 5 END, a.k > 0) AS s_if_lit_pos, \
+        sumIf(CASE WHEN a.g = 'x' THEN a.u ELSE 5 END, a.k != 0) AS s_if_lit_all, \
+        sum(CASE WHEN a.g = 'x' THEN a.u ELSE a.k END) AS s_signed_mix, \
+        sumIf(CASE WHEN a.g = 'x' THEN a.u ELSE a.k END, a.k != 0) AS s_if_signed_mix, \
+        sumIf(b.v, a.k > 0) AS s_right \
+        FROM case_l a INNER JOIN case_r b ON a.id = b.id";
+    let left_sql = inner_sql.replace("INNER JOIN", "LEFT JOIN");
+
+    let vj_res = db.query(inner_sql).unwrap();
+    let gen_res = db.query(&left_sql).unwrap();
+
+    assert_eq!(
+        vj_res.rows, gen_res.rows,
+        "vectorized INNER JOIN must match generic LEFT JOIN on CASE mixed UInt64 sums"
+    );
+    assert_eq!(
+        vj_res.rows[0],
+        vec![
+            JsonValue::String("10000000000000000002".into()),
+            JsonValue::String("10000000000000000007".into()),
+            JsonValue::String("10000000000000000001".into()),
+            JsonValue::String("10000000000000000001".into()),
+            JsonValue::Int(30),
+        ]
+    );
+
+    // Grouped + ORDER BY wide-int CASE sum must also match generic LEFT JOIN exactly.
+    let grp_inner_sql = "SELECT \
+        a.g, \
+        sum(CASE WHEN a.g = 'x' THEN a.u ELSE a.k END) AS s_mix \
+        FROM case_l a INNER JOIN case_r b ON a.id = b.id \
+        GROUP BY a.g ORDER BY s_mix DESC";
+    let grp_left_sql = grp_inner_sql.replace("INNER JOIN", "LEFT JOIN");
+
+    let vj_grp = db.query(grp_inner_sql).unwrap();
+    let gen_grp = db.query(&grp_left_sql).unwrap();
+    assert_eq!(vj_grp.rows, gen_grp.rows);
+    assert_eq!(
+        vj_grp.rows,
+        vec![
+            vec![
+                JsonValue::String("x".into()),
+                JsonValue::String("10000000000000000002".into()),
+            ],
+            vec![JsonValue::String("y".into()), JsonValue::Int(-1)],
         ]
     );
 
