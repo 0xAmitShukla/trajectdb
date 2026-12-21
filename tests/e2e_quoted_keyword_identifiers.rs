@@ -1107,6 +1107,12 @@ fn coordinator_2shard_backtick_keyword_identifiers_match_single_node() {
          FROM kw_bt AS t \
          ORDER BY t.`desc` DESC \
          LIMIT 1 BY t.`group`",
+        // Unaliased aggregates over reserved keyword columns keep headers unquoted across shards.
+        "SELECT `group`, MAX(`from`), COUNT(`order`) \
+         FROM kw_bt \
+         GROUP BY `group` \
+         HAVING count() > 0 \
+         ORDER BY `group` ASC",
     ];
 
     for sql in queries {
@@ -1114,6 +1120,10 @@ fn coordinator_2shard_backtick_keyword_identifiers_match_single_node() {
             .query(sql)
             .unwrap_or_else(|e| panic!("single-node failed for `{sql}`: {e}"));
         let (coord_cols, coord_rows) = http_sql_query(&coord_addr, sql);
+        assert!(
+            coord_cols.iter().all(|c| !c.contains('`')),
+            "2-shard coordinator headers must not contain raw backticks for `{sql}`: {coord_cols:?}"
+        );
         assert_eq!(
             coord_cols, single_res.columns,
             "2-shard coordinator columns diverged from single-node for `{sql}`"
@@ -1123,4 +1133,56 @@ fn coordinator_2shard_backtick_keyword_identifiers_match_single_node() {
             "2-shard coordinator rows diverged from single-node for `{sql}`"
         );
     }
+
+    // Dev-valid bare column names (`timestamp`, `date`, `key`, `index`, `first`, `last`,
+    // `format`, `default`, and `a$b`) must preserve exact unquoted headers on 2-shard Dremel
+    // queries matching single-node execution.
+    let dev_ddl = "CREATE TABLE kw_dev_cols ( \
+            service String, \
+            timestamp Int64, \
+            date Int64, \
+            key Int64, \
+            index Int64, \
+            first Int64, \
+            last Int64, \
+            format Int64, \
+            default Int64, \
+            a$b Int64 \
+        ) ENGINE = MergeTree ORDER BY (service, timestamp)";
+    http_sql_query(&coord_addr, dev_ddl);
+    single_db.query(dev_ddl).unwrap();
+
+    let dev_ins_s0 = "INSERT INTO kw_dev_cols \
+        (service, timestamp, date, key, index, first, last, format, default, a$b) VALUES \
+        ('svc_a', 100, 20250101, 1, 10, 5, 50, 7, 11, 3), \
+        ('svc_b', 200, 20250102, 2, 20, 6, 60, 8, 12, 4)";
+    let dev_ins_s1 = "INSERT INTO kw_dev_cols \
+        (service, timestamp, date, key, index, first, last, format, default, a$b) VALUES \
+        ('svc_a', 300, 20250103, 3, 30, 9, 90, 15, 22, 8), \
+        ('svc_b', 250, 20250104, 4, 40, 2, 70, 16, 24, 9)";
+    http_sql_query(&s0_addr, dev_ins_s0);
+    http_sql_query(&s1_addr, dev_ins_s1);
+    single_db.query(dev_ins_s0).unwrap();
+    single_db.query(dev_ins_s1).unwrap();
+
+    let dev_sql = "SELECT service, max(timestamp), min(date), count(key), sum(index), \
+                   max(first), min(last), max(format), min(default), max(a$b) \
+                   FROM kw_dev_cols \
+                   GROUP BY service \
+                   HAVING count() > 1 \
+                   ORDER BY service ASC";
+    let single_dev = single_db.query(dev_sql).unwrap();
+    let (coord_dev_cols, coord_dev_rows) = http_sql_query(&coord_addr, dev_sql);
+    assert!(
+        coord_dev_cols.iter().all(|c| !c.contains('`')),
+        "2-shard coordinator headers must not contain raw backticks: {coord_dev_cols:?}"
+    );
+    assert_eq!(
+        coord_dev_cols, single_dev.columns,
+        "2-shard coordinator columns diverged from single-node for dev-valid column names"
+    );
+    assert_eq!(
+        coord_dev_rows, single_dev.rows,
+        "2-shard coordinator rows diverged from single-node for dev-valid column names"
+    );
 }
