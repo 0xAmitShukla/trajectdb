@@ -15,11 +15,13 @@ import http.server
 import importlib.util
 import json
 import re
+import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.parse
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -203,6 +205,38 @@ class TestParseTimestampToNs(unittest.TestCase):
             "2026-01-02 00:00:00.000000000",
         )
 
+    def test_signed_ns_and_format_preserve_pre_1970_and_post_2262_timestamps(self):
+        cases = [
+            ("1900-01-01T00:00:00Z", -2_208_988_800_000_000_000, "1900-01-01 00:00:00.000000000"),
+            ("1950-01-01T00:00:00.000Z", -631_152_000_000_000_000, "1950-01-01 00:00:00.000000000"),
+            (
+                "1950-06-15T05:30:00.123456789+05:30",
+                -616_895_999_876_543_211,
+                "1950-06-15 00:00:00.123456789",
+            ),
+            (
+                "1969-12-31T23:59:59.123456789Z",
+                -876_543_211,
+                "1969-12-31 23:59:59.123456789",
+            ),
+            ("1969-12-31T23:59:59.999999999Z", -1, "1969-12-31 23:59:59.999999999"),
+            ("1970-01-01T05:29:59.999999999+05:30", -1, "1969-12-31 23:59:59.999999999"),
+            ("1970-01-01T00:00:00Z", 0, "1970-01-01 00:00:00.000000000"),
+        ]
+        for raw, expected_signed_ns, expected_ch_lit in cases:
+            with self.subTest(raw=raw):
+                signed_ns = mig.parse_timestamp_to_signed_ns(raw)
+                self.assertEqual(signed_ns, expected_signed_ns)
+                self.assertEqual(mig.format_ns_to_utc_ch_timestamp(signed_ns), expected_ch_lit)
+                # Unsigned helper still clamps negative epochs to 0 for TrajectDB u64 span fields.
+                self.assertEqual(mig.parse_timestamp_to_ns(raw), max(0, expected_signed_ns))
+
+        # Post-2262 DateTime64(0..8) timestamps fall back to scale 8 instead of overflowing DateTime64(9).
+        self.assertEqual(
+            mig._format_ch_utc_datetime64_expr("2299-12-31T23:59:59.999Z"),
+            "toDateTime64('2299-12-31 23:59:59.99900000', 8, 'UTC')",
+        )
+
 
 class TestKeysetPaginationAndCutoffUtc(unittest.TestCase):
     def test_span_keyset_cursor_uses_explicit_utc_datetime64_literal(self):
@@ -305,6 +339,197 @@ class TestKeysetPaginationAndCutoffUtc(unittest.TestCase):
                 self.assertNotIn(f"'{cursor_ts}'", captured[0])
                 self.assertIn("`tenant_id` = 'acme'", captured[0])
                 self.assertIn("`seq` >= 7", captured[0])
+
+    def test_pre_1970_span_and_custom_keyset_cursors_do_not_clamp_to_epoch(self):
+        captured: List[str] = []
+
+        class StubPre1970CH(mig.ClickHouseClient):
+            def query_json_each_row(self, sql: str) -> List[Dict[str, Any]]:
+                captured.append(sql)
+                return []
+
+        ch = StubPre1970CH("http://127.0.0.1:8123")
+        for col_type, cursor_ts, expected_lit in [
+            (
+                "DateTime64(3, 'Asia/Kolkata')",
+                "1900-01-01T00:00:00.000Z",
+                "1900-01-01 00:00:00.000000000",
+            ),
+            (
+                "DateTime64(6, 'UTC')",
+                "1950-01-01T00:00:00.000000Z",
+                "1950-01-01 00:00:00.000000000",
+            ),
+            (
+                "Nullable(DateTime64(9, 'America/New_York'))",
+                "1969-12-31T23:59:59.999999999Z",
+                "1969-12-31 23:59:59.999999999",
+            ),
+        ]:
+            with self.subTest(kind="custom", cursor_ts=cursor_ts):
+                captured.clear()
+                cursor = json.dumps({"k": [cursor_ts], "s": 50})
+                ch.fetch_batch_keyset(
+                    table="historical_events",
+                    partition_mode="all",
+                    partition_key="all",
+                    batch_size=50,
+                    last_id=cursor,
+                    custom_order_cols=("ts",),
+                    custom_order_col_types={"ts": col_type},
+                )
+                self.assertEqual(len(captured), 1)
+                expected_expr = f"toDateTime64('{expected_lit}', 9, 'UTC')"
+                self.assertIn(f"(`ts` >= {expected_expr} OR `ts` IS NULL)", captured[0])
+                self.assertNotIn("1970-01-01", captured[0])
+
+        captured.clear()
+        ch.fetch_batch_keyset(
+            table="spans",
+            partition_mode="all",
+            partition_key="all",
+            batch_size=50,
+            last_ts="1950-01-01T00:00:00.123456789Z",
+            last_id="000000000000000a",
+        )
+        self.assertEqual(len(captured), 1)
+        expected_span_expr = "toDateTime64('1950-01-01 00:00:00.123456789', 9, 'UTC')"
+        self.assertIn(
+            f"(start_time > {expected_span_expr} OR "
+            f"(start_time = {expected_span_expr} AND id > '000000000000000a'))",
+            captured[0],
+        )
+        self.assertNotIn("1970-01-01", captured[0])
+
+    def test_pre_1970_custom_table_datetime64_multipage_keyset_pagination_zero_skips(self):
+        """Multi-page custom-table DateTime64 migration across pre-1970, epoch, post-1970, and NULL."""
+        buckets: List[Tuple[Optional[str], int]] = [
+            ("1900-01-01T00:00:00.000000000Z", 60),
+            ("1950-01-01T00:00:00.000000000Z", 100),
+            ("1960-01-01T00:00:00.000000000Z", 100),
+            ("1969-12-31T23:59:59.999999999Z", 60),
+            ("1970-01-01T00:00:00.000000000Z", 10),
+            ("2020-01-01T00:00:00.000000000Z", 100),
+            (None, 15),
+        ]
+        expected_rows: List[Dict[str, Any]] = []
+        seq = 0
+        for ts_iso, count in buckets:
+            for _ in range(count):
+                expected_rows.append({"ts": ts_iso, "seq": seq})
+                seq += 1
+
+        class SqliteDateTime64CH(mig.ClickHouseClient):
+            def __init__(self, rows: Sequence[Dict[str, Any]]) -> None:
+                super().__init__(base_url="http://127.0.0.1:8123", database="default")
+                self.queries: List[str] = []
+                self.conn = sqlite3.connect(":memory:")
+                self.conn.row_factory = sqlite3.Row
+
+                def ch_to_datetime64(lit: str, _scale: int, tz: str) -> int:
+                    if tz != "UTC":
+                        raise ValueError(f"expected UTC timezone, got {tz!r}")
+                    ns = mig.parse_timestamp_to_signed_ns(lit)
+                    if ns is None:
+                        raise ValueError(f"invalid DateTime64 literal: {lit!r}")
+                    return ns
+
+                self.conn.create_function("toDateTime64", 3, ch_to_datetime64)
+                self.conn.execute(
+                    "CREATE TABLE `historical_events` (`ts` INTEGER, `seq` INTEGER)"
+                )
+                self.conn.executemany(
+                    "INSERT INTO `historical_events` (`ts`, `seq`) VALUES (?, ?)",
+                    [
+                        (
+                            None if r["ts"] is None else mig.parse_timestamp_to_signed_ns(r["ts"]),
+                            r["seq"],
+                        )
+                        for r in rows
+                    ],
+                )
+                self.conn.commit()
+
+            def close(self) -> None:
+                self.conn.close()
+
+            def query_json_each_row(self, sql: str) -> List[Dict[str, Any]]:
+                self.queries.append(sql)
+                if "FROM system.columns" in sql:
+                    return [
+                        {
+                            "name": "ts",
+                            "type": "Nullable(DateTime64(9, 'Asia/Kolkata'))",
+                            "default_kind": "",
+                        },
+                        {"name": "seq", "type": "UInt64", "default_kind": ""},
+                    ]
+                if "FROM system.tables" in sql:
+                    return [{"sorting_key": "ts"}]
+                if "FROM system.parts" in sql:
+                    cnt = self.conn.execute("SELECT COUNT(*) FROM `historical_events`").fetchone()[0]
+                    return [{"partition_key": "all", "total_rows": cnt}]
+                sqlite_sql = re.sub(r"\bFINAL\b", "", sql)
+                out: List[Dict[str, Any]] = []
+                for row in self.conn.execute(sqlite_sql).fetchall():
+                    ts_val = row["ts"]
+                    ts_iso = (
+                        None
+                        if ts_val is None
+                        else mig.format_ns_to_utc_ch_timestamp(ts_val).replace(" ", "T") + "Z"
+                    )
+                    out.append({"ts": ts_iso, "seq": row["seq"]})
+                return out
+
+        class RecordingCustomTDB(mig.TrajectDbClient):
+            def __init__(self) -> None:
+                super().__init__(base_url="http://127.0.0.1:4318")
+                self.rows: List[Dict[str, Any]] = []
+
+            def insert_custom_rows_jsoneachrow(
+                self,
+                table: str,
+                rows: Sequence[Dict[str, Any]],
+                idempotency_key: str,
+            ) -> Tuple[str, str]:
+                self.rows.extend(dict(r) for r in rows)
+                return ("", "ok")
+
+        ch = SqliteDateTime64CH(expected_rows)
+        tdb = RecordingCustomTDB()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                journal = mig.CheckpointJournal(Path(td) / "ckpt.sqlite")
+                try:
+                    report = mig.run_migration(
+                        ch=ch,
+                        tdb=tdb,
+                        journal=journal,
+                        tables=["historical_events"],
+                        batch_size=50,
+                        workers=1,
+                        resume=False,
+                    )
+                finally:
+                    journal.close()
+        finally:
+            ch.close()
+
+        self.assertEqual(report["rows_migrated"], len(expected_rows))
+        self.assertEqual(len(tdb.rows), len(expected_rows))
+        self.assertEqual(
+            Counter((r["ts"], r["seq"]) for r in tdb.rows),
+            Counter((r["ts"], r["seq"]) for r in expected_rows),
+        )
+
+        page_queries = [q for q in ch.queries if q.startswith("SELECT * FROM")]
+        self.assertGreaterEqual(len(page_queries), 9)
+        all_pages_sql = "\n".join(page_queries)
+        self.assertIn("toDateTime64('1900-01-01 00:00:00.000000000', 9, 'UTC')", all_pages_sql)
+        self.assertIn("toDateTime64('1950-01-01 00:00:00.000000000', 9, 'UTC')", all_pages_sql)
+        self.assertIn("toDateTime64('1960-01-01 00:00:00.000000000', 9, 'UTC')", all_pages_sql)
+        self.assertIn("toDateTime64('1969-12-31 23:59:59.999999999', 9, 'UTC')", all_pages_sql)
+        self.assertIn("toDateTime64('2020-01-01 00:00:00.000000000', 9, 'UTC')", all_pages_sql)
 
     def test_cutoff_ts_end_to_end_include_exclude_parity_with_non_utc_source(self):
         # Rows stored at exact UTC instants on a simulated Asia/Kolkata ClickHouse server:

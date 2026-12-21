@@ -104,6 +104,8 @@ SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 INT_STR_RE = re.compile(r"^[0-9]+$")
 DEC_STR_RE = re.compile(r"^[0-9]+\.[0-9]+$")
 EPOCH_UTC = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+_CH_DATETIME64_NS_MIN = -(1 << 63)
+_CH_DATETIME64_NS_MAX = (1 << 63) - 1
 
 
 def table_kind(table_name: str) -> str:
@@ -157,11 +159,43 @@ def _normalize_iso_datetime_str(s: str) -> Tuple[str, str, int]:
     return base_part, tz_suffix, frac_ns
 
 
-def format_ns_to_utc_ch_timestamp(ns: int) -> str:
-    """Format Unix nanoseconds as ClickHouse UTC `DateTime64(9)` text (`YYYY-MM-DD HH:MM:SS.fffffffff`)."""
-    whole_secs, sub_ns = divmod(max(0, int(ns)), 1_000_000_000)
+def format_ns_to_utc_ch_timestamp(ns: int, scale: int = 9) -> str:
+    """Format signed Unix nanoseconds as ClickHouse UTC `DateTime64(scale)` text.
+
+    Preserves negative (pre-1970) timestamps via floor division so fractional digits stay in
+    `[0, 10^scale - 1]` without clamping to 1970-01-01.
+    """
+    if scale < 0 or scale > 9:
+        raise ValueError(f"unsupported ClickHouse DateTime64 scale: {scale}")
+    whole_secs, sub_ns = divmod(int(ns), 1_000_000_000)
     dt_utc = EPOCH_UTC + dt.timedelta(seconds=whole_secs)
-    return f"{dt_utc.strftime('%Y-%m-%d %H:%M:%S')}.{sub_ns:09d}"
+    base = (
+        f"{dt_utc.year:04d}-{dt_utc.month:02d}-{dt_utc.day:02d} "
+        f"{dt_utc.hour:02d}:{dt_utc.minute:02d}:{dt_utc.second:02d}"
+    )
+    if scale == 0:
+        return base
+    frac = f"{sub_ns:09d}"[:scale]
+    return f"{base}.{frac}"
+
+
+def _format_ch_utc_datetime64_expr(raw: str) -> Optional[str]:
+    """Render a timestamp string as an explicit ClickHouse UTC `toDateTime64(..., scale, 'UTC')`.
+
+    Uses signed nanosecond offsets so pre-1970 `DateTime64` values (e.g. `1900-01-01` through
+    `1969-12-31`) are preserved accurately instead of clamping to the Unix epoch. Uses scale 9
+    across the full ClickHouse `DateTime64(9)` Int64 range (`1900-01-01`..`2262-04-11`), falling
+    back to scale 8 for post-2262 `DateTime64(0..8)` values (through `2299-12-31`).
+    """
+    signed_ns = parse_timestamp_to_signed_ns(raw)
+    if signed_ns is None:
+        return None
+    scale = 9 if (_CH_DATETIME64_NS_MIN <= signed_ns <= _CH_DATETIME64_NS_MAX) else 8
+    try:
+        utc_ts_lit = escape_sql_literal(format_ns_to_utc_ch_timestamp(signed_ns, scale=scale))
+    except OverflowError:
+        return None
+    return f"toDateTime64('{utc_ts_lit}', {scale}, 'UTC')"
 
 
 def parse_iso_utc(raw: str) -> dt.datetime:
@@ -409,10 +443,11 @@ def _scale_decimal_epoch_to_ns(int_part: str, frac_part: str) -> Optional[int]:
     return whole * 1_000_000_000 + sub
 
 
-def parse_timestamp_to_ns(val: Any) -> Optional[int]:
-    """Parse ClickHouse DateTime/DateTime64(9) string or integer/decimal epoch into EXACT Unix ns.
+def parse_timestamp_to_signed_ns(val: Any) -> Optional[int]:
+    """Parse ClickHouse DateTime/DateTime64 string or integer/decimal epoch into EXACT signed Unix ns.
 
-    Uses pure arbitrary-precision integer arithmetic (ZERO IEEE-754 float precision loss!).
+    Uses pure arbitrary-precision integer arithmetic (ZERO IEEE-754 float precision loss!) and
+    preserves negative offsets for pre-1970 `DateTime64` timestamps (`1900-01-01`..`1969-12-31`).
     """
     if val is None or val == "" or isinstance(val, bool):
         return None
@@ -449,9 +484,19 @@ def parse_timestamp_to_ns(val: Any) -> Optional[int]:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
     delta = parsed.astimezone(dt.timezone.utc) - EPOCH_UTC
     whole_secs = delta.days * 86_400 + delta.seconds
-    if whole_secs < 0:
-        return 0
     return whole_secs * 1_000_000_000 + frac_ns
+
+
+def parse_timestamp_to_ns(val: Any) -> Optional[int]:
+    """Parse ClickHouse DateTime/DateTime64(9) string or integer/decimal epoch into EXACT Unix ns.
+
+    Uses pure arbitrary-precision integer arithmetic (ZERO IEEE-754 float precision loss!).
+    Pre-1970 values clamp to 0 for unsigned TrajectDB span/score timestamp fields.
+    """
+    signed_ns = parse_timestamp_to_signed_ns(val)
+    if signed_ns is None:
+        return None
+    return 0 if signed_ns < 0 else signed_ns
 
 
 def latency_ms_to_ns(val: Any) -> int:
@@ -1443,11 +1488,9 @@ class ClickHouseClient:
         offset_clause = ""
         if kind == "spans":
             if last_ts or last_id:
-                parsed_ns = parse_timestamp_to_ns(last_ts) if last_ts else None
+                ts_expr = _format_ch_utc_datetime64_expr(last_ts) if last_ts else None
                 id_lit = escape_sql_literal(last_id)
-                if parsed_ns is not None:
-                    utc_ts_lit = escape_sql_literal(format_ns_to_utc_ch_timestamp(parsed_ns))
-                    ts_expr = f"toDateTime64('{utc_ts_lit}', 9, 'UTC')"
+                if ts_expr is not None:
                     predicates.append(
                         f"(start_time > {ts_expr} OR (start_time = {ts_expr} AND id > '{id_lit}'))"
                     )
@@ -1570,10 +1613,9 @@ def _sql_literal_for_keyset(val: Any, col_type: str = "") -> str:
         and col_type
         and _CH_DATETIME_TYPE_RE.match(col_type.strip())
     ):
-        parsed_ns = parse_timestamp_to_ns(val)
-        if parsed_ns is not None:
-            utc_ts_lit = escape_sql_literal(format_ns_to_utc_ch_timestamp(parsed_ns))
-            return f"toDateTime64('{utc_ts_lit}', 9, 'UTC')"
+        ts_expr = _format_ch_utc_datetime64_expr(val)
+        if ts_expr is not None:
+            return ts_expr
     return f"'{escape_sql_literal(str(val))}'"
 
 
