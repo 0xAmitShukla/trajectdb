@@ -647,7 +647,12 @@ impl MerklePurgeTarget<'_> {
 }
 
 impl TrajectDb {
-    pub(super) fn begin_user_erasure(&self, db: &mut DbInner, uid: &str) -> Result<usize> {
+    pub(super) fn begin_user_erasure(
+        &self,
+        db: &mut DbInner,
+        uid: &str,
+        mut wan_targets: Option<&mut Vec<crate::cluster::geo_replication::WanSpanDeleteTarget>>,
+    ) -> Result<usize> {
         let target = SpanUserMatch::purge(uid);
         let Some(s3) = &self.stateless_s3 else {
             return self.begin_span_erasure(db, |sp| Ok(target.matches(sp)));
@@ -662,6 +667,13 @@ impl TrajectDb {
         let count = s3.delete_spans_matching(
             |sp| {
                 let erase = target.matches(sp);
+                if erase
+                    && let Some(out) = wan_targets.as_deref_mut()
+                    && let Some(t) =
+                        crate::cluster::geo_replication::WanSpanDeleteTarget::from_span(sp)
+                {
+                    out.push(t);
+                }
                 if targets.contains(&sp.trace_id) {
                     let refs = if erase {
                         purge.traces.insert(sp.trace_id);
@@ -825,40 +837,164 @@ impl TrajectDb {
         }
     }
 
-    /// Run the one-time legacy orphan upload scan on first writable open of a pre-upgrade store.
-    /// Captures only chunks unreferenced by any live span, eval row, compaction edge, WAL/archive
-    /// entry, `pitr_base/`, local backup, tape inventory, `media_acl.json`, `standalone.refs`,
-    /// edge-owner journal, or `dag_nodes.log`, while queueing pre-upgrade superseded span payloads
-    /// (from historical WAL/`pitr_base`/local backups or unreachable `dag_nodes.log` entries, such
-    /// as a store already compacted before upgrade) into `lww_reclaim.pending`. Defers (without
-    /// writing `legacy_uploads.migrated`) while cold segments, remote Eval SSTs, or tape
-    /// inventories are incomplete.
+    fn legacy_migration_inputs_fingerprint(
+        data_dir: &Path,
+        has_pending_cold: bool,
+        has_pending_remote: bool,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        has_pending_cold.hash(&mut h);
+        has_pending_remote.hash(&mut h);
+        fn record_dir(dir: &Path, h: &mut std::collections::hash_map::DefaultHasher) {
+            use std::hash::Hash;
+            let mut entries = Vec::new();
+            if let Ok(rd) = fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let name = entry.file_name();
+                    let meta = fs::metadata(&p).ok();
+                    let len = meta.as_ref().map_or(0, fs::Metadata::len);
+                    let mtime = meta
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    entries.push((name, p.is_dir(), len, mtime));
+                }
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.hash(h);
+        }
+        let pitr_base = data_dir.join("pitr_base");
+        pitr_base.is_dir().hash(&mut h);
+        if pitr_base.is_dir() {
+            record_dir(&pitr_base, &mut h);
+            record_dir(&pitr_base.join("segments"), &mut h);
+            record_dir(&pitr_base.join("eval_lsm"), &mut h);
+        }
+        let backups_dir = data_dir.join("backups");
+        backups_dir.is_dir().hash(&mut h);
+        if backups_dir.is_dir() {
+            let mut subdirs = Vec::new();
+            if let Ok(rd) = fs::read_dir(&backups_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        subdirs.push(p);
+                    }
+                }
+            }
+            subdirs.sort();
+            for p in subdirs {
+                p.file_name().hash(&mut h);
+                record_dir(&p, &mut h);
+                record_dir(&p.join("segments"), &mut h);
+                record_dir(&p.join("eval_lsm"), &mut h);
+            }
+        }
+        let v = h.finish();
+        if v == 0 { 1 } else { v }
+    }
+
+    /// Run the one-time legacy orphan upload scan on first writable open of a pre-upgrade store
+    /// (or lazily during `VACUUM` once cold/remote storage attaches). Captures snapshot handles
+    /// under a brief write lock and runs every memtable, eval-LSM, segment, WAL/archive,
+    /// `pitr_base/`, local backup, pack, and `dag_nodes.log` scan completely off-lock.
     pub(super) fn run_legacy_upload_migration_if_needed(&self) -> Result<()> {
         if self.storage_root.join("legacy_uploads.migrated").try_exists()? {
+            self.legacy_migration_failed_fp.store(0, Ordering::Release);
             return Ok(());
         }
-        let mut db = self
-            .inner
-            .write()
-            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        if db.merkle.record_legacy_uploads_if_empty()? {
+        let (has_pending_cold, has_pending_remote) = {
+            let db = self
+                .inner
+                .read()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            (
+                db.columnar.has_pending_cold(),
+                db.eval_lsm.has_pending_remote_ssts(),
+            )
+        };
+        if has_pending_cold || has_pending_remote {
             return Ok(());
         }
-        if db.columnar.has_pending_cold() || db.eval_lsm.has_pending_remote_ssts() {
+        let fp = Self::legacy_migration_inputs_fingerprint(
+            &self.storage_root,
+            has_pending_cold,
+            has_pending_remote,
+        );
+        if self.legacy_migration_failed_fp.load(Ordering::Acquire) == fp {
             return Ok(());
         }
-        let mut live_roots = MerkleRoots::default();
-        if !db.mark_tapes(&mut live_roots)? {
-            return Ok(());
+        let res = self.run_legacy_upload_migration_offlock();
+        if res.is_err() {
+            self.legacy_migration_failed_fp.store(fp, Ordering::Release);
+        } else {
+            self.legacy_migration_failed_fp.store(0, Ordering::Release);
         }
-        db.wal.sync()?;
-        let data_dir = db.config.data_dir.clone();
-        let key_ring = db.config.resolved_key_ring();
-        let memtable_spans = db.snapshot_all_memtable();
-        let eval_snap = db.eval_lsm.snapshot_linked_text_reader();
-        let segments = db.columnar.snapshot_segments();
-        let wal_snapshot = crate::storage::wal::snapshot_wal_segments(&data_dir)?;
-        let acl_hashes = self.media_acl.all_registered_hashes()?;
+        res
+    }
+
+    fn run_legacy_upload_migration_offlock(&self) -> Result<()> {
+        // Phase 1: capture immutable snapshot handles under a brief write lock (zero scans).
+        let Some((
+            data_dir,
+            key_ring,
+            memtable_spans,
+            eval_snap,
+            segments,
+            wal_snapshot,
+            acl_hashes,
+            tape_roots,
+            merkle_snap,
+        )) = ({
+            let mut db = self
+                .inner
+                .write()
+                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+            #[cfg(test)]
+            let _lock_guard = reclaim_lock_audit::LockHoldGuard::enter();
+            if self.storage_root.join("legacy_uploads.migrated").try_exists()?
+                || db.merkle.record_legacy_uploads_if_empty()?
+                || db.columnar.has_pending_cold()
+                || db.eval_lsm.has_pending_remote_ssts()
+            {
+                None
+            } else {
+                let mut tape_roots = MerkleRoots::default();
+                if !db.mark_tapes(&mut tape_roots)? {
+                    None
+                } else {
+                    db.wal.sync()?;
+                    let data_dir = db.config.data_dir.clone();
+                    let key_ring = db.config.resolved_key_ring();
+                    let memtable_spans = db.snapshot_all_memtable();
+                    let eval_snap = db.eval_lsm.snapshot_linked_text_reader();
+                    let segments = db.columnar.snapshot_segments();
+                    let wal_snapshot = crate::storage::wal::snapshot_wal_segments(&data_dir)?;
+                    let acl_hashes = self.media_acl.all_registered_hashes()?;
+                    let merkle_snap = db.merkle.snapshot_for_legacy_migration()?;
+                    Some((
+                        data_dir,
+                        key_ring,
+                        memtable_spans,
+                        eval_snap,
+                        segments,
+                        wal_snapshot,
+                        acl_hashes,
+                        tape_roots,
+                        merkle_snap,
+                    ))
+                }
+            }
+        })
+        else {
+            return Ok(());
+        };
+
+        // Phase 2: 100% off-lock root collection & pack/DAG classification.
+        let mut live_roots = tape_roots;
         for sp in &memtable_spans {
             mark_span(&mut live_roots, sp)?;
         }
@@ -887,22 +1023,39 @@ impl TrajectDb {
                 }
             }
         }
-        db.merkle
-            .migrate_legacy_uploads_if_needed(live_roots, historical_roots, &acl_hashes)
+        let plan = MerkleDagStore::plan_legacy_upload_migration_offlock(
+            merkle_snap,
+            live_roots,
+            historical_roots,
+            &acl_hashes,
+        )?;
+
+        // Phase 3: brief final write lock to commit journals and marker (zero scans).
+        let mut db = self
+            .inner
+            .write()
+            .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        #[cfg(test)]
+        let _lock_guard = reclaim_lock_audit::LockHoldGuard::enter();
+        if db.columnar.has_pending_cold() || db.eval_lsm.has_pending_remote_ssts() {
+            return Ok(());
+        }
+        db.merkle.commit_legacy_upload_migration(plan)
     }
 
     pub(super) fn reclaim_payloads(&self) -> Result<&'static str> {
         let _repack = self.repack_lock.lock().map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        #[cfg(test)]
+        let mut _audit_scope = reclaim_lock_audit::TraceScope::enter();
         // Complete a deferred legacy orphan migration (e.g. after cold/remote storage attaches)
-        // before deciding whether routine LWW drops may run. Errors stay non-fatal so explicit
-        // GDPR purge sweeps are never blocked by an incomplete legacy migration.
+        // completely off-lock before deciding whether routine LWW drops may run. Errors stay
+        // non-fatal so explicit GDPR purge sweeps are never blocked by an incomplete legacy
+        // migration, and unchanged broken backups are backed off until backup metadata changes.
         if !self.storage_root.join("legacy_uploads.migrated").try_exists()?
             && let Err(e) = self.run_legacy_upload_migration_if_needed()
         {
             eprintln!("[trajectdb] non-fatal legacy upload migration error during VACUUM: {e}");
         }
-        #[cfg(test)]
-        let mut _audit_scope = reclaim_lock_audit::TraceScope::enter();
         let (
             mut plan,
             mut roots,
@@ -1868,16 +2021,50 @@ mod tests {
         fs::write(bad_bak.join("segments").join("seg_000001.tseg"), b"corrupt").unwrap();
         let _ = fs::remove_file(dir.join("legacy_uploads.migrated"));
 
-        // Queue an explicit GDPR purge; VACUUM must NOT defer or abort!
+        // Queue an explicit GDPR purge; VACUUM must NOT defer or abort, AND the legacy migration
+        // attempt must run 100% off-lock (scans_under_lock == 0) and back off on repeated VACUUMs
+        // while the unreadable backup remains unchanged!
         db.query(&format!("PURGE TRACE '{}'", tid_gdpr.to_hex()))
             .unwrap();
         let vac = db.vacuum().unwrap();
+        let audit1 = reclaim_lock_audit::last_audit();
         assert_eq!(
             vac.get("merkle_reclaim").and_then(JsonValue::as_str),
             Some("reclaimed_local")
         );
+        assert_eq!(
+            audit1.scans_under_lock, 0,
+            "deferred legacy migration during VACUUM must run 0 scans under the engine write lock"
+        );
         assert!(db.read_multimodal_blob(gdpr_hash).is_err());
         assert!(!db.inner.read().unwrap().merkle.purge_pending());
+
+        // Second VACUUM while the corrupt backup is unchanged: must skip re-scanning completely!
+        let vac2 = db.vacuum().unwrap();
+        let audit2 = reclaim_lock_audit::last_audit();
+        assert_eq!(
+            vac2.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("deferred_changed")
+        );
+        assert_eq!(audit2.scans_under_lock, 0);
+        assert_eq!(
+            audit2.scans_off_lock, 0,
+            "unchanged unreadable backup must not repeat full-store migration scans on every VACUUM"
+        );
+
+        // Once the corrupt backup is removed, the next VACUUM completes migration off-lock.
+        fs::remove_dir_all(&bad_bak).unwrap();
+        let _vac3 = db.vacuum().unwrap();
+        let audit3 = reclaim_lock_audit::last_audit();
+        assert_eq!(
+            audit3.scans_under_lock, 0,
+            "completing deferred legacy migration during VACUUM must hold 0 scans under write lock"
+        );
+        assert!(
+            audit3.scans_off_lock >= 2,
+            "completing deferred legacy migration must execute scans off-lock"
+        );
+        assert!(dir.join("legacy_uploads.migrated").is_file());
         drop(db);
         fs::remove_dir_all(dir).unwrap();
     }

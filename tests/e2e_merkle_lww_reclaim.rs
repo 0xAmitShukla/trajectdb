@@ -131,6 +131,7 @@ fn sibling_lww_journal_bytes(data_dir: &Path) -> u64 {
         "lww_reclaim.repacked",
         "lww_reclaim.epoch",
         "lww_reclaim.seal",
+        "lww_reclaim.erased",
         "lww_reclaim.dropped",
         "legacy_uploads.refs",
         "legacy_uploads.migrated",
@@ -1238,7 +1239,8 @@ fn pitr_base_fails_closed_after_rollback_erasure_and_unsealed_chunks() -> Result
     let saved_seal = fs::read(src_dir.join("lww_reclaim.seal"))?;
     fs::hard_link(src_dir.join("lww_reclaim.epoch"), &saved_epoch_path)?;
 
-    // (a) Simulate a 1.12.0 erasure that leaves `lww_reclaim.epoch` (same file ID) and `.seal` stale.
+    // (a) Simulate a 1.12.0 erasure that leaves `lww_reclaim.epoch` (same file ID) and `.seal`
+    //     stale (and does not write `lww_reclaim.erased`).
     db.delete_user_data("erased-u")?;
     assert_eq!(
         db.vacuum()?.get("merkle_reclaim").and_then(JsonValue::as_str),
@@ -1246,6 +1248,7 @@ fn pitr_base_fails_closed_after_rollback_erasure_and_unsealed_chunks() -> Result
     );
     fs::rename(&saved_epoch_path, src_dir.join("lww_reclaim.epoch"))?;
     fs::write(src_dir.join("lww_reclaim.seal"), &saved_seal)?;
+    let _ = fs::remove_file(src_dir.join("lww_reclaim.erased"));
     drop(db);
 
     let err1 = TrajectDb::restore_point_in_time_from_backup_with_keyring(
@@ -1846,5 +1849,164 @@ fn pre_upgrade_v112_already_compacted_store_reclaims_superseded_payloads_on_upgr
         }
         assert!(db.verify_integrity()?.is_healthy());
     }
+    Ok(())
+}
+
+/// Regression test: an unrelated GDPR `DELETE USER` between `BACKUP TO B` and routine LWW
+/// `VACUUM` must NOT disable `RESTORE PITR ... BASE` for unrelated LWW-reclaimed spans, while
+/// still strictly excluding the erased user's chunks and DAG nodes from the merged backup.
+/// Also verifies that WAL-replayed purges at open do not rotate `lww_reclaim.epoch`.
+#[test]
+fn pitr_base_restore_succeeds_after_unrelated_gdpr_erasure_and_lww_vacuum() -> Result<()> {
+    let f = TempDir::new("lww_pitr_base_unrelated_gdpr")?;
+    let src_dir = f.0.join("src");
+    let backup_dir = f.0.join("backup_b");
+    let restored_ok = f.0.join("restored_x_v1");
+    let restored_pre_del = f.0.join("restored_pre_del");
+
+    let mut cfg = DbConfig::new(&src_dir);
+    cfg.auto_sketch_embeddings = false;
+    cfg.copy_allowed_dir = Some(f.0.clone());
+
+    let tid_x = TraceId::new_random();
+    let sid_x = SpanId::new_random();
+    let tid_anchor = TraceId::new_random();
+    let sid_anchor = SpanId::new_random();
+    let tid_other = TraceId::new_random();
+    let sid_other = SpanId::new_random();
+
+    let mut x_v1 = make_lww_span(tid_x, sid_x, 1, 1, 24, 12);
+    x_v1.user_id = "alice".into();
+    let mut x_v2 = make_lww_span(tid_x, sid_x, 1, 2, 24, 12);
+    x_v2.user_id = "alice".into();
+    let mut anchor = make_lww_span(tid_anchor, sid_anchor, 2, 1, 24, 12);
+    anchor.user_id = "anchor".into();
+    let mut other_span = make_lww_span(tid_other, sid_other, 3, 1, 24, 12);
+    other_span.user_id = "someone-else".into();
+
+    let (
+        lsn_before_other_del,
+        lsn_after_other_del,
+        x_v1_out_hash,
+        other_out_hash,
+        other_dag_head,
+    ) = {
+        let db = TrajectDb::open(cfg.clone())?;
+        // 1. Write X v1 into its own flushed WAL segment so only X v1's WAL can roll out later.
+        db.ingest_spans_lww(vec![x_v1.clone()])?;
+        db.flush()?;
+        let logs_through_x_v1 = list_wal_archive_files(&src_dir)?;
+        assert!(!logs_through_x_v1.is_empty());
+        let x_hash = db.get_trace_spans(&tid_x)?[0]
+            .output_blob_ref
+            .expect("x v1 output ref");
+
+        // 2. Write lineage anchor + `someone-else` into a later WAL segment, then BACKUP TO B.
+        db.ingest_spans_lww(vec![anchor.clone(), other_span.clone()])?;
+        db.flush()?;
+        let o_stored = db.get_trace_spans(&tid_other)?[0].clone();
+        let o_hash = o_stored.output_blob_ref.expect("other output ref");
+        let o_head = o_stored.context_dag_head.expect("other dag head");
+        db.backup_to(&backup_dir)?;
+        let lsn_before_del = db.wal_last_lsn();
+        let ep = fs::read(src_dir.join("lww_reclaim.epoch"))?;
+
+        // 3. Unrelated GDPR erasure `DELETE USER 'someone-else'` while X is still at v1.
+        db.delete_user_data("someone-else")?;
+        let lsn_after_del = db.wal_last_lsn();
+        assert_eq!(
+            fs::read(src_dir.join("lww_reclaim.epoch"))?,
+            ep,
+            "erasure within journal cap must preserve lww_reclaim.epoch"
+        );
+        assert!(
+            src_dir.join("lww_reclaim.erased").is_file(),
+            "erasure must append erased hashes to lww_reclaim.erased"
+        );
+        drop(db);
+
+        // 4. Reopen (WAL-replaying purge record if above flushed_lsn): must NOT rotate epoch!
+        let db = TrajectDb::open(cfg.clone())?;
+        assert_eq!(
+            fs::read(src_dir.join("lww_reclaim.epoch"))?,
+            ep,
+            "reopen/WAL replay after purge must not rotate lww_reclaim.epoch"
+        );
+
+        // 5. Rewrite X to v2, OPTIMIZE, let X v1's WAL segment rotate out, then VACUUM.
+        db.ingest_spans_lww(vec![x_v2.clone()])?;
+        db.flush()?;
+        db.query("OPTIMIZE TABLE spans")?;
+        for old_wal in &logs_through_x_v1 {
+            if old_wal.exists() {
+                fs::remove_file(old_wal)?;
+            }
+        }
+        let vac = db.vacuum()?;
+        assert_eq!(
+            vac.get("merkle_reclaim").and_then(JsonValue::as_str),
+            Some("reclaimed_local")
+        );
+        assert_eq!(
+            fs::read(src_dir.join("lww_reclaim.epoch"))?,
+            ep,
+            "VACUUM sweeping unrelated erasure + LWW must keep lww_reclaim.epoch"
+        );
+        assert!(db.read_multimodal_blob(x_hash).is_err());
+        assert!(db.read_multimodal_blob(o_hash).is_err());
+        assert!(db.reconstruct_messages(o_head).is_err());
+        drop(db);
+        (lsn_before_del, lsn_after_del, x_hash, o_hash, o_head)
+    };
+
+    // Negative GDPR control: restoring to `lsn_before_other_del` where `someone-else` was still
+    // live MUST refuse to resurrect `someone-else`'s erased payloads from backup B.
+    let err_pre_del = TrajectDb::restore_point_in_time_from_backup_with_keyring(
+        &src_dir,
+        &backup_dir,
+        &restored_pre_del,
+        lsn_before_other_del,
+        None,
+    );
+    assert!(
+        err_pre_del.is_err(),
+        "restoring to an LSN where the GDPR-erased user was still live must refuse to resurrect erased payloads"
+    );
+    assert!(!restored_pre_del.exists());
+
+    // Positive availability control: restoring to `lsn_after_other_del` (where `someone-else` is
+    // already deleted and Alice's span X is still at v1) MUST SUCCEED by merging X v1 from B
+    // while strictly excluding `someone-else`'s GDPR-erased chunks and DAG nodes!
+    let _ = x_v1_out_hash;
+    TrajectDb::restore_point_in_time_from_backup_with_keyring(
+        &src_dir,
+        &backup_dir,
+        &restored_ok,
+        lsn_after_other_del,
+        None,
+    )?;
+    let mut rcfg = DbConfig::new(&restored_ok);
+    rcfg.auto_sketch_embeddings = false;
+    let restored = TrajectDb::open(rcfg)?;
+    let got_x = restored.get_trace_spans_hydrated(&tid_x)?;
+    assert_eq!(got_x.len(), 1);
+    assert_eq!(got_x[0].output_text, x_v1.output_text);
+    assert_eq!(
+        restored.get_trace_spans_hydrated(&tid_anchor)?[0].output_text,
+        anchor.output_text
+    );
+    assert!(
+        restored.get_trace_spans(&tid_other)?.is_empty(),
+        "erased user must stay deleted in restored target"
+    );
+    assert!(
+        restored.read_multimodal_blob(other_out_hash).is_err(),
+        "GDPR-erased output chunk must NOT be merged from backup into restored target"
+    );
+    assert!(
+        restored.reconstruct_messages(other_dag_head).is_err(),
+        "GDPR-erased DAG node must NOT be merged from backup into restored target"
+    );
+    assert!(restored.verify_integrity()?.is_healthy());
     Ok(())
 }

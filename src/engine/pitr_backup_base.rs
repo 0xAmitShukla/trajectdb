@@ -245,12 +245,14 @@ impl TrajectDb {
                 }
             }
             if stashed_backup_chunks {
+                let erased_exclusions =
+                    crate::storage::merkle_dag::MerkleDagStore::read_lww_erased_exclusions(&src)?;
                 let mut staged_merkle =
                     crate::storage::merkle_dag::MerkleDagStore::open_with_keyring(
                         stage.join("chunks"),
                         key_ring.clone(),
                     )?;
-                staged_merkle.merge_missing_from_excluding(&backup_chunks, &HashSet::new())?;
+                staged_merkle.merge_missing_from_excluding(&backup_chunks, &erased_exclusions)?;
                 drop(staged_merkle);
                 let _ = fs::remove_dir_all(&backup_chunks);
             }
