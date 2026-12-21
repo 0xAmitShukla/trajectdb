@@ -4896,6 +4896,7 @@ fn insert_span_lww_filtered(
 }
 
 mod linked_rls;
+mod lww_count;
 
 #[inline]
 fn trace_id_to_hex_stack(bytes: &[u8; 16]) -> [u8; 32] {
@@ -19006,6 +19007,58 @@ fn extract_core_span_pre_where(
     combine_predicates(BinOp::And, kept)
 }
 
+/// Extract a guaranteed top-level `span_id = '<16-lowercase-hex>'` (or `id = ...`) conjunct from
+/// an alias-stripped `pre_where_core` expression. Sound when no raw non-canonical IDs exist and
+/// neither `span_id` nor `id` is an unsafe extension column, because `Span::lww_key()` includes
+/// `span_id`, so rows with a different `span_id` can never collide on LWW dedup.
+fn extract_positive_span_id_eq(
+    where_clause: Option<&Expr>,
+    no_prefilter_ext_cols: &HashSet<String>,
+) -> Option<SpanId> {
+    if no_prefilter_ext_cols.contains("span_id") || no_prefilter_ext_cols.contains("id") {
+        return None;
+    }
+    fn is_span_id_col(e: &Expr) -> bool {
+        matches!(e, Expr::Column(c) if {
+            let low = c.to_ascii_lowercase();
+            low == "span_id" || low == "id"
+        })
+    }
+    fn parse_canon_span_id(e: &Expr) -> Option<SpanId> {
+        let Expr::Literal(Literal::Str(s)) = e else {
+            return None;
+        };
+        if s.len() != 16 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        SpanId::from_hex(s).ok()
+    }
+    fn walk(e: &Expr) -> Option<SpanId> {
+        match e {
+            Expr::Binary {
+                left,
+                op: BinOp::And,
+                right,
+            } => walk(left).or_else(|| walk(right)),
+            Expr::Binary {
+                left,
+                op: BinOp::Eq,
+                right,
+            } => {
+                if is_span_id_col(left) {
+                    parse_canon_span_id(right)
+                } else if is_span_id_col(right) {
+                    parse_canon_span_id(left)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+    walk(where_clause?)
+}
+
 fn execute_select(
     db: &TrajectDb,
     stmt: SelectStmt,
@@ -30547,6 +30600,30 @@ fn execute_select_leaf_inner(
                 .group_by_exprs
                 .iter()
                 .any(expr_needs_payload_hydration);
+        let lww_fast_agg_allowed = !(crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some());
+        if is_lww_now
+            && lww_fast_agg_allowed
+            && ranking.is_none()
+            && !stmt_uses_bm25
+            && all_hints.trajectory_patterns.is_empty()
+            && all_hints.fulltext_queries.is_empty()
+            && all_hints.vector_queries.is_empty()
+            && let Some(agg_res) = lww_count::try_lww_fast_agg(
+                &stmt,
+                &lww_candidate_segs,
+                &memtable_snap,
+                &span_extensions,
+                &no_prefilter_ext_cols,
+                raw_id_bloom_hit,
+                &ctx,
+                &plan,
+                start,
+                qctx,
+            )?
+        {
+            return Ok(agg_res);
+        }
         if is_lww_now || is_raw_id_now || ranking.is_some() {
             // Read-time LWW active OR lossless non-canonical raw IDs (`__trajectdb_raw_*`) present:
             // route into full span path so LWW dedup + exact display_span_id()/display_trace_id()
@@ -32814,6 +32891,15 @@ fn execute_select_leaf_inner(
                 None
             };
             let lww_filtered = lww_active && pre_where_core.is_some();
+            // When the WHERE clause constrains `span_id` (or `id`) to an exact canonical 16-hex
+            // literal and no raw non-canonical IDs exist, scan only rows with that `span_id`:
+            // `Span::lww_key()` includes `span_id`, so no row with a different `span_id` can ever
+            // shadow or be shadowed by a matching row.
+            let lww_span_id_eq = if lww_filtered && !raw_id_bloom_hit {
+                extract_positive_span_id_eq(pre_where_core.as_ref(), &no_prefilter_ext_cols)
+            } else {
+                None
+            };
             let passes_pre_where = |sp: &Span| {
                 pre_where_core.as_ref().is_none_or(|w| {
                     eval_bool(w, &span_to_row_with_exts(sp, &span_extensions), &ctx)
@@ -32843,6 +32929,55 @@ fn execute_select_leaf_inner(
                         }
                         qctx.reserve_memory(512 + sp.output_text.len())?;
                         insert_span_lww(&mut dedup, seg_order, sp);
+                    }
+                } else if let Some(target_sid) = lww_span_id_eq
+                    && !seg.is_cold_remote()
+                {
+                    let mut sid_mask = crate::storage::columnar_seg::ColMask::default();
+                    sid_mask.add(crate::storage::columnar_seg::ColMask::SPAN_ID);
+                    let proj = seg.read_projected_columns(sid_mask)?;
+                    if let Some(sids) = proj.span_ids.as_deref() {
+                        let has_del = seg.deleted_row_count() > 0;
+                        let n = (seg.zonemap.row_count as usize).min(sids.len());
+                        let mut matched_rows: Vec<u32> = Vec::new();
+                        for (ri, &sid) in sids.iter().enumerate().take(n) {
+                            if sid == target_sid && !(has_del && seg.is_row_deleted(ri)) {
+                                matched_rows.push(ri as u32);
+                            }
+                        }
+                        for chunk in matched_rows.chunks(256) {
+                            qctx.check()?;
+                            for sp in seg.read_spans_at_rows(chunk)? {
+                                qctx.check()?;
+                                let keep = passes_pre_where(&sp);
+                                qctx.reserve_memory(insert_span_lww_filtered(
+                                    &mut filtered_dedup,
+                                    seg_order,
+                                    std::borrow::Cow::Owned(sp),
+                                    keep,
+                                ))?;
+                            }
+                        }
+                    } else {
+                        seg.for_each_row_group_filtered(
+                            |_| true,
+                            |batch| {
+                                qctx.check()?;
+                                for sp in batch {
+                                    if sp.span_id != target_sid {
+                                        continue;
+                                    }
+                                    let keep = passes_pre_where(&sp);
+                                    qctx.reserve_memory(insert_span_lww_filtered(
+                                        &mut filtered_dedup,
+                                        seg_order,
+                                        std::borrow::Cow::Owned(sp),
+                                        keep,
+                                    ))?;
+                                }
+                                Ok(true)
+                            },
+                        )?;
                     }
                 } else if is_span_table
                     && !stmt_uses_bm25
@@ -32910,6 +33045,11 @@ fn execute_select_leaf_inner(
                 if !stmt_uses_bm25
                     && let Some(tid) = &plan.hints.trace_id
                     && sp.trace_id != *tid
+                {
+                    continue;
+                }
+                if let Some(target_sid) = lww_span_id_eq
+                    && sp.span_id != target_sid
                 {
                     continue;
                 }
