@@ -2164,6 +2164,9 @@ mod legacy_key_file_tests;
 #[cfg(test)]
 mod lww_scope_tests;
 
+#[cfg(test)]
+mod wan_erasure_race_tests;
+
 impl AuthLookupCache {
     fn build(
         static_api_keys: &[String],
@@ -10764,9 +10767,13 @@ impl TrajectDb {
             // Stage the committed batch before releasing the shared flush gate so any subsequent
             // erasure that acquires the exclusive gate orders strictly after this batch in the
             // WAN outbound stream. The stream state lock itself is taken only after engine locks
-            // drop.
-            let flush_wan = !already_lww_reconciled && self.wan_feed_enabled();
-            if flush_wan {
+            // drop. Only `Append` flushes here; `Versioned` callers hold `dedup_import_lock` and
+            // flush once that lock is released.
+            let stage_wan = matches!(
+                source,
+                SpanWriteSource::Append | SpanWriteSource::Versioned
+            ) && self.wan_feed_enabled();
+            if stage_wan {
                 self.stage_wan_lww_feed(prepared_spans);
             }
             drop(flush_read);
@@ -10774,7 +10781,7 @@ impl TrajectDb {
             // A stateless node has no local WAL to rebuild a lost WAN tail from, so the
             // already-redacted spans are queued (and synced to a durable outbound log) before
             // the ingest is acknowledged.
-            if flush_wan {
+            if stage_wan && !already_lww_reconciled {
                 self.flush_wan_feed();
             }
             let publish_snapshot = if checkpoint_due {
@@ -10791,7 +10798,11 @@ impl TrajectDb {
         // Capture a copy for outbound WAN replication AFTER Phase 1 preparation (ID/timestamp
         // assignment and PII redaction) so raw unredacted PII is never replicated over WAN. The
         // same gate as the stateless branch: never queued during replicated or Multi-Raft apply.
-        let wan_outbound_spans = if !already_lww_reconciled && self.wan_feed_enabled() {
+        let wan_outbound_spans = if matches!(
+            source,
+            SpanWriteSource::Append | SpanWriteSource::Versioned
+        ) && self.wan_feed_enabled()
+        {
             Some(prepared_spans.clone())
         } else {
             None
@@ -11221,9 +11232,11 @@ impl TrajectDb {
 
         // Stage committed spans before releasing the shared flush barrier so concurrent
         // erasures (which take the exclusive flush barrier) order strictly after this batch.
+        // Only `Append` flushes here; `Versioned` callers still hold `dedup_import_lock` and
+        // flush once that lock is released.
         let flush_wan = if let Some(wan_spans) = wan_outbound_spans {
             self.stage_wan_lww_feed(wan_spans);
-            true
+            !already_lww_reconciled
         } else {
             false
         };
@@ -26354,9 +26367,9 @@ impl TrajectDb {
             && self.attached_wan_mesh().is_some()
     }
 
-    /// Hold committed LWW winners (live versions and tombstones) for the WAN stream. Called
-    /// while `dedup_import_lock` is held, so the order matches the commit order; it never waits
-    /// on the stream state.
+    /// Hold committed span writes (live versions and LWW tombstones) for the WAN stream. Called
+    /// while the shared or exclusive `memtable_flush_gate` is held, so live writes, tombstones,
+    /// and erasures linearize in exact commit order; it never waits on the stream state.
     fn stage_wan_lww_feed(&self, spans: Vec<Span>) {
         if spans.is_empty() {
             return;
@@ -26607,7 +26620,10 @@ impl TrajectDb {
             if always_insert.is_empty() {
                 return Ok((Vec::new(), 0));
             }
-            return Ok((self.ingest_spans_internal(always_insert, source)?, 0));
+            let inserted = self.ingest_spans_internal(always_insert, source)?;
+            #[cfg(test)]
+            wan_erasure_race_tests::pause_after_lww_live_commit(self);
+            return Ok((inserted, 0));
         }
 
         // True Stateless S3 Server Mode: bypass local WAL and local disk memtable completely!
@@ -26741,7 +26757,9 @@ impl TrajectDb {
                 };
                 #[cfg(test)]
                 stateless_rollup_checkpoint_tests::pause_after_commit(self);
-                // Committed: stage for WAN peers before any later step can fail.
+                // Committed under `_flush_read`: stage for WAN peers before releasing the shared
+                // flush gate (and before any later step can fail) so concurrent erasures order
+                // strictly after this commit.
                 self.stage_wan_lww_feed(wan_feed);
                 if has_mvs {
                     self.mv_catalog.on_spans_ingested(&feed)?;
@@ -27118,28 +27136,21 @@ impl TrajectDb {
                 );
             }
         }
-        // Winning live versions and tombstones for WAN peers. Each part is staged as soon as it
-        // is committed (live versions here, tombstones once logged below), still under
-        // `dedup_import_lock`, so an error later in this call cannot drop the feed for changes
-        // already stored: a retry of the same version is skipped as a duplicate and would never
-        // be queued.
+        // Winning live versions are staged for WAN peers inside `ingest_spans_internal` while
+        // the shared `memtable_flush_gate` is still held, so any concurrent erasure (which takes
+        // the exclusive flush gate) orders strictly after this commit in the WAN outbound stream.
+        // Winning tombstones are staged in Phase 5b below while `_flush_write_guard` is held, so
+        // an error later in this call cannot drop the feed for changes already stored: a retry of
+        // the same version is skipped as a duplicate and would never be queued.
         let wan_feed_on = source == SpanWriteSource::Versioned && self.wan_feed_enabled();
-        let mut wan_live: Vec<Span> = if wan_feed_on {
-            live_to_insert.clone()
-        } else {
-            Vec::new()
-        };
         let inserted_ids = if live_to_insert.is_empty() {
             Vec::new()
         } else {
-            self.ingest_spans_internal(live_to_insert, source)?
+            let ids = self.ingest_spans_internal(live_to_insert, source)?;
+            #[cfg(test)]
+            wan_erasure_race_tests::pause_after_lww_live_commit(self);
+            ids
         };
-        // Rows without a span id get their ids during ingest; ship them under the same ids.
-        for (sp, (trace_id, span_id)) in wan_live.iter_mut().zip(inserted_ids.iter()) {
-            sp.trace_id = *trace_id;
-            sp.span_id = *span_id;
-        }
-        self.stage_wan_lww_feed(wan_live);
 
         // Phase 5b: Apply tombstones and prune superseded older copies under a single write lock.
         let need_cleanup = !live_updates_to_prune.is_empty()
@@ -27441,8 +27452,9 @@ impl TrajectDb {
                         return Err(e);
                     }
                 };
-                // Logged tombstones are committed whatever happens below: stage them for WAN
-                // peers now. Staging only takes the stream's staging queue, never its state.
+                // Logged tombstones are committed under `_flush_write_guard` whatever happens
+                // below: stage them for WAN peers while the exclusive flush gate is held.
+                // Staging only takes the stream's staging queue, never its state.
                 if wan_feed_on {
                     self.stage_wan_lww_feed(tomb_spans.clone());
                 }

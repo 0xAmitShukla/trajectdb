@@ -4280,10 +4280,7 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let staged = self.take_staged_events();
-        if !staged.is_empty() {
-            self.process_staged_events_locked(&mut st, staged)?;
-        }
+        self.drain_staged_events_locked(&mut st)?;
         self.enqueue_local_spans_locked(&mut st, spans)
     }
 
@@ -4322,6 +4319,14 @@ impl WanReplicationStream {
         }
     }
 
+    fn drain_staged_events_locked(&self, st: &mut WanStreamState) -> Result<usize> {
+        let staged = self.take_staged_events();
+        if staged.is_empty() {
+            return Ok(0);
+        }
+        self.process_staged_events_locked(st, staged)
+    }
+
     /// Stamp and queue every staged local change and erasure in staging order. The staging queue
     /// is drained while the stream state is held, so concurrent callers stamp changes in commit
     /// order.
@@ -4330,11 +4335,7 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let staged = self.take_staged_events();
-        if staged.is_empty() {
-            return Ok(0);
-        }
-        self.process_staged_events_locked(&mut st, staged)
+        self.drain_staged_events_locked(&mut st)
     }
 
     fn process_staged_events_locked(
@@ -5075,6 +5076,7 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.drain_staged_events_locked(&mut st)?;
         let lsn = st.next_local_lsn;
         let mut staged_hlc = st.hlc.clone();
         let hlc_ts = match explicit_hlc_ts_ns {
@@ -5167,6 +5169,7 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.drain_staged_events_locked(&mut st)?;
         let lsn = st.next_local_lsn;
         let mut staged_hlc = st.hlc.clone();
         let hlc_ts = match explicit_hlc_ts_ns {
@@ -5381,11 +5384,13 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-        let Some(p0) = st.peers.get(peer_region) else {
+        if !st.peers.contains_key(peer_region) {
             return Err(DbError::NotFound(format!(
                 "WAN peer region '{peer_region}' is not registered"
             )));
-        };
+        }
+        self.drain_staged_events_locked(&mut st)?;
+        let p0 = st.peers.get(peer_region).unwrap();
         if p0.needs_resync {
             return Ok(0);
         }
@@ -5547,6 +5552,7 @@ impl WanReplicationStream {
             .state
             .lock()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+        self.drain_staged_events_locked(&mut st)?;
         let mut any_violation_audit = false;
         let out: Result<Option<QueuedWanBatch>> = (|| {
             let Some(front) = st
