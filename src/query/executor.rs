@@ -48021,6 +48021,29 @@ fn expr_declared_int_col_type(expr: &Expr, ctx: &EvalContext) -> Option<CustomCo
     }
 }
 
+/// Returns whether an empty `SUM_IF(expr, cond)` over a table with optional declared custom-table
+/// column types should finalize to `JsonValue::Int(0)` rather than `JsonValue::Float(0.0)`,
+/// matching single-node `eval_agg_expr` / `expr_declared_int_col_type` semantics exactly.
+pub(crate) fn expr_is_declared_int_for_sum_if(
+    expr: &Expr,
+    custom_col_types: Option<&HashMap<String, CustomColType>>,
+) -> bool {
+    if join_exact_int_agg_legacy() {
+        return false;
+    }
+    let mut ctx = EvalContext::default();
+    if let Some(types) = custom_col_types
+        && !types.is_empty()
+    {
+        let extras = EvalContextExtras {
+            subscript_column_types: Some(Arc::new(types.clone())),
+            ..EvalContextExtras::default()
+        };
+        ctx.extras = Some(Box::new(extras));
+    }
+    expr_declared_int_col_type(expr, &ctx).is_some()
+}
+
 #[inline]
 fn is_wide_int_col_type(ty: Option<&CustomColType>) -> bool {
     matches!(
