@@ -2723,6 +2723,91 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
         );
     }
 
+    // 8c. Edge-sync admin push (`POST /api/v1/edge/sync`) of a `us_co` span + untenanted memory
+    //     referencing that span's trace must keep dev's trace-cache resolution at level 2 across
+    //     all 3 replicas (200 + clean apply), while a disallowed `eu_bank` memory is refused pre-log.
+    let edge_tid = TraceId::new_random();
+    let edge_sid = SpanId::new_random();
+    let edge_ok_body = format!(
+        r#"{{"mode":"push","spans":[{{"trace_id":"{}","span_id":"{}","name":"edge-span","kind":"LLM","start_ns":{},"end_ns":{},"attributes":{{"tenant_id":"us_co"}}}}],"memories":[{{"memory_id":"mem-edge-cached","content":"edge-ok","source_trace_id":"{}"}}]}}"#,
+        edge_tid.to_hex(),
+        edge_sid.to_hex(),
+        now_unix_nanos(),
+        now_unix_nanos() + 1_000,
+        edge_tid.to_hex(),
+    );
+    let (idx_edge, rec_edge) = propose_http("/api/v1/edge/sync", &edge_ok_body);
+    assert_eq!(
+        rec_edge.http_status,
+        Some(200),
+        "admin /api/v1/edge/sync with us_co span + untenanted trace-linked memory must return 200: {rec_edge:?}"
+    );
+    wait_all_applied_clean(idx_edge, "admin /api/v1/edge/sync us_co span + memory");
+    for (i, db) in dbs.iter().enumerate() {
+        assert!(
+            db.query("SELECT memory_id FROM memories WHERE memory_id = 'mem-edge-cached'")
+                .expect("query edge memory")
+                .rows
+                .len()
+                == 1,
+            "replica {i} must store mem-edge-cached from /api/v1/edge/sync"
+        );
+    }
+
+    let edge_eu_body = r#"{"mode":"push","memories":[{"memory_id":"mem-edge-eu","content":"edge-eu","attributes":{"tenant_id":"eu_bank"}}]}"#;
+    let err_edge_eu = propose_http_raw("/api/v1/edge/sync", edge_eu_body)
+        .expect_err("disallowed eu_bank memory in /api/v1/edge/sync must be refused pre-log");
+    assert!(
+        err_edge_eu.to_string().contains("geo_residency_violation"),
+        "expected geo_residency_violation on disallowed /api/v1/edge/sync memory, got: {err_edge_eu}"
+    );
+
+    // 8d. MCP `trajectdb_store_memory` follower divergence guard: if a follower holds a stricter
+    //     node-local geo residency policy than the leader during a fan-out window, the leader
+    //     commits and stores the memory (HTTP 200), and the stricter follower MUST halt apply
+    //     rather than silently advancing past the HTTP 200 JSON-RPC error envelope.
+    let drift_follower_idx = (0..3).find(|&i| i != leader_idx).expect("follower exists");
+    assert_eq!(
+        http_sql(
+            &dbs[drift_follower_idx],
+            Some(admin_key),
+            "SET GEO RESIDENCY POLICY 'us_co' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT"
+        )
+        .0,
+        200
+    );
+    let mcp_drift_body = r#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"trajectdb_store_memory","arguments":{"memory_id":"mem-mcp-drift","content":"mcp-drift-ok","user_id":"u1","attributes":{"tenant_id":"us_co"}}}}"#;
+    let (idx_mcp_drift, rec_mcp_drift) = propose_http("/mcp", mcp_drift_body);
+    assert_eq!(
+        rec_mcp_drift.http_status,
+        Some(200),
+        "leader must accept MCP trajectdb_store_memory for us_co: {rec_mcp_drift:?}"
+    );
+    let dl_drift = Instant::now() + Duration::from_secs(8);
+    loop {
+        let st = nodes[drift_follower_idx]
+            .shard_status(0)
+            .expect("drift follower status");
+        if let Some(ref err_msg) = st.last_apply_error {
+            assert!(
+                err_msg.contains("geo_residency_violation"),
+                "stricter follower must halt with geo_residency_violation on MCP refusal, got: {err_msg}"
+            );
+            assert!(
+                st.last_applied < idx_mcp_drift,
+                "halted follower must NOT advance applied_index past idx_mcp_drift ({idx_mcp_drift}), got {}",
+                st.last_applied
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < dl_drift,
+            "timed out waiting for stricter follower {drift_follower_idx} to halt on MCP geo refusal (last_applied={}, target={idx_mcp_drift})",
+            st.last_applied
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
     for n in nodes {
         n.stop();
     }
@@ -2781,6 +2866,33 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
                     &db,
                     Some(admin_key),
                     "SET GEO RESIDENCY POLICY 'eu_bank' REGION 'eu-west-1' ALLOWED 'eu-central-1' MODE STRICT"
+                )
+                .0,
+                200
+            );
+            assert_eq!(
+                http_sql(
+                    &db,
+                    Some(admin_key),
+                    "CREATE ROLE us_track_writer WRITE API_KEY 'us-track-writer-key'"
+                )
+                .0,
+                200
+            );
+            assert_eq!(
+                http_sql(
+                    &db,
+                    Some(admin_key),
+                    "GRANT WRITE ON * TO us_track_writer"
+                )
+                .0,
+                200
+            );
+            assert_eq!(
+                http_sql(
+                    &db,
+                    Some(admin_key),
+                    "CREATE POLICY us_mt_rls ON media_tracks FOR us_track_writer USING (tenant_id = 'us_co')"
                 )
                 .0,
                 200
@@ -2909,6 +3021,120 @@ fn test_multi_raft_3node_level2_geo_residency_cache_free_and_no_follower_halt() 
                 "oidc replica {i} must store mt-us-oidc"
             );
         }
+
+        // 8e. Cross-tenant writer (`us_co`) attempting to update or append a chunk to `mt-eu-oidc`
+        //     (owned by `eu_bank`, whose residency forbids `us-east-1`) MUST NOT trigger a leader
+        //     pre-check `geo_residency_violation` naming `eu_bank` or plant deny audits under
+        //     `eu_bank`; instead it must reach the ownership check and return a generic 403
+        //     without disclosing the owner tenant or halting any replica.
+        let count_eu_violations = |db: &TrajectDb| -> (usize, u64) {
+            let deny_audits = count_geo_write_deny_audits(db);
+            let blocked = db
+                .geo_replication_status()
+                .expect("geo_replication_status")
+                .get("violations_blocked")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            (deny_audits, blocked)
+        };
+        let eu_viol_before = count_eu_violations(&o_dbs[o_leader_idx]);
+
+        let make_role_cmd = |path: &str, body: &str, key: &str| {
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("content-type".into(), "application/json".into());
+            MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 0,
+                method: "POST".into(),
+                path: path.into(),
+                query: String::new(),
+                body_b64: base64_encode(body.as_bytes()),
+                headers: hdrs,
+                auth_token: Some(key.into()),
+                principal: None,
+            }
+        };
+        let (idx_xt_tr, term_xt_tr, n_xt_tr) = o_leader
+            .propose_cmd_local(
+                make_role_cmd(
+                    "/api/v1/media/tracks",
+                    r#"{"track_id":"mt-eu-oidc"}"#,
+                    "us-track-writer-key",
+                ),
+                None,
+            )
+            .expect("cross-tenant track update must not fail leader geo pre-check")
+            .expect("leader present");
+        let rec_xt_tr = o_leader
+            .wait_for_commit(idx_xt_tr, term_xt_tr, n_xt_tr, Duration::from_secs(5))
+            .expect("commit cross-tenant track rejection");
+        assert_eq!(rec_xt_tr.http_status, Some(403));
+        let xt_tr_err = rec_xt_tr
+            .http_body_b64
+            .as_deref()
+            .and_then(|b| trajectdb::codec::base64::base64_decode(b).ok())
+            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .unwrap_or_default();
+        assert!(
+            !xt_tr_err.contains("eu_bank") && !xt_tr_err.contains("geo_residency_violation"),
+            "cross-tenant track error must not disclose victim tenant or geo policy: {xt_tr_err}"
+        );
+
+        let chunk_body = format!(
+            r#"{{"seq":0,"start_ns":{},"end_ns":{},"data_b64":"AQID"}}"#,
+            now_unix_nanos(),
+            now_unix_nanos() + 1_000
+        );
+        let (idx_xt_ch, term_xt_ch, n_xt_ch) = o_leader
+            .propose_cmd_local(
+                make_role_cmd(
+                    "/api/v1/media/tracks/mt-eu-oidc/chunks",
+                    &chunk_body,
+                    "us-track-writer-key",
+                ),
+                None,
+            )
+            .expect("cross-tenant chunk write must not fail leader geo pre-check")
+            .expect("leader present");
+        let rec_xt_ch = o_leader
+            .wait_for_commit(idx_xt_ch, term_xt_ch, n_xt_ch, Duration::from_secs(5))
+            .expect("commit cross-tenant chunk rejection");
+        assert_eq!(rec_xt_ch.http_status, Some(403));
+        let xt_ch_err = rec_xt_ch
+            .http_body_b64
+            .as_deref()
+            .and_then(|b| trajectdb::codec::base64::base64_decode(b).ok())
+            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .unwrap_or_default();
+        assert!(
+            !xt_ch_err.contains("eu_bank") && !xt_ch_err.contains("geo_residency_violation"),
+            "cross-tenant chunk error must not disclose victim tenant or geo policy: {xt_ch_err}"
+        );
+
+        let dl3 = Instant::now() + Duration::from_secs(8);
+        loop {
+            let mut ready = true;
+            for (i, n) in o_nodes.iter().enumerate() {
+                let st = n.shard_status(0).expect("oidc status after cross-tenant");
+                assert!(
+                    st.last_apply_error.is_none(),
+                    "oidc replica {i} halted after cross-tenant rejection: {:?}",
+                    st.last_apply_error
+                );
+                if st.last_applied < idx_xt_ch {
+                    ready = false;
+                }
+            }
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < dl3, "timed out waiting for cross-tenant rejections to apply");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            count_eu_violations(&o_dbs[o_leader_idx]),
+            eu_viol_before,
+            "cross-tenant track/chunk attempts must NOT plant geo residency violations under victim tenant eu_bank"
+        );
 
         for n in o_nodes {
             n.stop();
