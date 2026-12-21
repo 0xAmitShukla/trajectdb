@@ -5939,6 +5939,7 @@ fn fanout_broadcast_dim_sql_dml(
     let mut committed_shards = Vec::new();
     let mut failed_shards = Vec::new();
     let mut first_err_code = 502u16;
+    let mut any_outcome_unknown = false;
     let mut first_ok_body: Option<Vec<u8>> = None;
     let mut hints = ShardRetryHints::default();
     for (sid, res) in outcomes {
@@ -5950,14 +5951,17 @@ fn fanout_broadcast_dim_sql_dml(
                 committed_shards.push(sid);
             }
             Ok((code, b)) => {
+                let body_text = String::from_utf8_lossy(&b);
+                if code == 500
+                    && crate::server::clickhouse_tcp::is_outcome_unknown_message(&body_text)
+                {
+                    any_outcome_unknown = true;
+                }
                 if failed_shards.is_empty() {
                     first_err_code = code;
                 }
                 hints.observe_body(&b);
-                failed_shards.push((
-                    sid,
-                    format!("HTTP {code}: {}", String::from_utf8_lossy(&b).trim()),
-                ));
+                failed_shards.push((sid, format!("HTTP {code}: {}", body_text.trim())));
             }
             Err(e) => {
                 hints.observe_error(&e);
@@ -5997,8 +6001,13 @@ fn fanout_broadcast_dim_sql_dml(
                     .collect(),
             ),
         );
-        hints.insert_into(&mut obj);
-        return HttpResponse::json(first_err_code, JsonValue::Object(obj).to_canonical_string());
+        let status = if any_outcome_unknown {
+            500
+        } else {
+            hints.insert_into(&mut obj);
+            first_err_code
+        };
+        return HttpResponse::json(status, JsonValue::Object(obj).to_canonical_string());
     }
     state.routed_writes.fetch_add(1, Ordering::Relaxed);
     if let Some(ok_body) = first_ok_body {
@@ -44135,6 +44144,106 @@ mod tests {
             &[],
         );
         assert_gate_hint_kept(resp, "broadcast dimension DML");
+    }
+
+    #[test]
+    fn broadcast_dimension_dml_outcome_unknown_overrides_retry_hints() {
+        let drop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap().to_string();
+        drop_listener.set_nonblocking(true).unwrap();
+        let drop_stop = Arc::new(AtomicBool::new(false));
+        let drop_stop_bg = drop_stop.clone();
+        let drop_thread = thread::spawn(move || {
+            while !drop_stop_bg.load(Ordering::Acquire) {
+                match drop_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 8192];
+                        let _ = s.read(&mut buf);
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        let gate_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gate_addr = gate_listener.local_addr().unwrap().to_string();
+        gate_listener.set_nonblocking(true).unwrap();
+        let gate_stop = Arc::new(AtomicBool::new(false));
+        let gate_stop_bg = gate_stop.clone();
+        let gate_thread = thread::spawn(move || {
+            let body = r#"{"error":"shard 0 mixed-version gate: peer 2 does not support Multi-Raft op 'apply_local_http_write'","reason":"mixed_version_gate","processed":false,"retry_after_ms":5000}"#;
+            while !gate_stop_bg.load(Ordering::Acquire) {
+                match gate_listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 8192];
+                        if s.read(&mut buf).is_ok_and(|n| n > 0) {
+                            let resp = format!(
+                                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.write_all(resp.as_bytes());
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let router = Arc::new(ShardLeaderRouter::with_replicas(
+            HashMap::from([
+                (
+                    0u32,
+                    vec![ShardReplicaEndpoint::new(1, 0, &gate_addr, &gate_addr)],
+                ),
+                (
+                    1u32,
+                    vec![ShardReplicaEndpoint::new(2, 1, &drop_addr, &drop_addr)],
+                ),
+            ]),
+            None,
+            "localhost",
+        ));
+        router.tracker().update_replica_supported_ops(
+            0,
+            &gate_addr,
+            vec!["apply_local_http_write".to_string()],
+        );
+        router.tracker().update_replica_supported_ops(
+            1,
+            &drop_addr,
+            vec!["apply_local_http_write".to_string()],
+        );
+        let ring =
+            parse_shard_spec(&format!("0=http://{gate_addr},1=http://{drop_addr}")).unwrap();
+        let coord = spawn_coordinator_with_config(
+            ring,
+            CoordinatorConfig::new("127.0.0.1:0").with_multi_raft_router(router),
+        )
+        .unwrap();
+        let resp = fanout_broadcast_dim_sql_dml(
+            coord.state(),
+            &[
+                (0, vec![format!("http://{gate_addr}")]),
+                (1, vec![format!("http://{drop_addr}")]),
+            ],
+            br#"{"query":"UPDATE end_users SET name = concat(name, '_u') WHERE id = 1"}"#,
+            &[],
+        );
+        assert_eq!(resp.status, 500, "{}", String::from_utf8_lossy(&resp.body));
+        let body_text = String::from_utf8(resp.body).unwrap();
+        let v = json::parse(&body_text).unwrap();
+        assert!(v.get("retry_after_ms").is_none(), "{body_text}");
+        assert!(
+            body_text.contains(crate::cluster::multi_raft::PROPOSE_OUTCOME_UNKNOWN_PREFIX),
+            "{body_text}"
+        );
+        drop_stop.store(true, Ordering::Release);
+        gate_stop.store(true, Ordering::Release);
+        drop_thread.join().unwrap();
+        gate_thread.join().unwrap();
     }
 
     #[test]

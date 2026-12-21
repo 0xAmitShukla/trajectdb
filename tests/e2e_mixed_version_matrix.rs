@@ -2506,6 +2506,123 @@ fn mixed_version_matrix_runs_one_plan_with_the_candidate_on_both_sides() {
     run_plan(candidate, candidate, smoke_seed(), 1);
 }
 
+/// Real multi-process leader-kill regression test: drives concat `ALTER TABLE ... UPDATE` writes
+/// through the candidate coordinator while repeatedly terminating the live Raft leader process
+/// (`Child::kill`) and verifying real follower elections. Every acknowledged update must apply
+/// exactly once (`{id}_u`), every non-200 update must apply zero or one time (never `{id}_u_u`),
+/// and every replica must converge identically.
+#[test]
+fn candidate_coordinator_never_double_applies_concat_update_across_leader_kill() {
+    let _serial = MATRIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let candidate = Path::new(env!("CARGO_BIN_EXE_trajectdb"));
+    let mut cluster = Cluster::start(candidate, candidate, 1, 0x516b_1111);
+    let label = "leader-kill concat UPDATE";
+    cluster.wait_for_leader(0, label);
+    cluster.create_schema(label);
+
+    const ROW_COUNT: u64 = 24;
+    for id in 1..=ROW_COUNT {
+        exec(
+            &cluster.coord_addr,
+            &format!(
+                "INSERT INTO mvm_rows (id, shifted, label) VALUES ({id}, '2026-01-31 13:45:10', '{id}')"
+            ),
+        )
+        .unwrap_or_else(|e| panic!("{label}: initial insert {id} failed: {e}"));
+    }
+
+    let coord_addr = cluster.coord_addr.clone();
+    let results: Arc<Mutex<BTreeMap<u64, Result<(), String>>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let results_bg = results.clone();
+    let writer = thread::spawn(move || {
+        for id in 1..=ROW_COUNT {
+            let sql = format!(
+                "ALTER TABLE mvm_rows UPDATE label = concat(label, '_u') WHERE id = {id}"
+            );
+            let res = exec(&coord_addr, &sql);
+            results_bg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, res);
+            thread::sleep(Duration::from_millis(35));
+        }
+    });
+
+    // Repeatedly SIGKILL/terminate the live leader while concat UPDATEs are in flight, verifying
+    // a surviving follower wins election in a strictly higher Raft term each time.
+    let mut kills_done = 0usize;
+    while !writer.is_finished() && kills_done < 4 {
+        let leader = cluster.wait_for_leader(0, label);
+        let old_term = cluster
+            .status(leader)
+            .and_then(|st| st.get("current_term").and_then(JsonValue::as_u64))
+            .unwrap_or(0);
+        cluster.stop_replica(leader);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(new_leader) = cluster.leader_of(0)
+                && new_leader != leader
+                && cluster
+                    .status(new_leader)
+                    .and_then(|st| st.get("current_term").and_then(JsonValue::as_u64))
+                    .is_some_and(|t| t > old_term)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{label}: surviving followers did not elect a new leader after killing replica {leader}: {}",
+                cluster.describe_shard(0)
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+        cluster.spawn_replica(leader, Build::Candidate);
+        cluster.wait_replica_healthy(leader);
+        kills_done += 1;
+        thread::sleep(Duration::from_millis(120));
+    }
+    writer.join().expect("concat UPDATE writer thread panicked");
+    assert!(kills_done >= 1, "{label}: expected at least one real leader kill");
+
+    let state = cluster.check_shard(0, label);
+    assert!(
+        state.lagging.is_empty(),
+        "{label}: all candidate replicas must converge after leader kills"
+    );
+
+    let rows = query_rows(&cluster.coord_addr, "SELECT id, label FROM mvm_rows LIMIT 1000")
+        .unwrap_or_else(|e| panic!("{label}: final SELECT failed: {e}"));
+    let labels: BTreeMap<String, String> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let mut cells = row.into_iter();
+            Some((cells.next()?, cells.next().unwrap_or_default()))
+        })
+        .collect();
+
+    let recorded = results.lock().unwrap_or_else(|e| e.into_inner());
+    for id in 1..=ROW_COUNT {
+        let got = labels
+            .get(&id.to_string())
+            .unwrap_or_else(|| panic!("{label}: row {id} missing after leader kills"));
+        let once = format!("{id}_u");
+        match recorded.get(&id) {
+            Some(Ok(())) => assert_eq!(
+                got, &once,
+                "{label}: acknowledged UPDATE for row {id} must apply once (`{once}`), got `{got}`"
+            ),
+            Some(Err(err)) => {
+                assert!(
+                    got == &id.to_string() || got == &once,
+                    "{label}: unacknowledged UPDATE for row {id} ({err}) must never double-apply; got `{got}`"
+                );
+            }
+            None => panic!("{label}: row {id} was never updated"),
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs TRAJECTDB_MIXED_VERSION_PREVIOUS_BIN (the previous release's trajectdb binary)"]
 fn mixed_version_matrix_against_the_previous_release() {
