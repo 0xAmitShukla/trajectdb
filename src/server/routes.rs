@@ -4016,6 +4016,7 @@ mod otlp_decoder_error_mapping_tests {
     use super::*;
     use crate::engine::DbConfig;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     fn request(body: String) -> HttpRequest {
         HttpRequest {
@@ -4149,6 +4150,351 @@ mod otlp_decoder_error_mapping_tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn otlp_replicated_level2_dedup_matches_across_hot_and_cold_remote_replicas() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_OTLP_IDENTICAL_RETRY_DEDUP};
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::tiering::RetentionPolicy;
+
+        let nonce = crate::model::ids::SpanId::new_random().to_hex();
+        let hot_dir = std::env::temp_dir().join(format!("trajectdb_otlp_hot_rep_{nonce}"));
+        let cold_dir = std::env::temp_dir().join(format!("trajectdb_otlp_cold_rep_{nonce}"));
+        let cold_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+
+        let mut hot_cfg = DbConfig::new(&hot_dir);
+        hot_cfg.auto_sketch_embeddings = false;
+        hot_cfg.async_secondary_indexing = false;
+        hot_cfg.enable_query_cache = false;
+        let mut cold_cfg = DbConfig::new(&cold_dir);
+        cold_cfg.auto_sketch_embeddings = false;
+        cold_cfg.async_secondary_indexing = false;
+        cold_cfg.enable_query_cache = false;
+        cold_cfg.block_cache_bytes = 0;
+        cold_cfg.cold_store = Some(Arc::clone(&cold_store));
+
+        let hot_db = TrajectDb::open(hot_cfg).unwrap();
+        let cold_db = TrajectDb::open(cold_cfg).unwrap();
+        let principal = principal();
+
+        let count = |db: &TrajectDb| -> i64 {
+            match db.query("SELECT count(*) FROM spans").unwrap().rows[0][0] {
+                JsonValue::Int(n) => n,
+                ref other => panic!("expected int row count, got {other:?}"),
+            }
+        };
+        let payload_v1 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000021","spanId":"0000000000000021","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"first"}}]}]}]}]}"#
+                .into(),
+        );
+        let payload_v2 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000021","spanId":"0000000000000021","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"corrected"}}]}]}]}]}"#
+                .into(),
+        );
+
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP);
+            assert_eq!(handle_otlp_traces(&hot_db, &payload_v1, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&cold_db, &payload_v1, &principal).status, 200);
+        }
+        hot_db.flush().unwrap();
+        cold_db.flush().unwrap();
+
+        let policy = RetentionPolicy {
+            policy_id: "otlp_cold_test".into(),
+            warm_after_secs: Some(30),
+            cold_after_secs: Some(60),
+            tape_after_secs: None,
+            expire_after_secs: None,
+            keep_eval_scores_forever: true,
+            created_ns: 1_770_000_000_000_000_000,
+        };
+        hot_db.set_retention_policy(policy.clone()).unwrap();
+        cold_db.set_retention_policy(policy).unwrap();
+        let future_ns = 1_770_000_000_000_000_000 + 7_200 * 1_000_000_000;
+        let local_tseg_count = |dir: &std::path::Path| -> usize {
+            std::fs::read_dir(dir.join("segments"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("tseg"))
+                .count()
+        };
+        let _hot_ret = hot_db.apply_retention(None, None, Some(future_ns)).unwrap();
+        let cold_ret = cold_db.apply_retention(None, None, Some(future_ns)).unwrap();
+        assert_eq!(
+            cold_ret.get("moved_cold").and_then(JsonValue::as_i64),
+            Some(1),
+            "cold replica must move the flushed segment to cold remote: {cold_ret:?}"
+        );
+        assert_eq!(
+            local_tseg_count(&cold_dir),
+            0,
+            "cold replica must unlink local .tseg once tiered to cold remote"
+        );
+        assert_eq!(
+            local_tseg_count(&hot_dir),
+            1,
+            "hot replica without cold_store must keep the segment local (cold_meta_only)"
+        );
+
+        // At level 2, identical retry must be skipped on BOTH hot and cold-remote replicas.
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP);
+            assert_eq!(handle_otlp_traces(&hot_db, &payload_v1, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&cold_db, &payload_v1, &principal).status, 200);
+        }
+        assert_eq!(count(&hot_db), 1);
+        assert_eq!(count(&cold_db), 1);
+
+        // At level 2, a modified payload for the same `(trace_id, span_id)` appends on both.
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP);
+            assert_eq!(handle_otlp_traces(&hot_db, &payload_v2, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&cold_db, &payload_v2, &principal).status, 200);
+        }
+        assert_eq!(count(&hot_db), 2);
+        assert_eq!(count(&cold_db), 2);
+
+        // At level 1, replicated apply stays append-only on both replicas.
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP - 1);
+            assert_eq!(handle_otlp_traces(&hot_db, &payload_v2, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&cold_db, &payload_v2, &principal).status, 200);
+        }
+        assert_eq!(count(&hot_db), 3);
+        assert_eq!(count(&cold_db), 3);
+
+        // Outside replicated apply, direct calls still avoid probing cold-remote segments.
+        cold_db.flush().unwrap();
+        let cold_ret2 = cold_db.apply_retention(None, None, Some(future_ns)).unwrap();
+        assert!(
+            cold_ret2.get("moved_cold").and_then(JsonValue::as_i64).unwrap_or(0) >= 1,
+            "second flushed segment must also tier to cold remote: {cold_ret2:?}"
+        );
+        assert_eq!(handle_otlp_traces(&cold_db, &payload_v2, &principal).status, 200);
+        assert_eq!(
+            count(&cold_db),
+            4,
+            "direct non-replicated OTLP call must keep skipping cold remote probes"
+        );
+
+        drop(hot_db);
+        drop(cold_db);
+        let _ = std::fs::remove_dir_all(hot_dir);
+        let _ = std::fs::remove_dir_all(cold_dir);
+    }
+
+    #[test]
+    fn otlp_replicated_level2_dedup_halts_on_detached_cold_and_unreadable_cold_object() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_OTLP_IDENTICAL_RETRY_DEDUP};
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::tiering::RetentionPolicy;
+
+        let nonce = crate::model::ids::SpanId::new_random().to_hex();
+        let dir = std::env::temp_dir().join(format!("trajectdb_otlp_cold_halt_{nonce}"));
+        let cold_store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+        let principal = principal();
+
+        let payload_v1 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000022","spanId":"0000000000000022","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"cold-only"}}]}]}]}]}"#
+                .into(),
+        );
+        let payload_other = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000023","spanId":"0000000000000023","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"other"}}]}]}]}]}"#
+                .into(),
+        );
+
+        let base_cfg = |with_cold: bool| {
+            let mut c = DbConfig::new(&dir);
+            c.auto_sketch_embeddings = false;
+            c.async_secondary_indexing = false;
+            c.enable_query_cache = false;
+            c.block_cache_bytes = 0;
+            if with_cold {
+                c.cold_store = Some(Arc::clone(&cold_store));
+            }
+            c
+        };
+
+        // Seed a single cold-remote segment and close.
+        {
+            let db = TrajectDb::open(base_cfg(true)).unwrap();
+            {
+                let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP);
+                assert_eq!(handle_otlp_traces(&db, &payload_v1, &principal).status, 200);
+            }
+            db.flush().unwrap();
+            db.set_retention_policy(RetentionPolicy {
+                policy_id: "otlp_cold_halt".into(),
+                warm_after_secs: Some(30),
+                cold_after_secs: Some(60),
+                tape_after_secs: None,
+                expire_after_secs: None,
+                keep_eval_scores_forever: true,
+                created_ns: 1_770_000_000_000_000_000,
+            })
+            .unwrap();
+            let ret = db
+                .apply_retention(None, None, Some(1_770_000_000_000_000_000 + 7_200 * 1_000_000_000))
+                .unwrap();
+            assert_eq!(ret.get("moved_cold").and_then(JsonValue::as_i64), Some(1));
+        }
+
+        // Reopen without cold store: `has_pending_cold_segments()` is true, so level-2 replicated
+        // apply must return HTTP 503 (halting apply) instead of deciding without cold segments.
+        let db = TrajectDb::open(base_cfg(false)).unwrap();
+        assert!(db.has_pending_cold_segments().unwrap());
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP);
+            let resp = handle_otlp_traces(&db, &payload_v1, &principal);
+            assert_eq!(
+                resp.status,
+                503,
+                "detached cold segments must halt level-2 OTLP apply with 503, got: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        // Level 1 stays append-only and does not probe segments.
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP - 1);
+            assert_eq!(handle_otlp_traces(&db, &payload_other, &principal).status, 200);
+        }
+
+        // Attach the cold store, then delete the remote `.tseg` object BEFORE probing so a missing
+        // cold object returns HTTP 503 (never 404) and halts apply cleanly.
+        assert_eq!(db.attach_cold_object_store(Arc::clone(&cold_store)).unwrap(), 1);
+        assert!(!db.has_pending_cold_segments().unwrap());
+        let cold_keys = cold_store.list("").unwrap();
+        assert!(!cold_keys.is_empty(), "expected uploaded cold segment object");
+        let saved_objects: Vec<(String, Vec<u8>)> = cold_keys
+            .iter()
+            .map(|k| (k.clone(), cold_store.get(k).unwrap()))
+            .collect();
+        for (k, _) in &saved_objects {
+            cold_store.delete(k).unwrap();
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP);
+            let resp = handle_otlp_traces(&db, &payload_v1, &principal);
+            assert_eq!(
+                resp.status,
+                503,
+                "missing cold remote segment must halt level-2 OTLP apply with 503 (never 404), got: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+
+        // Restore the cold object: level-2 retry now succeeds and skips the duplicate.
+        for (k, bytes) in &saved_objects {
+            cold_store.put(k, bytes).unwrap();
+        }
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP);
+            assert_eq!(handle_otlp_traces(&db, &payload_v1, &principal).status, 200);
+        }
+        let rows_for_v1 = match db
+            .query("SELECT count(*) FROM spans WHERE trace_id = '00000000000000000000000000000022'")
+            .unwrap()
+            .rows[0][0]
+        {
+            JsonValue::Int(n) => n,
+            ref other => panic!("expected int count, got {other:?}"),
+        };
+        assert_eq!(rows_for_v1, 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn otlp_replicated_level2_dedup_matches_stateless_s3_and_local_replicas() {
+        use crate::cluster::apply_level::{ApplyLevelScope, LEVEL_OTLP_IDENTICAL_RETRY_DEDUP};
+        use crate::storage::object_store::{InMemoryObjectStore, ObjectStore};
+        use crate::storage::stateless_ingest::StatelessS3Config;
+
+        let nonce = crate::model::ids::SpanId::new_random().to_hex();
+        let local_dir = std::env::temp_dir().join(format!("trajectdb_otlp_local_s3cmp_{nonce}"));
+        let s3_dir = std::env::temp_dir().join(format!("trajectdb_otlp_stateless_s3_{nonce}"));
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemoryObjectStore::new());
+
+        let mut local_cfg = DbConfig::new(&local_dir);
+        local_cfg.auto_sketch_embeddings = false;
+        local_cfg.async_secondary_indexing = false;
+        local_cfg.enable_query_cache = false;
+        let local_db = TrajectDb::open(local_cfg).unwrap();
+        let s3_db = TrajectDb::open_stateless_s3(
+            Arc::clone(&store),
+            StatelessS3Config::new("otlp-level2-dedup", s3_dir.as_path())
+                .with_manifest_poll_ttl_ms(0),
+            None,
+        )
+        .unwrap();
+        let principal = principal();
+
+        let count = |db: &TrajectDb| -> i64 {
+            match db.query("SELECT count(*) FROM spans").unwrap().rows[0][0] {
+                JsonValue::Int(n) => n,
+                ref other => panic!("expected int row count, got {other:?}"),
+            }
+        };
+        // Includes `output.value` (mapped to `output_text`) to exercise stateless-S3 inline
+        // attribute mirroring alongside standard local storage.
+        let payload_v1 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000024","spanId":"0000000000000024","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"same-answer"}}]}]}]}]}"#
+                .into(),
+        );
+        let payload_v2 = request(
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000024","spanId":"0000000000000024","name":"chat","startTimeUnixNano":"1770000000000000000","endTimeUnixNano":"1770000001000000000","attributes":[{"key":"output.value","value":{"stringValue":"updated-answer"}}]}]}]}]}"#
+                .into(),
+        );
+
+        let s3_physical_rows = |db: &TrajectDb| -> u64 {
+            let s3 = db.stateless_s3().unwrap();
+            let _ = s3.flush().unwrap();
+            s3.list_active_segments()
+                .unwrap()
+                .iter()
+                .map(|m| m.row_count)
+                .sum()
+        };
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP);
+            assert_eq!(handle_otlp_traces(&local_db, &payload_v1, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&s3_db, &payload_v1, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&local_db, &payload_v1, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&s3_db, &payload_v1, &principal).status, 200);
+        }
+        assert_eq!(count(&local_db), 1);
+        assert_eq!(s3_physical_rows(&s3_db), 1);
+
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP);
+            assert_eq!(handle_otlp_traces(&local_db, &payload_v2, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&s3_db, &payload_v2, &principal).status, 200);
+            // Retrying the updated payload at level 2 is skipped on both replicas.
+            assert_eq!(handle_otlp_traces(&local_db, &payload_v2, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&s3_db, &payload_v2, &principal).status, 200);
+        }
+        assert_eq!(count(&local_db), 2);
+        assert_eq!(s3_physical_rows(&s3_db), 2);
+        assert_eq!(
+            s3_db.query("SELECT output_text FROM spans").unwrap().rows[0][0],
+            JsonValue::String("updated-answer".into())
+        );
+
+        {
+            let _level = ApplyLevelScope::enter(LEVEL_OTLP_IDENTICAL_RETRY_DEDUP - 1);
+            assert_eq!(handle_otlp_traces(&local_db, &payload_v2, &principal).status, 200);
+            assert_eq!(handle_otlp_traces(&s3_db, &payload_v2, &principal).status, 200);
+        }
+        assert_eq!(count(&local_db), 3);
+        assert_eq!(s3_physical_rows(&s3_db), 3);
+
+        drop(local_db);
+        drop(s3_db);
+        let _ = std::fs::remove_dir_all(local_dir);
+        let _ = std::fs::remove_dir_all(s3_dir);
     }
 }
 

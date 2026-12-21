@@ -1899,6 +1899,136 @@ fn canonical_otlp_span_hash(sp: &Span, flags: IngestPrepFlags) -> Hash256 {
     Hash256(crate::crypto::blake3::hash(&norm.encode_bin()))
 }
 
+/// Canonical content hash accounting for stateless-S3 inline payload attribute mirroring
+/// (`output_text`, `tool_args`, `tool_result`) so incoming spans and rows read back from
+/// stateless-S3 micro-segments produce the exact same hash.
+fn canonical_otlp_span_hash_for_mode(
+    sp: &Span,
+    flags: IngestPrepFlags,
+    stateless_s3: bool,
+) -> Hash256 {
+    if !stateless_s3 {
+        return canonical_otlp_span_hash(sp, flags);
+    }
+    let mut norm = sp.clone();
+    if !norm.output_text.is_empty() && !norm.attributes.contains_key("output_text") {
+        norm.attributes.insert(
+            "output_text".into(),
+            JsonValue::String(norm.output_text.clone()),
+        );
+    }
+    if !norm.tool_args.is_empty() && !norm.attributes.contains_key("tool_args") {
+        norm.attributes.insert(
+            "tool_args".into(),
+            JsonValue::String(norm.tool_args.clone()),
+        );
+    }
+    if !norm.tool_result.is_empty() && !norm.attributes.contains_key("tool_result") {
+        norm.attributes.insert(
+            "tool_result".into(),
+            JsonValue::String(norm.tool_result.clone()),
+        );
+    }
+    // Stateless-S3 segments persist these inline payloads in `attributes` with no Merkle blob
+    // refs (`Span::encode_bin` omits the raw text fields), so clear them before hashing so
+    // incoming spans match rows decoded back from stateless-S3 segments.
+    norm.output_text.clear();
+    norm.tool_args.clear();
+    norm.tool_result.clear();
+    canonical_otlp_span_hash(&norm, flags)
+}
+
+/// Bloom-gated probe of a single columnar segment (hot local, cold remote, or stateless-S3) for
+/// the latest existing span matching any key in `unresolved_keys`. During replicated apply, any
+/// segment read error is mapped to `DbError::Storage` so apply halts rather than recording a
+/// client error or diverging across replicas.
+fn probe_segment_for_otlp_dedup(
+    seg: &ColumnarSegment,
+    unresolved_keys: &mut HashSet<SpanLwwKey>,
+    latest_existing: &mut HashMap<SpanLwwKey, Span>,
+    write_rls_policies: &[RlsPolicy],
+    writer_rls_scope: &str,
+    replicated: bool,
+) -> Result<()> {
+    use crate::storage::columnar_seg::ColMask;
+
+    let n = seg.zonemap.row_count as usize;
+    if n == 0 || seg.live_row_count() == 0 {
+        return Ok(());
+    }
+    let unresolved_pairs: HashSet<(TraceId, SpanId)> = unresolved_keys
+        .iter()
+        .map(|k| (k.trace_id, k.span_id))
+        .collect();
+    let any_bloom_hit = unresolved_pairs.iter().any(|(tid, sid)| {
+        seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
+    });
+    if !any_bloom_hit {
+        return Ok(());
+    }
+    let seg_id = seg.zonemap.segment_id;
+    let map_read_err = |e: DbError| {
+        if replicated {
+            DbError::Storage(format!(
+                "replicated OTLP retry deduplication failed to read segment {seg_id}: {e}"
+            ))
+        } else {
+            e
+        }
+    };
+    let mut id_mask = ColMask::default();
+    id_mask.add(ColMask::TRACE_ID);
+    id_mask.add(ColMask::SPAN_ID);
+    let proj = seg.read_projected_columns(id_mask).map_err(map_read_err)?;
+    let (Some(tids), Some(sids)) = (proj.trace_ids.as_ref(), proj.span_ids.as_ref()) else {
+        return Ok(());
+    };
+    let limit = n.min(tids.len()).min(sids.len());
+    let mut matched_rows: Vec<u32> = Vec::new();
+    for i in 0..limit {
+        if seg.is_row_deleted(i) {
+            continue;
+        }
+        if unresolved_pairs.contains(&(tids[i], sids[i])) {
+            matched_rows.push(i as u32);
+        }
+    }
+    if matched_rows.is_empty() {
+        return Ok(());
+    }
+    let paired: Vec<(u32, Span)> = {
+        let spans_at = seg.read_spans_at_rows(&matched_rows).map_err(map_read_err)?;
+        if spans_at.len() == matched_rows.len() {
+            matched_rows.into_iter().zip(spans_at).collect()
+        } else {
+            let mut fallback = Vec::with_capacity(spans_at.len());
+            for r in matched_rows {
+                if let Some(sp) = seg.read_span_at(r as usize).map_err(map_read_err)? {
+                    fallback.push((r, sp));
+                }
+            }
+            fallback
+        }
+    };
+    let mut matched_in_seg: HashMap<SpanLwwKey, Span> = HashMap::new();
+    for (_, sp) in paired {
+        let Some(key) =
+            existing_span_lww_key_for_writer(&sp, write_rls_policies, writer_rls_scope)
+        else {
+            continue;
+        };
+        if unresolved_keys.contains(&key) {
+            // `paired` is ordered by ascending `row_idx`, so the last write wins.
+            matched_in_seg.insert(key, sp);
+        }
+    }
+    for (key, sp) in matched_in_seg {
+        unresolved_keys.remove(&key);
+        latest_existing.insert(key, sp);
+    }
+    Ok(())
+}
+
 static NEXT_DB_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
@@ -26481,7 +26611,9 @@ impl TrajectDb {
     /// `(trace_id, span_id)`, and canonical span content hash) while still appending any changed
     /// payload for the same `(trace_id, span_id)` (plain append; `_version`/`is_deleted`
     /// attributes still enable read-time LWW dedup). Uses sharded per-trace locks so distinct
-    /// traces ingest concurrently through group commit, and never probes cold remote segments.
+    /// traces ingest concurrently through group commit. Direct calls skip cold remote segments
+    /// and stateless-S3 probes; replicated apply probes hot, cold-remote, and stateless-S3
+    /// segments alike (and halts if cold segments are detached) so all replicas agree.
     pub fn ingest_spans_otlp_idempotent_as_role(
         &self,
         mut spans: Vec<Span>,
@@ -26510,8 +26642,6 @@ impl TrajectDb {
         mut spans: Vec<Span>,
         write_rls_policies: &[RlsPolicy],
     ) -> Result<Vec<(TraceId, SpanId)>> {
-        use crate::storage::columnar_seg::ColMask;
-
         self.ensure_writable()?;
         if spans.is_empty() {
             return Ok(Vec::new());
@@ -26527,8 +26657,10 @@ impl TrajectDb {
                 }
             }
         }
-        // In stateless-S3 mode, avoid probing remote object storage during ingest.
-        if self.stateless_s3.is_some() {
+        let replicated = crate::cluster::apply_level::is_in_replicated_apply_scope();
+        let is_stateless_s3 = self.stateless_s3.is_some();
+        // Outside replicated apply, avoid probing remote object storage in stateless-S3 mode.
+        if !replicated && is_stateless_s3 {
             return self.ingest_spans_internal(spans, SpanWriteSource::Append);
         }
 
@@ -26602,12 +26734,17 @@ impl TrajectDb {
                 let prev_hash = match candidates[prev_idx].content_hash {
                     Some(h) => h,
                     None => {
-                        let h = canonical_otlp_span_hash(&candidates[prev_idx].sp, self.ingest_flags);
+                        let h = canonical_otlp_span_hash_for_mode(
+                            &candidates[prev_idx].sp,
+                            self.ingest_flags,
+                            is_stateless_s3,
+                        );
                         candidates[prev_idx].content_hash = Some(h);
                         h
                     }
                 };
-                let cur_hash = canonical_otlp_span_hash(&sp, self.ingest_flags);
+                let cur_hash =
+                    canonical_otlp_span_hash_for_mode(&sp, self.ingest_flags, is_stateless_s3);
                 if cur_hash == prev_hash {
                     continue;
                 }
@@ -26634,137 +26771,136 @@ impl TrajectDb {
             }
         }
 
-        // Brief read-lock snapshot of striped memtable + local segment Arcs.
         let mut latest_existing: HashMap<SpanLwwKey, Span> = HashMap::new();
         let mut unresolved_keys: HashSet<SpanLwwKey> = last_slot_by_key.keys().cloned().collect();
-        let segments_snap: Vec<Arc<ColumnarSegment>> = loop {
-            let needs_wait_flushing = {
+
+        if let Some(ref s3_eng) = self.stateless_s3 {
+            // Replicated apply on a stateless-S3 replica: flush any buffered async batch, load the
+            // latest manifest, and probe segments newest-first (Bloom-gated) so decisions match
+            // non-stateless peers. Any object-store error returns `DbError::Storage` to halt apply.
+            s3_eng.flush().map_err(|e| {
+                DbError::Storage(format!(
+                    "replicated OTLP retry deduplication failed to flush stateless S3 buffer: {e}"
+                ))
+            })?;
+            let manifest = s3_eng.refresh_manifest().map_err(|e| {
+                DbError::Storage(format!(
+                    "replicated OTLP retry deduplication failed to load stateless S3 manifest: {e}"
+                ))
+            })?;
+            if let Some(manifest) = manifest {
+                let mut seen_keys: HashSet<&str> = HashSet::with_capacity(manifest.segments.len());
+                for seg_meta in manifest.segments.iter().rev() {
+                    if unresolved_keys.is_empty() {
+                        break;
+                    }
+                    if seg_meta.row_count == 0 || !seen_keys.insert(seg_meta.object_key.as_str()) {
+                        continue;
+                    }
+                    if !seg_meta
+                        .may_contain_any_trace(unresolved_keys.iter().map(|k| &k.trace_id))
+                    {
+                        continue;
+                    }
+                    let remote_seg =
+                        s3_eng.reader().open_remote_segment(seg_meta).map_err(|e| {
+                            DbError::Storage(format!(
+                                "replicated OTLP retry deduplication failed to open stateless S3 segment {}: {e}",
+                                seg_meta.segment_id
+                            ))
+                        })?;
+                    probe_segment_for_otlp_dedup(
+                        &remote_seg,
+                        &mut unresolved_keys,
+                        &mut latest_existing,
+                        write_rls_policies,
+                        &writer_rls_scope,
+                        true,
+                    )?;
+                }
+            }
+        } else {
+            // Brief read-lock snapshot of striped memtable + segment Arcs.
+            let segments_snap: Vec<Arc<ColumnarSegment>> = loop {
+                let needs_wait_flushing = {
+                    let db = self
+                        .inner
+                        .read()
+                        .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
+                    db.span_memtable
+                        .flushing_contains_any_id_pair(&batch_id_pairs)
+                };
+                if needs_wait_flushing {
+                    self.wait_bg_flush_done()?;
+                    continue;
+                }
                 let db = self
                     .inner
                     .read()
                     .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-                db.span_memtable
+                if db
+                    .span_memtable
                     .flushing_contains_any_id_pair(&batch_id_pairs)
-            };
-            if needs_wait_flushing {
-                self.wait_bg_flush_done()?;
-                continue;
-            }
-            let db = self
-                .inner
-                .read()
-                .map_err(|e| DbError::LockPoisoned(e.to_string()))?;
-            if db
-                .span_memtable
-                .flushing_contains_any_id_pair(&batch_id_pairs)
-            {
-                drop(db);
-                self.wait_bg_flush_done()?;
-                continue;
-            }
-            let matched_mem_spans = db.span_memtable.active_matching_id_pairs(&batch_id_pairs);
-            for sp in &matched_mem_spans {
-                let Some(key) = existing_span_lww_key_for_writer(
-                    sp,
-                    write_rls_policies,
-                    &writer_rls_scope,
-                ) else {
-                    continue;
-                };
-                if last_slot_by_key.contains_key(&key) {
-                    latest_existing.insert(key.clone(), (**sp).clone());
-                    unresolved_keys.remove(&key);
-                }
-            }
-            let segs = if unresolved_keys.is_empty() {
-                Vec::new()
-            } else {
-                let mut local_segs: Vec<Arc<ColumnarSegment>> = db
-                    .columnar
-                    .segments
-                    .iter()
-                    .filter(|s| !s.is_cold_remote())
-                    .cloned()
-                    .collect();
-                local_segs.sort_unstable_by_key(|s| std::cmp::Reverse(s.zonemap.segment_id));
-                local_segs
-            };
-            break segs;
-        };
-
-        // Off-lock newest-first probe of local segments only (zero object-store I/O).
-        if !unresolved_keys.is_empty() && !segments_snap.is_empty() {
-            let mut id_mask = ColMask::default();
-            id_mask.add(ColMask::TRACE_ID);
-            id_mask.add(ColMask::SPAN_ID);
-
-            for seg in &segments_snap {
-                if unresolved_keys.is_empty() {
-                    break;
-                }
-                let n = seg.zonemap.row_count as usize;
-                if n == 0 || seg.live_row_count() == 0 {
+                {
+                    drop(db);
+                    self.wait_bg_flush_done()?;
                     continue;
                 }
-                let unresolved_pairs: HashSet<(TraceId, SpanId)> = unresolved_keys
-                    .iter()
-                    .map(|k| (k.trace_id, k.span_id))
-                    .collect();
-                let any_bloom_hit = unresolved_pairs.iter().any(|(tid, sid)| {
-                    seg.zonemap.may_match_trace(tid) && seg.zonemap.may_match_span(sid)
-                });
-                if !any_bloom_hit {
-                    continue;
+                if replicated && db.columnar.has_pending_cold() {
+                    return Err(DbError::Storage(
+                        "cannot verify OTLP retry deduplication while cold segment(s) are detached; attach cold object store first"
+                            .into(),
+                    ));
                 }
-                let proj = seg.read_projected_columns(id_mask)?;
-                let (Some(tids), Some(sids)) = (proj.trace_ids.as_ref(), proj.span_ids.as_ref())
-                else {
-                    continue;
-                };
-                let limit = n.min(tids.len()).min(sids.len());
-                let mut matched_rows: Vec<u32> = Vec::new();
-                for i in 0..limit {
-                    if seg.is_row_deleted(i) {
-                        continue;
-                    }
-                    if unresolved_pairs.contains(&(tids[i], sids[i])) {
-                        matched_rows.push(i as u32);
-                    }
-                }
-                if matched_rows.is_empty() {
-                    continue;
-                }
-                let paired: Vec<(u32, Span)> = {
-                    let spans_at = seg.read_spans_at_rows(&matched_rows)?;
-                    if spans_at.len() == matched_rows.len() {
-                        matched_rows.into_iter().zip(spans_at).collect()
-                    } else {
-                        let mut fallback = Vec::with_capacity(spans_at.len());
-                        for r in matched_rows {
-                            if let Some(sp) = seg.read_span_at(r as usize)? {
-                                fallback.push((r, sp));
-                            }
-                        }
-                        fallback
-                    }
-                };
-                let mut matched_in_seg: HashMap<SpanLwwKey, Span> = HashMap::new();
-                for (_, sp) in paired {
+                let matched_mem_spans =
+                    db.span_memtable.active_matching_id_pairs(&batch_id_pairs);
+                for sp in &matched_mem_spans {
                     let Some(key) = existing_span_lww_key_for_writer(
-                        &sp,
+                        sp,
                         write_rls_policies,
                         &writer_rls_scope,
                     ) else {
                         continue;
                     };
-                    if unresolved_keys.contains(&key) {
-                        // `paired` is ordered by ascending `row_idx`, so the last write wins.
-                        matched_in_seg.insert(key, sp);
+                    if last_slot_by_key.contains_key(&key) {
+                        latest_existing.insert(key.clone(), (**sp).clone());
+                        unresolved_keys.remove(&key);
                     }
                 }
-                for (key, sp) in matched_in_seg {
-                    unresolved_keys.remove(&key);
-                    latest_existing.insert(key, sp);
+                let segs = if unresolved_keys.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut candidate_segs: Vec<Arc<ColumnarSegment>> = db
+                        .columnar
+                        .segments
+                        .iter()
+                        .filter(|s| replicated || !s.is_cold_remote())
+                        .cloned()
+                        .collect();
+                    candidate_segs.sort_unstable_by_key(|s| {
+                        std::cmp::Reverse((s.zonemap.max_lsn, s.zonemap.segment_id))
+                    });
+                    candidate_segs
+                };
+                break segs;
+            };
+
+            // Off-lock newest-first segment probe: direct calls inspect local segments only
+            // (zero object-store I/O); replicated apply probes cold remote segments via their
+            // remote fallback (Bloom-gated) so replicas agree regardless of tiering state.
+            if !unresolved_keys.is_empty() && !segments_snap.is_empty() {
+                for seg in &segments_snap {
+                    if unresolved_keys.is_empty() {
+                        break;
+                    }
+                    probe_segment_for_otlp_dedup(
+                        seg,
+                        &mut unresolved_keys,
+                        &mut latest_existing,
+                        write_rls_policies,
+                        &writer_rls_scope,
+                        replicated,
+                    )?;
                 }
             }
         }
@@ -26779,9 +26915,17 @@ impl TrajectDb {
             {
                 let incoming_hash = match c.content_hash {
                     Some(h) => h,
-                    None => canonical_otlp_span_hash(&c.sp, self.ingest_flags),
+                    None => canonical_otlp_span_hash_for_mode(
+                        &c.sp,
+                        self.ingest_flags,
+                        is_stateless_s3,
+                    ),
                 };
-                let existing_hash = canonical_otlp_span_hash(existing_sp, self.ingest_flags);
+                let existing_hash = canonical_otlp_span_hash_for_mode(
+                    existing_sp,
+                    self.ingest_flags,
+                    is_stateless_s3,
+                );
                 if incoming_hash == existing_hash {
                     continue;
                 }

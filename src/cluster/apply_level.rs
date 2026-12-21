@@ -114,10 +114,12 @@ pub const LEVEL_REGEX_ADJACENT_EMPTY_MATCH_SKIP: u32 = 2;
 pub const LEVEL_CLICKHOUSE_INSERT_MISSING_TABLE_CLASS: u32 = 2;
 
 /// First level at which replicated `POST /v1/traces` skips an incoming span whose canonical
-/// content matches the latest stored local row for the same tenant scope and `(trace_id, span_id)`.
-/// Below this level, replicated `POST /v1/traces` appends every span just as earlier releases do,
-/// so replicas agree on row counts, token sums, and cost sums and do not probe existing segments
-/// during apply.
+/// content matches the latest stored row for the same tenant scope and `(trace_id, span_id)`.
+/// At this level, replicated apply probes hot, cold-remote, and stateless-S3 segments alike and
+/// halts with a storage error if cold segments are detached or unreadable, so every replica makes
+/// the same decision regardless of node-local tiering or storage mode. Below this level,
+/// replicated `POST /v1/traces` appends every span just as earlier releases do, so replicas agree
+/// on row counts, token sums, and cost sums and do not probe existing segments during apply.
 pub const LEVEL_OTLP_IDENTICAL_RETRY_DEDUP: u32 = 2;
 
 /// First level at which Multi-Raft apply records a migration record or rollback whose statement
@@ -238,6 +240,12 @@ fn scoped_apply_level() -> Option<u32> {
     CURRENT_APPLY_LEVEL.with(|c| c.get()).or_else(|| {
         crate::cluster::multi_raft::current_raft_apply_entry().map(|_| APPLY_LEVEL_UNSTAMPED)
     })
+}
+
+/// `true` while executing inside a Multi-Raft apply scope ([`ApplyLevelScope`] or an active Raft
+/// apply entry) or the replicated-apply entry point (`in_replicated_apply()`).
+pub(crate) fn is_in_replicated_apply_scope() -> bool {
+    scoped_apply_level().is_some() || crate::engine::in_replicated_apply()
 }
 
 /// Apply level of the Multi-Raft entry applied on this thread, or [`APPLY_LEVEL_MAX`] outside
