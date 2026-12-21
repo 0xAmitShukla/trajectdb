@@ -10,6 +10,8 @@ mod require;
 mod distributed_cluster;
 #[path = "dst_fault_injection.rs"]
 mod dst_fault_injection;
+#[path = "e2e_apply_level_2_adoption.rs"]
+mod e2e_apply_level_2_adoption;
 #[path = "e2e_cdc_live_tra250.rs"]
 mod e2e_cdc_live_tra250;
 #[path = "e2e_cdc_live_tra251.rs"]
@@ -32,6 +34,8 @@ mod e2e_cluster_bench_node_metrics;
 #[cfg(feature = "full")]
 #[path = "e2e_cluster_bench_require_uncached.rs"]
 mod e2e_cluster_bench_require_uncached;
+#[path = "e2e_coordinator_distributed_agg_merge.rs"]
+mod e2e_coordinator_distributed_agg_merge;
 #[path = "e2e_mixed_version_matrix.rs"]
 mod e2e_mixed_version_matrix;
 #[path = "e2e_tra100_multiraft_auth_before_decompression.rs"]

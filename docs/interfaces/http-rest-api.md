@@ -275,6 +275,8 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/admin/migrations/rollback` | Admin |
 | `GET` | `/api/v1/admin/queries` | Admin |
 | `POST` | `/api/v1/admin/retention` | Admin |
+| `GET` | `/api/v1/admin/retention/policy` | Admin |
+| `POST` | `/api/v1/admin/retention/policy` | Admin |
 | `GET` | `/api/v1/admin/scrub` | Admin |
 | `POST` | `/api/v1/admin/scrub` | Admin |
 | `GET` | `/api/v1/admin/tiers` | Admin |
@@ -306,6 +308,9 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/branches/diff` | Read |
 | `POST` | `/api/v1/branches/drop` | Admin |
 | `POST` | `/api/v1/branches/merge` | Write |
+| `GET` | `/api/v1/branches/{id}/spans` | Read |
+| `POST` | `/api/v1/branches/{id}/spans` | Write |
+| `GET` | `/api/v1/branches/{id}/traces/{id}` | Read |
 | `DELETE` | `/api/v1/branches/{name}` | Admin |
 | `POST` | `/api/v1/cluster` | Read |
 | `GET` | `/api/v1/cluster/geo/policies` | Superuser |
@@ -330,9 +335,13 @@ This [generated index](https://github.com/future-agi/trajectdb/blob/main/scripts
 | `POST` | `/api/v1/flight/query` | Read |
 | `POST` | `/api/v1/flight/rl` | Admin |
 | `POST` | `/api/v1/iceberg/export` | Admin |
+| `GET` | `/api/v1/iceberg/schedules` | Admin |
+| `POST` | `/api/v1/iceberg/schedules` | Admin |
+| `DELETE` | `/api/v1/iceberg/schedules/{id}` | Admin |
 | `DELETE` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs` | Write |
 | `POST` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs` | Write |
 | `DELETE` | `/api/v1/iceberg/v1/namespaces/{namespace}/tables/{table}/refs/{name}` | Write |
+| `POST` | `/api/v1/internal/dremel/query` | Read |
 | `GET` | `/api/v1/internal/shard/export` | Admin |
 | `GET` | `/api/v1/internal/shard/export_scores` | Superuser, or Admin without row-level security policies |
 | `POST` | `/api/v1/internal/shard/import` | Admin |
@@ -586,6 +595,7 @@ Experiment diff and Pareto read the scores tagged with experiments. Score files 
 | `GET` / `POST` | `/api/v1/internal/shard/{export,export_scores,import,prune_traces}` | Admin (`export_scores`: superuser, or an admin role that no row-level security policy binds) | Internal live shard rebalancing endpoints used by the Coordinator. `export_scores` returns every live score in its lossless replication form and is not filtered by row-level security. |
 | `POST` | `/api/v1/internal/shard/route_fence` | Admin | Raise the shard's [routing fence](../operations/scale-out.md#rebalance) to `{"min_route_epoch": E, "wait_ms": W}`. Requests stamped with an older `x-trajectdb-topology-epoch`, other than known reads, are then refused with HTTP 409 and error class `stale_route`. Returns `min_route_epoch` and `drained`. Not supported on Multi-Raft replicas or on stateless or read-only stores (HTTP 501). |
 | `POST` | `/api/v1/internal/shuffle` | Any valid role (RLS) | Internal distributed Arrow IPC shuffle endpoint (`table_scan`, `entity_accumulators`, `trace_entity_lookup`). |
+| `POST` | `/api/v1/internal/dremel/query` | Cluster peer (`--raft-peer-token`) or loopback/mTLS Admin, with caller RLS | Internal read-only Coordinator-to-Shard Dremel leaf SQL endpoint used for cross-shard `*Merge` partial state reduction (`__MV_STATE_MERGE__`). Multi-host clusters must configure `--raft-peer-token` (`TRAJECTDB_RAFT_PEER_TOKEN`) on coordinators, shards, and readers; without a token, non-admin callers and unauthenticated non-loopback peers are refused with HTTP 403. Refused on external coordinator listeners. |
 
 ### Coordinator epoch fence {#coordinator-epoch-fence}
 
@@ -866,7 +876,7 @@ The names and required arguments come from `tools/list`. The [MCP catalogue](../
 | `mine_scenarios` | Read | Read | — |
 | `prove_trace` | Read | Read | `trace_id` |
 | `prove_erasure` | Read | Superuser | `key_name` |
-| `manage_branch` | Read/write | Read list/diff, Write create/merge, Admin drop | `action` |
+| `manage_branch` | Read/write | Read list/diff/spans, Write create/write_spans/merge, Admin drop | `action` |
 | `manage_continuous_alert` | Read/write | Read list/history, Admin create/drop, Superuser for global changes | `action` |
 | `get_attestation_public_key` | Read | Read | — |
 | `slice_video` | Read | Read | `track_or_rig`, `start_ns`, `end_ns` |
