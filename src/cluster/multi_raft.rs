@@ -32537,10 +32537,12 @@ mod tests {
             // Seg 1 (branch-pinned): fully expired at t0 + 1000s (expire_after_secs = 600).
             db.ingest_span(mk(trace_full_exp, "full_exp", t0, None))?;
             db.flush()?;
-            // Seg 2 (branch-pinned): mixed segment with one expired (t0) and one fresh (t0 + 800s).
+            // Seg 2 (branch-pinned): mixed segment whose zonemap max_start_ns is past default
+            // 600s expiry at t0 + 1000s, holding one unprotected span (`mix_exp`) and one
+            // `legal_hold`-protected span (`mix_fresh`, protected until t0 + 3600s).
             db.ingest_spans(vec![
                 mk(trace_mix_exp, "mix_exp", t0, None),
-                mk(trace_mix_fresh, "mix_fresh", t0 + 800 * SEC, None),
+                mk(trace_mix_fresh, "mix_fresh", t0, Some("legal_hold")),
             ])?;
             db.flush()?;
             // Pin Seg 1 and Seg 2 with a branch.
@@ -32667,7 +32669,17 @@ mod tests {
         let json_b = json::parse(std::str::from_utf8(body_b).unwrap()).unwrap();
         assert_eq!(
             json_a.get("pinned_expired_segments").and_then(|v| v.as_i64()),
-            Some(1),
+            Some(2),
+            "{json_a}"
+        );
+        assert_eq!(
+            json_a.get("expired_spans").and_then(|v| v.as_i64()),
+            Some(2),
+            "{json_a}"
+        );
+        assert_eq!(
+            json_a.get("protected_spans").and_then(|v| v.as_i64()),
+            Some(2),
             "{json_a}"
         );
         assert_eq!(
@@ -32675,6 +32687,7 @@ mod tests {
             json_b.get("pinned_expired_segments")
         );
         assert_eq!(json_a.get("expired_spans"), json_b.get("expired_spans"));
+        assert_eq!(json_a.get("protected_spans"), json_b.get("protected_spans"));
 
         let visible_names = |db: &TrajectDb| -> Vec<String> {
             let mut names: Vec<String> = db

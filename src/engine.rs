@@ -49346,15 +49346,28 @@ mod tests {
             "unpinned old segment must NOT be expired when level-2 sibling precompute halts"
         );
 
-        // Level 1 preserves the earlier non-halting behavior (does not halt with Storage).
+        // Level 1 preserves the earlier non-halting behavior: Site 1 ignores the unreadable
+        // sibling segment during rule precompute and proceeds to expire `first_sid` (unlike
+        // level 2, which halts with `DbError::Storage` before expiring anything).
         crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 53, || {
             let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
             let res = db_u.apply_retention(None, None, Some(now));
             assert!(
-                res.is_ok(),
-                "level-1 replicated apply_retention must preserve earlier non-halting behavior: {res:?}"
+                !matches!(res, Err(DbError::Storage(_))),
+                "level-1 replicated apply_retention must not halt with Storage during precompute: {res:?}"
             );
         });
+        assert!(
+            !db_u
+                .inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == first_sid),
+            "level-1 replicated apply_retention ignores the unreadable sibling and expires first_sid as before"
+        );
 
         drop(db_u);
         let _ = fs::remove_dir_all(&dir_unpinned);
