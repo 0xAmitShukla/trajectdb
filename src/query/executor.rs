@@ -62377,6 +62377,7 @@ enum VjAggSpec {
         expr: VjIntExpr,
         unsigned_u64: bool,
         zero_if_empty: bool,
+        empty_int_zero: bool,
     },
     AvgExpr(VjNumExpr),
     AvgIntCol(VjColRef),
@@ -64218,6 +64219,7 @@ enum VjAcc {
         any: bool,
         unsigned_u64: bool,
         zero_if_empty: bool,
+        empty_int_zero: bool,
     },
     Avg { sum: f64, count: u64 },
     AvgInt {
@@ -64256,10 +64258,12 @@ impl VjAcc {
                 any: false,
                 unsigned_u64: *unsigned_u64,
                 zero_if_empty: false,
+                empty_int_zero: false,
             },
             VjAggSpec::SumIntExpr {
                 unsigned_u64,
                 zero_if_empty,
+                empty_int_zero,
                 ..
             } => VjAcc::SumInt {
                 sum: 0,
@@ -64268,6 +64272,7 @@ impl VjAcc {
                 any: false,
                 unsigned_u64: *unsigned_u64,
                 zero_if_empty: *zero_if_empty,
+                empty_int_zero: *empty_int_zero,
             },
             VjAggSpec::AvgExpr(_) => VjAcc::Avg { sum: 0.0, count: 0 },
             VjAggSpec::AvgIntCol(_) | VjAggSpec::AvgIntExpr(_) => VjAcc::AvgInt {
@@ -64316,10 +64321,12 @@ impl VjAcc {
                 any: false,
                 unsigned_u64: *unsigned_u64,
                 zero_if_empty: false,
+                empty_int_zero: false,
             },
             VjAggSpec::SumIntExpr {
                 unsigned_u64,
                 zero_if_empty,
+                empty_int_zero,
                 ..
             } => VjAcc::SumInt {
                 sum: 0,
@@ -64328,6 +64335,7 @@ impl VjAcc {
                 any: false,
                 unsigned_u64: *unsigned_u64,
                 zero_if_empty: *zero_if_empty,
+                empty_int_zero: *empty_int_zero,
             },
             VjAggSpec::AvgExpr(_) => VjAcc::Avg { sum: 0.0, count: 0 },
             VjAggSpec::AvgIntCol(_) | VjAggSpec::AvgIntExpr(_) => VjAcc::AvgInt {
@@ -64688,10 +64696,12 @@ impl VjAcc {
                 any: false,
                 unsigned_u64: *unsigned_u64,
                 zero_if_empty: false,
+                empty_int_zero: false,
             },
             VjAggSpec::SumIntExpr {
                 unsigned_u64,
                 zero_if_empty,
+                empty_int_zero,
                 ..
             } => VjAcc::SumInt {
                 sum: 0,
@@ -64700,6 +64710,7 @@ impl VjAcc {
                 any: false,
                 unsigned_u64: *unsigned_u64,
                 zero_if_empty: *zero_if_empty,
+                empty_int_zero: *empty_int_zero,
             },
             VjAggSpec::AvgExpr(_) => VjAcc::Avg { sum: 0.0, count: 0 },
             VjAggSpec::AvgIntCol(_) | VjAggSpec::AvgIntExpr(_) => VjAcc::AvgInt {
@@ -65059,10 +65070,15 @@ impl VjAcc {
                 any,
                 unsigned_u64,
                 zero_if_empty,
+                empty_int_zero,
             } => {
                 if !*any {
                     if *zero_if_empty {
-                        JsonValue::Int(0)
+                        if *empty_int_zero {
+                            JsonValue::Int(0)
+                        } else {
+                            JsonValue::Float(0.0)
+                        }
                     } else {
                         JsonValue::Null
                     }
@@ -73417,6 +73433,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                                     expr: ie,
                                     unsigned_u64: u64_flag,
                                     zero_if_empty: false,
+                                    empty_int_zero: false,
                                 }
                             } else {
                                 VjAggSpec::SumExpr(compile_vj_num(
@@ -73455,6 +73472,7 @@ fn try_execute_vectorized_ctseg_join_agg(
                             },
                             unsigned_u64: u64_flag,
                             zero_if_empty: !or_null,
+                            empty_int_zero: false,
                         }
                     }
                     "AVG" | "AVGORNULL" if args.len() == 1 && (exact_int_agg || up_name == "AVG") => {
@@ -73792,6 +73810,31 @@ fn try_execute_vectorized_ctseg_join_agg(
     } else {
         None
     };
+    if exact_int_agg
+        && agg_specs
+            .iter()
+            .any(|sp| matches!(sp, VjAggSpec::SumIntExpr { zero_if_empty: true, .. }))
+    {
+        let mut vj_col_types: HashMap<String, CustomColType> = HashMap::new();
+        for (al_low, &ri) in &alias_to_rel {
+            for c in &rels[ri].schema.columns {
+                let clow = c.name.to_ascii_lowercase();
+                vj_col_types.insert(format!("{al_low}.{clow}"), c.col_type.clone());
+            }
+        }
+        for (sp, key_expr) in agg_specs.iter_mut().zip(&agg_expr_keys) {
+            if let VjAggSpec::SumIntExpr {
+                zero_if_empty: true,
+                empty_int_zero,
+                ..
+            } = sp
+                && let Expr::Function { args, .. } = key_expr
+                && let Some(val_arg) = args.first()
+            {
+                *empty_int_zero = expr_is_declared_int_for_sum_if(val_arg, Some(&vj_col_types));
+            }
+        }
+    }
     if !saw_agg && group_exprs.is_empty() && plain_proj_cols.is_empty() {
         return Ok(None);
     }

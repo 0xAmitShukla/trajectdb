@@ -1764,3 +1764,94 @@ fn wide_sum_setop_uninferred_branches_and_wrapped_expr_order_by() {
 
     drop(db);
 }
+
+#[test]
+fn vectorized_ctseg_join_empty_sum_if_matches_generic_memtable_path() {
+    let dir = make_temp_dir("vj_empty_sum_if_parity");
+    let db = TrajectDb::open(DbConfig::new(&dir.0)).unwrap();
+
+    db.query(
+        "CREATE TABLE sumif_l (id Int64, g String, k Int64, u UInt64) ENGINE = MergeTree() ORDER BY id",
+    )
+    .unwrap();
+    db.query("CREATE TABLE sumif_r (id Int64, v Int64) ENGINE = MergeTree() ORDER BY id")
+        .unwrap();
+
+    db.query(
+        "INSERT INTO sumif_l (id, g, k, u) VALUES \
+         (1, 'g1', 10, 100), (2, 'g1', 20, 200), (3, 'g2', 30, 300)",
+    )
+    .unwrap();
+    db.query("INSERT INTO sumif_r (id, v) VALUES (1, 1), (2, 1), (3, 1)")
+        .unwrap();
+
+    let ungrouped_sql = "SELECT \
+        sumIf(a.k, a.k > 999) AS s_col, \
+        sumIf(a.k * 2, a.k > 999) AS s_mul, \
+        sumIf(1, a.k > 999) AS s_lit, \
+        sumIf(a.u, a.k > 999) AS s_u64_col, \
+        sumIf(a.u * 2, a.k > 999) AS s_u64_mul, \
+        sumOrNullIf(a.k, a.k > 999) AS s_null \
+        FROM sumif_l a INNER JOIN sumif_r b ON a.id = b.id";
+
+    let grouped_sql = "SELECT \
+        a.g, \
+        sumIf(a.k, a.k > 999) AS s_col, \
+        sumIf(a.k * 2, a.k > 999) AS s_mul, \
+        sumIf(1, a.k > 999) AS s_lit, \
+        sumIf(a.k * 2, a.g = 'g1') AS s_mixed \
+        FROM sumif_l a INNER JOIN sumif_r b ON a.id = b.id \
+        GROUP BY a.g ORDER BY a.g";
+
+    // Memtable phase (generic eval_agg_expr path).
+    let mem_ungrouped = db.query(ungrouped_sql).unwrap();
+    let mem_grouped = db.query(grouped_sql).unwrap();
+
+    // Flush tables so the join takes the vectorized ctseg join path.
+    db.flush().unwrap();
+
+    let fl_ungrouped = db.query(ungrouped_sql).unwrap();
+    let fl_grouped = db.query(grouped_sql).unwrap();
+
+    assert_eq!(
+        mem_ungrouped.rows, fl_ungrouped.rows,
+        "ungrouped memtable vs flushed mismatch"
+    );
+    assert_eq!(
+        fl_ungrouped.rows[0],
+        vec![
+            JsonValue::Int(0),
+            JsonValue::Float(0.0),
+            JsonValue::Float(0.0),
+            JsonValue::Int(0),
+            JsonValue::Float(0.0),
+            JsonValue::Null,
+        ]
+    );
+
+    assert_eq!(
+        mem_grouped.rows, fl_grouped.rows,
+        "grouped memtable vs flushed mismatch"
+    );
+    assert_eq!(
+        fl_grouped.rows,
+        vec![
+            vec![
+                JsonValue::String("g1".into()),
+                JsonValue::Int(0),
+                JsonValue::Float(0.0),
+                JsonValue::Float(0.0),
+                JsonValue::Int(60),
+            ],
+            vec![
+                JsonValue::String("g2".into()),
+                JsonValue::Int(0),
+                JsonValue::Float(0.0),
+                JsonValue::Float(0.0),
+                JsonValue::Float(0.0),
+            ],
+        ]
+    );
+
+    drop(db);
+}
