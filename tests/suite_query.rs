@@ -6,6 +6,8 @@ mod clickhouse_native;
 #[path = "support/require.rs"]
 mod require;
 
+#[path = "e2e_clickhouse_tuple_function_types.rs"]
+mod e2e_clickhouse_tuple_function_types;
 #[path = "e2e_hastoken_and_flush.rs"]
 mod e2e_hastoken_and_flush;
 #[path = "e2e_ivf_delta_tenant_isolation.rs"]
