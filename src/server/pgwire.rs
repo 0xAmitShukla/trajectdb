@@ -12541,6 +12541,33 @@ fn describe_limit_placeholder_does_not_type_select_param_as_int8() {
         types_where[0].oid, OID_NUMERIC,
         "NULL-substituted WHERE $1 parse must still type Decimal * Int64 as NUMERIC"
     );
+
+    // Literal-only placeholder positions (LIMIT, SAMPLE, AS OF SNAPSHOT) fall back to
+    // the name-based heuristic on Describe('S').
+    for (sql, expected_oid, label) in [
+        ("SELECT sum(qty) FROM t LIMIT $1", OID_FLOAT8, "LIMIT $1 sum(qty)"),
+        ("SELECT sum(qty) FROM t SAMPLE $1", OID_FLOAT8, "SAMPLE $1 sum(qty)"),
+        (
+            "SELECT sum(qty) FROM t AS OF SNAPSHOT $1",
+            OID_FLOAT8,
+            "AS OF SNAPSHOT $1 sum(qty)",
+        ),
+        (
+            "SELECT price * qty FROM t AS OF SNAPSHOT $1",
+            OID_TEXT,
+            "AS OF SNAPSHOT $1 price * qty",
+        ),
+        (
+            "SELECT count(*) * price FROM t LIMIT $1",
+            OID_INT8,
+            "LIMIT $1 count(*) * price",
+        ),
+    ] {
+        let (_, types, _) = describe_statement_columns_detailed(&db, sql, None, false, None)
+            .unwrap_or_else(|| panic!("describe {label}"));
+        assert_eq!(types.len(), 1, "{label}");
+        assert_eq!(types[0].oid, expected_oid, "{label}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
