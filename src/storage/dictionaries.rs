@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::codec::json::{self, JsonValue};
@@ -830,6 +832,10 @@ struct LoadedDictionary {
     /// table dictionaries so `allow_extra_columns = true` sources fail closed on `ON spans` until
     /// reloaded.
     has_observed_extra_cols: bool,
+    /// Monotonic generation stamped on every store mutation (`CREATE`, `RELOAD`, `UPSERT`,
+    /// invalidation, snapshot install) so a passive `LIFETIME` refresh reading a file outside the
+    /// write lock discards its stale result if any concurrent mutation ran in between.
+    reload_gen: u64,
 }
 
 impl LoadedDictionary {
@@ -862,6 +868,7 @@ impl LoadedDictionary {
             source_table_identity: None,
             has_raw_rls_values: level2_rls,
             has_observed_extra_cols: !is_table_source || level2_rls,
+            reload_gen: 0,
         }
     }
 
@@ -1506,6 +1513,9 @@ fn custom_row_matches_rls_filters(
     true
 }
 
+#[cfg(test)]
+type ReloadHook = Box<dyn FnOnce() + Send>;
+
 /// Concurrent, durably-persisted ClickHouse Dictionary catalog and lookup store.
 pub struct DictionaryStore {
     root_dir: PathBuf,
@@ -1514,6 +1524,12 @@ pub struct DictionaryStore {
     key_ring: RwLock<Option<KeyRing>>,
     /// When `true`, rejects all mutating dictionary operations (stateless read-only replica guard).
     read_only: AtomicBool,
+    /// Store-wide monotonic generation counter assigned to every installed or mutated dictionary
+    /// entry under the write lock (detects concurrent `RELOAD`, `CREATE OR REPLACE`, or
+    /// `DROP`+`CREATE` during off-lock passive `LIFETIME` refreshes).
+    next_reload_gen: AtomicU64,
+    #[cfg(test)]
+    reload_before_write_lock_hook: Mutex<Option<ReloadHook>>,
 }
 
 impl DictionaryStore {
@@ -1534,6 +1550,7 @@ impl DictionaryStore {
 
         let active_kr = key_ring.as_ref().filter(|kr| kr.has_master_key());
         let mut dicts = HashMap::new();
+        let next_reload_gen = AtomicU64::new(1);
         for entry in fs::read_dir(&root_dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -1549,7 +1566,8 @@ impl DictionaryStore {
             }
             match load_persisted_dict_file(&path, active_kr) {
                 DictLoadOutcome::Loaded(loaded) => {
-                    let loaded = *loaded;
+                    let mut loaded = *loaded;
+                    loaded.reload_gen = next_reload_gen.fetch_add(1, Ordering::Relaxed);
                     dicts.insert(loaded.def.name.clone(), loaded);
                 }
                 DictLoadOutcome::FailClosed(err) => {
@@ -1567,7 +1585,15 @@ impl DictionaryStore {
             dicts: RwLock::new(dicts),
             key_ring: RwLock::new(key_ring),
             read_only: AtomicBool::new(false),
+            next_reload_gen,
+            #[cfg(test)]
+            reload_before_write_lock_hook: Mutex::new(None),
         })
+    }
+
+    #[inline]
+    fn bump_reload_gen(&self) -> u64 {
+        self.next_reload_gen.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Enable or disable read-only replica mode on this dictionary store.
@@ -1735,6 +1761,7 @@ impl DictionaryStore {
         {
             return Ok(false);
         }
+        loaded.reload_gen = self.bump_reload_gen();
         self.persist_dict_file(&loaded)?;
         guard.insert(loaded.def.name.clone(), loaded);
         Ok(true)
@@ -1771,6 +1798,7 @@ impl DictionaryStore {
                 loaded.def.name
             )));
         }
+        loaded.reload_gen = self.bump_reload_gen();
         self.persist_dict_file(&loaded)?;
         guard.insert(loaded.def.name.clone(), loaded);
         Ok(())
@@ -1837,6 +1865,7 @@ impl DictionaryStore {
         let now = now_unix_nanos();
         loaded.def.last_reloaded_ns = now;
         loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
+        loaded.reload_gen = self.bump_reload_gen();
         self.persist_dict_file(loaded)?;
         Ok(rows.len())
     }
@@ -1936,6 +1965,7 @@ impl DictionaryStore {
                     .to_ascii_lowercase();
                 if src_low == target_low {
                     loaded.source_table_identity = Some(INVALIDATED_SOURCE_IDENTITY.to_string());
+                    loaded.reload_gen = self.bump_reload_gen();
                     let _ = self.persist_dict_file(loaded);
                 }
             }
@@ -2233,7 +2263,7 @@ impl DictionaryStore {
         preserve_legacy_rls_flag: bool,
     ) -> Result<usize> {
         self.ensure_writable()?;
-        let (def_snapshot, prev_has_raw_rls_values) = {
+        let (def_snapshot, prev_has_raw_rls_values, prev_reload_gen) = {
             let guard = self
                 .dicts
                 .read()
@@ -2241,7 +2271,7 @@ impl DictionaryStore {
             let d = guard
                 .get(dict_name)
                 .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
-            (d.def.clone(), d.has_raw_rls_values)
+            (d.def.clone(), d.has_raw_rls_values, d.reload_gen)
         };
 
         if let DictionarySource::JsonFile(ref path) = def_snapshot.source {
@@ -2261,6 +2291,18 @@ impl DictionaryStore {
             fresh.def.last_reloaded_ns = now;
             fresh.def.last_loaded_epoch_secs = now / 1_000_000_000;
 
+            #[cfg(test)]
+            if preserve_legacy_rls_flag {
+                let hook = self
+                    .reload_before_write_lock_hook
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                if let Some(f) = hook {
+                    f();
+                }
+            }
+
             let mut guard = self
                 .dicts
                 .write()
@@ -2268,11 +2310,16 @@ impl DictionaryStore {
             let loaded = guard
                 .get_mut(dict_name)
                 .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
-            if preserve_legacy_rls_flag && !loaded.has_raw_rls_values && fresh.has_raw_rls_values {
-                // The dictionary transitioned to legacy (e.g. a concurrent level-1 replace)
-                // while reading outside the lock; do not overwrite with a level-2 load.
+            if preserve_legacy_rls_flag
+                && (loaded.reload_gen != prev_reload_gen
+                    || (!loaded.has_raw_rls_values && fresh.has_raw_rls_values))
+            {
+                // A concurrent explicit RELOAD, CREATE OR REPLACE, DROP+CREATE, or other refresh
+                // advanced this dictionary while reading outside the lock; discard this stale
+                // passive refresh so explicit (e.g. level-2) reloads always win.
                 return Ok(loaded.entries.len());
             }
+            fresh.reload_gen = self.bump_reload_gen();
             self.persist_dict_file(&fresh)?;
             let count = fresh.entries.len();
             *loaded = fresh;
@@ -2289,6 +2336,7 @@ impl DictionaryStore {
         let now = now_unix_nanos();
         loaded.def.last_reloaded_ns = now;
         loaded.def.last_loaded_epoch_secs = now / 1_000_000_000;
+        loaded.reload_gen = self.bump_reload_gen();
         self.persist_dict_file(loaded)?;
         Ok(loaded.entries.len())
     }
@@ -2444,6 +2492,7 @@ impl DictionaryStore {
         let loaded = guard
             .get_mut(dict_name)
             .ok_or_else(|| DbError::NotFound(format!("dictionary '{dict_name}' not found")))?;
+        fresh.reload_gen = self.bump_reload_gen();
         self.persist_dict_file(&fresh)?;
         let count = fresh.entries.len();
         *loaded = fresh;
@@ -2621,6 +2670,7 @@ impl DictionaryStore {
                 && new_id != cur
             {
                 loaded.source_table_identity = Some(new_id.clone());
+                loaded.reload_gen = self.bump_reload_gen();
                 self.persist_dict_file(loaded)?;
             }
         }
@@ -2641,6 +2691,9 @@ impl DictionaryStore {
                     loaded.source_table_identity = Some(new_id.clone());
                 }
             }
+        }
+        for loaded in fresh.values_mut() {
+            loaded.reload_gen = self.bump_reload_gen();
         }
         let mut guard = self
             .dicts
@@ -3780,6 +3833,187 @@ mod access_control_tests {
             dst.dict_get_authorized("stale_dict", "secret", &DictKey::from_u64(1), &scope),
             Err(DbError::PermissionDenied(_))
         ));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn passive_lifetime_refresh_does_not_overwrite_concurrent_level_2_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_dict_passive_vs_l2_race_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_dir = dir.join("files");
+        fs::create_dir_all(&file_dir).unwrap();
+        let data_file = file_dir.join("race.ndjson");
+        fs::write(
+            &data_file,
+            r#"{"id":1,"tenant_id":"A","Secret":"mixed_v2","tag":"t2"}"#,
+        )
+        .unwrap();
+
+        let store = Arc::new(DictionaryStore::open(&dir).unwrap());
+        store.set_allowed_file_dirs(vec![file_dir.clone()]).unwrap();
+
+        let def = DictionaryDef::new(
+            "race_file_dict",
+            DictionaryLayout::Hashed,
+            vec!["id".into()],
+            vec![
+                DictionaryAttrDef::new(
+                    "tenant_id",
+                    DictionaryAttrType::String,
+                    DictValue::String(String::new()),
+                ),
+                DictionaryAttrDef::new(
+                    "secret",
+                    DictionaryAttrType::String,
+                    DictValue::String("fallback".into()),
+                ),
+                DictionaryAttrDef::new(
+                    "tag",
+                    DictionaryAttrType::String,
+                    DictValue::String("init".into()),
+                ),
+            ],
+            DictionarySource::JsonFile(data_file.clone()),
+            1,
+        );
+        // Install at apply level 1 so the dictionary starts legacy (`has_raw_rls_values = false`)
+        // and force its LIFETIME to be expired.
+        {
+            let _l1 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::APPLY_LEVEL_UNSTAMPED,
+            );
+            store.create_dictionary(def.clone(), true).unwrap();
+        }
+        {
+            let mut guard = store.dicts.write().unwrap();
+            let loaded = guard.get_mut("race_file_dict").unwrap();
+            assert!(!loaded.has_raw_rls_values);
+            loaded.def.last_loaded_epoch_secs = 1;
+            loaded.def.last_reloaded_ns = 1_000_000_000;
+            store.persist_dict_file(loaded).unwrap();
+        }
+        assert!(store.is_expired("race_file_dict").unwrap());
+
+        // Inject an explicit level-2 RELOAD right after the passive LIFETIME refresh finishes
+        // reading the file outside the lock and right before it acquires the write lock.
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_ran_c = Arc::clone(&hook_ran);
+        let store_c = Arc::clone(&store);
+        *store.reload_before_write_lock_hook.lock().unwrap() = Some(Box::new(move || {
+            hook_ran_c.store(true, Ordering::SeqCst);
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            );
+            store_c.reload_dictionary("race_file_dict").unwrap();
+        }));
+
+        // Trigger passive LIFETIME refresh via a local read outside apply scope.
+        let super_scope = make_scope("admin", true, &["*"], Vec::new(), HashMap::new());
+        let val = store
+            .dict_get_authorized(
+                "race_file_dict",
+                "secret",
+                &DictKey::from_u64(1),
+                &super_scope,
+            )
+            .unwrap();
+        assert!(
+            hook_ran.load(Ordering::SeqCst),
+            "concurrent level-2 reload hook must have executed during passive refresh"
+        );
+        assert_eq!(
+            val,
+            Some(DictValue::String("mixed_v2".into())),
+            "passive refresh must not overwrite concurrent level-2 case-insensitive rows"
+        );
+
+        // Verify in-memory flag and on-disk persisted JSON kept level-2 `raw_rls_v = 3`.
+        {
+            let guard = store.dicts.read().unwrap();
+            let loaded = guard.get("race_file_dict").unwrap();
+            assert!(
+                loaded.has_raw_rls_values,
+                "concurrent level-2 RELOAD must preserve has_raw_rls_values=true"
+            );
+        }
+        let persisted = fs::read_to_string(dir.join("dictionaries/race_file_dict.json")).unwrap();
+        assert!(
+            persisted.contains("\"raw_rls_v\":3"),
+            "persisted file must retain raw_rls_v=3, got: {persisted}"
+        );
+
+        // Non-superuser row-policy reader at level 2 must succeed (not PermissionDenied).
+        let tenant_a_scope = make_scope(
+            "reader_a",
+            false,
+            &["race_file_dict"],
+            vec![RlsPolicy {
+                policy_name: "p_a".into(),
+                table_name: "race_file_dict".into(),
+                role_name: "reader_a".into(),
+                filter_column: "tenant_id".into(),
+                filter_value: "A".into(),
+                created_ns: 0,
+            }],
+            HashMap::new(),
+        );
+        let rls_val = {
+            let _l2 = crate::cluster::apply_level::ApplyLevelScope::enter(
+                crate::cluster::apply_level::LEVEL_DICTIONARY_READ_ACCESS_CONTROL,
+            );
+            store
+                .dict_get_authorized(
+                    "race_file_dict",
+                    "secret",
+                    &DictKey::from_u64(1),
+                    &tenant_a_scope,
+                )
+                .unwrap()
+        };
+        assert_eq!(rls_val, Some(DictValue::String("mixed_v2".into())));
+
+        // Verify a concurrent CREATE OR REPLACE during passive refresh is also never overwritten.
+        {
+            let mut guard = store.dicts.write().unwrap();
+            let loaded = guard.get_mut("race_file_dict").unwrap();
+            loaded.def.last_loaded_epoch_secs = 1;
+            loaded.def.last_reloaded_ns = 1_000_000_000;
+        }
+        let data_file_v3 = file_dir.join("race_v3.ndjson");
+        fs::write(
+            &data_file_v3,
+            r#"{"id":1,"tenant_id":"A","Secret":"replaced_v3","tag":"t3"}"#,
+        )
+        .unwrap();
+        let mut def_v3 = def;
+        def_v3.source = DictionarySource::JsonFile(data_file_v3);
+        let hook2_ran = Arc::new(AtomicBool::new(false));
+        let hook2_ran_c = Arc::clone(&hook2_ran);
+        let store_c2 = Arc::clone(&store);
+        *store.reload_before_write_lock_hook.lock().unwrap() = Some(Box::new(move || {
+            hook2_ran_c.store(true, Ordering::SeqCst);
+            store_c2.create_dictionary(def_v3, true).unwrap();
+        }));
+        let val_v3 = store
+            .dict_get_authorized(
+                "race_file_dict",
+                "secret",
+                &DictKey::from_u64(1),
+                &super_scope,
+            )
+            .unwrap();
+        assert!(hook2_ran.load(Ordering::SeqCst));
+        assert_eq!(
+            val_v3,
+            Some(DictValue::String("replaced_v3".into())),
+            "stale passive refresh must not overwrite concurrent CREATE OR REPLACE"
+        );
+
         let _ = fs::remove_dir_all(dir);
     }
 }
