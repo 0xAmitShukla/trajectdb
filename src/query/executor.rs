@@ -2295,25 +2295,43 @@ pub(crate) fn compaction_statement_cleanup(stmt: &Statement) -> Option<bool> {
     }
 }
 
-/// Time (Unix nanoseconds) at which `APPLY RETENTION` evaluates the retention policy.
+/// Time (Unix nanoseconds) at which `APPLY RETENTION` (both SQL and REST
+/// `POST /api/v1/admin/retention`) evaluates the retention policy.
 ///
 /// - Applying a stamped Multi-Raft entry: the leader's timestamp from the entry, so every
 ///   replica, and a replay after a restart, judges each segment's age at the same time. An
-///   entry without a timestamp is refused on every replica rather than read against a
+///   entry without a timestamp (`0`) is refused on every replica rather than read against a
 ///   replica's own clock.
-/// - Anywhere else, including legacy `execute_ddl` / `apply_local_http_write` entries, which
-///   earlier builds apply with their own clocks: `None`, this node's clock.
+/// - Applying an unstamped Multi-Raft entry at or above `LEVEL_BRANCH_PINNED_RETENTION_EXPIRY`:
+///   refused deterministically on every replica so level-2 retention outcomes never depend on
+///   node-local clocks.
+/// - Anywhere else (direct single-node calls, or level-1 legacy entries from earlier builds):
+///   `None`, this node's clock.
 ///
 /// Which spans a policy moves or expires still depends on how this node's span segments are
 /// laid out, so the entry's timestamp removes clock differences between replicas, not every
 /// difference.
-fn apply_retention_now_ns() -> Result<Option<u64>> {
+pub(crate) fn apply_retention_now_ns() -> Result<Option<u64>> {
     match crate::cluster::multi_raft::current_raft_apply_compaction_cutoff() {
         Some(0) => Err(DbError::InvalidArgument(
             "APPLY RETENTION was replicated without the leader's timestamp and is not applied"
                 .into(),
         )),
-        cutoff => Ok(cutoff),
+        Some(ts) => Ok(Some(ts)),
+        None => {
+            if crate::cluster::multi_raft::current_raft_apply_entry().is_some()
+                && !crate::cluster::apply_level::replicated_apply_below(
+                    crate::cluster::apply_level::LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+                )
+            {
+                return Err(DbError::InvalidArgument(
+                    "APPLY RETENTION was replicated without the stamped compaction op and is not \
+                     applied; run it again once every replica is upgraded"
+                        .into(),
+                ));
+            }
+            Ok(None)
+        }
     }
 }
 

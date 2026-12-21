@@ -18521,6 +18521,9 @@ fn replicated_http_write_compaction_statements(
         return Ok(Vec::new());
     }
     match req.path.as_str() {
+        "/api/v1/admin/retention" => {
+            Ok(vec![(crate::query::ast::Statement::ApplyRetention, false)])
+        }
         "/api/v1/query" => Ok(replicated_query_body_sql(req)
             .and_then(|(sql, dialect)| compaction(&sql, dialect))
             .map(|stmt| vec![(stmt, true)])
@@ -32355,6 +32358,285 @@ mod tests {
             drop(group);
             let _ = fs::remove_dir_all(dir);
         }
+        Ok(())
+    }
+
+    /// Replicated REST `POST /api/v1/admin/retention` is stamped with the leader's compaction
+    /// cutoff (`apply_local_http_write_at` + `purge_floor_ns`), so level-2 replicas with skewed
+    /// local clocks produce identical retention outcomes (pinned soft-deletes, mixed pinned rows,
+    /// and trace rule expiry), while unstamped level-2 replicated REST entries are refused
+    /// deterministically on every replica and level-1 legacy entries keep the earlier behavior.
+    #[test]
+    fn rest_admin_retention_is_stamped_and_deterministic_across_skewed_replicas() -> Result<()> {
+        use crate::cluster::apply_level::{
+            APPLY_LEVEL_MIN, LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+        };
+        const SEC: u64 = 1_000_000_000;
+        let t0 = 1_700_000_000_000_000_000u64;
+
+        // 1. Leader proposes `POST /api/v1/admin/retention` with `APPLY_LOCAL_HTTP_WRITE_AT_OP`
+        //    and a non-zero leader timestamp (`purge_floor_ns`) when peers support it.
+        let token = "rest-ret-admin-token";
+        let (ldir, _ldb, leader) = elected_leader_with_admin_key("rest_retention_stamp", token);
+        {
+            let mut rt = leader.runtime.lock().unwrap();
+            rt.active_apply_level = LEVEL_BRANCH_PINNED_RETENTION_EXPIRY;
+        }
+        let (idx, _, _) = leader
+            .propose_cmd_local(admin_http_post(token, "/api/v1/admin/retention", ""), None)?
+            .expect("leader proposes REST retention");
+        let (op, floor, stamped) = proposed_envelope_at(&leader, idx);
+        assert_eq!(op, APPLY_LOCAL_HTTP_WRITE_AT_OP);
+        assert!(stamped);
+        assert!(
+            floor.is_some_and(|f| f > 0),
+            "leader must stamp a non-zero cutoff timestamp on POST /api/v1/admin/retention"
+        );
+        drop(leader);
+        let _ = fs::remove_dir_all(&ldir);
+
+        // 2. Two independent level-2 replicas with identical segments (pinned fully-expired,
+        //    pinned mixed expired+fresh, and unpinned legal-hold trace rule) apply the SAME
+        //    stamped REST retention entry (`purge_floor_ns = t0 + 1000s`). Even though wall-clock
+        //    `now` is far past `t0 + 3600s` (so local-clock evaluation would expire everything)
+        //    and the two replicas apply at distinct wall-clock instants, both replicas converge
+        //    on identical main/branch visibility and retention counters.
+        let admin = ReplicatedPrincipal {
+            actor: "admin".into(),
+            resolved_role: None,
+            is_admin: true,
+            is_superuser: true,
+            can_write: true,
+            tenant_scopes: Vec::new(),
+            unscoped_single_tenant: true,
+            auth_method: "open_dev".into(),
+        };
+        let trace_full_exp = TraceId::new_random();
+        let trace_mix_exp = TraceId::new_random();
+        let trace_mix_fresh = TraceId::new_random();
+        let trace_rule = TraceId::new_random();
+        let seed_replica = |label: &str| -> Result<(PathBuf, Arc<ShardRaftGroup>)> {
+            let dir = temp_dir(label);
+            let group = purge_test_group(&dir)?;
+            let db = &group.db;
+            let mk = |tid: TraceId, name: &str, start_ns: u64, tag: Option<&str>| {
+                let mut sp = Span {
+                    trace_id: tid,
+                    span_id: SpanId::new_random(),
+                    user_id: "u-ret".into(),
+                    name: name.into(),
+                    start_ns,
+                    end_ns: start_ns + 1_000,
+                    ..Span::default()
+                };
+                if let Some(t) = tag {
+                    sp.attributes
+                        .insert("retention_tag".into(), JsonValue::String(t.into()));
+                }
+                sp
+            };
+            // Seg 1 (branch-pinned): fully expired at t0 + 1000s (expire_after_secs = 600).
+            db.ingest_span(mk(trace_full_exp, "full_exp", t0, None))?;
+            db.flush()?;
+            // Seg 2 (branch-pinned): mixed segment with one expired (t0) and one fresh (t0 + 800s).
+            db.ingest_spans(vec![
+                mk(trace_mix_exp, "mix_exp", t0, None),
+                mk(trace_mix_fresh, "mix_fresh", t0 + 800 * SEC, None),
+            ])?;
+            db.flush()?;
+            // Pin Seg 1 and Seg 2 with a branch.
+            db.create_branch("pin_b", None, "default", "pin")?;
+            // Seg 3 (unpinned): rule-protected trace (expires at 3600s, alive at t0 + 1000s).
+            db.ingest_span(mk(trace_rule, "rule_keep", t0, Some("legal_hold")))?;
+            db.flush()?;
+            db.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+                policy_id: "rest_skew_policy".into(),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(600),
+                keep_eval_scores_forever: true,
+                rules: vec![crate::storage::tiering::RetentionRule {
+                    rule_id: "legal_hold_1h".into(),
+                    match_field: "retention_tag".into(),
+                    match_value: Some("legal_hold".into()),
+                    warm_after_secs: None,
+                    cold_after_secs: None,
+                    tape_after_secs: None,
+                    expire_after_secs: Some(3_600),
+                    never_expire: false,
+                }],
+                created_ns: t0,
+            })?;
+            Ok((dir, group))
+        };
+
+        let make_rest_entry = |index: u64, op_name: &str, apply_level: u32, stamp_ns: u64| {
+            let cmd = MultiRaftCmd::ApplyLocalHttpWrite {
+                fencing_term: 1,
+                method: "POST".into(),
+                path: "/api/v1/admin/retention".into(),
+                query: String::new(),
+                body_b64: String::new(),
+                headers: BTreeMap::new(),
+                auth_token: None,
+                principal: Some(admin.clone()),
+            };
+            let mut value = cmd.to_json();
+            if let JsonValue::Object(fields) = &mut value {
+                fields.insert("op".into(), JsonValue::String(op_name.into()));
+                fields.insert("purge_floor_ns".into(), JsonValue::Int(stamp_ns as i64));
+                fields.insert(
+                    crate::cluster::apply_level::APPLY_LEVEL_LOG_KEY.into(),
+                    JsonValue::Int(i64::from(apply_level)),
+                );
+            }
+            RaftLogEntry {
+                index,
+                term: 1,
+                command: value.to_canonical_string().into_bytes(),
+            }
+        };
+
+        // 2a. Unstamped level-2 REST entry (and stamped-with-0 entry) MUST be refused
+        //     deterministically on every replica with HTTP 400 and ZERO spans expired.
+        let (dir_a, rep_a) = seed_replica("rest_ret_rep_a")?;
+        let (dir_b, rep_b) = seed_replica("rest_ret_rep_b")?;
+        for (idx_e, entry) in [
+            (
+                1u64,
+                make_rest_entry(
+                    1,
+                    "apply_local_http_write",
+                    LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+                    t0 + 1_000 * SEC,
+                ),
+            ),
+            (
+                2u64,
+                make_rest_entry(
+                    2,
+                    APPLY_LOCAL_HTTP_WRITE_AT_OP,
+                    LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+                    0,
+                ),
+            ),
+        ] {
+            for (name, rep) in [("A", &rep_a), ("B", &rep_b)] {
+                let out = rep.apply_single_entry(&entry, false)?;
+                assert!(
+                    out.apply_error.is_none(),
+                    "replica {name} entry {idx_e} must record deterministic HTTP 400 without halting"
+                );
+                let (status, body) = out
+                    .http_response
+                    .as_ref()
+                    .expect("HTTP response recorded on replica");
+                assert_eq!(
+                    *status,
+                    400,
+                    "replica {name} entry {idx_e}: {}",
+                    String::from_utf8_lossy(body)
+                );
+                let cnt = rep.db.query("SELECT COUNT(*) FROM spans")?.rows[0][0].as_i64();
+                assert_eq!(
+                    cnt,
+                    Some(4),
+                    "replica {name} entry {idx_e} must expire zero spans on refused entry"
+                );
+            }
+        }
+
+        // 2b. Stamped level-2 REST entry at `t0 + 1000s` applied on both replicas (separated
+        //     in wall-clock time; wall-clock `now` is years past `t0 + 3600s`): BOTH replicas
+        //     produce identical main rows (`mix_fresh`, `rule_keep`), identical branch rows, and
+        //     identical retention JSON counters.
+        let stamped_entry = make_rest_entry(
+            3,
+            APPLY_LOCAL_HTTP_WRITE_AT_OP,
+            LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+            t0 + 1_000 * SEC,
+        );
+        let out_a = rep_a.apply_single_entry(&stamped_entry, false)?;
+        std::thread::sleep(Duration::from_millis(25));
+        let out_b = rep_b.apply_single_entry(&stamped_entry, false)?;
+        let (st_a, body_a) = out_a.http_response.as_ref().expect("A response");
+        let (st_b, body_b) = out_b.http_response.as_ref().expect("B response");
+        assert_eq!(*st_a, 200, "{}", String::from_utf8_lossy(body_a));
+        assert_eq!(*st_b, 200, "{}", String::from_utf8_lossy(body_b));
+        let json_a = json::parse(std::str::from_utf8(body_a).unwrap()).unwrap();
+        let json_b = json::parse(std::str::from_utf8(body_b).unwrap()).unwrap();
+        assert_eq!(
+            json_a.get("pinned_expired_segments").and_then(|v| v.as_i64()),
+            Some(1),
+            "{json_a}"
+        );
+        assert_eq!(
+            json_a.get("pinned_expired_segments"),
+            json_b.get("pinned_expired_segments")
+        );
+        assert_eq!(json_a.get("expired_spans"), json_b.get("expired_spans"));
+
+        let visible_names = |db: &TrajectDb| -> Vec<String> {
+            let mut names: Vec<String> = db
+                .query("SELECT name FROM spans")
+                .unwrap()
+                .rows
+                .into_iter()
+                .filter_map(|r| r[0].as_str().map(str::to_string))
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            visible_names(&rep_a.db),
+            vec!["mix_fresh".to_string(), "rule_keep".to_string()]
+        );
+        assert_eq!(visible_names(&rep_a.db), visible_names(&rep_b.db));
+
+        // 2c. A later stamped level-2 REST entry at `t0 + 5000s` (past BOTH `mix_fresh` and
+        //     `legal_hold_1h` 3600s rule TTL) expires the remaining spans identically on both.
+        let stamped_later = make_rest_entry(
+            4,
+            APPLY_LOCAL_HTTP_WRITE_AT_OP,
+            LEVEL_BRANCH_PINNED_RETENTION_EXPIRY,
+            t0 + 5_000 * SEC,
+        );
+        let out_a2 = rep_a.apply_single_entry(&stamped_later, false)?;
+        let out_b2 = rep_b.apply_single_entry(&stamped_later, false)?;
+        assert_eq!(out_a2.http_response.as_ref().map(|(s, _)| *s), Some(200));
+        assert_eq!(out_b2.http_response.as_ref().map(|(s, _)| *s), Some(200));
+        assert!(visible_names(&rep_a.db).is_empty());
+        assert!(visible_names(&rep_b.db).is_empty());
+
+        // 3. Level-1 unstamped legacy REST entry keeps earlier local-clock behavior (HTTP 200,
+        //    skips pinned segments per level-1 gate, expires unpinned `rule_keep` via local clock).
+        let (dir_l1, rep_l1) = seed_replica("rest_ret_rep_l1")?;
+        let legacy_l1 = make_rest_entry(
+            1,
+            "apply_local_http_write",
+            APPLY_LEVEL_MIN,
+            t0 + 1_000 * SEC,
+        );
+        let out_l1 = rep_l1.apply_single_entry(&legacy_l1, false)?;
+        let (st_l1, body_l1) = out_l1.http_response.as_ref().expect("L1 response");
+        assert_eq!(*st_l1, 200, "{}", String::from_utf8_lossy(body_l1));
+        assert_eq!(
+            visible_names(&rep_l1.db),
+            vec![
+                "full_exp".to_string(),
+                "mix_exp".to_string(),
+                "mix_fresh".to_string(),
+            ],
+            "level-1 legacy unstamped REST entry skips pinned segments and uses local clock on unpinned segments"
+        );
+
+        drop(rep_a);
+        drop(rep_b);
+        drop(rep_l1);
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+        let _ = fs::remove_dir_all(&dir_l1);
         Ok(())
     }
 

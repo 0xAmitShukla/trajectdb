@@ -15968,7 +15968,19 @@ impl TrajectDb {
         // Precompute trace-wide matching retention rules and trace max timestamp across all
         // live segments and active memtable so a rule matching one span protects its entire trace
         // (even sibling spans in the same or other segments).
-        let has_pinned_rule_eval = !legacy_branch_pinned_retention
+        //
+        // At level 2 in replicated apply, halting on segment read/decode errors depends ONLY on
+        // the apply level and replicated-apply state (`halt_on_read`), never on whether this
+        // replica's local segment layout happens to have a branch-pinned segment. Level-1
+        // replicated apply keeps the earlier `dev` branches untouched. Outside replicated apply
+        // (single-node), pinned segments still propagate read errors so they are never silently
+        // soft-deleted.
+        let in_replicated = crate::engine::in_replicated_apply()
+            || crate::cluster::multi_raft::current_raft_apply_entry().is_some();
+        let halt_on_read = !legacy_branch_pinned_retention
+            && crate::cluster::apply_level::replicated_node_local_halt_active();
+        let has_pinned_rule_eval = !in_replicated
+            && !legacy_branch_pinned_retention
             && rule_eval_expire_sids
                 .iter()
                 .any(|&sid| self.branches.is_segment_pinned(sid));
@@ -16004,7 +16016,7 @@ impl TrajectDb {
                             observe_trace_span(sp, seg_max_ts);
                         }
                     }
-                    Err(err) if has_pinned_rule_eval => {
+                    Err(err) if halt_on_read || has_pinned_rule_eval => {
                         return Err(map_replicated_retention_read_error(err));
                     }
                     Err(_) => {}
@@ -16071,7 +16083,7 @@ impl TrajectDb {
                 Ok(())
             });
             if let Err(err) = eval_res {
-                if is_pinned && !legacy_branch_pinned_retention {
+                if halt_on_read || (!in_replicated && is_pinned && !legacy_branch_pinned_retention) {
                     return Err(map_replicated_retention_read_error(err));
                 }
                 expire_sids.push(sid);
@@ -16172,7 +16184,11 @@ impl TrajectDb {
                     }
                     Ok(())
                 });
-                if !legacy_branch_pinned_retention && self.branches.is_segment_pinned(sid) {
+                if halt_on_read
+                    || (!in_replicated
+                        && !legacy_branch_pinned_retention
+                        && self.branches.is_segment_pinned(sid))
+                {
                     visit_res.map_err(map_replicated_retention_read_error)?;
                 } else if need_ivf_ids {
                     visit_res?;
@@ -48408,5 +48424,204 @@ mod tests {
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+
+        // Part 3: The EXACT same unreadable sibling segment WITHOUT any branch-pinned segment
+        // (simulating a replica whose local flush/pin layout has no pinned rule-eval segment).
+        // At level 2 in replicated apply, `apply_retention` MUST halt with `DbError::Storage`
+        // identically (zero pin dependence) and leave the old span un-expired. At level 1,
+        // replicated apply preserves the earlier `dev` non-halting behavior.
+        let dir_unpinned = std::env::temp_dir().join(format!(
+            "tdb_ret_sibling_unpinned_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db_u = TrajectDb::open(DbConfig::new(&dir_unpinned)).unwrap();
+        let shared_trace_u = TraceId::new_random();
+
+        let mut u_old = Span {
+            trace_id: shared_trace_u,
+            span_id: SpanId::new_random(),
+            kind: crate::model::span::SpanKind::Llm,
+            name: "old_unpinned".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000_000,
+            status: crate::model::span::SpanStatus::Ok,
+            ..Span::default()
+        };
+        u_old
+            .attributes
+            .insert("project_id".into(), JsonValue::String("t-A".into()));
+        db_u.ingest_spans(vec![u_old]).unwrap();
+        db_u.flush().unwrap();
+
+        let first_sid = {
+            let g = db_u.inner.read().unwrap();
+            g.columnar.segments[0].zonemap.segment_id
+        };
+
+        let mut u_new = Span {
+            trace_id: shared_trace_u,
+            span_id: SpanId::new_random(),
+            kind: crate::model::span::SpanKind::Llm,
+            name: "new_unpinned".into(),
+            start_ns: recent_ns,
+            end_ns: recent_ns + 1_000_000,
+            status: crate::model::span::SpanStatus::Ok,
+            ..Span::default()
+        };
+        u_new
+            .attributes
+            .insert("project_id".into(), JsonValue::String("t-A".into()));
+        u_new
+            .attributes
+            .insert("retention_tag".into(), JsonValue::String("legal_hold".into()));
+        db_u.ingest_spans(vec![u_new]).unwrap();
+        db_u.flush().unwrap();
+
+        let sibling_path_u = {
+            let g = db_u.inner.read().unwrap();
+            g.columnar
+                .segments
+                .iter()
+                .find(|s| s.zonemap.segment_id != first_sid)
+                .expect("unpinned sibling segment exists")
+                .path
+                .clone()
+        };
+
+        db_u.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+            policy_id: "rule_hold_unpinned".into(),
+            warm_after_secs: Some(7 * 86_400),
+            cold_after_secs: Some(30 * 86_400),
+            tape_after_secs: Some(90 * 86_400),
+            expire_after_secs: Some(365 * 86_400),
+            keep_eval_scores_forever: true,
+            rules: vec![crate::storage::tiering::RetentionRule {
+                rule_id: "legal_hold_rule".into(),
+                match_field: "retention_tag".into(),
+                match_value: Some("legal_hold".into()),
+                warm_after_secs: None,
+                cold_after_secs: None,
+                tape_after_secs: None,
+                expire_after_secs: Some(2000 * 86_400),
+                never_expire: true,
+            }],
+            created_ns: now,
+        })
+        .unwrap();
+
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut bytes = fs::read(&sibling_path_u).unwrap();
+            for b in &mut bytes {
+                *b ^= 0xFF;
+            }
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .open(&sibling_path_u)
+                .unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&bytes).unwrap();
+            f.sync_data().unwrap();
+        }
+
+        // Level 2 without any pinned segments MUST still halt with DbError::Storage.
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 52, || {
+            let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let res = db_u.apply_retention(None, None, Some(now));
+            assert!(
+                matches!(res, Err(DbError::Storage(_))),
+                "level-2 replicated apply_retention must halt even with NO pinned rule-eval segment: {res:?}"
+            );
+        });
+        assert!(
+            db_u.inner
+                .read()
+                .unwrap()
+                .columnar
+                .segments
+                .iter()
+                .any(|s| s.zonemap.segment_id == first_sid),
+            "unpinned old segment must NOT be expired when level-2 sibling precompute halts"
+        );
+
+        // Level 1 preserves the earlier non-halting behavior (does not halt with Storage).
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 53, || {
+            let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            let res = db_u.apply_retention(None, None, Some(now));
+            assert!(
+                res.is_ok(),
+                "level-1 replicated apply_retention must preserve earlier non-halting behavior: {res:?}"
+            );
+        });
+
+        drop(db_u);
+        let _ = fs::remove_dir_all(&dir_unpinned);
+
+        // Part 4: Delete-collection site (rules empty, single unpinned expired segment corrupted):
+        // at level 2 under replicated apply, `halt_on_read` halts with `DbError::Storage`
+        // regardless of pin layout; at level 1, earlier non-halting behavior is preserved.
+        let dir_del = std::env::temp_dir().join(format!(
+            "tdb_ret_delete_visit_unpinned_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let db_d = TrajectDb::open(DbConfig::new(&dir_del)).unwrap();
+        let d_old = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            kind: crate::model::span::SpanKind::Llm,
+            name: "old_no_rules".into(),
+            start_ns: old_ns,
+            end_ns: old_ns + 1_000_000,
+            status: crate::model::span::SpanStatus::Ok,
+            ..Span::default()
+        };
+        db_d.ingest_spans(vec![d_old]).unwrap();
+        db_d.flush().unwrap();
+        let d_seg_path = db_d.inner.read().unwrap().columnar.segments[0].path.clone();
+        db_d.set_retention_policy(crate::storage::tiering::RetentionPolicy {
+            policy_id: "no_rules_expire".into(),
+            warm_after_secs: None,
+            cold_after_secs: None,
+            tape_after_secs: None,
+            expire_after_secs: Some(365 * 86_400),
+            keep_eval_scores_forever: true,
+            rules: Vec::new(),
+            created_ns: now,
+        })
+        .unwrap();
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut bytes = fs::read(&d_seg_path).unwrap();
+            for b in &mut bytes {
+                *b ^= 0xFF;
+            }
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .open(&d_seg_path)
+                .unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&bytes).unwrap();
+            f.sync_data().unwrap();
+        }
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 54, || {
+            let _lvl2 = crate::cluster::apply_level::ApplyLevelScope::enter(2);
+            let res = db_d.apply_retention(None, None, Some(now));
+            assert!(
+                matches!(res, Err(DbError::Storage(_))),
+                "level-2 delete collection must halt on unreadable unpinned segment: {res:?}"
+            );
+        });
+        crate::cluster::multi_raft::with_raft_apply_entry_for_test(0, 55, || {
+            let _lvl1 = crate::cluster::apply_level::ApplyLevelScope::enter(1);
+            let res = db_d.apply_retention(None, None, Some(now));
+            assert!(
+                res.is_ok(),
+                "level-1 delete collection must preserve earlier non-halting behavior: {res:?}"
+            );
+        });
+        drop(db_d);
+        let _ = fs::remove_dir_all(&dir_del);
     }
 }

@@ -1558,10 +1558,16 @@ fn dispatch_http_route(
         },
         ("GET", "/api/v1/admin/retention/policy") => handle_get_retention_policy(db, principal),
         ("POST", "/api/v1/admin/retention/policy") => handle_set_retention_policy(db, req, principal),
-        ("POST", "/api/v1/admin/retention") => match db.apply_retention(None, None, None) {
-            Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
-            Err(e) => HttpResponse::error_json(500, &e.to_string()),
-        },
+        ("POST", "/api/v1/admin/retention") => {
+            let now_ns = match crate::query::executor::apply_retention_now_ns() {
+                Ok(now) => now,
+                Err(e) => return db_err_to_http_resp(e),
+            };
+            match db.apply_retention(None, None, now_ns) {
+                Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
+                Err(e) => HttpResponse::error_json(500, &e.to_string()),
+            }
+        }
         ("POST", "/api/v1/admin/vacuum") => match db.vacuum() {
             Ok(res) => HttpResponse::json(200, res.to_canonical_string()),
             Err(e) => HttpResponse::error_json(500, &e.to_string()),
