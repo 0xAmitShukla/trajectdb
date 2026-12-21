@@ -289,13 +289,13 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
         "SELECT count() FROM {T} WHERE hasToken(Body, 'error')",
     );
     let io_q01_ht = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
-    assert!(
-        io_q01_ht.range_gets > 0 && io_q01_ht.range_gets <= 2,
-        "Q01 hasToken must issue 1..=2 candidate posting Range-GETs across 2 segments: {io_q01_ht:?}"
+    assert_eq!(
+        io_q01_ht.range_gets, 2,
+        "Q01 hasToken must issue exactly 2 candidate posting Range-GETs (1 per indexed segment): {io_q01_ht:?}"
     );
     assert!(
-        io_q01_ht.range_bytes > 0,
-        "Q01 hasToken must read candidate posting bytes for exact-case recheck: {io_q01_ht:?}"
+        io_q01_ht.range_bytes > 0 && io_q01_ht.range_bytes <= 64,
+        "Q01 hasToken candidate posting read must be tiny (1..=64 B): {io_q01_ht:?}"
     );
     assert_eq!(
         db.query("SELECT count() FROM logs_idx WHERE hasToken(Body, 'error')")
@@ -407,13 +407,13 @@ fn test_zero_scan_count_pigeonhole_adversarial_and_grouped_agg_parity() {
         "SELECT count() FROM {T} WHERE hasToken(Body, 'error') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 08:00:00'",
     );
     let io_q30_ht = db.custom_tables().table_ctidx_io_stats("logs_idx").unwrap();
-    assert!(
-        io_q30_ht.range_gets > 0 && io_q30_ht.range_gets <= 2,
-        "compacted Q30 hasToken must issue 1..=2 candidate posting Range-GETs on 1 compacted segment: {io_q30_ht:?}"
+    assert_eq!(
+        io_q30_ht.range_gets, 1,
+        "compacted Q30 hasToken must issue exactly 1 candidate posting Range-GET on 1 compacted segment: {io_q30_ht:?}"
     );
     assert!(
-        io_q30_ht.range_bytes > 0,
-        "compacted Q30 hasToken must read candidate posting bytes for exact-case recheck: {io_q30_ht:?}"
+        io_q30_ht.range_bytes > 0 && io_q30_ht.range_bytes <= 64,
+        "compacted Q30 hasToken candidate posting read must be tiny (1..=64 B): {io_q30_ht:?}"
     );
     assert_eq!(
         db.query("SELECT count() FROM logs_idx WHERE hasToken(Body, 'error') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 08:00:00'")

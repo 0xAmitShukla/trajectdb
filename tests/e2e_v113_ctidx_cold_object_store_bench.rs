@@ -418,22 +418,23 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
         let io = counting.snapshot();
         assert_eq!(res.rows.len(), 1);
         assert_eq!(res.rows[0][0].as_i64(), Some(expected_error_total));
-        assert!(
-            io.ctseg_gets > 0 && io.ctseg_gets <= (NUM_SEGS as u64) * 4,
-            "Q01 hasToken must read bounded Body .ctseg tiles for exact-case recheck, got {io:?}"
+        assert_eq!(
+            io.ctseg_gets,
+            NUM_SEGS as u64,
+            "Q01 hasToken must issue exactly 1 Body .ctseg GET per segment ({NUM_SEGS}), got {io:?}"
         );
         assert!(
-            io.ctseg_bytes > 0 && io.ctseg_bytes <= total_ctseg_bytes,
-            "Q01 hasToken .ctseg bytes must be > 0 and <= total_ctseg_bytes ({total_ctseg_bytes}), got {io:?}"
+            io.ctseg_bytes > 0 && io.ctseg_bytes < total_ctseg_bytes,
+            "Q01 hasToken .ctseg bytes must be > 0 and strictly < total_ctseg_bytes ({total_ctseg_bytes}), got {io:?}"
+        );
+        assert_eq!(
+            io.ctidx_gets,
+            NUM_SEGS as u64,
+            "Q01 hasToken must issue exactly 1 .ctidx posting GET per segment ({NUM_SEGS}), got {io:?}"
         );
         assert!(
-            io.ctidx_gets > 0 && io.ctidx_gets <= (NUM_SEGS as u64) * 2,
-            "Q01 hasToken .ctidx candidate GETs must stay bounded (<= {}), got {io:?}",
-            (NUM_SEGS as u64) * 2
-        );
-        assert!(
-            io.ctidx_bytes > 0 && io.ctidx_bytes <= total_ctidx_bytes,
-            "Q01 hasToken .ctidx bytes must be > 0 and <= total_ctidx_bytes ({total_ctidx_bytes}), got {io:?}"
+            io.ctidx_bytes > 0 && io.ctidx_bytes <= 256 && io.ctidx_bytes * 1000 < total_ctidx_bytes,
+            "Q01 hasToken .ctidx posting bytes must be > 0, <= 256 B, and < 0.1% of total_ctidx_bytes ({total_ctidx_bytes}), got {io:?}"
         );
         assert_eq!(
             io.other_gets, 0,
@@ -496,22 +497,24 @@ fn test_cold_object_store_zero_body_and_zero_timestamp_reads() {
             .map(|r| (r[0].as_i64().unwrap(), r[1].as_i64().unwrap()))
             .collect();
         assert_eq!(got_by_min, expected_error_by_minute);
-        assert!(
-            io.ctseg_gets > 0 && io.ctseg_gets <= (NUM_SEGS as u64) * 8,
-            "Q61 hasToken must read bounded .ctseg tiles for exact-case recheck, got {io:?}"
-        );
-        assert!(
-            io.ctseg_bytes > 0 && io.ctseg_bytes <= total_ctseg_bytes,
-            "Q61 hasToken .ctseg bytes must be > 0 and <= total_ctseg_bytes ({total_ctseg_bytes}), got {io:?}"
-        );
-        assert!(
-            io.ctidx_gets > 0 && io.ctidx_gets <= (NUM_SEGS as u64) * 2,
-            "Q61 hasToken .ctidx candidate GETs must stay bounded (<= {}), got {io:?}",
+        assert_eq!(
+            io.ctseg_gets,
+            (NUM_SEGS as u64) * 2,
+            "Q61 hasToken must issue exactly 2 .ctseg GETs per segment (Body + Timestamp = {}), got {io:?}",
             (NUM_SEGS as u64) * 2
         );
         assert!(
-            io.ctidx_bytes > 0 && io.ctidx_bytes <= total_ctidx_bytes,
-            "Q61 hasToken .ctidx bytes must be > 0 and <= total_ctidx_bytes ({total_ctidx_bytes}), got {io:?}"
+            io.ctseg_bytes > 0 && io.ctseg_bytes < total_ctseg_bytes,
+            "Q61 hasToken .ctseg bytes must be > 0 and strictly < total_ctseg_bytes ({total_ctseg_bytes}), got {io:?}"
+        );
+        assert_eq!(
+            io.ctidx_gets,
+            NUM_SEGS as u64,
+            "Q61 hasToken must issue exactly 1 .ctidx posting GET per segment ({NUM_SEGS}), got {io:?}"
+        );
+        assert!(
+            io.ctidx_bytes > 0 && io.ctidx_bytes <= 256 && io.ctidx_bytes * 1000 < total_ctidx_bytes,
+            "Q61 hasToken .ctidx posting bytes must be > 0, <= 256 B, and < 0.1% of total_ctidx_bytes ({total_ctidx_bytes}), got {io:?}"
         );
         assert_eq!(
             io.other_gets, 0,

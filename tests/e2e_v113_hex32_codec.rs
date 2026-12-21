@@ -1449,13 +1449,13 @@ fn hex32_remote_counting_object_store_sparse_self_join_q84() {
             let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
             total_body_gets += body_gets;
             total_body_bytes += body_bytes;
-            assert!(
-                body_gets <= 5,
-                "Self-join hasToken Body GETs must stay bounded (<= 5) on {seg_key}, got {body_gets}"
+            assert_eq!(
+                body_gets, 1,
+                "Self-join hasToken must read single-tile Body in exactly 1 GET on {seg_key}, got {body_gets}"
             );
-            assert!(
-                body_bytes <= body_len,
-                "Self-join hasToken Body read must stay bounded on {seg_key}: {body_bytes} / {body_len} B"
+            assert_eq!(
+                body_bytes, body_len,
+                "Self-join hasToken must read Body exactly once (1x block size) on {seg_key}: {body_bytes} / {body_len} B"
             );
             let (tid_gets, tid_bytes) = col_range_io(&io, seg_key, tid_off, tid_len);
             assert!(
@@ -1468,15 +1468,23 @@ fn hex32_remote_counting_object_store_sparse_self_join_q84() {
                 tid_len / 2
             );
         }
-        assert!(
-            total_body_gets > 0 && total_body_bytes > 0,
-            "Self-join hasToken must read Body tiles for exact-case residual verification"
+        assert_eq!(
+            total_body_gets,
+            sj_col_maps.len() as u64,
+            "Self-join hasToken must read Body once per segment"
         );
+        assert!(total_body_bytes > 0);
         let ctidx_gets: usize = io
             .per_key_ranges
             .iter()
             .filter(|(k, _)| k.ends_with(".ctidx"))
             .map(|(_, v)| v.len())
+            .sum();
+        let ctidx_bytes: u64 = io
+            .per_key_ranges
+            .iter()
+            .filter(|(k, _)| k.ends_with(".ctidx"))
+            .flat_map(|(_, v)| v.iter().map(|(_, len)| *len))
             .sum();
         let other_gets: usize = io
             .per_key_ranges
@@ -1484,9 +1492,14 @@ fn hex32_remote_counting_object_store_sparse_self_join_q84() {
             .filter(|(k, _)| !k.ends_with(".ctseg") && !k.ends_with(".ctidx"))
             .map(|(_, v)| v.len())
             .sum();
+        assert_eq!(
+            ctidx_gets,
+            sj_col_maps.len(),
+            "Self-join hasToken must issue exactly 1 .ctidx posting GET per segment, got {ctidx_gets}"
+        );
         assert!(
-            ctidx_gets <= sj_col_maps.len() * 2,
-            "Self-join hasToken .ctidx GETs must stay bounded, got {ctidx_gets}"
+            ctidx_bytes > 0 && ctidx_bytes <= 128 * 1024,
+            "Self-join hasToken .ctidx posting bytes must stay tightly bounded (<= 128 KiB), got {ctidx_bytes}"
         );
         assert_eq!(
             other_gets, 0,

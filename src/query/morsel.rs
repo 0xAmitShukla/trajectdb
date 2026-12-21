@@ -311,21 +311,22 @@ impl ScopedWorkerPool {
         }
 
         // Helper threads do not share the caller's thread-locals. Carry over any active
-        // custom-table worker cap pin and any replicated apply-level context so helper threads
-        // evaluate expressions and nested pool caps identically to the caller. In the default
-        // configuration nothing is pinned and `f` runs unwrapped.
+        // custom-table worker cap pin and the dedicated `hasToken` legacy apply-level flag
+        // (scoped strictly to `hasToken` so unrelated apply-level gates keep their existing
+        // helper-thread behaviour). In the default configuration nothing is pinned and `f` runs
+        // unwrapped.
         let cap = crate::storage::custom_tables::ct_worker_cap_to_pin();
-        let apply_ctx = crate::cluster::apply_level::ApplyLevelWorkerContext::capture();
-        match (cap, apply_ctx.is_default()) {
-            (None, true) => self.dispatch_to_helpers(eff_workers, num_tasks, f),
-            (Some(cap), true) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+        let hastoken_legacy = crate::cluster::apply_level::hastoken_legacy_for_current_thread();
+        match (cap, hastoken_legacy) {
+            (None, false) => self.dispatch_to_helpers(eff_workers, num_tasks, f),
+            (Some(cap), false) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
                 crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || f(task_idx))
             }),
-            (None, false) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                apply_ctx.run(|| f(task_idx))
+            (None, true) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                crate::cluster::apply_level::with_inherited_hastoken_legacy(true, || f(task_idx))
             }),
-            (Some(cap), false) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
-                apply_ctx.run(|| {
+            (Some(cap), true) => self.dispatch_to_helpers(eff_workers, num_tasks, |task_idx| {
+                crate::cluster::apply_level::with_inherited_hastoken_legacy(true, || {
                     crate::storage::custom_tables::with_pinned_ct_worker_cap(cap, || f(task_idx))
                 })
             }),

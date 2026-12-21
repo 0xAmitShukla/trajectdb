@@ -632,30 +632,42 @@ fn test_fix3_low_cardinality_single_get_and_exact_groupby() {
             let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
             total_body_gets += body_gets;
             total_body_bytes += body_bytes;
-            assert!(
-                sev_gets <= 1,
-                "LowCardinality SeverityText (hasToken) must take <= 1 GET on {seg_key}, got {sev_gets}"
+            assert_eq!(
+                sev_gets, 1,
+                "LowCardinality SeverityText (hasToken) must take exactly 1 GET on {seg_key}, got {sev_gets}"
+            );
+            assert_eq!(
+                svc_gets, 1,
+                "LowCardinality ServiceName (hasToken) must take exactly 1 GET on {seg_key}, got {svc_gets}"
+            );
+            assert_eq!(
+                body_gets, 2,
+                "Sparse Body tiles for hasToken residual must take exactly 2 GETs (header + tile wave) on {seg_key}, got {body_gets}"
             );
             assert!(
-                svc_gets <= 1,
-                "LowCardinality ServiceName (hasToken) must take <= 1 GET on {seg_key}, got {svc_gets}"
-            );
-            assert!(
-                body_gets <= 4,
-                "Body GETs for hasToken residual must stay bounded (<= 4) on {seg_key}, got {body_gets}"
-            );
-            assert!(
-                body_bytes <= body_len,
-                "Body read for hasToken residual must stay bounded on {seg_key}: {body_bytes} / {body_len} B"
+                body_bytes > 0 && body_bytes * 100 < body_len * 55,
+                "Sparse Body read for hasToken residual must read < 55% of Body on {seg_key}: {body_bytes} / {body_len} B"
             );
         }
-        assert!(
-            total_body_gets > 0 && total_body_bytes > 0,
-            "hasToken residual recheck must read Body tiles"
+        assert_eq!(
+            total_body_gets,
+            (seg_maps.len() as u64) * 2,
+            "hasToken residual recheck must read sparse Body tiles once per segment"
+        );
+        assert!(total_body_bytes > 0);
+        assert_eq!(
+            io.ctseg_gets,
+            (seg_maps.len() as u64) * 3,
+            "fix3 hasToken must issue exactly 3 coalesced .ctseg GETs per segment, got {io:?}"
+        );
+        assert_eq!(
+            io.ctidx_gets,
+            seg_maps.len() as u64,
+            "fix3 hasToken must issue exactly 1 .ctidx posting GET per segment, got {io:?}"
         );
         assert!(
-            io.ctidx_gets <= (seg_maps.len() as u64) * 2,
-            "fix3 hasToken .ctidx GETs must stay bounded, got {io:?}"
+            io.ctidx_bytes > 0 && io.ctidx_bytes <= 512,
+            "fix3 hasToken .ctidx posting bytes must stay tiny (<= 512 B), got {io:?}"
         );
         assert_eq!(
             io.other_gets, 0,
@@ -1648,13 +1660,13 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                 let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
                 total_body_gets += body_gets;
                 total_body_bytes += body_bytes;
-                assert!(
-                    body_gets <= 5,
-                    "Sparse self-join hasToken Body GETs must stay bounded (<= 5) on {seg_key}, got {body_gets}"
+                assert_eq!(
+                    body_gets, 1,
+                    "Sparse self-join hasToken must read single-tile Body in exactly 1 GET on {seg_key}, got {body_gets}"
                 );
-                assert!(
-                    body_bytes <= body_len,
-                    "Sparse self-join hasToken Body read must stay bounded on {seg_key}"
+                assert_eq!(
+                    body_bytes, body_len,
+                    "Sparse self-join hasToken must read Body exactly once (1x block size) on {seg_key}"
                 );
                 let (tid_gets, tid_bytes) = col_range_io(&io, seg_key, tid_off, tid_len);
                 assert!(
@@ -1667,13 +1679,23 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                     tid_len / 2
                 );
             }
-            assert!(
-                total_body_gets > 0 && total_body_bytes > 0,
-                "Sparse self-join hasToken must read Body tiles for exact-case recheck"
+            assert_eq!(
+                total_body_gets, NUM_SEGS as u64,
+                "Sparse self-join hasToken must read Body once per segment"
+            );
+            assert!(total_body_bytes > 0);
+            assert_eq!(
+                io.ctseg_gets,
+                (NUM_SEGS as u64) * 4,
+                "Sparse self-join hasToken .ctseg GETs must match exact measured count, got {io:?}"
+            );
+            assert_eq!(
+                io.ctidx_gets, NUM_SEGS as u64,
+                "Sparse self-join hasToken must issue exactly 1 .ctidx GET per segment, got {io:?}"
             );
             assert!(
-                io.ctidx_gets <= (NUM_SEGS as u64) * 2,
-                "Sparse self-join hasToken .ctidx GETs must stay bounded, got {io:?}"
+                io.ctidx_bytes > 0 && io.ctidx_bytes <= 1024,
+                "Sparse self-join hasToken .ctidx bytes must stay tiny (<= 1 KiB), got {io:?}"
             );
             assert_eq!(io.other_gets, 0);
         }
@@ -1699,13 +1721,13 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                 let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
                 total_body_gets += body_gets;
                 total_body_bytes += body_bytes;
-                assert!(
-                    body_gets <= 5,
-                    "Full self-join hasToken Body GETs must stay bounded (<= 5) on {seg_key}, got {body_gets}"
+                assert_eq!(
+                    body_gets, 1,
+                    "Full self-join hasToken must read single-tile Body in exactly 1 GET on {seg_key}, got {body_gets}"
                 );
-                assert!(
-                    body_bytes <= body_len,
-                    "Full self-join hasToken Body read must stay bounded on {seg_key}"
+                assert_eq!(
+                    body_bytes, body_len,
+                    "Full self-join hasToken must read Body exactly once (1x block size) on {seg_key}"
                 );
                 let (tid_gets, tid_bytes) = col_range_io(&io, seg_key, tid_off, tid_len);
                 assert_eq!(
@@ -1717,13 +1739,23 @@ fn test_fix5_single_pass_radix_self_join_exactness_and_io() {
                     "Single-pass TraceId (hasToken) must read exactly 1× block size on {seg_key}"
                 );
             }
-            assert!(
-                total_body_gets > 0 && total_body_bytes > 0,
-                "Full self-join hasToken must read Body tiles for exact-case recheck"
+            assert_eq!(
+                total_body_gets, NUM_SEGS as u64,
+                "Full self-join hasToken must read Body once per segment"
+            );
+            assert!(total_body_bytes > 0);
+            assert_eq!(
+                io.ctseg_gets,
+                (NUM_SEGS as u64) * 3,
+                "Full self-join hasToken .ctseg GETs must match exact measured count, got {io:?}"
+            );
+            assert_eq!(
+                io.ctidx_gets, NUM_SEGS as u64,
+                "Full self-join hasToken must issue exactly 1 .ctidx GET per segment, got {io:?}"
             );
             assert!(
-                io.ctidx_gets <= (NUM_SEGS as u64) * 2,
-                "Full self-join hasToken .ctidx GETs must stay bounded, got {io:?}"
+                io.ctidx_bytes > 0 && io.ctidx_bytes <= 512,
+                "Full self-join hasToken .ctidx bytes must stay tiny (<= 512 B), got {io:?}"
             );
             assert_eq!(io.other_gets, 0);
         }
@@ -2057,18 +2089,22 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
             exp_q55_ht,
             "Invention #3 Q55 (hasToken) faceted GROUP BY mismatch"
         );
-        assert!(
-            io.ctseg_gets > 0 && io.ctseg_gets <= (NUM_SEGS as u64) * 4,
-            "Invention #3 Q55 (hasToken) .ctseg GETs must be > 0 and <= {}, got {io:?}",
-            (NUM_SEGS as u64) * 4
+        assert_eq!(
+            io.ctseg_gets,
+            (NUM_SEGS as u64) * 2,
+            "Invention #3 Q55 (hasToken) must issue exactly 2 .ctseg GETs per segment (Body + SeverityText), got {io:?}"
         );
         assert!(
-            io.ctseg_bytes > 0 && io.ctseg_bytes <= total_inv3_ctseg_bytes,
-            "Invention #3 Q55 (hasToken) .ctseg bytes must be > 0 and <= {total_inv3_ctseg_bytes}, got {io:?}"
+            io.ctseg_bytes > 0 && io.ctseg_bytes * 100 < total_inv3_ctseg_bytes * 75,
+            "Invention #3 Q55 (hasToken) .ctseg bytes must stay < 75% of {total_inv3_ctseg_bytes}, got {io:?}"
+        );
+        assert_eq!(
+            io.ctidx_gets, NUM_SEGS as u64,
+            "Invention #3 Q55 (hasToken) must issue exactly 1 .ctidx GET per segment, got {io:?}"
         );
         assert!(
-            io.ctidx_gets <= (NUM_SEGS as u64) * 2,
-            "Invention #3 Q55 (hasToken) .ctidx GETs must stay bounded, got {io:?}"
+            io.ctidx_bytes > 0 && io.ctidx_bytes <= 256,
+            "Invention #3 Q55 (hasToken) .ctidx bytes must stay tiny (<= 256 B), got {io:?}"
         );
         assert_eq!(io.other_gets, 0);
         let mut total_body_gets = 0u64;
@@ -2080,14 +2116,15 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
             let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
             total_body_gets += body_gets;
             total_body_bytes += body_bytes;
-            assert!(sev_gets <= 1, "SeverityText GETs on {seg_key}: {sev_gets}");
-            assert!(body_gets <= 2, "Body GETs on {seg_key}: {body_gets}");
-            assert!(
-                body_bytes <= body_len,
-                "Body bytes on {seg_key}: {body_bytes} / {body_len}"
+            assert_eq!(sev_gets, 1, "SeverityText GETs on {seg_key}: {sev_gets}");
+            assert_eq!(body_gets, 1, "Body GETs on {seg_key}: {body_gets}");
+            assert_eq!(
+                body_bytes, body_len,
+                "Body must be read exactly once (1x block size) on {seg_key}: {body_bytes} / {body_len}"
             );
         }
-        assert!(total_body_gets > 0 && total_body_bytes > 0);
+        assert_eq!(total_body_gets, NUM_SEGS as u64);
+        assert!(total_body_bytes > 0);
         let upper_res = db
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_inv3 \
@@ -2117,17 +2154,21 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
             exp_single_q55_ht,
             "Invention #3 single-segment Q55 (hasToken) mismatch"
         );
-        assert!(
-            io.ctseg_gets > 0 && io.ctseg_gets <= 4,
-            "Invention #3 single-seg Q55 (hasToken) .ctseg GETs must be > 0 and <= 4, got {io:?}"
+        assert_eq!(
+            io.ctseg_gets, 2,
+            "Invention #3 single-seg Q55 (hasToken) must issue exactly 2 .ctseg GETs (Body + SeverityText), got {io:?}"
         );
         assert!(
-            io.ctseg_bytes > 0 && io.ctseg_bytes <= total_single_ctseg_bytes,
-            "Invention #3 single-seg Q55 (hasToken) .ctseg bytes must be > 0 and <= {total_single_ctseg_bytes}, got {io:?}"
+            io.ctseg_bytes > 0 && io.ctseg_bytes * 100 < total_single_ctseg_bytes * 75,
+            "Invention #3 single-seg Q55 (hasToken) .ctseg bytes must stay < 75% of {total_single_ctseg_bytes}, got {io:?}"
+        );
+        assert_eq!(
+            io.ctidx_gets, 1,
+            "Invention #3 single-seg Q55 (hasToken) must issue exactly 1 .ctidx GET, got {io:?}"
         );
         assert!(
-            io.ctidx_gets <= 2,
-            "Invention #3 single-seg Q55 (hasToken) .ctidx GETs must stay bounded, got {io:?}"
+            io.ctidx_bytes > 0 && io.ctidx_bytes <= 128,
+            "Invention #3 single-seg Q55 (hasToken) .ctidx bytes must stay tiny (<= 128 B), got {io:?}"
         );
         assert_eq!(io.other_gets, 0);
         let mut total_body_gets = 0u64;
@@ -2139,14 +2180,15 @@ fn test_invention3_zero_get_faceted_groupby_on_remote_object_store() {
             let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
             total_body_gets += body_gets;
             total_body_bytes += body_bytes;
-            assert!(sev_gets <= 1, "SeverityText GETs on {seg_key}: {sev_gets}");
-            assert!(body_gets <= 2, "Body GETs on {seg_key}: {body_gets}");
-            assert!(
-                body_bytes <= body_len,
-                "Body bytes on {seg_key}: {body_bytes} / {body_len}"
+            assert_eq!(sev_gets, 1, "SeverityText GETs on {seg_key}: {sev_gets}");
+            assert_eq!(body_gets, 1, "Body GETs on {seg_key}: {body_gets}");
+            assert_eq!(
+                body_bytes, body_len,
+                "Body must be read exactly once (1x block size) on {seg_key}: {body_bytes} / {body_len}"
             );
         }
-        assert!(total_body_gets > 0 && total_body_bytes > 0);
+        assert_eq!(total_body_gets, 1);
+        assert!(total_body_bytes > 0);
     }
 
     // 2. Mined 2-term hot bigram (`matchPhrase(Body, 'place order') GROUP BY ScopeName`):
@@ -2533,18 +2575,21 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
             Some(exp_q31_ht),
             "Q31 (hasToken) count mismatch"
         );
-        assert!(
-            io.ctseg_gets > 0 && io.ctseg_gets <= (NUM_SEGS as u64) * 6,
-            "V3 Q31 (hasToken) .ctseg GETs must be > 0 and <= {}, got {io:?}",
-            (NUM_SEGS as u64) * 6
+        assert_eq!(
+            io.ctseg_gets, NUM_SEGS as u64,
+            "V3 Q31 (hasToken) must issue exactly 1 Body .ctseg GET per segment ({NUM_SEGS}), got {io:?}"
         );
         assert!(
-            io.ctseg_bytes > 0 && io.ctseg_bytes <= total_v3_ctseg_bytes,
-            "V3 Q31 (hasToken) .ctseg bytes must be > 0 and <= {total_v3_ctseg_bytes}, got {io:?}"
+            io.ctseg_bytes > 0 && io.ctseg_bytes * 100 < total_v3_ctseg_bytes * 55,
+            "V3 Q31 (hasToken) .ctseg bytes must stay < 55% of {total_v3_ctseg_bytes}, got {io:?}"
+        );
+        assert_eq!(
+            io.ctidx_gets, NUM_SEGS as u64,
+            "V3 Q31 (hasToken) must issue exactly 1 .ctidx GET per segment, got {io:?}"
         );
         assert!(
-            io.ctidx_gets <= (NUM_SEGS as u64) * 2,
-            "V3 Q31 (hasToken) .ctidx GETs must stay bounded, got {io:?}"
+            io.ctidx_bytes > 0 && io.ctidx_bytes <= 256,
+            "V3 Q31 (hasToken) .ctidx bytes must stay tiny (<= 256 B), got {io:?}"
         );
         assert_eq!(io.other_gets, 0);
         let mut total_body_gets = 0u64;
@@ -2554,13 +2599,14 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
             let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
             total_body_gets += body_gets;
             total_body_bytes += body_bytes;
-            assert!(body_gets <= 2, "V3 Q31 Body GETs on {seg_key}: {body_gets}");
-            assert!(
-                body_bytes <= body_len,
-                "V3 Q31 Body bytes on {seg_key}: {body_bytes} / {body_len}"
+            assert_eq!(body_gets, 1, "V3 Q31 Body GETs on {seg_key}: {body_gets}");
+            assert_eq!(
+                body_bytes, body_len,
+                "V3 Q31 Body must be read exactly once (1x block size) on {seg_key}: {body_bytes} / {body_len}"
             );
         }
-        assert!(total_body_gets > 0 && total_body_bytes > 0);
+        assert_eq!(total_body_gets, NUM_SEGS as u64);
+        assert!(total_body_bytes > 0);
         let upper_res = db
             .query(
                 "SELECT count() FROM otel_v3 \
@@ -2592,18 +2638,22 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
             exp_q66_ht,
             "Q66 (hasToken) GROUP BY mismatch"
         );
-        assert!(
-            io.ctseg_gets > 0 && io.ctseg_gets <= (NUM_SEGS as u64) * 6,
-            "V3 Q66 (hasToken) .ctseg GETs must be > 0 and <= {}, got {io:?}",
-            (NUM_SEGS as u64) * 6
+        assert_eq!(
+            io.ctseg_gets,
+            (NUM_SEGS as u64) * 2,
+            "V3 Q66 (hasToken) must issue exactly 2 .ctseg GETs per segment (Body + SeverityText), got {io:?}"
         );
         assert!(
-            io.ctseg_bytes > 0 && io.ctseg_bytes <= total_v3_ctseg_bytes,
-            "V3 Q66 (hasToken) .ctseg bytes must be > 0 and <= {total_v3_ctseg_bytes}, got {io:?}"
+            io.ctseg_bytes > 0 && io.ctseg_bytes * 100 < total_v3_ctseg_bytes * 60,
+            "V3 Q66 (hasToken) .ctseg bytes must stay < 60% of {total_v3_ctseg_bytes}, got {io:?}"
+        );
+        assert_eq!(
+            io.ctidx_gets, NUM_SEGS as u64,
+            "V3 Q66 (hasToken) must issue exactly 1 .ctidx GET per segment, got {io:?}"
         );
         assert!(
-            io.ctidx_gets <= (NUM_SEGS as u64) * 2,
-            "V3 Q66 (hasToken) .ctidx GETs must stay bounded, got {io:?}"
+            io.ctidx_bytes > 0 && io.ctidx_bytes <= 256,
+            "V3 Q66 (hasToken) .ctidx bytes must stay tiny (<= 256 B), got {io:?}"
         );
         assert_eq!(io.other_gets, 0);
         let mut total_body_gets = 0u64;
@@ -2615,14 +2665,15 @@ fn test_v3_breakthroughs_q31_q66_q67_q11_zero_ctseg_gets() {
             let (body_gets, body_bytes) = col_range_io(&io, seg_key, body_off, body_len);
             total_body_gets += body_gets;
             total_body_bytes += body_bytes;
-            assert!(sev_gets <= 1, "V3 Q66 SeverityText GETs on {seg_key}: {sev_gets}");
-            assert!(body_gets <= 2, "V3 Q66 Body GETs on {seg_key}: {body_gets}");
-            assert!(
-                body_bytes <= body_len,
-                "V3 Q66 Body bytes on {seg_key}: {body_bytes} / {body_len}"
+            assert_eq!(sev_gets, 1, "V3 Q66 SeverityText GETs on {seg_key}: {sev_gets}");
+            assert_eq!(body_gets, 1, "V3 Q66 Body GETs on {seg_key}: {body_gets}");
+            assert_eq!(
+                body_bytes, body_len,
+                "V3 Q66 Body must be read exactly once (1x block size) on {seg_key}: {body_bytes} / {body_len}"
             );
         }
-        assert!(total_body_gets > 0 && total_body_bytes > 0);
+        assert_eq!(total_body_gets, NUM_SEGS as u64);
+        assert!(total_body_bytes > 0);
         let upper_res = db
             .query(
                 "SELECT SeverityText, count() AS cnt FROM otel_v3 \
