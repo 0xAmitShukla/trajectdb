@@ -9927,7 +9927,11 @@ fn resolve_table_pg_columns_in_database(
 
     // Fast O(1) lookup for relational user tables so extended-protocol Parse/Bind never clones
     // table rows or enumerates unrelated catalog relations (built-in tables keep precedence).
-    if catalog_access.allows_table(short)
+    // Skip when a non-default database is active so database-qualified lookup runs first.
+    let in_non_default_db =
+        active_database.is_some_and(|d| !d.is_empty() && !d.eq_ignore_ascii_case("default"));
+    if !in_non_default_db
+        && catalog_access.allows_table(short)
         && !crate::engine::is_builtin_table_name(short)
         && let Some(cols) = db.get_user_table_schema(short)
     {

@@ -391,6 +391,9 @@ pub struct UserTableWalRecord {
     pub tx_id: u64,
     pub updated_ns: u64,
     pub op: UserTableDeltaOp,
+    /// Optional upstream leader WAL LSN persisted on a WAL-shipping follower so crash recovery
+    /// before the replicated cursor advances skips already-applied deltas idempotently.
+    pub origin_lsn: Option<u64>,
 }
 
 impl UserTableWalRecord {
@@ -399,13 +402,22 @@ impl UserTableWalRecord {
             tx_id,
             updated_ns,
             op,
+            origin_lsn: None,
         }
+    }
+
+    pub fn with_origin_lsn(mut self, origin_lsn: u64) -> Self {
+        self.origin_lsn = Some(origin_lsn);
+        self
     }
 
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("tx_id".into(), u64_to_json(self.tx_id));
         m.insert("updated_ns".into(), u64_to_json(self.updated_ns));
+        if let Some(origin_lsn) = self.origin_lsn {
+            m.insert("origin_lsn".into(), u64_to_json(origin_lsn));
+        }
         match &self.op {
             UserTableDeltaOp::CreateTable {
                 table,
@@ -673,10 +685,12 @@ impl UserTableWalRecord {
                 )));
             }
         };
+        let origin_lsn = v.get("origin_lsn").and_then(|x| x.as_u64());
         Ok(Self {
             tx_id,
             updated_ns,
             op,
+            origin_lsn,
         })
     }
 
@@ -2131,6 +2145,19 @@ mod tests {
             ),
             UserTableWalRecord::new(7, 106, UserTableDeltaOp::CommitTx),
             UserTableWalRecord::new(8, 107, UserTableDeltaOp::RollbackTx),
+            UserTableWalRecord::new(
+                0,
+                108,
+                UserTableDeltaOp::InsertRows {
+                    table: "big".into(),
+                    rows: vec![BTreeMap::from([
+                        ("_rowid".into(), JsonValue::Int(2)),
+                        ("id".into(), JsonValue::Int(45)),
+                    ])],
+                    next_rowid: 3,
+                },
+            )
+            .with_origin_lsn(9876),
         ];
         for rec in ops {
             let bytes = rec.encode_bin();

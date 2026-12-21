@@ -1640,3 +1640,260 @@ fn test_autocommit_multirow_update_mutating_rowid_matches_dev_and_replays() {
         assert_eq!(extract(&reopened, "t_tx"), expected_tx);
     }
 }
+
+#[test]
+fn test_snapshot_tombstone_install_over_dirty_cached_table_stays_deleted_after_restart() {
+    let leader_dir = TempDirGuard::new("rel_wal_snap_tombstone_leader");
+    let follower_dir = TempDirGuard::new("rel_wal_snap_tombstone_follower");
+
+    let mut chunks = Vec::new();
+    {
+        let leader = TrajectDb::open_path(leader_dir.path()).expect("open leader");
+        leader
+            .query("CREATE TABLE t_gone (id INT PRIMARY KEY, v TEXT)")
+            .expect("leader create");
+        leader
+            .query("INSERT INTO t_gone (id, v) VALUES (10, 'seed')")
+            .expect("leader insert");
+        leader.query("DROP TABLE t_gone").expect("leader drop");
+        leader
+            .stream_keyed_tables_chunks(64 * 1024, |chunk| {
+                chunks.push(chunk);
+                Ok(())
+            })
+            .expect("stream keyed chunks");
+    }
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c.contains(r#"[13,"t_gone",null]"#) && c.contains("keyed_versions_ns")),
+        "leader snapshot must contain versioned tombstone for t_gone"
+    );
+
+    // Ensure follower's local CreateTable/InsertRows version V_f is strictly greater than V_L.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    {
+        let follower = TrajectDb::open_path(follower_dir.path()).expect("open follower");
+        follower
+            .query("CREATE TABLE t_gone (id INT PRIMARY KEY, v TEXT)")
+            .expect("follower create");
+        follower
+            .query("INSERT INTO t_gone (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+            .expect("follower insert into dirty cache");
+        for chunk in &chunks {
+            follower
+                .import_keyed_tables_json(chunk)
+                .expect("install snapshot chunk");
+        }
+        assert!(
+            follower
+                .list_user_tables()
+                .unwrap()
+                .iter()
+                .all(|t| t.name != "t_gone"),
+            "t_gone must be removed immediately on snapshot tombstone install"
+        );
+    }
+
+    // Reopen follower without WAL checkpoint: pre-install dirty WAL frames must not resurrect t_gone.
+    let follower_reopened = TrajectDb::open_path(follower_dir.path()).expect("reopen follower");
+    assert!(
+        follower_reopened
+            .list_user_tables()
+            .unwrap()
+            .iter()
+            .all(|t| t.name != "t_gone"),
+        "t_gone must stay deleted after restart without WAL checkpoint"
+    );
+    assert!(follower_reopened.query("SELECT id FROM t_gone").is_err());
+}
+
+#[test]
+fn test_wal_shipping_user_table_delta_redelivery_after_crash_is_idempotent() {
+    let leader_dir = TempDirGuard::new("rel_wal_ship_idem_leader");
+    let follower_dir = TempDirGuard::new("rel_wal_ship_idem_follower");
+
+    let extract = |db: &TrajectDb, table: &str| -> Vec<(i64, i64, String)> {
+        let res = db
+            .query(&format!("SELECT id, _rowid, v FROM {table} ORDER BY id"))
+            .expect("select rows");
+        res.rows
+            .iter()
+            .map(|r| {
+                (
+                    r[0].as_i64().unwrap(),
+                    r[1].as_i64().unwrap(),
+                    r[2].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let leader = TrajectDb::open_path(leader_dir.path()).expect("open leader");
+    leader
+        .query("CREATE TABLE t_rep (id INT PRIMARY KEY, v TEXT)")
+        .expect("create t_rep");
+    leader
+        .query("INSERT INTO t_rep (id, v) VALUES (1, 'seed1'), (2, 'seed2')")
+        .expect("seed t_rep");
+
+    let seed_entries = leader.wal_entries_since(0, 128).expect("seed wal entries");
+    let cursor_0 = seed_entries.last().unwrap().lsn;
+
+    // Generate a batch with InsertRows (including duplicate _rowid), UpdateRows, positional
+    // DeleteRows, and a committed multi-statement transaction.
+    leader
+        .query("INSERT INTO t_rep (id, v) VALUES (3, 'c'), (4, 'd')")
+        .expect("insert 3,4");
+    leader
+        .query("INSERT INTO t_rep (_rowid, id, v) VALUES (1, 5, 'dup_rid')")
+        .expect("insert dup rowid");
+    leader
+        .query("UPDATE t_rep SET v = 'c_upd' WHERE id = 3")
+        .expect("update id=3");
+    // Deleting id=1 (shares _rowid=1 with id=5) emits a positional DeleteRows delta.
+    leader
+        .query("DELETE FROM t_rep WHERE id = 1")
+        .expect("positional delete id=1");
+    leader.query_in_session("BEGIN", None, "rep_tx").unwrap();
+    leader
+        .query_in_session(
+            "INSERT INTO t_rep (id, v) VALUES (6, 'tx6'), (7, 'tx7')",
+            None,
+            "rep_tx",
+        )
+        .unwrap();
+    leader
+        .query_in_session(
+            "UPDATE t_rep SET v = 'tx6_upd' WHERE id = 6",
+            None,
+            "rep_tx",
+        )
+        .unwrap();
+    leader
+        .query_in_session("DELETE FROM t_rep WHERE id = 7", None, "rep_tx")
+        .unwrap();
+    leader.query_in_session("COMMIT", None, "rep_tx").unwrap();
+
+    let expected = extract(&leader, "t_rep");
+    assert_eq!(expected.len(), 5);
+    let batch = leader
+        .wal_entries_since(cursor_0, 256)
+        .expect("delta batch");
+    assert!(batch.len() >= 6, "expected multi-record UserTableDelta batch");
+    let batch_end_lsn = batch.last().unwrap().lsn;
+
+    // Phase 1: Replicate seed, then apply the full batch, then roll back REPLICATED_LSN to
+    // cursor_0 to simulate a crash before `persist_replicated_lsn`.
+    {
+        let follower = TrajectDb::open_path(follower_dir.path()).expect("open follower");
+        follower
+            .apply_replicated_wal_entries(seed_entries)
+            .expect("apply seed");
+        assert_eq!(follower.last_replicated_lsn(), cursor_0);
+        follower
+            .apply_replicated_wal_entries(batch.clone())
+            .expect("apply delta batch");
+        assert_eq!(extract(&follower, "t_rep"), expected);
+    }
+    std::fs::write(
+        follower_dir.path().join("wal").join("REPLICATED_LSN"),
+        format!("{cursor_0}\n"),
+    )
+    .expect("simulate stale REPLICATED_LSN before persist");
+
+    // Reopen follower with stale cursor_0 and re-ship the EXACT same batch.
+    {
+        let follower2 = TrajectDb::open_path(follower_dir.path()).expect("reopen follower");
+        assert_eq!(follower2.last_replicated_lsn(), cursor_0);
+        assert_eq!(extract(&follower2, "t_rep"), expected);
+        follower2
+            .apply_replicated_wal_entries(batch.clone())
+            .expect("re-apply same batch after crash");
+        assert_eq!(
+            extract(&follower2, "t_rep"),
+            expected,
+            "redelivered UserTableDelta batch must not duplicate rows or re-delete by position"
+        );
+        assert_eq!(follower2.last_replicated_lsn(), batch_end_lsn);
+    }
+
+    // Phase 2: Simulate crash before persist_replicated_lsn followed by reopen -> flush (which
+    // prunes local WAL) -> second reopen -> re-ship of the same batch.
+    std::fs::write(
+        follower_dir.path().join("wal").join("REPLICATED_LSN"),
+        format!("{cursor_0}\n"),
+    )
+    .expect("reset REPLICATED_LSN for flush-prune test");
+    {
+        let follower3 = TrajectDb::open_path(follower_dir.path()).expect("reopen before flush");
+        follower3.flush().expect("flush and prune local WAL");
+    }
+    {
+        let follower4 = TrajectDb::open_path(follower_dir.path()).expect("reopen after flush");
+        assert_eq!(follower4.last_replicated_lsn(), cursor_0);
+        follower4
+            .apply_replicated_wal_entries(batch.clone())
+            .expect("re-apply batch after WAL prune");
+        assert_eq!(
+            extract(&follower4, "t_rep"),
+            expected,
+            "redelivered batch after WAL prune must stay strictly idempotent"
+        );
+        assert_eq!(follower4.last_replicated_lsn(), batch_end_lsn);
+    }
+
+    // Phase 3: Mid-batch crash (first half of batch applied, second half not yet applied,
+    // plus a partial uncommitted tx prefix before crash, then full batch re-shipped).
+    let partial_dir = TempDirGuard::new("rel_wal_ship_midbatch_follower");
+    let split = batch.len() - 1; // stops right before the final CommitTx!
+    let seed_entries_2 = leader.wal_entries_since(0, 128).expect("seed wal entries 2");
+    {
+        let follower = TrajectDb::open_path(partial_dir.path()).expect("open partial follower");
+        follower
+            .apply_replicated_wal_entries(seed_entries_2)
+            .expect("apply seed 2");
+        follower
+            .apply_replicated_wal_entries(batch[..split].to_vec())
+            .expect("apply partial batch");
+    }
+    std::fs::write(
+        partial_dir.path().join("wal").join("REPLICATED_LSN"),
+        format!("{cursor_0}\n"),
+    )
+    .expect("simulate mid-batch crash before REPLICATED_LSN");
+
+    {
+        let follower2 = TrajectDb::open_path(partial_dir.path()).expect("reopen partial follower");
+        assert_eq!(follower2.last_replicated_lsn(), cursor_0);
+        follower2
+            .apply_replicated_wal_entries(batch.clone())
+            .expect("re-ship full batch after mid-batch crash");
+        assert_eq!(
+            extract(&follower2, "t_rep"),
+            expected,
+            "re-shipping full batch after mid-batch crash must apply tail exactly once"
+        );
+        assert_eq!(follower2.last_replicated_lsn(), batch_end_lsn);
+    }
+    // Also simulate a second crash before REPLICATED_LSN after the partial-tx retry so local WAL
+    // contains both the discarded partial tx prefix and the committed retry.
+    std::fs::write(
+        partial_dir.path().join("wal").join("REPLICATED_LSN"),
+        format!("{cursor_0}\n"),
+    )
+    .expect("simulate second crash after partial-tx retry");
+    {
+        let follower3 = TrajectDb::open_path(partial_dir.path()).expect("reopen after double crash");
+        assert_eq!(
+            extract(&follower3, "t_rep"),
+            expected,
+            "local WAL replay after partial-tx retry must deduplicate stale prefix"
+        );
+        follower3
+            .apply_replicated_wal_entries(batch)
+            .expect("re-ship after double crash");
+        assert_eq!(extract(&follower3, "t_rep"), expected);
+        assert_eq!(follower3.last_replicated_lsn(), batch_end_lsn);
+    }
+}

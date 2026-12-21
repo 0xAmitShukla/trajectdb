@@ -5945,12 +5945,12 @@ impl EvalLsmStore {
                     (Some(version), JsonValue::Null) => {
                         if ns != LsmNamespace::Score {
                             let version = self.snapshot_import_version(ns, key, version)?;
-                            self.delete_raw(ns, key, version)?;
                             if ns == LsmNamespace::MediaTrack {
                                 self.media_chunk_counts.remove(key);
                             } else if ns == LsmNamespace::UserTable {
                                 self.user_tables.remove(&key.to_ascii_lowercase());
                             }
+                            self.delete_raw(ns, key, version)?;
                         }
                     }
                     (Some(_), _) => {
@@ -5971,10 +5971,11 @@ impl EvalLsmStore {
                 // Replace any leader-side local WAL LSN with this follower's current local WAL
                 // LSN so pre-install WAL frames cannot replay over the imported snapshot image.
                 let mut tbl = UserTable::decode_bin(&payload)?;
-                let version = match leader_version {
-                    Some(version) => self.snapshot_import_version(ns, key, version)?,
-                    None => now_ns,
-                };
+                let version = self.snapshot_import_version(
+                    ns,
+                    key,
+                    leader_version.unwrap_or(now_ns),
+                )?;
                 tbl.updated_ns = tbl.updated_ns.max(version);
                 tbl.last_wal_lsn = local_wal_lsn;
                 let encoded = if local_wal_lsn > 0 {
@@ -5982,8 +5983,8 @@ impl EvalLsmStore {
                 } else {
                     tbl.encode_bin_for_snapshot()
                 };
-                self.put_raw(ns, key, version, encoded)?;
                 self.user_tables.remove(&key.to_ascii_lowercase());
+                self.put_raw(ns, key, version, encoded)?;
             } else {
                 let version = match leader_version {
                     Some(version) => self.snapshot_import_version(ns, key, version)?,
@@ -6014,9 +6015,24 @@ impl EvalLsmStore {
         key: &str,
         leader_version: u64,
     ) -> Result<u64> {
-        Ok(match self.get_exact_revision(ns, key)? {
-            Some(local) if local.version_ns > leader_version => local.version_ns.saturating_add(1),
-            _ => leader_version,
+        let mut local_ver = self
+            .get_exact_revision(ns, key)?
+            .map(|local| local.version_ns)
+            .unwrap_or(0);
+        if ns == LsmNamespace::UserTable {
+            let low = key.to_ascii_lowercase();
+            if let Some(cached) = self.user_tables.get(&low) {
+                let cached_ver = match &cached.state {
+                    LiveUserTableState::Live(live) => live.table.updated_ns,
+                    LiveUserTableState::Deleted(ver) => *ver,
+                };
+                local_ver = local_ver.max(cached_ver);
+            }
+        }
+        Ok(if local_ver > leader_version {
+            local_ver.saturating_add(1)
+        } else {
+            leader_version
         })
     }
 

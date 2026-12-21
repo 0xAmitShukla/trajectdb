@@ -1576,6 +1576,10 @@ pub(crate) struct DbInner {
     pub table_stats: HashMap<String, Vec<ColumnStat>>,
     pub event_bus: EventBus,
     pub last_replicated_lsn: u64,
+    /// Highest leader WAL LSN already applied locally for `UserTableDelta` records, recovered
+    /// from local WAL `origin_lsn` tags on open so redelivered batches after a mid-batch crash
+    /// before `REPLICATED_LSN` persistence never re-apply non-idempotent row deltas.
+    pub last_replicated_user_delta_lsn: u64,
     pub cold_store: Option<Arc<dyn ObjectStore>>,
     pub block_cache: Option<Arc<LruBlockCache>>,
     pub nvme_cache: Option<Arc<NvmeDiskCache>>,
@@ -4991,6 +4995,13 @@ impl TrajectDb {
         } else {
             load_replicated_lsn(&wal_dir)
         };
+        let persisted_replicated_user_delta_lsn = if read_only {
+            0
+        } else {
+            load_replicated_user_delta_lsn(&wal_dir)
+        };
+        let mut last_replicated_user_delta_lsn =
+            last_replicated_lsn.max(persisted_replicated_user_delta_lsn);
 
         let flushed_lsn = columnar.flushed_lsn;
         let mut span_memtable: Vec<Arc<Span>> = Vec::new();
@@ -5609,6 +5620,10 @@ impl TrajectDb {
                             entry.lsn,
                             true,
                         )?;
+                        if let Some(origin_lsn) = rec.origin_lsn {
+                            last_replicated_user_delta_lsn =
+                                last_replicated_user_delta_lsn.max(origin_lsn);
+                        }
                     } else {
                         match rec.op {
                             UserTableDeltaOp::CommitTx => {
@@ -5622,15 +5637,29 @@ impl TrajectDb {
                                         )?;
                                     }
                                 }
+                                if let Some(origin_lsn) = rec.origin_lsn {
+                                    last_replicated_user_delta_lsn =
+                                        last_replicated_user_delta_lsn.max(origin_lsn);
+                                }
                             }
                             UserTableDeltaOp::RollbackTx => {
                                 pending_user_tx_deltas.remove(&rec.tx_id);
+                                if let Some(origin_lsn) = rec.origin_lsn {
+                                    last_replicated_user_delta_lsn =
+                                        last_replicated_user_delta_lsn.max(origin_lsn);
+                                }
                             }
                             _ => {
-                                pending_user_tx_deltas
-                                    .entry(rec.tx_id)
-                                    .or_default()
-                                    .push((entry.lsn, rec));
+                                let ops = pending_user_tx_deltas.entry(rec.tx_id).or_default();
+                                if let Some(origin_lsn) = rec.origin_lsn
+                                    && ops
+                                        .last()
+                                        .and_then(|(_, prev)| prev.origin_lsn)
+                                        .is_some_and(|prev_lsn| origin_lsn <= prev_lsn)
+                                {
+                                    ops.clear();
+                                }
+                                ops.push((entry.lsn, rec));
                             }
                         }
                     }
@@ -6179,6 +6208,13 @@ impl TrajectDb {
             std::time::Duration::from_millis(config.manifest_poll_interval_ms.max(10));
         let primary_prefix_label = config.object_store_prefix.clone();
 
+        if !read_only
+            && last_replicated_user_delta_lsn > last_replicated_lsn
+            && last_replicated_user_delta_lsn > persisted_replicated_user_delta_lsn
+        {
+            persist_replicated_user_delta_lsn(&wal_dir, last_replicated_user_delta_lsn)?;
+        }
+
         let initial_next_tx_id = max_seen_user_tx_id
             .max(wal.last_lsn())
             .saturating_add(1)
@@ -6227,6 +6263,7 @@ impl TrajectDb {
                 table_stats: HashMap::new(),
             event_bus: EventBus::with_persistence(2048, cdc_hwm, bus_hwm_path),
             last_replicated_lsn,
+            last_replicated_user_delta_lsn,
         }));
         let s3_publish_lock = Arc::new(Mutex::new(()));
         let auto_tenant_compactor = if auto_comp_cfg.enabled && !is_stateless && !read_only {
@@ -22305,16 +22342,22 @@ impl TrajectDb {
                     }
                 }
                 WalRecordType::UserTablePut => {
-                    if let Ok(t) = UserTable::decode_bin(&entry.payload) {
+                    if entry.lsn > db.last_replicated_user_delta_lsn
+                        && let Ok(t) = UserTable::decode_bin(&entry.payload)
+                    {
                         let local_lsn = db.wal.append(WalRecordType::UserTablePut, &entry.payload)?;
                         db.eval_lsm.put_user_table_at_lsn(&t, local_lsn, false)?;
                         applied += 1;
                     }
                 }
                 WalRecordType::UserTableDelta => {
-                    if let Ok(rec) = UserTableWalRecord::decode_bin(&entry.payload) {
+                    if entry.lsn > db.last_replicated_user_delta_lsn
+                        && let Ok(rec) = UserTableWalRecord::decode_bin(&entry.payload)
+                    {
+                        let rec = rec.with_origin_lsn(entry.lsn);
+                        let local_payload = rec.encode_bin();
                         let local_lsn =
-                            db.wal.append(WalRecordType::UserTableDelta, &entry.payload)?;
+                            db.wal.append(WalRecordType::UserTableDelta, &local_payload)?;
                         if rec.tx_id == 0 {
                             db.eval_lsm.apply_user_table_delta(
                                 &rec.op,
@@ -22322,6 +22365,8 @@ impl TrajectDb {
                                 local_lsn,
                                 false,
                             )?;
+                            db.last_replicated_user_delta_lsn =
+                                db.last_replicated_user_delta_lsn.max(entry.lsn);
                         } else {
                             match rec.op {
                                 UserTableDeltaOp::CommitTx => {
@@ -22337,15 +22382,27 @@ impl TrajectDb {
                                             )?;
                                         }
                                     }
+                                    db.last_replicated_user_delta_lsn =
+                                        db.last_replicated_user_delta_lsn.max(entry.lsn);
                                 }
                                 UserTableDeltaOp::RollbackTx => {
                                     db.pending_replicated_user_txs.remove(&rec.tx_id);
+                                    db.last_replicated_user_delta_lsn =
+                                        db.last_replicated_user_delta_lsn.max(entry.lsn);
                                 }
                                 _ => {
-                                    db.pending_replicated_user_txs
+                                    let ops = db
+                                        .pending_replicated_user_txs
                                         .entry(rec.tx_id)
-                                        .or_default()
-                                        .push((local_lsn, rec));
+                                        .or_default();
+                                    if ops
+                                        .last()
+                                        .and_then(|(_, prev)| prev.origin_lsn)
+                                        .is_some_and(|prev_lsn| entry.lsn <= prev_lsn)
+                                    {
+                                        ops.clear();
+                                    }
+                                    ops.push((local_lsn, rec));
                                 }
                             }
                         }
@@ -22455,7 +22512,7 @@ impl TrajectDb {
                     }
                 }
                 WalRecordType::UserTableDrop => {
-                    if entry.payload.len() >= 8 {
+                    if entry.lsn > db.last_replicated_user_delta_lsn && entry.payload.len() >= 8 {
                         let ver = u64::from_le_bytes(entry.payload[0..8].try_into().unwrap());
                         if let Ok(name) = std::str::from_utf8(&entry.payload[8..]) {
                             let local_lsn =
@@ -22826,7 +22883,16 @@ impl TrajectDb {
             if pending_score_deletes || self.mv_catalog.span_rebuild_pending() {
                 db.wal.sync()?;
             }
-            persist_replicated_lsn(&db.config.data_dir.join("wal"), db.last_replicated_lsn)?;
+            let wal_dir = db.config.data_dir.join("wal");
+            persist_replicated_lsn(&wal_dir, db.last_replicated_lsn)?;
+            db.last_replicated_user_delta_lsn =
+                db.last_replicated_user_delta_lsn.max(db.last_replicated_lsn);
+            if db.last_replicated_lsn >= db.last_replicated_user_delta_lsn {
+                let sidecar = wal_dir.join(REPLICATED_USER_DELTA_LSN_FILE);
+                if sidecar.exists() {
+                    let _ = fs::remove_file(sidecar);
+                }
+            }
         }
         // Rebuild once from the final state, including later inserts in this batch.
         // A failed rebuild leaves recovery to the durable marker. The persisted
@@ -30986,6 +31052,7 @@ impl TrajectDb {
 const REPLICATED_HYDRATED_SPAN_MAGIC: &[u8; 8] = b"TDBHSPAN";
 const REPLICATED_SPAN_ROW: &str = "__tdb_wal_row_b64";
 const REPLICATED_LSN_FILE: &str = "REPLICATED_LSN";
+const REPLICATED_USER_DELTA_LSN_FILE: &str = "REPLICATED_USER_DELTA_LSN";
 
 // Only accept the original binary row after rebuilding its referenced data
 // locally. Never advance the follower watermark past a missing/different blob.
@@ -31017,11 +31084,26 @@ fn load_replicated_lsn(wal_dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+fn load_replicated_user_delta_lsn(wal_dir: &Path) -> u64 {
+    fs::read_to_string(wal_dir.join(REPLICATED_USER_DELTA_LSN_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
 fn persist_replicated_lsn(wal_dir: &Path, lsn: u64) -> Result<()> {
+    persist_lsn_file(wal_dir, REPLICATED_LSN_FILE, lsn)
+}
+
+fn persist_replicated_user_delta_lsn(wal_dir: &Path, lsn: u64) -> Result<()> {
+    persist_lsn_file(wal_dir, REPLICATED_USER_DELTA_LSN_FILE, lsn)
+}
+
+fn persist_lsn_file(wal_dir: &Path, file_name: &str, lsn: u64) -> Result<()> {
     use std::io::Write;
     fs::create_dir_all(wal_dir)?;
-    let tmp = wal_dir.join(format!("{REPLICATED_LSN_FILE}.tmp"));
-    let dst = wal_dir.join(REPLICATED_LSN_FILE);
+    let tmp = wal_dir.join(format!("{file_name}.tmp"));
+    let dst = wal_dir.join(file_name);
     {
         let mut f = fs::File::create(&tmp)?;
         writeln!(f, "{lsn}")?;
@@ -51481,5 +51563,79 @@ mod tests {
         drop(db_a2);
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn snapshot_tombstone_install_blocks_dirty_cached_table_resurrection_on_restart() {
+        let dir_leader = std::env::temp_dir().join(format!(
+            "tdb_snap_tombstone_leader_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let dir_follower = std::env::temp_dir().join(format!(
+            "tdb_snap_tombstone_follower_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir_leader);
+        let _ = fs::remove_dir_all(&dir_follower);
+
+        // Leader creates `t`, inserts a row, and drops `t` at version V_L.
+        let mut leader_chunks: Vec<String> = Vec::new();
+        {
+            let leader = TrajectDb::open_path(&dir_leader).unwrap();
+            leader.query("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+            leader.query("INSERT INTO t (id) VALUES (42)").unwrap();
+            leader.query("DROP TABLE t").unwrap();
+            leader
+                .stream_keyed_tables_chunks(64 * 1024, |chunk| {
+                    leader_chunks.push(chunk);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(
+            leader_chunks
+                .iter()
+                .any(|c| c.contains(r#"[13,"t",null]"#) && c.contains("keyed_versions_ns")),
+            "streamed leader snapshot must carry versioned UserTable tombstone for t: {leader_chunks:?}"
+        );
+
+        // Lagging follower creates `t` AFTER leader dropped it (so V_f > V_L) and inserts 1..3
+        // into its dirty in-memory user_tables cache without flushing to SST.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        {
+            let follower = TrajectDb::open_path(&dir_follower).unwrap();
+            follower.query("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+            follower
+                .query("INSERT INTO t (id) VALUES (1), (2), (3)")
+                .unwrap();
+            for chunk in &leader_chunks {
+                follower.import_snapshot_keys(chunk, None).unwrap();
+            }
+            assert!(
+                follower.list_user_tables().unwrap().iter().all(|tbl| tbl.name != "t"),
+                "t must be absent immediately after snapshot tombstone install"
+            );
+            // Drop without WAL checkpoint/flush to simulate restart before WAL pruning.
+        }
+
+        // Restart must not replay pre-install CreateTable/InsertRows over the snapshot tombstone.
+        let follower2 = TrajectDb::open_path(&dir_follower).unwrap();
+        assert!(
+            follower2
+                .list_user_tables()
+                .unwrap()
+                .iter()
+                .all(|tbl| tbl.name != "t"),
+            "t must remain deleted after restart without WAL checkpoint"
+        );
+        assert!(
+            follower2.query("SELECT id FROM t").is_err(),
+            "SELECT from dropped table t must fail after restart"
+        );
+        drop(follower2);
+        let _ = fs::remove_dir_all(&dir_leader);
+        let _ = fs::remove_dir_all(&dir_follower);
     }
 }
