@@ -129,21 +129,22 @@ impl TrajectDb {
     /// [`Self::restore_point_in_time_with_keyring`] copies them, so payloads and key envelopes
     /// written after the backup are available. Missing chunks and DAG nodes from the backup are
     /// merged back into the staged store ONLY when `src` has run a routine LWW sweep
-    /// (`lww_reclaim.repacked`), neither `src` nor `backup` has a pending GDPR purge
-    /// (`chunks/purge.pending`), `src`'s fixed-size `lww_reclaim.epoch` is sealed to `src/chunks`
-    /// via `lww_reclaim.seal` (checked on both Unix and Windows via OS file identity,
-    /// `chunks/repacked` consistency, and pack/DAG prefix fingerprints), and either
-    /// `backup/lww_reclaim.epoch` matches `src/lww_reclaim.epoch` (zero GDPR erasures or GDPR
-    /// sweeps since the backup) or the backup predates this release and neither side has ever run
-    /// a GDPR repack (`chunks/repacked` absent on both). Any GDPR erasure or GDPR sweep advances
-    /// `lww_reclaim.epoch` (and an in-place rollback replacement of `chunks/` invalidates
-    /// `lww_reclaim.seal`), so erased payloads are never merged back; a routine LWW `VACUUM` of
-    /// payloads outside the local retention roots (`wal/`, `wal_archive/`, `pitr_base/`, local
-    /// `backups/`) can also make an assembled-source restore fail closed when the needed payload
-    /// is absent from both the backup and the source. The staged copy is opened, the source's WAL
-    /// records after the backup's LSN are replayed through `target_lsn`, every span and media
-    /// payload is read back, and only then is the staging directory renamed to `target_dir`,
-    /// which must be new or empty.
+    /// (`lww_reclaim.repacked`), `src` has no pending GDPR purge (`chunks/purge.pending`),
+    /// `src`'s fixed-size `lww_reclaim.epoch` is sealed to `src/chunks` via `lww_reclaim.seal`
+    /// (checked on both Unix and Windows via OS file identity, `chunks/repacked` consistency,
+    /// and pack/DAG prefix fingerprints), `src/lww_reclaim.erased` passes CRC validation, and
+    /// either `backup/lww_reclaim.epoch` matches `src/lww_reclaim.epoch` (excluding every hash
+    /// recorded in `src/lww_reclaim.erased` and any valid `backup/chunks/purge.pending`) or the
+    /// backup predates this release and neither side has ever run a GDPR repack (`chunks/repacked`
+    /// absent on both, and `backup/chunks/purge.pending` absent). Any GDPR erasure beyond the
+    /// bounded exclusion journal cap rotates `lww_reclaim.epoch` (and an in-place rollback
+    /// replacement of `chunks/` invalidates `lww_reclaim.seal`), so erased payloads are never
+    /// merged back; a routine LWW `VACUUM` of payloads outside the local retention roots (`wal/`,
+    /// `wal_archive/`, `pitr_base/`, local `backups/`) can also make an assembled-source restore
+    /// fail closed when the needed payload is absent from both the backup and the source. The
+    /// staged copy is opened, the source's WAL records after the backup's LSN are replayed
+    /// through `target_lsn`, every span and media payload is read back, and only then is the
+    /// staging directory renamed to `target_dir`, which must be new or empty.
     ///
     /// Unlike the other PITR paths, custom MergeTree tables are restored as they are in the
     /// backup; their later changes have separate logs and are not replayed. A backup whose tier

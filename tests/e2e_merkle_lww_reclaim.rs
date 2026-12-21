@@ -1858,7 +1858,8 @@ fn pre_upgrade_v112_already_compacted_store_reclaims_superseded_payloads_on_upgr
 /// Also verifies that WAL-replayed purges at open do not rotate `lww_reclaim.epoch`.
 #[test]
 fn pitr_base_restore_succeeds_after_unrelated_gdpr_erasure_and_lww_vacuum() -> Result<()> {
-    let f = TempDir::new("lww_pitr_base_unrelated_gdpr")?;
+    let f = Fixture::new("lww_pitr_base_unrelated_gdpr");
+    fs::create_dir_all(&f.0)?;
     let src_dir = f.0.join("src");
     let backup_dir = f.0.join("backup_b");
     let restored_ok = f.0.join("restored_x_v1");

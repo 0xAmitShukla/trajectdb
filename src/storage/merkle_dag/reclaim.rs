@@ -1042,21 +1042,23 @@ impl MerkleDagStore {
     ///
     /// Returns `true` ONLY when:
     /// 1. `src` has run a routine LWW sweep (`lww_reclaim.repacked` is present),
-    /// 2. Neither `src` nor `backup` has a pending GDPR purge (`chunks/purge.pending`),
+    /// 2. `src` has no pending GDPR purge (`chunks/purge.pending`),
     /// 3. `src`'s `lww_reclaim.epoch` is sealed to `src/chunks` (valid OS file identity,
     ///    `chunks/repacked` consistency, and anchor pack/DAG prefix fingerprints) and
     ///    `src/lww_reclaim.erased` (if present) passes full CRC validation, and
-    /// 4. Either `backup/lww_reclaim.epoch` matches `src/lww_reclaim.epoch` (any GDPR erasures
-    ///    within this epoch are excluded per-hash via `src/lww_reclaim.erased`), OR `backup`
-    ///    predates this release (no `backup/lww_reclaim.epoch`) and neither `src` nor `backup`
-    ///    has ever run a GDPR repack (`chunks/repacked` absent on both).
+    /// 4. Either `backup/lww_reclaim.epoch` matches `src/lww_reclaim.epoch` (with any
+    ///    `backup/chunks/purge.pending` also passing strict CRC validation, so
+    ///    `merge_missing_from_excluding` excludes every hash in `src/lww_reclaim.erased` and
+    ///    `backup/chunks/purge.pending`), OR `backup` predates this release (no
+    ///    `backup/lww_reclaim.epoch`) and neither `src` nor `backup` has ever run a GDPR repack
+    ///    (`chunks/repacked` absent on both, and `backup/chunks/purge.pending` absent).
     pub(crate) fn can_merge_base_backup_chunks(src: &Path, backup: &Path) -> Result<bool> {
         if !src.join(LWW_REPACKED).try_exists()? {
             return Ok(false);
         }
         let src_chunks = src.join("chunks");
         let bak_chunks = backup.join("chunks");
-        if src_chunks.join(PENDING).try_exists()? || bak_chunks.join(PENDING).try_exists()? {
+        if src_chunks.join(PENDING).try_exists()? {
             return Ok(false);
         }
         if !lww_epoch_seal_valid(&src_chunks)? {
@@ -1069,9 +1071,15 @@ impl MerkleDagStore {
             return Ok(false);
         };
         match read_lww_epoch(&backup.join(LWW_EPOCH))? {
-            Some(bak_epoch) => Ok(bak_epoch == src_epoch),
+            Some(bak_epoch) => {
+                if bak_epoch != src_epoch {
+                    return Ok(false);
+                }
+                Ok(read_hashes(&bak_chunks.join(PENDING)).is_ok())
+            }
             None => Ok(!src_chunks.join(REPACKED).try_exists()?
-                && !bak_chunks.join(REPACKED).try_exists()?),
+                && !bak_chunks.join(REPACKED).try_exists()?
+                && !bak_chunks.join(PENDING).try_exists()?),
         }
     }
 
