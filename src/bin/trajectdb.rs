@@ -4696,6 +4696,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         eprintln!("[trajectdb] signal received — entering graceful drain ({drain_secs}s)...");
     }
     scrub_shutdown.store(true, Ordering::Release);
+    db.cancel_cdc_dlq_replays();
     http_handle.begin_drain();
     if let Some(ref ch) = ch_tcp_handle {
         ch.begin_drain();
@@ -11510,6 +11511,7 @@ fn cmd_quickstart(args: &[String]) -> Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
     qs_shutdown.store(true, Ordering::Release);
+    db.cancel_cdc_dlq_replays();
     http_srv.begin_drain();
     if let Some(pg) = pg_srv {
         pg.stop();

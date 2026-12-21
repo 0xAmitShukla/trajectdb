@@ -22774,7 +22774,7 @@ fn handle_replay_cdc_sink_dlq(
     else {
         return query_governor_busy_json();
     };
-    match db.replay_cdc_sink_dlq(id) {
+    match db.replay_cdc_sink_dlq_http(id) {
         Ok((replayed_ok, remaining_failed)) => {
             let mut m = BTreeMap::new();
             m.insert("status".into(), JsonValue::String("ok".into()));

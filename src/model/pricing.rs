@@ -449,9 +449,8 @@ pub fn estimate_cost_usd(
     )
 }
 
-/// Apply-level 1 (pre-level-2) built-in pricing table retained exclusively for Multi-Raft
-/// replicated entries stamped below `LEVEL_PER_MODEL_PRICING` so replicas at apply level 1
-/// compute identical `cost_usd` values before adopting level 2.
+/// Previous dev/level-1 built-in pricing table retained for Multi-Raft replicated entries
+/// stamped below `LEVEL_PER_MODEL_PRICING`.
 pub(crate) fn lookup_pricing_v1(model: &str) -> Option<ModelPricing> {
     let m = model.to_ascii_lowercase();
     if m.is_empty() {

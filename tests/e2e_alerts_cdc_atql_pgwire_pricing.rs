@@ -31,7 +31,10 @@ use trajectdb::server::pgwire::spawn_pgwire_server;
 use trajectdb::server::routes::handle_request;
 use trajectdb::storage::object_store::{InMemoryObjectStore, ObjectStore};
 use trajectdb::storage::stateless_ingest::{StatelessDurability, StatelessS3Config};
-use trajectdb::streaming::cdc_sink::{CdcSinkDef, CdcSinkTarget};
+use trajectdb::streaming::cdc_sink::{
+    CdcOp, CdcRecord, CdcSinkDef, CdcSinkManager, CdcSinkTarget, CdcUnlockedDeliveryOutcome,
+};
+use trajectdb::streaming::MAX_STREAMING_STATE_FILE_BYTES;
 use trajectdb::{DbConfig, TrajectDb};
 
 fn unique_dir(tag: &str) -> PathBuf {
@@ -1977,8 +1980,9 @@ fn test_cdc_sinks_per_sink_isolation_and_graceful_shutdown_dlq() {
         fast_t0.elapsed()
     );
 
-    // Part B: Graceful worker shutdown persists remaining queued/unattempted records for cs_slow
-    // into the durable DLQ so zero committed spans are lost across clean restart.
+    // Part B: Graceful worker shutdown persists ALL remaining queued/unattempted records for
+    // cs_slow (2 seed + 12 fast_iso = 14 records total) into the durable DLQ so zero committed
+    // spans are lost across clean restart.
     shutdown.store(true, Ordering::Release);
     db.notify_cdc_sink_worker();
     let _ = worker.join();
@@ -1993,9 +1997,284 @@ fn test_cdc_sinks_per_sink_isolation_and_graceful_shutdown_dlq() {
             .get("dlq_depth")
             .and_then(|v| v.as_u64())
             .unwrap_or(0)
-            >= 1,
-        "graceful shutdown must persist undelivered cs_slow batches to durable DLQ: {stats_after:?}"
+            >= 2,
+        "graceful shutdown must persist both cancelled attempt and outbox-flushed batches: {stats_after:?}"
+    );
+    assert_eq!(
+        stats_after.get("dlq_records").and_then(|v| v.as_u64()),
+        Some(14),
+        "graceful shutdown must persist all 14 undelivered cs_slow records to durable DLQ: {stats_after:?}"
+    );
+    assert_eq!(
+        stats_after
+            .get("dlq_evicted_entries")
+            .and_then(|v| v.as_u64()),
+        Some(0)
+    );
+    assert_eq!(
+        stats_after
+            .get("dlq_evicted_records")
+            .and_then(|v| v.as_u64()),
+        Some(0)
+    );
+    assert!(
+        stats_after
+            .get("dlq_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            > 0
     );
     drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cdc_dlq_entry_and_byte_caps_evict_with_counters_and_reopen_below_limit() {
+    let dir = unique_dir("cdc_dlq_caps");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cdc_sinks.tcdc");
+
+    let mut mgr = CdcSinkManager::new_with_limits(4, 2_200);
+    mgr.register_sink(CdcSinkDef {
+        sink_id: "cs_cap".into(),
+        tenant_id: String::new(),
+        target: CdcSinkTarget::Webhook {
+            url: "http://127.0.0.1:9/unused".into(),
+            hmac_secret: None,
+            headers: BTreeMap::new(),
+            secret_headers: BTreeMap::new(),
+            timeout_ms: 500,
+            max_retries: 0,
+            initial_backoff_ms: 10,
+            allow_private_endpoints_for_test: true,
+        },
+        batch_size: 1,
+        enabled: true,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    // Push 8 failed entries (~450 bytes serialized each) so both byte cap and entry cap evict.
+    let payload = "p".repeat(250);
+    for i in 1..=8u64 {
+        let sp = Span {
+            trace_id: TraceId((i as u128).to_be_bytes()),
+            span_id: SpanId(i.to_be_bytes()),
+            name: format!("cap_span_{i}"),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            output_text: payload.clone(),
+            start_ns: 1_760_700_000_000_000_000 + i * 1_000,
+            end_ns: 1_760_700_000_001_000_000 + i * 1_000,
+            ..Default::default()
+        };
+        let rec = CdcRecord::from_span(i, CdcOp::Insert, &sp);
+        let outcome = CdcUnlockedDeliveryOutcome {
+            delivery_id: format!("del-cap-{i}"),
+            sink_id: "cs_cap".into(),
+            tenant_id: String::new(),
+            batch_start_seq: i,
+            batch_end_seq: i,
+            records: vec![rec],
+            delivered: false,
+            attempts: 1,
+            http_status: Some(503),
+            last_error: Some("503".into()),
+        };
+        let _ = mgr.apply_delivery_outcome(outcome);
+    }
+
+    assert!(mgr.dlq().len() <= 4, "DLQ must enforce max_dlq_entries");
+    assert!(
+        mgr.dlq_bytes() <= 2_200,
+        "DLQ must enforce max_dlq_bytes, got {}",
+        mgr.dlq_bytes()
+    );
+    assert!(
+        mgr.dlq_evicted_entries() >= 4,
+        "evicted entry counter must reflect evictions, got {}",
+        mgr.dlq_evicted_entries()
+    );
+    assert_eq!(mgr.dlq_evicted_records(), mgr.dlq_evicted_entries());
+    let sink_st = mgr.get_sink("cs_cap").unwrap();
+    assert_eq!(sink_st.dlq_evicted_entries, mgr.dlq_evicted_entries());
+    assert_eq!(sink_st.dlq_evicted_records, mgr.dlq_evicted_records());
+
+    // A single oversized entry exceeding max_dlq_bytes is not stored and increments eviction counters.
+    let before_evicted = mgr.dlq_evicted_entries();
+    let big_sp = Span {
+        trace_id: TraceId(999u128.to_be_bytes()),
+        span_id: SpanId(999u64.to_be_bytes()),
+        name: "oversized".into(),
+        kind: SpanKind::Llm,
+        output_text: "z".repeat(3_000),
+        start_ns: 1_760_700_001_000_000_000,
+        end_ns: 1_760_700_001_001_000_000,
+        ..Default::default()
+    };
+    let big_rep = mgr
+        .apply_delivery_outcome(CdcUnlockedDeliveryOutcome {
+            delivery_id: "del-cap-oversized".into(),
+            sink_id: "cs_cap".into(),
+            tenant_id: String::new(),
+            batch_start_seq: 99,
+            batch_end_seq: 99,
+            records: vec![CdcRecord::from_span(99, CdcOp::Insert, &big_sp)],
+            delivered: false,
+            attempts: 1,
+            http_status: None,
+            last_error: Some("err".into()),
+        })
+        .unwrap();
+    assert!(!big_rep.dlq_enqueued);
+    assert_eq!(mgr.dlq_evicted_entries(), before_evicted + 1);
+    assert!(mgr.dlq_bytes() <= 2_200);
+
+    // Bounded persistence stays strictly below MAX_STREAMING_STATE_FILE_BYTES and reloads cleanly.
+    mgr.save_to_path_bounded(&path, None).unwrap();
+    let disk_len = std::fs::metadata(&path).unwrap().len() as usize;
+    assert!(disk_len < MAX_STREAMING_STATE_FILE_BYTES);
+    let reloaded = CdcSinkManager::load_from_path(&path, None).unwrap();
+    assert_eq!(reloaded.dlq().len(), mgr.dlq().len());
+    assert_eq!(reloaded.dlq_bytes(), mgr.dlq_bytes());
+    assert_eq!(reloaded.dlq_evicted_entries(), mgr.dlq_evicted_entries());
+    assert_eq!(reloaded.dlq_evicted_records(), mgr.dlq_evicted_records());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cdc_replay_dlq_cancelled_on_shutdown_and_bounded_by_deadline() {
+    let dir = unique_dir("cdc_replay_cancel_deadline");
+    let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+    // Black-hole TCP listener that accepts and never replies.
+    let blackhole = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bh_addr = blackhole.local_addr().unwrap().to_string();
+    blackhole.set_nonblocking(true).unwrap();
+    let bh_stop = Arc::new(AtomicBool::new(false));
+    let bh_flag = bh_stop.clone();
+    let bh_thread = thread::spawn(move || {
+        let mut held = Vec::new();
+        while !bh_flag.load(Ordering::Acquire) {
+            match blackhole.accept() {
+                Ok((stream, _)) => held.push(stream),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(held);
+    });
+
+    db.register_cdc_sink(CdcSinkDef {
+        sink_id: "cs_cancel".into(),
+        tenant_id: String::new(),
+        target: CdcSinkTarget::Webhook {
+            url: format!("http://{bh_addr}/bh"),
+            hmac_secret: None,
+            headers: BTreeMap::new(),
+            secret_headers: BTreeMap::new(),
+            timeout_ms: 5_000,
+            max_retries: 2,
+            initial_backoff_ms: 50,
+            allow_private_endpoints_for_test: true,
+        },
+        batch_size: 1,
+        enabled: true,
+        created_ns: now_unix_nanos(),
+    })
+    .unwrap();
+
+    // Queue 5 spans and flush directly to durable DLQ via immediate worker shutdown (0 network wait).
+    let spans: Vec<Span> = (1..=5u64)
+        .map(|i| Span {
+            trace_id: TraceId((i as u128 + 500).to_be_bytes()),
+            span_id: SpanId(i.to_be_bytes()),
+            name: format!("dlq_cancel_{i}"),
+            kind: SpanKind::Llm,
+            model: "gpt-4o".into(),
+            start_ns: 1_760_800_000_000_000_000 + i * 1_000,
+            end_ns: 1_760_800_000_001_000_000 + i * 1_000,
+            ..Default::default()
+        })
+        .collect();
+    db.ingest_spans(spans).unwrap();
+    let immediate_shutdown = Arc::new(AtomicBool::new(true));
+    let w = db.spawn_cdc_sink_worker(immediate_shutdown);
+    let _ = w.join();
+    assert_eq!(
+        db.cdc_sink_stats()
+            .unwrap()
+            .get("dlq_depth")
+            .and_then(|v| v.as_u64()),
+        Some(5)
+    );
+
+    // 1. Deadline-bounded replay stops promptly with Timeout and leaves all 5 DLQ entries intact.
+    let t0 = Instant::now();
+    let deadline_err = db
+        .replay_cdc_sink_dlq_with_cancel(
+            "cs_cancel",
+            None,
+            Some(Instant::now() + Duration::from_millis(300)),
+        )
+        .expect_err("replay against black-holed target must respect deadline");
+    assert!(
+        matches!(deadline_err, DbError::Timeout(_)),
+        "expected Timeout, got {deadline_err:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "deadline-bounded replay took {:?}; must not block for full timeout_ms",
+        t0.elapsed()
+    );
+    assert_eq!(
+        db.cdc_sink_stats()
+            .unwrap()
+            .get("dlq_depth")
+            .and_then(|v| v.as_u64()),
+        Some(5)
+    );
+
+    // 2. Shutdown cancellation interrupts HTTP replay-dlq immediately and keeps DLQ intact.
+    let db_canceller = db.clone();
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        db_canceller.cancel_cdc_dlq_replays();
+    });
+    let t1 = Instant::now();
+    let cancel_err = db
+        .replay_cdc_sink_dlq_http("cs_cancel")
+        .expect_err("HTTP replay-dlq must cancel promptly on shutdown");
+    let _ = canceller.join();
+    assert!(
+        matches!(cancel_err, DbError::QueryCancelled(_)),
+        "expected QueryCancelled, got {cancel_err:?}"
+    );
+    assert!(
+        t1.elapsed() < Duration::from_secs(2),
+        "cancelled HTTP replay-dlq took {:?}; must exit promptly on shutdown",
+        t1.elapsed()
+    );
+    assert_eq!(
+        db.cdc_sink_stats()
+            .unwrap()
+            .get("dlq_depth")
+            .and_then(|v| v.as_u64()),
+        Some(5)
+    );
+    assert_eq!(
+        db.cdc_sink_stats()
+            .unwrap()
+            .get("dlq_records")
+            .and_then(|v| v.as_u64()),
+        Some(5)
+    );
+
+    bh_stop.store(true, Ordering::Release);
+    let _ = bh_thread.join();
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
