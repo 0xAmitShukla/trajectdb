@@ -16366,7 +16366,6 @@ fn resolve_v190_tenant_filter_inner(
         .filter(|s| !s.is_empty());
 
     if !principal.tenant_scopes.iter().any(|s| s == "*") {
-        let has_principal_rls = principal.tenant_scopes.iter().any(|s| s.starts_with("rls:"));
         let p_tenants = extract_principal_tenant_scopes(principal, oidc_col.as_deref());
         if !p_tenants.is_empty() {
             if let Some(ref rt) = resolved {
@@ -16379,10 +16378,9 @@ fn resolve_v190_tenant_filter_inner(
             }
             return Ok(Some(p_tenants[0].clone()));
         }
-        // Fail closed whenever the caller carries explicit RLS scope claims that do not resolve
-        // to a tenant, or whenever a non-superuser/non-admin caller has no resolved tenant scope
-        // in a multi-tenant deployment (`!principal.unscoped_single_tenant`).
-        if has_principal_rls || (!principal.is_admin && !principal.unscoped_single_tenant) {
+        // Fail closed whenever a non-superuser/non-admin caller has no resolved tenant scope in a
+        // multi-tenant deployment (`!principal.unscoped_single_tenant`).
+        if !principal.is_admin && !principal.unscoped_single_tenant {
             return Err(crate::error::DbError::PermissionDenied(
                 "forbidden: caller lacks an authorized tenant RLS scope in a multi-tenant deployment"
                     .into(),

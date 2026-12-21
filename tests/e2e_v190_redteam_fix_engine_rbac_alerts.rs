@@ -2557,33 +2557,75 @@ fn test_http_e2e_rls_alert_routing_and_isolation() {
     let (st, _) = post_span("key_writer_proj_a", r#"{"project_id":"B"}"#);
     assert_eq!(st, 403, "writer_proj_a writing project_id=B must return 403");
 
-    // Step 7: Mixed-alias roles keep '*'/'spans' authorization on non-alert endpoints while
-    // failing closed on cross-tenant reads and alert endpoints (never allowing a policy-bound
-    // non-superuser admin to read arbitrary tenants).
+    // Step 7: Continuous-alert endpoints fail closed for policy-bound roles whose combined span
+    // policies do not resolve to a tenant (including `can_admin` roles), while non-alert
+    // Merkle/branch endpoints preserve existing `*`/`spans` authorization.
     for tok in ["key_mixed_admin", "key_admin_two_custom"] {
+        let (st, _) = get_history(tok, "");
+        assert_eq!(st, 403, "{tok} reading alert history must return 403");
         let (st, _) = get_history(tok, "?tenant=PROJ_A");
         assert_eq!(st, 403, "{tok} reading PROJ_A alert history must return 403");
         let (st, _) = get_stream(tok, "?tenant=PROJ_A");
         assert_eq!(st, 403, "{tok} reading PROJ_A alert stream must return 403");
-        let (st, _) = http_json(
-            &srv.addr,
-            "GET",
-            "/api/v1/branches?tenant=PROJ_A",
-            Some(tok),
-            None,
-        );
-        assert_eq!(st, 403, "{tok} reading PROJ_A branches must return 403");
-        let (st, _) = http_json(
-            &srv.addr,
-            "POST",
-            "/api/v1/query",
-            Some(tok),
-            Some(r#"{"query":"SHOW BRANCHES TENANT 'PROJ_A'"}"#),
-        );
-        assert_eq!(st, 403, "{tok} SHOW BRANCHES TENANT 'PROJ_A' must return 403");
+        let (st, _) = show_history_sql(tok);
+        assert_eq!(st, 403, "{tok} SQL SHOW ALERT HISTORY must return 403");
     }
+    // `mixed_admin` keeps its `spans` (`account_id='ACC_A'`) scope on non-alert endpoints.
+    let (st, _) = http_json(
+        &srv.addr,
+        "GET",
+        "/api/v1/branches?tenant=PROJ_A",
+        Some("key_mixed_admin"),
+        None,
+    );
+    assert_eq!(st, 403, "mixed_admin reading PROJ_A branches must return 403");
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/query",
+        Some("key_mixed_admin"),
+        Some(r#"{"query":"SHOW BRANCHES TENANT 'PROJ_A'"}"#),
+    );
+    assert_eq!(
+        st, 403,
+        "mixed_admin SHOW BRANCHES TENANT 'PROJ_A' must return 403"
+    );
     let (st, _) = http_json(&srv.addr, "GET", "/api/v1/branches", Some("key_mixed_admin"), None);
     assert_eq!(st, 200, "mixed_admin reading own ACC_A branches must succeed");
+
+    // `admin_two_custom` keeps existing non-alert Merkle/branch compatibility (`can_admin` with
+    // unresolvable `*`/`spans` policies falls through on non-alert callers).
+    let (st, _) = http_json(
+        &srv.addr,
+        "GET",
+        "/api/v1/branches",
+        Some("key_admin_two_custom"),
+        None,
+    );
+    assert_eq!(st, 200, "admin_two_custom GET /api/v1/branches must succeed");
+    let (st, _) = http_json(
+        &srv.addr,
+        "GET",
+        "/api/v1/branches?tenant=PROJ_A",
+        Some("key_admin_two_custom"),
+        None,
+    );
+    assert_eq!(
+        st, 200,
+        "admin_two_custom GET /api/v1/branches?tenant=PROJ_A must preserve non-alert compat"
+    );
+    let (st, _) = http_json(
+        &srv.addr,
+        "POST",
+        "/api/v1/query",
+        Some("key_admin_two_custom"),
+        Some(r#"{"query":"SHOW BRANCHES TENANT 'PROJ_A'"}"#),
+    );
+    assert_eq!(
+        st, 200,
+        "admin_two_custom SHOW BRANCHES TENANT 'PROJ_A' must preserve non-alert compat"
+    );
+
     let (st, _) = http_json(
         &srv.addr,
         "POST",
@@ -2600,8 +2642,21 @@ fn test_http_e2e_rls_alert_routing_and_isolation() {
         Some(r#"{"query":"SHOW BRANCHES TENANT 'PROJ_A'"}"#),
     );
     assert_eq!(st, 403, "mixed_user cross-tenant SHOW BRANCHES must return 403");
+    let (st, _) = show_history_sql("key_mixed_user");
+    assert_eq!(st, 403, "mixed_user SQL SHOW ALERT HISTORY must return 403");
     let (st, _) = get_history("key_admin_obs_a", "?tenant=PROJ_A");
     assert_eq!(st, 403, "admin_obs_a reading PROJ_A alert history must return 403");
+    let (st, _) = http_json(
+        &srv.addr,
+        "GET",
+        "/api/v1/branches?tenant=PROJ_A",
+        Some("key_admin_obs_a"),
+        None,
+    );
+    assert_eq!(
+        st, 200,
+        "admin_obs_a non-alert branches endpoint must preserve `*`/`spans` admin compat"
+    );
 
     srv.stop();
     let _ = fs::remove_dir_all(&dir);

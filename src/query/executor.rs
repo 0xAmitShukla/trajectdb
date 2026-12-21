@@ -12729,10 +12729,14 @@ fn resolve_span_tenant_scope_candidates_inner(
             matches!(p.table_name.as_str(), "*" | "spans")
         };
         if p.role_name.eq_ignore_ascii_case(role_name) && table_matches {
-            policy_pairs.push((p.filter_column.as_str(), p.filter_value.as_str()));
+            let col = p.filter_column.trim();
+            let val = p.filter_value.trim();
+            if !col.is_empty() && !val.is_empty() {
+                policy_pairs.push((col, val));
+            }
         }
     }
-    let has_role_span_policies = !policy_pairs.is_empty();
+    let has_role_alert_policies = include_span_aliases && !policy_pairs.is_empty();
     let scoped_tenants: Vec<(usize, String)> =
         crate::model::span::resolve_rls_scope_tenant_candidates(policy_pairs, oidc_col.as_deref())
             .into_iter()
@@ -12754,10 +12758,12 @@ fn resolve_span_tenant_scope_candidates_inner(
         ));
     }
 
-    // Fail closed whenever the caller is bound by matching span RLS policies that cannot resolve
-    // to a tenant scope (including non-superuser `can_admin` roles), or whenever a non-admin role
-    // lacks a tenant RLS policy in a multi-tenant deployment.
-    if has_role_span_policies || (!role.can_admin && !all_policies.is_empty()) {
+    // For continuous alerts (`include_span_aliases`), fail closed whenever the caller is bound by
+    // non-empty span RLS policies that cannot resolve to a tenant scope (including non-superuser
+    // `can_admin` roles), matching `span_alert_tenant_id` skipping alert evaluation for stamped
+    // spans whose scope resolves to no tenant. For non-alert Merkle/branch callers, preserve
+    // existing authorization (fail closed for non-admin roles in multi-tenant mode).
+    if has_role_alert_policies || (!role.can_admin && !all_policies.is_empty()) {
         return Err(DbError::PermissionDenied(format!(
             "role '{}' lacks an authorized tenant RLS policy in a multi-tenant deployment",
             role.role_name

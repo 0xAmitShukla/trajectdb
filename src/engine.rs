@@ -46412,25 +46412,34 @@ mod tests {
             ));
         }
 
-        // Two-custom-column admin also fails closed on non-alert Merkle scope.
-        assert!(matches!(
+        // Two-custom-column admin preserves existing non-alert Merkle/branch compatibility (no
+        // resolved tenant candidate falls through for `can_admin` roles on non-alert paths), while
+        // failing closed on alert scope above.
+        assert_eq!(
             crate::query::executor::resolve_merkle_tenant_scope_candidates(
                 &db,
                 None,
                 Some("admin_two_custom")
-            ),
-            Err(DbError::PermissionDenied(_))
-        ));
-        assert!(matches!(
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
             crate::query::executor::resolve_merkle_tenant_scope_candidates(
                 &db,
                 Some("B"),
                 Some("admin_two_custom")
-            ),
-            Err(DbError::PermissionDenied(_))
-        ));
+            )
+            .unwrap(),
+            Some(vec!["B".to_string()])
+        );
+        assert!(
+            db.query_as_role("SHOW BRANCHES TENANT 'B'", Some("admin_two_custom"))
+                .is_ok()
+        );
 
-        // Observations-only admin is strictly scoped to OBS_A for alerts (cannot read tenant B).
+        // Observations-only admin is strictly scoped to OBS_A for alerts (cannot read tenant B),
+        // while keeping existing non-alert Merkle compatibility on `*`/`spans`.
         assert_eq!(
             crate::query::executor::resolve_alert_tenant_scope_candidates(
                 &db,
@@ -46448,6 +46457,15 @@ mod tests {
             ),
             Err(DbError::PermissionDenied(_))
         ));
+        assert_eq!(
+            crate::query::executor::resolve_merkle_tenant_scope_candidates(
+                &db,
+                Some("B"),
+                Some("admin_obs_only")
+            )
+            .unwrap(),
+            Some(vec!["B".to_string()])
+        );
 
         // Ingesting a span as mixed_admin stamps both account_id and region -> alert evaluation is
         // skipped rather than routing to spoofed B or ACC_A (matching alert reader refusal).
@@ -46512,6 +46530,204 @@ mod tests {
             .unwrap(),
             Some(vec!["B".to_string()])
         );
+
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alert_fail_closed_preserves_non_alert_merkle_admin_compat() {
+        use crate::query::streaming_alerts::{
+            AlertCondition, AlertRule, AlertSeverity, AlertSinkConfig,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "tdb_alert_merkle_compat_{}_{}",
+            std::process::id(),
+            SpanId::new_random().to_hex()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let db = TrajectDb::open(DbConfig::new(&dir)).unwrap();
+
+        let mk_role = |name: &str, can_admin: bool| RoleDef {
+            role_name: name.into(),
+            is_superuser: false,
+            can_write: true,
+            can_admin,
+            allowed_tables: HashSet::from(["*".into()]),
+            api_key: None,
+            created_ns: now_unix_nanos(),
+        };
+        db.create_role(mk_role("admin_two_custom", true)).unwrap();
+        db.create_role(mk_role("admin_empty_val", true)).unwrap();
+        db.create_role(mk_role("user_empty_val", false)).unwrap();
+
+        db.create_policy(RlsPolicy {
+            policy_name: "p_atc_bar".into(),
+            table_name: "spans".into(),
+            role_name: "admin_two_custom".into(),
+            filter_column: "bar".into(),
+            filter_value: "X".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        db.create_policy(RlsPolicy {
+            policy_name: "p_atc_foo".into(),
+            table_name: "spans".into(),
+            role_name: "admin_two_custom".into(),
+            filter_column: "foo".into(),
+            filter_value: "A".into(),
+            created_ns: now_unix_nanos(),
+        })
+        .unwrap();
+        // Empty `filter_value` policies (accepted by `create_policy`, ignored by both
+        // `canonical_rls_scope_key` and `resolve_rls_scope_tenant_candidates`).
+        for (pname, rname) in [
+            ("p_aev", "admin_empty_val"),
+            ("p_uev", "user_empty_val"),
+        ] {
+            db.create_policy(RlsPolicy {
+                policy_name: pname.into(),
+                table_name: "spans".into(),
+                role_name: rname.into(),
+                filter_column: "tenant_id".into(),
+                filter_value: "".into(),
+                created_ns: now_unix_nanos(),
+            })
+            .unwrap();
+        }
+
+        // Alert rule on tenant B to prove `admin_two_custom` spans do not route to spoofed B.
+        db.streaming_alerts
+            .create_rule(
+                AlertRule::new(
+                    "rule_b",
+                    "B",
+                    "latency_ms",
+                    AlertCondition::CusumDrift {
+                        target_mean: 10.0,
+                        slack_k: 0.0,
+                        threshold_h: 5.0,
+                        reset_on_fire: false,
+                    },
+                    AlertSeverity::Warning,
+                    0,
+                    AlertSinkConfig::SseBroadcast,
+                ),
+                true,
+            )
+            .unwrap();
+
+        // 1. Alert routing + alert readers fail closed for `admin_two_custom`.
+        let mut sp = Span {
+            trace_id: TraceId::new_random(),
+            span_id: SpanId::new_random(),
+            name: "s_atc".into(),
+            start_ns: 1_000,
+            end_ns: 101_000_000,
+            ..Span::default()
+        };
+        sp.attributes
+            .insert("tenant_id".into(), JsonValue::String("B".into()));
+        db.ingest_spans_as_role(vec![sp], Some("admin_two_custom"))
+            .unwrap();
+        assert!(db.streaming_alerts.alert_history(Some("B"), 0, 10).is_empty());
+        assert!(
+            db.streaming_alerts
+                .alert_history(Some("bar=X;foo=A"), 0, 10)
+                .is_empty()
+        );
+        assert!(matches!(
+            crate::query::executor::resolve_alert_tenant_scope_candidates(
+                &db,
+                None,
+                Some("admin_two_custom")
+            ),
+            Err(DbError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            crate::query::executor::resolve_alert_tenant_scope_candidates(
+                &db,
+                Some("B"),
+                Some("admin_two_custom")
+            ),
+            Err(DbError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            db.query_as_role("SHOW ALERT HISTORY", Some("admin_two_custom")),
+            Err(DbError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            db.query_as_role("SHOW ALERT HISTORY TENANT 'B'", Some("admin_two_custom")),
+            Err(DbError::PermissionDenied(_))
+        ));
+
+        // 2. Non-alert Merkle/branch callers remain compatible for both `admin_two_custom` and
+        // `admin_empty_val` (`can_admin` roles whose `*`/`spans` policies yield no tenant).
+        for role in ["admin_two_custom", "admin_empty_val"] {
+            assert_eq!(
+                crate::query::executor::resolve_merkle_tenant_scope_candidates(
+                    &db,
+                    None,
+                    Some(role)
+                )
+                .unwrap(),
+                None,
+                "non-alert Merkle scope without explicit tenant must stay Ok(None) for {role}"
+            );
+            assert_eq!(
+                crate::query::executor::resolve_merkle_tenant_scope_candidates(
+                    &db,
+                    Some("B"),
+                    Some(role)
+                )
+                .unwrap(),
+                Some(vec!["B".to_string()]),
+                "non-alert Merkle scope with explicit tenant must stay Ok(Some([B])) for {role}"
+            );
+            assert!(
+                db.query_as_role("SHOW BRANCHES", Some(role)).is_ok(),
+                "SHOW BRANCHES must succeed for {role}"
+            );
+            assert!(
+                db.query_as_role("SHOW BRANCHES TENANT 'B'", Some(role))
+                    .is_ok(),
+                "SHOW BRANCHES TENANT 'B' must succeed for {role}"
+            );
+            assert!(
+                db.query_as_role("SCAN MERKLE_PII TENANT 'B' LIMIT 5", Some(role))
+                    .is_ok(),
+                "SCAN MERKLE_PII must succeed for {role}"
+            );
+        }
+
+        // 3. Empty `filter_value` policy on `admin_empty_val` does not count as a binding scope
+        // policy (matching `canonical_rls_scope_key` skipping empty values), whereas non-admin
+        // `user_empty_val` still fails closed in multi-tenant mode on both paths.
+        assert_eq!(
+            crate::query::executor::resolve_alert_tenant_scope_candidates(
+                &db,
+                Some("B"),
+                Some("admin_empty_val")
+            )
+            .unwrap(),
+            Some(vec!["B".to_string()])
+        );
+        assert!(matches!(
+            crate::query::executor::resolve_merkle_tenant_scope_candidates(
+                &db,
+                None,
+                Some("user_empty_val")
+            ),
+            Err(DbError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            crate::query::executor::resolve_alert_tenant_scope_candidates(
+                &db,
+                None,
+                Some("user_empty_val")
+            ),
+            Err(DbError::PermissionDenied(_))
+        ));
 
         drop(db);
         let _ = fs::remove_dir_all(&dir);
