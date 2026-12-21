@@ -6354,8 +6354,17 @@ pub(crate) fn execute_statement_inner(
             format,
         } => {
             let allowed_dir = db.copy_allowed_dir()?;
-            let imported_rows = read_copy_file(&path, &allowed_dir, &format)?;
-            let count = db.insert_into_table_in(session_id, &table, imported_rows)?;
+            let count = if format.eq_ignore_ascii_case("PARQUET") {
+                crate::ingest::parquet_copy::copy_parquet_into_table(
+                    db,
+                    &table,
+                    &path,
+                    &allowed_dir,
+                )?
+            } else {
+                let imported_rows = read_copy_file(&path, &allowed_dir, &format)?;
+                db.insert_into_table_in(session_id, &table, imported_rows)?
+            };
             Ok(QueryResult {
                 columns: vec!["table".into(), "format".into(), "rows_imported".into()],
                 rows: vec![vec![

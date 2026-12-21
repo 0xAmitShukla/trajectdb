@@ -4747,6 +4747,19 @@ const WAL_OP_INSERT_BATCH: u8 = 1;
 const WAL_OP_INSERT_BATCH_AEAD: u8 = 2;
 /// Per-column sealed WAL batch frame (no master TDE key; encrypted column values individually sealed under their named KMS key).
 const WAL_OP_INSERT_BATCH_SEALED_COLS: u8 = 3;
+/// WAL segment-commit metadata frame for bulk columnar segment ingest (e.g. `COPY ... FROM ... FORMAT PARQUET`).
+const WAL_OP_COMMIT_SEGMENT: u8 = 4;
+/// Whole-DB TDE AEAD-encrypted WAL segment-commit metadata frame (`TAE2` bound to `table_name` + frame byte offset).
+const WAL_OP_COMMIT_SEGMENT_AEAD: u8 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WalSegmentCommit {
+    seg_id: u64,
+    row_count: u64,
+    start_seq: u64,
+    end_seq: u64,
+    clean_deduped: bool,
+}
 
 /// Auto-flush a table's WAL into a `.ctseg` segment once this many WAL frames
 /// accumulate without hitting `memtable_max_rows`.
@@ -11479,6 +11492,24 @@ impl CustomTableStore {
             let snap_path = root_dir.join(format!("{}.snap", schema.name));
             let wal_path = root_dir.join(format!("{}.wal", schema.name));
 
+            // Replay per-table WAL first so any WAL-committed bulk `.ctseg` segments
+            // whose manifest write did not complete before a crash are recovered
+            // BEFORE `load_table_segments` sweeps unreferenced orphan files (`TRA-40`).
+            // Fail closed on ANY WAL replay error (mid-file corruption, bad opcode, decode error,
+            // crypto error, or I/O error): never quarantine `.wal` or drop acknowledged rows.
+            let (
+                wal_rows,
+                wal_frames,
+                wal_bytes,
+                wal_raft_steps,
+                wal_raft_ops,
+                wal_committed_segs,
+            ) = if path_exists_checked(&wal_path)? {
+                replay_wal_file(&wal_path, &schema.name, &schema, key_ring.as_ref())?
+            } else {
+                (Vec::new(), 0, 0, BTreeMap::new(), Vec::new(), Vec::new())
+            };
+
             let (
                 mut segments,
                 mut next_seg_id,
@@ -11488,7 +11519,12 @@ impl CustomTableStore {
                 mut applied_raft_indices,
                 mut applied_raft_steps,
                 mut applied_op_ids_list,
-            ) = load_table_segments(&table_dir, &schema, key_ring.as_ref())?;
+            ) = load_table_segments_with_wal(
+                &table_dir,
+                &schema,
+                key_ring.as_ref(),
+                &wal_committed_segs,
+            )?;
 
             let mut flushed_through_seq = catalog_flushed_seq.max(manifest_flushed_seq).max(1);
             for seg in &segments {
@@ -11534,14 +11570,6 @@ impl CustomTableStore {
                 remove_file_if_exists(&snap_path)?;
             }
 
-            // Fail closed on ANY WAL replay error (mid-file corruption, bad opcode, decode error,
-            // crypto error, or I/O error): never quarantine `.wal` or drop acknowledged rows (`TRA-40`).
-            let (wal_rows, wal_frames, wal_bytes, wal_raft_steps, wal_raft_ops) =
-                if path_exists_checked(&wal_path)? {
-                    replay_wal_file(&wal_path, &schema.name, &schema, key_ring.as_ref())?
-                } else {
-                    (Vec::new(), 0, 0, BTreeMap::new(), Vec::new())
-                };
             for (sid, (idx, step)) in wal_raft_steps {
                 applied_raft_steps
                     .entry(sid)
@@ -13379,11 +13407,33 @@ impl CustomTableStore {
     /// - Phase 3 briefly re-acquires the write lock to register `CtsegMeta`, preserve
     ///   `clean_deduped = true` for `MergeTree` sorted segments, and persist `manifest.json`.
     /// - Returns the assigned `seg_id`.
+    /// WAL-backed bulk columnar segment ingest: sorts, compresses, fsyncs the `.ctseg` + `.pgm`
+    /// segment, appends a CRC32C-verified `WAL_OP_COMMIT_SEGMENT` frame to `<table_name>.wal`
+    /// with `sync_data()`, and atomically publishes `manifest.json`.
+    pub fn ingest_columnar_segment(
+        &self,
+        table: &str,
+        row_count: usize,
+        columns: Vec<(String, BulkColumnInput)>,
+    ) -> Result<u64> {
+        self.ingest_columnar_segment_inner(table, row_count, columns, true)
+    }
+
     pub fn ingest_columnar_segment_no_wal(
         &self,
         table: &str,
         row_count: usize,
         columns: Vec<(String, BulkColumnInput)>,
+    ) -> Result<u64> {
+        self.ingest_columnar_segment_inner(table, row_count, columns, false)
+    }
+
+    fn ingest_columnar_segment_inner(
+        &self,
+        table: &str,
+        row_count: usize,
+        columns: Vec<(String, BulkColumnInput)>,
+        write_wal: bool,
     ) -> Result<u64> {
         if row_count == 0 {
             return Err(DbError::InvalidArgument(
@@ -14077,6 +14127,30 @@ impl CustomTableStore {
         let mut active_seg_ids: Vec<u64> = state.segments.iter().map(|s| s.seg_id).collect();
         active_seg_ids.push(seg_id);
         active_seg_ids.sort_unstable();
+        if write_wal {
+            let wal_commit = WalSegmentCommit {
+                seg_id,
+                row_count: row_count as u64,
+                start_seq,
+                end_seq,
+                clean_deduped: new_clean_deduped,
+            };
+            match append_wal_segment_commit(
+                &self.wal_path(&actual_table),
+                &state.schema.name,
+                &wal_commit,
+                kr.as_ref(),
+            ) {
+                Ok(wal_written) => {
+                    state.wal_frames = state.wal_frames.saturating_add(1);
+                    state.wal_bytes = state.wal_bytes.saturating_add(wal_written);
+                }
+                Err(err) => {
+                    remove_ctseg_and_sidecars(&seg_path);
+                    return Err(err);
+                }
+            }
+        }
         let new_manifest = TableManifest {
             active_seg_ids,
             next_seg_id: state.next_seg_id,
@@ -14089,7 +14163,9 @@ impl CustomTableStore {
         if let Err(err) =
             write_table_manifest(&table_dir, &state.schema.name, &new_manifest, kr.as_ref())
         {
-            remove_ctseg_and_sidecars(&seg_path);
+            if !write_wal {
+                remove_ctseg_and_sidecars(&seg_path);
+            }
             return Err(err);
         }
         state.segments.push(meta);
@@ -31266,10 +31342,30 @@ fn open_local_segment_metas(
 }
 
 #[allow(clippy::type_complexity)]
+#[allow(dead_code, clippy::type_complexity)]
 fn load_table_segments(
     table_dir: &Path,
     schema: &CustomTableSchema,
     key_ring: Option<&KeyRing>,
+) -> Result<(
+    Vec<CtsegMeta>,
+    u64,
+    u64,
+    bool,
+    Vec<String>,
+    BTreeMap<u32, u64>,
+    BTreeMap<u32, (u64, u32)>,
+    Vec<(String, usize)>,
+)> {
+    load_table_segments_with_wal(table_dir, schema, key_ring, &[])
+}
+
+#[allow(clippy::type_complexity)]
+fn load_table_segments_with_wal(
+    table_dir: &Path,
+    schema: &CustomTableSchema,
+    key_ring: Option<&KeyRing>,
+    wal_committed_segs: &[WalSegmentCommit],
 ) -> Result<(
     Vec<CtsegMeta>,
     u64,
@@ -31330,9 +31426,25 @@ fn load_table_segments(
         applied_raft_indices = m.applied_raft_indices;
         applied_raft_steps = m.applied_raft_steps;
         applied_op_ids = m.applied_op_ids;
-        let active_set: HashSet<u64> = m.active_seg_ids.iter().copied().collect();
-        let seg_paths: Vec<(u64, PathBuf)> = m
-            .active_seg_ids
+        let mut active_seg_ids = m.active_seg_ids;
+        let mut active_set: HashSet<u64> = active_seg_ids.iter().copied().collect();
+        let mut recovered_from_wal = false;
+        for c in wal_committed_segs {
+            if !active_set.contains(&c.seg_id)
+                && path_exists_checked(&ctseg_path_in(table_dir, c.seg_id))?
+            {
+                active_set.insert(c.seg_id);
+                active_seg_ids.push(c.seg_id);
+                max_seg_id = max_seg_id.max(c.seg_id);
+                flushed_seq = flushed_seq.max(c.end_seq);
+                clean_deduped = clean_deduped && c.clean_deduped;
+                recovered_from_wal = true;
+            }
+        }
+        if recovered_from_wal {
+            active_seg_ids.sort_unstable();
+        }
+        let seg_paths: Vec<(u64, PathBuf)> = active_seg_ids
             .iter()
             .map(|&seg_id| (seg_id, ctseg_path_in(table_dir, seg_id)))
             .collect();
@@ -31352,6 +31464,18 @@ fn load_table_segments(
             flushed_seq = flushed_seq.max(meta.next_write_seq);
         }
         segments.extend(metas);
+        if recovered_from_wal {
+            let recovered_manifest = TableManifest {
+                active_seg_ids,
+                next_seg_id: max_seg_id.saturating_add(1).max(1),
+                flushed_through_seq: flushed_seq,
+                clean_deduped,
+                applied_raft_indices: applied_raft_indices.clone(),
+                applied_raft_steps: applied_raft_steps.clone(),
+                applied_op_ids: applied_op_ids.clone(),
+            };
+            write_table_manifest(table_dir, table_name, &recovered_manifest, key_ring)?;
+        }
         // Runs only after every listed segment opened, so a failed open never deletes files.
         // Clean up any unreferenced orphan `.ctseg` / `.pgm` / `.ctidx` left by a crash after manifest rename,
         // and surface any previously quarantined `.corrupt.` files in this table directory.
@@ -98368,6 +98492,16 @@ fn check_wal_file_integrity(
                     };
                 }
             }
+        } else if matches!(op, WAL_OP_COMMIT_SEGMENT | WAL_OP_COMMIT_SEGMENT_AEAD) {
+            if let Err(err) = decode_wal_segment_commit(op, payload, frame_start, table, key_ring) {
+                return TableCheckPartReport {
+                    part_name,
+                    passed: false,
+                    rows,
+                    bytes: file_len,
+                    message: format!("WAL segment-commit frame {frames} decode/decrypt failed: {err}"),
+                };
+            }
         }
         pos += payload_len;
         frames += 1;
@@ -98859,7 +98993,7 @@ fn has_later_valid_wal_frame(raw: &[u8], start: usize) -> bool {
     }
     for pos in start..file_len.saturating_sub(9) {
         let op = raw[pos];
-        if !matches!(op, 1..=3) {
+        if !matches!(op, 1..=5) {
             continue;
         }
         let len =
@@ -98878,7 +99012,8 @@ fn has_later_valid_wal_frame(raw: &[u8], start: usize) -> bool {
         let payload = &raw[pos + 9..end];
         let format_ok = match op {
             1 | 3 => payload.first() == Some(&b'[') && payload.last() == Some(&b']'),
-            2 => is_aead_envelope(payload),
+            4 => payload.first() == Some(&b'{') && payload.last() == Some(&b'}'),
+            2 | 5 => is_aead_envelope(payload),
             _ => false,
         };
         if format_ok && crc32c(payload) == expected_crc {
@@ -98886,6 +99021,128 @@ fn has_later_valid_wal_frame(raw: &[u8], start: usize) -> bool {
         }
     }
     false
+}
+
+fn append_wal_segment_commit(
+    path: &Path,
+    table_name: &str,
+    commit: &WalSegmentCommit,
+    key_ring: Option<&KeyRing>,
+) -> Result<u64> {
+    if !path.exists() {
+        init_wal_file(path)?;
+    }
+    let raw_payload = format!(
+        r#"{{"seg_id":{},"row_count":{},"start_seq":{},"end_seq":{},"clean_deduped":{}}}"#,
+        commit.seg_id,
+        commit.row_count,
+        commit.start_seq,
+        commit.end_seq,
+        commit.clean_deduped
+    )
+    .into_bytes();
+
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    let start_offset = f.seek(SeekFrom::End(0))?;
+
+    let has_master = key_ring.is_some_and(|kr| kr.has_master_key());
+    let (op, payload) = if has_master {
+        let kr = key_ring.unwrap();
+        let aad = wal_master_aad(table_name, start_offset);
+        let sealed = kr.encrypt(&aad, &raw_payload)?;
+        (WAL_OP_COMMIT_SEGMENT_AEAD, sealed)
+    } else {
+        (WAL_OP_COMMIT_SEGMENT, raw_payload)
+    };
+
+    let payload_len: u32 = payload
+        .len()
+        .try_into()
+        .map_err(|_| DbError::PayloadTooLarge("WAL segment commit exceeds u32 length".into()))?;
+    let checksum = crc32c(&payload);
+
+    let mut frame = Vec::with_capacity(1 + 4 + 4 + payload.len());
+    frame.push(op);
+    frame.extend_from_slice(&payload_len.to_le_bytes());
+    frame.extend_from_slice(&checksum.to_le_bytes());
+    frame.extend_from_slice(&payload);
+
+    if let Err(err) = f.write_all(&frame).and_then(|()| f.sync_data()) {
+        let _ = f.set_len(start_offset);
+        let _ = f.sync_data();
+        return Err(DbError::Io(err));
+    }
+    Ok(frame.len() as u64)
+}
+
+fn decode_wal_segment_commit(
+    op: u8,
+    payload: &[u8],
+    frame_offset: u64,
+    table_name: &str,
+    key_ring: Option<&KeyRing>,
+) -> Result<WalSegmentCommit> {
+    let has_master = key_ring.is_some_and(|k| k.has_master_key());
+    let decrypted_owned: Vec<u8>;
+    let json_bytes: &[u8] = match op {
+        WAL_OP_COMMIT_SEGMENT => {
+            if has_master {
+                return Err(DbError::Corruption(format!(
+                    "plaintext WAL segment-commit frame (op=4) rejected for table '{table_name}' under active TDE"
+                )));
+            }
+            payload
+        }
+        WAL_OP_COMMIT_SEGMENT_AEAD => {
+            let kr = key_ring.filter(|k| k.has_master_key()).ok_or_else(|| {
+                DbError::PermissionDenied(format!(
+                    "encrypted WAL segment-commit for table '{table_name}' requires database master KMS KeyRing"
+                ))
+            })?;
+            let aad = wal_master_aad(table_name, frame_offset);
+            decrypted_owned = kr.decrypt(&aad, payload)?;
+            &decrypted_owned
+        }
+        other => {
+            return Err(DbError::Corruption(format!(
+                "unsupported WAL segment-commit opcode {other}"
+            )));
+        }
+    };
+    let text = std::str::from_utf8(json_bytes).map_err(|e| DbError::Corruption(e.to_string()))?;
+    let parsed = json::parse(text)?;
+    let seg_id = parsed
+        .get("seg_id")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| DbError::Corruption("WAL segment-commit missing seg_id".into()))?;
+    let row_count = parsed
+        .get("row_count")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| DbError::Corruption("WAL segment-commit missing row_count".into()))?;
+    let start_seq = parsed
+        .get("start_seq")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| DbError::Corruption("WAL segment-commit missing start_seq".into()))?;
+    let end_seq = parsed
+        .get("end_seq")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| DbError::Corruption("WAL segment-commit missing end_seq".into()))?;
+    let clean_deduped = parsed
+        .get("clean_deduped")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(WalSegmentCommit {
+        seg_id,
+        row_count,
+        start_seq,
+        end_seq,
+        clean_deduped,
+    })
 }
 
 #[cfg(test)]
@@ -98986,6 +99243,7 @@ fn replay_wal_file(
     u64,
     BTreeMap<u32, (u64, u32)>,
     Vec<(String, usize)>,
+    Vec<WalSegmentCommit>,
 )> {
     let raw = fs::read(path)?;
     let file_len = raw.len();
@@ -98995,7 +99253,14 @@ fn replay_wal_file(
             path.display()
         );
         init_wal_file(path)?;
-        return Ok((Vec::new(), 0, WAL_HEADER_LEN as u64, BTreeMap::new(), Vec::new()));
+        return Ok((
+            Vec::new(),
+            0,
+            WAL_HEADER_LEN as u64,
+            BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+        ));
     }
     if file_len < WAL_HEADER_LEN {
         if raw.iter().all(|&b| b == 0) {
@@ -99004,7 +99269,14 @@ fn replay_wal_file(
                 path.display()
             );
             init_wal_file(path)?;
-            return Ok((Vec::new(), 0, WAL_HEADER_LEN as u64, BTreeMap::new(), Vec::new()));
+            return Ok((
+                Vec::new(),
+                0,
+                WAL_HEADER_LEN as u64,
+                BTreeMap::new(),
+                Vec::new(),
+                Vec::new(),
+            ));
         }
         return Err(DbError::Corruption(format!(
             "custom table WAL '{}' has truncated/corrupt header ({file_len} < {WAL_HEADER_LEN} bytes)",
@@ -99029,6 +99301,7 @@ fn replay_wal_file(
     let mut valid_offset = WAL_HEADER_LEN;
     let mut raft_steps: BTreeMap<u32, (u64, u32)> = BTreeMap::new();
     let mut raft_ops: Vec<(String, usize)> = Vec::new();
+    let mut committed_segs: Vec<WalSegmentCommit> = Vec::new();
 
     while valid_offset < file_len {
         let rem = &raw[valid_offset..];
@@ -99057,7 +99330,7 @@ fn replay_wal_file(
             .and_then(|v| v.checked_add(payload_len));
 
         if frame_end_opt.is_none_or(|end| end > file_len) {
-            let looks_like_torn_tail = matches!(op, 1..=3)
+            let looks_like_torn_tail = matches!(op, 1..=5)
                 && payload_len > 0
                 && payload_len <= MAX_CUSTOM_WAL_FRAME_PAYLOAD_BYTES
                 && !has_later_valid_wal_frame(&raw, valid_offset + 1);
@@ -99084,7 +99357,7 @@ fn replay_wal_file(
             // A damaged length can swallow the remaining frames and land
             // exactly on EOF, reaching the CRC branch instead of the overrun check.
             if frame_end == file_len
-                && matches!(op, 1..=3)
+                && matches!(op, 1..=5)
                 && !has_later_valid_wal_frame(&raw, valid_offset + 1)
             {
                 truncate_custom_wal_tail(
@@ -99099,33 +99372,51 @@ fn replay_wal_file(
                 path.display()
             )));
         }
-        let (decoded, frame_raft, frame_op) = decode_wal_frame_rows(
-            op,
-            payload,
-            valid_offset as u64,
-            table_name,
-            schema,
-            key_ring,
-        )?;
-        rows.extend(decoded);
-        if let Some((sid, ridx, step)) = frame_raft {
-            raft_steps
-                .entry(sid)
-                .and_modify(|v| {
-                    if (ridx, step) > *v {
-                        *v = (ridx, step);
-                    }
-                })
-                .or_insert((ridx, step));
-        }
-        if let Some(op_info) = frame_op {
-            raft_ops.push(op_info);
+        if matches!(op, WAL_OP_COMMIT_SEGMENT | WAL_OP_COMMIT_SEGMENT_AEAD) {
+            let commit = decode_wal_segment_commit(
+                op,
+                payload,
+                valid_offset as u64,
+                table_name,
+                key_ring,
+            )?;
+            committed_segs.push(commit);
+        } else {
+            let (decoded, frame_raft, frame_op) = decode_wal_frame_rows(
+                op,
+                payload,
+                valid_offset as u64,
+                table_name,
+                schema,
+                key_ring,
+            )?;
+            rows.extend(decoded);
+            if let Some((sid, ridx, step)) = frame_raft {
+                raft_steps
+                    .entry(sid)
+                    .and_modify(|v| {
+                        if (ridx, step) > *v {
+                            *v = (ridx, step);
+                        }
+                    })
+                    .or_insert((ridx, step));
+            }
+            if let Some(op_info) = frame_op {
+                raft_ops.push(op_info);
+            }
         }
         valid_offset = frame_end;
         frames += 1;
     }
 
-    Ok((rows, frames, valid_offset as u64, raft_steps, raft_ops))
+    Ok((
+        rows,
+        frames,
+        valid_offset as u64,
+        raft_steps,
+        raft_ops,
+        committed_segs,
+    ))
 }
 
 fn remove_dir_if_exists(path: &Path) -> Result<()> {
@@ -109501,7 +109792,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let (_, _, _, wal_steps, _) =
+        let (_, _, _, wal_steps, _, _) =
             replay_wal_file(&wal_path, "old_wal", &schema("old_wal"), None).unwrap();
         assert_eq!(
             wal_steps.get(&0),
