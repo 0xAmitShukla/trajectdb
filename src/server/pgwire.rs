@@ -9711,9 +9711,19 @@ fn infer_result_column_types_with_schema(
                 .iter()
                 .filter_map(|r| r.get(ci))
                 .find(|v| !matches!(v, JsonValue::Null));
+            let values_compatible = |oid: u32| -> bool {
+                if oid == OID_INT8 {
+                    rows.iter()
+                        .filter_map(|r| r.get(ci))
+                        .filter(|v| !matches!(v, JsonValue::Null))
+                        .all(|v| pg_value_compatible_with_oid(v, oid))
+                } else {
+                    first_non_null.is_none_or(|v| pg_value_compatible_with_oid(v, oid))
+                }
+            };
             if let Some((soid, is_known)) = schema_info
                 && is_known
-                && first_non_null.is_none_or(|v| pg_value_compatible_with_oid(v, soid.oid))
+                && values_compatible(soid.oid)
             {
                 return soid;
             }
@@ -10441,12 +10451,12 @@ fn describe_statement_columns_detailed(
         it == "*" || it.ends_with(".*")
     });
     if projections.is_empty() || (join_star.is_none() && has_star) {
-        if let Some(select) = parse_select_with_null_params(trimmed) {
+        if let Some((select, used_null_params)) = parse_select_with_null_params_detailed(trimmed) {
             has_join |= !select.joins.is_empty();
             if join_star.is_none() && has_star && expand_join_star {
                 join_star = describe_join_star_columns(db, &select, &catalog_access);
             }
-            if projections.is_empty() {
+            if projections.is_empty() && used_null_params {
                 projections = select.projections;
             }
         } else if has_star && count_sql_placeholders(trimmed).is_ok_and(|count| count > 0) {
@@ -10664,15 +10674,20 @@ fn describe_statement_columns_detailed(
 /// so when that does not parse, every placeholder is replaced by `1` instead. Returns `None`
 /// for a statement without placeholders, which the caller has already parsed as written, and
 /// for a statement that parses with neither substitution.
-fn parse_select_with_null_params(sql: &str) -> Option<crate::query::ast::SelectStmt> {
+fn parse_select_with_null_params_detailed(sql: &str) -> Option<(crate::query::ast::SelectStmt, bool)> {
     let count = count_sql_placeholders(sql).ok().filter(|count| *count > 0)?;
-    ["NULL", "1"].into_iter().find_map(|value| {
+    [("NULL", true), ("1", false)].into_iter().find_map(|(value, is_null)| {
         let bound = substitute_pg_params(sql, &vec![value.to_string(); count]).ok()?;
         match crate::query::parser::parse_query(&bound) {
-            Ok(crate::query::ast::Statement::Select(select)) => Some(select),
+            Ok(crate::query::ast::Statement::Select(select)) => Some((select, is_null)),
             _ => None,
         }
     })
+}
+
+#[cfg(test)]
+fn parse_select_with_null_params(sql: &str) -> Option<crate::query::ast::SelectStmt> {
+    parse_select_with_null_params_detailed(sql).map(|(select, _)| select)
 }
 
 /// Whether the text of a statement joins tables: a top-level `JOIN` after the outer `FROM`, or
@@ -12474,4 +12489,96 @@ fn pgwire_bound_negative_numeric_parses_in_execute_settings_and_rollout_forest()
         },
         other => panic!("expected SELECT, got {other:?}"),
     }
+}
+
+#[test]
+fn describe_limit_placeholder_does_not_type_select_param_as_int8() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pgwire_limit_param_desc_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = Arc::new(crate::engine::TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap());
+    db.query("CREATE TABLE t (id Int64, qty Int64, price Decimal(10, 2))")
+        .unwrap();
+
+    let (_, types_v, _) =
+        describe_statement_columns_detailed(&db, "SELECT $1 AS v FROM t LIMIT $2", None, false, None)
+            .expect("describe SELECT $1 LIMIT $2");
+    assert_eq!(types_v.len(), 1);
+    assert_eq!(
+        types_v[0].oid, OID_TEXT,
+        "1-substituted LIMIT fallback must not type SELECT $1 as INT8"
+    );
+
+    let (_, types_mul, _) = describe_statement_columns_detailed(
+        &db,
+        "SELECT qty * $1 FROM t ORDER BY id LIMIT $2",
+        None,
+        false,
+        None,
+    )
+    .expect("describe SELECT qty * $1 LIMIT $2");
+    assert_eq!(types_mul.len(), 1);
+    assert_eq!(
+        types_mul[0].oid, OID_TEXT,
+        "1-substituted LIMIT fallback must not type SELECT qty * $1 as INT8"
+    );
+
+    let (_, types_where, _) = describe_statement_columns_detailed(
+        &db,
+        "SELECT price * qty FROM t WHERE id = $1",
+        None,
+        false,
+        None,
+    )
+    .expect("describe SELECT price * qty WHERE id = $1");
+    assert_eq!(types_where.len(), 1);
+    assert_eq!(
+        types_where[0].oid, OID_NUMERIC,
+        "NULL-substituted WHERE $1 parse must still type Decimal * Int64 as NUMERIC"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn infer_result_types_checks_all_rows_for_int8_float_compatibility() {
+    let dir = std::env::temp_dir().join(format!(
+        "tdb_pgwire_int8_all_rows_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = Arc::new(crate::engine::TrajectDb::open(crate::engine::DbConfig::new(&dir)).unwrap());
+    db.query("CREATE TABLE t (price Float64)").unwrap();
+
+    let sql = "SELECT price * 100::BIGINT FROM t";
+    let cols = vec!["price * 100".to_string()];
+
+    let mixed_rows = vec![
+        vec![crate::codec::json::JsonValue::Float(1200.0)],
+        vec![crate::codec::json::JsonValue::Float(1234.5)],
+    ];
+    let mixed_types = infer_result_column_types_with_schema(&db, sql, None, &cols, &mixed_rows);
+    assert_eq!(
+        mixed_types[0].oid, OID_FLOAT8,
+        "non-integral float in a later row must fall back from INT8 to FLOAT8"
+    );
+
+    let integral_rows = vec![
+        vec![crate::codec::json::JsonValue::Float(1200.0)],
+        vec![crate::codec::json::JsonValue::Float(1300.0)],
+    ];
+    let integral_types =
+        infer_result_column_types_with_schema(&db, sql, None, &cols, &integral_rows);
+    assert_eq!(
+        integral_types[0].oid, OID_INT8,
+        "all-integral float rows within Int64 range should keep INT8"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
