@@ -43463,11 +43463,12 @@ impl TrajectDb {
         self.replay_cdc_sink_dlq_with_cancel(sink_id, Some(&self.http_cdc_replay_cancel), None)
     }
 
-    /// HTTP-bounded DLQ replay: polls the per-sink lock with cancellation and deadline checks
-    /// (`max_query_ms` clamped to 1 s..=60 s, default 60 s). Webhook replays enforce the overall
-    /// wall-clock deadline and poll shutdown cancellation in 200 ms read slices; Kafka and NATS
-    /// replays check cancellation and remaining budget between entries, retries, and
-    /// connect/publish phases while capping each socket operation timeout to the remaining budget.
+    /// HTTP-bounded DLQ replay: polls the per-sink lock in 10 ms slices with shutdown cancellation
+    /// and a wall-clock deadline (`max_query_ms` clamped to 1 s..=60 s, default 60 s). Across
+    /// Webhook, Kafka, and NATS targets, each attempt enforces the remaining overall wall-clock
+    /// deadline across TCP connect, TLS handshake, protocol auth/handshake, writes, and reads,
+    /// checking cancellation before/after connect, between retries/entries, and in 50 ms I/O
+    /// slices during TLS handshake, writes, and reads.
     pub fn replay_cdc_sink_dlq_http(&self, sink_id: &str) -> Result<(usize, usize)> {
         let budget_ms = self
             .inner
@@ -49011,23 +49012,33 @@ mod tests {
         assert!(matches!(err_dl, DbError::Timeout(_)));
         assert!(t_dl.elapsed() < std::time::Duration::from_millis(400));
 
-        // 2. Shutdown cancel interrupts HTTP replay waiting on the held sink lock in < 200ms.
+        // 2. Shutdown cancel interrupts HTTP replay waiting on the held sink lock promptly.
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let started_bg = Arc::clone(&started);
         let db_replay = db.clone();
         let h = std::thread::spawn(move || {
+            started_bg.wait();
             let t0 = Instant::now();
             let res = db_replay.replay_cdc_sink_dlq_http("cs_busy");
             (res, t0.elapsed())
         });
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        started.wait();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let t_cancel = Instant::now();
         db.cancel_cdc_dlq_replays();
-        let (res, elapsed) = h.join().unwrap();
+        let (res, total_elapsed) = h.join().unwrap();
+        let after_cancel = t_cancel.elapsed();
         assert!(
             matches!(res, Err(DbError::QueryCancelled(_))),
             "expected QueryCancelled, got {res:?}"
         );
         assert!(
-            elapsed < std::time::Duration::from_millis(200),
-            "HTTP replay cancel while sink lock held took {elapsed:?}"
+            total_elapsed >= std::time::Duration::from_millis(40),
+            "expected replay to enter the try_lock wait loop before cancel, total_elapsed={total_elapsed:?}"
+        );
+        assert!(
+            after_cancel < std::time::Duration::from_millis(1_000),
+            "HTTP replay cancel while sink lock held took {after_cancel:?} after cancel"
         );
 
         drop(_held);

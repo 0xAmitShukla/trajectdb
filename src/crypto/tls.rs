@@ -10,6 +10,7 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
@@ -674,45 +675,132 @@ impl TlsClientConfig {
     pub fn connect_with_deadline(
         &self,
         server_name: &str,
-        mut stream: TcpStream,
+        stream: TcpStream,
         deadline: Instant,
     ) -> Result<MaybeTlsStream> {
+        self.connect_with_deadline_cancel(server_name, stream, deadline, None)
+    }
+
+    /// Upgrade an outbound `TcpStream` to TLS 1.3 / mTLS enforcing one overall handshake deadline
+    /// and polling optional `cancel` in [`STREAM_CANCEL_POLL_SLICE`] (50 ms) slices.
+    pub fn connect_with_deadline_cancel(
+        &self,
+        server_name: &str,
+        mut stream: TcpStream,
+        deadline: Instant,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<MaybeTlsStream> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(DbError::QueryCancelled(
+                "TLS client handshake cancelled".into(),
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(DbError::Timeout(
+                "TLS client handshake deadline exceeded".into(),
+            ));
+        }
         let sn = ServerName::try_from(server_name.to_string()).map_err(|e| {
             DbError::InvalidArgument(format!("invalid TLS server name '{server_name}': {e}"))
         })?;
         let mut conn = ClientConnection::new(self.inner.clone(), sn)
             .map_err(|e| DbError::Http(format!("TLS client init failed: {e}")))?;
         while conn.is_handshaking() {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(DbError::Http("TLS client handshake deadline exceeded".into()));
-            }
-            let rem = (deadline - now).max(Duration::from_millis(1));
-            let _ = stream.set_read_timeout(Some(rem));
-            let _ = stream.set_write_timeout(Some(rem));
+            let slice = match next_io_slice(
+                Some(deadline),
+                cancel,
+                "TLS client handshake deadline exceeded",
+                "TLS client handshake cancelled",
+            ) {
+                Ok(Some(dur)) => dur,
+                Ok(None) => Duration::from_millis(1),
+                Err(e) => {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(1)));
+                    return Err(e);
+                }
+            };
+            let _ = stream.set_read_timeout(Some(slice));
+            let _ = stream.set_write_timeout(Some(slice));
             if conn.wants_write() {
-                conn.write_tls(&mut stream)
-                    .map_err(|e| DbError::Http(format!("TLS client handshake write failed: {e}")))?;
+                match conn.write_tls(&mut stream) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(DbError::Http(format!(
+                            "TLS client handshake write failed: {e}"
+                        )));
+                    }
+                }
             }
             if conn.wants_read() {
-                let n = conn
-                    .read_tls(&mut stream)
-                    .map_err(|e| DbError::Http(format!("TLS client handshake read failed: {e}")))?;
-                if n == 0 {
-                    return Err(DbError::Http("TLS client handshake unexpected EOF".into()));
+                match conn.read_tls(&mut stream) {
+                    Ok(0) => {
+                        return Err(DbError::Http(
+                            "TLS client handshake unexpected EOF".into(),
+                        ));
+                    }
+                    Ok(_) => {
+                        conn.process_new_packets().map_err(|e| {
+                            DbError::Http(format!("TLS client handshake alert/error: {e}"))
+                        })?;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(DbError::Http(format!(
+                            "TLS client handshake read failed: {e}"
+                        )));
+                    }
                 }
-                conn.process_new_packets()
-                    .map_err(|e| DbError::Http(format!("TLS client handshake alert/error: {e}")))?;
             }
         }
         while conn.wants_write() {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(DbError::Http("TLS client handshake flush deadline exceeded".into()));
+            let slice = match next_io_slice(
+                Some(deadline),
+                cancel,
+                "TLS client handshake flush deadline exceeded",
+                "TLS client handshake cancelled",
+            ) {
+                Ok(Some(dur)) => dur,
+                Ok(None) => Duration::from_millis(1),
+                Err(e) => {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(1)));
+                    return Err(e);
+                }
+            };
+            let _ = stream.set_write_timeout(Some(slice));
+            match conn.write_tls(&mut stream) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(DbError::Http(format!(
+                        "TLS client handshake final flush failed: {e}"
+                    )));
+                }
             }
-            let _ = stream.set_write_timeout(Some((deadline - now).max(Duration::from_millis(1))));
-            conn.write_tls(&mut stream)
-                .map_err(|e| DbError::Http(format!("TLS client handshake final flush failed: {e}")))?;
         }
         Ok(MaybeTlsStream::TlsClient(TlsClientGuard(Box::new(
             rustls::StreamOwned::new(conn, stream),
@@ -1119,6 +1207,37 @@ impl Drop for TlsClientGuard {
     }
 }
 
+/// Maximum per-syscall socket timeout slice when polling a cancellation flag (50 ms).
+pub const STREAM_CANCEL_POLL_SLICE: Duration = Duration::from_millis(50);
+
+fn next_io_slice(
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    timeout_msg: &str,
+    cancel_msg: &str,
+) -> Result<Option<Duration>> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(DbError::QueryCancelled(cancel_msg.to_string()));
+    }
+    match deadline {
+        Some(dl) => {
+            let Some(rem) = dl
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(DbError::Timeout(timeout_msg.to_string()));
+            };
+            let slice = if cancel.is_some() {
+                rem.min(STREAM_CANCEL_POLL_SLICE)
+            } else {
+                rem
+            };
+            Ok(Some(slice.max(Duration::from_millis(1))))
+        }
+        None => Ok(cancel.map(|_| STREAM_CANCEL_POLL_SLICE)),
+    }
+}
+
 /// Unified stream abstraction supporting plaintext TCP or live TLS 1.3 / mTLS transparently.
 pub enum MaybeTlsStream {
     Plain(TcpStream),
@@ -1293,6 +1412,355 @@ impl MaybeTlsStream {
         } else {
             None
         }
+    }
+
+    /// Write `buf` completely while enforcing one overall wall-clock `deadline` (recomputing the
+    /// remaining budget before every syscall so a slow-reading peer cannot restart the timeout)
+    /// and polling optional `cancel` in [`STREAM_CANCEL_POLL_SLICE`] (50 ms) slices.
+    pub fn write_all_with_deadline_cancel(
+        &mut self,
+        buf: &[u8],
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        if buf.is_empty() {
+            let _ = next_io_slice(
+                deadline,
+                cancel,
+                "stream write deadline exceeded",
+                "stream write cancelled",
+            )?;
+            return Ok(());
+        }
+        match self {
+            Self::Plain(sock) => {
+                let mut written = 0usize;
+                while written < buf.len() {
+                    let slice = match next_io_slice(
+                        deadline,
+                        cancel,
+                        "stream write deadline exceeded",
+                        "stream write cancelled",
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = sock.set_write_timeout(Some(Duration::from_millis(1)));
+                            return Err(e);
+                        }
+                    };
+                    if let Some(dur) = slice {
+                        let _ = sock.set_write_timeout(Some(dur));
+                    }
+                    match sock.write(&buf[written..]) {
+                        Ok(0) => {
+                            return Err(DbError::Io(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "failed to write whole buffer",
+                            )));
+                        }
+                        Ok(n) => written += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) && (cancel.is_some() || deadline.is_some()) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(DbError::Io(e)),
+                    }
+                }
+                Ok(())
+            }
+            Self::TlsClient(g) => {
+                let mut written = 0usize;
+                while written < buf.len() {
+                    while g.0.conn.wants_write() {
+                        let slice = match next_io_slice(
+                            deadline,
+                            cancel,
+                            "stream write deadline exceeded",
+                            "stream write cancelled",
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = g.0.sock.set_write_timeout(Some(Duration::from_millis(1)));
+                                return Err(e);
+                            }
+                        };
+                        if let Some(dur) = slice {
+                            let _ = g.0.sock.set_write_timeout(Some(dur));
+                        }
+                        match g.0.conn.write_tls(&mut g.0.sock) {
+                            Ok(0) => {
+                                return Err(DbError::Io(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "failed to write TLS ciphertext",
+                                )));
+                            }
+                            Ok(_) => {}
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                ) && (cancel.is_some() || deadline.is_some()) =>
+                            {
+                                continue;
+                            }
+                            Err(e) => return Err(DbError::Io(e)),
+                        }
+                    }
+                    let _ = next_io_slice(
+                        deadline,
+                        cancel,
+                        "stream write deadline exceeded",
+                        "stream write cancelled",
+                    )?;
+                    let end = (written + 16_384).min(buf.len());
+                    let n = g.0.conn.writer().write(&buf[written..end])?;
+                    if n == 0 {
+                        return Err(DbError::Io(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "failed to buffer TLS plaintext",
+                        )));
+                    }
+                    written += n;
+                }
+                self.flush_with_deadline_cancel(deadline, cancel)
+            }
+            Self::TlsServer(g) => {
+                let mut written = 0usize;
+                while written < buf.len() {
+                    while g.0.conn.wants_write() {
+                        let slice = match next_io_slice(
+                            deadline,
+                            cancel,
+                            "stream write deadline exceeded",
+                            "stream write cancelled",
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = g.0.sock.set_write_timeout(Some(Duration::from_millis(1)));
+                                return Err(e);
+                            }
+                        };
+                        if let Some(dur) = slice {
+                            let _ = g.0.sock.set_write_timeout(Some(dur));
+                        }
+                        match g.0.conn.write_tls(&mut g.0.sock) {
+                            Ok(0) => {
+                                return Err(DbError::Io(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "failed to write TLS ciphertext",
+                                )));
+                            }
+                            Ok(_) => {}
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                                ) && (cancel.is_some() || deadline.is_some()) =>
+                            {
+                                continue;
+                            }
+                            Err(e) => return Err(DbError::Io(e)),
+                        }
+                    }
+                    let _ = next_io_slice(
+                        deadline,
+                        cancel,
+                        "stream write deadline exceeded",
+                        "stream write cancelled",
+                    )?;
+                    let end = (written + 16_384).min(buf.len());
+                    let n = g.0.conn.writer().write(&buf[written..end])?;
+                    if n == 0 {
+                        return Err(DbError::Io(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "failed to buffer TLS plaintext",
+                        )));
+                    }
+                    written += n;
+                }
+                self.flush_with_deadline_cancel(deadline, cancel)
+            }
+            Self::Closed => Err(DbError::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "stream closed",
+            ))),
+        }
+    }
+
+    /// Flush buffered TLS/socket writes while enforcing `deadline` and optional `cancel`.
+    pub fn flush_with_deadline_cancel(
+        &mut self,
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        match self {
+            Self::Plain(sock) => {
+                let _ = next_io_slice(
+                    deadline,
+                    cancel,
+                    "stream flush deadline exceeded",
+                    "stream flush cancelled",
+                )?;
+                sock.flush()?;
+                Ok(())
+            }
+            Self::TlsClient(g) => {
+                while g.0.conn.wants_write() {
+                    let slice = match next_io_slice(
+                        deadline,
+                        cancel,
+                        "stream flush deadline exceeded",
+                        "stream flush cancelled",
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = g.0.sock.set_write_timeout(Some(Duration::from_millis(1)));
+                            return Err(e);
+                        }
+                    };
+                    if let Some(dur) = slice {
+                        let _ = g.0.sock.set_write_timeout(Some(dur));
+                    }
+                    match g.0.conn.write_tls(&mut g.0.sock) {
+                        Ok(0) => {
+                            return Err(DbError::Io(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "failed to flush TLS ciphertext",
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) && (cancel.is_some() || deadline.is_some()) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(DbError::Io(e)),
+                    }
+                }
+                g.0.sock.flush()?;
+                Ok(())
+            }
+            Self::TlsServer(g) => {
+                while g.0.conn.wants_write() {
+                    let slice = match next_io_slice(
+                        deadline,
+                        cancel,
+                        "stream flush deadline exceeded",
+                        "stream flush cancelled",
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = g.0.sock.set_write_timeout(Some(Duration::from_millis(1)));
+                            return Err(e);
+                        }
+                    };
+                    if let Some(dur) = slice {
+                        let _ = g.0.sock.set_write_timeout(Some(dur));
+                    }
+                    match g.0.conn.write_tls(&mut g.0.sock) {
+                        Ok(0) => {
+                            return Err(DbError::Io(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "failed to flush TLS ciphertext",
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) && (cancel.is_some() || deadline.is_some()) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(DbError::Io(e)),
+                    }
+                }
+                g.0.sock.flush()?;
+                Ok(())
+            }
+            Self::Closed => Ok(()),
+        }
+    }
+
+    /// Read up to `buf.len()` bytes while enforcing `deadline` and polling optional `cancel`
+    /// in [`STREAM_CANCEL_POLL_SLICE`] (50 ms) slices.
+    pub fn read_chunk_with_deadline_cancel(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        loop {
+            let slice = match next_io_slice(
+                deadline,
+                cancel,
+                "stream read deadline exceeded",
+                "stream read cancelled",
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = self.set_write_timeout(Some(Duration::from_millis(1)));
+                    return Err(e);
+                }
+            };
+            if let Some(dur) = slice {
+                let _ = self.set_read_timeout(Some(dur));
+                if self.is_tls() {
+                    let _ = self.set_write_timeout(Some(dur));
+                }
+            }
+            match self.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if cancel.is_some() || deadline.is_some() {
+                        continue;
+                    }
+                    return Err(DbError::Timeout("stream read timed out".into()));
+                }
+                Err(e) => return Err(DbError::Io(e)),
+            }
+        }
+    }
+
+    /// Fill `buf` completely while enforcing `deadline` and polling optional `cancel`
+    /// in [`STREAM_CANCEL_POLL_SLICE`] (50 ms) slices.
+    pub fn read_exact_with_deadline_cancel(
+        &mut self,
+        mut buf: &mut [u8],
+        deadline: Option<Instant>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
+        while !buf.is_empty() {
+            match self.read_chunk_with_deadline_cancel(buf, deadline, cancel)? {
+                0 => {
+                    return Err(DbError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    )));
+                }
+                n => buf = &mut buf[n..],
+            }
+        }
+        Ok(())
     }
 }
 
