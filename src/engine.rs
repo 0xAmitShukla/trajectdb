@@ -4071,8 +4071,9 @@ impl TrajectDb {
         let initial_retired_named_keys: HashSet<String> = shredded_keys
             .read()
             .map_err(|e| DbError::LockPoisoned(e.to_string()))?
-            .keys()
-            .cloned()
+            .iter()
+            .filter(|(_, r)| !r.pending)
+            .map(|(k, _)| k.clone())
             .collect();
         let custom_tables = if read_only
             && let Some(ref cs) = effective_cold_store
@@ -12677,7 +12678,7 @@ impl TrajectDb {
         if !tenant_span_policies.is_empty() && !scores.is_empty() {
             let trace_ids: HashSet<TraceId> = scores.iter().map(|s| s.trace_id).collect();
             let mut spans_by_trace: HashMap<TraceId, Vec<Span>> = HashMap::new();
-            let segments_snap: Vec<Arc<ColumnarSegment>> = {
+            let (segments_snap, has_pending_cold): (Vec<Arc<ColumnarSegment>>, bool) = {
                 let db = self
                     .inner
                     .read()
@@ -12688,17 +12689,26 @@ impl TrajectDb {
                         .or_default()
                         .push((*sp).clone());
                 }
-                db.columnar.segments.clone()
+                (db.columnar.segments.clone(), db.columnar.has_pending_cold())
             };
             // Probe segments completely off-lock using Split-Block Bloom + O(log T) `trace_index`.
-            if let Some(ref s3_eng) = self.stateless_s3 {
+            // Remote `stateless_s3` reads depend on each node's remote manifest view, so a miss
+            // there is treated as uncertain (halting Storage error rather than a recorded client
+            // PermissionDenied) whenever `require_existing_trace` is active.
+            let remote_span_read_uncertain = if let Some(ref s3_eng) = self.stateless_s3 {
                 for &tid in &trace_ids {
-                    let found = s3_eng.read_trace_spans(tid)?;
+                    let found = s3_eng
+                        .read_trace_spans(tid)
+                        .map_err(map_replicated_hydration_error)?;
                     if !found.is_empty() {
                         spans_by_trace.entry(tid).or_default().extend(found);
                     }
                 }
-            }
+                true
+            } else {
+                false
+            };
+            let span_visibility_uncertain = has_pending_cold || remote_span_read_uncertain;
             // TRA-80: a legacy trace Bloom miss must not hide a foreign tenant's span.
             verify_legacy_segment_crcs(&segments_snap)?;
             for seg in &segments_snap {
@@ -12707,7 +12717,9 @@ impl TrajectDb {
                 }
                 for &tid in &trace_ids {
                     if seg.zonemap.may_match_trace(&tid) {
-                        let found = seg.read_trace_spans(&tid)?;
+                        let found = seg
+                            .read_trace_spans(&tid)
+                            .map_err(map_replicated_hydration_error)?;
                         if !found.is_empty() {
                             spans_by_trace.entry(tid).or_default().extend(found);
                         }
@@ -12730,6 +12742,11 @@ impl TrajectDb {
                 else {
                     if is_session_derived || !require_existing_trace {
                         continue;
+                    }
+                    if span_visibility_uncertain {
+                        return Err(DbError::Storage(
+                            REPLICATED_SCORE_SCOPE_STORAGE_MSG.to_string(),
+                        ));
                     }
                     return Err(DbError::PermissionDenied(format!(
                         "cross-tenant score write rejected: cannot score unknown or invisible trace '{}' under active RLS policy for role '{}'",
@@ -12754,7 +12771,17 @@ impl TrajectDb {
                                 role_info.role_name
                             )));
                         }
+                        if require_existing_trace && has_pending_cold && !is_session_derived {
+                            return Err(DbError::Storage(
+                                REPLICATED_SCORE_SCOPE_STORAGE_MSG.to_string(),
+                            ));
+                        }
                     } else if require_existing_trace {
+                        if span_visibility_uncertain {
+                            return Err(DbError::Storage(
+                                REPLICATED_SCORE_SCOPE_STORAGE_MSG.to_string(),
+                            ));
+                        }
                         return Err(DbError::PermissionDenied(format!(
                             "cross-tenant score write rejected: cannot score unknown or invisible span '{}:{}' under active RLS policy for role '{}'",
                             sc.trace_id.to_hex(),
@@ -12780,6 +12807,10 @@ impl TrajectDb {
                         sc.trace_id.to_hex(),
                         role_info.role_name
                     )));
+                } else if require_existing_trace && has_pending_cold && !is_session_derived {
+                    return Err(DbError::Storage(
+                        REPLICATED_SCORE_SCOPE_STORAGE_MSG.to_string(),
+                    ));
                 }
             }
         }
@@ -40339,6 +40370,12 @@ fn hydrate_view_attributes(
 /// Merkle-DAG or FastCDC payload locally. Never includes chunk hex hashes, node hashes, or paths.
 pub(crate) const REPLICATED_HYDRATION_STORAGE_MSG: &str =
     "cannot hydrate span payload during replicated apply: local payload storage unavailable";
+
+/// Fixed client-facing error message when strict score write-scope validation cannot verify
+/// target trace/span visibility because cold span segments are detached or span storage is
+/// remote-backed. Never includes trace/span IDs, roles, or paths.
+pub(crate) const REPLICATED_SCORE_SCOPE_STORAGE_MSG: &str =
+    "cannot validate score write scope: local span storage is incomplete or detached; attach cold object store first";
 
 /// `true` for an error kind that depends on this replica's own storage (a missing or unreadable
 /// chunk, a failed read, a poisoned lock, a stored-data corruption, an object store fault).

@@ -232,11 +232,34 @@ impl TrajectDb {
 
         // A durable pending reservation survives failures in any of these
         // steps. Repeating the cleanup operations is safe on retry.
+        // Gate only the flush_table loop on LEVEL_RETIRED_KEY_MAINTENANCE so level-1 SHRED
+        // preserves pre-level-2 behavior; once durable retirement completes (`pending = false`),
+        // mark the key in `custom_tables` unconditionally so the in-memory set matches the
+        // durable ledger across restarts and subsequent level-2 maintenance entries.
         let allow_retired_maintenance = crate::cluster::apply_level::apply_semantics_at_least(
             crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
         );
-        if allow_retired_maintenance {
+        let was_retired = self.is_named_key_retired(&name);
+        struct RetiredKeyRollback<'a> {
+            ct: &'a crate::storage::custom_tables::CustomTableStore,
+            name: &'a str,
+            active: bool,
+        }
+        impl Drop for RetiredKeyRollback<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.ct.unmark_retired_named_key(self.name);
+                }
+            }
+        }
+        let mut rollback = RetiredKeyRollback {
+            ct: &self.custom_tables,
+            name: &name,
+            active: false,
+        };
+        if allow_retired_maintenance && !was_retired {
             self.custom_tables.mark_retired_named_key(&name);
+            rollback.active = true;
         }
         self.custom_tables.try_purge_memtables_for_key(&name)?;
         if allow_retired_maintenance {
@@ -282,6 +305,8 @@ impl TrajectDb {
             .ok_or_else(|| DbError::Storage("invalid audit receipt for erasure".into()))?;
         record.pending = false;
         self.save_retirement(&guard, &ring, record)?;
+        rollback.active = false;
+        self.custom_tables.mark_retired_named_key(&name);
         Ok(true)
     }
 
@@ -570,8 +595,26 @@ impl TrajectDb {
             let allow_retired_maintenance = crate::cluster::apply_level::apply_semantics_at_least(
                 crate::cluster::apply_level::LEVEL_RETIRED_KEY_MAINTENANCE,
             );
-            if allow_retired_maintenance {
+            struct ReapplyRetiredKeyRollback<'a> {
+                ct: &'a crate::storage::custom_tables::CustomTableStore,
+                name: &'a str,
+                active: bool,
+            }
+            impl Drop for ReapplyRetiredKeyRollback<'_> {
+                fn drop(&mut self) {
+                    if self.active {
+                        self.ct.unmark_retired_named_key(self.name);
+                    }
+                }
+            }
+            let mut rollback = ReapplyRetiredKeyRollback {
+                ct: &self.custom_tables,
+                name: &name,
+                active: false,
+            };
+            if allow_retired_maintenance && !retired_here {
                 self.custom_tables.mark_retired_named_key(&name);
+                rollback.active = true;
             }
             self.custom_tables.try_purge_memtables_for_key(&name)?;
             if allow_retired_maintenance {
@@ -603,6 +646,8 @@ impl TrajectDb {
                 .ok_or_else(|| DbError::Storage("invalid audit receipt for erasure".into()))?;
             record.pending = false;
             self.save_retirement(&guard, &ring, record)?;
+            rollback.active = false;
+            self.custom_tables.mark_retired_named_key(&name);
             if has_key {
                 reapplied += 1;
             } else {

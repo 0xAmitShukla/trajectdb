@@ -12966,6 +12966,14 @@ impl CustomTableStore {
         }
     }
 
+    /// Remove a speculatively marked named encryption key if a retirement failed before its
+    /// durable completion (`pending = false`) was persisted.
+    pub(crate) fn unmark_retired_named_key(&self, key_name: &str) {
+        if let Ok(mut g) = self.retired_named_keys.write() {
+            g.remove(key_name);
+        }
+    }
+
     /// Replace the known set of durably retired/shredded named keys (used on remote mount).
     pub(crate) fn set_retired_named_keys(&self, keys: HashSet<String>) {
         if let Ok(mut g) = self.retired_named_keys.write() {
